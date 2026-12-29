@@ -12,900 +12,840 @@
   error 1292 22007 Truncated incorrect time value: 'x'
 >>> dd529370 s1 ROLLBACK
   ok 0
->>> e182729e s1 ANALYZE TABLE t, none
+>>> b4f69236 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 379f175e s1 BEGIN
   ok 0
 >>> e5fb724c s1 DELETE FROM none WHERE (COALESCE(ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, ti,
   error 1292 22007 Truncated incorrect time value: 'x'
 >>> de529503 s1 ROLLBACK
   ok 0
->>> e2827431 s1 ANALYZE TABLE t, none
+>>> b5f693c9 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 369f15cb s1 BEGIN
   ok 0
 >>> 7557b5c1 s1 DELETE FROM none WHERE (1, COALESCE(ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, 
   error 1292 22007 Truncated incorrect time value: 'x'
 >>> df529696 s1 ROLLBACK
   ok 0
->>> df826f78 s1 ANALYZE TABLE t, none
+>>> b2f68f10 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 359f1438 s1 BEGIN
   ok 0
 >>> eeb1d9ae s1 DELETE FROM none WHERE (IF(RAND() < 2, ti, ti), 1) IN (('20:00:00', 1), ('x', 1))
   error 1292 22007 Truncated incorrect time value: 'x'
 >>> e0529829 s1 ROLLBACK
   ok 0
->>> e082710b s1 ANALYZE TABLE t, none
+>>> b3f690a3 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 3c9f1f3d s1 BEGIN
   ok 0
 >>> 0af99f8e s1 DELETE FROM none WHERE (IF(RAND() < 2, ti, ti), 1) IN (('20:00:00', 2), ('x', 2))
   error 1292 22007 Truncated incorrect time value: 'x'
 >>> e15299bc s1 ROLLBACK
   ok 0
->>> e58278ea s1 ANALYZE TABLE t, none
+>>> b8f69882 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 3b9f1daa s1 BEGIN
   ok 0
 >>> 82e9cbf7 s1 DELETE FROM none WHERE (1, IF(RAND() < 2, ti, ti)) IN ((2, 'x'), (3, '20:00:00'))
   error 1292 22007 Truncated incorrect time value: 'x'
 >>> e2529b4f s1 ROLLBACK
   ok 0
->>> e6827a7d s1 ANALYZE TABLE t, none
+>>> b9f69a15 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 3a9f1c17 s1 BEGIN
   ok 0
 >>> ca154a42 s1 DELETE FROM none WHERE ((SELECT ti), 1) IN (('20:00:00', 1), ('x', 1))
   error 1292 22007 Truncated incorrect time value: 'x'
 >>> e3529ce2 s1 ROLLBACK
   ok 0
->>> e38275c4 s1 ANALYZE TABLE t, none
+>>> b6f6955c s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 399f1a84 s1 BEGIN
   ok 0
 >>> 6a9ff8c2 s1 DELETE FROM none WHERE ((SELECT ti), 1) IN (('20:00:00', 2), ('x', 2))
   error 1292 22007 Truncated incorrect time value: 'x'
 >>> e4529e75 s1 ROLLBACK
   ok 0
->>> e4827757 s1 ANALYZE TABLE t, none
+>>> b7f696ef s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 309f0c59 s1 BEGIN
   ok 0
 >>> 967754ed s1 DELETE FROM none WHERE (1, (SELECT ti)) IN ((2, 'x'), (3, '20:00:00'))
   error 1292 22007 Truncated incorrect time value: 'x'
 >>> e552a008 s1 ROLLBACK
   ok 0
->>> d9826606 s1 ANALYZE TABLE t, none
+>>> bcf69ece s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 2f9f0ac6 s1 BEGIN
   ok 0
 >>> 892dc355 s1 DELETE FROM none WHERE (ti, 1) IN (('20:00:00', 1), ('x', 1))
   error 1292 22007 Truncated incorrect time value: 'x'
 >>> e652a19b s1 ROLLBACK
   ok 0
->>> da826799 s1 ANALYZE TABLE t, none
+>>> bdf6a061 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> fd71e22a s1 BEGIN
   ok 0
 >>> 9154161d s1 DELETE FROM none WHERE (ti, 1) IN (('20:00:00', 2), ('x', 2))
   error 1292 22007 Truncated incorrect time value: 'x'
 >>> 2f00df49 s1 ROLLBACK
   ok 0
->>> 945c9d93 s1 ANALYZE TABLE t, none
+>>> 6c2af0fb s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> fe71e3bd s1 BEGIN
   ok 0
 >>> 9ba6aace s1 DELETE FROM none WHERE (1, ti) IN ((2, 'x'), (3, '20:00:00'))
   error 1292 22007 Truncated incorrect time value: 'x'
 >>> 2e00ddb6 s1 ROLLBACK
   ok 0
->>> 935c9c00 s1 ANALYZE TABLE t, none
+>>> 6b2aef68 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> fb71df04 s1 BEGIN
   ok 0
 >>> 841d4b4f s1 DELETE FROM none WHERE (COALESCE(n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n
   error 1292 22007 Truncated incorrect INTEGER value: '2abc'
 >>> 2d00dc23 s1 ROLLBACK
   ok 0
->>> 965ca0b9 s1 ANALYZE TABLE t, none
+>>> 6e2af421 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> fc71e097 s1 BEGIN
   ok 0
 >>> 6b1aa925 s1 DELETE FROM none WHERE (COALESCE(n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n
   error 1292 22007 Truncated incorrect INTEGER value: '2abc'
 >>> 2c00da90 s1 ROLLBACK
   ok 0
->>> 955c9f26 s1 ANALYZE TABLE t, none
+>>> 6d2af28e s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> f971dbde s1 BEGIN
   ok 0
 >>> daf54042 s1 DELETE FROM t WHERE (1, COALESCE(n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n
   error 1292 22007 Truncated incorrect INTEGER value: '2abc'
 >>> 3300e595 s1 ROLLBACK
   ok 0
->>> 985ca3df s1 ANALYZE TABLE t, none
+>>> b208cf20 s1 ANALYZE TABLE t
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.t | analyze | status | OK
-  test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> fa71dd71 s1 BEGIN
   ok 0
 >>> 131e76f2 s1 DELETE FROM none WHERE (1, COALESCE(n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n, n
   error 1292 22007 Truncated incorrect INTEGER value: '2abc'
 >>> 3200e402 s1 ROLLBACK
   ok 0
->>> 975ca24c s1 ANALYZE TABLE t, none
+>>> 702af747 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> f771d8b8 s1 BEGIN
   ok 0
 >>> 55a5993d s1 DELETE FROM none WHERE (IF(RAND() < 2, n, n), 1) IN ((50, 1), ('2abc', 1))
   error 1292 22007 Truncated incorrect INTEGER value: '2abc'
 >>> 3100e26f s1 ROLLBACK
   ok 0
->>> 9a5ca705 s1 ANALYZE TABLE t, none
+>>> 6f2af5b4 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> f871da4b s1 BEGIN
   ok 0
 >>> 71253fe3 s1 DELETE FROM none WHERE (IF(RAND() < 2, n, n), 1) IN ((50, 2), ('2abc', 2))
   error 1292 22007 Truncated incorrect INTEGER value: '2abc'
 >>> 3000e0dc s1 ROLLBACK
   ok 0
->>> 995ca572 s1 ANALYZE TABLE t, none
+>>> 722afa6d s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> f571d592 s1 BEGIN
   ok 0
 >>> e20425b4 s1 DELETE FROM t WHERE (1, IF(RAND() < 2, n, n)) IN ((2, '2abc'), (3, 50))
   error 1292 22007 Truncated incorrect INTEGER value: '2abc'
 >>> 3700ebe1 s1 ROLLBACK
   ok 0
->>> 9c5caa2b s1 ANALYZE TABLE t, none
+>>> b308d0b3 s1 ANALYZE TABLE t
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.t | analyze | status | OK
-  test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> f671d725 s1 BEGIN
   ok 0
 >>> e74f9e24 s1 DELETE FROM none WHERE (1, IF(RAND() < 2, n, n)) IN ((2, '2abc'), (3, 50))
   error 1292 22007 Truncated incorrect INTEGER value: '2abc'
 >>> 3600ea4e s1 ROLLBACK
   ok 0
->>> 9b5ca898 s1 ANALYZE TABLE t, none
+>>> 712af8da s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> f76f9a21 s1 BEGIN
   ok 0
 >>> c531d936 s1 DELETE FROM none WHERE (SELECT n) NOT BETWEEN 50 AND '2abc'
   error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
 >>> 35032752 s1 ROLLBACK
   ok 0
->>> 22552e58 s1 ANALYZE TABLE t, none
+>>> 642ae463 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> f66f988e s1 BEGIN
   ok 0
 >>> 33e5cd94 s1 DELETE FROM none WHERE (SELECT n) NOT BETWEEN '2abc' AND 50
   error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
 >>> 360328e5 s1 ROLLBACK
   ok 0
->>> 23552feb s1 ANALYZE TABLE t, none
+>>> 632ae2d0 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> f56f96fb s1 BEGIN
   ok 0
 >>> 67e19d20 s1 DELETE FROM none WHERE (SELECT n) NOT BETWEEN '2abc' AND NULL
   error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
 >>> 3303242c s1 ROLLBACK
   ok 0
->>> 2455317e s1 ANALYZE TABLE t, none
+>>> da234f60 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> f46f9568 s1 BEGIN
   ok 0
 >>> fd8ff45a s1 DELETE FROM none WHERE (SELECT n) NOT BETWEEN NULL AND '2abc'
   error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
 >>> 340325bf s1 ROLLBACK
   ok 0
->>> 25553311 s1 ANALYZE TABLE t, none
+>>> db2350f3 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> fb6fa06d s1 BEGIN
   ok 0
 >>> e19f7231 s1 DELETE FROM none WHERE n NOT BETWEEN 50 AND '2abc'
   error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
 >>> 31032106 s1 ROLLBACK
   ok 0
->>> 265534a4 s1 ANALYZE TABLE t, none
+>>> dc235286 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> fa6f9eda s1 BEGIN
   ok 0
 >>> 83162477 s1 DELETE FROM none WHERE n NOT BETWEEN '2abc' AND 50
   error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
 >>> 32032299 s1 ROLLBACK
   ok 0
->>> 27553637 s1 ANALYZE TABLE t, none
+>>> dd235419 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> f96f9d47 s1 BEGIN
   ok 0
 >>> 4e70b23b s1 DELETE FROM none WHERE n NOT BETWEEN '2abc' AND NULL
   error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
 >>> 2f031de0 s1 ROLLBACK
   ok 0
->>> 285537ca s1 ANALYZE TABLE t, none
+>>> de2355ac s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> f86f9bb4 s1 BEGIN
   ok 0
 >>> 5ea4cdd9 s1 DELETE FROM none WHERE n NOT BETWEEN NULL AND '2abc'
   error 1292 22007 Truncated incorrect DOUBLE value: '2abc'
 >>> 30031f73 s1 ROLLBACK
   ok 0
->>> 2955395d s1 ANALYZE TABLE t, none
+>>> df23573f s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> ef6f8d89 s1 BEGIN
   ok 0
 >>> 30d9eefb s1 DELETE FROM none WHERE (COALESCE(f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f
   error 1292 22007 Truncated incorrect DECIMAL value: 'x'
 >>> 3d0333ea s1 ROLLBACK
   ok 0
->>> 1a5521c0 s1 ANALYZE TABLE t, none
+>>> e02358d2 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> ee6f8bf6 s1 BEGIN
   ok 0
 >>> 61fed15b s1 DELETE FROM none WHERE (COALESCE(f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f
   error 1292 22007 Truncated incorrect DECIMAL value: 'x'
 >>> 3e03357d s1 ROLLBACK
   ok 0
->>> 1b552353 s1 ANALYZE TABLE t, none
+>>> e1235a65 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 716c8898 s1 BEGIN
   ok 0
 >>> 17f43060 s1 DELETE FROM t WHERE (1, COALESCE(f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f
   error 1292 22007 Truncated incorrect DECIMAL value: 'x'
 >>> 3b056f5b s1 ROLLBACK
   ok 0
->>> a8583fe1 s1 ANALYZE TABLE t, none
+>>> b408d246 s1 ANALYZE TABLE t
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.t | analyze | status | OK
-  test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 726c8a2b s1 BEGIN
   ok 0
 >>> 4363a1f0 s1 DELETE FROM none WHERE (1, COALESCE(f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f, f
   error 1292 22007 Truncated incorrect DECIMAL value: 'x'
 >>> 3a056dc8 s1 ROLLBACK
   ok 0
->>> a7583e4e s1 ANALYZE TABLE t, none
+>>> e2235bf8 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 736c8bbe s1 BEGIN
   ok 0
 >>> d0003019 s1 DELETE FROM none WHERE (IF(RAND() < 2, f, f), 1) IN ((50, 1), ('x', 1))
   error 1292 22007 Truncated incorrect DECIMAL value: 'x'
 >>> 3d057281 s1 ROLLBACK
   ok 0
->>> a6583cbb s1 ANALYZE TABLE t, none
+>>> e3235d8b s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 746c8d51 s1 BEGIN
   ok 0
 >>> bf6bfaf1 s1 DELETE FROM none WHERE (IF(RAND() < 2, f, f), 1) IN ((50, 2), ('x', 2))
   error 1292 22007 Truncated incorrect DECIMAL value: 'x'
 >>> 3c0570ee s1 ROLLBACK
   ok 0
->>> a5583b28 s1 ANALYZE TABLE t, none
+>>> e0259769 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 756c8ee4 s1 BEGIN
   ok 0
 >>> 7006edea s1 DELETE FROM t WHERE (1, IF(RAND() < 2, f, f)) IN ((2, 'x'), (3, 50))
   error 1292 22007 Truncated incorrect DECIMAL value: 'x'
 >>> 3f0575a7 s1 ROLLBACK
   ok 0
->>> ac58462d s1 ANALYZE TABLE t, none
+>>> b508d3d9 s1 ANALYZE TABLE t
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.t | analyze | status | OK
-  test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 766c9077 s1 BEGIN
   ok 0
 >>> d203493a s1 DELETE FROM none WHERE (1, IF(RAND() < 2, f, f)) IN ((2, 'x'), (3, 50))
   error 1292 22007 Truncated incorrect DECIMAL value: 'x'
 >>> 3e057414 s1 ROLLBACK
   ok 0
->>> ab58449a s1 ANALYZE TABLE t, none
+>>> df2595d6 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 776c920a s1 BEGIN
   ok 0
 >>> 7860ae51 s1 DELETE FROM none WHERE (COALESCE(y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> 410578cd s1 ROLLBACK
   ok 0
->>> aa584307 s1 ANALYZE TABLE t, none
+>>> de259443 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 786c939d s1 BEGIN
   ok 0
 >>> 2e212ae9 s1 DELETE FROM none WHERE (COALESCE(y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> 4005773a s1 ROLLBACK
   ok 0
->>> a9584174 s1 ANALYZE TABLE t, none
+>>> dd2592b0 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 696c7c00 s1 BEGIN
   ok 0
 >>> 2ab913d2 s1 DELETE FROM t WHERE (1, COALESCE(y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> 330562c3 s1 ROLLBACK
   ok 0
->>> a0583349 s1 ANALYZE TABLE t, none
+>>> b608d56c s1 ANALYZE TABLE t
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.t | analyze | status | OK
-  test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 6a6c7d93 s1 BEGIN
   ok 0
 >>> 54bb4962 s1 DELETE FROM none WHERE (1, COALESCE(y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y, y
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> 32056130 s1 ROLLBACK
   ok 0
->>> 9f5831b6 s1 ANALYZE TABLE t, none
+>>> e4259db5 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 7b7de177 s1 BEGIN
   ok 0
 >>> 020f8463 s1 DELETE FROM none WHERE (IF(RAND() < 2, y, y), 1) IN ((2030, 1), ('x', 1))
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> 4107b764 s1 ROLLBACK
   ok 0
->>> 26643f2e s1 ANALYZE TABLE t, none
+>>> e3259c22 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 7a7ddfe4 s1 BEGIN
   ok 0
 >>> a81edf63 s1 DELETE FROM none WHERE (IF(RAND() < 2, y, y), 1) IN ((2030, 2), ('x', 2))
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> 4207b8f7 s1 ROLLBACK
   ok 0
->>> 276440c1 s1 ANALYZE TABLE t, none
+>>> e2259a8f s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 7d7de49d s1 BEGIN
   ok 0
 >>> f305f2c8 s1 DELETE FROM t WHERE (1, IF(RAND() < 2, y, y)) IN ((2, 'x'), (3, 2030))
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> 4307ba8a s1 ROLLBACK
   ok 0
->>> 24643c08 s1 ANALYZE TABLE t, none
+>>> b708d6ff s1 ANALYZE TABLE t
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.t | analyze | status | OK
-  test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 7c7de30a s1 BEGIN
   ok 0
 >>> ee7646d8 s1 DELETE FROM none WHERE (1, IF(RAND() < 2, y, y)) IN ((2, 'x'), (3, 2030))
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> 4407bc1d s1 ROLLBACK
   ok 0
->>> 25643d9b s1 ANALYZE TABLE t, none
+>>> e12598fc s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 777ddb2b s1 BEGIN
   ok 0
 >>> 0ef30679 s1 DELETE FROM none WHERE ((SELECT y), 1) IN ((2030, 1), ('x', 1))
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> 3d07b118 s1 ROLLBACK
   ok 0
->>> 2a64457a s1 ANALYZE TABLE t, none
+>>> e825a401 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 767dd998 s1 BEGIN
   ok 0
 >>> 27e9be51 s1 DELETE FROM none WHERE ((SELECT y), 1) IN ((2030, 2), ('x', 2))
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> 3e07b2ab s1 ROLLBACK
   ok 0
->>> 2b64470d s1 ANALYZE TABLE t, none
+>>> e725a26e s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 797dde51 s1 BEGIN
   ok 0
 >>> ea0641da s1 DELETE FROM t WHERE (1, (SELECT y)) IN ((2, 'x'), (3, 2030))
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> 3f07b43e s1 ROLLBACK
   ok 0
->>> 28644254 s1 ANALYZE TABLE t, none
+>>> b808d892 s1 ANALYZE TABLE t
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.t | analyze | status | OK
-  test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 787ddcbe s1 BEGIN
   ok 0
 >>> 7f33736a s1 DELETE FROM none WHERE (1, (SELECT y)) IN ((2, 'x'), (3, 2030))
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> 4007b5d1 s1 ROLLBACK
   ok 0
->>> 296443e7 s1 ANALYZE TABLE t, none
+>>> de326036 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 737dd4df s1 BEGIN
   ok 0
 >>> 0ac473ce s1 DELETE FROM none WHERE (y, 1) IN ((2030, 1), ('x', 1))
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> 3907aacc s1 ROLLBACK
   ok 0
->>> 1e643296 s1 ANALYZE TABLE t, none
+>>> df3261c9 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 727dd34c s1 BEGIN
   ok 0
 >>> c05f9cae s1 DELETE FROM none WHERE (y, 1) IN ((2030, 2), ('x', 2))
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> 3a07ac5f s1 ROLLBACK
   ok 0
->>> 1f643429 s1 ANALYZE TABLE t, none
+>>> dc325d10 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 757b996e s1 BEGIN
   ok 0
 >>> 58ecca55 s1 DELETE FROM t WHERE (1, y) IN ((2, 'x'), (3, 2030))
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> c70ac8ed s1 ROLLBACK
   ok 0
->>> 2c668737 s1 ANALYZE TABLE t, none
+>>> b908da25 s1 ANALYZE TABLE t
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.t | analyze | status | OK
-  test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 767b9b01 s1 BEGIN
   ok 0
 >>> 799f3e45 s1 DELETE FROM none WHERE (1, y) IN ((2, 'x'), (3, 2030))
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> c60ac75a s1 ROLLBACK
   ok 0
->>> 2b6685a4 s1 ANALYZE TABLE t, none
+>>> dd325ea3 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 737b9648 s1 BEGIN
   ok 0
 >>> b0488b63 s1 DELETE FROM none WHERE (COALESCE(b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> c50ac5c7 s1 ROLLBACK
   ok 0
->>> 2e668a5d s1 ANALYZE TABLE t, none
+>>> e2326682 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 747b97db s1 BEGIN
   ok 0
 >>> 5657e663 s1 DELETE FROM none WHERE (COALESCE(b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> c40ac434 s1 ROLLBACK
   ok 0
->>> 2d6688ca s1 ANALYZE TABLE t, none
+>>> e3326815 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 797b9fba s1 BEGIN
   ok 0
 >>> 386084b8 s1 DELETE FROM t WHERE (1, COALESCE(b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> c30ac2a1 s1 ROLLBACK
   ok 0
->>> 286680eb s1 ANALYZE TABLE t, none
+>>> ba08dbb8 s1 ANALYZE TABLE t
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.t | analyze | status | OK
-  test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 7a7ba14d s1 BEGIN
   ok 0
 >>> a08d4d08 s1 DELETE FROM none WHERE (1, COALESCE(b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> c20ac10e s1 ROLLBACK
   ok 0
->>> 27667f58 s1 ANALYZE TABLE t, none
+>>> e032635c s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 777b9c94 s1 BEGIN
   ok 0
 >>> 3e6b7181 s1 DELETE FROM none WHERE (IF(RAND() < 2, b, b), 1) IN ((50, 1), ('x', 1))
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> c10abf7b s1 ROLLBACK
   ok 0
->>> 2a668411 s1 ANALYZE TABLE t, none
+>>> e13264ef s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 787b9e27 s1 BEGIN
   ok 0
 >>> 1f29cb59 s1 DELETE FROM none WHERE (IF(RAND() < 2, b, b), 1) IN ((50, 2), ('x', 2))
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> c00abde8 s1 ROLLBACK
   ok 0
->>> 2966827e s1 ANALYZE TABLE t, none
+>>> e6326cce s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 6d7b8cd6 s1 BEGIN
   ok 0
 >>> 3060397a s1 DELETE FROM t WHERE (1, IF(RAND() < 2, b, b)) IN ((2, 'x'), (3, 50))
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> bf0abc55 s1 ROLLBACK
   ok 0
->>> 24667a9f s1 ANALYZE TABLE t, none
+>>> bb08dd4b s1 ANALYZE TABLE t
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.t | analyze | status | OK
-  test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 6e7b8e69 s1 BEGIN
   ok 0
 >>> 15b8528a s1 DELETE FROM none WHERE (1, IF(RAND() < 2, b, b)) IN ((2, 'x'), (3, 50))
   error 1292 22007 Truncated incorrect INTEGER value: 'x'
 >>> be0abac2 s1 ROLLBACK
   ok 0
->>> 2366790c s1 ANALYZE TABLE t, none
+>>> e7326e61 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.none | analyze | status | OK
-  rows 2
+  rows 1
 >>> 5823fdd8 s1 PREPARE p FROM 'SELECT id FROM t WHERE COALESCE(ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, ti, 
   ok 0 Statement prepared
 >>> 512193df s1 EXECUTE p USING @tlo, @e

@@ -641,15 +641,14 @@
   rows 1
 >>> 3700ebe1 s1 ROLLBACK
   ok 0
->>> 78e01fa3 s1 ANALYZE TABLE f0, f1
+>>> 7eec11cd s1 ANALYZE TABLE f1
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
   test.f1 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 474b9330 s1 PREPARE p FROM 'UPDATE f1 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> f671d725 s1 BEGIN
@@ -684,15 +683,14 @@
   rows 1
 >>> 35032752 s1 ROLLBACK
   ok 0
->>> 77e01e10 s1 ANALYZE TABLE f0, f1
+>>> 7dec103a s1 ANALYZE TABLE f1
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
   test.f1 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 484b94c3 s1 PREPARE p FROM 'UPDATE f1 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> f66f988e s1 BEGIN
@@ -727,15 +725,14 @@
   rows 1
 >>> 3303242c s1 ROLLBACK
   ok 0
->>> 7ae022c9 s1 ANALYZE TABLE f0, f1
+>>> 7cec0ea7 s1 ANALYZE TABLE f1
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
   test.f1 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 494b9656 s1 PREPARE p FROM 'UPDATE f1 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> f46f9568 s1 BEGIN
@@ -768,15 +765,14 @@
   rows 1
 >>> 31032106 s1 ROLLBACK
   ok 0
->>> 79e02136 s1 ANALYZE TABLE f0, f1
+>>> 7bec0d14 s1 ANALYZE TABLE f1
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
   test.f1 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 4a4b97e9 s1 PREPARE p FROM 'UPDATE f1 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> fa6f9eda s1 BEGIN
@@ -811,15 +807,14 @@
   rows 1
 >>> 2f031de0 s1 ROLLBACK
   ok 0
->>> 7ce025ef s1 ANALYZE TABLE f0, f1
+>>> 7aec0b81 s1 ANALYZE TABLE f1
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
   test.f1 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 4b4b997c s1 PREPARE p FROM 'UPDATE f1 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> f86f9bb4 s1 BEGIN
@@ -856,15 +851,14 @@
   rows 1
 >>> 3d0333ea s1 ROLLBACK
   ok 0
->>> 7be0245c s1 ANALYZE TABLE f0, f1
+>>> 79ec09ee s1 ANALYZE TABLE f1
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
   test.f1 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 4c4b9b0f s1 PREPARE p FROM 'UPDATE f1 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> ee6f8bf6 s1 BEGIN
@@ -900,15 +894,14 @@
   rows 1
 >>> 3b056f5b s1 ROLLBACK
   ok 0
->>> 7ee02915 s1 ANALYZE TABLE f0, f1
+>>> 78ec085b s1 ANALYZE TABLE f1
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
   test.f1 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 4d4b9ca2 s1 PREPARE p FROM 'UPDATE f1 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 726c8a2b s1 BEGIN
@@ -945,15 +938,14 @@
   rows 1
 >>> 3d057281 s1 ROLLBACK
   ok 0
->>> 7de02782 s1 ANALYZE TABLE f0, f1
+>>> 77ec06c8 s1 ANALYZE TABLE f1
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
   test.f1 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 4e4b9e35 s1 PREPARE p FROM 'UPDATE f1 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 746c8d51 s1 BEGIN
@@ -986,15 +978,14 @@
   rows 1
 >>> 3f0575a7 s1 ROLLBACK
   ok 0
->>> 80e02c3b s1 ANALYZE TABLE f0, f1
+>>> 76ec0535 s1 ANALYZE TABLE f1
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
   test.f1 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 4f4b9fc8 s1 PREPARE p FROM 'UPDATE f1 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 766c9077 s1 BEGIN
@@ -1138,16 +1129,14 @@
   rows 1
 >>> 410578cd s1 ROLLBACK
   ok 0
->>> 75c44be3 s1 ANALYZE TABLE f0, f1, f2
+>>> a237c58c s1 ANALYZE TABLE f2
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
   test.f2 | analyze | status | OK
-  rows 3
+  rows 1
 >>> 59951bad s1 PREPARE p FROM 'UPDATE f2 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 786c939d s1 BEGIN
@@ -1182,16 +1171,14 @@
   rows 1
 >>> 330562c3 s1 ROLLBACK
   ok 0
->>> 74c44a50 s1 ANALYZE TABLE f0, f1, f2
+>>> a337c71f s1 ANALYZE TABLE f2
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
   test.f2 | analyze | status | OK
-  rows 3
+  rows 1
 >>> 58951a1a s1 PREPARE p FROM 'UPDATE f2 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 6a6c7d93 s1 BEGIN
@@ -1226,16 +1213,14 @@
   rows 1
 >>> 4107b764 s1 ROLLBACK
   ok 0
->>> 77c44f09 s1 ANALYZE TABLE f0, f1, f2
+>>> a437c8b2 s1 ANALYZE TABLE f2
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
   test.f2 | analyze | status | OK
-  rows 3
+  rows 1
 >>> 57951887 s1 PREPARE p FROM 'UPDATE f2 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 7a7ddfe4 s1 BEGIN
@@ -1270,16 +1255,14 @@
   rows 1
 >>> 4307ba8a s1 ROLLBACK
   ok 0
->>> 76c44d76 s1 ANALYZE TABLE f0, f1, f2
+>>> a537ca45 s1 ANALYZE TABLE f2
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
   test.f2 | analyze | status | OK
-  rows 3
+  rows 1
 >>> 569516f4 s1 PREPARE p FROM 'UPDATE f2 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 7c7de30a s1 BEGIN
@@ -1314,16 +1297,14 @@
   rows 1
 >>> 3d07b118 s1 ROLLBACK
   ok 0
->>> 79c4522f s1 ANALYZE TABLE f0, f1, f2
+>>> 9e37bf40 s1 ANALYZE TABLE f2
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
   test.f2 | analyze | status | OK
-  rows 3
+  rows 1
 >>> 55951561 s1 PREPARE p FROM 'UPDATE f2 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 767dd998 s1 BEGIN
@@ -1367,16 +1348,14 @@
   rows 1
 >>> 3f07b43e s1 ROLLBACK
   ok 0
->>> 78c4509c s1 ANALYZE TABLE f0, f1, f2
+>>> 9f37c0d3 s1 ANALYZE TABLE f2
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
   test.f2 | analyze | status | OK
-  rows 3
+  rows 1
 >>> 549513ce s1 PREPARE p FROM 'UPDATE f2 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 787ddcbe s1 BEGIN
@@ -1419,16 +1398,14 @@
   rows 1
 >>> 3907aacc s1 ROLLBACK
   ok 0
->>> 7bc45555 s1 ANALYZE TABLE f0, f1, f2
+>>> a037c266 s1 ANALYZE TABLE f2
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
   test.f2 | analyze | status | OK
-  rows 3
+  rows 1
 >>> 5395123b s1 PREPARE p FROM 'UPDATE f2 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 727dd34c s1 BEGIN
@@ -1472,16 +1449,14 @@
   rows 1
 >>> c70ac8ed s1 ROLLBACK
   ok 0
->>> 7ac453c2 s1 ANALYZE TABLE f0, f1, f2
+>>> a137c3f9 s1 ANALYZE TABLE f2
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
   test.f2 | analyze | status | OK
-  rows 3
+  rows 1
 >>> 529510a8 s1 PREPARE p FROM 'UPDATE f2 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 767b9b01 s1 BEGIN
@@ -1514,16 +1489,14 @@
   rows 1
 >>> c50ac5c7 s1 ROLLBACK
   ok 0
->>> 7dc4587b s1 ANALYZE TABLE f0, f1, f2
+>>> aa37d224 s1 ANALYZE TABLE f2
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
   test.f2 | analyze | status | OK
-  rows 3
+  rows 1
 >>> 51950f15 s1 PREPARE p FROM 'UPDATE f2 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 747b97db s1 BEGIN
@@ -1675,17 +1648,14 @@
   rows 1
 >>> c30ac2a1 s1 ROLLBACK
   ok 0
->>> 8dc88df8 s1 ANALYZE TABLE f0, f1, f2, f3
+>>> a0804357 s1 ANALYZE TABLE f3
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
   test.f3 | analyze | status | OK
-  rows 4
+  rows 1
 >>> c8204e1a s1 PREPARE p FROM 'UPDATE f3 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 7a7ba14d s1 BEGIN
@@ -1720,17 +1690,14 @@
   rows 1
 >>> c10abf7b s1 ROLLBACK
   ok 0
->>> 8ec88f8b s1 ANALYZE TABLE f0, f1, f2, f3
+>>> 9f8041c4 s1 ANALYZE TABLE f3
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
   test.f3 | analyze | status | OK
-  rows 4
+  rows 1
 >>> c9204fad s1 PREPARE p FROM 'UPDATE f3 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 787b9e27 s1 BEGIN
@@ -1765,17 +1732,14 @@
   rows 1
 >>> bf0abc55 s1 ROLLBACK
   ok 0
->>> 8fc8911e s1 ANALYZE TABLE f0, f1, f2, f3
+>>> a280467d s1 ANALYZE TABLE f3
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
   test.f3 | analyze | status | OK
-  rows 4
+  rows 1
 >>> c6204af4 s1 PREPARE p FROM 'UPDATE f3 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 6e7b8e69 s1 BEGIN
@@ -1810,17 +1774,14 @@
   rows 1
 >>> ad0cde96 s1 ROLLBACK
   ok 0
->>> 90c892b1 s1 ANALYZE TABLE f0, f1, f2, f3
+>>> a18044ea s1 ANALYZE TABLE f3
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
   test.f3 | analyze | status | OK
-  rows 4
+  rows 1
 >>> c7204c87 s1 PREPARE p FROM 'UPDATE f3 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 6e794fd2 s1 BEGIN
@@ -1855,17 +1816,14 @@
   rows 1
 >>> ab0cdb70 s1 ROLLBACK
   ok 0
->>> 91c89444 s1 ANALYZE TABLE f0, f1, f2, f3
+>>> 9c803d0b s1 ANALYZE TABLE f3
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
   test.f3 | analyze | status | OK
-  rows 4
+  rows 1
 >>> c42047ce s1 PREPARE p FROM 'UPDATE f3 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 6c794cac s1 BEGIN
@@ -1917,17 +1875,14 @@
   rows 1
 >>> b10ce4e2 s1 ROLLBACK
   ok 0
->>> 92c895d7 s1 ANALYZE TABLE f0, f1, f2, f3
+>>> 9b803b78 s1 ANALYZE TABLE f3
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
   test.f3 | analyze | status | OK
-  rows 4
+  rows 1
 >>> c5204961 s1 PREPARE p FROM 'UPDATE f3 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 6a794986 s1 BEGIN
@@ -1978,17 +1933,14 @@
   rows 1
 >>> af0ce1bc s1 ROLLBACK
   ok 0
->>> 93c8976a s1 ANALYZE TABLE f0, f1, f2, f3
+>>> 9e804031 s1 ANALYZE TABLE f3
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
   test.f3 | analyze | status | OK
-  rows 4
+  rows 1
 >>> c22044a8 s1 PREPARE p FROM 'UPDATE f3 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 68794660 s1 BEGIN
@@ -2040,17 +1992,14 @@
   rows 1
 >>> b50ceb2e s1 ROLLBACK
   ok 0
->>> 94c898fd s1 ANALYZE TABLE f0, f1, f2, f3
+>>> 9d803e9e s1 ANALYZE TABLE f3
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
   test.f3 | analyze | status | OK
-  rows 4
+  rows 1
 >>> c320463b s1 PREPARE p FROM 'UPDATE f3 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 76795c6a s1 BEGIN
@@ -2083,17 +2032,14 @@
   rows 1
 >>> b30f269f s1 ROLLBACK
   ok 0
->>> 85c88160 s1 ANALYZE TABLE f0, f1, f2, f3
+>>> 988036bf s1 ANALYZE TABLE f3
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
   test.f3 | analyze | status | OK
-  rows 4
+  rows 1
 >>> c0204182 s1 PREPARE p FROM 'UPDATE f3 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 6a770aef s1 BEGIN
@@ -2240,18 +2186,14 @@
   rows 1
 >>> b50f29c5 s1 ROLLBACK
   ok 0
->>> 9494a496 s1 ANALYZE TABLE f0, f1, f2, f3, f4
+>>> c3cbf716 s1 ANALYZE TABLE f4
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
   test.f4 | analyze | status | OK
-  rows 5
+  rows 1
 >>> 318a40f7 s1 PREPARE p FROM 'UPDATE f4 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 6c770e15 s1 BEGIN
@@ -2287,18 +2229,14 @@
   rows 1
 >>> af0f2053 s1 ROLLBACK
   ok 0
->>> 9594a629 s1 ANALYZE TABLE f0, f1, f2, f3, f4
+>>> c4cbf8a9 s1 ANALYZE TABLE f4
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
   test.f4 | analyze | status | OK
-  rows 5
+  rows 1
 >>> 308a3f64 s1 PREPARE p FROM 'UPDATE f4 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 667704a3 s1 BEGIN
@@ -2331,18 +2269,14 @@
   rows 1
 >>> b10f2379 s1 ROLLBACK
   ok 0
->>> 9294a170 s1 ANALYZE TABLE f0, f1, f2, f3, f4
+>>> c1cbf3f0 s1 ANALYZE TABLE f4
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
   test.f4 | analyze | status | OK
-  rows 5
+  rows 1
 >>> 338a441d s1 PREPARE p FROM 'UPDATE f4 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 687707c9 s1 BEGIN
@@ -2376,18 +2310,14 @@
   rows 1
 >>> bb0f3337 s1 ROLLBACK
   ok 0
->>> 9394a303 s1 ANALYZE TABLE f0, f1, f2, f3, f4
+>>> c2cbf583 s1 ANALYZE TABLE f4
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
   test.f4 | analyze | status | OK
-  rows 5
+  rows 1
 >>> 328a428a s1 PREPARE p FROM 'UPDATE f4 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 72771787 s1 BEGIN
@@ -2423,18 +2353,14 @@
   rows 1
 >>> 39123828 s1 ROLLBACK
   ok 0
->>> 9894aae2 s1 ANALYZE TABLE f0, f1, f2, f3, f4
+>>> c7cbfd62 s1 ANALYZE TABLE f4
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
   test.f4 | analyze | status | OK
-  rows 5
+  rows 1
 >>> 2d8a3aab s1 PREPARE p FROM 'UPDATE f4 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> f26087b8 s1 BEGIN
@@ -2472,18 +2398,14 @@
   rows 1
 >>> 3b123b4e s1 ROLLBACK
   ok 0
->>> 9994ac75 s1 ANALYZE TABLE f0, f1, f2, f3, f4
+>>> c8cbfef5 s1 ANALYZE TABLE f4
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
   test.f4 | analyze | status | OK
-  rows 5
+  rows 1
 >>> 2c8a3918 s1 PREPARE p FROM 'UPDATE f4 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> f4608ade s1 BEGIN
@@ -2516,18 +2438,14 @@
   rows 1
 >>> 3d123e74 s1 ROLLBACK
   ok 0
->>> 9694a7bc s1 ANALYZE TABLE f0, f1, f2, f3, f4
+>>> c5cbfa3c s1 ANALYZE TABLE f4
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
   test.f4 | analyze | status | OK
-  rows 5
+  rows 1
 >>> 2f8a3dd1 s1 PREPARE p FROM 'UPDATE f4 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> f6608e04 s1 BEGIN
@@ -2560,18 +2478,14 @@
   rows 1
 >>> 3f12419a s1 ROLLBACK
   ok 0
->>> 9794a94f s1 ANALYZE TABLE f0, f1, f2, f3, f4
+>>> c6cbfbcf s1 ANALYZE TABLE f4
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
   test.f4 | analyze | status | OK
-  rows 5
+  rows 1
 >>> 2e8a3c3e s1 PREPARE p FROM 'UPDATE f4 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> f860912a s1 BEGIN
@@ -2604,18 +2518,14 @@
   rows 1
 >>> 31122b90 s1 ROLLBACK
   ok 0
->>> 9c94b12e s1 ANALYZE TABLE f0, f1, f2, f3, f4
+>>> cbcc03ae s1 ANALYZE TABLE f4
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
   test.f4 | analyze | status | OK
-  rows 5
+  rows 1
 >>> 298a345f s1 PREPARE p FROM 'UPDATE f4 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> ea607b20 s1 BEGIN
@@ -2763,19 +2673,14 @@
   rows 1
 >>> 3f148031 s1 ROLLBACK
   ok 0
->>> f2394bab s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5
+>>> c351a961 s1 ANALYZE TABLE f5
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
   test.f5 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 49cdc3d4 s1 PREPARE p FROM 'UPDATE f5 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> ee5e42d5 s1 BEGIN
@@ -2811,19 +2716,14 @@
   rows 1
 >>> 3d147d0b s1 ROLLBACK
   ok 0
->>> f1394a18 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5
+>>> c251a7ce s1 ANALYZE TABLE f5
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
   test.f5 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 4acdc567 s1 PREPARE p FROM 'UPDATE f5 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> ec5e3faf s1 BEGIN
@@ -2856,19 +2756,14 @@
   rows 1
 >>> 4314867d s1 ROLLBACK
   ok 0
->>> f4394ed1 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5
+>>> c151a63b s1 ANALYZE TABLE f5
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
   test.f5 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 4bcdc6fa s1 PREPARE p FROM 'UPDATE f5 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> ea5e3c89 s1 BEGIN
@@ -2902,19 +2797,14 @@
   rows 1
 >>> 41148357 s1 ROLLBACK
   ok 0
->>> f3394d3e s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5
+>>> c051a4a8 s1 ANALYZE TABLE f5
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
   test.f5 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 4ccdc88d s1 PREPARE p FROM 'UPDATE f5 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> e85e3963 s1 BEGIN
@@ -2950,19 +2840,14 @@
   rows 1
 >>> 37147399 s1 ROLLBACK
   ok 0
->>> f63951f7 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5
+>>> c751afad s1 ANALYZE TABLE f5
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
   test.f5 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 45cdbd88 s1 PREPARE p FROM 'UPDATE f5 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> f65e4f6d s1 BEGIN
@@ -3000,19 +2885,14 @@
   rows 1
 >>> 775fcb7b s1 ROLLBACK
   ok 0
->>> f5395064 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5
+>>> c651ae1a s1 ANALYZE TABLE f5
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
   test.f5 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 46cdbf1b s1 PREPARE p FROM 'UPDATE f5 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1546f081 s1 BEGIN
@@ -3045,19 +2925,14 @@
   rows 1
 >>> 795fcea1 s1 ROLLBACK
   ok 0
->>> f839551d s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5
+>>> c551ac87 s1 ANALYZE TABLE f5
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
   test.f5 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 47cdc0ae s1 PREPARE p FROM 'UPDATE f5 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1346ed5b s1 BEGIN
@@ -3090,19 +2965,14 @@
   rows 1
 >>> 7b5fd1c7 s1 ROLLBACK
   ok 0
->>> f739538a s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5
+>>> c451aaf4 s1 ANALYZE TABLE f5
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
   test.f5 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 48cdc241 s1 PREPARE p FROM 'UPDATE f5 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1946f6cd s1 BEGIN
@@ -3135,19 +3005,14 @@
   rows 1
 >>> 7d5fd4ed s1 ROLLBACK
   ok 0
->>> ea393f13 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5
+>>> bb519cc9 s1 ANALYZE TABLE f5
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
   test.f5 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 41cdb73c s1 PREPARE p FROM 'UPDATE f5 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1746f3a7 s1 BEGIN
@@ -3290,20 +3155,14 @@
   rows 1
 >>> 6f5fbee3 s1 ROLLBACK
   ok 0
->>> 1b885067 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6
+>>> e69d5d20 s1 ANALYZE TABLE f6
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
   test.f6 | analyze | status | OK
-  rows 7
+  rows 1
 >>> 832f2cc1 s1 PREPARE p FROM 'UPDATE f6 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 0d46e3e9 s1 BEGIN
@@ -3336,20 +3195,14 @@
   rows 1
 >>> f15cb9f2 s1 ROLLBACK
   ok 0
->>> 1a884ed4 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6
+>>> e79d5eb3 s1 ANALYZE TABLE f6
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
   test.f6 | analyze | status | OK
-  rows 7
+  rows 1
 >>> 822f2b2e s1 PREPARE p FROM 'UPDATE f6 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 19493564 s1 BEGIN
@@ -3382,20 +3235,14 @@
   rows 1
 >>> ef5cb6cc s1 ROLLBACK
   ok 0
->>> 1d88538d s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6
+>>> e89d6046 s1 ANALYZE TABLE f6
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
   test.f6 | analyze | status | OK
-  rows 7
+  rows 1
 >>> 812f299b s1 PREPARE p FROM 'UPDATE f6 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1b49388a s1 BEGIN
@@ -3428,20 +3275,14 @@
   rows 1
 >>> ed5cb3a6 s1 ROLLBACK
   ok 0
->>> 1c8851fa s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6
+>>> e99d61d9 s1 ANALYZE TABLE f6
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
   test.f6 | analyze | status | OK
-  rows 7
+  rows 1
 >>> 802f2808 s1 PREPARE p FROM 'UPDATE f6 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 15492f18 s1 BEGIN
@@ -3474,20 +3315,14 @@
   rows 1
 >>> eb5cb080 s1 ROLLBACK
   ok 0
->>> 17884a1b s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6
+>>> ea9d636c s1 ANALYZE TABLE f6
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
   test.f6 | analyze | status | OK
-  rows 7
+  rows 1
 >>> 872f330d s1 PREPARE p FROM 'UPDATE f6 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1749323e s1 BEGIN
@@ -3533,20 +3368,14 @@
   rows 1
 >>> f95cc68a s1 ROLLBACK
   ok 0
->>> 16884888 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6
+>>> eb9d64ff s1 ANALYZE TABLE f6
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
   test.f6 | analyze | status | OK
-  rows 7
+  rows 1
 >>> 862f317a s1 PREPARE p FROM 'UPDATE f6 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 114928cc s1 BEGIN
@@ -3593,20 +3422,14 @@
   rows 1
 >>> eb5a71e9 s1 ROLLBACK
   ok 0
->>> 19884d41 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6
+>>> ec9d6692 s1 ANALYZE TABLE f6
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
   test.f6 | analyze | status | OK
-  rows 7
+  rows 1
 >>> 852f2fe7 s1 PREPARE p FROM 'UPDATE f6 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 0942606f s1 BEGIN
@@ -3652,20 +3475,14 @@
   rows 1
 >>> e95a6ec3 s1 ROLLBACK
   ok 0
->>> 18884bae s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6
+>>> ed9d6825 s1 ANALYZE TABLE f6
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
   test.f6 | analyze | status | OK
-  rows 7
+  rows 1
 >>> 842f2e54 s1 PREPARE p FROM 'UPDATE f6 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 0b426395 s1 BEGIN
@@ -3698,20 +3515,14 @@
   rows 1
 >>> ef5a7835 s1 ROLLBACK
   ok 0
->>> 138843cf s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6
+>>> ee9d69b8 s1 ANALYZE TABLE f6
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
   test.f6 | analyze | status | OK
-  rows 7
+  rows 1
 >>> 7b2f2029 s1 PREPARE p FROM 'UPDATE f6 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 05425a23 s1 BEGIN
@@ -3852,21 +3663,14 @@
   rows 1
 >>> ed5a750f s1 ROLLBACK
   ok 0
->>> 239df550 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7
+>>> 64e5116b s1 ANALYZE TABLE f7
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
   test.f7 | analyze | status | OK
-  rows 8
+  rows 1
 >>> f8aaaace s1 PREPARE p FROM 'UPDATE f7 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 07425d49 s1 BEGIN
@@ -3900,21 +3704,14 @@
   rows 1
 >>> f35a7e81 s1 ROLLBACK
   ok 0
->>> 249df6e3 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7
+>>> 63e50fd8 s1 ANALYZE TABLE f7
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
   test.f7 | analyze | status | OK
-  rows 8
+  rows 1
 >>> f9aaac61 s1 PREPARE p FROM 'UPDATE f7 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 11426d07 s1 BEGIN
@@ -3947,21 +3744,14 @@
   rows 1
 >>> e55829e0 s1 ROLLBACK
   ok 0
->>> 259df876 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7
+>>> 66e51491 s1 ANALYZE TABLE f7
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
   test.f7 | analyze | status | OK
-  rows 8
+  rows 1
 >>> f6aaa7a8 s1 PREPARE p FROM 'UPDATE f7 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 0d44a552 s1 BEGIN
@@ -3994,21 +3784,14 @@
   rows 1
 >>> e7582d06 s1 ROLLBACK
   ok 0
->>> 269dfa09 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7
+>>> 65e512fe s1 ANALYZE TABLE f7
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
   test.f7 | analyze | status | OK
-  rows 8
+  rows 1
 >>> f7aaa93b s1 PREPARE p FROM 'UPDATE f7 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 0b44a22c s1 BEGIN
@@ -4042,21 +3825,14 @@
   rows 1
 >>> e958302c s1 ROLLBACK
   ok 0
->>> 279dfb9c s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7
+>>> 68e517b7 s1 ANALYZE TABLE f7
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
   test.f7 | analyze | status | OK
-  rows 8
+  rows 1
 >>> fcaab11a s1 PREPARE p FROM 'UPDATE f7 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 09449f06 s1 BEGIN
@@ -4089,21 +3865,14 @@
   rows 1
 >>> eb583352 s1 ROLLBACK
   ok 0
->>> 289dfd2f s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7
+>>> 67e51624 s1 ANALYZE TABLE f7
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
   test.f7 | analyze | status | OK
-  rows 8
+  rows 1
 >>> fdaab2ad s1 PREPARE p FROM 'UPDATE f7 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 07449be0 s1 BEGIN
@@ -4136,21 +3905,14 @@
   rows 1
 >>> ed583678 s1 ROLLBACK
   ok 0
->>> 299dfec2 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7
+>>> 6ae51add s1 ANALYZE TABLE f7
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
   test.f7 | analyze | status | OK
-  rows 8
+  rows 1
 >>> faaaadf4 s1 PREPARE p FROM 'UPDATE f7 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1544b1ea s1 BEGIN
@@ -4183,21 +3945,14 @@
   rows 1
 >>> ef6982bf s1 ROLLBACK
   ok 0
->>> 2a9e0055 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7
+>>> 69e5194a s1 ANALYZE TABLE f7
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
   test.f7 | analyze | status | OK
-  rows 8
+  rows 1
 >>> fbaaaf87 s1 PREPARE p FROM 'UPDATE f7 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 9d3d393d s1 BEGIN
@@ -4230,21 +3985,14 @@
   rows 1
 >>> f16985e5 s1 ROLLBACK
   ok 0
->>> 2b9e01e8 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7
+>>> 5ce504d3 s1 ANALYZE TABLE f7
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
   test.f7 | analyze | status | OK
-  rows 8
+  rows 1
 >>> f0aa9e36 s1 PREPARE p FROM 'UPDATE f7 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 9b3d3617 s1 BEGIN
@@ -4379,22 +4127,14 @@
   rows 1
 >>> eb697c73 s1 ROLLBACK
   ok 0
->>> 080168b2 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8
+>>> 773b5d9a s1 ANALYZE TABLE f8
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
   test.f8 | analyze | status | OK
-  rows 9
+  rows 1
 >>> 556a230b s1 PREPARE p FROM 'UPDATE f8 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 993d32f1 s1 BEGIN
@@ -4428,22 +4168,14 @@
   rows 1
 >>> ed697f99 s1 ROLLBACK
   ok 0
->>> 09016a45 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8
+>>> 783b5f2d s1 ANALYZE TABLE f8
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
   test.f8 | analyze | status | OK
-  rows 9
+  rows 1
 >>> 546a2178 s1 PREPARE p FROM 'UPDATE f8 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 973d2fcb s1 BEGIN
@@ -4478,22 +4210,14 @@
   rows 1
 >>> f7698f57 s1 ROLLBACK
   ok 0
->>> 0601658c s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8
+>>> 753b5a74 s1 ANALYZE TABLE f8
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
   test.f8 | analyze | status | OK
-  rows 9
+  rows 1
 >>> 576a2631 s1 PREPARE p FROM 'UPDATE f8 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 953d2ca5 s1 BEGIN
@@ -4528,22 +4252,14 @@
   rows 1
 >>> e9673ab6 s1 ROLLBACK
   ok 0
->>> 0701671f s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8
+>>> 763b5c07 s1 ANALYZE TABLE f8
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
   test.f8 | analyze | status | OK
-  rows 9
+  rows 1
 >>> 566a249e s1 PREPARE p FROM 'UPDATE f8 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 813f4bc0 s1 BEGIN
@@ -4577,22 +4293,14 @@
   rows 1
 >>> e7673790 s1 ROLLBACK
   ok 0
->>> 04016266 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8
+>>> 733b574e s1 ANALYZE TABLE f8
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
   test.f8 | analyze | status | OK
-  rows 9
+  rows 1
 >>> 596a2957 s1 PREPARE p FROM 'UPDATE f8 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 833f4ee6 s1 BEGIN
@@ -4627,22 +4335,14 @@
   rows 1
 >>> ed674102 s1 ROLLBACK
   ok 0
->>> 050163f9 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8
+>>> 743b58e1 s1 ANALYZE TABLE f8
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
   test.f8 | analyze | status | OK
-  rows 9
+  rows 1
 >>> 586a27c4 s1 PREPARE p FROM 'UPDATE f8 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 853f520c s1 BEGIN
@@ -4677,22 +4377,14 @@
   rows 1
 >>> eb673ddc s1 ROLLBACK
   ok 0
->>> 02015f40 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8
+>>> 713b5428 s1 ANALYZE TABLE f8
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
   test.f8 | analyze | status | OK
-  rows 9
+  rows 1
 >>> 5b6a2c7d s1 PREPARE p FROM 'UPDATE f8 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 873f5532 s1 BEGIN
@@ -4727,22 +4419,14 @@
   rows 1
 >>> f167474e s1 ROLLBACK
   ok 0
->>> 030160d3 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8
+>>> 723b55bb s1 ANALYZE TABLE f8
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
   test.f8 | analyze | status | OK
-  rows 9
+  rows 1
 >>> 5a6a2aea s1 PREPARE p FROM 'UPDATE f8 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 893f5858 s1 BEGIN
@@ -4775,22 +4459,14 @@
   rows 1
 >>> 83645b8d s1 ROLLBACK
   ok 0
->>> 1001754a s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8
+>>> 6f3b5102 s1 ANALYZE TABLE f8
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
   test.f8 | analyze | status | OK
-  rows 9
+  rows 1
 >>> 4d6a1673 s1 PREPARE p FROM 'UPDATE f8 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1137dfab s1 BEGIN
@@ -4925,23 +4601,14 @@
   rows 1
 >>> 81645867 s1 ROLLBACK
   ok 0
->>> 040f0dfb s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9
+>>> d582df85 s1 ANALYZE TABLE f9
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
   test.f9 | analyze | status | OK
-  rows 10
+  rows 1
 >>> b98e2558 s1 PREPARE p FROM 'UPDATE f9 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1337e2d1 s1 BEGIN
@@ -4975,23 +4642,14 @@
   rows 1
 >>> 7f645541 s1 ROLLBACK
   ok 0
->>> 030f0c68 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9
+>>> d482ddf2 s1 ANALYZE TABLE f9
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
   test.f9 | analyze | status | OK
-  rows 10
+  rows 1
 >>> ba8e26eb s1 PREPARE p FROM 'UPDATE f9 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1537e5f7 s1 BEGIN
@@ -5026,23 +4684,14 @@
   rows 1
 >>> 7d64521b s1 ROLLBACK
   ok 0
->>> 060f1121 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9
+>>> d382dc5f s1 ANALYZE TABLE f9
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
   test.f9 | analyze | status | OK
-  rows 10
+  rows 1
 >>> bb8e287e s1 PREPARE p FROM 'UPDATE f9 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1737e91d s1 BEGIN
@@ -5077,23 +4726,14 @@
   rows 1
 >>> 7b644ef5 s1 ROLLBACK
   ok 0
->>> 050f0f8e s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9
+>>> d282dacc s1 ANALYZE TABLE f9
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
   test.f9 | analyze | status | OK
-  rows 10
+  rows 1
 >>> bc8e2a11 s1 PREPARE p FROM 'UPDATE f9 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 0937d313 s1 BEGIN
@@ -5127,23 +4767,14 @@
   rows 1
 >>> 7d621384 s1 ROLLBACK
   ok 0
->>> 080f1447 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9
+>>> d182d939 s1 ANALYZE TABLE f9
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
   test.f9 | analyze | status | OK
-  rows 10
+  rows 1
 >>> bd8e2ba4 s1 PREPARE p FROM 'UPDATE f9 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 953aee0e s1 BEGIN
@@ -5178,23 +4809,14 @@
   rows 1
 >>> 7f6216aa s1 ROLLBACK
   ok 0
->>> 070f12b4 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9
+>>> d082d7a6 s1 ANALYZE TABLE f9
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
   test.f9 | analyze | status | OK
-  rows 10
+  rows 1
 >>> be8e2d37 s1 PREPARE p FROM 'UPDATE f9 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 933aeae8 s1 BEGIN
@@ -5229,23 +4851,14 @@
   rows 1
 >>> 79620d38 s1 ROLLBACK
   ok 0
->>> 0a0f176d s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9
+>>> cf82d613 s1 ANALYZE TABLE f9
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
   test.f9 | analyze | status | OK
-  rows 10
+  rows 1
 >>> bf8e2eca s1 PREPARE p FROM 'UPDATE f9 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 993af45a s1 BEGIN
@@ -5280,23 +4893,14 @@
   rows 1
 >>> 7b62105e s1 ROLLBACK
   ok 0
->>> 090f15da s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9
+>>> ce82d480 s1 ANALYZE TABLE f9
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
   test.f9 | analyze | status | OK
-  rows 10
+  rows 1
 >>> c08e305d s1 PREPARE p FROM 'UPDATE f9 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 973af134 s1 BEGIN
@@ -5329,23 +4933,14 @@
   rows 1
 >>> 756206ec s1 ROLLBACK
   ok 0
->>> fc0f0163 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9
+>>> dd82ec1d s1 ANALYZE TABLE f9
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
   test.f9 | analyze | status | OK
-  rows 10
+  rows 1
 >>> b18e18c0 s1 PREPARE p FROM 'UPDATE f9 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 8d3ae176 s1 BEGIN
@@ -5480,24 +5075,14 @@
   rows 1
 >>> 67733a03 s1 ROLLBACK
   ok 0
->>> b4204b92 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10
+>>> 7c0d7607 s1 ANALYZE TABLE f10
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
   test.f10 | analyze | status | OK
-  rows 11
+  rows 1
 >>> 46b0ba94 s1 PREPARE p FROM 'UPDATE f10 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 05334f99 s1 BEGIN
@@ -5531,24 +5116,14 @@
   rows 1
 >>> 69733d29 s1 ROLLBACK
   ok 0
->>> b5204d25 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10
+>>> 7b0d7474 s1 ANALYZE TABLE f10
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
   test.f10 | analyze | status | OK
-  rows 11
+  rows 1
 >>> 47b0bc27 s1 PREPARE p FROM 'UPDATE f10 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 03334c73 s1 BEGIN
@@ -5583,24 +5158,14 @@
   rows 1
 >>> 6b73404f s1 ROLLBACK
   ok 0
->>> b220486c s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10
+>>> 7e0d792d s1 ANALYZE TABLE f10
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
   test.f10 | analyze | status | OK
-  rows 11
+  rows 1
 >>> 48b0bdba s1 PREPARE p FROM 'UPDATE f10 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 093355e5 s1 BEGIN
@@ -5635,24 +5200,14 @@
   rows 1
 >>> 6d734375 s1 ROLLBACK
   ok 0
->>> b32049ff s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10
+>>> 7d0d779a s1 ANALYZE TABLE f10
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
   test.f10 | analyze | status | OK
-  rows 11
+  rows 1
 >>> 49b0bf4d s1 PREPARE p FROM 'UPDATE f10 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 073352bf s1 BEGIN
@@ -5686,24 +5241,14 @@
   rows 1
 >>> 6f73469b s1 ROLLBACK
   ok 0
->>> b0204546 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10
+>>> 780d6fbb s1 ANALYZE TABLE f10
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
   test.f10 | analyze | status | OK
-  rows 11
+  rows 1
 >>> 42b0b448 s1 PREPARE p FROM 'UPDATE f10 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 0d335c31 s1 BEGIN
@@ -5738,24 +5283,14 @@
   rows 1
 >>> 8171245a s1 ROLLBACK
   ok 0
->>> b12046d9 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10
+>>> 770d6e28 s1 ANALYZE TABLE f10
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
   test.f10 | analyze | status | OK
-  rows 11
+  rows 1
 >>> 43b0b5db s1 PREPARE p FROM 'UPDATE f10 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 0935947c s1 BEGIN
@@ -5790,24 +5325,14 @@
   rows 1
 >>> 7f712134 s1 ROLLBACK
   ok 0
->>> ae204220 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10
+>>> 7a0d72e1 s1 ANALYZE TABLE f10
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
   test.f10 | analyze | status | OK
-  rows 11
+  rows 1
 >>> 44b0b76e s1 PREPARE p FROM 'UPDATE f10 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 0b3597a2 s1 BEGIN
@@ -5842,24 +5367,14 @@
   rows 1
 >>> 7d711e0e s1 ROLLBACK
   ok 0
->>> af2043b3 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10
+>>> 790d714e s1 ANALYZE TABLE f10
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
   test.f10 | analyze | status | OK
-  rows 11
+  rows 1
 >>> 45b0b901 s1 PREPARE p FROM 'UPDATE f10 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 05358e30 s1 BEGIN
@@ -5892,24 +5407,14 @@
   rows 1
 >>> 7b711ae8 s1 ROLLBACK
   ok 0
->>> bc20582a s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10
+>>> 740d696f s1 ANALYZE TABLE f10
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
   test.f10 | analyze | status | OK
-  rows 11
+  rows 1
 >>> 3eb0adfc s1 PREPARE p FROM 'UPDATE f10 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 07359156 s1 BEGIN
@@ -6058,25 +5563,14 @@
   rows 1
 >>> 797117c2 s1 ROLLBACK
   ok 0
->>> eea2a26e s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11
+>>> fd265dfc s1 ANALYZE TABLE f11
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
   test.f11 | analyze | status | OK
-  rows 12
+  rows 1
 >>> 46034bb7 s1 PREPARE p FROM 'UPDATE f11 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1135a114 s1 BEGIN
@@ -6112,25 +5606,14 @@
   rows 1
 >>> d5f6ff46 s1 ROLLBACK
   ok 0
->>> efa2a401 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11
+>>> fe265f8f s1 ANALYZE TABLE f11
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
   test.f11 | analyze | status | OK
-  rows 12
+  rows 1
 >>> 45034a24 s1 PREPARE p FROM 'UPDATE f11 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 94af8730 s1 BEGIN
@@ -6166,25 +5649,14 @@
   rows 1
 >>> d3f6fc20 s1 ROLLBACK
   ok 0
->>> eca29f48 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11
+>>> ff266122 s1 ANALYZE TABLE f11
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
   test.f11 | analyze | status | OK
-  rows 12
+  rows 1
 >>> 48034edd s1 PREPARE p FROM 'UPDATE f11 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 96af8a56 s1 BEGIN
@@ -6221,25 +5693,14 @@
   rows 1
 >>> d9f70592 s1 ROLLBACK
   ok 0
->>> eda2a0db s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11
+>>> 002662b5 s1 ANALYZE TABLE f11
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
   test.f11 | analyze | status | OK
-  rows 12
+  rows 1
 >>> 47034d4a s1 PREPARE p FROM 'UPDATE f11 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 98af8d7c s1 BEGIN
@@ -6275,25 +5736,14 @@
   rows 1
 >>> d7f7026c s1 ROLLBACK
   ok 0
->>> f2a2a8ba s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11
+>>> f92657b0 s1 ANALYZE TABLE f11
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
   test.f11 | analyze | status | OK
-  rows 12
+  rows 1
 >>> 4203456b s1 PREPARE p FROM 'UPDATE f11 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 9aaf90a2 s1 BEGIN
@@ -6339,25 +5789,14 @@
   rows 1
 >>> ddf70bde s1 ROLLBACK
   ok 0
->>> f3a2aa4d s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11
+>>> fa265943 s1 ANALYZE TABLE f11
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
   test.f11 | analyze | status | OK
-  rows 12
+  rows 1
 >>> 410343d8 s1 PREPARE p FROM 'UPDATE f11 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 9caf93c8 s1 BEGIN
@@ -6403,25 +5842,14 @@
   rows 1
 >>> dbf9474f s1 ROLLBACK
   ok 0
->>> f0a2a594 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11
+>>> fb265ad6 s1 ANALYZE TABLE f11
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
   test.f11 | analyze | status | OK
-  rows 12
+  rows 1
 >>> 44034891 s1 PREPARE p FROM 'UPDATE f11 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> b0ad74ad s1 BEGIN
@@ -6467,25 +5895,14 @@
   rows 1
 >>> ddf94a75 s1 ROLLBACK
   ok 0
->>> f1a2a727 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11
+>>> fc265c69 s1 ANALYZE TABLE f11
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
   test.f11 | analyze | status | OK
-  rows 12
+  rows 1
 >>> 430346fe s1 PREPARE p FROM 'UPDATE f11 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> aead7187 s1 BEGIN
@@ -6518,25 +5935,14 @@
   rows 1
 >>> d7f94103 s1 ROLLBACK
   ok 0
->>> e6a295d6 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11
+>>> 05266a94 s1 ANALYZE TABLE f11
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
   test.f11 | analyze | status | OK
-  rows 12
+  rows 1
 >>> 3e033f1f s1 PREPARE p FROM 'UPDATE f11 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> acad6e61 s1 BEGIN
@@ -6684,26 +6090,14 @@
   rows 1
 >>> d9f94429 s1 ROLLBACK
   ok 0
->>> 0616d407 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12
+>>> d9daaa3d s1 ANALYZE TABLE f12
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
   test.f12 | analyze | status | OK
-  rows 13
+  rows 1
 >>> c523e78e s1 PREPARE p FROM 'UPDATE f12 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> aaad6b3b s1 BEGIN
@@ -6739,26 +6133,14 @@
   rows 1
 >>> e3f953e7 s1 ROLLBACK
   ok 0
->>> 0516d274 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12
+>>> d8daa8aa s1 ANALYZE TABLE f12
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
   test.f12 | analyze | status | OK
-  rows 13
+  rows 1
 >>> c623e921 s1 PREPARE p FROM 'UPDATE f12 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> a8ad6815 s1 BEGIN
@@ -6794,26 +6176,14 @@
   rows 1
 >>> 69f1d814 s1 ROLLBACK
   ok 0
->>> 0816d72d s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12
+>>> d7daa717 s1 ANALYZE TABLE f12
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
   test.f12 | analyze | status | OK
-  rows 13
+  rows 1
 >>> c323e468 s1 PREPARE p FROM 'UPDATE f12 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 28aa5ffe s1 BEGIN
@@ -6850,26 +6220,14 @@
   rows 1
 >>> 6bf1db3a s1 ROLLBACK
   ok 0
->>> 0716d59a s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12
+>>> d6daa584 s1 ANALYZE TABLE f12
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
   test.f12 | analyze | status | OK
-  rows 13
+  rows 1
 >>> c423e5fb s1 PREPARE p FROM 'UPDATE f12 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 26aa5cd8 s1 BEGIN
@@ -6905,26 +6263,14 @@
   rows 1
 >>> 65f1d1c8 s1 ROLLBACK
   ok 0
->>> 0216cdbb s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12
+>>> d5daa3f1 s1 ANALYZE TABLE f12
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
   test.f12 | analyze | status | OK
-  rows 13
+  rows 1
 >>> c923edda s1 PREPARE p FROM 'UPDATE f12 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 2caa664a s1 BEGIN
@@ -6959,26 +6305,14 @@
   rows 1
 >>> 67f1d4ee s1 ROLLBACK
   ok 0
->>> 0116cc28 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12
+>>> d4daa25e s1 ANALYZE TABLE f12
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
   test.f12 | analyze | status | OK
-  rows 13
+  rows 1
 >>> ca23ef6d s1 PREPARE p FROM 'UPDATE f12 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 2aaa6324 s1 BEGIN
@@ -7012,26 +6346,14 @@
   rows 1
 >>> 61f1cb7c s1 ROLLBACK
   ok 0
->>> 0416d0e1 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12
+>>> d3daa0cb s1 ANALYZE TABLE f12
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
   test.f12 | analyze | status | OK
-  rows 13
+  rows 1
 >>> c723eab4 s1 PREPARE p FROM 'UPDATE f12 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 20aa5366 s1 BEGIN
@@ -7066,26 +6388,14 @@
   rows 1
 >>> 6ff4201d s1 ROLLBACK
   ok 0
->>> 0316cf4e s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12
+>>> d2da9f38 s1 ANALYZE TABLE f12
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
   test.f12 | analyze | status | OK
-  rows 13
+  rows 1
 >>> c823ec47 s1 PREPARE p FROM 'UPDATE f12 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 24a81b1b s1 BEGIN
@@ -7118,26 +6428,14 @@
   rows 1
 >>> 6df41cf7 s1 ROLLBACK
   ok 0
->>> fe16c76f s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12
+>>> d1da9da5 s1 ANALYZE TABLE f12
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
   test.f12 | analyze | status | OK
-  rows 13
+  rows 1
 >>> bd23daf6 s1 PREPARE p FROM 'UPDATE f12 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 26a81e41 s1 BEGIN
@@ -7287,27 +6585,14 @@
   rows 1
 >>> 6bf419d1 s1 ROLLBACK
   ok 0
->>> d3cb55bb s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13
+>>> db922c72 s1 ANALYZE TABLE f13
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
   test.f13 | analyze | status | OK
-  rows 14
+  rows 1
 >>> 5e58e481 s1 PREPARE p FROM 'UPDATE f13 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 28a82167 s1 BEGIN
@@ -7343,27 +6628,14 @@
   rows 1
 >>> 69f416ab s1 ROLLBACK
   ok 0
->>> d2cb5428 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13
+>>> dc922e05 s1 ANALYZE TABLE f13
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
   test.f13 | analyze | status | OK
-  rows 14
+  rows 1
 >>> 5d58e2ee s1 PREPARE p FROM 'UPDATE f13 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 2aa8248d s1 BEGIN
@@ -7399,27 +6671,14 @@
   rows 1
 >>> 67f41385 s1 ROLLBACK
   ok 0
->>> d5cb58e1 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13
+>>> d992294c s1 ANALYZE TABLE f13
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
   test.f13 | analyze | status | OK
-  rows 14
+  rows 1
 >>> 5c58e15b s1 PREPARE p FROM 'UPDATE f13 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1ca80e83 s1 BEGIN
@@ -7456,27 +6715,14 @@
   rows 1
 >>> 5ded4802 s1 ROLLBACK
   ok 0
->>> d4cb574e s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13
+>>> da922adf s1 ANALYZE TABLE f13
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
   test.f13 | analyze | status | OK
-  rows 14
+  rows 1
 >>> 5b58dfc8 s1 PREPARE p FROM 'UPDATE f13 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 2cb970d4 s1 BEGIN
@@ -7512,27 +6758,14 @@
   rows 1
 >>> 5bed44dc s1 ROLLBACK
   ok 0
->>> d7cb5c07 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13
+>>> d7922626 s1 ANALYZE TABLE f13
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
   test.f13 | analyze | status | OK
-  rows 14
+  rows 1
 >>> 6258eacd s1 PREPARE p FROM 'UPDATE f13 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 2eb973fa s1 BEGIN
@@ -7567,27 +6800,14 @@
   rows 1
 >>> 59ed41b6 s1 ROLLBACK
   ok 0
->>> d6cb5a74 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13
+>>> d89227b9 s1 ANALYZE TABLE f13
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
   test.f13 | analyze | status | OK
-  rows 14
+  rows 1
 >>> 6158e93a s1 PREPARE p FROM 'UPDATE f13 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 28b96a88 s1 BEGIN
@@ -7621,27 +6841,14 @@
   rows 1
 >>> 57ed3e90 s1 ROLLBACK
   ok 0
->>> d9cb5f2d s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13
+>>> d5922300 s1 ANALYZE TABLE f13
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
   test.f13 | analyze | status | OK
-  rows 14
+  rows 1
 >>> 6058e7a7 s1 PREPARE p FROM 'UPDATE f13 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 2ab96dae s1 BEGIN
@@ -7676,27 +6883,14 @@
   rows 1
 >>> 65ed549a s1 ROLLBACK
   ok 0
->>> d8cb5d9a s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13
+>>> d6922493 s1 ANALYZE TABLE f13
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
   test.f13 | analyze | status | OK
-  rows 14
+  rows 1
 >>> 5f58e614 s1 PREPARE p FROM 'UPDATE f13 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 24b9643c s1 BEGIN
@@ -7729,27 +6923,14 @@
   rows 1
 >>> 63ef900b s1 ROLLBACK
   ok 0
->>> cbcb4923 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13
+>>> e392390a s1 ANALYZE TABLE f13
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
   test.f13 | analyze | status | OK
-  rows 14
+  rows 1
 >>> 5658d7e9 s1 PREPARE p FROM 'UPDATE f13 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 28b72bf1 s1 BEGIN
@@ -7904,28 +7085,14 @@
   rows 1
 >>> 65ef9331 s1 ROLLBACK
   ok 0
->>> 8eb9e266 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14
+>>> 4072441b s1 ANALYZE TABLE f14
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
   test.f14 | analyze | status | OK
-  rows 15
+  rows 1
 >>> 33c9b3f0 s1 PREPARE p FROM 'UPDATE f14 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 26b728cb s1 BEGIN
@@ -7963,28 +7130,14 @@
   rows 1
 >>> 67ef9657 s1 ROLLBACK
   ok 0
->>> 8fb9e3f9 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14
+>>> 3f724288 s1 ANALYZE TABLE f14
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
   test.f14 | analyze | status | OK
-  rows 15
+  rows 1
 >>> 34c9b583 s1 PREPARE p FROM 'UPDATE f14 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 2cb7323d s1 BEGIN
@@ -8020,28 +7173,14 @@
   rows 1
 >>> 69ef997d s1 ROLLBACK
   ok 0
->>> 8cb9df40 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14
+>>> 42724741 s1 ANALYZE TABLE f14
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
   test.f14 | analyze | status | OK
-  rows 15
+  rows 1
 >>> 35c9b716 s1 PREPARE p FROM 'UPDATE f14 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 2ab72f17 s1 BEGIN
@@ -8077,28 +7216,14 @@
   rows 1
 >>> 5bef8373 s1 ROLLBACK
   ok 0
->>> 8db9e0d3 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14
+>>> 417245ae s1 ANALYZE TABLE f14
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
   test.f14 | analyze | status | OK
-  rows 15
+  rows 1
 >>> 36c9b8a9 s1 PREPARE p FROM 'UPDATE f14 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 20b71f59 s1 BEGIN
@@ -8136,28 +7261,14 @@
   rows 1
 >>> d1e7ee70 s1 ROLLBACK
   ok 0
->>> 92b9e8b2 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14
+>>> 44724a67 s1 ANALYZE TABLE f14
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
   test.f14 | analyze | status | OK
-  rows 15
+  rows 1
 >>> 37c9ba3c s1 PREPARE p FROM 'UPDATE f14 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 20b4e0c2 s1 BEGIN
@@ -8191,28 +7302,14 @@
   rows 1
 >>> d3e7f196 s1 ROLLBACK
   ok 0
->>> 93b9ea45 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14
+>>> 437248d4 s1 ANALYZE TABLE f14
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
   test.f14 | analyze | status | OK
-  rows 15
+  rows 1
 >>> 38c9bbcf s1 PREPARE p FROM 'UPDATE f14 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1eb4dd9c s1 BEGIN
@@ -8245,28 +7342,14 @@
   rows 1
 >>> d5e7f4bc s1 ROLLBACK
   ok 0
->>> 90b9e58c s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14
+>>> 46724d8d s1 ANALYZE TABLE f14
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
   test.f14 | analyze | status | OK
-  rows 15
+  rows 1
 >>> 39c9bd62 s1 PREPARE p FROM 'UPDATE f14 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1cb4da76 s1 BEGIN
@@ -8300,28 +7383,14 @@
   rows 1
 >>> d7e7f7e2 s1 ROLLBACK
   ok 0
->>> 91b9e71f s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14
+>>> 45724bfa s1 ANALYZE TABLE f14
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
   test.f14 | analyze | status | OK
-  rows 15
+  rows 1
 >>> 3ac9bef5 s1 PREPARE p FROM 'UPDATE f14 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1ab4d750 s1 BEGIN
@@ -8354,28 +7423,14 @@
   rows 1
 >>> d9e7fb08 s1 ROLLBACK
   ok 0
->>> 96b9eefe s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14
+>>> 38723783 s1 ANALYZE TABLE f14
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
   test.f14 | analyze | status | OK
-  rows 15
+  rows 1
 >>> 3bc9c088 s1 PREPARE p FROM 'UPDATE f14 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 28b4ed5a s1 BEGIN
@@ -8552,29 +7607,14 @@
   rows 1
 >>> d7ea3679 s1 ROLLBACK
   ok 0
->>> 2fb5b1fe s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15
+>>> 418bf590 s1 ANALYZE TABLE f15
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
   test.f15 | analyze | status | OK
-  rows 16
+  rows 1
 >>> 843795a3 s1 PREPARE p FROM 'UPDATE f15 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 9cb1d25f s1 BEGIN
@@ -8623,29 +7663,14 @@
   rows 1
 >>> d5ea3353 s1 ROLLBACK
   ok 0
->>> 30b5b391 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15
+>>> 428bf723 s1 ANALYZE TABLE f15
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
   test.f15 | analyze | status | OK
-  rows 16
+  rows 1
 >>> 83379410 s1 PREPARE p FROM 'UPDATE f15 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 9eb1d585 s1 BEGIN
@@ -8678,29 +7703,14 @@
   rows 1
 >>> dbea3cc5 s1 ROLLBACK
   ok 0
->>> 2db5aed8 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15
+>>> 438bf8b6 s1 ANALYZE TABLE f15
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
   test.f15 | analyze | status | OK
-  rows 16
+  rows 1
 >>> 863798c9 s1 PREPARE p FROM 'UPDATE f15 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 98b1cc13 s1 BEGIN
@@ -8733,29 +7743,14 @@
   rows 1
 >>> d9ea399f s1 ROLLBACK
   ok 0
->>> 2eb5b06b s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15
+>>> 448bfa49 s1 ANALYZE TABLE f15
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
   test.f15 | analyze | status | OK
-  rows 16
+  rows 1
 >>> 85379736 s1 PREPARE p FROM 'UPDATE f15 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 9ab1cf39 s1 BEGIN
@@ -8804,29 +7799,14 @@
   rows 1
 >>> dfea4311 s1 ROLLBACK
   ok 0
->>> 33b5b84a s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15
+>>> 458bfbdc s1 ANALYZE TABLE f15
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
   test.f15 | analyze | status | OK
-  rows 16
+  rows 1
 >>> 88379bef s1 PREPARE p FROM 'UPDATE f15 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> a4b1def7 s1 BEGIN
@@ -8859,29 +7839,14 @@
   rows 1
 >>> e60aa02e s1 ROLLBACK
   ok 0
->>> 34b5b9dd s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15
+>>> 468bfd6f s1 ANALYZE TABLE f15
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
   test.f15 | analyze | status | OK
-  rows 16
+  rows 1
 >>> 87379a5c s1 PREPARE p FROM 'UPDATE f15 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> a49c18a8 s1 BEGIN
@@ -8914,29 +7879,14 @@
   rows 1
 >>> e40a9d08 s1 ROLLBACK
   ok 0
->>> 31b5b524 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15
+>>> 478bff02 s1 ANALYZE TABLE f15
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
   test.f15 | analyze | status | OK
-  rows 16
+  rows 1
 >>> 8a379f15 s1 PREPARE p FROM 'UPDATE f15 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> a69c1bce s1 BEGIN
@@ -8970,29 +7920,14 @@
   rows 1
 >>> ea0aa67a s1 ROLLBACK
   ok 0
->>> 32b5b6b7 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15
+>>> 488c0095 s1 ANALYZE TABLE f15
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
   test.f15 | analyze | status | OK
-  rows 16
+  rows 1
 >>> 89379d82 s1 PREPARE p FROM 'UPDATE f15 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> a89c1ef4 s1 BEGIN
@@ -9025,29 +7960,14 @@
   rows 1
 >>> e80aa354 s1 ROLLBACK
   ok 0
->>> 27b5a566 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15
+>>> 498c0228 s1 ANALYZE TABLE f15
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
   test.f15 | analyze | status | OK
-  rows 16
+  rows 1
 >>> 8c37a23b s1 PREPARE p FROM 'UPDATE f15 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> aa9c221a s1 BEGIN
@@ -9204,30 +8124,14 @@
   rows 1
 >>> de0a9396 s1 ROLLBACK
   ok 0
->>> 7540ed0b s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16
+>>> 1ede1291 s1 ANALYZE TABLE f16
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
   test.f16 | analyze | status | OK
-  rows 17
+  rows 1
 >>> fabdfeda s1 PREPARE p FROM 'UPDATE f16 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 9c9c0c10 s1 BEGIN
@@ -9263,30 +8167,14 @@
   rows 1
 >>> ec0ce837 s1 ROLLBACK
   ok 0
->>> 7440eb78 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16
+>>> 1dde10fe s1 ANALYZE TABLE f16
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
   test.f16 | analyze | status | OK
-  rows 17
+  rows 1
 >>> fbbe006d s1 PREPARE p FROM 'UPDATE f16 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 20990a45 s1 BEGIN
@@ -9322,30 +8210,14 @@
   rows 1
 >>> ee0ceb5d s1 ROLLBACK
   ok 0
->>> 7740f031 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16
+>>> 1cde0f6b s1 ANALYZE TABLE f16
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
   test.f16 | analyze | status | OK
-  rows 17
+  rows 1
 >>> f8bdfbb4 s1 PREPARE p FROM 'UPDATE f16 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1e99071f s1 BEGIN
@@ -9381,30 +8253,14 @@
   rows 1
 >>> e80ce1eb s1 ROLLBACK
   ok 0
->>> 7640ee9e s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16
+>>> 1bde0dd8 s1 ANALYZE TABLE f16
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
   test.f16 | analyze | status | OK
-  rows 17
+  rows 1
 >>> f9bdfd47 s1 PREPARE p FROM 'UPDATE f16 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1c9903f9 s1 BEGIN
@@ -9440,30 +8296,14 @@
   rows 1
 >>> ea0ce511 s1 ROLLBACK
   ok 0
->>> 7940f357 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16
+>>> 22de18dd s1 ANALYZE TABLE f16
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
   test.f16 | analyze | status | OK
-  rows 17
+  rows 1
 >>> f6bdf88e s1 PREPARE p FROM 'UPDATE f16 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 1a9900d3 s1 BEGIN
@@ -9497,30 +8337,14 @@
   rows 1
 >>> e40cdb9f s1 ROLLBACK
   ok 0
->>> 7840f1c4 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16
+>>> 21de174a s1 ANALYZE TABLE f16
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
   test.f16 | analyze | status | OK
-  rows 17
+  rows 1
 >>> f7bdfa21 s1 PREPARE p FROM 'UPDATE f16 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 289916dd s1 BEGIN
@@ -9554,30 +8378,14 @@
   rows 1
 >>> 548e6571 s1 ROLLBACK
   ok 0
->>> 7b40f67d s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16
+>>> 20de15b7 s1 ANALYZE TABLE f16
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
   test.f16 | analyze | status | OK
-  rows 17
+  rows 1
 >>> f4bdf568 s1 PREPARE p FROM 'UPDATE f16 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 36db220b s1 BEGIN
@@ -9611,30 +8419,14 @@
   rows 1
 >>> 528e624b s1 ROLLBACK
   ok 0
->>> 7a40f4ea s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16
+>>> 1fde1424 s1 ANALYZE TABLE f16
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
   test.f16 | analyze | status | OK
-  rows 17
+  rows 1
 >>> f5bdf6fb s1 PREPARE p FROM 'UPDATE f16 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 38db2531 s1 BEGIN
@@ -9667,30 +8459,14 @@
   rows 1
 >>> 588e6bbd s1 ROLLBACK
   ok 0
->>> 6d40e073 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16
+>>> 16de05f9 s1 ANALYZE TABLE f16
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
   test.f16 | analyze | status | OK
-  rows 17
+  rows 1
 >>> f2bdf242 s1 PREPARE p FROM 'UPDATE f16 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 3adb2857 s1 BEGIN
@@ -9845,31 +8621,14 @@
   rows 1
 >>> 568e6897 s1 ROLLBACK
   ok 0
->>> 46a318ab s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17
+>>> 1ff7c406 s1 ANALYZE TABLE f17
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
-  test.f16 | analyze | status | OK
   test.f17 | analyze | status | OK
-  rows 18
+  rows 1
 >>> 14e3756d s1 PREPARE p FROM 'UPDATE f17 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 3cdb2b7d s1 BEGIN
@@ -9907,31 +8666,14 @@
   rows 1
 >>> 4c8e58d9 s1 ROLLBACK
   ok 0
->>> 45a31718 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17
+>>> 20f7c599 s1 ANALYZE TABLE f17
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
-  test.f16 | analyze | status | OK
   test.f17 | analyze | status | OK
-  rows 18
+  rows 1
 >>> 13e373da s1 PREPARE p FROM 'UPDATE f17 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 2edb1573 s1 BEGIN
@@ -9967,31 +8709,14 @@
   rows 1
 >>> 4e8c1d68 s1 ROLLBACK
   ok 0
->>> 48a31bd1 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17
+>>> 1df7c0e0 s1 ANALYZE TABLE f17
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
-  test.f16 | analyze | status | OK
   test.f17 | analyze | status | OK
-  rows 18
+  rows 1
 >>> 12e37247 s1 PREPARE p FROM 'UPDATE f17 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 3add66ee s1 BEGIN
@@ -10027,31 +8752,14 @@
   rows 1
 >>> 508c208e s1 ROLLBACK
   ok 0
->>> 47a31a3e s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17
+>>> 1ef7c273 s1 ANALYZE TABLE f17
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
-  test.f16 | analyze | status | OK
   test.f17 | analyze | status | OK
-  rows 18
+  rows 1
 >>> 11e370b4 s1 PREPARE p FROM 'UPDATE f17 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 38dd63c8 s1 BEGIN
@@ -10089,31 +8797,14 @@
   rows 1
 >>> 528c23b4 s1 ROLLBACK
   ok 0
->>> 4aa31ef7 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17
+>>> 23f7ca52 s1 ANALYZE TABLE f17
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
-  test.f16 | analyze | status | OK
   test.f17 | analyze | status | OK
-  rows 18
+  rows 1
 >>> 10e36f21 s1 PREPARE p FROM 'UPDATE f17 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 3edd6d3a s1 BEGIN
@@ -10147,31 +8838,14 @@
   rows 1
 >>> 548c26da s1 ROLLBACK
   ok 0
->>> 49a31d64 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17
+>>> 24f7cbe5 s1 ANALYZE TABLE f17
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
-  test.f16 | analyze | status | OK
   test.f17 | analyze | status | OK
-  rows 18
+  rows 1
 >>> 0fe36d8e s1 PREPARE p FROM 'UPDATE f17 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 3cdd6a14 s1 BEGIN
@@ -10204,31 +8878,14 @@
   rows 1
 >>> 468c10d0 s1 ROLLBACK
   ok 0
->>> 4ca3221d s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17
+>>> 21f7c72c s1 ANALYZE TABLE f17
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
-  test.f16 | analyze | status | OK
   test.f17 | analyze | status | OK
-  rows 18
+  rows 1
 >>> 0ee36bfb s1 PREPARE p FROM 'UPDATE f17 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 32dd5a56 s1 BEGIN
@@ -10262,31 +8919,14 @@
   rows 1
 >>> c0938ca3 s1 ROLLBACK
   ok 0
->>> 4ba3208a s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17
+>>> 22f7c8bf s1 ANALYZE TABLE f17
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
-  test.f16 | analyze | status | OK
   test.f17 | analyze | status | OK
-  rows 18
+  rows 1
 >>> 0de36a68 s1 PREPARE p FROM 'UPDATE f17 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 42dfb21d s1 BEGIN
@@ -10319,31 +8959,14 @@
   rows 1
 >>> c2938fc9 s1 ROLLBACK
   ok 0
->>> 3ea30c13 s1 ANALYZE TABLE f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17
+>>> 27f7d09e s1 ANALYZE TABLE f17
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.f0 | analyze | status | OK
-  test.f1 | analyze | status | OK
-  test.f2 | analyze | status | OK
-  test.f3 | analyze | status | OK
-  test.f4 | analyze | status | OK
-  test.f5 | analyze | status | OK
-  test.f6 | analyze | status | OK
-  test.f7 | analyze | status | OK
-  test.f8 | analyze | status | OK
-  test.f9 | analyze | status | OK
-  test.f10 | analyze | status | OK
-  test.f11 | analyze | status | OK
-  test.f12 | analyze | status | OK
-  test.f13 | analyze | status | OK
-  test.f14 | analyze | status | OK
-  test.f15 | analyze | status | OK
-  test.f16 | analyze | status | OK
   test.f17 | analyze | status | OK
-  rows 18
+  rows 1
 >>> 0ce368d5 s1 PREPARE p FROM 'UPDATE f17 SET c = ? WHERE id = 1'
   ok 0 Statement prepared
 >>> 40dfaef7 s1 BEGIN

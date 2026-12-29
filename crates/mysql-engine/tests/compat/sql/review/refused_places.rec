@@ -22,17 +22,15 @@
   error 1292 22007 Incorrect date value: '' for column 'd' at row 1
 >>> dd529370 s1 ROLLBACK
   ok 0
->>> 6d7fb3b3 s1 ANALYZE TABLE t, o, none, nulls
+>>> b7f7fac3 s1 ANALYZE TABLE o, none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 2
 >>> 81de47f2 s1 PREPARE p FROM 'DELETE FROM none WHERE (SELECT COUNT(*) FROM o WHERE o.d = ?) >= 0'
   ok 0 Statement prepared
 >>> 379f175e s1 BEGIN
@@ -41,17 +39,15 @@
   error 1292 22007 Incorrect date value: '2024-13-45' for column 'd' at row 1
 >>> de529503 s1 ROLLBACK
   ok 0
->>> 6c7fb220 s1 ANALYZE TABLE t, o, none, nulls
+>>> b6f7f930 s1 ANALYZE TABLE o, none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 2
 >>> bfeef3cf s1 PREPARE p FROM 'DELETE FROM none WHERE (SELECT COUNT(*) FROM o WHERE o.d <> ?) >= 0'
   ok 0 Statement prepared
 >>> 369f15cb s1 BEGIN
@@ -60,17 +56,15 @@
   error 1292 22007 Incorrect datetime value: '2024-13-45'
 >>> df529696 s1 ROLLBACK
   ok 0
->>> 6f7fb6d9 s1 ANALYZE TABLE t, o, none, nulls
+>>> b9f7fde9 s1 ANALYZE TABLE o, none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 2
 >>> 984eadf3 s1 PREPARE p FROM 'DELETE FROM none WHERE (SELECT COUNT(*) FROM o WHERE o.d < ?) >= 0'
   ok 0 Statement prepared
 >>> 359f1438 s1 BEGIN
@@ -79,17 +73,15 @@
   error 1292 22007 Incorrect datetime value: 'x'
 >>> e0529829 s1 ROLLBACK
   ok 0
->>> 6e7fb546 s1 ANALYZE TABLE t, o, none, nulls
+>>> b8f7fc56 s1 ANALYZE TABLE o, none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 2
 >>> 06e7511c s1 PREPARE p FROM 'DELETE FROM none WHERE EXISTS (SELECT 1 FROM o WHERE o.d <=> ?)'
   ok 0 Statement prepared
 >>> 3c9f1f3d s1 BEGIN
@@ -98,17 +90,15 @@
   error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
 >>> e15299bc s1 ROLLBACK
   ok 0
->>> 717fb9ff s1 ANALYZE TABLE t, o, none, nulls
+>>> bbf8010f s1 ANALYZE TABLE o, none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 2
 >>> 7465b116 s1 PREPARE p FROM 'DELETE FROM none WHERE (SELECT COUNT(*) FROM o WHERE o.d <=> ?) >= 0'
   ok 0 Statement prepared
 >>> 3b9f1daa s1 BEGIN
@@ -117,17 +107,15 @@
   error 1292 22007 Incorrect date value: '' for column 'd' at row 1
 >>> e2529b4f s1 ROLLBACK
   ok 0
->>> 707fb86c s1 ANALYZE TABLE t, o, none, nulls
+>>> baf7ff7c s1 ANALYZE TABLE o, none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
   test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 2
 >>> 5d2242f7 s1 PREPARE p FROM 'DELETE FROM none WHERE d IN (?, NULL)'
   ok 0 Statement prepared
 >>> 3a9f1c17 s1 BEGIN
@@ -136,17 +124,14 @@
   error 1292 22007 Incorrect datetime value: 'x'
 >>> e3529ce2 s1 ROLLBACK
   ok 0
->>> 737fbd25 s1 ANALYZE TABLE t, o, none, nulls
+>>> b4f69236 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 36fd44a9 s1 PREPARE p FROM 'DELETE FROM nulls WHERE d IN (?, NULL)'
   ok 0 Statement prepared
 >>> 399f1a84 s1 BEGIN
@@ -155,17 +140,14 @@
   error 1292 22007 Incorrect datetime value: 'x'
 >>> e4529e75 s1 ROLLBACK
   ok 0
->>> 727fbb92 s1 ANALYZE TABLE t, o, none, nulls
+>>> bb88b846 s1 ANALYZE TABLE nulls
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
-  test.none | analyze | status | OK
   test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 24bc0e15 s1 PREPARE p FROM 'DELETE FROM none WHERE d IN (NULL, ?)'
   ok 0 Statement prepared
 >>> 309f0c59 s1 BEGIN
@@ -174,17 +156,14 @@
   error 1292 22007 Incorrect datetime value: '2024-13-45'
 >>> e552a008 s1 ROLLBACK
   ok 0
->>> 757fc04b s1 ANALYZE TABLE t, o, none, nulls
+>>> b5f693c9 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 577ab37f s1 PREPARE p FROM 'DELETE FROM nulls WHERE d IN (NULL, ?)'
   ok 0 Statement prepared
 >>> 2f9f0ac6 s1 BEGIN
@@ -193,17 +172,14 @@
   error 1292 22007 Incorrect datetime value: '2024-13-45'
 >>> e652a19b s1 ROLLBACK
   ok 0
->>> 747fbeb8 s1 ANALYZE TABLE t, o, none, nulls
+>>> bc88b9d9 s1 ANALYZE TABLE nulls
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
-  test.none | analyze | status | OK
   test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> f038e24c s1 PREPARE p FROM 'DELETE FROM none WHERE d NOT IN (NULL, ?)'
   ok 0 Statement prepared
 >>> fd71e22a s1 BEGIN
@@ -212,17 +188,14 @@
   error 1292 22007 Incorrect datetime value: ''
 >>> 2f00df49 s1 ROLLBACK
   ok 0
->>> dd054f30 s1 ANALYZE TABLE t, o, none, nulls
+>>> b2f68f10 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> a1599cde s1 PREPARE p FROM 'DELETE FROM nulls WHERE d NOT IN (NULL, ?)'
   ok 0 Statement prepared
 >>> fe71e3bd s1 BEGIN
@@ -231,17 +204,14 @@
   error 1292 22007 Incorrect datetime value: ''
 >>> 2e00ddb6 s1 ROLLBACK
   ok 0
->>> de0550c3 s1 ANALYZE TABLE t, o, none, nulls
+>>> b988b520 s1 ANALYZE TABLE nulls
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
-  test.none | analyze | status | OK
   test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> f12e9442 s1 PREPARE p FROM 'DELETE FROM nulls WHERE d IN (d, ?)'
   ok 0 Statement prepared
 >>> fb71df04 s1 BEGIN
@@ -250,17 +220,14 @@
   error 1292 22007 Incorrect datetime value: 'x'
 >>> 2d00dc23 s1 ROLLBACK
   ok 0
->>> df055256 s1 ANALYZE TABLE t, o, none, nulls
+>>> ba88b6b3 s1 ANALYZE TABLE nulls
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
-  test.none | analyze | status | OK
   test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 171d6055 s1 PREPARE p FROM 'DELETE FROM nulls WHERE d NOT IN (d, ?)'
   ok 0 Statement prepared
 >>> fc71e097 s1 BEGIN
@@ -269,17 +236,14 @@
   error 1292 22007 Incorrect datetime value: '2024-13-45'
 >>> 2c00da90 s1 ROLLBACK
   ok 0
->>> e00553e9 s1 ANALYZE TABLE t, o, none, nulls
+>>> bf88be92 s1 ANALYZE TABLE nulls
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
-  test.none | analyze | status | OK
   test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> aade5b0c s1 PREPARE p FROM 'DELETE FROM t WHERE d BETWEEN ? AND NULL'
   ok 0 Statement prepared
 >>> f971dbde s1 BEGIN
@@ -288,17 +252,14 @@
   error 1292 22007 Incorrect datetime value: ''
 >>> 3300e595 s1 ROLLBACK
   ok 0
->>> e105557c s1 ANALYZE TABLE t, o, none, nulls
+>>> b208cf20 s1 ANALYZE TABLE t
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.t | analyze | status | OK
-  test.o | analyze | status | OK
-  test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> ec4300b7 s1 PREPARE p FROM 'DELETE FROM none WHERE (n, d) IN ((1, ?), (2, ?))'
   ok 0 Statement prepared
 >>> fa71dd71 s1 BEGIN
@@ -307,17 +268,14 @@
   error 1292 22007 Incorrect datetime value: ''
 >>> 3200e402 s1 ROLLBACK
   ok 0
->>> e205570f s1 ANALYZE TABLE t, o, none, nulls
+>>> b3f690a3 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 5b3a3dc0 s1 PREPARE p FROM 'DELETE FROM none WHERE d IN (SELECT ?)'
   ok 0 Statement prepared
 >>> f771d8b8 s1 BEGIN
@@ -326,17 +284,14 @@
   error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
 >>> 3100e26f s1 ROLLBACK
   ok 0
->>> e30558a2 s1 ANALYZE TABLE t, o, none, nulls
+>>> b8f69882 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> a1d9f6ca s1 PREPARE p FROM 'DELETE FROM nulls WHERE d IN (SELECT ?)'
   ok 0 Statement prepared
 >>> f871da4b s1 BEGIN
@@ -345,17 +300,14 @@
   error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
 >>> 3000e0dc s1 ROLLBACK
   ok 0
->>> e4055a35 s1 ANALYZE TABLE t, o, none, nulls
+>>> c088c025 s1 ANALYZE TABLE nulls
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
-  test.none | analyze | status | OK
   test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 49d97d37 s1 PREPARE p FROM 'DELETE FROM none WHERE dt IN (?, NULL)'
   ok 0 Statement prepared
 >>> f571d592 s1 BEGIN
@@ -364,17 +316,14 @@
   error 1292 22007 Incorrect datetime value: ''
 >>> 3700ebe1 s1 ROLLBACK
   ok 0
->>> e5055bc8 s1 ANALYZE TABLE t, o, none, nulls
+>>> b9f69a15 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 73a3a155 s1 PREPARE p FROM 'DELETE FROM none WHERE dt IN (NULL, ?)'
   ok 0 Statement prepared
 >>> f671d725 s1 BEGIN
@@ -383,17 +332,14 @@
   error 1292 22007 Incorrect datetime value: 'x'
 >>> 3600ea4e s1 ROLLBACK
   ok 0
->>> e6055d5b s1 ANALYZE TABLE t, o, none, nulls
+>>> b6f6955c s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> d24b980c s1 PREPARE p FROM 'DELETE FROM none WHERE dt NOT IN (NULL, ?)'
   ok 0 Statement prepared
 >>> f76f9a21 s1 BEGIN
@@ -402,17 +348,14 @@
   error 1292 22007 Incorrect datetime value: '2024-13-45'
 >>> 35032752 s1 ROLLBACK
   ok 0
->>> 6f0cf0cb s1 ANALYZE TABLE t, o, none, nulls
+>>> b7f696ef s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 6b8e23cc s1 PREPARE p FROM 'DELETE FROM t WHERE dt BETWEEN ? AND NULL'
   ok 0 Statement prepared
 >>> f66f988e s1 BEGIN
@@ -421,17 +364,14 @@
   error 1292 22007 Incorrect datetime value: '2024-13-45'
 >>> 360328e5 s1 ROLLBACK
   ok 0
->>> 6e0cef38 s1 ANALYZE TABLE t, o, none, nulls
+>>> b308d0b3 s1 ANALYZE TABLE t
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.t | analyze | status | OK
-  test.o | analyze | status | OK
-  test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 95015e6b s1 PREPARE p FROM 'DELETE FROM none WHERE (n, dt) IN ((1, ?), (2, ?))'
   ok 0 Statement prepared
 >>> f56f96fb s1 BEGIN
@@ -440,17 +380,14 @@
   error 1292 22007 Incorrect datetime value: '2024-13-45'
 >>> 3303242c s1 ROLLBACK
   ok 0
->>> 710cf3f1 s1 ANALYZE TABLE t, o, none, nulls
+>>> bcf69ece s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 4bc5f880 s1 PREPARE p FROM 'DELETE FROM none WHERE dt IN (SELECT ?)'
   ok 0 Statement prepared
 >>> f46f9568 s1 BEGIN
@@ -459,17 +396,14 @@
   error 1292 22007 Incorrect datetime value: '' for column 'dt' at row 1
 >>> 340325bf s1 ROLLBACK
   ok 0
->>> 700cf25e s1 ANALYZE TABLE t, o, none, nulls
+>>> bdf6a061 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> ac82cc49 s1 PREPARE p FROM 'DELETE FROM none WHERE ti <> ?'
   ok 0 Statement prepared
 >>> fb6fa06d s1 BEGIN
@@ -478,17 +412,14 @@
   error 1292 22007 Truncated incorrect time value: '2024-13-45'
 >>> 31032106 s1 ROLLBACK
   ok 0
->>> 730cf717 s1 ANALYZE TABLE t, o, none, nulls
+>>> 6c2af0fb s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 78f4813d s1 PREPARE p FROM 'DELETE FROM t WHERE id = 9 AND ti <> ?'
   ok 0 Statement prepared
 >>> fa6f9eda s1 BEGIN
@@ -497,17 +428,14 @@
   error 1292 22007 Truncated incorrect time value: '2024-13-45'
 >>> 32032299 s1 ROLLBACK
   ok 0
->>> 720cf584 s1 ANALYZE TABLE t, o, none, nulls
+>>> b408d246 s1 ANALYZE TABLE t
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.t | analyze | status | OK
-  test.o | analyze | status | OK
-  test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> edcff65d s1 PREPARE p FROM 'DELETE FROM none WHERE id = 9 AND ti <> ?'
   ok 0 Statement prepared
 >>> f96f9d47 s1 BEGIN
@@ -516,17 +444,14 @@
   error 1292 22007 Truncated incorrect time value: '2024-13-45'
 >>> 2f031de0 s1 ROLLBACK
   ok 0
->>> 750cfa3d s1 ANALYZE TABLE t, o, none, nulls
+>>> 6b2aef68 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> dce8591c s1 PREPARE p FROM 'DELETE FROM none WHERE ti IS NULL OR ti <> ?'
   ok 0 Statement prepared
 >>> f86f9bb4 s1 BEGIN
@@ -535,17 +460,14 @@
   error 1292 22007 Truncated incorrect time value: '2024-13-45'
 >>> 30031f73 s1 ROLLBACK
   ok 0
->>> 740cf8aa s1 ANALYZE TABLE t, o, none, nulls
+>>> 6e2af421 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 941651b6 s1 PREPARE p FROM 'DELETE FROM none WHERE (ti, n) <> (?, 1)'
   ok 0 Statement prepared
 >>> ef6f8d89 s1 BEGIN
@@ -554,17 +476,14 @@
   error 1292 22007 Truncated incorrect time value: '2024-13-45'
 >>> 3d0333ea s1 ROLLBACK
   ok 0
->>> 670ce433 s1 ANALYZE TABLE t, o, none, nulls
+>>> 6d2af28e s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 61b52967 s1 PREPARE p FROM 'DELETE FROM none WHERE ? < ti'
   ok 0 Statement prepared
 >>> ee6f8bf6 s1 BEGIN
@@ -573,17 +492,14 @@
   error 1292 22007 Truncated incorrect time value: '2024-13-45'
 >>> 3e03357d s1 ROLLBACK
   ok 0
->>> 660ce2a0 s1 ANALYZE TABLE t, o, none, nulls
+>>> 702af747 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 9239b891 s1 PREPARE p FROM 'DELETE FROM t WHERE id > 0 OR ti < ?'
   ok 0 Statement prepared
 >>> 716c8898 s1 BEGIN
@@ -592,17 +508,14 @@
   error 1292 22007 Truncated incorrect time value: '2024-13-45'
 >>> 3b056f5b s1 ROLLBACK
   ok 0
->>> 690aa8c2 s1 ANALYZE TABLE t, o, none, nulls
+>>> b508d3d9 s1 ANALYZE TABLE t
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.t | analyze | status | OK
-  test.o | analyze | status | OK
-  test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 238d8d71 s1 PREPARE p FROM 'DELETE FROM none WHERE id > 0 OR ti < ?'
   ok 0 Statement prepared
 >>> 726c8a2b s1 BEGIN
@@ -611,17 +524,14 @@
   error 1292 22007 Truncated incorrect time value: '2024-13-45'
 >>> 3a056dc8 s1 ROLLBACK
   ok 0
->>> 6a0aaa55 s1 ANALYZE TABLE t, o, none, nulls
+>>> 6f2af5b4 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 5f06e83a s1 PREPARE p FROM 'DELETE FROM nulls WHERE ti IN (ti, ?)'
   ok 0 Statement prepared
 >>> 736c8bbe s1 BEGIN
@@ -630,17 +540,14 @@
   error 1292 22007 Truncated incorrect time value: '2024-13-45'
 >>> 3d057281 s1 ROLLBACK
   ok 0
->>> 670aa59c s1 ANALYZE TABLE t, o, none, nulls
+>>> bd88bb6c s1 ANALYZE TABLE nulls
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
-  test.none | analyze | status | OK
   test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> e800448b s1 PREPARE p FROM 'DELETE FROM nulls WHERE ti NOT IN (ti, ?)'
   ok 0 Statement prepared
 >>> 746c8d51 s1 BEGIN
@@ -649,17 +556,14 @@
   error 1292 22007 Truncated incorrect time value: ''
 >>> 3c0570ee s1 ROLLBACK
   ok 0
->>> 680aa72f s1 ANALYZE TABLE t, o, none, nulls
+>>> be88bcff s1 ANALYZE TABLE nulls
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
-  test.none | analyze | status | OK
   test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> ec5e8403 s1 PREPARE p FROM 'DELETE FROM t WHERE ti BETWEEN NULL AND ?'
   ok 0 Statement prepared
 >>> 756c8ee4 s1 BEGIN
@@ -668,17 +572,14 @@
   error 1292 22007 Truncated incorrect time value: '2024-13-45'
 >>> 3f0575a7 s1 ROLLBACK
   ok 0
->>> 650aa276 s1 ANALYZE TABLE t, o, none, nulls
+>>> b608d56c s1 ANALYZE TABLE t
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.t | analyze | status | OK
-  test.o | analyze | status | OK
-  test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 537bd4e3 s1 PREPARE p FROM 'DELETE FROM none WHERE ti BETWEEN NULL AND ?'
   ok 0 Statement prepared
 >>> 766c9077 s1 BEGIN
@@ -687,17 +588,14 @@
   error 1292 22007 Truncated incorrect time value: '2024-13-45'
 >>> 3e057414 s1 ROLLBACK
   ok 0
->>> 660aa409 s1 ANALYZE TABLE t, o, none, nulls
+>>> 722afa6d s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 0eba76b0 s1 PREPARE p FROM 'DELETE FROM none WHERE (n, ti) IN ((1, ?), (2, ?))'
   ok 0 Statement prepared
 >>> 776c920a s1 BEGIN
@@ -706,17 +604,14 @@
   error 1292 22007 Truncated incorrect time value: 'x'
 >>> 410578cd s1 ROLLBACK
   ok 0
->>> 630a9f50 s1 ANALYZE TABLE t, o, none, nulls
+>>> 712af8da s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1
 >>> 1b6f58b9 s1 PREPARE p FROM 'DELETE FROM none WHERE ti IN (SELECT ?)'
   ok 0 Statement prepared
 >>> 786c939d s1 BEGIN
@@ -725,14 +620,11 @@
   error 1292 22007 Incorrect time value: '2024-13-45' for column 'ti' at row 1
 >>> 4005773a s1 ROLLBACK
   ok 0
->>> 640aa0e3 s1 ANALYZE TABLE t, o, none, nulls
+>>> 642ae463 s1 ANALYZE TABLE none
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.t | analyze | status | OK
-  test.o | analyze | status | OK
   test.none | analyze | status | OK
-  test.nulls | analyze | status | OK
-  rows 4
+  rows 1

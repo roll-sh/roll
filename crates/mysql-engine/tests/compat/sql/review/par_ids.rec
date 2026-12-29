@@ -67,15 +67,14 @@
   rows 1
 >>> dd529370 s1 ROLLBACK
   ok 0
->>> 7fe55a8c s1 ANALYZE TABLE b, b0
+>>> fd056972 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 379f175e s1 BEGIN
   ok 0
 >>> f35bf398 s1 DELETE FROM b WHERE id = @v
@@ -87,15 +86,14 @@
   rows 1
 >>> de529503 s1 ROLLBACK
   ok 0
->>> 80e55c1f s1 ANALYZE TABLE b, b0
+>>> fe056b05 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 369f15cb s1 BEGIN
   ok 0
 >>> 74251ef4 s1 UPDATE b SET x = 1 WHERE id IN (@v, 5)
@@ -168,15 +166,14 @@
   rows 1
 >>> e0529829 s1 ROLLBACK
   ok 0
->>> 81e55db2 s1 ANALYZE TABLE b, b0
+>>> fb05664c s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 3c9f1f3d s1 BEGIN
   ok 0
 >>> f45bf52b s1 DELETE FROM b WHERE id = @v
@@ -188,15 +185,14 @@
   rows 1
 >>> e15299bc s1 ROLLBACK
   ok 0
->>> 82e55f45 s1 ANALYZE TABLE b, b0
+>>> fc0567df s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 3b9f1daa s1 BEGIN
   ok 0
 >>> 75252087 s1 UPDATE b SET x = 1 WHERE id IN (@v, 5)
@@ -269,15 +265,14 @@
   rows 1
 >>> e3529ce2 s1 ROLLBACK
   ok 0
->>> 7be55440 s1 ANALYZE TABLE b, b0
+>>> f9056326 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 399f1a84 s1 BEGIN
   ok 0
 >>> f55bf6be s1 DELETE FROM b WHERE id = @v
@@ -289,15 +284,14 @@
   rows 1
 >>> e4529e75 s1 ROLLBACK
   ok 0
->>> 7ce555d3 s1 ANALYZE TABLE b, b0
+>>> fa0564b9 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 309f0c59 s1 BEGIN
   ok 0
 >>> 7625221a s1 UPDATE b SET x = 1 WHERE id IN (@v, 5)
@@ -369,15 +363,14 @@
   rows 1
 >>> e652a19b s1 ROLLBACK
   ok 0
->>> 7de55766 s1 ANALYZE TABLE b, b0
+>>> f7056000 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> fd71e22a s1 BEGIN
   ok 0
 >>> f65bf851 s1 DELETE FROM b WHERE id = @v
@@ -389,15 +382,14 @@
   rows 1
 >>> 2f00df49 s1 ROLLBACK
   ok 0
->>> 7ee558f9 s1 ANALYZE TABLE b, b0
+>>> f8056193 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> fe71e3bd s1 BEGIN
   ok 0
 >>> 772523ad s1 UPDATE b SET x = 1 WHERE id IN (@v, 5)
@@ -469,15 +461,14 @@
   rows 1
 >>> 2d00dc23 s1 ROLLBACK
   ok 0
->>> 87e56724 s1 ANALYZE TABLE b, b0
+>>> 0505760a s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> fc71e097 s1 BEGIN
   ok 0
 >>> f75bf9e4 s1 DELETE FROM b WHERE id = @v
@@ -489,15 +480,14 @@
   rows 1
 >>> 2c00da90 s1 ROLLBACK
   ok 0
->>> 88e568b7 s1 ANALYZE TABLE b, b0
+>>> 0605779d s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> f971dbde s1 BEGIN
   ok 0
 >>> 702518a8 s1 UPDATE b SET x = 1 WHERE id IN (@v, 5)
@@ -569,15 +559,14 @@
   rows 1
 >>> 3200e402 s1 ROLLBACK
   ok 0
->>> 18101dfd s1 ANALYZE TABLE b, b0
+>>> 1787c46f s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> f771d8b8 s1 BEGIN
   ok 0
 >>> f85bfb77 s1 DELETE FROM b WHERE id = @v
@@ -589,15 +578,14 @@
   rows 1
 >>> 3100e26f s1 ROLLBACK
   ok 0
->>> 17101c6a s1 ANALYZE TABLE b, b0
+>>> 1687c2dc s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> f871da4b s1 BEGIN
   ok 0
 >>> 71251a3b s1 UPDATE b SET x = 1 WHERE id IN (@v, 5)
@@ -669,15 +657,14 @@
   rows 1
 >>> 3700ebe1 s1 ROLLBACK
   ok 0
->>> 16101ad7 s1 ANALYZE TABLE b, b0
+>>> 1987c795 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> f671d725 s1 BEGIN
   ok 0
 >>> f95bfd0a s1 DELETE FROM b WHERE id = @v
@@ -689,15 +676,14 @@
   rows 1
 >>> 3600ea4e s1 ROLLBACK
   ok 0
->>> 15101944 s1 ANALYZE TABLE b, b0
+>>> 1887c602 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> f76f9a21 s1 BEGIN
   ok 0
 >>> 72251bce s1 UPDATE b SET x = 1 WHERE id IN (@v, 5)
@@ -763,15 +749,14 @@
   rows 1
 >>> 360328e5 s1 ROLLBACK
   ok 0
->>> 141017b1 s1 ANALYZE TABLE b, b0
+>>> 1387be23 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> f56f96fb s1 BEGIN
   ok 0
 >>> fa5bfe9d s1 DELETE FROM b WHERE id = @v
@@ -783,15 +768,14 @@
   rows 1
 >>> 3303242c s1 ROLLBACK
   ok 0
->>> 1310161e s1 ANALYZE TABLE b, b0
+>>> 1287bc90 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> f46f9568 s1 BEGIN
   ok 0
 >>> 73251d61 s1 UPDATE b SET x = 1 WHERE id IN (@v, 5)
@@ -857,15 +841,14 @@
   rows 1
 >>> 31032106 s1 ROLLBACK
   ok 0
->>> 1210148b s1 ANALYZE TABLE b, b0
+>>> 1587c149 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> fa6f9eda s1 BEGIN
   ok 0
 >>> eb5be700 s1 DELETE FROM b WHERE id = @v
@@ -877,15 +860,14 @@
   rows 1
 >>> 32032299 s1 ROLLBACK
   ok 0
->>> 111012f8 s1 ANALYZE TABLE b, b0
+>>> 1487bfb6 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> f96f9d47 s1 BEGIN
   ok 0
 >>> 6c25125c s1 UPDATE b SET x = 1 WHERE id IN (@v, 5)
@@ -953,15 +935,14 @@
   rows 1
 >>> 30031f73 s1 ROLLBACK
   ok 0
->>> 10101165 s1 ANALYZE TABLE b, b0
+>>> 1f87d107 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> ef6f8d89 s1 BEGIN
   ok 0
 >>> ec5be893 s1 DELETE FROM b WHERE id = @v
@@ -973,15 +954,14 @@
   rows 1
 >>> 3d0333ea s1 ROLLBACK
   ok 0
->>> 0f100fd2 s1 ANALYZE TABLE b, b0
+>>> 1e87cf74 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> ee6f8bf6 s1 BEGIN
   ok 0
 >>> 6d2513ef s1 UPDATE b SET x = 1 WHERE id IN (@v, 5)
@@ -1053,15 +1033,14 @@
   rows 1
 >>> 3b056f5b s1 ROLLBACK
   ok 0
->>> fe1233a6 s1 ANALYZE TABLE b, b0
+>>> a5805534 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 726c8a2b s1 BEGIN
   ok 0
 >>> c7c2d981 s1 DELETE FROM b WHERE id = @v
@@ -1073,15 +1052,14 @@
   rows 1
 >>> 3a056dc8 s1 ROLLBACK
   ok 0
->>> ff123539 s1 ANALYZE TABLE b, b0
+>>> a68056c7 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 736c8bbe s1 BEGIN
   ok 0
 >>> 20728015 s1 UPDATE b SET x = 1 WHERE id IN (@v, 5)
@@ -1153,15 +1131,14 @@
   rows 1
 >>> 3c0570ee s1 ROLLBACK
   ok 0
->>> fc123080 s1 ANALYZE TABLE b, b0
+>>> a780585a s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 756c8ee4 s1 BEGIN
   ok 0
 >>> c6c2d7ee s1 DELETE FROM b WHERE id = @v
@@ -1173,15 +1150,14 @@
   rows 1
 >>> 3f0575a7 s1 ROLLBACK
   ok 0
->>> fd123213 s1 ANALYZE TABLE b, b0
+>>> a88059ed s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 766c9077 s1 BEGIN
   ok 0
 >>> 1f727e82 s1 UPDATE b SET x = 1 WHERE id IN (@v, 5)
@@ -1253,15 +1229,14 @@
   rows 1
 >>> 410578cd s1 ROLLBACK
   ok 0
->>> 021239f2 s1 ANALYZE TABLE b, b0
+>>> a1804ee8 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 786c939d s1 BEGIN
   ok 0
 >>> c5c2d65b s1 DELETE FROM b WHERE id = @v
@@ -1273,15 +1248,14 @@
   rows 1
 >>> 4005773a s1 ROLLBACK
   ok 0
->>> 03123b85 s1 ANALYZE TABLE b, b0
+>>> a280507b s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 696c7c00 s1 BEGIN
   ok 0
 >>> 1e727cef s1 UPDATE b SET x = 1 WHERE id IN (@v, 5)
@@ -1353,15 +1327,14 @@
   rows 1
 >>> 32056130 s1 ROLLBACK
   ok 0
->>> 001236cc s1 ANALYZE TABLE b, b0
+>>> a380520e s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 7b7de177 s1 BEGIN
   ok 0
 >>> c4c2d4c8 s1 DELETE FROM b WHERE id = @v
@@ -1373,15 +1346,14 @@
   rows 1
 >>> 4107b764 s1 ROLLBACK
   ok 0
->>> 0112385f s1 ANALYZE TABLE b, b0
+>>> a48053a1 s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 7a7ddfe4 s1 BEGIN
   ok 0
 >>> 1d727b5c s1 UPDATE b SET x = 1 WHERE id IN (@v, 5)
@@ -1448,15 +1420,14 @@
   rows 1
 >>> 4307ba8a s1 ROLLBACK
   ok 0
->>> 0612403e s1 ANALYZE TABLE b, b0
+>>> 9d80489c s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 7c7de30a s1 BEGIN
   ok 0
 >>> cbc2dfcd s1 DELETE FROM b WHERE id = @v
@@ -1468,15 +1439,14 @@
   rows 1
 >>> 4407bc1d s1 ROLLBACK
   ok 0
->>> 071241d1 s1 ANALYZE TABLE b, b0
+>>> 9e804a2f s1 ANALYZE TABLE b
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
   test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  rows 2
+  rows 1
 >>> 777ddb2b s1 BEGIN
   ok 0
 >>> 1c7279c9 s1 UPDATE b SET x = 1 WHERE id IN (@v, 5)
@@ -1556,17 +1526,14 @@
   rows 1
 >>> 3e07b2ab s1 ROLLBACK
   ok 0
->>> 5bd267fe s1 ANALYZE TABLE b, b0, u, u0
+>>> 3050836b s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 797dde51 s1 BEGIN
   ok 0
 >>> 812a9a31 s1 DELETE FROM u WHERE id = @v
@@ -1578,17 +1545,14 @@
   rows 1
 >>> 3f07b43e s1 ROLLBACK
   ok 0
->>> 5cd26991 s1 ANALYZE TABLE b, b0, u, u0
+>>> 2f5081d8 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 787ddcbe s1 BEGIN
   ok 0
 >>> 809b6335 s1 UPDATE u SET x = 1 WHERE id IN (@v, 5)
@@ -1661,17 +1625,14 @@
   rows 1
 >>> 3907aacc s1 ROLLBACK
   ok 0
->>> 59d264d8 s1 ANALYZE TABLE b, b0, u, u0
+>>> 32508691 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 727dd34c s1 BEGIN
   ok 0
 >>> 802a989e s1 DELETE FROM u WHERE id = @v
@@ -1683,17 +1644,14 @@
   rows 1
 >>> 3a07ac5f s1 ROLLBACK
   ok 0
->>> 5ad2666b s1 ANALYZE TABLE b, b0, u, u0
+>>> 315084fe s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 757b996e s1 BEGIN
   ok 0
 >>> 7f9b61a2 s1 UPDATE u SET x = 1 WHERE id IN (@v, 5)
@@ -1766,17 +1724,14 @@
   rows 1
 >>> c60ac75a s1 ROLLBACK
   ok 0
->>> 5fd26e4a s1 ANALYZE TABLE b, b0, u, u0
+>>> 345089b7 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 737b9648 s1 BEGIN
   ok 0
 >>> 7f2a970b s1 DELETE FROM u WHERE id = @v
@@ -1788,17 +1743,14 @@
   rows 1
 >>> c50ac5c7 s1 ROLLBACK
   ok 0
->>> 60d26fdd s1 ANALYZE TABLE b, b0, u, u0
+>>> 33508824 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 747b97db s1 BEGIN
   ok 0
 >>> 7e9b600f s1 UPDATE u SET x = 1 WHERE id IN (@v, 5)
@@ -1870,17 +1822,14 @@
   rows 1
 >>> c30ac2a1 s1 ROLLBACK
   ok 0
->>> 5dd26b24 s1 ANALYZE TABLE b, b0, u, u0
+>>> 36508cdd s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 7a7ba14d s1 BEGIN
   ok 0
 >>> 7e2a9578 s1 DELETE FROM u WHERE id = @v
@@ -1892,17 +1841,14 @@
   rows 1
 >>> c20ac10e s1 ROLLBACK
   ok 0
->>> 5ed26cb7 s1 ANALYZE TABLE b, b0, u, u0
+>>> 35508b4a s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 777b9c94 s1 BEGIN
   ok 0
 >>> 7d9b5e7c s1 UPDATE u SET x = 1 WHERE id IN (@v, 5)
@@ -1974,17 +1920,14 @@
   rows 1
 >>> c00abde8 s1 ROLLBACK
   ok 0
->>> 53d25b66 s1 ANALYZE TABLE b, b0, u, u0
+>>> 285076d3 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 6d7b8cd6 s1 BEGIN
   ok 0
 >>> 852aa07d s1 DELETE FROM u WHERE id = @v
@@ -1996,17 +1939,14 @@
   rows 1
 >>> bf0abc55 s1 ROLLBACK
   ok 0
->>> 54d25cf9 s1 ANALYZE TABLE b, b0, u, u0
+>>> 27507540 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 6e7b8e69 s1 BEGIN
   ok 0
 >>> 7c9b5ce9 s1 UPDATE u SET x = 1 WHERE id IN (@v, 5)
@@ -2078,17 +2018,14 @@
   rows 1
 >>> ad0cde96 s1 ROLLBACK
   ok 0
->>> c03c4873 s1 ANALYZE TABLE b, b0, u, u0
+>>> 63bc8038 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 6e794fd2 s1 BEGIN
   ok 0
 >>> 842a9eea s1 DELETE FROM u WHERE id = @v
@@ -2100,17 +2037,14 @@
   rows 1
 >>> ae0ce029 s1 ROLLBACK
   ok 0
->>> bf3c46e0 s1 ANALYZE TABLE b, b0, u, u0
+>>> 64bc81cb s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 6d794e3f s1 BEGIN
   ok 0
 >>> 7b9b5b56 s1 UPDATE u SET x = 1 WHERE id IN (@v, 5)
@@ -2182,17 +2116,14 @@
   rows 1
 >>> ac0cdd03 s1 ROLLBACK
   ok 0
->>> c23c4b99 s1 ANALYZE TABLE b, b0, u, u0
+>>> 65bc835e s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 6b794b19 s1 BEGIN
   ok 0
 >>> 832a9d57 s1 DELETE FROM u WHERE id = @v
@@ -2204,17 +2135,14 @@
   rows 1
 >>> b10ce4e2 s1 ROLLBACK
   ok 0
->>> c13c4a06 s1 ANALYZE TABLE b, b0, u, u0
+>>> 66bc84f1 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 6a794986 s1 BEGIN
   ok 0
 >>> 7a9b59c3 s1 UPDATE u SET x = 1 WHERE id IN (@v, 5)
@@ -2283,17 +2211,14 @@
   rows 1
 >>> af0ce1bc s1 ROLLBACK
   ok 0
->>> c43c4ebf s1 ANALYZE TABLE b, b0, u, u0
+>>> 67bc8684 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 68794660 s1 BEGIN
   ok 0
 >>> 822a9bc4 s1 DELETE FROM u WHERE id = @v
@@ -2305,17 +2230,14 @@
   rows 1
 >>> b00ce34f s1 ROLLBACK
   ok 0
->>> c33c4d2c s1 ANALYZE TABLE b, b0, u, u0
+>>> 68bc8817 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 77795dfd s1 BEGIN
   ok 0
 >>> 799b5830 s1 UPDATE u SET x = 1 WHERE id IN (@v, 5)
@@ -2381,17 +2303,14 @@
   rows 1
 >>> b60cecc1 s1 ROLLBACK
   ok 0
->>> c63c51e5 s1 ANALYZE TABLE b, b0, u, u0
+>>> 69bc89aa s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 6977095c s1 BEGIN
   ok 0
 >>> 792a8d99 s1 DELETE FROM u WHERE id = @v
@@ -2403,17 +2322,14 @@
   rows 1
 >>> b30f269f s1 ROLLBACK
   ok 0
->>> c53c5052 s1 ANALYZE TABLE b, b0, u, u0
+>>> 6abc8b3d s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 6a770aef s1 BEGIN
   ok 0
 >>> 889b6fcd s1 UPDATE u SET x = 1 WHERE id IN (@v, 5)
@@ -2481,17 +2397,14 @@
   rows 1
 >>> b50f29c5 s1 ROLLBACK
   ok 0
->>> c83c550b s1 ANALYZE TABLE b, b0, u, u0
+>>> 5bbc73a0 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 6c770e15 s1 BEGIN
   ok 0
 >>> 782a8c06 s1 DELETE FROM u WHERE id = @v
@@ -2503,17 +2416,14 @@
   rows 1
 >>> b40f2832 s1 ROLLBACK
   ok 0
->>> c73c5378 s1 ANALYZE TABLE b, b0, u, u0
+>>> 5cbc7533 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 65770310 s1 BEGIN
   ok 0
 >>> 879b6e3a s1 UPDATE u SET x = 1 WHERE id IN (@v, 5)
@@ -2585,17 +2495,14 @@
   rows 1
 >>> ae0f1ec0 s1 ROLLBACK
   ok 0
->>> 4e34d938 s1 ANALYZE TABLE b, b0, u, u0
+>>> d5c3ef73 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 67770636 s1 BEGIN
   ok 0
 >>> 710e59ea s1 DELETE FROM u WHERE id = @v
@@ -2607,17 +2514,14 @@
   rows 1
 >>> b10f2379 s1 ROLLBACK
   ok 0
->>> 4f34dacb s1 ANALYZE TABLE b, b0, u, u0
+>>> d4c3ede0 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 687707c9 s1 BEGIN
   ok 0
 >>> 739a98d6 s1 UPDATE u SET x = 1 WHERE id IN (@v, 5)
@@ -2689,17 +2593,14 @@
   rows 1
 >>> bb0f3337 s1 ROLLBACK
   ok 0
->>> 5034dc5e s1 ANALYZE TABLE b, b0, u, u0
+>>> d7c3f299 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> 72771787 s1 BEGIN
   ok 0
 >>> 720e5b7d s1 DELETE FROM u WHERE id = @v
@@ -2711,17 +2612,14 @@
   rows 1
 >>> ba0f31a4 s1 ROLLBACK
   ok 0
->>> 5134ddf1 s1 ANALYZE TABLE b, b0, u, u0
+>>> d6c3f106 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> f360894b s1 BEGIN
   ok 0
 >>> 749a9a69 s1 UPDATE u SET x = 1 WHERE id IN (@v, 5)
@@ -2793,17 +2691,14 @@
   rows 1
 >>> 3a1239bb s1 ROLLBACK
   ok 0
->>> 5234df84 s1 ANALYZE TABLE b, b0, u, u0
+>>> d9c3f5bf s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> f5608c71 s1 BEGIN
   ok 0
 >>> 6f0e56c4 s1 DELETE FROM u WHERE id = @v
@@ -2815,17 +2710,14 @@
   rows 1
 >>> 3b123b4e s1 ROLLBACK
   ok 0
->>> 5334e117 s1 ANALYZE TABLE b, b0, u, u0
+>>> d8c3f42c s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> f4608ade s1 BEGIN
   ok 0
 >>> 719a95b0 s1 UPDATE u SET x = 1 WHERE id IN (@v, 5)
@@ -2897,17 +2789,14 @@
   rows 1
 >>> 3d123e74 s1 ROLLBACK
   ok 0
->>> 5434e2aa s1 ANALYZE TABLE b, b0, u, u0
+>>> dbc3f8e5 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> f6608e04 s1 BEGIN
   ok 0
 >>> 700e5857 s1 DELETE FROM u WHERE id = @v
@@ -2919,17 +2808,14 @@
   rows 1
 >>> 3e124007 s1 ROLLBACK
   ok 0
->>> 5534e43d s1 ANALYZE TABLE b, b0, u, u0
+>>> dac3f752 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> f96092bd s1 BEGIN
   ok 0
 >>> 729a9743 s1 UPDATE u SET x = 1 WHERE id IN (@v, 5)
@@ -2995,17 +2881,14 @@
   rows 1
 >>> 4012432d s1 ROLLBACK
   ok 0
->>> 4634cca0 s1 ANALYZE TABLE b, b0, u, u0
+>>> ddc3fc0b s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> eb607cb3 s1 BEGIN
   ok 0
 >>> 6d0e539e s1 DELETE FROM u WHERE id = @v
@@ -3017,17 +2900,14 @@
   rows 1
 >>> 31122b90 s1 ROLLBACK
   ok 0
->>> 4734ce33 s1 ANALYZE TABLE b, b0, u, u0
+>>> dcc3fa78 s1 ANALYZE TABLE u
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
   test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  rows 4
+  rows 1
 >>> ea607b20 s1 BEGIN
   ok 0
 >>> 779a9f22 s1 UPDATE u SET x = 1 WHERE id IN (@v, 5)
@@ -3107,19 +2987,14 @@
   rows 1
 >>> 3f148031 s1 ROLLBACK
   ok 0
->>> bff093ca s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 62ff3290 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> ee5e42d5 s1 BEGIN
   ok 0
 >>> 6f5f1756 s1 DELETE FROM d WHERE id = @v
@@ -3131,19 +3006,14 @@
   rows 1
 >>> 3e147e9e s1 ROLLBACK
   ok 0
->>> c0f0955d s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 63ff3423 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> eb5e3e1c s1 BEGIN
   ok 0
 >>> 351f6c82 s1 UPDATE d SET x = 1 WHERE id IN (@v, 5)
@@ -3216,19 +3086,14 @@
   rows 1
 >>> 3c147b78 s1 ROLLBACK
   ok 0
->>> bdf090a4 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 64ff35b6 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> e95e3af6 s1 BEGIN
   ok 0
 >>> 705f18e9 s1 DELETE FROM d WHERE id = @v
@@ -3240,19 +3105,14 @@
   rows 1
 >>> 4314867d s1 ROLLBACK
   ok 0
->>> bef09237 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 65ff3749 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> ea5e3c89 s1 BEGIN
   ok 0
 >>> 361f6e15 s1 UPDATE d SET x = 1 WHERE id IN (@v, 5)
@@ -3325,19 +3185,14 @@
   rows 1
 >>> 41148357 s1 ROLLBACK
   ok 0
->>> bbf08d7e s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 66ff38dc s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> e85e3963 s1 BEGIN
   ok 0
 >>> 6d5f1430 s1 DELETE FROM d WHERE id = @v
@@ -3349,19 +3204,14 @@
   rows 1
 >>> 401481c4 s1 ROLLBACK
   ok 0
->>> bcf08f11 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 67ff3a6f s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> f55e4dda s1 BEGIN
   ok 0
 >>> 331f695c s1 UPDATE d SET x = 1 WHERE id IN (@v, 5)
@@ -3433,19 +3283,14 @@
   rows 1
 >>> 36147206 s1 ROLLBACK
   ok 0
->>> b9f08a58 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 68ff3c02 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 1446eeee s1 BEGIN
   ok 0
 >>> 6e5f15c3 s1 DELETE FROM d WHERE id = @v
@@ -3457,19 +3302,14 @@
   rows 1
 >>> 775fcb7b s1 ROLLBACK
   ok 0
->>> baf08beb s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 69ff3d95 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 1546f081 s1 BEGIN
   ok 0
 >>> 341f6aef s1 UPDATE d SET x = 1 WHERE id IN (@v, 5)
@@ -3541,19 +3381,14 @@
   rows 1
 >>> 795fcea1 s1 ROLLBACK
   ok 0
->>> b7f08732 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 6aff3f28 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 1346ed5b s1 BEGIN
   ok 0
 >>> 735f1da2 s1 DELETE FROM d WHERE id = @v
@@ -3565,19 +3400,14 @@
   rows 1
 >>> 785fcd0e s1 ROLLBACK
   ok 0
->>> b8f088c5 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 6bff40bb s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 1846f53a s1 BEGIN
   ok 0
 >>> 311f6636 s1 UPDATE d SET x = 1 WHERE id IN (@v, 5)
@@ -3649,19 +3479,14 @@
   rows 1
 >>> 7a5fd034 s1 ROLLBACK
   ok 0
->>> 27bb3a97 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 7dbef9e9 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 1646f214 s1 BEGIN
   ok 0
 >>> 745f1f35 s1 DELETE FROM d WHERE id = @v
@@ -3673,19 +3498,14 @@
   rows 1
 >>> 7d5fd4ed s1 ROLLBACK
   ok 0
->>> 26bb3904 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 7cbef856 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 1746f3a7 s1 BEGIN
   ok 0
 >>> 321f67c9 s1 UPDATE d SET x = 1 WHERE id IN (@v, 5)
@@ -3757,19 +3577,14 @@
   rows 1
 >>> 6f5fbee3 s1 ROLLBACK
   ok 0
->>> 29bb3dbd s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 7bbef6c3 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 0d46e3e9 s1 BEGIN
   ok 0
 >>> 715f1a7c s1 DELETE FROM d WHERE id = @v
@@ -3781,19 +3596,14 @@
   rows 1
 >>> 6e5fbd50 s1 ROLLBACK
   ok 0
->>> 28bb3c2a s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 7abef530 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 1a4936f7 s1 BEGIN
   ok 0
 >>> 2f1f6310 s1 UPDATE d SET x = 1 WHERE id IN (@v, 5)
@@ -3859,19 +3669,14 @@
   rows 1
 >>> f25cbb85 s1 ROLLBACK
   ok 0
->>> 23bb344b s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 81bf0035 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 1c493a1d s1 BEGIN
   ok 0
 >>> 725f1c0f s1 DELETE FROM d WHERE id = @v
@@ -3883,19 +3688,14 @@
   rows 1
 >>> ef5cb6cc s1 ROLLBACK
   ok 0
->>> 22bb32b8 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 80befea2 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 1b49388a s1 BEGIN
   ok 0
 >>> 301f64a3 s1 UPDATE d SET x = 1 WHERE id IN (@v, 5)
@@ -3960,19 +3760,14 @@
   rows 1
 >>> ed5cb3a6 s1 ROLLBACK
   ok 0
->>> 25bb3771 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 7fbefd0f s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 15492f18 s1 BEGIN
   ok 0
 >>> 775f23ee s1 DELETE FROM d WHERE id = @v
@@ -3984,19 +3779,14 @@
   rows 1
 >>> ee5cb539 s1 ROLLBACK
   ok 0
->>> 24bb35de s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 7ebefb7c s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 184933d1 s1 BEGIN
   ok 0
 >>> 3d1f791a s1 UPDATE d SET x = 1 WHERE id IN (@v, 5)
@@ -4061,19 +3851,14 @@
   rows 1
 >>> ec5cb213 s1 ROLLBACK
   ok 0
->>> 1fbb2dff s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 85bf0681 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 12492a5f s1 BEGIN
   ok 0
 >>> 785f2581 s1 DELETE FROM d WHERE id = @v
@@ -4085,19 +3870,14 @@
   rows 1
 >>> f95cc68a s1 ROLLBACK
   ok 0
->>> 1ebb2c6c s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 84bf04ee s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 114928cc s1 BEGIN
   ok 0
 >>> 3e1f7aad s1 UPDATE d SET x = 1 WHERE id IN (@v, 5)
@@ -4168,19 +3948,14 @@
   rows 1
 >>> eb5a71e9 s1 ROLLBACK
   ok 0
->>> 95b398fc s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 83c141f2 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 0942606f s1 BEGIN
   ok 0
 >>> beb41d9b s1 DELETE FROM d WHERE id = @v
@@ -4192,19 +3967,14 @@
   rows 1
 >>> ea5a7056 s1 ROLLBACK
   ok 0
->>> 96b39a8f s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 84c14385 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 0a426202 s1 BEGIN
   ok 0
 >>> 587a643f s1 UPDATE d SET x = 1 WHERE id IN (@v, 5)
@@ -4276,19 +4046,14 @@
   rows 1
 >>> e85a6d30 s1 ROLLBACK
   ok 0
->>> 97b39c22 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 81c13ecc s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 04425890 s1 BEGIN
   ok 0
 >>> bdb41c08 s1 DELETE FROM d WHERE id = @v
@@ -4300,19 +4065,14 @@
   rows 1
 >>> ef5a7835 s1 ROLLBACK
   ok 0
->>> 98b39db5 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 82c1405f s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 05425a23 s1 BEGIN
   ok 0
 >>> 577a62ac s1 UPDATE d SET x = 1 WHERE id IN (@v, 5)
@@ -4384,19 +4144,14 @@
   rows 1
 >>> ed5a750f s1 ROLLBACK
   ok 0
->>> 91b392b0 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 7fc13ba6 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 07425d49 s1 BEGIN
   ok 0
 >>> c0b420c1 s1 DELETE FROM d WHERE id = @v
@@ -4408,19 +4163,14 @@
   rows 1
 >>> ec5a737c s1 ROLLBACK
   ok 0
->>> 92b39443 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 80c13d39 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 10426b74 s1 BEGIN
   ok 0
 >>> 5a7a6765 s1 UPDATE d SET x = 1 WHERE id IN (@v, 5)
@@ -4492,19 +4242,14 @@
   rows 1
 >>> f25a7cee s1 ROLLBACK
   ok 0
->>> 93b395d6 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 7dc13880 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 0e44a6e5 s1 BEGIN
   ok 0
 >>> bfb41f2e s1 DELETE FROM d WHERE id = @v
@@ -4516,19 +4261,14 @@
   rows 1
 >>> e55829e0 s1 ROLLBACK
   ok 0
->>> 94b39769 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 7ec13a13 s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 0d44a552 s1 BEGIN
   ok 0
 >>> 597a65d2 s1 UPDATE d SET x = 1 WHERE id IN (@v, 5)
@@ -4594,19 +4334,14 @@
   rows 1
 >>> e7582d06 s1 ROLLBACK
   ok 0
->>> 9db3a594 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 8bc14e8a s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 0b44a22c s1 BEGIN
   ok 0
 >>> c2b423e7 s1 DELETE FROM d WHERE id = @v
@@ -4618,19 +4353,14 @@
   rows 1
 >>> e8582e99 s1 ROLLBACK
   ok 0
->>> 9eb3a727 s1 ANALYZE TABLE b, b0, u, u0, d, d0
+>>> 8cc1501d s1 ANALYZE TABLE d
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
   test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
-  rows 6
+  rows 1
 >>> 0a44a099 s1 BEGIN
   ok 0
 >>> 547a5df3 s1 UPDATE d SET x = 1 WHERE id IN (@v, 5)
@@ -4710,21 +4440,14 @@
   rows 1
 >>> ea5831bf s1 ROLLBACK
   ok 0
->>> 37905e0a s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 38a09b5e s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 08449d73 s1 BEGIN
   ok 0
 >>> 911f2f94 s1 DELETE FROM n WHERE id = @v
@@ -4736,21 +4459,14 @@
   rows 1
 >>> eb583352 s1 ROLLBACK
   ok 0
->>> 38905f9d s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 39a09cf1 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 07449be0 s1 BEGIN
   ok 0
 >>> 130f3938 s1 UPDATE n SET x = 1 WHERE id IN (@v, 5)
@@ -4823,21 +4539,14 @@
   rows 1
 >>> ed583678 s1 ROLLBACK
   ok 0
->>> 35905ae4 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 36a09838 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 1544b1ea s1 BEGIN
   ok 0
 >>> 921f3127 s1 DELETE FROM n WHERE id = @v
@@ -4849,21 +4558,14 @@
   rows 1
 >>> ee58380b s1 ROLLBACK
   ok 0
->>> 36905c77 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 37a099cb s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 9c3d37aa s1 BEGIN
   ok 0
 >>> 140f3acb s1 UPDATE n SET x = 1 WHERE id IN (@v, 5)
@@ -4936,21 +4638,14 @@
   rows 1
 >>> ee69812c s1 ROLLBACK
   ok 0
->>> 339057be s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 3ca0a1aa s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 9a3d3484 s1 BEGIN
   ok 0
 >>> 931f32ba s1 DELETE FROM n WHERE id = @v
@@ -4962,21 +4657,14 @@
   rows 1
 >>> f16985e5 s1 ROLLBACK
   ok 0
->>> 34905951 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 3da0a33d s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 9b3d3617 s1 BEGIN
   ok 0
 >>> 150f3c5e s1 UPDATE n SET x = 1 WHERE id IN (@v, 5)
@@ -5048,21 +4736,14 @@
   rows 1
 >>> eb697c73 s1 ROLLBACK
   ok 0
->>> 31905498 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 3aa09e84 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 993d32f1 s1 BEGIN
   ok 0
 >>> 941f344d s1 DELETE FROM n WHERE id = @v
@@ -5074,21 +4755,14 @@
   rows 1
 >>> ea697ae0 s1 ROLLBACK
   ok 0
->>> 3290562b s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 3ba0a017 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 963d2e38 s1 BEGIN
   ok 0
 >>> 160f3df1 s1 UPDATE n SET x = 1 WHERE id IN (@v, 5)
@@ -5160,21 +4834,14 @@
   rows 1
 >>> ec697e06 s1 ROLLBACK
   ok 0
->>> 2f905172 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 30a08ec6 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 943d2b12 s1 BEGIN
   ok 0
 >>> 8d1f2948 s1 DELETE FROM n WHERE id = @v
@@ -5186,21 +4853,14 @@
   rows 1
 >>> f7698f57 s1 ROLLBACK
   ok 0
->>> 30905305 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 31a09059 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 953d2ca5 s1 BEGIN
   ok 0
 >>> 170f3f84 s1 UPDATE n SET x = 1 WHERE id IN (@v, 5)
@@ -5272,21 +4932,14 @@
   rows 1
 >>> e9673ab6 s1 ROLLBACK
   ok 0
->>> b8469d57 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 78d6c3d3 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 813f4bc0 s1 BEGIN
   ok 0
 >>> 8e1f2adb s1 DELETE FROM n WHERE id = @v
@@ -5298,21 +4951,14 @@
   rows 1
 >>> ea673c49 s1 ROLLBACK
   ok 0
->>> b7469bc4 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 77d6c240 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 843f5079 s1 BEGIN
   ok 0
 >>> 180f4117 s1 UPDATE n SET x = 1 WHERE id IN (@v, 5)
@@ -5384,21 +5030,14 @@
   rows 1
 >>> e8673923 s1 ROLLBACK
   ok 0
->>> ba46a07d s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 7ad6c6f9 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 863f539f s1 BEGIN
   ok 0
 >>> 8f1f2c6e s1 DELETE FROM n WHERE id = @v
@@ -5410,21 +5049,14 @@
   rows 1
 >>> ed674102 s1 ROLLBACK
   ok 0
->>> b9469eea s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 79d6c566 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 853f520c s1 BEGIN
   ok 0
 >>> 190f42aa s1 UPDATE n SET x = 1 WHERE id IN (@v, 5)
@@ -5490,21 +5122,14 @@
   rows 1
 >>> eb673ddc s1 ROLLBACK
   ok 0
->>> b446970b s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 7cd6ca1f s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 873f5532 s1 BEGIN
   ok 0
 >>> 901f2e01 s1 DELETE FROM n WHERE id = @v
@@ -5516,21 +5141,14 @@
   rows 1
 >>> ec673f6f s1 ROLLBACK
   ok 0
->>> b3469578 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 7bd6c88c s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 8a3f59eb s1 BEGIN
   ok 0
 >>> 1a0f443d s1 UPDATE n SET x = 1 WHERE id IN (@v, 5)
@@ -5596,21 +5214,14 @@
   rows 1
 >>> f26748e1 s1 ROLLBACK
   ok 0
->>> b6469a31 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 7ed6cd45 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 1037de18 s1 BEGIN
   ok 0
 >>> 891f22fc s1 DELETE FROM n WHERE id = @v
@@ -5622,21 +5233,14 @@
   rows 1
 >>> 83645b8d s1 ROLLBACK
   ok 0
->>> b546989e s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 7dd6cbb2 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 1137dfab s1 BEGIN
   ok 0
 >>> 0b0f2ca0 s1 UPDATE n SET x = 1 WHERE id IN (@v, 5)
@@ -5704,21 +5308,14 @@
   rows 1
 >>> 81645867 s1 ROLLBACK
   ok 0
->>> b04690bf s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 80d6d06b s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 1337e2d1 s1 BEGIN
   ok 0
 >>> 8a1f248f s1 DELETE FROM n WHERE id = @v
@@ -5730,21 +5327,14 @@
   rows 1
 >>> 806456d4 s1 ROLLBACK
   ok 0
->>> af468f2c s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 7fd6ced8 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 1437e464 s1 BEGIN
   ok 0
 >>> 0c0f2e33 s1 UPDATE n SET x = 1 WHERE id IN (@v, 5)
@@ -5816,21 +5406,14 @@
   rows 1
 >>> 7e6453ae s1 ROLLBACK
   ok 0
->>> 263efbbc s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 06cf5498 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 1637e78a s1 BEGIN
   ok 0
 >>> 1e1a4735 s1 DELETE FROM n WHERE id = @v
@@ -5842,21 +5425,14 @@
   rows 1
 >>> 7d64521b s1 ROLLBACK
   ok 0
->>> 273efd4f s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 07cf562b s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 1737e91d s1 BEGIN
   ok 0
 >>> 8ef9d921 s1 UPDATE n SET x = 1 WHERE id IN (@v, 5)
@@ -5928,21 +5504,14 @@
   rows 1
 >>> 7b644ef5 s1 ROLLBACK
   ok 0
->>> 283efee2 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 08cf57be s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 0937d313 s1 BEGIN
   ok 0
 >>> 1d1a45a2 s1 DELETE FROM n WHERE id = @v
@@ -5954,21 +5523,14 @@
   rows 1
 >>> 7a644d62 s1 ROLLBACK
   ok 0
->>> 293f0075 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 09cf5951 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 963aefa1 s1 BEGIN
   ok 0
 >>> 8df9d78e s1 UPDATE n SET x = 1 WHERE id IN (@v, 5)
@@ -6040,21 +5602,14 @@
   rows 1
 >>> 7e621517 s1 ROLLBACK
   ok 0
->>> 223ef570 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 0acf5ae4 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 943aec7b s1 BEGIN
   ok 0
 >>> 1c1a440f s1 DELETE FROM n WHERE id = @v
@@ -6066,21 +5621,14 @@
   rows 1
 >>> 7f6216aa s1 ROLLBACK
   ok 0
->>> 233ef703 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 0bcf5c77 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 933aeae8 s1 BEGIN
   ok 0
 >>> 8cf9d5fb s1 UPDATE n SET x = 1 WHERE id IN (@v, 5)
@@ -6152,21 +5700,14 @@
   rows 1
 >>> 79620d38 s1 ROLLBACK
   ok 0
->>> 243ef896 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 0ccf5e0a s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 993af45a s1 BEGIN
   ok 0
 >>> 1b1a427c s1 DELETE FROM n WHERE id = @v
@@ -6178,21 +5719,14 @@
   rows 1
 >>> 7a620ecb s1 ROLLBACK
   ok 0
->>> 253efa29 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> 0dcf5f9d s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 983af2c7 s1 BEGIN
   ok 0
 >>> 8bf9d468 s1 UPDATE n SET x = 1 WHERE id IN (@v, 5)
@@ -6259,21 +5793,14 @@
   rows 1
 >>> 7c6211f1 s1 ROLLBACK
   ok 0
->>> 2e3f0854 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> fecf4800 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 8e3ae309 s1 BEGIN
   ok 0
 >>> 1a1a40e9 s1 DELETE FROM n WHERE id = @v
@@ -6285,21 +5812,14 @@
   rows 1
 >>> 756206ec s1 ROLLBACK
   ok 0
->>> 2f3f09e7 s1 ANALYZE TABLE b, b0, u, u0, d, d0, n, n0
+>>> ffcf4993 s1 ANALYZE TABLE n
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
 # Msg_text medium_blob(1572864,31) charset 255
   = Table | Op | Msg_type | Msg_text
-  test.b | analyze | status | OK
-  test.b0 | analyze | status | OK
-  test.u | analyze | status | OK
-  test.u0 | analyze | status | OK
-  test.d | analyze | status | OK
-  test.d0 | analyze | status | OK
   test.n | analyze | status | OK
-  test.n0 | analyze | status | OK
-  rows 8
+  rows 1
 >>> 8d3ae176 s1 BEGIN
   ok 0
 >>> 92f9df6d s1 UPDATE n SET x = 1 WHERE id IN (@v, 5)
