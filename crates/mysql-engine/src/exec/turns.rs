@@ -14,7 +14,9 @@ use mysql_types::{Error, Result};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+use tokio::sync::oneshot;
 
 /// So long a call has its worker for itself.
 pub const HOLD: Duration = Duration::from_millis(20);
@@ -33,11 +35,94 @@ const SHORT: usize = 64;
 const PLACES: usize = 16;
 const PLACES_NODE: usize = 64;
 
+/// Places for so many statements. The next one goes to the owner who has the fewest, and there to who came first: however many
+/// databases somebody has, another owner's statement doesn't wait behind all of theirs.
+struct Places(Mutex<Given>);
+
+struct Given {
+    free: usize,
+    came: u64,
+    /// Those who have one or wait for one.
+    owners: HashMap<Arc<str>, Owner>,
+}
+
+#[derive(Default)]
+struct Owner {
+    has: usize,
+    /// (Some may have gone meanwhile.)
+    wait: VecDeque<(u64, oneshot::Sender<OnePlace>)>,
+}
+
+/// One of them, until it is dropped: also on its way to somebody who has gone.
+struct OnePlace {
+    of: Option<Arc<Places>>,
+    owner: Arc<str>,
+}
+
+impl Drop for OnePlace {
+    fn drop(&mut self) {
+        let Some(of) = self.of.take() else { return };
+        let mut g = of.0.lock().unwrap();
+        g.free += 1;
+        g.owners.get_mut(&self.owner).expect("it has one").has -= 1;
+        g.hand_out(&of, &self.owner);
+    }
+}
+
+impl Given {
+    /// `owner` has one less, or one more waits.
+    fn hand_out(&mut self, of: &Arc<Places>, owner: &Arc<str>) {
+        while self.free > 0 {
+            let next = self.owners.iter().filter_map(|(name, o)| o.wait.front().map(|w| (o.has, w.0, name))).min();
+            let Some(name) = next.map(|n| n.2.clone()) else { break };
+            let o = self.owners.get_mut(&name).expect("just seen");
+            let (_, told) = o.wait.pop_front().expect("just seen");
+            match told.send(OnePlace { of: Some(of.clone()), owner: name.clone() }) {
+                Ok(()) => (o.has, self.free) = (o.has + 1, self.free - 1),
+                Err(mut place) => {
+                    place.of = None;
+                    self.forget(&name);
+                }
+            }
+        }
+        self.forget(owner);
+    }
+
+    fn forget(&mut self, owner: &Arc<str>) {
+        if self.owners.get(owner).is_some_and(|o| o.has == 0 && o.wait.is_empty()) {
+            self.owners.remove(owner);
+        }
+    }
+}
+
+impl Places {
+    fn new(free: usize) -> Arc<Places> {
+        Arc::new(Places(Mutex::new(Given { free, came: 0, owners: HashMap::new() })))
+    }
+
+    async fn one(self: &Arc<Self>, owner: &Arc<str>) -> OnePlace {
+        let (told, hears) = oneshot::channel();
+        {
+            let mut g = self.0.lock().unwrap();
+            g.came += 1;
+            let came = g.came;
+            g.owners.entry(owner.clone()).or_default().wait.push_back((came, told));
+            g.hand_out(self, owner);
+        }
+        hears.await.expect("whoever gives one back tells the next")
+    }
+
+    #[cfg(test)]
+    fn free(&self) -> usize {
+        self.0.lock().unwrap().free
+    }
+}
+
 /// How many wait for a turn, of a database's or of a node's.
 pub struct Turns {
     waiting: AtomicUsize,
     short: AtomicUsize,
-    places: Arc<Semaphore>,
+    places: Arc<Places>,
     /// Who waits for memory and keeps what they have. (Of a database.)
     pub line: budget::line::Line,
 }
@@ -50,17 +135,18 @@ impl Default for Turns {
 }
 
 /// A statement's place in both. Its calls find a thread to wait on.
-pub struct Placed(#[expect(dead_code, reason = "given back when it is dropped")] [OwnedSemaphorePermit; 2]);
+pub struct Placed(#[expect(dead_code, reason = "given back when it is dropped")] [OnePlace; 2]);
 
-/// The next place for a statement, first come, first served; `None` when it takes too long.
-pub async fn place(database: &Turns, node: &Turns, most: Duration) -> Option<Placed> {
-    let both = async { Some(Placed([database.places.clone().acquire_owned().await.ok()?, node.places.clone().acquire_owned().await.ok()?])) };
-    tokio::time::timeout(most, both).await.ok()?
+/// The next place for a statement of `owner`; `None` when it takes too long. (Whoever has one of the database's while they wait for the
+/// node's holds up nobody for long: those who have both give them back with every pause.)
+pub async fn place(database: &Turns, node: &Turns, owner: &Arc<str>, most: Duration) -> Option<Placed> {
+    let both = async { Placed([database.places.one(owner).await, node.places.one(owner).await]) };
+    tokio::time::timeout(most, both).await.ok()
 }
 
 impl Turns {
     fn of(places: usize) -> Turns {
-        Turns { waiting: AtomicUsize::new(0), short: AtomicUsize::new(0), places: Arc::new(Semaphore::new(places)), line: Default::default() }
+        Turns { waiting: AtomicUsize::new(0), short: AtomicUsize::new(0), places: Places::new(places), line: Default::default() }
     }
 
     pub fn of_node() -> Turns {
@@ -271,6 +357,49 @@ mod tests {
         assert_eq!(call.tick().unwrap_err().code, 1041);
     }
 
+    /// The next place is the owner's who has the fewest, however many of another's came before; and nothing is kept of who has gone.
+    #[tokio::test]
+    async fn the_next_place_goes_to_who_has_the_fewest() {
+        let (places, order) = (Places::new(2), Arc::new(Mutex::new(vec![])));
+        let settles = async || for _ in 0..5 { tokio::task::yield_now().await };
+        let come = |owner: &'static str| {
+            let (places, order) = (places.clone(), order.clone());
+            tokio::spawn(async move {
+                let place = places.one(&owner.into()).await;
+                order.lock().unwrap().push(owner);
+                place
+            })
+        };
+        let (first, second) = (come("a").await.unwrap(), come("a").await.unwrap());
+        order.lock().unwrap().clear();
+        let mut wait = vec![];
+        for owner in ["a", "a", "a", "b"] {
+            wait.push(come(owner));
+            settles().await;
+        }
+        // (One who waits goes.)
+        wait.remove(0).abort();
+        drop(first);
+        settles().await;
+        assert_eq!(*order.lock().unwrap(), ["b"]);
+        drop(second);
+        settles().await;
+        assert_eq!(*order.lock().unwrap(), ["b", "a"]);
+        // One is given to somebody who goes before they know of it.
+        let c = "c".into();
+        let mut goes = Box::pin(places.one(&c));
+        assert!(tokio::time::timeout(Duration::ZERO, &mut goes).await.is_err());
+        drop(wait.pop().unwrap().await.unwrap());
+        drop(goes);
+        settles().await;
+        assert_eq!(*order.lock().unwrap(), ["b", "a", "a"]);
+        for w in wait {
+            drop(w.await.unwrap());
+        }
+        let g = places.0.lock().unwrap();
+        assert_eq!((g.free, g.owners.len()), (2, 0));
+    }
+
     /// A turn goes back whenever its statement waits. Who has waited for one in vain goes on without until it next waits, or it would wait
     /// before each row.
     #[tokio::test]
@@ -282,10 +411,13 @@ mod tests {
         killer.place().long();
         let take = async || killer.place().take_turn(&database, &node, &killer).await.unwrap();
         assert!(take().await && killer.place().is_placed());
-        assert_eq!((database.places.available_permits(), node.places.available_permits()), (PLACES - 1, PLACES_NODE - 1));
-        killer.runs().unwrap().waits(|| assert_eq!(database.places.available_permits(), PLACES));
+        assert_eq!((database.places.free(), node.places.free()), (PLACES - 1, PLACES_NODE - 1));
+        killer.runs().unwrap().waits(|| assert_eq!(database.places.free(), PLACES));
         assert!(!killer.place().is_placed());
-        let others = database.places.clone().acquire_many_owned(PLACES as u32).await.unwrap();
+        let mut others = vec![];
+        for _ in 0..PLACES {
+            others.push(database.places.one(&"a".into()).await);
+        }
         for waits in [true, false, false] {
             let began = Instant::now();
             assert!(!take().await);

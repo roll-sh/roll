@@ -456,7 +456,10 @@ pub struct Server {
 }
 
 /// `my-1` is one customer's, `my-2` another's, and so on.
-struct Two(Users);
+/// Whose a database is.
+type Owner = fn(&str) -> String;
+
+struct Two(Users, Owner);
 
 impl Catalog for Two {
     fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>> {
@@ -464,7 +467,7 @@ impl Catalog for Two {
     }
 
     fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<budget::Who>> {
-        Box::pin(async move { Some(budget::Who::new(&format!("owner of {db}"), db)) })
+        Box::pin(async move { Some(budget::Who::new(&(self.1)(db), db)) })
     }
 }
 
@@ -474,14 +477,19 @@ pub async fn two(cfg: Config) -> SocketAddr {
 }
 
 pub async fn several(cfg: Config, customers: usize) -> SocketAddr {
+    databases_of(cfg, customers, |db| format!("owner of {db}")).await
+}
+
+/// So many databases, whose owners `owner` says.
+pub async fn databases_of(cfg: Config, databases: usize, owner: Owner) -> SocketAddr {
     let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
     let store = kv_store::Store::new(tenant_log::Log::start("node", bucket, Default::default()).await.unwrap(), Default::default()).unwrap();
-    for n in 1..=customers {
+    for n in 1..=databases {
         store.create(&format!("mysql/my-{n}"), Duration::from_secs(3600)).await.unwrap();
     }
     let users = Users::default();
     let engine = mysql(store, &users);
-    let node = Node::new(cfg, Arc::new(Two(users)), engine);
+    let node = Node::new(cfg, Arc::new(Two(users, owner)), engine);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(node.serve_listener(listener, None));

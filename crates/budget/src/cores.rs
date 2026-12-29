@@ -874,6 +874,11 @@ impl Runs {
         self.cores.enter(&self.who, rested, waker)
     }
 
+    /// Whom it computes for.
+    pub fn who(&self) -> &Who {
+        &self.who
+    }
+
     /// Whether it may compute now. If not, it hears when.
     fn may(&self, waker: impl FnOnce() -> Waker) -> bool {
         let mut now = self.now.lock();
