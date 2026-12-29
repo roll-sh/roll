@@ -1948,3 +1948,169 @@ s1: DROP FUNCTION public.one, public.ids, public.vids, public.tag, public.tagged
 s1: DROP TABLE IF EXISTS mine
   s1 <- ok
 F1
+== the CHECKs, generated columns and triggers of a table go by the settings of the Execute, what the statement itself reads by those of the Bind
+s1: CREATE SCHEMA o
+  s1 <- ok
+s1: CREATE FUNCTION public.k() RETURNS int LANGUAGE sql STABLE AS 'SELECT 1'
+  s1 <- ok
+s1: CREATE FUNCTION o.k() RETURNS int LANGUAGE sql STABLE AS 'SELECT 2'
+  s1 <- ok
+s1: CREATE FUNCTION public.f() RETURNS int LANGUAGE sql STABLE AS 'SELECT k()'
+  s1 <- ok
+s1: CREATE FUNCTION public.fi() RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT k()'
+  s1 <- ok
+s1: CREATE FUNCTION public.pi() RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN k(); END'
+  s1 <- ok
+s1: CREATE TABLE lg(x text)
+  s1 <- ok
+s1: CREATE FUNCTION public.fires() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO public.lg VALUES (TG_NAME); RETURN NEW; END'
+  s1 <- ok
+s1: CREATE TABLE at_run(a int, d int DEFAULT public.f(), g int GENERATED ALWAYS AS (public.fi() + a) STORED, p int GENERATED ALWAYS AS (a * 0 + public.pi()) STORED, CHECK (public.f() = 2 OR a < 0))
+  s1 <- ok
+s1: CREATE TRIGGER one BEFORE INSERT ON at_run FOR EACH ROW WHEN (public.f() = 1) EXECUTE FUNCTION public.fires()
+  s1 <- ok
+s1: CREATE TRIGGER two AFTER INSERT ON at_run FOR EACH ROW WHEN (public.f() = 2) EXECUTE FUNCTION public.fires()
+  s1 <- ok
+s1: CREATE TABLE only_one(a int CHECK (public.fi() = 1))
+  s1 <- ok
+s1: \parse a INSERT INTO public.at_run(a) VALUES (1)
+  s1 <- ok
+s1: \parse b UPDATE public.at_run SET a = 7
+  s1 <- ok
+s1: \parse c INSERT INTO public.only_one VALUES (1)
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: \bind a pa
+  s1 <- ok
+s1: \bind b pb
+  s1 <- ok
+s1: \bind c pc
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: SET LOCAL search_path=o
+  s1 <- ok
+s1: \execute pa
+  s1 <- ok
+s1: \execute pb
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: SELECT * FROM public.at_run
+  s1 <- 7|1|9|2
+s1: SELECT * FROM public.lg
+  s1 <- two
+s1: \execute pc
+  s1 <- ERR 23514 new row for relation "only_one" violates check constraint "only_one_check"
+s1: \sync
+  s1 <- ok
+s1: ROLLBACK
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: \bind a pa
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: SELECT 1
+  s1 <- 1
+s1: \execute pa
+  s1 <- ERR 23514 new row for relation "at_run" violates check constraint "at_run_a_check"
+s1: \sync
+  s1 <- ok
+s1: ROLLBACK
+  s1 <- ok
+s1: DROP TABLE at_run, only_one, lg
+  s1 <- ok
+s1: DROP SCHEMA o CASCADE
+  s1 <- ok
+s1: DROP FUNCTION public.f, public.fi, public.pi, public.k, public.fires
+  s1 <- ok
+F1
+== a stable expression in FROM is worked out at the Execute
+s1: CREATE SCHEMA o
+  s1 <- ok
+s1: CREATE FUNCTION public.path_is() RETURNS text LANGUAGE sql STABLE AS 'SELECT current_setting(''search_path'')'
+  s1 <- ok
+s1: \parse a SELECT * FROM public.path_is()
+  s1 <- ok
+s1: \parse b SELECT * FROM (SELECT current_schema() AS x) z
+  s1 <- ok
+s1: \parse c SELECT * FROM (SELECT current_schema() AS x) z WHERE x = 'o'
+  s1 <- ok
+s1: \parse d SELECT max(x) FROM (SELECT current_schema() AS x) z
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: \bind a pa
+  s1 <- ok
+s1: \bind b pb
+  s1 <- ok
+s1: \bind c pc
+  s1 <- ok
+s1: \bind d pd
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: SET LOCAL search_path=o
+  s1 <- ok
+s1: \execute pa
+  s1 <- o
+s1: \execute pb
+  s1 <- o
+s1: \execute pc
+  s1 <- o
+s1: \execute pd
+  s1 <- o
+s1: \sync
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+s1: DROP SCHEMA o
+  s1 <- ok
+s1: DROP FUNCTION public.path_is
+  s1 <- ok
+F1
+== a function's body that isn't inlined reads what another session has made since the Bind
+s1: CREATE SCHEMA near
+  s1 <- ok
+s1: CREATE TABLE read_by(a int)
+  s1 <- ok
+s1: INSERT INTO read_by VALUES (1)
+  s1 <- ok
+s1: CREATE FUNCTION public.reads() RETURNS int LANGUAGE sql VOLATILE AS 'SELECT a FROM read_by LIMIT 1'
+  s1 <- ok
+s1: SET search_path=near,public
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: \parse a SELECT * FROM public.reads()
+  s1 <- ok
+s1: \parse b SELECT public.reads()
+  s1 <- ok
+s1: \bind a pa
+  s1 <- ok
+s1: \bind b pb
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: CREATE TABLE near.read_by AS SELECT 5 AS a
+  s2 <- ok
+s1: \execute pa
+  s1 <- 5
+s1: \execute pb
+  s1 <- 5
+s1: \sync
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+s1: RESET search_path
+  s1 <- ok
+s1: DROP SCHEMA near CASCADE
+  s1 <- ok
+s1: DROP TABLE read_by
+  s1 <- ok
+s1: DROP FUNCTION public.reads
+  s1 <- ok
+F1
