@@ -438,7 +438,8 @@ mod tests {
                         let began = Instant::now();
                         killer.place().take_turn(&database, &node, &killer).await.unwrap();
                         longest = longest.max(began.elapsed());
-                        std::thread::sleep(Duration::from_millis(2));
+                        // (As a long call does, it leaves the worker to others.)
+                        tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(2)));
                     }
                 });
                 budget::cores::Timed::new(&runs, None, work).await;
