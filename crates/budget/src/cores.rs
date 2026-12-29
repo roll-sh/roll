@@ -51,11 +51,12 @@ const ROUND: Duration = Duration::from_millis(2);
 /// A place that nobody had for so long: the runtime has had its turn meanwhile.
 const RESTED: Duration = Duration::from_micros(200);
 /// A place that is given back goes by way of the runtime ([`Cores::pass`]). The runtime's thread that has the task for it may be in a long
-/// piece of work, and no other one can take it from there. So after this it is asked again, from outside: then any of its threads can.
+/// piece of work, and no other one can take it from there. So after this it is asked again, from outside: then any of its threads can, if
+/// it has nothing else to run. (While all have, the place waits, for that is what it goes by the runtime for.)
 const LATE: Duration = Duration::from_millis(5);
-/// And when none did after so long, the next one has the place all the same: all of them are busy, or the runtime has ended. (Not sooner.
-/// Who is woken from outside runs once a thread looks there, and while all have much to do that takes longer than what is late.)
-const LOST: Duration = Duration::from_millis(50);
+/// And when none did after so long, the next one has the place all the same: all of them are in a long piece, or the runtime has ended.
+/// (Not sooner: with this at 5 ms, point reads beside a thousand long statements took 30 ms and not 4, 99% under.)
+const LOST: Duration = Duration::from_millis(200);
 /// So long after the last one was on its way nobody looks after them any more.
 const WATCHED: Duration = Duration::from_millis(100);
 /// Lately: of what somebody had, half counts after so long.
@@ -435,13 +436,15 @@ impl Cores {
     fn pass(self: &Arc<Self>) {
         let me = self.clone();
         match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => _ = runtime.spawn(async move {
-                // (It comes back when its worker has nothing else to run, and has looked at the sockets.)
-                tokio::task::yield_now().await;
-                me.arrives();
-            }),
+            Ok(runtime) => _ = runtime.spawn(me.goes_by()),
             Err(_) => _ = std::thread::spawn(move || me.arrives()),
         }
+    }
+
+    /// It comes back when its worker has nothing else to run, and has looked at the sockets.
+    async fn goes_by(self: Arc<Self>) {
+        tokio::task::yield_now().await;
+        self.arrives();
     }
 
     /// One that was on its way is there, unless it was late, and the next one has it already.
@@ -464,8 +467,7 @@ impl Cores {
             (again, state.watched)
         };
         for runtime in again {
-            let me = self.clone();
-            drop(runtime.spawn(async move { me.arrives() }));
+            drop(runtime.spawn(self.clone().goes_by()));
         }
         watched
     }
@@ -1456,7 +1458,7 @@ mod tests {
     /// that computed for seconds beside others that waited.)
     #[tokio::test]
     async fn a_place_doesnt_wait_for_a_thread_that_is_busy() {
-        for (all, most) in [(false, 45 * MS), (true, 500 * MS)] {
+        for (all, most) in [(false, 100 * MS), (true, 500 * MS)] {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
             let cores = Cores::new(1);
             let mut longest = vec![];
