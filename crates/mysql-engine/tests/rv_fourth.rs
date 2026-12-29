@@ -197,6 +197,7 @@ async fn a1_nobody_is_refused_for_the_others() {
         assert!(!failed(&c.run(q).await), "{q}");
         drop(c);
         over.store(true, Relaxed);
+        eprintln!("ROUND");
         println!("{what}, alone: {:.1?}, {} KB at most", began.elapsed(), watch.join().unwrap() >> 10);
         let connections = std::env::var("RV_MANY").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
         let began = Instant::now();
