@@ -133,6 +133,15 @@ pub(crate) fn record_type(cols: &[OutCol]) -> DataType {
     ty
 }
 
+/// A row of no named type is a `record`, whatever is in it (its type's oid is RECORDOID), and an array of them `record[]`.
+fn as_declared(t: &DataType) -> DataType {
+    match t {
+        DataType::Row(r) if r.oid == 0 => DataType::Record,
+        DataType::Array(e) => DataType::Array(as_declared(e).into()),
+        t => t.clone(),
+    }
+}
+
 /// convert_tuples_by_position compares fields as declared. A domain
 /// and its base type differ even if the value meets the constraints.
 fn row_mismatch(ctx: &ExecCtx, want: &crate::types::RowType, got: &crate::types::RowType) -> Option<String> {
@@ -142,6 +151,7 @@ fn row_mismatch(ctx: &ExecCtx, want: &crate::types::RowType, got: &crate::types:
     let want_at = |i: usize| want_domains.as_ref().and_then(|d| d.get(i).copied().flatten());
     let got_at = |i: usize| got_domains.as_ref().and_then(|d| d.get(i).copied().flatten());
     let i = want.fields.iter().zip(&got.fields).enumerate().position(|(i, ((_, w), (_, g)))| {
+        let (w, g) = (as_declared(w), as_declared(g));
         let base = if w.typmod() >= 0 { w != g } else { w.without_typmod() != g.without_typmod() };
         base || ((got.oid != 0 || got_domains.is_some()) && got_at(i) != want_at(i))
     });

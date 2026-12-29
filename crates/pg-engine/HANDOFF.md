@@ -51043,3 +51043,8 @@ conversion through text two, a cast to a length of a string's own type one. Gold
 
 `ALTER TABLE c ALTER a TYPE text COLLATE "C"`, a in a foreign key to a column under a collation that isn't deterministic, was accepted: a child row could be left without a parent, and a dump's `ADD CONSTRAINT` failed. 42P21 now, from the rule that
 ADD FOREIGN KEY has (`fk_columns_fit`), for either side of the key and before a row is converted; an ALTER TABLE with several ALTER COLUMN TYPE looked at neither types nor collations (`fks_still_fit` in `combined_rewrite`). Golden a371_fk_collation.
+
+### A record column takes any anonymous row (a371-84)
+
+`FOR r IN SELECT 1 a, row(1, 2) b LOOP RETURN NEXT r` of a function read `AS t(a int, b record)` failed, "Returned type record does not match expected type record": `row_mismatch` compared the rows' shapes, where 18.6 has one type for all of them.
+Found by the farm (recursive queries with SEARCH in a function). Golden a371_record_columns.
