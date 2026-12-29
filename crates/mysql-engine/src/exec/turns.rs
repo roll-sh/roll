@@ -227,6 +227,40 @@ mod tests {
         assert_eq!(call.join().unwrap(), Ok(()));
     }
 
+    /// One that began with room and takes longer than [`HOLD`] is as short as before: that there is none by then is no error either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_short_call_that_takes_longer_is_no_error_when_too_many_wait() {
+        use crate::exec::work::{Budget, Evaluation, Work, WorkOptions};
+        use mysql_types::Host;
+        let dir = tempfile::tempdir().unwrap();
+        let work = Work::new(WorkOptions::new(dir.path())).unwrap();
+        let (cores, who) = (budget::cores::Cores::new(1), budget::Who::new("a", "a"));
+        let (turns, killer) = (Arc::new(Turns::default()), Killer::default());
+        killer.computes(cores.runs(&who));
+        let call = Evaluation::new(Budget::new(work, None), killer.clone(), turns.clone());
+        killer.place().begin(true, &Default::default());
+        call.aside_if_there_is_room().unwrap();
+        // Others come, and one of them has the core.
+        turns.waiting.store(WAITING * MORE, Relaxed);
+        turns.short.store(SHORT, Relaxed);
+        let other = Killer::default();
+        other.computes(cores.runs(&budget::Who::new("b", "b")));
+        let waits = std::thread::spawn({
+            let other = other.clone();
+            move || next(&Turns::default(), &Turns::default(), &other)
+        });
+        while !cores.wanted() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(HOLD + Duration::from_millis(5));
+        call.tick().unwrap();
+        waits.join().unwrap().unwrap();
+        // A second later it isn't a short one any more.
+        std::thread::sleep(super::super::work::SHORT_CALL + HOLD);
+        killer.place().is_short(false);
+        assert_eq!(call.tick().unwrap_err().code, 1041);
+    }
+
     /// With no room for one more, a call of some milliseconds goes on without a turn, and so do its checks. A long one ends its statement.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_short_call_is_no_error_when_too_many_wait() {
