@@ -286,8 +286,8 @@ impl Evaluation {
         Ok(())
     }
 
-    /// The same of a call that isn't worth an error: with too many waiting, a statement begins again if it can wait then, and goes on
-    /// without a turn if not.
+    /// The same of a call that isn't worth an error: with too many waiting, a statement begins again if it can wait then. If not it's one
+    /// more, and with far too many it goes on without a turn.
     fn give_way_if_there_is_room(&self) -> Result<()> {
         let (turn, place) = (self.give_way(), self.killer.place());
         if !matches!(&turn, Err(e) if e.code == 1041) {
@@ -297,8 +297,10 @@ impl Evaluation {
         if !place.is_short(true) && place.can_wait() {
             return turn;
         }
-        place.goes_without();
-        turns::hand_on();
+        if !place.is_without() {
+            place.goes_without();
+            return self.give_way_if_there_is_room();
+        }
         self.rested();
         Ok(())
     }

@@ -41,7 +41,7 @@ pub struct Place {
     /// ([`turns::place`]).
     long: AtomicBool,
     crowded: AtomicBool,
-    /// What found no room was a call of some milliseconds: to have no turn is no error then, and it goes on without one.
+    /// What found no room was a call of some milliseconds: to have no turn is no error then, and more of them may wait on a thread.
     short: AtomicBool,
     without: AtomicBool,
     turn: Mutex<Option<Placed>>,
@@ -104,7 +104,7 @@ impl Place {
         self.short.swap(short, Relaxed)
     }
 
-    /// It has waited for a turn in vain. Whether it goes on without one.
+    /// It has waited for a turn in vain. Whether it goes on without one ([`turns::next`]).
     pub fn goes_without(&self) -> bool {
         let short = self.short.load(Relaxed);
         self.without.fetch_or(short, Relaxed);

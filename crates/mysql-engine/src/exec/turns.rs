@@ -24,6 +24,9 @@ const WAITING_NODE: usize = 128;
 /// One that can't begin again finds a thread when there are so many times as many.
 const MORE: usize = 3;
 const MORE_NODE: usize = 2;
+/// And one whose call isn't worth an error when there are so many. Computing at once instead, 250 of them took six times as long.
+const SHORT: usize = 8;
+const SHORT_NODE: usize = 3;
 /// Statements that have a place, beside those.
 const PLACES: usize = 16;
 const PLACES_NODE: usize = 64;
@@ -83,12 +86,13 @@ impl Drop for Waits<'_> {
 /// first, or when too many wait.
 pub fn next(database: &Turns, node: &Turns, killer: &Killer) -> Result<()> {
     let Some(runs) = killer.runs() else { return Ok(()) };
-    let again = killer.place().can_begin_again();
+    let place = killer.place();
+    let (more, more_node) = if place.is_without() { (SHORT, SHORT_NODE) } else if place.can_begin_again() { (1, 1) } else { (MORE, MORE_NODE) };
     let mut waits = None;
     runs.go_on(|| {
         if waits.is_none() && !killer.place().is_placed() {
-            let of = |t, most, more| Waits::new(t, most * if again { 1 } else { more });
-            waits = Some(of(database, WAITING, MORE).and_then(|d| Ok((d, of(node, WAITING_NODE, MORE_NODE)?))).inspect_err(|_| killer.place().crowded())?);
+            let (d, n) = (Waits::new(database, WAITING * more), Waits::new(node, WAITING_NODE * more_node));
+            waits = Some(d.and_then(|d| Ok((d, n?))).inspect_err(|_| killer.place().crowded())?);
         }
         killer.listen()
     })
@@ -172,7 +176,7 @@ mod tests {
         first.computes(cores.runs(&who));
         next(&Turns::default(), &Turns::default(), &first).unwrap();
         let (turns, killer) = (Arc::new(Turns::default()), Killer::default());
-        turns.waiting.store(WAITING * MORE, Relaxed);
+        turns.waiting.store(WAITING * SHORT, Relaxed);
         killer.computes(cores.runs(&who));
         let call = Evaluation::new(Budget::new(work, None), killer.clone(), turns);
         // One that can wait begins again, and waits for a turn. When it had none it goes on.
