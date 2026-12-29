@@ -1,0 +1,65 @@
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM (SELECT current_schema() AS x) z
+QUERY PLAN:text
+Result
+  Output: "current_schema"()
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT x || '!' FROM (SELECT current_schema() AS x) z
+QUERY PLAN:text
+Result
+  Output: (("current_schema"())::text || '!'::text)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM (SELECT current_schema() AS x) z WHERE x = 'o'
+QUERY PLAN:text
+Result
+  Output: "current_schema"()
+  One-Time Filter: ("current_schema"() = 'o'::name)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM (SELECT 1 AS a) z WHERE current_schema() = 'o'
+QUERY PLAN:text
+Result
+  Output: 1
+  One-Time Filter: ("current_schema"() = 'o'::name)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT max(x) FROM (SELECT current_schema() AS x) z
+QUERY PLAN:text
+Aggregate
+  Output: max(("current_schema"())::text)
+  ->  Result
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT max(x::text) FROM (SELECT 1 AS x) z
+QUERY PLAN:text
+Aggregate
+  Output: max('1'::text)
+  ->  Result
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM (VALUES (current_schema())) v
+QUERY PLAN:text
+Result
+  Output: "current_schema"()
+-- EXPLAIN
+
+> SELECT x || '!' FROM (SELECT current_schema() AS x) z
+?column?:text
+public!
+-- SELECT 1
+
+> SELECT * FROM (SELECT current_schema() AS x) z WHERE x = 'o'
+x:name
+-- SELECT 0
+
+> SELECT count(*), max(x) FROM (SELECT current_schema() AS x) z WHERE x = 'public'
+count:int8 | max:text
+1 | public
+-- SELECT 1
+
+> SELECT * FROM (SELECT 1 AS a) z WHERE current_schema() = 'public'
+a:int4
+1
+-- SELECT 1
+
