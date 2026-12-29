@@ -1096,13 +1096,22 @@ impl Broker {
         let cutoff = now - self.config.idle_unload_ms;
         let producer_cutoff = now_ms() - self.config.txn.producer_id_expiration_ms;
         for s in self.served_streams() {
+            // (One that's being taken over isn't all there yet.)
+            let tenure = s.tenure.serving();
+            if self.fleet.is_some() && !matches!(tenure, crate::fleet::Serving::Yes { .. }) {
+                continue;
+            }
+            let ours = || self.fleet.is_none() || s.tenure.serving() == tenure;
             if self.fleet.is_some()
                 && let Err(e) = self.gc_wal(&s).await
             {
                 debug!(stream = %s.id, error = %e, "deleting write-ahead log objects");
             }
-            for t in s.topics() {
+            'stream: for t in s.topics() {
                 for p in t.partitions() {
+                    if !ours() {
+                        break 'stream;
+                    }
                     let had = p.loaded().is_some();
                     if !had && now < p.next_clean_ms.load(Ordering::Relaxed) {
                         continue;
@@ -1114,13 +1123,14 @@ impl Broker {
                     if let Err(e) = self.clean_partition(&s, &t, &p, None).await {
                         warn!(topic = %t.name, partition = p.index, error = %e.message(), "retention failed");
                     }
-                    if let Some(log) = p.loaded() {
+                    // (Asked once it's there: then it's this tenure's log, all replayed.)
+                    if let Some(log) = p.loaded().filter(|_| ours()) {
                         log.expire_producers(producer_cutoff);
                         if let Err(e) = self.compact_partition(&s, &t, &p, &log).await {
                             warn!(topic = %t.name, partition = p.index, error = %e, "compaction failed");
                         }
                     }
-                    if !had || p.last_used_ms.load(Ordering::Relaxed) < cutoff {
+                    if ours() && (!had || p.last_used_ms.load(Ordering::Relaxed) < cutoff) {
                         self.unload(&t, &p);
                     }
                 }

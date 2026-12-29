@@ -618,6 +618,11 @@ impl Broker {
     }
 
     async fn gc_wal_turn(self: &Arc<Self>, s: &Arc<Stream>) -> anyhow::Result<usize> {
+        // Only its owner knows what's open, and only once it has taken over.
+        let tenure = s.tenure.serving();
+        if !matches!(tenure, Serving::Yes { .. }) {
+            return Ok(0);
+        }
         let (b, id) = (self.clone(), s.id.clone());
         let rows = blocking(move || b.store.wal_after(&id, -1, GC_ROWS)).await?;
         let now = crate::ids::now_ms();
@@ -651,7 +656,7 @@ impl Broker {
             }
             done.push(r);
         }
-        if done.is_empty() {
+        if done.is_empty() || s.tenure.serving() != tenure {
             return Ok(0);
         }
         let (b, id, last) = (self.clone(), s.id.clone(), done[done.len() - 1].seq);
