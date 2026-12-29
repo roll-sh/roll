@@ -855,8 +855,12 @@ impl Session {
                     Ok(got) => return got.inspect(|_| waits.got(std::time::Instant::now())),
                     Err(_) => {
                         let now = std::time::Instant::now();
-                        if waits.goes(&hold, statements(), now) || place.has_locks() && waits.stands(began, now) {
+                        if waits.goes(&hold, statements(), now) {
                             return Err(budget::Full::Database);
+                        }
+                        // Now or not at all: whose room is lacking is said there.
+                        if place.has_locks() && waits.stands(began, now) {
+                            return hold.wait_for_place(n, tokio::time::Instant::now()).await;
                         }
                     }
                 }
