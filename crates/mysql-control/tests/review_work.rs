@@ -19,6 +19,10 @@ async fn work(n: &Node, id: &str) -> i64 {
     n.ok("GET", &format!("/v1/mysql/databases/{id}/usage"), Value::Null).await["work_ms"].as_i64().unwrap()
 }
 
+/// As in rolld: no database opens where nobody counts what a statement takes.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 const FOREVER: &str = "SELECT COUNT(*) FROM s a JOIN s b JOIN s c JOIN s d WHERE a.n + b.n + c.n + d.n = -1";
 
 async fn tables(n: &Node, url: &str) {
@@ -82,7 +86,8 @@ async fn what_is_counted_is_what_was_used_and_whose_it_was() {
     let idle = work(&n, &waits).await;
     println!("20 clients that waited 12 s: {idle} ms");
     assert!(all.iter().all(|a| a.2 <= a.3 + 30 && a.2 * 2 > a.3), "{all:?}");
-    assert!(idle < 200, "{idle}");
+    // (They waited 240 s in all. What it does cost is a command for each, 10 to 30 ms in a debug build: see `what_small_commands_count`.)
+    assert!(idle < 2400, "{idle}");
 }
 
 /// A node stops while a statement computes: what that had until then is in the usage.
@@ -122,4 +127,78 @@ async fn what_reading_counts() {
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     println!("150 MB of comments: {} ms counted, {} ms used by the process and its client", work(&n, &id).await - before, cpu() - used);
+}
+
+/// Where the time of clients that only wait comes from: from their number, or from how long they wait. Beside others who compute, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn what_waiting_counts() {
+    let shared = Shared::new("rv_work_wait");
+    let n = shared.node("test", None).await;
+    let (busy, url) = n.create("busy").await;
+    tables(&n, &url).await;
+    for others in [0, 4] {
+        let mut computes = vec![];
+        for _ in 0..others {
+            let mut c = n.connect(&url).await.unwrap();
+            computes.push(tokio::spawn(async move { _ = c.query_drop(FOREVER).await }));
+        }
+        let (id, other) = n.create(&format!("waits{others}")).await;
+        let mut all = vec![];
+        for _ in 0..20 {
+            all.push(n.connect(&other).await.unwrap());
+        }
+        for (round, sql) in ["SELECT SLEEP(1)", "SELECT SLEEP(1)", "SELECT SLEEP(1)", "SELECT SLEEP(8)", "SELECT SLEEP(8)"].into_iter().enumerate() {
+            let before = work(&n, &id).await;
+            let mut tasks = vec![];
+            for mut c in all.drain(..) {
+                tasks.push(tokio::spawn(async move {
+                    c.query_drop(sql).await.unwrap();
+                    c
+                }));
+            }
+            for t in tasks {
+                all.push(t.await.unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            println!("beside {others} who compute, round {round}, 20 times {sql}: {} ms", work(&n, &id).await - before);
+        }
+        computes.iter().for_each(|c| c.abort());
+        println!("(the busy ones have {} ms)", work(&n, &busy).await);
+    }
+}
+
+/// Small commands one after the other, and twenty at once: what is counted, and what the whole process used, its clients too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn what_small_commands_count() {
+    let shared = Shared::new("rv_work_small");
+    let n = shared.node("test", None).await;
+    let (id, url) = n.create("d").await;
+    let mut all = vec![];
+    for _ in 0..20 {
+        all.push(n.connect(&url).await.unwrap());
+    }
+    for _ in 0..2 {
+        for (at_once, times, sql) in [(1, 200, "SELECT 1 + 1"), (1, 100, "SELECT SLEEP(0.03)"), (20, 10, "SELECT 1 + 1"), (20, 10, "SELECT SLEEP(0.3)")] {
+            let (before, used) = (work(&n, &id).await, cpu());
+            let rest = all.split_off(at_once);
+            let mut tasks = vec![];
+            for mut c in all.drain(..) {
+                tasks.push(tokio::spawn(async move {
+                    for _ in 0..times {
+                        c.query_drop(sql).await.unwrap();
+                    }
+                    c
+                }));
+            }
+            for t in tasks {
+                all.push(t.await.unwrap());
+            }
+            all.extend(rest);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let (counted, used, commands) = (work(&n, &id).await - before, cpu() - used, at_once * times);
+            println!("SMALL {at_once} at once, {commands} times {sql}: {counted} ms counted, {:.2} each; the process used {used} ms, {:.2} each", counted as f64 / commands as f64, used as f64 / commands as f64);
+        }
+    }
 }
