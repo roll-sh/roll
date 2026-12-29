@@ -21,8 +21,8 @@ use std::time::Duration;
 pub const LONG: Duration = Duration::from_secs(30);
 const IN_ALL: Duration = Duration::from_secs(40);
 pub const BRIEF: Duration = Duration::from_secs(2);
-/// For places such a one waits as long as its database goes on giving some ([`budget::line::MOVES`]), and so long in all the
-/// statements of its transaction that came with locks.
+/// For places such a one waits so long in all the statements of its transaction that came with locks, or until the queue stands while
+/// somebody waits for a lock ([`budget::line::MOVES`]).
 const BRIEF_IN_ALL: Duration = Duration::from_secs(10);
 
 #[derive(Default)]

@@ -859,7 +859,7 @@ impl Session {
                             return Err(budget::Full::Database);
                         }
                         // Now or not at all: whose room is lacking is said there.
-                        if place.has_locks() && waits.stands(began, now) {
+                        if place.has_locks() && waits.stands(began, now) && self.engine.has_lock_waits() {
                             return hold.wait_for_place(n, tokio::time::Instant::now()).await;
                         }
                     }

@@ -16,8 +16,9 @@
 //!    something back.
 //! 6. **In the queue** the last one goes, after [`STILL`] and then every [`NEXT`], when only the texts of those who wait there are
 //!    in the way of the first. (As many are answered without that, but in twice the time.)
-//!    Whose transaction has locks goes when nobody of the queue has got a place for [`MOVES`]: who has the memory may be waiting
-//!    for just these locks. As long as places are given it's only not their turn yet ([`InQueue::stands`]).
+//!    Whose transaction has locks goes when somebody of the database waits for a lock and nobody of the queue has got a place for
+//!    [`MOVES`]: who has the memory may be waiting for just these locks. As long as places are given, or nobody waits for a lock, it's
+//!    only not their turn yet ([`InQueue::stands`]).
 //! 7. **Several databases.** Who would close a circle over databases goes at once ([`Stays`]).
 //!
 //! How long each may wait is their own business, and what they hear. `tests/waiting.rs` tries the rule in virtual time, on what
@@ -36,7 +37,7 @@ pub const LEAST: usize = 2 << 20;
 /// So long only the texts of those in the queue have to be in the way before the last one goes, and between two who go.
 pub const STILL: Duration = Duration::from_millis(500);
 pub const NEXT: Duration = Duration::from_millis(100);
-/// So long after the last place that was given nothing moves any more, for those who have locks.
+/// So long after the last place that was given the queue stands, for those who have locks that somebody may want.
 pub const MOVES: Duration = Duration::from_secs(3);
 
 /// Those of one database who wait.

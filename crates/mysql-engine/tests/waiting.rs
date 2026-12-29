@@ -417,10 +417,9 @@ async fn two_databases_never_wait_for_each_other() {
     }
 }
 
-/// A statement that waits to be parsed, and once more to run. With locks it goes three seconds after it got the first place, as nobody
-/// gets another one.
+/// A statement that waits to be parsed, and once more to run. With locks it has ten seconds for both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn one_that_waits_twice_goes_when_nothing_moves() {
+async fn one_that_waits_twice_waits_no_longer() {
     let n = Node::start().await;
     let mut s = n.session(Some("test")).await;
     let others = Who::new("others", "others");
@@ -438,7 +437,7 @@ async fn one_that_waits_twice_goes_when_nothing_moves() {
     let said = run(&mut s, &format!("SELECT COUNT(*) FROM t WHERE n IN ({})", list(150_000))).await;
     println!("one that waits twice: {said} after {:.1?}", began.elapsed());
     assert!(said.starts_with("1041 ") && said.contains("this node is busy"), "{said}");
-    assert!((4400..7000).contains(&began.elapsed().as_millis()), "after {:?}", began.elapsed());
+    assert!((9900..12000).contains(&began.elapsed().as_millis()), "after {:?}", began.elapsed());
     drop((gone.await.unwrap(), rest));
     assert_eq!(run(&mut s, "ROLLBACK").await, "");
 }
@@ -633,10 +632,9 @@ async fn one_whose_functions_never_fit_is_told_so() {
     assert_eq!(run(&mut n.session(Some("test")).await, "SELECT f1(1)").await, "1\n");
 }
 
-/// Who has locks waits for a place as long as others get theirs. Six of whom one fits at a time, for most of a second each: the last ones
-/// wait for longer than the three seconds after which nothing seems to move.
+/// Who has locks waits for a place until it's their turn: six of whom one fits at a time, for most of a second each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn who_has_locks_waits_as_long_as_the_queue_moves() {
+async fn who_has_locks_waits_for_their_turn() {
     let n = Node::with(16 << 20).await;
     let mut s = n.session(Some("test")).await;
     assert_eq!(run(&mut s, "INSERT INTO u SELECT id, n FROM t; INSERT INTO u SELECT id + 2, n FROM u; INSERT INTO u SELECT id + 4, n FROM u").await, "");
@@ -649,7 +647,7 @@ async fn who_has_locks_waits_as_long_as_the_queue_moves() {
     assert_eq!(run(&mut s, "SELECT COUNT(*) FROM u WHERE n = 7").await, "6\n");
 }
 
-/// But not for one who has the memory and waits for just these locks: then nothing moves, and it goes long before its ten seconds.
+/// But not for one who has the memory and waits for just these locks: then it goes long before its ten seconds.
 /// Killed, or when its client has gone, it goes at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn who_has_locks_goes_when_the_queue_stands() {
@@ -660,11 +658,18 @@ async fn who_has_locks_goes_when_the_queue_stands() {
     for ends in ["by itself", "killed", "its client goes"] {
         let (mut a, mut b) = (n.session(Some("test")).await, n.session(Some("test")).await);
         let id = run(&mut a, "BEGIN; UPDATE u SET n = 2 WHERE id = 1; SELECT CONNECTION_ID()").await;
-        // It has its list, and waits for the row.
+        // It finds no room at first, so that a place is kept for it, and then it waits for the row.
+        let mut others = n.room.0.nothing(&n.room.who());
+        others.must_grow(12 << 20);
         let has = format!("UPDATE u SET n = n + 0 WHERE id = 1 AND n IN ({list})");
         let has = tokio::spawn(async move { run(&mut b, &has).await });
         let until = Instant::now() + Duration::from_secs(10);
-        while n.room.0.held() < before + (7 << 20) {
+        while !run(&mut s, "SHOW PROCESSLIST").await.contains("Waiting for memory") {
+            assert!(!has.is_finished() && Instant::now() < until, "it doesn't wait");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(others);
+        while n.room.0.held() < before + (10 << 20) {
             assert!(!has.is_finished() && Instant::now() < until, "it holds {} KB", n.room.0.held() >> 10);
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

@@ -207,6 +207,7 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
             }
         }
         let is_wanted = all.iter().find(|s| s.of == 1).is_some_and(|s| !matches!(s.does, Does::Over(_)));
+        let lock_waits = all.iter().any(|s| matches!(s.does, Does::Wants));
         for i in order {
             let (database, has_locks) = (all[i].database, all[i].of >= case.locks);
             let (one, in_all, middle) = if has_locks { (WITH_LOCKS.0, WITH_LOCKS.0, WITH_LOCKS.1) } else { (ONE, IN_ALL, MIDDLE) };
@@ -276,7 +277,7 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
                     Poll::Pending if t >= *looks => {
                         *looks = t + NEXT.as_secs_f64();
                         let at = |t| began + Duration::from_secs_f64(t);
-                        if waits.goes(&s.has, theirs, at(t)) || has_locks && waits.stands(at(*since), at(t)) {
+                        if waits.goes(&s.has, theirs, at(t)) || has_locks && lock_waits && waits.stands(at(*since), at(t)) {
                             s.is_over(false);
                         }
                     }
@@ -342,8 +343,8 @@ const CASES: &[Case] = &[
     // these is worse on a server than here: there about half of the lists are refused, whatever the order in the queue, as the
     // quick ones take all room that comes free.)
     Case { name: "again and again: 12 quick beside 12 lists of 100,000", others: NONE, definitions: false, says: &[(QUICK, 1, 12), (list(100.0), 1, 12)], locks: NO_LOCKS, spare: 0, again: 40.0, least: 440.0, within: 25.0 },
-    // Those with locks wait as long as others get their places (all of 60 on a machine four times as slow; with two seconds for a
-    // place 44), and no longer when who has the memory wants a row of theirs (with ten seconds for a place 10.8 s).
+    // Those with locks wait for their turn (60 on a machine four times as slow; with two seconds for a place 44 were answered), but not
+    // when who has the memory wants a row of theirs (with ten seconds for a place that took 10.8 s).
     Case { name: "with locks: 60 sorts of 3.3 MB", others: NONE, definitions: false, says: &[(SORTS, 1, 60)], locks: 0, spare: 0, again: 0.0, least: 60.0, within: 9.0 },
     Case { name: "with locks: 20 of 20 MB", others: NONE, definitions: false, says: &[(TWENTY, 1, 20)], locks: 0, spare: 0, again: 0.0, least: 19.5, within: 8.5 },
     Case { name: "with locks: 6 of 20 MB, and who has 85 MB wants the row of one", others: NONE, definitions: false, says: &[(WANTS, 1, 1), (TWENTY, 1, 6)], locks: 1, spare: 0, again: 0.0, least: 2.5, within: 6.0 },
