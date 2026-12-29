@@ -325,7 +325,11 @@ impl Analyzed {
     }
 
     /// The plan, planned, with the range table entries it hides.
-    fn planned(&self, mut plan: Plan, ctx: &ExecCtx) -> Result<(Plan, usize)> {
+    fn planned(&self, plan: Plan, ctx: &ExecCtx) -> Result<(Plan, usize)> {
+        ctx.planning(|| self.planned_here(plan, ctx))
+    }
+
+    fn planned_here(&self, mut plan: Plan, ctx: &ExecCtx) -> Result<(Plan, usize)> {
         let mut hidden_rtes = self.hidden_rtes;
         let mut planned = |plan: &mut Plan, lim: Option<(f64, f64)>, locks: Option<(bool, bool)>| {
             crate::stack::guard(|| {
@@ -1725,7 +1729,8 @@ impl<'b, 'a> Binder<'b, 'a> {
         // (So do the errors of planning its levels, which the binder plans as it goes: parse
         // analysis's errors, a later level's ungrouped column say, come first.)
         self.defer_plan.borrow_mut().push(None);
-        let r = crate::stack::guard(|| self.bind_statement_inner(n));
+        let ctx = self.ctx;
+        let (r, bad) = ctx.judged(|| crate::stack::guard(|| self.bind_statement_inner(n)));
         // A pushed-down locking clause fails after the rest of parse analysis.
         let r = match (r, self.lock_pending.take()) {
             (Ok(_), Some(e)) => Err(e),
@@ -1738,7 +1743,8 @@ impl<'b, 'a> Binder<'b, 'a> {
         let plan_err = self.defer_plan.borrow_mut().pop().flatten();
         let fold_err = std::mem::replace(&mut self.fold_err, prev).unwrap_or_default();
         let mut a = r?;
-        a.plan_err = plan_err;
+        // (Levels were planned as they were bound: a wrong plan among them is the statement's error once it is planned.)
+        a.plan_err = bad.or(plan_err);
         a.fold_err = fold_err;
         Ok(a)
     }
@@ -1751,7 +1757,8 @@ impl<'b, 'a> Binder<'b, 'a> {
         args: &[Expr],
     ) -> Result<(Plan, Vec<OutCol>)> {
         let prev = self.fold_err.replace(Vec::new());
-        let r = self.bind_user_body(f, args);
+        let ctx = self.ctx;
+        let r = ctx.planning(|| self.bind_user_body(f, args));
         let pending = std::mem::replace(&mut self.fold_err, prev).unwrap_or_default();
         let (plan, cols) = r?;
         if !pending.is_empty()

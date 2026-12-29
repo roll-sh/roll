@@ -828,7 +828,7 @@ fn call_internal(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Ro
     let consts: Vec<Expr> = args.iter().zip(&f.args).map(|(v, (_, t))| Expr::Const(v.clone(), t.clone())).collect();
     let mut b = Binder::new(ctx, Vec::new());
     b.sql_fn_statement = true;
-    let (plan, cols) = crate::sql::scs::quietly(|| b.bind_user_body(&one, &consts))?;
+    let (plan, cols) = crate::sql::scs::quietly(|| ctx.planning(|| b.bind_user_body(&one, &consts)))?;
     let (plan, cols) = sql_result_plan(&mut b, f, Arc::new(plan), cols)?;
     let rows = ctx.with_outer(Rc::new(args), || collect(&plan, ctx, None));
     if let Some(c) = &resynced {
@@ -1077,7 +1077,7 @@ pub(crate) fn sql_fn_again(ctx: &ExecCtx, call: &ExecCtx, c: &crate::sql::plan::
 fn body_locked(ctx: &ExecCtx, bind: impl Fn(&mut Binder) -> Result<(Plan, Vec<OutCol>)>) -> Result<(Arc<Plan>, Vec<OutCol>, crate::sql::binder::perms::Perms)> {
     let made = |ctx: &ExecCtx| {
         let mut b = Binder::new(ctx, Vec::new());
-        let (plan, cols) = bind(&mut b)?;
+        let (plan, cols) = ctx.planning(|| bind(&mut b))?;
         b.perms.add_plan_locks(&plan, &b.cat, b.expanded);
         Ok((Arc::new(plan), cols, b.perms))
     };

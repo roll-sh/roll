@@ -1,0 +1,36 @@
+-- A level that is never planned on 18.6 (a WITH query nothing reads, a sub-select folded away, a definition only stored) raises nothing,
+-- though the planner here runs a STABLE function of it for an estimate.
+CREATE TABLE pu_t (id int, x int);
+INSERT INTO pu_t SELECT i, i FROM generate_series(1, 100) i;
+CREATE TABLE pu_u (id int PRIMARY KEY, x int);
+INSERT INTO pu_u SELECT i, i FROM generate_series(1, 100) i;
+ANALYZE pu_t, pu_u;
+CREATE FUNCTION pu_boom() RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RAISE EXCEPTION ''boom''; END';
+CREATE VIEW pu_v2 AS SELECT count(*) FROM pu_t WHERE x > pu_boom() AND EXISTS (SELECT 1 FROM pu_u WHERE pu_u.id = pu_t.id);
+CREATE OR REPLACE VIEW pu_v2 AS SELECT count(*) FROM pu_t WHERE x > pu_boom() AND EXISTS (SELECT 1 FROM pu_u WHERE pu_u.id = pu_t.id);
+CREATE RULE pu_r1 AS ON INSERT TO pu_u DO ALSO INSERT INTO pu_t SELECT id, x FROM pu_t WHERE x > pu_boom() AND id IN (SELECT id FROM pu_u);
+CREATE FUNCTION pu_f1() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM pu_t WHERE x > pu_boom() AND id IN (SELECT id FROM pu_u)';
+CREATE FUNCTION pu_f2() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM pu_t WHERE x > pu_boom() AND id IN (SELECT id FROM pu_u); END;
+CREATE FUNCTION pu_f3() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM pu_t WHERE x > pu_boom(); END;
+CREATE MATERIALIZED VIEW pu_m1 AS SELECT count(*) FROM pu_t WHERE x > pu_boom() AND id IN (SELECT id FROM pu_u) WITH NO DATA;
+CREATE TABLE pu_c1 AS SELECT count(*) FROM pu_t WHERE x > pu_boom() AND id IN (SELECT id FROM pu_u) WITH NO DATA;
+CREATE POLICY pu_p1 ON pu_t USING (x > pu_boom() AND id IN (SELECT id FROM pu_u));
+PREPARE pu_q1 AS SELECT count(*) FROM pu_t WHERE x > pu_boom() AND id IN (SELECT id FROM pu_u);
+PREPARE pu_q2(int) AS SELECT count(*) FROM pu_t WHERE x > pu_boom() AND id IN (SELECT id FROM pu_u WHERE x = $1);
+WITH q AS MATERIALIZED (SELECT * FROM pu_t WHERE id < 0 AND x > pu_boom()) SELECT 1;
+WITH q AS (SELECT * FROM pu_t WHERE id < 0 AND x > pu_boom()) SELECT 2;
+SELECT (WITH q AS MATERIALIZED (SELECT * FROM pu_t WHERE id < 0 AND x > pu_boom()) SELECT 4);
+SELECT count(*) FROM pu_t WHERE false AND x > pu_boom();
+SELECT count(*) FROM (SELECT * FROM pu_t WHERE false AND x > pu_boom()) q, pu_u;
+SELECT 5 FROM pu_u WHERE id = 1 UNION ALL SELECT count(*) FROM pu_t WHERE false AND x > pu_boom();
+SELECT CASE WHEN true THEN 6 ELSE (SELECT count(*) FROM pu_t WHERE x > pu_boom()) END;
+SELECT 7 FROM pu_u LEFT JOIN (SELECT count(*) c FROM pu_t WHERE x > pu_boom()) q ON true WHERE pu_u.id = 1;
+SELECT coalesce(8, (SELECT count(*) FROM pu_t WHERE x > pu_boom()));
+SELECT 9 FROM pu_u WHERE id = 1 AND (true OR EXISTS (SELECT 1 FROM pu_t WHERE x > pu_boom()));
+SELECT x FROM (SELECT id x, (SELECT count(*) FROM pu_t WHERE x > pu_boom()) n FROM pu_u WHERE id = 10) q;
+DEALLOCATE ALL;
+DROP VIEW pu_v2;
+DROP MATERIALIZED VIEW pu_m1;
+DROP FUNCTION pu_f1(), pu_f2(), pu_f3();
+DROP TABLE pu_c1, pu_t, pu_u;
+DROP FUNCTION pu_boom();

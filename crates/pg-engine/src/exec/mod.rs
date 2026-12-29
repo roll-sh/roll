@@ -743,6 +743,8 @@ pub struct ExecCtx<'a> {
     /// The first error a user function's call raised while the planner ran it for an
     /// estimate (`estimate_call`): the planning's error (`take_estimate_error`).
     est_error: RefCell<Option<Error>>,
+    /// What is wrong with a plan made for the statement being planned (`bad_plan`), whose planning fails with it (`judged`).
+    plan_error: RefCell<Option<Error>>,
     /// The tree made for the plan this statement runs, for what its nodes ask of it
     /// (`explain::KeptLevel`).
     pub(crate) kept_level: RefCell<Option<crate::sql::explain::KeptLevel>>,
@@ -1471,6 +1473,7 @@ impl<'a> ExecCtx<'a> {
             subq_cache: RefCell::new(HashMap::default()),
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
+            plan_error: RefCell::new(None),
             subquery_estimates: Default::default(),
             kept_level: Default::default(),
             est_defer: Default::default(),
@@ -1698,6 +1701,7 @@ impl<'a> ExecCtx<'a> {
             subq_cache: RefCell::new(HashMap::default()),
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
+            plan_error: RefCell::new(None),
             subquery_estimates: Default::default(),
             kept_level: Default::default(),
             est_defer: Default::default(),
@@ -2325,6 +2329,29 @@ impl<'a> ExecCtx<'a> {
     /// Planning can't go on: it fails with `e` (`take_estimate_error`).
     pub(crate) fn fail_estimate(&self, e: impl FnOnce() -> Error) {
         self.est_error.borrow_mut().get_or_insert_with(e);
+    }
+
+    /// A plan was made that can't be run rightly: it reads a column another than it means, or one that isn't there. Nothing
+    /// else would show it, its rows would be wrong in silence: the statement being planned fails with `e` (`judged`), whether
+    /// that plan is one it would run or not.
+    pub(crate) fn bad_plan(&self, e: impl FnOnce() -> Error) {
+        self.plan_error.borrow_mut().get_or_insert_with(e);
+    }
+
+    /// `f`, which plans a statement or a part of one, and what is wrong with a plan it made (`bad_plan`). A statement that is
+    /// planned while another one is (a function the planner runs for an estimate) has its own.
+    pub(crate) fn judged<T>(&self, f: impl FnOnce() -> T) -> (T, Option<Error>) {
+        let around = self.plan_error.take();
+        let r = f();
+        (r, self.plan_error.replace(around))
+    }
+
+    /// `judged`, where a wrong plan is an error now.
+    pub(crate) fn planning<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        match self.judged(f) {
+            (Ok(_), Some(e)) => Err(e),
+            (r, _) => r,
+        }
     }
 
     /// The error a user function's call raised while the planner ran it for an estimate
