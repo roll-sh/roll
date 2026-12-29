@@ -94,6 +94,17 @@ pub fn next(database: &Turns, node: &Turns, killer: &Killer) -> Result<()> {
     })
 }
 
+/// Of a call that isn't worth an error: with too many waiting, a statement that can't begin again goes on without a turn.
+pub fn or_without(turn: Result<()>, killer: &Killer) -> Result<()> {
+    match turn {
+        Err(e) if e.code == 1041 && !killer.place().can_begin_again() => {
+            hand_on();
+            Ok(())
+        }
+        turn => turn,
+    }
+}
+
 /// What comes now is one long piece without anywhere to ask (a long text and what is made of it): whatever else this
 /// worker has to do goes on on another thread, until the statement next waits.
 pub fn hand_on() {
@@ -153,6 +164,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(a.waiting.load(Relaxed), WAITING * MORE);
+        // A short one goes on all the same.
+        let short = Killer::default();
+        short.computes(cores.runs(&who));
+        assert!(!short.place().can_begin_again());
+        assert_eq!(next(&a, &node, &short).unwrap_err().code, 1041);
+        or_without(next(&a, &node, &short), &short).unwrap();
         killers.iter().for_each(Killer::kill_query);
         let mut ended: Vec<u16> = calls.into_iter().map(|c| c.join().unwrap()).collect();
         ended.sort_unstable();

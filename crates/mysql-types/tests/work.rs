@@ -137,7 +137,7 @@ fn nothing_large_is_built_that_there_is_no_memory_for() {
 /// A call that goes through a megabyte in one piece lets others have its thread before it begins, whatever it is.
 #[test]
 fn others_have_the_thread_before_a_long_text() {
-    /// Only its thread, and as a long call.
+    /// If there is room, and in any case.
     #[derive(Default)]
     struct Aside([AtomicUsize; 2]);
     impl Host for Aside {
@@ -151,8 +151,9 @@ fn others_have_the_thread_before_a_long_text() {
         fn tick(&self) -> Result<()> {
             Ok(())
         }
-        fn hand_on(&self) {
+        fn aside_if_there_is_room(&self) -> Result<()> {
             self.0[0].fetch_add(1, Relaxed);
+            Ok(())
         }
         fn aside(&self) -> Result<()> {
             self.0[1].fetch_add(1, Relaxed);

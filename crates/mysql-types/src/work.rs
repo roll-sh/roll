@@ -27,8 +27,11 @@ pub trait Host: Send + Sync {
     fn tick(&self) -> Result<()>;
     /// The statement gave its thread to others just now.
     fn rested(&self) {}
-    /// Before something that takes some milliseconds and can't ask: whatever else the thread has to do goes to another one.
-    fn hand_on(&self) {}
+    /// The same before something that takes some milliseconds: when there are too many of them already it goes on, and only its thread
+    /// has others.
+    fn aside_if_there_is_room(&self) -> Result<()> {
+        self.aside()
+    }
     /// Before something that takes long and can't ask: others have the thread meanwhile.
     fn aside(&self) -> Result<()> {
         Ok(())
@@ -83,8 +86,8 @@ impl Work {
     }
 
     /// Before a call that is given so many bytes of text, which it goes through in one piece. A megabyte takes 1 to 75 ms
-    /// (`QUOTE` 15 to 25, `WEIGHT_STRING` most), and 16 a second: others have the thread meanwhile. From there on it is one of the
-    /// long calls, of which there may only be so many.
+    /// (`QUOTE` 15 to 25, `WEIGHT_STRING` most), and 16 a second: others have the thread meanwhile. There may only be so many long
+    /// calls at once, but from there on alone it is an error to be one more.
     #[inline]
     pub fn before(&mut self, bytes: usize) -> Result<()> {
         if bytes < 1 << 20 {
@@ -92,10 +95,7 @@ impl Work {
         }
         self.ask()?;
         if bytes < 16 << 20 {
-            if let Some(h) = &self.host {
-                h.hand_on();
-            }
-            return Ok(());
+            return self.host.as_ref().map_or(Ok(()), |h| h.aside_if_there_is_room());
         }
         self.aside()
     }
