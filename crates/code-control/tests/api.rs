@@ -918,6 +918,20 @@ impl code_control::authors::Addresses for Known {
     }
 }
 
+/// roll's admin (this owner id) in roll's own org (this one), as rolld answers for them: no member of
+/// it, and its owner only where roll's admin counts.
+struct RollsOwn(String, String);
+
+impl code_control::OrgReach for RollsOwn {
+    fn orgs(&self, _: &str) -> Result<code_control::Orgs, String> {
+        Ok(code_control::Orgs::default())
+    }
+    fn bot_orgs_of_owner(&self, owner: &str) -> Result<code_control::Orgs, String> {
+        let own = code_control::OrgAccess { repos: Some(code_control::RepoPermission::Admin), manages: true };
+        Ok(code_control::Orgs(std::sync::Arc::new((owner == self.0).then(|| (self.1.clone(), own)).into_iter().collect())))
+    }
+}
+
 /// A commit's author is the roll person whose address it is, everywhere a commit is read, and the
 /// log finds them by it; a stranger to the repo is never named, whatever address a commit says.
 #[tokio::test]
@@ -964,6 +978,17 @@ async fn a_commits_author_is_the_person_whose_address_it_is() {
     assert_eq!(handles(&cmp["changesets"]), ["bob", "bob", "-", "-"]);
     let blame = a.req("GET", &format!("{p}/blame/main/ada-home.dev"), None, None).await.1;
     assert_eq!(blame["ranges"][0]["author"]["handle"], "ada", "{blame}");
+
+    // roll's own org has no members: its admin works there all the same, and bob doesn't.
+    a.code.set_org_reach(std::sync::Arc::new(RollsOwn(id("ada"), id("acme"))));
+    let admin = Some(PROFILE_ADMIN);
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "site", "visibility": "public" })), admin).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    for email in ["ada@home.dev", "bob@home.dev"] {
+        let (s, v) = a.req("POST", "/v1/code/repos/acme/site/land", Some(json!({ "message": email, "author": { "name": "Someone", "email": email }, "files": { email: { "content": "x\n" } } })), admin).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    assert_eq!(handles(&a.req("GET", "/v1/code/repos/acme/site/log", None, None).await.1["items"]), ["ada", "-"]);
 }
 
 /// A person follows people and orgs, once each; the counts and lists are public, newest first;
