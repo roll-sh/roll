@@ -391,6 +391,8 @@ impl Session {
     }
 
     /// `CREATE TABLE … SELECT`'s rows, in a table nobody sees yet.
+    /// (Of a table that isn't temporary they are in the definition's own transaction, which has no [`kv_store::TxOptions::ends`]: reading
+    /// waits beside the killer. A stored function that writes is refused here; if it ever isn't, KILL has to reach what it waits for.)
     async fn fill_table(&mut self, tx: &kv_store::Tx, t: &Table, plan: &crate::plan::Query) -> Result<u64> {
         let mut env = self.env();
         env.writing = true;
