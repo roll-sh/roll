@@ -500,7 +500,8 @@ a thousand statements of one customer have the time of one customer, and one cus
 The first 5 ms of a command need no place, unless its owner had more than a quarter of a processor lately and somebody
 else has asked for anything in the last ten seconds: then many short statements count as one long one. A place that was
 in use for 2 ms stays empty until its thread has done whatever else was ready, so a point read waits for the statements
-that compute, not for those that want to. Every command counts, not only statements.
+that compute, not for those that want to. If that thread is in a long call meanwhile, another one that sleeps is asked after
+20 ms, and after 200 ms the next has the place whatever the threads do. Every command counts, not only statements.
 
 What no place covers: reading what clients send and sending them answers, which grows with their connections, of which an
 owner has a bounded number; logging in, and opening a database; and what a node does by itself with what was written,
@@ -520,17 +521,21 @@ A new connection to the node that asks whether it is well had its answer in 3.5 
 The customer with the 1,000 point reads gets 10 to 16% fewer of them done while somebody else is there. Alone, a customer
 who fills the node gets fewer point reads done than without all this: on arm64 1.4 to 3.4% with 64 connections and 2.7 to
 3.6% with 1,000, on x86-64 1.0 and 1.4% (medians of 40 pairs of runs on five machines each, three measurements on arm64 and
-one on x86-64, most of them with working time counted too). Measurements of the same code differ by 1 to 2% on arm64. Of long statements it's about as many; four at once were 3 to
-4% fewer in one measurement, whose runs differed by more than that.
+one on x86-64, most of them with working time counted too). Measurements of the same code differ by 1 to 2% on arm64. Of long
+statements it's about as many; four at once were 3 to 4% fewer in one measurement, whose runs differed by more than that. Of four
+customers' joins of 25 to 60 ms, on eight connections each, it's 9% fewer on arm64 and 3% on x86-64, and of their long calls of
+functions as many as before. One customer alone gets nearly twice as many of those done, which had half of the processors at most
+before. 99% of the calls take less than 0.5 s with eight at once and 2 s with thirty-two, where it was 2.4 to 7.7 s (two processors,
+29 December 2026, medians of eight runs).
 
 Beside customers whose statements are long calls of functions, with pieces of 60 to 300 ms (`QUOTE` 18 times in one another), a
 customer's join takes 1.09 and 1.12 times as long as its fair share of two processors would let it, beside six such customers
-and beside thirty (arm64; 1.21 and 1.23 on x86-64; medians of six runs; the node held to two processors, as the fleet's nodes
-have, and its clients on two others).
+and beside thirty (arm64; on x86-64 1.21 and 1.23 in one measurement and 1.61 and 1.76 in another, on other machines; medians of
+six and eight runs; the node held to two processors, as the fleet's nodes have, and its clients on two others).
 
 Whoever asks again after a short pause goes before others by what they were kept from, and no more: at most three of the longest
 pieces that somebody waited for lately, each counted as 150 ms at most. Who uses less than their share saves nothing up. The price
-is paid beside pieces near a second, which only large sorts have: there a customer with short pieces on one connection has about
+is paid beside pieces near a second, which large sorts have and functions on many megabytes of text: there a customer with short pieces on one connection has about
 0.8 of their share, and beside customers of a smaller plan less, as a piece counts for more there: 0.5 beside pro, 0.3 beside
 free. Up to 150 ms nobody loses anything, with any plan (measured with places held by sleeping, two of them).
 

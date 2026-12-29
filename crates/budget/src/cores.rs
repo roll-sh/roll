@@ -27,7 +27,8 @@
 //! **Rounds.** What is ready to run stands in the runtime's own queue, where nobody passes anybody. So those who need a
 //! place leave that at once and wait here, and a place that was in use for [`ROUND`] stays empty until its thread has run
 //! whatever else was ready and has looked at the sockets ([`Cores::pass`]). A small query waits for a slice, not for a
-//! queue.
+//! queue. A thread that is in a long piece of work itself doesn't get to that, so places on their way are looked after
+//! ([`Watch`]).
 //!
 //! Work that has no pause in it (a long call of a function) keeps its place on a thread beside the runtime's, and asks
 //! now and then whether it's somebody else's turn ([`Runs::go_on`]). Nothing is kept here for a database that isn't in
