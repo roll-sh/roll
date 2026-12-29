@@ -347,3 +347,81 @@ fn nobody_in_line_misses_that_the_server_is_away() {
         assert!(asleep <= 2 && heard + 2 >= all, "{asleep} of {all} slept on, {heard} heard of it");
     }
 }
+
+/// What a write holds is free again soon after nobody is behind it any more: gone without a word in the middle of it, or cut off
+/// while it waits for a lock.
+#[test]
+fn a_write_that_nobody_is_behind_any_more_ends() {
+    let Some((others, _between)) = database("alone", Patience::DEFAULT) else { return };
+    others.write(|c| c.execute_batch("INSERT INTO t VALUES (1), (2)")).unwrap();
+    // Its node is there no more, or says no more, once it holds row 1; the second one waits for row 2 then.
+    for (is, within) in [(Is::Silent, 1..5), (Is::Gone, 0..9)] {
+        let url = std::env::var(code_sql::TEST_DATABASE_ENV).unwrap();
+        let (login, rest) = url.split_once('@').unwrap();
+        let (host, name) = rest.split_once('/').unwrap();
+        let theirs = Between::new(host.to_string());
+        let options = PgOptions { max_connections: 1, silent_within: Duration::from_secs(2), ..Default::default() };
+        let gone = Db::connect(&format!("{login}@127.0.0.1:{}/{name}", theirs.port), &format!("away_alone_{}", std::process::id()), options).unwrap();
+        let (holds, held) = std::sync::mpsc::channel();
+        let (lets_go, free) = std::sync::mpsc::channel::<()>();
+        let two = (is == Is::Gone).then(|| {
+            let (others, (has, had)) = (others.clone(), std::sync::mpsc::channel());
+            let two = std::thread::spawn(move || {
+                others.write(|c| {
+                    c.execute("UPDATE t SET a = 2 WHERE a = 2", ())?;
+                    has.send(()).ok();
+                    _ = free.recv_timeout(Duration::from_secs(25));
+                    Ok::<_, Error>(())
+                })
+            });
+            had.recv().unwrap();
+            two
+        });
+        std::thread::spawn(move || {
+            gone.write_with(code_sql::Isolation::ReadCommitted, |c| {
+                c.execute("UPDATE t SET a = 1 WHERE a = 1", ())?;
+                holds.send(()).ok();
+                if is == Is::Gone {
+                    c.execute("UPDATE t SET a = 2 WHERE a = 2", ())?;
+                }
+                std::thread::sleep(Duration::from_secs(60));
+                Ok::<_, Error>(())
+            })
+        });
+        held.recv().unwrap();
+        // (It's on its way to wait for row 2.)
+        std::thread::sleep(Duration::from_millis(500));
+        theirs.is.send(is).unwrap();
+        let began = Instant::now();
+        others.write_with(code_sql::Isolation::ReadCommitted, |c| c.execute("UPDATE t SET a = 1 WHERE a = 1", ())).unwrap();
+        let took = began.elapsed();
+        assert!(within.contains(&took.as_secs()), "{is:?}: {took:?}");
+        lets_go.send(()).ok();
+        two.into_iter().for_each(|t| t.join().unwrap().unwrap());
+    }
+}
+
+/// A write that is silent for too long itself is tried once more, whether it has another statement to send or only its commit.
+#[test]
+fn a_write_that_is_silent_for_too_long_is_tried_once_more() {
+    let Ok(url) = std::env::var(code_sql::TEST_DATABASE_ENV) else { return };
+    let options = PgOptions { max_connections: 2, silent_within: Duration::from_millis(500), ..Default::default() };
+    let db = Db::connect(&url, &format!("away_silent_{}", std::process::id()), options).unwrap();
+    db.write(|c| c.execute_batch("CREATE TABLE IF NOT EXISTS t (a BIGINT)")).unwrap();
+    for (more, slow) in [(true, 9), (false, 9), (true, 1), (false, 1)] {
+        let mut tried = 0;
+        let done = db.write(|c| {
+            tried += 1;
+            c.execute("INSERT INTO t VALUES (1)", ())?;
+            if tried <= slow {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            if more {
+                c.execute("INSERT INTO t VALUES (2)", ())?;
+            }
+            Ok::<_, Error>(())
+        });
+        assert_eq!((done.is_ok(), tried), (slow == 1, 2), "{more} {slow}: {done:?}");
+    }
+    assert_eq!(db.query_row("SELECT count(*) FROM t", (), |r| r.get::<_, i64>(0)).unwrap(), 3, "a write that failed was written");
+}
