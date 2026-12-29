@@ -323,7 +323,7 @@ impl State {
             State::Exact { n: 0, .. } | State::Real { n: 0, .. } | State::Spread { n: 0, .. } => Value::Null,
             State::Exact { sum, .. } if f.kind == Kinds::Sum => Value::Decimal(padded(*sum)),
             State::Exact { sum, n } => match sum.div(&(*n).into(), crate::func::op::digits_of_quotient(sum, &(*n).into(), env)) {
-                Some(Ok(d)) => Value::Decimal(d),
+                Some(Ok(d)) => Value::Decimal(padded(d)),
                 _ => return Err(sum_overflow()),
             },
             State::Real { sum, n } => {
