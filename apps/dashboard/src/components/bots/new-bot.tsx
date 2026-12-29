@@ -11,6 +11,7 @@ import { newBotDraft, uniqueHandle } from "@/lib/bot-defaults";
 import { handleFrom, handleProblem, TEMPLATES, type BotTemplate } from "@/lib/bot-templates";
 import { isExpandedPage, openTeammate, panelHref, type PanelView } from "@/lib/bots-panel";
 import { addTeamBot, useTeam } from "@/lib/bots-team";
+import { madeHere, scopeOfName } from "@/lib/desks";
 import { useOrgs } from "@/lib/org-scope";
 import { useViewer } from "@/lib/viewer";
 import { errorText } from "@/lib/error-text";
@@ -122,6 +123,7 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
       const bot = await viewerBots.create(place.owner, { ...newBotDraft({ name, handle: h, seed, color, role: "", template, fullAccess }, options, personal), ...(reportsTo ? { reports_to: reportsTo } : {}) });
       addTeamBot(bot);
       onClose();
+      madeHere("bots", bot.id, scopeOfName(bot.owner, orgs));
       onMade({ kind: "bot", owner: bot.owner, handle: bot.handle });
     } catch (e) {
       setError(errorText(e));

@@ -278,7 +278,8 @@ async fn route_alternator(State(control): State<Arc<Control>>, req: Request, nex
         .and_then(|c| c.split('/').next())
         .map(str::to_string);
     let dir: &dyn nosql_server::Directory = control.node.as_ref();
-    let Some(spec) = dir.route_alternator(host.as_deref(), access_key.as_deref()).await else { return next.run(req).await };
+    // (What can't be looked up is answered there, too.)
+    let Ok(Some(spec)) = dir.route_alternator(host.as_deref(), access_key.as_deref()).await else { return next.run(req).await };
     let original = req.uri().clone();
     // Forwarded to the owner's internal route (the path comes back off there); run here as is.
     let (mut parts, body) = req.into_parts();

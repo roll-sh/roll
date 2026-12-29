@@ -1,18 +1,23 @@
 import { Container, House, Inbox, Plus, Search } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { arrange, inOrder, useArranged } from "@/lib/arrange";
 import { requestSignIn } from "@/lib/code-token";
-import { agentsHref, SPACE, viewFromPath } from "@/lib/agents-surface";
-import { openAgentsWindow } from "@/lib/desktop";
-import { useInboxCount } from "@/lib/inbox-count";
+import { SPACE, viewFromPath } from "@/lib/agents-surface";
+import { ownOn, rowAt, rowsOf, useSpaceUnread } from "@/lib/on-space";
+import { dropOn, pageFor, useDeskAway } from "@/lib/desk-switch";
+import { NEW, scopeOfProject, useDesk, useDesks, useSpace, type DeskPage } from "@/lib/desks";
 import { liveFeed, loadWorkspace, useWorkspace } from "@/lib/workspace-store";
+import { useOrgs } from "@/lib/org-scope";
 import { NOTHING, useNeedsYou } from "@/lib/home-waiting";
 import { useProjectList } from "@/lib/project-list";
 import { useContextBilling } from "@/lib/billing-summary";
-import { OrgSwitcher } from "./org-switcher";
 import { Skeleton } from "../loading";
+import { DeskEnds, DeskMarks, DeskName, DeskPager, SideAsLeft } from "../desks/sidebar-desks";
+import { ShowsOf } from "../desks/showing";
+import { inAgentsWindow, placeHref, Whose } from "../desks/whose";
+import { useMyHandle } from "../desks/desk-icon";
 import { MarkLogo } from "../mark-state";
 import { openPalette } from "../palette";
 import { AccountMenu } from "./account";
@@ -30,14 +35,15 @@ const SECTIONS = ["bots", "projects"] as const;
 
 /**
  * The dashboard's sidebar, as little as it can be: three places to go, the bots by name, the
- * projects, and who's signed in. Once something is opened its middle slides over to that thing's own
+ * projects, and who's signed in. It holds the current desk's (docs/desks.md), with the other desks'
+ * beside it: a swipe goes to the next, and the marks at the foot say which one it is. Once something is opened its middle slides over to that thing's own
  * places, with the way back over them. Search is the icon at the top (⌘K); the month's
  * spend is on Home and in the account's menu, and here only when it stopped something.
  */
-export function Sidebar({ inside = null, slim = false }: { /** What's opened, whose places it holds instead (side-places.tsx). */ inside?: ReactNode; /** Beside a public page, where it can show only its icons (sheet/side.tsx): search has a row. */ slim?: boolean }) {
-  const pathname = useLocation({ select: (l) => l.pathname });
-  const sections = inOrder(SECTIONS, useArranged("sections"), (x) => x);
-  const reorder = useReorder((ids) => arrange("sections", ids));
+export function Sidebar({ inside = null, slim = false }: { /** What's opened, whose places it holds instead (side-places.tsx). */ inside?: ReactNode; /** Beside a public page, where it can show only its icons (sheet/side.tsx): search has a row, and there's no swiping. */ slim?: boolean }) {
+  const place = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
+  const { current } = useDesks();
+  const away = useDeskAway();
   return (
     <div className="flex h-full flex-col px-2.5 pt-3 pb-2.5 desktop:pt-0">
       {/* The desktop app's traffic lights and window controls are here (window-controls.tsx). */}
@@ -49,7 +55,7 @@ export function Sidebar({ inside = null, slim = false }: { /** What's opened, wh
         <span aria-hidden className="text-[13px] text-line-3 select-none">
           /
         </span>
-        <OrgSwitcher />
+        <DeskName />
         <button
           type="button"
           onClick={(e) => openPalette(e.currentTarget)}
@@ -61,41 +67,86 @@ export function Sidebar({ inside = null, slim = false }: { /** What's opened, wh
         </button>
       </div>
 
-      <Slide inside={inside}>
-        <SideScroll keep="home">
-          <nav aria-label="Main" className="flex shrink-0 flex-col gap-0.5">
-            <SideLink href="/dashboard" icon={<House className="size-4" />} active={pathname === "/dashboard" || pathname === "/dashboard/explore"}>
-              Home
-            </SideLink>
-            {slim && (
-              <button type="button" onClick={(e) => openPalette(e.currentTarget)} aria-label="Search or ask" className={`sheet-search w-full text-left ${navRow(false).replace("flex ", "")}`}>
-                <Slot>
-                  <Search className="size-4" />
-                </Slot>
-                Search
-                <kbd className="ml-auto font-mono text-[11px] text-subtle">⌘K</kbd>
-              </button>
-            )}
-            <InboxLink active={pathname === "/dashboard/inbox"} />
-            <AgentsLink open={viewFromPath(pathname) !== null} />
-          </nav>
-          {/* Its two sections, in the order the viewer drags them into. */}
-          <div {...reorder.list} data-sections className="mt-6 flex flex-col gap-5">
-            {sections.map((id) => (
-              <div key={id} data-row={id} className="empty:hidden">
-                {id === "bots" ? <SidebarBots /> : <Projects pathname={pathname} />}
-              </div>
-            ))}
-          </div>
-        </SideScroll>
-        {reorder.status}
-      </Slide>
+      <DeskMarks top />
+      {slim ? (
+        <Slide inside={inside}>
+          <Middle place={place} slim />
+        </Slide>
+      ) : (
+        <DeskPager>
+          {(desk) => {
+            const here = desk.id === current && !away;
+            return (
+              <Slide inside={here ? inside : null} keeps={here}>
+                {here ? (
+                  <Middle place={place} />
+                ) : (
+                  // It stands on the page it opens on, with what's opened there.
+                  <SideAsLeft id={desk.id}>
+                    <Middle place={pageFor(desk.id)} />
+                  </SideAsLeft>
+                )}
+              </Slide>
+            );
+          }}
+        </DeskPager>
+      )}
+      <DeskMarks />
 
       <BillingTrouble />
       <ElevationOfferNote />
       <ActiveElevations />
       <AccountMenu />
     </div>
+  );
+}
+
+/** One desk's middle: where to go, and its bots and projects. */
+function Middle({ place, slim = false }: { place: string; slim?: boolean }) {
+  const pathname = place.split("?")[0];
+  const desk = useDesk();
+  const sections = inOrder(SECTIONS, useArranged("sections"), (x) => x);
+  const reorder = useReorder((ids) => arrange("sections", ids));
+  const [home, inbox, agents] = [pathname === "/dashboard" || pathname === "/dashboard/explore", pathname === "/dashboard/inbox", viewFromPath(pathname) !== null];
+  return (
+    <>
+      <SideScroll keep={`home:${desk.id}`}>
+        <nav aria-label="Main" className="flex shrink-0 flex-col gap-0.5">
+          <Place page="home" at={place} on={home}>
+            {(href) => (
+              <SideLink href={href} icon={<House className="size-4" />} active={home}>
+                Home
+              </SideLink>
+            )}
+          </Place>
+          {slim && (
+            <button type="button" onClick={(e) => openPalette(e.currentTarget)} aria-label="Search or ask" className={`sheet-search w-full text-left ${navRow(false).replace("flex ", "")}`}>
+              <Slot>
+                <Search className="size-4" />
+              </Slot>
+              Search
+              <kbd className="ml-auto font-mono text-[11px] text-subtle">⌘K</kbd>
+            </button>
+          )}
+          <Place page="inbox" at={place} on={inbox}>
+            {(href) => <InboxLink href={href} active={inbox} />}
+          </Place>
+          <Place page="agents" at={place} on={agents}>
+            {(href) => <AgentsLink href={href} open={agents} />}
+          </Place>
+        </nav>
+        {/* Its two sections, in the order the viewer drags them into. */}
+        <div {...reorder.list} data-sections className="mt-6 flex flex-col gap-5">
+          {sections.map((id) => (
+            <div key={id} data-row={id} className="empty:hidden">
+              {id === "bots" ? <SidebarBots /> : <Projects pathname={pathname} />}
+            </div>
+          ))}
+        </div>
+        <DeskEnds />
+      </SideScroll>
+      {reorder.status}
+    </>
   );
 }
 
@@ -112,20 +163,46 @@ function BillingTrouble() {
   );
 }
 
+/** A place to go: all of its row goes there, and at its end is whose it is, or all whose the space shows (`Whose`). `at`: the page that's open. */
+function Place({ page, at, on: active, children }: { page: DeskPage; at: string; on: boolean; children: (href: string) => ReactNode }) {
+  const desk = useSpace();
+  const orgs = useOrgs();
+  const me = useMyHandle();
+  const search = useLocation({ select: (l) => l.searchStr ?? "" });
+  const rows = rowsOf(desk, page, orgs);
+  const asks = new URLSearchParams(at.split("?")[1]);
+  // Workspaces' addresses name the owner, by name.
+  const named = asks.get("owner");
+  const org = orgs.orgs.find((o) => o.name === named)?.id;
+  const open = rowAt(rows, page !== "agents" ? asks.get("of") : !named ? undefined : ownOn(desk, page, orgs) === (org ?? "personal") ? "own" : (org ?? "personal"));
+  return (
+    <div data-place={page} className={`${navRow(active)} group/place relative pr-1`}>
+      {/* It says how many wait in the one that's open, and goes to the first. */}
+      <ShowsOf page={page} of={active ? open : rows[0]}>
+        {children(placeHref(desk, page, orgs, rows[0], me, rows, search))}
+      </ShowsOf>
+      <Whose desk={desk} page={page} open={open} active={active} />
+    </div>
+  );
+}
+const PLACE_LINK = "flex h-full min-w-0 flex-1 items-center gap-2.5 after:absolute after:inset-0 after:rounded-lg";
+/** Which one is open is the whole address's to say: the router counts any that starts the same. */
+const EXACT = { exact: true };
+
 function SideLink({ href, icon, active, children }: { href: string; icon: ReactNode; active: boolean; children: ReactNode }) {
   return (
-    <Link href={href} aria-current={active ? "page" : undefined} className={navRow(active)}>
+    <Link href={href} activeOptions={EXACT} aria-current={active ? "page" : undefined} className={PLACE_LINK}>
       <Slot>{icon}</Slot>
       {children}
     </Link>
   );
 }
 
-/** The inbox's row in the nav, with how many of its rows are unread. */
-function InboxLink({ active }: { active: boolean }) {
-  const unread = useInboxCount();
+/** The inbox's row in the nav, with how many of the space's rows are unread. */
+function InboxLink({ href, active }: { href: string; active: boolean }) {
+  const unread = useSpaceUnread()?.here ?? 0;
   return (
-    <SideLink href="/dashboard/inbox" icon={<Inbox className="size-4" />} active={active}>
+    <SideLink href={href} icon={<Inbox className="size-4" />} active={active}>
       Inbox
       {unread > 0 && (
         <span className="ml-auto font-mono text-[11px] text-muted tabular-nums" aria-label={`${unread} unread`}>
@@ -137,20 +214,11 @@ function InboxLink({ active }: { active: boolean }) {
 }
 
 /** The space where agents work: its row opens the canvas (⌘J), with how many wait for the viewer. It stays current on every page there. */
-function AgentsLink({ open }: { open: boolean }) {
-  const search = useLocation({ select: (l) => l.searchStr ?? "" });
+function AgentsLink({ href, open }: { href: string; open: boolean }) {
   const data = useAgents();
   const waiting = data ? liveThreads(data).filter((t) => t.status === "waiting").length : 0;
   return (
-    <Link
-      href={agentsHref({ kind: "canvas" }, search)}
-      onClick={(e) => {
-        if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && openAgentsWindow({ kind: "canvas" })) e.preventDefault();
-      }}
-      aria-current={open ? "page" : undefined}
-      title="Agents and sandboxes (⌘J)"
-      className={navRow(open)}
-    >
+    <Link href={href} activeOptions={EXACT} onClick={(e) => new URL(href, location.href).searchParams.has("owner") || inAgentsWindow(e)} aria-current={open ? "page" : undefined} title="Agents and sandboxes (⌘J)" className={PLACE_LINK}>
       <Slot>
         <Container className="size-4" />
       </Slot>
@@ -165,7 +233,7 @@ function AgentsLink({ open }: { open: boolean }) {
 }
 
 /**
- * The projects, all of them, under a heading that folds them away: folded, a dot says one of them
+ * The desk's projects, all of them, under a heading that folds them away: folded, a dot says one of them
  * has an alert or a preview waiting, and the project they're in still shows, so the sidebar always
  * says where they are.
  */
@@ -173,7 +241,7 @@ function Projects({ pathname }: { pathname: string }) {
   const [open, toggle] = useFolded("projects");
   const ws = useWorkspace();
   const needs = useNeedsYou();
-  const waits = ws.projects.map((p) => needs.get(p.id) ?? NOTHING);
+  const waits = useProjectList().projects.map((p) => needs.get(p.project.id) ?? NOTHING);
   const alerts = waits.some((w) => w.alerts.length > 0);
   return (
     <section aria-label="Projects">
@@ -195,12 +263,13 @@ function Projects({ pathname }: { pathname: string }) {
   );
 }
 
-/** Every project the viewer reaches (`useProjectList`), each dragged where they want it (`useReorder`). */
+/** Every project on the desk (`useProjectList`), each dragged where they want it (`useReorder`). */
 function ProjectRows({ pathname, open }: { pathname: string; open: boolean }) {
   const stream = useLocation({ select: (l) => (l.search as { stream?: unknown }).stream });
   const here = resourceAt(pathname, typeof stream === "string" ? stream : undefined);
   const ws = useWorkspace();
   const needs = useNeedsYou();
+  const desk = useDesk();
   const { list, placed, projects } = useProjectList();
   const rows = projects.map(({ project: p, whose }) => {
     const base = `/dashboard/projects/${p.id}`;
@@ -214,11 +283,17 @@ function ProjectRows({ pathname, open }: { pathname: string; open: boolean }) {
     };
   });
   const shown = open ? rows : rows.filter((r) => r.inside);
-  const reorder = useReorder((ids) => arrange(list, ids));
+  // They come in once they're read. Every page draws a sidebar of its own, and in the next one they're simply there.
+  const [came] = useState(ws.status !== "ready");
+  const orgs = useOrgs();
+  const reorder = useReorder((ids) => arrange(list, ids), (id, to) => {
+    const p = ws.projects.find((x) => x.id === id);
+    if (p) dropOn(to, "projects", id, scopeOfProject(p, orgs), p.name);
+  });
 
   if (!open && !shown.length) return null;
   return (
-      <div className="fade-in flex flex-col gap-px">
+      <div className={`flex flex-col gap-px ${came ? "fade-in" : ""}`}>
         {open && ws.status === "error" ? (
           /401|operator|token/i.test(ws.error ?? "") ? (
             <button onClick={requestSignIn} className="px-2 py-1.5 text-left text-[12px] text-muted hover:text-fg">
@@ -243,7 +318,8 @@ function ProjectRows({ pathname, open }: { pathname: string; open: boolean }) {
             </button>
           </p>
         )}
-        {open && ws.status === "ready" && !rows.length && (
+        {open && ws.status === "ready" && !rows.length && (desk.id === NEW || ws.projects.length > 0) && <p className="px-2 py-1 text-[12px] text-subtle">{desk.id === NEW ? "None picked yet" : "None in this space"}</p>}
+        {open && ws.status === "ready" && !ws.projects.length && desk.id !== NEW && (
           <button
             onClick={openNewProject}
             className="rounded-lg border border-dashed border-line-2 px-2 py-2 text-left text-[12px] text-muted transition-colors hover:border-line-3 hover:text-fg"

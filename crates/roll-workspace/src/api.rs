@@ -152,6 +152,7 @@ impl IntoResponse for Error {
                 let body = Json(json!({ "error": self.to_string(), "code": "resync", "next": next }));
                 return (StatusCode::GONE, body).into_response();
             }
+            Error::Db(e) if e.is_unavailable() => (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")),
             Error::Db(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, None),
         };
         let mut body = json!({ "error": self.to_string() });

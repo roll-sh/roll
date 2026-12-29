@@ -276,6 +276,37 @@ async fn consumer_group_rebalance_and_resume() {
     .await;
 }
 
+/// Offsets of which nothing is left, as compaction leaves them: at the end of the log and before more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_without_records_is_read_past() {
+    let tb = TestBroker::start("rdk-empty").await;
+    let addr = tb.addr.clone();
+    let stream = tb.broker.find_stream("test").unwrap();
+    blocking(move || {
+        create_topic(&addr, "gaps", 1, &[]);
+        let p = producer(&addr, &[]);
+        send(&p, "gaps", "k", "first");
+        p.flush(T).unwrap();
+        stream.topic("gaps").unwrap().partition(0).unwrap().loaded().unwrap().fill(5, stream_broker::ids::now_ms()).unwrap();
+        let all = consumer(&addr, "all", &[("enable.partition.eof", "true")]);
+        all.subscribe(&["gaps"]).unwrap();
+        assert_eq!(drain(&all, 1)[0].1, 0);
+        let until = Instant::now() + T;
+        while !matches!(all.poll(Duration::from_millis(200)), Some(Err(KafkaError::PartitionEOF(0)))) {
+            assert!(Instant::now() < until, "it never got to the end");
+        }
+        send(&p, "gaps", "k", "second");
+        p.flush(T).unwrap();
+        assert_eq!(drain(&all, 1)[0], (0, 5, "k".into(), "second".into()));
+        let within = consumer(&addr, "within", &[]);
+        let mut tpl = TopicPartitionList::new();
+        tpl.add_partition_offset("gaps", 0, Offset::Offset(3)).unwrap();
+        within.assign(&tpl).unwrap();
+        assert_eq!(drain(&within, 1)[0].1, 5);
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn manual_assign_seek_and_watermarks() {
     let tb = TestBroker::start("rdk-assign").await;
@@ -283,8 +314,10 @@ async fn manual_assign_seek_and_watermarks() {
     blocking(move || {
         create_topic(&addr, "seek", 1, &[]);
         let p = producer(&addr, &[]);
+        // (Older than the retention, they could be gone at any time.)
+        let start = stream_broker::ids::now_ms() - 200_000;
         for i in 0..100 {
-            p.send(BaseRecord::to("seek").key("k").payload(&i.to_string()).timestamp(1_000_000 + i * 1000)).map_err(|e| e.0).unwrap();
+            p.send(BaseRecord::to("seek").key("k").payload(&i.to_string()).timestamp(start + i * 1000)).map_err(|e| e.0).unwrap();
         }
         p.flush(T).unwrap();
         let c = consumer(&addr, "unused", &[]);
@@ -297,11 +330,11 @@ async fn manual_assign_seek_and_watermarks() {
 
         // Offsets for times: the first record at or after the timestamp.
         let mut q = TopicPartitionList::new();
-        q.add_partition_offset("seek", 0, Offset::Offset(1_000_000 + 10_500)).unwrap();
+        q.add_partition_offset("seek", 0, Offset::Offset(start + 10_500)).unwrap();
         let r = c.offsets_for_times(q, T).unwrap();
         assert_eq!(r.find_partition("seek", 0).unwrap().offset(), Offset::Offset(11));
         let mut q = TopicPartitionList::new();
-        q.add_partition_offset("seek", 0, Offset::Offset(9_000_000)).unwrap();
+        q.add_partition_offset("seek", 0, Offset::Offset(start + 1_000_000)).unwrap();
         let r = c.offsets_for_times(q, T).unwrap();
         assert_eq!(r.find_partition("seek", 0).unwrap().offset(), Offset::End);
     })

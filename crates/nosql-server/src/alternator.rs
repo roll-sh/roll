@@ -117,7 +117,7 @@ pub fn metrics_router(dir: Arc<dyn Directory>, opts: AlternatorOptions) -> axum:
             let state = state.clone();
             async move {
                 let (dir, opts) = &*state;
-                let Some(spec) = dir.route_alternator(None, None).await else {
+                let Ok(Some(spec)) = dir.route_alternator(None, None).await else {
                     return String::new();
                 };
                 match dir.open(&spec).await {
@@ -210,8 +210,11 @@ async fn handle(dir: &Arc<dyn Directory>, opts: &AlternatorOptions, req: Request
     r.peer = r.peer.or(peer);
     let host = r.header("host");
     let key = nosql_alternator::auth::access_key_id(&r);
-    let Some(spec) = dir.route_alternator(host.as_deref(), key.as_deref()).await else {
-        return unrouted(&r);
+    let spec = match dir.route_alternator(host.as_deref(), key.as_deref()).await {
+        Ok(Some(spec)) => spec,
+        Ok(None) => return unrouted(&r),
+        // (As for one that restarts: SDKs try again.)
+        Err(_) => return unavailable(&OpenError::Closing),
     };
     let lease: Lease = match dir.open(&spec).await {
         Ok(l) => l,

@@ -308,6 +308,13 @@ impl AsyncWrite for Stream {
     }
 }
 
+/// Write all of `bytes` and flush them. Every protocol's answers go this way: a written byte may still be in a buffer on its way
+/// (TLS has one), and only a flush says that it has left.
+pub async fn send<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> std::io::Result<()> {
+    w.write_all(bytes).await?;
+    w.flush().await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -460,13 +460,23 @@ impl From<code_sql::Error> for Error {
     }
 }
 
+impl Error {
+    /// `what` isn't there for whoever asked, unless that can't be told just now.
+    pub(crate) fn or_not_found(self, what: impl FnOnce() -> String) -> Error {
+        match self {
+            e @ Error::Unavailable(_) => e,
+            _ => Error::NotFound(what()),
+        }
+    }
+}
+
 /// What a database error means for the caller, when it isn't a plain 500.
 fn db_error(e: &code_sql::Error) -> Option<Error> {
     match e {
         code_sql::Error::CommitUnknown(_) => Some(Error::Unavailable(
             "lost the database connection while saving; it may or may not have been saved, so check before retrying".into(),
         )),
-        code_sql::Error::PoolTimeout(_) => Some(Error::Unavailable("the database is busy; try again shortly".into())),
+        code_sql::Error::PoolTimeout(_) | code_sql::Error::Unavailable(_) => Some(Error::Unavailable("the database is busy; try again shortly".into())),
         // Postgres text can't hold NUL characters (SQLite's can): that's the caller's input.
         e if e.to_string().contains(NUL_TEXT) => Some(Error::Invalid("text can't contain NUL (\\u0000) characters".into())),
         _ => None,

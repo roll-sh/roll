@@ -20,7 +20,7 @@ import { Popover as PopoverPrimitive } from "@base-ui/react/popover";
 import { Bot, Braces, Check, ChevronDown, Circle, CircleCheck, CircleDashed, CircleDot, CircleX, FolderGit2, GitBranch, GitPullRequest, Hash, Lock, Milestone, Plus, Server, Shield, Tag, TextCursorInput, TriangleAlert, Users, Workflow, X } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Combobox, ComboboxItem, ComboboxList, ComboboxSearchInput } from "./combobox";
-import { cn, popupMotion } from "./cn";
+import { cn, glass, popupMotion } from "./cn";
 import { useLayer } from "./layer";
 import { Connecting } from "../../loading";
 
@@ -420,10 +420,10 @@ export function Picker(props: PickerProps) {
             aria-label={label}
             // Opened by touch, the popup takes focus (Base UI's default) so a phone's keyboard stays down until the search is tapped.
             initialFocus={(type) => (type === "touch" ? true : search.current)}
-            className={cn("rounded-lg text-fg outline-none", popupMotion)}
+            className={cn("rounded-xl text-fg outline-none", popupMotion)}
           >
             {/* Solid, not glass: a list of names must read over a busy form (glass lets the fields behind show through where a browser doesn't blur). */}
-            <div className={cn("flex max-h-[min(24rem,var(--available-height))] w-[max(18rem,var(--anchor-width))] max-w-[min(26rem,var(--available-width))] flex-col rounded-lg border border-pop bg-popover shadow-pop inset-shadow-highlight")}>
+            <div className={cn("flex max-h-[min(24rem,var(--available-height))] w-[max(18rem,var(--anchor-width))] max-w-[min(26rem,var(--available-width))] flex-col rounded-xl", glass)}>
             <Combobox<string>
               inline
               open

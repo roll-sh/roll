@@ -190,6 +190,29 @@ async fn console_clients_and_groups_tool() {
     assert!(out.lines().is_empty());
 }
 
+/// Offsets of which nothing is left, as compaction leaves them: at the end of the log and before more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_without_records_is_read_past() {
+    e2e!();
+    let tb = broker("java-empty").await;
+    kafka(&tb, "kafka-topics.sh").args(&["--create", "--topic", "gaps", "--partitions", "1"]).run().await;
+    let out = kafka(&tb, "kafka-console-producer.sh").args(&["--topic", "gaps"]).stdin("first\n").run().await;
+    assert!(out.ok, "{}", out.stderr);
+    let part = tb.broker.find_stream("test").unwrap().topic("gaps").unwrap().partition(0).unwrap();
+    part.loaded().unwrap().fill(5, stream_broker::ids::now_ms()).unwrap();
+    let read = ["--topic", "gaps", "--from-beginning", "--group", "g", "--isolation-level", "read_committed", "--timeout-ms", "8000"];
+    let out = kafka(&tb, "kafka-console-consumer.sh").args(&read).run().await;
+    assert_eq!(out.lines(), vec!["first"], "{}", out.stderr);
+    let out = kafka(&tb, "kafka-consumer-groups.sh").args(&["--describe", "--group", "g"]).run().await;
+    let at: Vec<Vec<&str>> = out.lines().into_iter().filter(|l| l.starts_with("g ")).map(|l| l.split_whitespace().skip(3).take(3).collect()).collect();
+    assert_eq!(at, [["5", "5", "0"]], "{}", out.stdout);
+    kafka(&tb, "kafka-console-producer.sh").args(&["--topic", "gaps"]).stdin("second\n").run().await;
+    let out = kafka(&tb, "kafka-console-consumer.sh").args(&read).run().await;
+    assert_eq!(out.lines(), vec!["second"], "{}", out.stderr);
+    let out = kafka(&tb, "kafka-console-consumer.sh").args(&["--topic", "gaps", "--partition", "0", "--offset", "3", "--max-messages", "1", "--timeout-ms", "20000"]).run().await;
+    assert_eq!(out.lines(), vec!["second"], "{}", out.stderr);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn perf_tools_idempotent_acks_all() {
     e2e!();
