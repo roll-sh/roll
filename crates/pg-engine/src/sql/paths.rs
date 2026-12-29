@@ -31,6 +31,7 @@ mod pathkeys;
 pub(crate) mod deepen;
 pub use pathkeys::{column_classes, constant_columns};
 mod joinpath;
+pub(crate) mod colls;
 pub(crate) use joinpath::result_collation;
 pub mod parallel;
 mod unused;
