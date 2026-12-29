@@ -1,0 +1,110 @@
+> CREATE TABLE ra(u int, w text, x int)
+-- CREATE TABLE
+
+> CREATE TABLE rh(id int, arr ra[], one ra)
+-- CREATE TABLE
+
+> INSERT INTO rh VALUES (1, ARRAY[ROW(1, 'a', 2)::ra, ROW(3, 'b', 4)::ra, NULL], ROW(5, 'c', 6))
+-- INSERT 0 1
+
+> CREATE FUNCTION rx(ra) RETURNS int LANGUAGE sql AS 'SELECT $1.x'
+-- CREATE FUNCTION
+
+> SELECT pg_typeof(k), k FROM rh, unnest(rh.arr) k
+pg_typeof:regtype | k:user
+ra | (,,)
+ra | (1,a,2)
+ra | (3,b,4)
+-- SELECT 3
+
+> SELECT pg_typeof(k), k FROM unnest(ARRAY[ROW(1, 'a', 2)::ra]) WITH ORDINALITY k
+pg_typeof:regtype | k:record
+record | (1,a,2,1)
+-- SELECT 1
+
+> SELECT pg_typeof(k), k FROM unnest(ARRAY[ROW(1, 'a', 2)::ra]) AS k(m, n)
+pg_typeof:regtype | k:user
+ra | (1,a,2)
+-- SELECT 1
+
+> SELECT pg_typeof(k), k FROM ROWS FROM (unnest(ARRAY[ROW(1, 'a', 2)::ra]), generate_series(1, 2)) k
+pg_typeof:regtype | k:record
+record | (,,,2)
+record | (1,a,2,1)
+-- SELECT 2
+
+> SELECT pg_typeof(k), k FROM json_populate_recordset(NULL::ra, '[{"u":1,"x":2}]') k
+pg_typeof:regtype | k:user
+ra | (1,,2)
+-- SELECT 1
+
+> SELECT pg_typeof(k), k FROM jsonb_populate_record(NULL::ra, '{"u":1,"x":2}') k
+pg_typeof:regtype | k:user
+ra | (1,,2)
+-- SELECT 1
+
+> SELECT rx(k), k.rx, (k).x FROM rh, unnest(rh.arr) k
+rx:int4 | rx:int4 | x:int4
+2 | 2 | 2
+4 | 4 | 4
+NULL | NULL | NULL
+-- SELECT 3
+
+> SELECT array_agg(k) FROM rh, unnest(rh.arr) k
+array_agg:user
+{"(1,a,2)","(3,b,4)","(,,)"}
+-- SELECT 1
+
+> UPDATE rh SET one = (SELECT k FROM unnest(rh.arr) k WHERE k.u = 3)
+-- UPDATE 1
+
+> SELECT one FROM rh
+one:user
+(3,b,4)
+-- SELECT 1
+
+> CREATE VIEW rv1 AS SELECT k FROM rh, unnest(rh.arr) k
+-- CREATE VIEW
+
+> SELECT * FROM rv1
+k:user
+(,,)
+(1,a,2)
+(3,b,4)
+-- SELECT 3
+
+> DROP VIEW rv1
+-- DROP VIEW
+
+> CREATE VIEW rv2 AS SELECT (k).x FROM rh, unnest(rh.arr) k
+-- CREATE VIEW
+
+> ALTER TABLE ra DROP COLUMN x
+ERROR 2BP01: cannot drop column x of table ra because other objects depend on it
+DETAIL: view rv2 depends on column x of table ra
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> DROP VIEW rv2
+-- DROP VIEW
+
+> CREATE VIEW rv3 AS SELECT rx(k) FROM rh, unnest(rh.arr) k
+-- CREATE VIEW
+
+> DROP FUNCTION rx(ra)
+ERROR 2BP01: cannot drop function rx(ra) because other objects depend on it
+DETAIL: view rv3 depends on function rx(ra)
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> DROP VIEW rv3
+-- DROP VIEW
+
+> DROP TABLE ra CASCADE
+NOTICE 00000: drop cascades to 3 other objects
+DETAIL: drop cascades to column arr of table rh
+DETAIL: drop cascades to column one of table rh
+DETAIL: drop cascades to function rx(ra)
+-- DROP TABLE
+
+> DROP TABLE rh
+-- DROP TABLE
+
