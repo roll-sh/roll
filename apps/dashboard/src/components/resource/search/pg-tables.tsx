@@ -13,7 +13,8 @@ const full = (t: PgSchemaTable) => (t.schema === "public" ? t.name : `${t.schema
 const called = (endpoint: string, term: string) =>
   api.schema(endpoint, term).catch(async (e) => {
     if (!sleeping(e)) throw e;
-    await tablesFor(endpoint);
+    // More tables than are known while it sleeps.
+    await api.start(endpoint);
     return api.schema(endpoint, term);
   });
 

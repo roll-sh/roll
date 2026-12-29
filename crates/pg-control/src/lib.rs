@@ -13,8 +13,10 @@ pub mod engine;
 mod forks;
 pub mod history;
 pub mod ids;
+mod insights;
 pub mod reconciler;
 pub mod roles;
+mod schema;
 pub mod store;
 pub mod subscriptions;
 

@@ -8,6 +8,7 @@ pub mod aggregate;
 mod dedup;
 pub mod eval;
 mod join;
+mod near;
 pub(crate) mod scan;
 mod sort;
 pub mod spill;
@@ -751,7 +752,7 @@ async fn answer(cx: &mut Cx<'_>, q: &Query, shown: bool, want: Want) -> Result<A
                 continue;
             }
             let mut key = Vec::new();
-            match by.0.by == As::Decimal && !shown {
+            match by.0.by == As::Decimal {
                 true => exact_part(&r[0], &mut key),
                 false => key_part(&r[0], &ty, &by, cx.env, &mut key)?,
             }

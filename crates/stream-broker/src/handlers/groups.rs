@@ -160,6 +160,7 @@ pub fn leave(ctx: &Ctx, req: LeaveGroupRequest) -> LeaveGroupResponse {
 
 pub fn offset_commit(ctx: &Ctx, req: OffsetCommitRequest) -> OffsetCommitResponse {
     let instance = req.group_instance_id.as_ref().map(|i| i.to_string());
+    let tenure = ctx.stream.tenure.generation();
     let group_error = ctx
         .b
         .groups
@@ -197,7 +198,7 @@ pub fn offset_commit(ctx: &Ctx, req: OffsetCommitRequest) -> OffsetCommitRespons
         topics.push(OffsetCommitResponseTopic::default().with_name(t.name).with_topic_id(t.topic_id).with_partitions(partitions));
     }
     if !rows.is_empty()
-        && let Err(e) = ctx.b.store.commit_offsets(&ctx.stream.id, &req.group_id, &rows)
+        && let Err(e) = ctx.b.store.commit_offsets(&ctx.stream.id, tenure, &req.group_id, &rows)
     {
         // Fenced: the stream (and its coordinator) moved to another node. Else clients try again after this one.
         let code = if crate::store::is_fenced(&e) { ResponseError::NotCoordinator } else { ResponseError::CoordinatorNotAvailable };

@@ -2,6 +2,7 @@
 
 use crate::api::Killer;
 use super::BATCH;
+use super::near::Near;
 use super::spill::{Run, RunReader, Writer, failed};
 use super::work::{Budget, Charge, row_size};
 use crate::plan::Order;
@@ -49,6 +50,7 @@ pub struct Sorter {
     keep: usize,
     /// Behind their keys.
     rows: Vec<(Row, Row)>,
+    near: Near,
     charge: Charge,
     runs: Vec<Run>,
     /// The last of as many rows as are wanted: whoever comes and isn't before it is none of them.
@@ -60,16 +62,18 @@ const MANY: usize = 1 << 20;
 
 impl Sorter {
     pub fn new(keep: usize, budget: &Arc<Budget>) -> Sorter {
-        Sorter { keep, rows: Vec::new(), charge: Charge::new(budget), runs: Vec::new(), last: None }
+        Sorter { keep, rows: Vec::new(), near: Near::default(), charge: Charge::new(budget), runs: Vec::new(), last: None }
     }
 
-    pub async fn push(&mut self, mut key: Row, mut row: Row, by: &[Order]) -> Result<()> {
+    pub async fn push(&mut self, key: Row, row: Row, by: &[Order]) -> Result<()> {
         if self.last.as_ref().is_some_and(|l| compare(&key, l, by).is_ge()) {
             return Ok(());
         }
-        self.charge.keep(&mut key)?;
-        self.charge.keep(&mut row)?;
+        // (Not `keep`, which copies each short text: where most of a table is sorted that takes longer than the sort.)
+        self.charge.row(&key)?;
+        self.charge.row(&row)?;
         self.rows.push((key, row));
+        self.near.pushed(&mut self.rows, &mut self.charge)?;
         // Twice what is wanted and some: sorting then costs a few comparisons for each row.
         let twice = self.keep.saturating_mul(2);
         if self.rows.len() > twice.saturating_add(4 * BATCH) || self.rows.len() > twice && self.charge.bytes() > MANY {
@@ -97,6 +101,10 @@ impl Sorter {
 
     /// In order, and no more than are wanted. Equal ones stay as they came.
     async fn cut(&mut self, by: &[Order]) -> Result<()> {
+        let all = self.rows.len() <= self.keep;
+        if all {
+            self.near.look(&mut self.rows, &mut self.charge)?;
+        }
         self.rows = sorted(std::mem::take(&mut self.rows), by, &self.charge.budget.killer, |(a, _), (b, _), by| compare(a, b, by)).await?;
         let over = self.rows.len().min(self.keep);
         for (k, r) in self.rows.drain(over..) {
@@ -105,6 +113,9 @@ impl Sorter {
         if self.rows.len() == self.keep && let Some((key, _)) = self.rows.last() {
             // (Its texts aren't parts of the row, which may be long.)
             self.last = Some(key.iter().cloned().map(Value::own).collect());
+        }
+        if !all {
+            self.near.look_again(&mut self.rows, &mut self.charge)?;
         }
         Ok(())
     }
@@ -117,6 +128,7 @@ impl Sorter {
             // (The next may be a large document, which is made once more for the file.)
             self.charge.give(row_size(&k) + row_size(&r));
         }
+        self.near = Near::default();
         self.runs.push(w.finish().await?);
         self.charge.clear();
         Ok(())
@@ -207,5 +219,91 @@ impl Merge {
         let row = reader.next().await?.ok_or_else(|| failed("a key without its row"))?;
         self.given = Some(least);
         Ok(Some((std::mem::take(key), row, [counted.take(), reader.handed()])))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::work::{Work, WorkOptions};
+    use super::*;
+    use crate::plan::{Expr, ExprKind};
+    use mysql_types::{Coercibility, Collation, Kind, Type, codec};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    /// A block, and how many there are.
+    struct Counts(Vec<u8>, Arc<AtomicUsize>);
+
+    impl AsRef<[u8]> for Counts {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    impl Drop for Counts {
+        fn drop(&mut self) {
+            self.1.fetch_sub(1, Relaxed);
+        }
+    }
+
+    /// 2,000 rows of a number and a text of 8,000 bytes, five to a block, as a scan gives them; of each block the first
+    /// `of_each`. Sorted by `key`, and `keep` of them kept: how many of their texts were copied, and how many blocks are there
+    /// yet.
+    async fn sorts(of_each: usize, keep: usize, key: fn(usize) -> i64) -> (usize, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = Budget::new(Work::new(WorkOptions::new(dir.path())).unwrap(), None);
+        let types = [Type::int(Kind::Int, false), Type::varchar(8000, Collation::DEFAULT)];
+        let by = [Order { expr: Expr { kind: ExprKind::Slot(0), ty: types[0].clone(), nullable: false, strength: Coercibility::Numeric }, desc: false }];
+        let blocks = Arc::new(AtomicUsize::new(0));
+        let mut sorter = Sorter::new(keep, &budget);
+        let mut places = Vec::new();
+        for b in 0..400 {
+            let (mut all, mut ends) = (Vec::new(), vec![0]);
+            for n in 0..5 {
+                codec::encode(&[Value::Int((b * 5 + n) as i64), Value::str(&"x".repeat(8000))], &types, &mut all);
+                ends.push(all.len());
+            }
+            blocks.fetch_add(1, Relaxed);
+            let block = bytes::Bytes::from_owner(Counts(all, blocks.clone()));
+            places.push(block.as_ptr_range());
+            for n in 0..of_each {
+                let mut out = Vec::new();
+                codec::decode(&block.slice(ends[n]..ends[n + 1]), &types, &[0, 1], &mut out).unwrap();
+                let row: Row = out.into_iter().map(Option::unwrap).collect();
+                sorter.push(vec![Value::Int(key(b * 5 + n))], row, &by).await.unwrap();
+            }
+        }
+        let mut sorted = sorter.finish(&by).await.unwrap();
+        let Sorted::Here(kept, counted) = &sorted else { panic!("they fit into memory") };
+        let (held, counted, texts) = (blocks.load(Relaxed) * 40_000, counted.bytes(), kept.as_slice().iter().map(|(k, r)| row_size(k) + row_size(r)).sum::<usize>());
+        assert!(counted >= held && counted < texts + texts / 4 + 40_000, "{held} held, {counted} counted for {texts}");
+        let (mut rows, mut last) = (Vec::new(), i64::MIN);
+        while let Some(some) = sorted.batch(&by).await.unwrap() {
+            for r in &some {
+                let Value::Int(id) = r[0] else { panic!("{:?}", r[0]) };
+                assert!(key(id as usize) >= std::mem::replace(&mut last, key(id as usize)));
+                assert_eq!(r[1], Value::str(&"x".repeat(8000)));
+            }
+            rows.extend(some);
+        }
+        assert_eq!(rows.len(), keep.min(400 * of_each));
+        // (Only where all blocks are there yet: a copy may lie where one was.)
+        let copied = rows.iter().filter(|r| !places.iter().any(|p| p.contains(&r[1].as_bytes().unwrap().as_ptr()))).count();
+        (copied, blocks.load(Relaxed))
+    }
+
+    #[tokio::test]
+    async fn texts_are_copied_where_few_of_a_block_are_kept() {
+        // Each row is before all that came: none is dropped before it's taken in, and the 200 that stay are neighbours.
+        let (copied, blocks) = sorts(5, 200, |id| -(id as i64)).await;
+        assert!(copied < 10 && blocks <= 42, "{copied} copied, {blocks} blocks");
+        // All of a table.
+        let (copied, blocks) = sorts(5, usize::MAX, |id| (id * 7919 % 2000) as i64).await;
+        assert!(copied < 100 && blocks <= 400, "{copied} copied, {blocks} blocks");
+        // One of each block, as with a condition.
+        let blocks = sorts(1, usize::MAX, |id| -(id as i64)).await.1;
+        assert!(blocks < 10, "{blocks} blocks");
+        // All come, and one of each block stays. (A copy may lie beside a block, and both pass for one that is kept.)
+        let blocks = sorts(5, 400, |id| (id % 5 * 10_000 + id) as i64).await.1;
+        assert!(blocks < 10, "{blocks} blocks");
     }
 }

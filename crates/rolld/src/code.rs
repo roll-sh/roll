@@ -139,6 +139,19 @@ pub fn end_unfinished_uploads(code: &Arc<code_control::Code>, storage: &StorageC
     });
 }
 
+/// Whose account an address in a commit is (docs/code/http-api.md, `Author`): roll accounts'.
+pub struct AccountsAddresses(pub std::sync::Arc<roll_accounts::Accounts>);
+
+impl code_control::authors::Addresses for AccountsAddresses {
+    fn owners(&self, emails: &[String]) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        self.0.code_owners_by_email(emails).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    fn of(&self, owner_id: &str) -> anyhow::Result<Vec<String>> {
+        self.0.emails_of_code_owner(owner_id).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+}
+
 /// roll code's email to people (their inbox, as their settings choose): roll-accounts' mailer, to
 /// the account behind the roll code owner, at its own address only.
 pub struct AccountsMail(pub std::sync::Arc<roll_accounts::Accounts>);

@@ -5,7 +5,8 @@
 //! Who pays for a database is its project's account, which can change. The catalog keeps whose it was when it
 //! was made or last opened: counting asks nobody else, and one that sleeps is found by an index.
 
-use crate::control::MAKING_MS;
+use crate::batch::{self, PART, each, json, lock, table};
+use crate::control::{MAKING_MS, keeps};
 use crate::{Catalog, Database, Error, Product, Result, SizeNow};
 use code_sql::{Conn, OptionalExtension, now_ms, params};
 
@@ -288,46 +289,87 @@ impl Catalog {
         })?))
     }
 
-    /// Database `id` is open. What it stores is only known exactly when it closes; until then it counts with what its manifest
-    /// needs for the history it is to keep, or with its data as it is now where that is more (some of it is only in memory). So
-    /// it may be less than when it last closed, and never goes back to that. (Its day has begun: it did something.)
-    pub(crate) fn grows(&self, id: &str, now: SizeNow) -> Result<()> {
-        self.sql().execute("UPDATE databases SET size_bytes = ?2 WHERE id = ?1 AND size_bytes <> ?2", params![id, now.size])?;
-        let of = "FROM usage_days WHERE id = ?1 ORDER BY day DESC LIMIT 1";
-        let last = self.sql().query_row(&format!("SELECT day, stored_bytes, growing_bytes {of}"), [id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)));
-        if let Some((day, stored, growing)) = last.optional()? {
-            let (is, grows) = match now.own {
-                // (Of its data what it shares with where it came from isn't its own.)
-                Some(own) => {
-                    let has = own.max(now.size.min(stored + now.grown.max(0)));
-                    (stored.min(has), (has - stored).max(0))
-                }
-                // The manifest is being written: a minute later it's known again.
-                None => (stored, growing.max(now.grown)),
-            };
-            if (is, grows) != (stored, growing) {
-                self.sql().execute("UPDATE usage_days SET stored_bytes = ?3, growing_bytes = ?4 WHERE id = ?1 AND day = ?2", params![id, day, is, grows])?;
-            }
+    /// What the catalog has of these databases, those of them that it has. One statement for each [`PART`] of them.
+    pub(crate) fn sizes(&self, ids: &[String]) -> Result<Vec<Sizes>> {
+        let mut all = Vec::with_capacity(ids.len());
+        for part in ids.chunks(PART) {
+            let sql = format!(
+                "SELECT d.id, d.tenant, d.account, d.history_days, d.history_ms, d.size_bytes, u.day, COALESCE(u.stored_bytes, 0), COALESCE(u.growing_bytes, 0)
+                 FROM databases d LEFT JOIN usage_days u ON u.id = d.id AND u.day = (SELECT MAX(l.day) FROM usage_days l WHERE l.id = d.id)
+                 WHERE d.id IN ({})",
+                each(self.sql().backend(), 1)
+            );
+            all.extend(self.sql().query(&sql, [json(part)], |r| {
+                Ok(Sizes { id: r.get(0)?, tenant: r.get(1)?, account: r.get(2)?, keeps: keeps(r.get(3)?, r.get(4)?), size: r.get(5)?, day: r.get(6)?, stored: r.get(7)?, growing: r.get(8)? })
+            })?);
         }
-        Ok(())
+        Ok(all)
     }
 
-    /// The accounts that pay for these databases, each with those of them that are its.
-    pub(crate) fn accounts_of(&self, ids: &[String]) -> Result<std::collections::HashMap<String, Vec<String>>> {
-        let mut of = std::collections::HashMap::<String, Vec<String>>::new();
-        for id in ids {
-            let account: Option<Option<String>> = self.sql().query_row("SELECT account FROM databases WHERE id = ?1", [id], |r| r.get(0)).optional()?;
-            if let Some(Some(account)) = account {
-                of.entry(account).or_default().push(id.clone());
-            }
+    /// These databases are open. What one stores is only known exactly when it closes; until then it counts with what its manifest
+    /// needs for the history it is to keep, or with its data as it is now where that is more (some of it is only in memory). So
+    /// it may be less than when it last closed, and never goes back to that. (Its day has begun: it did something.)
+    ///
+    /// Three statements for each [`PART`] of those that changed. What was written about one since [`Catalog::sizes`] stays, and
+    /// one that was given other data since is left out.
+    pub(crate) fn grow(&self, open: &[(&Sizes, SizeNow)]) -> Result<()> {
+        let now = table(self.sql().backend(), &["day", "was_size", "was_stored", "was_growing", "size", "stored", "growing"]);
+        let mut changed: Vec<_> = open.iter().filter_map(|(was, now)| Some((was.grown(*now)?, was.tenant.as_str()))).collect();
+        changed.sort_unstable();
+        for part in changed.chunks(PART) {
+            batch::write(self.sql(), |c| {
+                let there = lock(c, &part.iter().map(|d| d.0.0).collect::<Vec<_>>(), &[])?;
+                let same = |id: &str, tenant| there.binary_search_by(|t| t.0.as_str().cmp(id)).is_ok_and(|i| there[i].1 == tenant);
+                let rows: Vec<_> = part.iter().filter(|d| same(d.0.0, d.1)).map(|d| d.0).collect();
+                c.execute(&format!("{now} UPDATE databases SET size_bytes = n.size FROM n WHERE databases.id = n.id AND databases.size_bytes = n.was_size"), [json(&rows)])?;
+                c.execute(
+                    &format!("{now} UPDATE usage_days SET stored_bytes = n.stored, growing_bytes = n.growing FROM n
+                              WHERE usage_days.id = n.id AND usage_days.day = n.day AND usage_days.stored_bytes = n.was_stored AND usage_days.growing_bytes = n.was_growing"),
+                    [json(&rows)],
+                )
+            })?;
         }
-        Ok(of)
+        Ok(())
     }
 
     /// What `account` has of this product. What a database stores is what it was found to when it was last
     /// closed, or the garbage was last collected, and what it has grown since if it's open.
     pub fn held(&self, account: &str) -> Result<Held> {
         Ok(self.sql().read(|c| held(c, account))?)
+    }
+}
+
+/// What the catalog has of a database that did something.
+pub(crate) struct Sizes {
+    pub id: String,
+    pub tenant: String,
+    pub account: Option<String>,
+    /// What it is to keep, not what it still has: one that may not write lets go of nothing while it's open.
+    pub keeps: std::time::Duration,
+    size: i64,
+    /// Its last.
+    day: Option<i64>,
+    stored: i64,
+    growing: i64,
+}
+
+/// Its id and day; its size, and what it stored and had grown by; and all three as they are now.
+type Grown<'a> = (&'a str, i64, i64, i64, i64, i64, i64, i64);
+
+impl Sizes {
+    /// A row for [`Catalog::grow`], if `now` says something else.
+    fn grown(&self, now: SizeNow) -> Option<Grown<'_>> {
+        let day = self.day?;
+        let (stored, growing) = match now.own {
+            // (Of its data what it shares with where it came from isn't its own.)
+            Some(own) => {
+                let has = own.max(now.size.min(self.stored + now.grown.max(0)));
+                (self.stored.min(has), (has - self.stored).max(0))
+            }
+            // The manifest is being written: a minute later it's known again.
+            None => (self.stored, self.growing.max(now.grown)),
+        };
+        ((self.size, self.stored, self.growing) != (now.size, stored, growing)).then_some((&self.id, day, self.size, self.stored, self.growing, now.size, stored, growing))
     }
 }
 
@@ -387,5 +429,33 @@ mod tests {
         // roll mysql has its own.
         assert_eq!(Limits::of(Product { name: "mysql", id_prefix: "my-" }, "free").unwrap().databases, 10);
         assert_eq!((size(5 * TB), size(1_230 * MB), size(2 * MB)), ("5 TB".into(), "1.2 GB".into(), "2 MB".into()));
+    }
+
+    /// More open databases than one statement is about, one that is gone, and one that closes while they're counted: what its
+    /// close said stays.
+    #[test]
+    fn open_databases_count_as_they_are_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("c.db")), "tenant_sizes").unwrap();
+        let c = Catalog::open(db, PRODUCT).unwrap();
+        let ids: Vec<String> = (0..PART + 100).map(|i| format!("sq-{i}")).collect();
+        let row = |id: &String| Database {
+            id: id.clone(), name: id.clone(), region: "local".into(), tenant: format!("sqlite/{id}"), parent_id: None, parent_at_ms: None, history_days: 7, protected: false,
+            size_bytes: 0, created_ms: 1, last_used_ms: None, deleted_ms: None, purge_ms: None, history_ms: None,
+        };
+        c.sql().write(|c| ids[1..].iter().try_for_each(|id| crate::catalog::insert(c, &row(id)))).unwrap();
+        let did = |ids: &[String], u: crate::Used| {
+            let used: std::collections::BTreeMap<_, _> = ids.iter().map(|id| (id.clone(), u.clone())).collect();
+            used.into_iter().collect::<Vec<_>>().chunks(PART).for_each(|part| c.record("node", now_ms(), part).unwrap());
+        };
+        did(&ids, crate::Used { queries: 1, ..Default::default() });
+        let then = c.sizes(&ids).unwrap();
+        assert_eq!(then.len(), ids.len() - 1);
+        did(&ids[1..2], crate::Used { closed: vec![crate::Closed { tenant: format!("sqlite/{}", ids[1]), size_bytes: Some(7), stored_bytes: Some(9) }], ..Default::default() });
+        let n = |id: &str| id[3..].parse::<i64>().unwrap() + 1_000;
+        c.grow(&then.iter().map(|s| (s, SizeNow { size: n(&s.id), grown: n(&s.id), own: None })).collect::<Vec<_>>()).unwrap();
+        for s in c.sizes(&ids).unwrap() {
+            assert_eq!((s.size, s.stored, s.growing), if s.id == ids[1] { (7, 9, 0) } else { (n(&s.id), 0, n(&s.id)) }, "{}", s.id);
+        }
     }
 }

@@ -125,7 +125,9 @@ default lets a client that has signed in go on.
   same partition a Kafka client would pick.
 - Read with stateless cursors, with long polling, or as Server-Sent Events.
 - Server-managed groups lease partitions to consumers and commit for them. These are the same
-  committed offsets that Kafka groups see.
+  committed offsets that Kafka groups see. The leases are in the memory of the stream's owner and end
+  with its tenure: after a move consumers go on from what's committed.
+- A request that a move cuts off answers 503 with `Retry-After`.
 - Confluent REST v3 and the control plane (streams, keys, topics, configs, usage) are under the same
   router.
 
@@ -204,7 +206,8 @@ reads and a GET per log object it has to read, whatever the size of the stream.
 
 **Handoff** (a drain, rebalancing): the stream's connections close at random moments over up to a
 second (so its clients don't all reconnect at once) while the owner keeps serving; requests in
-flight finish; the owner writes the last write-ahead log object and uploads its partitions; only
+flight finish (within 2 s, except produce: what waits for a group's other members or a long poll doesn't
+hold up the move); the owner writes the last write-ahead log object and uploads its partitions; only
 then is the lease released. A client sees its connection close and reconnects to the same
 hostname, which reaches the new owner (librdkafka and the Java client do this on their own; an
 idempotent producer neither loses nor duplicates anything). If the stream is lost rather than
@@ -213,7 +216,21 @@ acknowledgement gets `NOT_LEADER_OR_FOLLOWER`, a fetch parked on the partition g
 `NOT_LEADER_OR_FOLLOWER`, and a group request waiting for a rebalance or committing offsets gets
 `NOT_COORDINATOR`, as Kafka answers when leadership moves; clients refresh their metadata and retry
 on the new owner. Group membership isn't carried over: consumers rejoin, from their committed
-offsets.
+offsets. Those expire 7 days after the group was last in use (`offsets.retention.minutes`), which its
+owner records at least every 6 hours, so a move doesn't shorten it.
+
+**When a takeover fails** it's tried again, at least every 5 s. Until it succeeds none of the stream's
+topics is served: Kafka connections close, and HTTP answers 503. The log says why (`taking the stream over
+failed`):
+
+- `topic … (<id>), partition P: no chunk is left and the write-ahead log begins at offset N`: nothing before
+  N is recorded any more. If that's as it should be (compaction or retention removed it; what's still there
+  is under `streams/<stream>/<id without dashes>/P/`), let the partition begin there, and the next try serves
+  everything from N on. Only the operator may do that, straight in the catalog, and it's for good: readers
+  never see anything before N again.
+  `INSERT INTO streams.partitions (topic_id, partition, log_start) VALUES ('<id>', P, N) ON CONFLICT (topic_id, partition) DO UPDATE SET log_start = excluded.log_start`
+- `… offsets A to B are neither in chunks nor in the write-ahead log`: these are missing. Look for them first;
+  the same statement would also hide the records before A.
 
 **Per-partition ownership** (a later step) would need: a lease per partition (and per coordinator)
 instead of per stream; metadata naming a different (virtual) broker per partition, which means a

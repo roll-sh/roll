@@ -3,10 +3,11 @@ import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Link } from "@/components/link";
 import { copyPlain } from "@/lib/copy-plain";
 import type { ChangesetSummary, Repo } from "@/lib/code-api";
-import { firstLine, shortId } from "@/lib/code-names";
+import { authorName, firstLine, shortId } from "@/lib/code-names";
 import type { DirectoryData, Doc } from "@/lib/repo-read";
 import { formatCount } from "@/lib/format-count";
 import { ago } from "@/lib/time";
+import { Author } from "./author";
 import { Portrait } from "./avatar";
 import { FileTable } from "./file-table";
 import { KeysTarget } from "./finder";
@@ -42,8 +43,8 @@ export function LastChangeBar({
     <div className={`flex shrink-0 items-center gap-2.5 border-b border-line text-[13px] ${flat ? "h-11 px-4 sm:px-5" : "bg-panel-2/40 px-4 py-2"}`}>
       {last ? (
         <>
-          <Portrait name={last.author.name} size={20} />
-          <span className="shrink-0 font-medium">{last.author.name}</span>
+          <Portrait name={authorName(last.author)} size={20} />
+          <Author by={last.author} className="shrink-0 font-medium" />
           <MessageTitle text={firstLine(last.message) || "(no message)"} repo={repo} href={changesetHref(repo, last.id)} className="min-w-0 leading-6 text-muted outline-none hover:text-fg focus-visible:text-fg" />
           <Link href={changesetHref(repo, last.id)} className="ml-auto inline-flex min-h-6 shrink-0 items-center font-mono text-[11.5px] text-subtle outline-none hover:text-fg focus-visible:text-fg max-sm:hidden">
             {shortId(last.id)}

@@ -50,12 +50,16 @@ impl Control {
             self.store.set_endpoint_state(&ep.id, EndpointState::Suspended, None)?;
             self.store.close_segment(&ep.id)?;
             self.store.set_branch_data_dir(&branch.id, &name)?;
+            self.store.forget_known(&branch.id)?;
         }
         if let Err(e) = self.objects.delete_prefix(&prefix(branch.dir_name())).await {
             warn!(branch = %branch.id, error = %e, "a reset branch's old data wasn't removed");
         }
         if branch.app_password.is_some() {
             return self.ensure_app_role(&branch.project_id, &branch.id).await;
+        }
+        if !schema_only {
+            self.hand_down_known(&parent.id, &branch.id).await;
         }
         self.branch_in(&branch.project_id, &branch.id)
     }
