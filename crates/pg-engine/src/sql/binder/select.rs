@@ -6093,7 +6093,7 @@ impl Binder<'_, '_> {
             // function, as the scan reads its result.
             let mut expand: Option<Vec<OutCol>> = None;
             let (body, mut cols) =
-                b.in_sql_fn(&fdef, at, |b| b.range_fn_body(&fdef, &args, &name, &mut expand))?;
+                b.in_from_fn(&fdef, at, |b| b.range_fn_body(&fdef, &args, &name, &mut expand))?;
             let mut body = b.sql_fn_plan(&fdef, at, body, Some((crate::sql::plan::SqlFnPlace::From { name: name.clone() }, &args)));
             mark_scan(&mut body);
             if let Some(outs) = expand {
@@ -6673,7 +6673,7 @@ impl Binder<'_, '_> {
         let mut expand: Option<Vec<OutCol>> = None;
         let place = crate::sql::plan::SqlFnPlace::FromCols { cols: cols.clone(), record };
         let (body, mut cols) =
-            self.in_sql_fn(fdef, at, |b| b.coldef_fn_body(fdef, &args, cols, record, &mut expand))?;
+            self.in_from_fn(fdef, at, |b| b.coldef_fn_body(fdef, &args, cols.clone(), record, &mut expand))?;
         let mut body = self.sql_fn_plan(fdef, at, body, Some((place, &args)));
         if let Some(outs) = expand {
             let mut e = Expr::Col(0, cols[0].ty.clone());

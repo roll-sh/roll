@@ -8933,6 +8933,7 @@ impl Binder<'_, '_> {
         }
         let by_statement = std::mem::take(&mut self.sql_fn_statement);
         let inline = std::mem::take(&mut self.inline_body);
+        let in_place = std::mem::take(&mut self.body_in_place);
         let row = std::mem::take(&mut self.call_row);
         if std::mem::take(&mut self.body_here) {
             return self.bind_user_body_in(fdef, written, args, by_statement, inline, row);
@@ -8943,6 +8944,12 @@ impl Binder<'_, '_> {
         }
         if fdef.security_definer && !by_statement && self.owner_path_differs(fdef) {
             return Ok(run_when_called(self, fdef, args, row));
+        }
+        if fdef.language == "sql" && fdef.sql_body.is_none() && !in_place && !by_statement {
+            if self.ctx.sess.bodies_when_called.get() {
+                return Ok(run_when_called(self, fdef, args, row));
+            }
+            self.procs.bodies = true;
         }
         // (A body written as a string is read under the caller's path, whatever calls it.)
         let stored = (std::mem::take(&mut self.op_scope), std::mem::take(&mut self.stored_call));
@@ -9544,9 +9551,12 @@ impl Binder<'_, '_> {
         let skip = self.skip_procs;
         self.skip_procs |= evaluated;
         let outside = std::mem::take(&mut self.mutable_default);
+        let around = std::mem::take(&mut self.called);
         let bound = self.in_sql_fn(&fdef, at, |b| b.scalar_fn_body(&fdef, &coerced));
         let mutable_default = self.mutable_default;
         self.mutable_default |= outside;
+        let calls_worse = self.called > volatility(fdef.volatility);
+        self.called = around.max(volatility(fdef.volatility));
         self.skip_procs = skip;
         let (plan, cols) = match bound {
             Ok(x) => x,
@@ -9563,6 +9573,7 @@ impl Binder<'_, '_> {
         // the stable unaccent say. It looks before a call in the body has its defaults: one that isn't immutable is
         // found once it is inlined.)
         let truthful = fdef.volatility != 'i' || mutable_default || crate::sql::expr::body_immutable(&plan) != Some(false);
+        let tried = at.filter(|c| matches!(c.at, SqlFnAt::Inlining));
         let at = match at {
             Some(c) if !truthful && matches!(c.at, SqlFnAt::Inlining) => Some(SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..c }),
             at => at,
@@ -9576,6 +9587,17 @@ impl Binder<'_, '_> {
             a.walk(&mut |x| f |= matches!(x, Expr::CaseTest(_)));
             f
         });
+        // (Such a call reads its body when it is run, not here where it was only tried: `Procs::bodies`.)
+        let (plan, cols) = match tried {
+            Some(c) if (!truthful || calls_worse || context_dependent) && fdef.language == "sql" && fdef.sql_body.is_none() => {
+                self.procs.bodies = true;
+                match self.ctx.sess.bodies_when_called.get() {
+                    true => self.in_sql_fn(&fdef, Some(SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..c }), |b| b.scalar_fn_body(&fdef, &coerced))?,
+                    false => (plan, cols),
+                }
+            }
+            _ => (plan, cols),
+        };
         // (A void function's body must return void itself: inline_function's exprType check.)
         let void_mismatch = matches!(ret, DataType::Void)
             && !(cols.len() == 1 && matches!(cols[0].ty, DataType::Void));
@@ -10097,6 +10119,30 @@ impl Binder<'_, '_> {
         })
     }
 
+    /// `in_sql_fn` of the body of `f` called in FROM. Where the planner only tries to put it in place, because it or what it
+    /// calls is more volatile than `f` is said to be, the call stays, and reads its body when it is run (`Procs::bodies`).
+    pub(crate) fn in_from_fn(
+        &mut self,
+        f: &crate::catalog::Function,
+        at: Option<SqlFnCall>,
+        mut run: impl FnMut(&mut Self) -> Result<(Plan, Vec<OutCol>)>,
+    ) -> Result<(Plan, Vec<OutCol>)> {
+        let around = std::mem::take(&mut self.called);
+        let bound = self.in_sql_fn(f, at, &mut run)?;
+        let worse = self.called > volatility(f.volatility) || f.volatility == 'i' && crate::sql::expr::body_immutable(&bound.0) == Some(false);
+        self.called = around.max(volatility(f.volatility));
+        match at {
+            Some(c) if worse && !f.returns_set && matches!(c.at, SqlFnAt::Inlining) && f.language == "sql" && f.sql_body.is_none() => {
+                self.procs.bodies = true;
+                match self.ctx.sess.bodies_when_called.get() {
+                    true => self.in_sql_fn(f, Some(SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..c }), run),
+                    false => Ok(bound),
+                }
+            }
+            _ => Ok(bound),
+        }
+    }
+
     /// Bind (part of) a call of SQL function `f` inside its frame (`sql_fn_at`). A position
     /// in its body becomes the error's internal query; without a frame it is dropped.
     pub(crate) fn in_sql_fn<T>(
@@ -10107,7 +10153,8 @@ impl Binder<'_, '_> {
     ) -> Result<T> {
         self.fold_args = at.is_some_and(|c| c.fold);
         // (A set-returning body inlined in FROM is a subquery, planned on its own.)
-        self.inline_body = at.is_some_and(|c| matches!(c.at, SqlFnAt::Inlining)) && !f.returns_set;
+        self.body_in_place = at.is_some_and(|c| matches!(c.at, SqlFnAt::Inlining));
+        self.inline_body = self.body_in_place && !f.returns_set;
         match at {
             // Run by the executor: its privileges are checked when it runs.
             Some(
@@ -10251,6 +10298,15 @@ impl SqlFnCall {
     /// The planner evaluates the call over its constants, or puts the body in its place.
     pub(crate) fn inlined(&self) -> bool {
         self.fold || matches!(self.at, SqlFnAt::Inlining)
+    }
+}
+
+/// `provolatile` in order: immutable, stable, volatile.
+fn volatility(v: char) -> u8 {
+    match v {
+        'i' => 0,
+        's' => 1,
+        _ => 2,
     }
 }
 

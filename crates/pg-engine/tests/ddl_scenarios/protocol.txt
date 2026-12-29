@@ -935,3 +935,50 @@ s1: SELECT * FROM o.t
 s1: COMMIT
 s1: DROP SCHEMA o CASCADE
 s1: DROP TABLE beside
+== a function's body that isn't inlined goes by the search_path of its call, one that is by that of the Bind
+s1: CREATE SCHEMA o
+s1: CREATE TABLE o.t(id int PRIMARY KEY, a int)
+s1: INSERT INTO o.t VALUES (5,5)
+s1: CREATE FUNCTION public.one() RETURNS int LANGUAGE sql STABLE AS 'SELECT id FROM t LIMIT 1'
+s1: CREATE FUNCTION public.ids() RETURNS SETOF int LANGUAGE sql STABLE AS 'SELECT id FROM t'
+s1: CREATE FUNCTION public.vids() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT id FROM t'
+s1: CREATE FUNCTION public.tag() RETURNS text LANGUAGE sql STABLE AS 'SELECT ''public'''
+s1: CREATE FUNCTION o.tag() RETURNS text LANGUAGE sql STABLE AS 'SELECT ''o'''
+s1: CREATE FUNCTION public.tagged() RETURNS text LANGUAGE sql STABLE AS 'SELECT tag()'
+s1: BEGIN
+s1: \parse a SELECT public.one(), public.tagged()
+s1: \parse b SELECT * FROM public.one() x, public.ids() y
+s1: \parse c SELECT * FROM public.vids()
+s1: \parse d INSERT INTO t SELECT public.one()+10, y FROM public.ids() y
+s1: \bind a pa
+s1: \bind b pb
+s1: \bind c pc
+s1: \bind d pd
+s1: \sync
+s1: SET LOCAL search_path=o
+s1: \execute pa
+s1: \execute pb
+s1: \sync
+s1: CREATE TABLE o.mine(a int)
+s1: \execute pc
+s1: \execute pd
+s1: \sync
+s1: SELECT * FROM public.t ORDER BY 1
+s1: SELECT * FROM o.t ORDER BY 1
+s1: ROLLBACK
+s1: BEGIN
+s1: \bind a pa
+s1: \bind b pb
+s1: \sync
+s1: CREATE TABLE o.mine(a int)
+s1: SET LOCAL search_path=o
+s1: \execute pa
+s1: \execute pb
+s1: \sync
+s1: COMMIT
+s1: \bind a
+s1: \execute
+s1: \sync
+s1: DROP SCHEMA o CASCADE
+s1: DROP FUNCTION public.one, public.ids, public.vids, public.tag, public.tagged
+s1: DROP TABLE IF EXISTS mine
