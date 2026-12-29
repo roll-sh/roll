@@ -251,7 +251,9 @@ async fn who_waits_for_something_else_keeps_no_turn_for_long_calls() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn anothers_long_calls_dont_wait_behind_all_of_one_owners() {
     let _alone = ALONE.lock().await;
-    let cfg = Config { cores: budget::cores::Cores::new(4), sleep_after: Duration::from_secs(600), ..quick() };
+    // (Or they would end for want of it, and nobody would be there to wait behind.)
+    let memory = budget::Budget::new(bytes(8 << 30));
+    let cfg = Config { cores: budget::cores::Cores::new(4), memory, sleep_after: Duration::from_secs(600), ..quick() };
     let addr = databases_of(cfg, 11, |db| if db == "my-11" { "b" } else { "a" }.to_string()).await;
     let connect = async |n: usize| Client::connect(addr, &format!("app.my-{n}")).await;
     let long = format!("LENGTH({}CONCAT(a.n + b.n, '\\''){}) > 0", "QUOTE(".repeat(18), ")".repeat(18));
@@ -273,6 +275,10 @@ async fn anothers_long_calls_dont_wait_behind_all_of_one_owners() {
     let sql = format!("SELECT COUNT(*) FROM d.s a STRAIGHT_JOIN d.s b ON b.n < 2 AND {long} WHERE a.n < 6");
     let answer = PATIENCE.scope(Duration::from_secs(60), c.query(&sql)).await;
     println!("beside 160 of another owner's: {answer:?} after {:.1?}", began.elapsed());
+    for c in &all {
+        let answered = tokio::time::timeout(Duration::from_millis(1), c.io.peek(&mut [0; 1])).await;
+        assert!(answered.is_err(), "one of the others doesn't compute any more");
+    }
     assert_eq!(answer, Ok(vec!["5".into()]));
     assert!(began.elapsed() < Duration::from_secs(30), "{:?}", began.elapsed());
 }
