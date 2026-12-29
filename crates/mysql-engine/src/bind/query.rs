@@ -70,9 +70,9 @@ impl Binder<'_> {
             self.exists = Stands::Within;
         }
         let ctes = self.ctes.len();
-        let around = (std::mem::take(&mut self.changing), std::mem::take(&mut self.optional_side));
+        let around = (std::mem::take(&mut self.changing), std::mem::take(&mut self.optional_side), std::mem::take(&mut self.valued));
         let out = walk::deeper(|| self.with(q));
-        (self.changing, self.optional_side) = around;
+        (self.changing, self.optional_side, self.valued) = around;
         self.ctes.truncate(ctes);
         self.level -= 1;
         match out {
