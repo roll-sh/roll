@@ -590,6 +590,11 @@ impl Session {
         if e.any(&mut { waits }) {
             return Ok(None);
         }
+        // (A program's loop may be of nothing but long calls.)
+        let place = self.killer.place();
+        if place.is_long() {
+            place.take_turn(&self.engine.turns, self.engine.work.turns(), &self.killer).await?;
+        }
         let mut scope = Scope { env: &mut env, user_vars: &mut self.user_vars, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), done: &mut Vec::new(), met: 0, shows: false };
         let out = scope.eval(&e, &[]);
         self.keep_env(env);

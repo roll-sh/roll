@@ -14,7 +14,7 @@ use budget::{Full, Hold};
 use mysql_types::Result;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// So long a statement waits for one place, and for all it needs, to be parsed and to run; and one whose transaction has locks,
 /// for which others may wait who have the memory. In the middle of its work it waits a third of the first.
@@ -67,7 +67,8 @@ pub struct Place {
 enum Turn {
     #[default]
     No,
-    Has(#[expect(dead_code, reason = "given back when it is dropped")] Placed),
+    /// Since when.
+    Has(#[expect(dead_code, reason = "given back when it is dropped")] Placed, Instant),
     /// It has waited for one for as long as it may.
     InVain,
 }
@@ -191,7 +192,7 @@ impl Place {
     }
 
     pub fn is_placed(&self) -> bool {
-        matches!(*self.turn.lock().unwrap(), Turn::Has(_))
+        matches!(*self.turn.lock().unwrap(), Turn::Has(..))
     }
 
     pub fn is_long(&self) -> bool {
@@ -214,11 +215,19 @@ impl Place {
     pub async fn take_turn(&self, database: &Turns, node: &Turns, killer: &Killer) -> Result<bool> {
         // (Who has no share of the cores takes none: nothing would tell when to give it back.)
         let Some(runs) = killer.runs() else { return Ok(true) };
+        // After a while others have one between two of its calls, whatever computes them: a batch may be of 256 rows, and a program's
+        // loop has none. (It goes back with the pause.)
+        if matches!(&*self.turn.lock().unwrap(), Turn::Has(_, since) if since.elapsed() >= super::SLICE) {
+            tokio::task::yield_now().await;
+        }
         if matches!(*self.turn.lock().unwrap(), Turn::No) {
             let most = if self.had_turn.load(Relaxed) { AS_LONG_AS_IT_TAKES } else { self.patience() };
             let placed = killer.wait("Waiting for its turn", std::pin::pin!(turns::place(database, node, &runs.who().owner, most))).await?;
             self.had_turn.fetch_or(placed.is_some(), Relaxed);
-            *self.turn.lock().unwrap() = placed.map_or(Turn::InVain, Turn::Has);
+            *self.turn.lock().unwrap() = placed.map_or(Turn::InVain, |p| Turn::Has(p, Instant::now()));
+            // Its calls are long ones: what else this worker has to do goes on on another thread now, and not after the first
+            // 20 ms of each. (It is back on a worker after every pause.)
+            turns::hand_on();
         }
         Ok(self.is_placed())
     }
