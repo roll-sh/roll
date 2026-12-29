@@ -3996,7 +3996,7 @@ Everywhere:
 
 ### 10.1 The bot avatar
 
-A person is round and an org is a rounded square, both a field of dots. **A bot is a face in a
+A person is round and an org is a rounded square, both a figure of blocks in a colour from the name. **A bot is a face in a
 hexagon** with a tip at the top and bottom and vertical sides. `BotAvatar` draws it from the
 chosen `avatar.seed` or, by default, the owner and handle. When a review or comment supplies only
 a handle, the dashboard uses the team's saved face and colour if it knows the bot.
@@ -5015,7 +5015,7 @@ a 429." with:
 **4. Brand, a line under the avatars' rule** (wherever person and org avatars are described
 when this lands):
 
-> A bot's avatar is a face in a hexagon (`BotAvatar`, `lib/bot-face.ts`), never a field of dots
+> A bot's avatar is a face in a hexagon (`BotAvatar`, `lib/bot-face.ts`), never blocks
 > like a person's or an org's, and always has the "bot" chip beside its name.
 
 docs/code/agents.md says roll never pools at lines 533, 1261 and 1698. Those lines change with

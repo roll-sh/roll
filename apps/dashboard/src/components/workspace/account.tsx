@@ -8,9 +8,7 @@ import { useOrgs } from "@/lib/org-scope";
 import { openNewOrg, openOrg } from "../orgs/org-sheet-open";
 import { Portrait } from "../repo/avatar";
 import { useSigninHref } from "@/lib/signin-href";
-import { seedColor } from "@/lib/agents-identity";
 import { showAgents } from "@/lib/agents-surface";
-import { tint } from "../agents/identity";
 import { useShownOwner } from "../agents/use-connection";
 import { openGatewayMe } from "../agents/gateway/popup-state";
 import { useDismiss, walkArrows } from "@/components/menu-keys";
@@ -19,19 +17,6 @@ import { formatUsd } from "@/lib/billing-api";
 import { useContextBilling } from "@/lib/billing-summary";
 
 const item = "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[12.5px] transition-colors hover:bg-fg/[0.05]";
-
-/** A person: their initial on their own colour. */
-export function PersonAvatar({ name, size = 22 }: { name: string; size?: number }) {
-  return (
-    <span
-      aria-hidden
-      style={{ ...tint(seedColor(name)), width: size, height: size, fontSize: Math.max(10, Math.round(size * 0.45)) }}
-      className="grid shrink-0 place-items-center rounded-full bg-(--tint)/20 font-semibold text-(--tint) uppercase"
-    >
-      {name[0]}
-    </span>
-  );
-}
 
 /**
  * Who's signed in, at the foot of the sidebar (Linear's account row): a menu that opens upward
@@ -84,7 +69,7 @@ export function AccountMenu() {
         aria-current={here ? "page" : undefined}
         className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.04] ${open ? "bg-fg/[0.05]" : here ? "bg-fg/[0.06]" : ""}`}
       >
-        <PersonAvatar name={user?.name || owner} />
+        <Portrait name={user?.handle || user?.name || owner} size={22} />
         <span title={user?.email} className="min-w-0 flex-1 truncate text-[13px] font-medium">
           {user?.name || owner}
           {!user && admin && <span className="font-normal text-subtle"> · admin token</span>}
