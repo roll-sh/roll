@@ -417,7 +417,7 @@ impl Width {
                 let ty = types.get(c)?.clone();
                 use crate::types::DataType as T;
                 let bytes = match &ty {
-                    T::Text | T::Varchar(_) => crate::sql::binder::optimize::output_collation(&self.plan, c).is_none_or(|k| k == "C"),
+                    T::Text | T::Varchar(_) => super::nodes::column_collation(&self.plan, c, ctx).is_some_and(|k| super::agg::string_order(&ctx.catalog(), Some(&k), &ty).is_none()),
                     t => matches!(t, T::Int2 | T::Int4 | T::Int8 | T::Oid | T::Float4 | T::Float8 | T::Numeric(_) | T::Bool | T::Date | T::Timestamp(_) | T::Timestamptz(_)),
                 };
                 (read && bytes).then_some(SortKey { expr: Expr::Col(c, ty), desc, nulls_first, using: None })

@@ -1914,7 +1914,13 @@ pub(crate) fn output_collation(p: &Plan, c: usize) -> Option<String> {
             _ => None,
         },
         Plan::SetOp { left, right, .. } => setop_collation(left, right, c).map(|x| x.0),
-        Plan::Append { inh: None, inputs, .. } => output_collation(inputs.first()?, c),
+        // (A partitioned table's too: its partitions' columns have its columns' collations.)
+        Plan::Append { inputs, .. } => output_collation(inputs.first()?, c),
+        Plan::ProjectSet { input, exprs, .. } => match exprs.get(c)? {
+            Expr::Col(j, _) => output_collation(input, *j),
+            Expr::Collate(_, name, _) => Some(name.clone()),
+            _ => None,
+        },
         Plan::Join { left, right, nleft, .. } => {
             if c < *nleft {
                 output_collation(left, c)
