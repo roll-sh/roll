@@ -16,6 +16,7 @@ use mq_core::log::{Log, LogStore};
 use mq_core::meta::{MemMeta, MetaStore};
 use mq_core::queue::{ConsumerSink, ConsumerSpec};
 use mq_core::{Broker, BrokerConfig};
+use roll_cluster::backend::{Confirmed, Holder, Member, Registration, Timing};
 use roll_cluster::{Backend, DynamoDb, DynamoDbConfig, Memory, MemoryStore};
 use std::collections::HashSet;
 use std::process::Command;
@@ -28,6 +29,7 @@ const SECRET: &[u8] = b"queues cluster test secret, 32 b";
 
 enum Leases {
     Memory(MemoryStore),
+    Far(MemoryStore, Arc<Line>),
     Dynamo { endpoint: String, table: String },
 }
 
@@ -38,6 +40,86 @@ struct Env {
     objects: Arc<dyn object_store::ObjectStore>,
     /// Instead of a node's own on `objects`.
     logs: Option<Arc<dyn LogStore>>,
+}
+
+/// What a lease store does for all its nodes, one request after the other.
+#[derive(Default)]
+struct Line {
+    turn: parking_lot::Mutex<()>,
+    /// How often it was asked who holds a lease.
+    asked: AtomicUsize,
+    /// It gives no answer to that while this is set, and how many wait for one.
+    silent: AtomicBool,
+    waiting: AtomicUsize,
+}
+
+/// A lease store that does about three hundred requests a second.
+struct FarStore(Memory, Arc<Line>);
+
+impl FarStore {
+    fn request(&self) {
+        let turn = self.1.turn.lock();
+        std::thread::sleep(Duration::from_millis(3));
+        // To whoever has waited longest.
+        parking_lot::MutexGuard::unlock_fair(turn);
+    }
+}
+
+impl Backend for FarStore {
+    fn name(&self) -> &'static str {
+        "far"
+    }
+    fn join(&self, me: &Registration, t: Timing) -> roll_cluster::Result<()> {
+        self.0.join(me, t)
+    }
+    fn heartbeat(&self, draining: bool) -> roll_cluster::Result<()> {
+        self.0.heartbeat(draining)
+    }
+    fn members(&self) -> roll_cluster::Result<Vec<Member>> {
+        self.request();
+        self.0.members()
+    }
+    fn set_draining(&self, draining: bool) -> roll_cluster::Result<()> {
+        self.0.set_draining(draining)
+    }
+    fn renew(&self) -> roll_cluster::Result<Confirmed> {
+        self.request();
+        self.0.renew()
+    }
+    fn acquire(&self, keys: &[String]) -> roll_cluster::Result<Confirmed> {
+        // As DynamoDB's does it: read the lease, take it, write it down with the node.
+        keys.iter().for_each(|_| (0..3).for_each(|_| self.request()));
+        self.0.acquire(keys)
+    }
+    fn release(&self, leases: &[(String, i64)]) -> roll_cluster::Result<()> {
+        self.0.release(leases)
+    }
+    fn delete(&self, leases: &[(String, i64)]) -> roll_cluster::Result<()> {
+        self.0.delete(leases)
+    }
+    fn sweep(&self, page: usize) -> roll_cluster::Result<(Vec<String>, bool)> {
+        self.request();
+        self.0.sweep(page)
+    }
+    fn lookup(&self, key: &str) -> roll_cluster::Result<Holder> {
+        self.1.asked.fetch_add(1, Ordering::SeqCst);
+        self.1.waiting.fetch_add(1, Ordering::SeqCst);
+        while self.1.silent.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.1.waiting.fetch_sub(1, Ordering::SeqCst);
+        self.request();
+        self.0.lookup(key)
+    }
+    fn leave(&self, released_all: bool) -> roll_cluster::Result<()> {
+        self.0.leave(released_all)
+    }
+    fn cleanup(&self) -> roll_cluster::Result<()> {
+        self.0.cleanup()
+    }
+    fn holder(&self, key: &str) -> roll_cluster::Result<Option<(String, i64)>> {
+        self.0.holder(key)
+    }
 }
 
 impl Env {
@@ -57,6 +139,7 @@ impl Env {
     fn backend(&self) -> Box<dyn Backend> {
         match &self.leases {
             Leases::Memory(m) => Box::new(Memory::new(m.clone())),
+            Leases::Far(m, line) => Box::new(FarStore(Memory::new(m.clone()), line.clone())),
             Leases::Dynamo { endpoint, table } => {
                 let mut c = DynamoDbConfig::new(table.clone());
                 c.endpoint = Some(endpoint.clone());
@@ -72,6 +155,10 @@ impl Env {
             for d in [&mut c.heartbeat, &mut c.node_ttl, &mut c.lease_ttl, &mut c.renew_every, &mut c.lease_margin, &mut c.sweep_every, &mut c.rebalance_every, &mut c.handoff_timeout] {
                 *d *= 2;
             }
+        }
+        // The leases of the node that dies there run on: nobody can have its queues meanwhile.
+        if matches!(self.leases, Leases::Far(..)) && c.node_id == "b" {
+            c.lease_ttl = Duration::from_secs(30);
         }
         c
     }
@@ -380,6 +467,126 @@ impl Log for StickyLog {
     async fn destroy(&self) -> anyhow::Result<()> {
         self.0.destroy().await
     }
+}
+
+/// Two nodes with a [`FarStore`], and `n` queues that run on `b`, made by `make`.
+fn far(client: &Runtime, make: impl AsyncFn(&Channel, &str), n: usize) -> (Arc<Line>, Node, Node, Vec<String>) {
+    let line = Arc::new(Line::default());
+    let env = Env { leases: Leases::Far(MemoryStore::new(), line.clone()), ..Env::memory() };
+    let (a, b) = (Node::start(&env, "a"), Node::start(&env, "b"));
+    let names = client.block_on(async {
+        let (_c, ch) = channel(&a.url).await;
+        let (mut names, mut i) = (Vec::new(), 0);
+        while names.len() < n {
+            let q = format!("far{i}");
+            i += 1;
+            if a.nodes.preferred(&mq_cluster::queue_key("/", &q, 0)).is_some_and(|p| p.id == "b") {
+                make(&ch, &q).await;
+                names.push(q);
+            }
+        }
+        wait_until("they run on b", Duration::from_secs(60), async || names.iter().all(|q| b.owns(q))).await;
+        known_on(&a, names.last().unwrap()).await;
+        names
+    });
+    (line, a, b, names)
+}
+
+/// A node dies, and hundreds of queues ask who has them now, for as long as its leases run on. The other
+/// node goes on renewing its own through the same store.
+#[test]
+fn queues_that_look_for_their_owner_leave_the_store_its_time() {
+    let client = Runtime::new().unwrap();
+    let (line, a, mut b, queues) = far(&client, declare, 250);
+    client.block_on(async {
+        let (_c, ch) = channel(&a.url).await;
+        let mut readers = Vec::new();
+        for q in &queues {
+            readers.push(ch.basic_consume(q.as_str().into(), "".into(), BasicConsumeOptions::default(), FieldTable::default()).await.unwrap());
+        }
+        let own = (0..).map(|i| format!("another product's {i}")).find(|k| a.nodes.preferred(k).is_some_and(|p| p.id == "a")).unwrap();
+        a.nodes.route(&own).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(a.nodes.owns(&own));
+        let fenced = a.nodes.stats().fenced;
+        b.kill();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let asked = line.asked.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let (asked, fenced) = (line.asked.load(Ordering::SeqCst) - asked, a.nodes.stats().fenced - fenced);
+        println!("{} queues ask {asked} times in 4 s, {fenced} leases ran out", queues.len());
+        assert!(fenced == 0 && a.nodes.owns(&own), "{fenced} leases ran out");
+        assert!(asked >= queues.len() && asked <= queues.len() * 5, "{asked} questions");
+    });
+}
+
+/// Queues that somebody publishes to have all the turns there are to ask for their owner, whichever way it's done.
+#[test]
+fn queues_that_are_published_to_are_looked_for_first() {
+    use mq_core::queue::stream::NativePublish;
+    for streams in [false, true] {
+        let client = Runtime::new().unwrap();
+        let stream = async |ch: &Channel, q: &str| {
+            let mut args = FieldTable::default();
+            args.insert("x-queue-type".into(), AMQPValue::LongString("stream".into()));
+            ch.queue_declare(q.into(), QueueDeclareOptions { durable: true, ..Default::default() }, args).await.unwrap();
+        };
+        let (line, a, mut b, queues) = if streams { far(&client, stream, 20) } else { far(&client, declare, 20) };
+        client.block_on(async {
+            let vh = a.broker.vhost("/").unwrap();
+            let publish = async |body: &'static [u8]| {
+                for q in &queues {
+                    let q = vh.queue(q).unwrap();
+                    let msg = mq_core::Message::new("", q.name(), Default::default(), bytes::Bytes::from_static(body));
+                    a.spawn(async move {
+                        if streams {
+                            let mut entry = bytes::BytesMut::new();
+                            msg.encode(&mut entry);
+                            let entries = vec![(0, entry.freeze())];
+                            let _ = q.stream_publish(NativePublish { writer: None, entries, confirm: mq_core::queue::ConfirmTicket::new(|_| {}) }).await;
+                        } else {
+                            let _ = q.publish(Arc::new(msg), None).await;
+                        }
+                    });
+                }
+            };
+            publish(b"before").await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            line.silent.store(true, Ordering::SeqCst);
+            b.kill();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            publish(b"after").await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let waiting = line.waiting.load(Ordering::SeqCst);
+            line.silent.store(false, Ordering::SeqCst);
+            assert_eq!(waiting, 8, "streams: {streams}");
+        });
+    }
+}
+
+/// A queue whose owner is there is served while the lease store is asked for it once more and says nothing.
+#[test]
+fn a_queue_is_served_while_its_owner_is_asked_for() {
+    let client = Runtime::new().unwrap();
+    let (line, a, _b, queues) = far(&client, declare, 12);
+    client.block_on(async {
+        let (_c, ch) = channel(&a.url).await;
+        ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        for q in &queues {
+            assert_eq!(publish_confirmed(&ch, q, 0..1).await.len(), 1);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        line.silent.store(true, Ordering::SeqCst);
+        for q in &queues {
+            a.cluster.fault_look_again(&mq_cluster::queue_key("/", q, 0));
+        }
+        wait_until("the store is asked", Duration::from_secs(5), async || line.waiting.load(Ordering::SeqCst) > 0).await;
+        for q in &queues {
+            let t = tokio::time::timeout(Duration::from_secs(2), publish_confirmed(&ch, q, 1..2)).await;
+            assert!(t.is_ok_and(|c| c.len() == 1), "{q} isn't served");
+        }
+        line.silent.store(false, Ordering::SeqCst);
+    });
 }
 
 /// A queue whose log is slow answers a new consumer late, and a stream a new subscription. What a

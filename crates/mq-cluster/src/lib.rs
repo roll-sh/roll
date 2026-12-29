@@ -31,7 +31,7 @@ use mq_core::cluster::{Placement, QueueStart};
 use mq_core::log::LogStore;
 use mq_core::meta::MetaStore;
 use mq_core::queue::stream::{ChunkSubscription, NativePublish};
-use mq_core::queue::{ConfirmTicket, ConsumerSpec, Outcome, PublishResult, QueueCmd, QueueRef};
+use mq_core::queue::{ConfirmTicket, ConsumerSpec, Outcome, PublishResult, QueueCmd, QueueRef, QueueShared};
 use mq_core::{AmqpError, Broker, FieldTable, Message};
 use parking_lot::{Mutex, RwLock};
 use roll_cluster::{Guard, Ownership, Route};
@@ -68,6 +68,13 @@ impl Default for ClusterConfig {
 /// How long a queue's router waits for the one it replaces.
 const REPLACED_WITHIN: Duration = Duration::from_secs(20);
 
+/// How many queues ask at a time where they run. The node's leases are renewed through the same store.
+const TURNS: usize = 8;
+/// How often a queue without an owner looks whether this node has its lease. That asks nobody.
+pub(crate) const LOOK_AGAIN: Duration = Duration::from_millis(100);
+/// How long it waits at most before it asks the others again.
+pub(crate) const ASK_AGAIN: Duration = Duration::from_secs(1);
+
 /// A queue actor running on this node.
 pub(crate) struct OwnedQueue {
     pub inner: QueueRef,
@@ -81,7 +88,8 @@ pub(crate) enum Decision {
     /// This node owns the queue: run it under the lease's guard.
     Local(Guard),
     Remote(Arc<Peer>),
-    Wait,
+    /// It isn't known, and probably won't be before that.
+    Wait(Duration),
 }
 
 pub fn outcome_code(o: Outcome) -> u8 {
@@ -169,6 +177,9 @@ pub struct Cluster {
     next_sub: AtomicU64,
     /// Queues ask in turn which log they have; when one last got no answer.
     pub(crate) asking: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    /// Turns to ask where a queue runs, and how many of them those may have that nobody uses.
+    turns: tokio::sync::Semaphore,
+    idle_turns: tokio::sync::Semaphore,
     stopped: AtomicBool,
     version: AtomicU64,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -194,6 +205,8 @@ impl Cluster {
             conns: Mutex::new(Vec::new()),
             next_sub: AtomicU64::new(1),
             asking: Default::default(),
+            turns: tokio::sync::Semaphore::new(TURNS),
+            idle_turns: tokio::sync::Semaphore::new(TURNS / 2),
             stopped: AtomicBool::new(false),
             version: AtomicU64::new(version.max(0) as u64),
             tasks: Mutex::new(Vec::new()),
@@ -256,6 +269,14 @@ impl Cluster {
         ((self.num as u64) << 48) | (id & ((1 << 48) - 1))
     }
 
+    /// Test hook: look for the queue's owner again, as when it may have changed.
+    #[doc(hidden)]
+    pub fn fault_look_again(&self, key: &str) {
+        if let Some(r) = self.routers.read().get(key) {
+            let _ = r.ctl.send(Ctl::Retarget);
+        }
+    }
+
     /// Queues this node runs.
     pub fn owned_count(&self) -> usize {
         self.owned.read().len()
@@ -266,21 +287,57 @@ impl Cluster {
     }
 
     /// Where a queue runs: here (with the lease's guard), on another node, or nowhere yet (the
-    /// lease is moving, or its holder died and the lease hasn't lapsed).
-    pub(crate) async fn decide(&self, key: &str) -> Decision {
-        match self.nodes.route_async(key).await {
+    /// lease is moving, or its holder died and the lease hasn't lapsed). What this node doesn't know
+    /// itself is asked in turn, and queues that nobody uses leave half of the turns to the others.
+    pub(crate) async fn decide(&self, key: &str, queue: &QueueShared, used: &(dyn Fn() -> bool + Sync)) -> Decision {
+        // Nobody has to be asked, or it isn't worth it any more.
+        let known = || match self.nodes.guard(key) {
+            Some(g) => Some(Decision::Local(g)),
+            None => (self.stopped() || queue.is_stopping()).then_some(Decision::Wait(LOOK_AGAIN)),
+        };
+        let mut turn = None;
+        if !used() {
+            let line = async { (self.idle_turns.acquire().await.ok(), self.turns.acquire().await.ok()) };
+            tokio::pin!(line);
+            // Once somebody needs it, it leaves this line for the other one.
+            while turn.is_none() && !used() {
+                if let Some(d) = known() {
+                    return d;
+                }
+                tokio::select! {
+                    t = &mut line => turn = Some(t),
+                    _ = tokio::time::sleep(LOOK_AGAIN) => {}
+                }
+            }
+        }
+        if turn.is_none() {
+            let line = self.turns.acquire();
+            tokio::pin!(line);
+            while turn.is_none() {
+                if let Some(d) = known() {
+                    return d;
+                }
+                tokio::select! {
+                    t = &mut line => turn = Some((None, t.ok())),
+                    _ = tokio::time::sleep(LOOK_AGAIN) => {}
+                }
+            }
+        }
+        let route = self.nodes.route_async(key).await;
+        drop(turn);
+        match route {
             Ok(Route::Local(g)) => Decision::Local(g),
             Ok(Route::Forward(node)) => match self.peer(&node).await {
                 Some(p) => Decision::Remote(p),
                 None => {
                     self.nodes.forget(key);
-                    Decision::Wait
+                    Decision::Wait(LOOK_AGAIN)
                 }
             },
-            Ok(Route::Unavailable { .. }) => Decision::Wait,
+            Ok(Route::Unavailable { retry_after }) => Decision::Wait(retry_after),
             Err(e) => {
                 debug!(queue = %key, error = %e, "routing a queue failed");
-                Decision::Wait
+                Decision::Wait(LOOK_AGAIN)
             }
         }
     }
