@@ -55,6 +55,7 @@ impl IntoResponse for ControlError {
                 let reset = if *pending { "pending" } else { "dropped" };
                 return (status, Json(json!({ "error": self.to_string(), "reset": reset }))).into_response();
             }
+            ControlError::Internal(e) if code_sql::unavailable(e) => StatusCode::SERVICE_UNAVAILABLE,
             ControlError::Internal(e) => {
                 tracing::warn!(error = %e, "search control error");
                 StatusCode::INTERNAL_SERVER_ERROR

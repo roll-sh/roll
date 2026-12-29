@@ -34,7 +34,7 @@ use redis_server::conn::{Fixed, Portable};
 use redis_server::directory::{AuthRequest, Directory};
 use redis_server::node::{Owner, Refused, Tenure};
 use redis_server::preauth::{self, FirstAuth};
-use roll_cluster::{Cluster, Guard, Node, Route};
+use roll_cluster::{Cluster, Guard, Node, Route, while_client_is_there};
 use roll_edge::splice::{Hop, Signer};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -180,7 +180,7 @@ impl Front {
             return redis_server::conn::serve_with(stream, peer, local, self.dir(), sni, fd).await;
         };
         let domain = self.control.node.cfg.domain.clone();
-        let (db, first) = match sni.as_deref().and_then(|s| redis_server::node::sni_db(s, domain.as_deref())) {
+        let (db, mut first) = match sni.as_deref().and_then(|s| redis_server::node::sni_db(s, domain.as_deref())) {
             Some(db) => (Some(db), BytesMut::new()),
             None => match preauth::read_auth(&mut stream, domain.as_deref(), FIRST_AUTH_TIMEOUT).await {
                 FirstAuth::Names { db, read } => (Some(db), read),
@@ -191,7 +191,13 @@ impl Front {
         // Unknown databases are answered here (WRONGPASS), and so is one that is still moving
         // after a lease's length (LOADING).
         let hop = match db.as_deref().and_then(|db| Some((db, self.control.key_of(db)?))) {
-            Some((db, key)) => self.hop_to_owner(&cluster, &key, Hop { product: PRODUCT.into(), tenant: db.to_string(), client: peer, sni: sni.clone(), login: None, hops: 0 }).await,
+            Some((db, key)) => {
+                let hop = Hop { product: PRODUCT.into(), tenant: db.to_string(), client: peer, sni: sni.clone(), login: None, hops: 0 };
+                match while_client_is_there(&mut stream, &mut first, self.hop_to_owner(&cluster, &key, hop)).await {
+                    Some(owner) => owner,
+                    None => return tracing::debug!(key, "redis: a client left before its database had an owner"),
+                }
+            }
             None => None,
         };
         match hop {
@@ -223,7 +229,7 @@ impl Front {
                 }
             };
             match roll_edge::splice::connect(&node.url, &self.signer, &hop).await {
-                Ok(owner) => return Some(owner),
+                Ok(owner) => return Some(cluster.attach(&node.url, owner)),
                 Err(e) if Instant::now() < deadline => {
                     tracing::debug!(key, node = node.id, error = %e, "redis: owner unreachable; routing again");
                     cluster.forget(key);

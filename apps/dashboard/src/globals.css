@@ -98,7 +98,6 @@
   --color-sheet: var(--sheet);
   --color-soft: var(--soft);
   --color-popover: var(--popover);
-  --color-pop: var(--pop-line);
   --color-faint: var(--faint);
   --shadow-float: var(--float-shadow);
   --shadow-pop: var(--pop-shadow);
@@ -170,8 +169,8 @@
       max-height: min(20rem, 60vh);
       min-width: max(anchor-size(self-inline), 9rem);
       padding: 4px;
-      border: 1px solid var(--pop-line);
-      border-radius: 10px;
+      border: 0;
+      border-radius: 13px;
       background: var(--popover);
       box-shadow: var(--highlight), var(--pop-shadow);
       color: var(--fg);
@@ -225,17 +224,15 @@
  *   bg (base: header, sidebar) < canvas < sheet (side panel, dialogs) < panel = raised (cards,
  *   composer) < panel-2 (fills, inputs) < panel-3 (pressed, selected)
  *
- * What floats isn't on it: `popover` is near the page's own black, set apart by `pop-line` (the
- * firmest hairline there is) and its shadow. A grey one read as a washed-out patch.
+ * What floats isn't on it: `popover` is a clear step lighter than all of it and `pop-shadow` says how
+ * high it is, so it needs no line around it.
  */
 :root {
   --canvas: #0d0e10;
   --sheet: #111214;
   --raised: #141518;
-  --popover: #101114;
-  --pop-line: rgb(255 255 255 / 14%);
+  --popover: #1a1b1f;
   --launcher: #101010;
-  --launcher-popup: #151515;
   --conversation: #090909;
   --panel-3: #222327;
   --message: #1d1e22;
@@ -247,7 +244,7 @@
   --card-shadow: 0 1px 2px rgb(0 0 0 / 35%), 0 8px 20px -12px rgb(0 0 0 / 70%);
   --card-shadow-hover: 0 1px 2px rgb(0 0 0 / 40%), 0 16px 32px -14px rgb(0 0 0 / 80%);
   --float-shadow: 0 1px 2px rgb(0 0 0 / 35%), 0 14px 32px -18px rgb(0 0 0 / 75%);
-  --pop-shadow: 0 4px 12px -2px rgb(0 0 0 / 35%), 0 18px 44px -18px rgb(0 0 0 / 80%);
+  --pop-shadow: 0 2px 6px rgb(0 0 0 / 30%), 0 12px 28px -8px rgb(0 0 0 / 45%), 0 32px 64px -20px rgb(0 0 0 / 65%);
   --sheet-shadow: 0 24px 72px -20px rgb(0 0 0 / 90%);
   --scrim: rgb(0 0 0 / 60%);
   /* The canvas engine reads these opaque (resolveColor drops alpha). */
@@ -284,9 +281,7 @@
     --sheet: #ffffff;
     --raised: #ffffff;
     --popover: #ffffff;
-    --pop-line: rgb(16 17 20 / 13%);
     --launcher: #fff;
-    --launcher-popup: #fff;
     --conversation: #fff;
     --panel-3: #e8e8eb;
     --message: #eeeef0;
@@ -298,7 +293,7 @@
     --card-shadow: 0 1px 2px rgb(16 17 20 / 5%), 0 4px 12px -6px rgb(16 17 20 / 8%);
     --card-shadow-hover: 0 1px 2px rgb(16 17 20 / 6%), 0 12px 28px -12px rgb(16 17 20 / 16%);
     --float-shadow: 0 1px 2px rgb(16 17 20 / 5%), 0 8px 24px -16px rgb(16 17 20 / 18%);
-    --pop-shadow: 0 4px 12px -4px rgb(16 17 20 / 8%), 0 16px 40px -18px rgb(16 17 20 / 26%);
+    --pop-shadow: 0 0 1px rgb(16 17 20 / 28%), 0 2px 6px rgb(16 17 20 / 6%), 0 12px 28px -6px rgb(16 17 20 / 14%), 0 32px 64px -20px rgb(16 17 20 / 22%);
     --sheet-shadow: 0 1px 2px rgb(16 17 20 / 4%), 0 24px 64px -24px rgb(16 17 20 / 24%);
     --scrim: rgb(16 17 20 / 28%);
     --edge: #d2d3d7;
@@ -389,6 +384,12 @@
   :root {
     --lang-l: 0.56;
   }
+}
+
+/* An owner's picture (components/repo/avatar.tsx): their colour on a ground of the same, solid so that overlapping ones cover each other. */
+[data-portrait] {
+  color: var(--who);
+  background: color-mix(in oklab, var(--who) 18%, var(--panel));
 }
 
 /*
@@ -881,11 +882,6 @@ body {
 [data-repo-page="inside"] {
   --bg: var(--canvas);
   background: none;
-}
-[data-repo-page] [data-portrait="person"] {
-  color: var(--who);
-  border-color: color-mix(in oklab, var(--who) 34%, var(--panel));
-  background: color-mix(in oklab, var(--who) 16%, var(--panel));
 }
 [data-family="data"] { --family: var(--family-data); }
 [data-family="build"] { --family: var(--family-build); }
@@ -1552,7 +1548,6 @@ body {
    part of what it covers. AGENTS.md, "Aesthetics". */
 .pop {
   background: var(--popover);
-  border: 1px solid var(--pop-line);
   box-shadow: var(--highlight), var(--pop-shadow);
 }
 
@@ -1561,16 +1556,139 @@ body {
 @keyframes pop-in {
   from {
     opacity: 0;
-    transform: translateY(var(--pop-from, -4px)) scale(0.97);
+    transform: translateY(var(--pop-from, -8px)) scale(0.94);
+    filter: blur(3px);
   }
 }
 
 .pop-in {
-  animation: pop-in 0.16s var(--ease-out-soft) both;
+  animation: pop-in 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .pop-in {
+    animation: none;
+  }
+}
+
+/* A dropdown (Base UI's menus, selects and popovers) grows out of what opened it, sharp as it lands, and goes in
+   half the time. */
+.drop-motion {
+  transform-origin: var(--transform-origin);
+  transition:
+    scale 0.24s cubic-bezier(0.16, 1, 0.3, 1),
+    translate 0.24s cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 0.14s ease-out,
+    filter 0.18s ease-out;
+  &[data-starting-style] {
+    opacity: 0;
+    scale: 0.92;
+    translate: 0 -8px;
+    filter: blur(4px);
+  }
+  &[data-side="top"][data-starting-style] {
+    translate: 0 8px;
+  }
+  &:is([data-side="right"], [data-side="inline-end"])[data-starting-style] {
+    translate: -8px 0;
+  }
+  &:is([data-side="left"], [data-side="inline-start"])[data-starting-style] {
+    translate: 8px 0;
+  }
+  &[data-ending-style] {
+    opacity: 0;
+    scale: 0.97;
+    transition-duration: 0.12s;
+  }
+}
+
+/* The same for a panel that's always there, `inert` while it's closed. */
+.pop-fold {
+  transition:
+    scale 0.24s cubic-bezier(0.16, 1, 0.3, 1),
+    translate 0.24s cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 0.14s ease-out,
+    filter 0.18s ease-out;
+  &[inert] {
+    opacity: 0;
+    scale: 0.94;
+    translate: 0 var(--pop-from, -8px);
+    filter: blur(3px);
+    pointer-events: none;
+    transition-duration: 0.12s;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    transition: none;
+  }
+}
+
+/* A menu's rows come in one after another, and one lit ground glides from row to row under the pointer or the arrow
+   keys (where a browser can't follow a row, each lights up by itself). */
+.drop-rows {
+  position: relative;
+  isolation: isolate;
+  anchor-scope: --lit;
+  :is([role^="menuitem"], [role="option"]) {
+    border-radius: 8px;
+    animation: drop-row 0.26s cubic-bezier(0.16, 1, 0.3, 1) backwards;
+    @media (pointer: fine) {
+      min-height: 32px;
+    }
+  }
+  :nth-child(2) {
+    animation-delay: 0.02s;
+  }
+  :nth-child(3) {
+    animation-delay: 0.04s;
+  }
+  :nth-child(4) {
+    animation-delay: 0.06s;
+  }
+  :nth-child(5) {
+    animation-delay: 0.08s;
+  }
+  :nth-child(n + 6) {
+    animation-delay: 0.1s;
+  }
+  @supports (anchor-scope: --lit) {
+    [data-highlighted] {
+      background: none;
+    }
+    &::before {
+      content: "";
+      position: absolute;
+      position-anchor: --lit;
+      inset: anchor(top) anchor(right) anchor(bottom) anchor(left);
+      z-index: -1;
+      border-radius: 8px;
+      background: color-mix(in srgb, var(--fg) 8%, transparent);
+      opacity: 0;
+      pointer-events: none;
+      transition:
+        inset 0.16s cubic-bezier(0.16, 1, 0.3, 1),
+        background-color 0.16s ease-out,
+        opacity 0.12s ease-out;
+    }
+    &:has([data-highlighted])::before {
+      opacity: 1;
+    }
+    &:has([data-highlighted][data-variant="destructive"])::before {
+      background: color-mix(in srgb, var(--danger) 13%, transparent);
+    }
+  }
+}
+@keyframes drop-row {
+  from {
+    opacity: 0;
+    translate: 0 -5px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .drop-motion,
+  .drop-rows::before {
+    transition: none;
+  }
+  .drop-rows :is([role^="menuitem"], [role="option"]) {
     animation: none;
   }
 }
@@ -1942,26 +2060,16 @@ body {
   margin: 0 !important;
 }
 
-/* The launcher and its picker share a neutral surface. Only the canvas behind them
+/* The launcher (what a task is typed in) has a neutral surface. Only the canvas behind them
    supplies colour. Keep a solid fill if the browser can't blur the underlying text. */
-.agent-launcher,
-.agent-picker {
-  --surface: var(--launcher-popup);
-  --opacity: 81%;
-  background: var(--surface);
-  border: 1px solid var(--outline);
-  box-shadow: var(--pop-shadow);
-}
-
 .agent-launcher {
-  --surface: var(--launcher);
-  --opacity: 88%;
+  background: var(--launcher);
+  border: 1px solid var(--outline);
   box-shadow: var(--highlight), var(--pop-shadow);
 }
 
 @media (prefers-color-scheme: dark) {
-  .agent-launcher,
-  .agent-picker {
+  .agent-launcher {
     --fg: #f5f5f5;
     --soft: #d4d4d4;
     --muted: #a3a3a3;
@@ -1971,9 +2079,8 @@ body {
 
 @supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
   @media not (prefers-reduced-transparency: reduce) {
-    .agent-launcher,
-    .agent-picker {
-      background: color-mix(in srgb, var(--surface) var(--opacity), transparent);
+    .agent-launcher {
+      background: color-mix(in srgb, var(--launcher) 88%, transparent);
       -webkit-backdrop-filter: blur(20px) saturate(0.67);
       backdrop-filter: blur(20px) saturate(0.67);
     }
@@ -2165,6 +2272,39 @@ html[data-desktop="mac"][data-window="main"] [data-shell] {
 }
 .side-scroll[data-scrolled] {
   --top: 20px;
+}
+
+/* Desks (docs/desks.md): the sidebar's scroller, and what goes along with it past the sidebar
+   (components/desks/stage.tsx). */
+.desk-pager {
+  overflow: auto hidden;
+  scroll-snap-type: x mandatory;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+.desk-clip {
+  position: fixed;
+  z-index: 30;
+  overflow: hidden;
+  pointer-events: none;
+}
+/* Its dots, and the lit ones where the two meet. */
+.desk-wave {
+  color: var(--fg);
+  fill: var(--accent);
+  pointer-events: none;
+}
+[data-desk-moving] {
+  overflow-x: clip;
+}
+[data-desk-moving] > * {
+  will-change: translate;
+}
+/* A picture of a page: nothing in it arrives again. */
+[data-desk-still],
+[data-desk-still] * {
+  animation: none !important;
+  transition: none !important;
 }
 
 /* bots (docs/code/bots.md §10.4): what a summons, a glyph, a finished step and a number do when

@@ -4,13 +4,17 @@ import type { Approval } from "@/lib/access-api";
 import { approvalsApi, askedBecause } from "@/lib/access-approvals";
 import { asking, type Names, type Part } from "@/lib/access-words";
 import { previewAskAt, type PreviewAsk } from "@/lib/home-waiting";
+import { useSession } from "@/lib/accounts-session";
+import { projectsWith } from "@/lib/desks";
 import { useKnown } from "@/lib/known";
+import { useOrgs, whoseProject } from "@/lib/org-scope";
 import { toDo } from "@/lib/reauth";
 import { callQuiet } from "@/lib/roll-api";
 import { secretAsksAt, type SecretAsk } from "@/lib/secrets-waiting";
 import type { Member, WorkspaceProject } from "@/lib/workspace-api";
 import { useWorkspace } from "@/lib/workspace-store";
 import { Link } from "../link";
+import { OwnerMark } from "../workspace/owner-mark";
 import { AboutIt } from "./about";
 import { Parts, useNames } from "./names";
 import { askAnswered, type useWaiting } from "./use-waiting";
@@ -89,7 +93,7 @@ export function WaitingRows({ requests, secrets, previews, most, open = true, cl
           <Waiting key={a.id} a={a} close={close} />
         ))}
         {there.slice(0, most && Math.max(0, most - shown.length)).map((e) => (
-          <Row key={e.key} who={e.who} says={<Parts of={e.says} />} about={e.about} onOpen={close}>
+          <Row key={e.key} who={e.who} says={<Parts of={e.says} />} about={e.about} of={e.project} onOpen={close}>
             <Link href={e.href} onClick={close} className={yes}>
               Open in {e.project.name}
             </Link>
@@ -100,15 +104,31 @@ export function WaitingRows({ requests, secrets, previews, most, open = true, cl
   );
 }
 
-function Row({ who, says, about, onOpen, children }: { who: string; says: ReactNode; about: About | null; onOpen?: () => void; children: ReactNode }) {
+function Row({ who, says, about, of, onOpen, children }: { who: string; says: ReactNode; about: About | null; /** The project it's in. */ of?: WorkspaceProject; onOpen?: () => void; children: ReactNode }) {
   return (
     <li className="space-y-1.5 px-3 py-2.5 text-[12px]">
-      <p className="text-muted [overflow-wrap:anywhere]">
-        <b className="font-medium text-fg">{who}</b> {says}
-      </p>
+      <div className="flex items-start gap-2">
+        <p className="min-w-0 flex-1 text-muted [overflow-wrap:anywhere]">
+          <b className="font-medium text-fg">{who}</b> {says}
+        </p>
+        {of && <Owned project={of} />}
+      </div>
       {about && <AboutIt about={about} onOpen={onOpen} size={14} />}
       {children}
     </li>
+  );
+}
+
+/** Whose project a request is in: the list has every space's. Nothing for somebody who's in no organisation. */
+function Owned({ project }: { project: WorkspaceProject }) {
+  const { orgs } = useOrgs();
+  const session = useSession();
+  const whose = orgs.length ? whoseProject(project, { orgs, scope: null }, session.status === "signed_in" ? session.user : null) : null;
+  return whose && (
+    <span className="flex max-w-32 shrink-0 items-center gap-1.5 text-subtle" title={`In ${project.name}`}>
+      <OwnerMark whose={whose} size={14} />
+      <span className="truncate">{whose.label}</span>
+    </span>
   );
 }
 
@@ -169,7 +189,7 @@ function Waiting({ a, close }: { a: Approval; close?: () => void }) {
   // could tell apart by it is reviewed on its page first, as is one that takes a fresh passkey or code.
   const review = says(a) || a.fresh_factor_required || untold(a, about, names).length > 0;
   return (
-    <Row who={a.grant_name} says={<Asks a={a} about={about} names={names} onOpen={close} />} about={about} onOpen={close}>
+    <Row who={a.grant_name} says={<Asks a={a} about={about} names={names} onOpen={close} />} about={about} of={projectsWith(a.resource, known.projects)[0]} onOpen={close}>
       {/* That its own rules ask is what every one of these is: only another reason is worth a line. */}
       {a.asked_because && a.asked_because.kind !== "rule" && a.method !== "ELEVATE" && <p className="text-subtle">{askedBecause(a.asked_because.kind)}</p>}
       <div className="flex items-center gap-1.5">

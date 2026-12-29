@@ -451,6 +451,18 @@ pub enum Error {
     Internal(String),
 }
 
+impl Error {
+    /// The database couldn't be asked: nothing is known of what was looked for.
+    pub(crate) fn unread(&self) -> bool {
+        matches!(self, Error::Unavailable(_)) || matches!(self, Error::Db(e) if e.is_unavailable())
+    }
+
+    /// `what` isn't there, unless that can't be told just now.
+    pub(crate) fn or_missing(self, what: impl FnOnce() -> String) -> Error {
+        if self.unread() { self } else { Error::NotFound(what()) }
+    }
+}
+
 impl From<crypto::CryptoError> for Error {
     fn from(e: crypto::CryptoError) -> Self {
         Error::Internal(e.to_string())

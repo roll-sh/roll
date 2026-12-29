@@ -705,7 +705,7 @@ export function Composer({
       from={launcher ? "down" : "up"}
       role="listbox"
       aria-label="Commands"
-      className={cn("agent-picker rounded-lg p-1", launcher ? "mt-2" : "absolute bottom-full left-0 z-30 mb-2 w-full max-w-[26rem]")}
+      className={cn("pop rounded-xl p-1", launcher ? "mt-2" : "absolute bottom-full left-0 z-30 mb-2 w-full max-w-[26rem]")}
     >
       {slash.map((c, i) => (
         <li key={c.name} role="option" aria-selected={i === Math.min(slashAt, slash.length - 1)}>
@@ -859,7 +859,7 @@ export function Composer({
         <SlidersHorizontal className="size-4" />
         {plan === "plan" && <span className="@max-[26rem]/composer:hidden">Plan</span>}
       </PopoverTrigger>
-      <PopoverPopup aria-label="Run settings" anchor={bar} side={launcher ? "bottom" : "top"} align="end" sideOffset={8} className="agent-picker w-64 flex-col gap-1 overflow-y-auto p-2 text-[13px]">
+      <PopoverPopup aria-label="Run settings" anchor={bar} side={launcher ? "bottom" : "top"} align="end" sideOffset={8} className="w-64 flex-col gap-1 overflow-y-auto p-2 text-[13px]">
         <div className="flex min-h-9 items-center justify-between pl-2">
           Permissions
           {permissions}

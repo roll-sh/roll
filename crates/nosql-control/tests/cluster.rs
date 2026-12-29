@@ -411,8 +411,10 @@ async fn a_killed_owner_is_taken_over_with_every_acknowledged_write() {
     let zombie = owner.control.node.get_loaded(&id).expect("loaded on its owner");
     owner.kill();
     let started = std::time::Instant::now();
-    let survivor = f.others(&dead).next().unwrap();
-    let c = f.cql(survivor, &db).await;
+    // Who comes at once by a node that won't own it next is let wait, and reaches the next owner on that connection.
+    let next = roll_cluster::placement::rendezvous(&nosql_control::cluster::key(&id), f.others(&dead).map(|n| n.id())).unwrap().to_string();
+    let survivor = f.others(&dead).find(|n| n.id() != next).unwrap();
+    let c = f.cql_edge(survivor, &db).await;
     let mut got = texts(&c, "SELECT v FROM ks.t").await;
     got.sort_by_key(|v| v[1..].parse::<u32>().unwrap());
     assert_eq!(got, (0..20).map(|k| format!("v{k}")).collect::<Vec<_>>());

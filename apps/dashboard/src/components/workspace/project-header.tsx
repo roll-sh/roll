@@ -3,12 +3,14 @@ import { ChevronLeft, ChevronRight, CircleAlert, Ellipsis, Plus } from "lucide-r
 import { Suspense, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
 import { Link } from "@/components/link";
 import { useShutBy } from "@/lib/shut-by";
+import type { Whose } from "@/lib/org-scope";
+import { useProjectList } from "@/lib/project-list";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { onDemand } from "../on-demand";
 import { few } from "./settings/words";
 import { ProjectIcon } from "./project-icon";
 import type { ProjectTab } from "./project-page";
-import { LivesIn } from "./shortcuts";
+import { OwnerMark } from "./owner-mark";
 import type { Drift } from "../apps/project-drift";
 import { useNews } from "./team/news";
 import { openTeam } from "./team/open";
@@ -22,13 +24,16 @@ export const ProjectMenu = onDemand(() => import("./project-menu").then((m) => m
 const flat = "flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12.5px] font-medium transition-[color,background-color,scale] duration-150 hover:bg-fg/[0.06] active:scale-[0.97]";
 const quiet = flat + " text-muted hover:text-fg";
 
-/** Whose project it is and what it's called. The name opens its settings. */
+/** What the project is called, and whose it is where the space before it doesn't say that. The name opens its settings. */
 export function ProjectCrumb({ project, org, settings }: { project: WorkspaceProject; org?: { name: string; display_name?: string } | null; settings: () => void }) {
+  const listed = useProjectList().projects.find((p) => p.project.id === project.id);
+  const whose: Whose | null = listed ? listed.whose : org ? { kind: "org", name: org.name, label: org.display_name || org.name } : null;
   return (
     <button type="button" onClick={settings} className="flex min-h-7 min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-fg/[0.05]" title={project.description || "Project settings"}>
-      {org && (
+      {whose && (
         <span className="flex min-w-0 items-center gap-1.5 text-muted max-md:hidden">
-          <LivesIn org={org} />
+          <OwnerMark whose={whose} size={14} />
+          <span className="truncate">{whose.label}</span>
           <span aria-hidden className="text-line-3">/</span>
         </span>
       )}

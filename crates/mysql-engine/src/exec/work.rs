@@ -296,11 +296,17 @@ pub(crate) struct Evaluation {
     turns: Arc<Turns>,
     /// When others last had the thread.
     given: Mutex<Instant>,
+    /// What has been done since the last call began that isn't worth an error.
+    short: Mutex<Option<Duration>>,
 }
+
+/// With so much done such a call isn't a short one any more. What it waited doesn't count: beside many others that's more than it works.
+/// (16 MB take a function up to a second.)
+pub(super) const SHORT_CALL: Duration = Duration::from_secs(1);
 
 impl Evaluation {
     pub fn new(budget: Arc<Budget>, killer: Killer, turns: Arc<Turns>) -> Evaluation {
-        Evaluation { budget, killer, turns, given: Mutex::new(Instant::now()) }
+        Evaluation { budget, killer, turns, given: Mutex::new(Instant::now()), short: Mutex::new(None) }
     }
 
     /// Whatever else this worker thread has to do goes on on another one, and this one keeps the call.
@@ -356,8 +362,13 @@ impl Host for Evaluation {
         self.killer.check()?;
         let held = self.given.lock().unwrap().elapsed();
         if held < turns::HOLD {
-            Ok(())
-        } else if self.killer.place().is_without() {
+            return Ok(());
+        }
+        let is_short = self.short.lock().unwrap().as_mut().is_some_and(|done| {
+            *done += held;
+            *done < SHORT_CALL
+        });
+        if is_short || self.killer.place().is_without() {
             self.give_way_if_there_is_room()
         } else {
             self.give_way()
@@ -365,10 +376,12 @@ impl Host for Evaluation {
     }
 
     fn aside_if_there_is_room(&self) -> Result<()> {
+        *self.short.lock().unwrap() = Some(Duration::ZERO);
         self.give_way_if_there_is_room()
     }
 
     fn aside(&self) -> Result<()> {
+        *self.short.lock().unwrap() = None;
         self.killer.place().is_short(false);
         self.give_way()
     }
@@ -471,6 +484,51 @@ mod tests {
         }
         assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
         assert_eq!((all.load(Relaxed), room.hold().of_database().1), (0, 0));
+    }
+
+    /// One has a turn for its long calls and waits for memory in the middle of its work. Another has that memory, and waits for
+    /// a turn. (The database's fifteen other turns are taken by who computes for long.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn who_waits_for_memory_keeps_no_turn_from_who_has_it() {
+        const MB: usize = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let work = Work::new(WorkOptions::new(dir.path())).unwrap();
+        let room: Arc<dyn Room> = Arc::new(Of(budget::Budget::new(Share { node: 2048 * MB, owner: 512 * MB, database: 300 * MB }), Who::new("a", "a")));
+        let (all, turns, node) = (All::default(), Arc::new(Turns::default()), Turns::of_node());
+        let cores = budget::cores::Cores::new(4);
+        let mut others = vec![];
+        for _ in 0..15 {
+            others.push(crate::exec::turns::place(&turns, &node, &Who::new("a", "a"), Duration::from_secs(1)).await.unwrap());
+        }
+        let statement = |mb: usize| {
+            let killer = Killer::default();
+            killer.computes(cores.runs(&Who::new("a", "a")));
+            let budget = Budget::with(work.clone(), Some(room.clone()), killer.clone(), Some((all.clone(), turns.clone())));
+            killer.place().begin(false, &all);
+            killer.place().long();
+            let mut has = Charge::new(&budget);
+            has.add(mb * MB).unwrap();
+            killer.place().no_way_back();
+            (has, killer)
+        };
+        let ((mut a, of_a), (b, of_b)) = (statement(100), statement(150));
+        assert!(of_a.place().take_turn(&turns, &node, &of_a).await.unwrap());
+        let began = Instant::now();
+        let waits = tokio::spawn(async move {
+            let got = a.add(100 * MB);
+            let took = began.elapsed();
+            drop(a);
+            of_a.place().over();
+            (got.map_err(|e| e.message), took)
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // It goes on with its work when it has a turn, and is over soon.
+        let turn = of_b.place().take_turn(&turns, &node, &of_b).await.unwrap();
+        let had = began.elapsed();
+        drop(b);
+        of_b.place().over();
+        let (got, took) = waits.await.unwrap();
+        assert!(got.is_ok() && took < Duration::from_secs(3), "the one who has the memory had a turn ({turn}) after {had:?}, and the one who waited for it: {got:?} after {took:?}");
     }
 
     #[test]

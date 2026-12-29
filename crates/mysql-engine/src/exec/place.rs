@@ -14,7 +14,7 @@ use budget::{Full, Hold};
 use mysql_types::Result;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// So long a statement waits for one place, and for all it needs, to be parsed and to run; and one whose transaction has locks,
 /// for which others may wait who have the memory. In the middle of its work it waits a third of the first.
@@ -52,11 +52,24 @@ pub struct Place {
     began_again: AtomicBool,
     /// It has begun again as often as it may, for whatever.
     last: AtomicBool,
-    turn: Mutex<Option<Placed>>,
+    /// Taken before its functions are computed, and given back whenever it waits for anything ([`Killer::computes`]).
+    turn: Mutex<Turn>,
+    /// It has had one.
+    had_turn: AtomicBool,
     /// So many milliseconds the statement has waited for a larger place, in all: to be parsed, and to run, maybe more than once.
     waited: AtomicU64,
     /// And in the middle of its work.
     waited_midway: AtomicU64,
+}
+
+#[derive(Default)]
+enum Turn {
+    #[default]
+    No,
+    /// Since when.
+    Has(#[expect(dead_code, reason = "given back when it is dropped")] Placed, Instant),
+    /// It has waited for one for as long as it may.
+    InVain,
 }
 
 /// What a database's statements hold of the memory, and what is kept for them. The rest that is held stays however
@@ -116,6 +129,7 @@ impl Place {
         self.long.store(false, Relaxed);
         self.is_short(false);
         self.last.store(false, Relaxed);
+        self.had_turn.store(false, Relaxed);
         self.waited.store(0, Relaxed);
         self.waited_midway.store(0, Relaxed);
     }
@@ -177,26 +191,50 @@ impl Place {
     }
 
     pub fn is_placed(&self) -> bool {
-        self.turn.lock().unwrap().is_some()
+        matches!(*self.turn.lock().unwrap(), Turn::Has(..))
     }
 
     pub fn is_long(&self) -> bool {
         self.long.load(Relaxed)
     }
 
-    /// It isn't about to call anything: it waits for its client, or a lock.
+    /// It doesn't compute: whatever it waits for, a lock, storage, memory, its client, somebody else has the turn meanwhile. So who
+    /// has one waits for nothing, and they come free.
     pub fn rest(&self) {
         if self.is_long() {
-            *self.turn.lock().unwrap() = None;
+            let turn = std::mem::take(&mut *self.turn.lock().unwrap());
+            drop(turn);
         }
     }
 
-    /// Before a batch of one that has long calls: a place among them. Without one it goes on as others do.
+    /// Before functions are computed of one that has long calls: a turn among them. Without one it goes on as others do, until it
+    /// next waits. But who has had one does that only while few others do: among many it might be told that there are too many (1041),
+    /// for nothing but having let others have theirs.
     #[cold]
     pub async fn take_turn(&self, database: &Turns, node: &Turns, killer: &Killer) -> Result<bool> {
-        if !self.is_placed() {
-            let placed = killer.wait("Waiting for its turn", std::pin::pin!(turns::place(database, node, self.patience()))).await?;
-            *self.turn.lock().unwrap() = placed;
+        // (Who has no share of the cores takes none: nothing would tell when to give it back.)
+        let Some(runs) = killer.runs() else { return Ok(true) };
+        // If somebody waits for one they have it between two of its calls, whatever computes them: a batch may be of 256 rows, and a
+        // program's loop has none. (It goes back with the pause. Without anybody a pause would only cost: afterwards its next call
+        // begins on one of the few threads that serve everybody.)
+        let wanted = database.wanted() || node.wanted();
+        if wanted && matches!(&*self.turn.lock().unwrap(), Turn::Has(_, since) if since.elapsed() >= super::SLICE) {
+            tokio::task::yield_now().await;
+        }
+        if matches!(*self.turn.lock().unwrap(), Turn::No) {
+            let placed = loop {
+                let placed = killer.wait("Waiting for its turn", std::pin::pin!(turns::place(database, node, runs.who(), self.patience()))).await?;
+                if placed.is_some() || !self.had_turn.load(Relaxed) || database.has_room() && node.has_room() {
+                    break placed;
+                }
+            };
+            self.had_turn.fetch_or(placed.is_some(), Relaxed);
+            *self.turn.lock().unwrap() = placed.map_or(Turn::InVain, |p| Turn::Has(p, Instant::now()));
+            // Then there are many pauses, and it is back on such a thread after each: what else that has to do goes on on another one
+            // now, and not after the first 20 ms of its call.
+            if wanted {
+                turns::hand_on();
+            }
         }
         Ok(self.is_placed())
     }

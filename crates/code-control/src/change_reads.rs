@@ -110,10 +110,10 @@ impl Reads {
         }
     }
 
-    pub(crate) fn bot_in(&self, code: &Code, r: &RepoRow, c: &Change) -> Option<String> {
+    pub(crate) fn bot_in(&self, code: &Code, r: &RepoRow, c: &Change) -> Result<Option<String>> {
         match self {
             Reads::Each => code.bot_in(r, c),
-            Reads::Listed(l) => l.bots.get(&c.id).cloned(),
+            Reads::Listed(l) => Ok(l.bots.get(&c.id).cloned()),
         }
     }
 

@@ -149,6 +149,8 @@ impl Member {
 }
 
 struct Group {
+    /// Under which tenure of its stream it was made: what it stores counts under that one.
+    tenure: Option<i64>,
     state: State,
     protocol_type: Option<String>,
     protocol: Option<String>,
@@ -165,8 +167,9 @@ struct Group {
 }
 
 impl Group {
-    fn new(generation: i32, protocol_type: Option<String>) -> Self {
+    fn new(tenure: Option<i64>, generation: i32, protocol_type: Option<String>) -> Self {
         Self {
+            tenure,
             state: State::Empty,
             protocol_type,
             protocol: None,
@@ -234,10 +237,14 @@ impl Group {
 }
 
 type Key = (String, String);
+type Idle = (Option<i64>, HashMap<String, Instant>);
 
 #[derive(Default)]
 pub struct Groups {
     groups: Mutex<HashMap<Key, Arc<Mutex<Group>>>>,
+    /// By stream, since when a group with offsets has had no members, as far as this owner has seen
+    /// (under which tenure of the stream).
+    idle: Mutex<HashMap<String, Idle>>,
 }
 
 fn key(stream: &str, group: &str) -> Key {
@@ -246,26 +253,40 @@ fn key(stream: &str, group: &str) -> Key {
 
 impl Groups {
     fn get(&self, stream: &str, group: &str) -> Option<Arc<Mutex<Group>>> {
-        self.groups.lock().unwrap().get(&key(stream, group)).cloned()
+        code_sql::lock(&self.groups).get(&key(stream, group)).cloned()
     }
 
     /// A transaction committed offsets for `group`: it's a group from now on.
     pub fn got_offsets(&self, b: &Broker, stream: &str, group: &str) {
-        self.get_or_create(b, stream, group);
+        // (Else whoever comes next makes it.)
+        let _ = self.get_or_create(b, stream, group);
     }
 
-    fn get_or_create(&self, b: &Broker, stream: &str, group: &str) -> Arc<Mutex<Group>> {
-        let mut m = self.groups.lock().unwrap();
-        m.entry(key(stream, group))
-            .or_insert_with(|| {
-                let (pt, generation) = b.store.group(stream, group).ok().flatten().map(|(p, g)| (Some(p), g)).unwrap_or((None, 0));
-                Arc::new(Mutex::new(Group::new(generation, pt)))
-            })
-            .clone()
+    /// It goes on from the generation that is stored: an error while that can't be read.
+    fn get_or_create(&self, b: &Broker, stream: &str, group: &str) -> Result<Arc<Mutex<Group>>, ResponseError> {
+        if let Some(g) = self.get(stream, group) {
+            return Ok(g);
+        }
+        // (Nobody waits for the others' groups meanwhile.)
+        // On the fleet for whoever serves the stream, and still does once that's read: what another owner
+        // stored meanwhile isn't in it.
+        let served = || b.stream_cached(stream).and_then(|s| s.tenure.generation());
+        let tenure = match b.fleet {
+            None => None,
+            Some(_) => Some(served().ok_or(ResponseError::NotCoordinator)?),
+        };
+        let stored = b.store.group(stream, group).map_err(|_| ResponseError::CoordinatorNotAvailable)?;
+        let (pt, generation) = stored.map(|(p, g)| (Some(p), g)).unwrap_or((None, 0));
+        let mut groups = code_sql::lock(&self.groups);
+        if b.fleet.is_some() && served() != tenure {
+            return Err(ResponseError::NotCoordinator);
+        }
+        Ok(groups.entry(key(stream, group)).or_insert_with(|| Arc::new(Mutex::new(Group::new(tenure, generation, pt)))).clone())
     }
 
     pub fn drop_stream(&self, stream: &str) {
-        self.groups.lock().unwrap().retain(|(s, _), _| s != stream);
+        code_sql::lock(&self.groups).retain(|(s, _), _| s != stream);
+        code_sql::lock(&self.idle).remove(stream);
     }
 
     pub async fn join(&self, b: &Broker, stream: &str, req: JoinRequest) -> JoinResult {
@@ -288,8 +309,14 @@ impl Groups {
         if !req.member_id.is_empty() && self.get(stream, &req.group_id).is_none() {
             return Ok(JoinResult::error(ResponseError::UnknownMemberId, &req.member_id));
         }
-        let group = self.get_or_create(b, stream, &req.group_id);
-        let mut g = group.lock().unwrap();
+        let group = match self.get_or_create(b, stream, &req.group_id) {
+            Ok(g) => g,
+            Err(e) => return Ok(JoinResult::error(e, &req.member_id)),
+        };
+        if let Some((_, idle)) = code_sql::lock(&self.idle).get_mut(stream) {
+            idle.remove(&req.group_id);
+        }
+        let mut g = code_sql::lock(&group);
         if g.state == State::Dead {
             return Ok(JoinResult::error(ResponseError::CoordinatorNotAvailable, &req.member_id));
         }
@@ -466,7 +493,7 @@ impl Groups {
             g.state = State::Empty;
             g.protocol = None;
             g.leader = None;
-            let _ = b.store.save_group(stream, group_id, g.protocol_type.as_deref().unwrap_or(""), g.generation, now_secs());
+            let _ = b.store.save_group(stream, g.tenure, group_id, g.protocol_type.as_deref().unwrap_or(""), g.generation, now_secs());
             debug!(stream, group = group_id, generation = g.generation, "group is empty");
             return;
         }
@@ -506,7 +533,7 @@ impl Groups {
                 let _ = w.send(result);
             }
         }
-        let _ = b.store.save_group(stream, group_id, g.protocol_type.as_deref().unwrap_or(""), g.generation, now_secs());
+        let _ = b.store.save_group(stream, g.tenure, group_id, g.protocol_type.as_deref().unwrap_or(""), g.generation, now_secs());
         debug!(stream, group = group_id, generation = g.generation, members = g.members.len(), "rebalance completed");
     }
 
@@ -522,7 +549,7 @@ impl Groups {
         let Some(group) = self.get(stream, &req.group_id) else {
             return Ok(SyncResult::error(ResponseError::UnknownMemberId));
         };
-        let mut g = group.lock().unwrap();
+        let mut g = code_sql::lock(&group);
         if let Some(e) = check_member(&g, &req.member_id, req.instance_id.as_deref(), req.generation) {
             return Ok(SyncResult::error(e));
         }
@@ -567,7 +594,7 @@ impl Groups {
         let Some(group) = self.get(stream, group_id) else {
             return ResponseError::UnknownMemberId.code();
         };
-        let mut g = group.lock().unwrap();
+        let mut g = code_sql::lock(&group);
         if let Some(e) = check_member(&g, member_id, instance_id, generation) {
             return e.code();
         }
@@ -584,7 +611,7 @@ impl Groups {
         let Some(group) = self.get(stream, group_id) else {
             return Err(ResponseError::UnknownMemberId);
         };
-        let mut g = group.lock().unwrap();
+        let mut g = code_sql::lock(&group);
         let mut out = Vec::with_capacity(members.len());
         let mut removed = false;
         for (member, instance) in members {
@@ -625,10 +652,10 @@ impl Groups {
 
     /// Drive timers: session expiry, rebalance and sync timeouts, the initial join delay.
     fn tick(&self, b: &Broker) {
-        let groups: Vec<(Key, Arc<Mutex<Group>>)> = self.groups.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let groups: Vec<(Key, Arc<Mutex<Group>>)> = code_sql::lock(&self.groups).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         let now = Instant::now();
         for ((stream, group_id), group) in groups {
-            let mut g = group.lock().unwrap();
+            let mut g = code_sql::lock(&group);
             g.pending.retain(|_, deadline| *deadline > now);
             let expired: Vec<String> = g
                 .members
@@ -675,12 +702,12 @@ impl Groups {
         let group = match self.get(stream, group_id) {
             Some(g) => g,
             None if generation < 0 => {
-                self.get_or_create(b, stream, group_id);
+                self.get_or_create(b, stream, group_id)?;
                 return Ok(());
             }
             None => return Err(ResponseError::IllegalGeneration),
         };
-        let mut g = group.lock().unwrap();
+        let mut g = code_sql::lock(&group);
         match g.state {
             State::Dead => Err(ResponseError::CoordinatorNotAvailable),
             State::Empty if generation < 0 => Ok(()),
@@ -710,7 +737,7 @@ impl Groups {
                 members: vec![],
             });
         };
-        let g = group.lock().unwrap();
+        let g = code_sql::lock(&group);
         let protocol = g.protocol.clone().unwrap_or_default();
         let consumer = g.protocol_type.as_deref() == Some("consumer");
         let mut members: Vec<&Member> = g.members.values().collect();
@@ -749,41 +776,40 @@ impl Groups {
             let pt = b.store.group(stream, &g).ok().flatten().map(|(p, _)| p).filter(|p| !p.is_empty()).unwrap_or_else(|| "consumer".into());
             out.insert(g, (pt, State::Empty.name()));
         }
-        for ((s, id), group) in self.groups.lock().unwrap().iter() {
-            if s != stream {
-                continue;
-            }
-            let g = group.lock().unwrap();
+        // (Copied first: nobody waits for the map while one group is asked.)
+        let groups: Vec<(String, Arc<Mutex<Group>>)> = code_sql::lock(&self.groups).iter().filter(|((s, _), _)| s == stream).map(|((_, id), g)| (id.clone(), g.clone())).collect();
+        for (id, group) in groups {
+            let g = code_sql::lock(&group);
             if g.state == State::Dead {
                 continue;
             }
             let pt = g.protocol_type.clone().filter(|p| !p.is_empty()).unwrap_or_else(|| "consumer".into());
-            out.insert(id.clone(), (pt, g.state.name()));
+            out.insert(id, (pt, g.state.name()));
         }
         out.into_iter().map(|(id, (pt, st))| (id, pt, st)).collect()
     }
 
     pub fn delete(&self, b: &Broker, stream: &str, group_id: &str) -> Result<(), ResponseError> {
-        let known = b.store.offset_groups(stream).map_err(|_| ResponseError::UnknownServerError)?.iter().any(|g| g == group_id);
-        let mut map = self.groups.lock().unwrap();
-        if let Some(group) = map.get(&key(stream, group_id)) {
-            let g = group.lock().unwrap();
+        let known = b.store.offset_groups(stream).map_err(|_| ResponseError::CoordinatorNotAvailable)?.iter().any(|g| g == group_id);
+        if let Some(group) = self.get(stream, group_id) {
+            let mut g = code_sql::lock(&group);
             if !g.members.is_empty() || g.state != State::Empty {
                 return Err(ResponseError::NonEmptyGroup);
             }
+            // (Whoever joins it at this moment looks for it again.)
+            g.state = State::Dead;
+            code_sql::lock(&self.groups).remove(&key(stream, group_id));
         } else if !known {
             return Err(ResponseError::GroupIdNotFound);
         }
-        map.remove(&key(stream, group_id));
-        drop(map);
-        b.store.delete_offsets(stream, group_id, None).map_err(|_| ResponseError::UnknownServerError)?;
+        b.store.delete_offsets(stream, group_id, None).map_err(|_| ResponseError::CoordinatorNotAvailable)?;
         Ok(())
     }
 
     /// Topics the active members are subscribed to (OffsetDelete refuses those).
     pub fn subscribed_topics(&self, stream: &str, group_id: &str) -> Option<Vec<String>> {
         let group = self.get(stream, group_id)?;
-        let g = group.lock().unwrap();
+        let g = code_sql::lock(&group);
         if g.protocol_type.as_deref() != Some("consumer") {
             return Some(vec![]);
         }
@@ -796,14 +822,26 @@ impl Groups {
     }
 
     pub fn is_active(&self, stream: &str, group_id: &str) -> bool {
-        self.get(stream, group_id).is_some_and(|g| !g.lock().unwrap().members.is_empty())
+        self.get(stream, group_id).is_some_and(|g| !code_sql::lock(&g).members.is_empty())
     }
 
-    /// Expire offsets of empty groups.
-    fn expire_offsets(&self, b: &Broker) {
+    /// Expire offsets of empty groups. After a restart, a takeover or a deploy of its own a group's
+    /// members come back within the longest session there can be: only then is it empty.
+    pub fn expire_offsets(&self, b: &Broker) {
         let cutoff = now() - b.config.groups.offsets_retention_ms / 1000;
+        let back = Duration::from_millis(b.config.groups.max_session_timeout_ms.max(0) as u64);
         for s in b.served_streams() {
-            let idle: Vec<String> = b.store.offset_groups(&s.id).unwrap_or_default().into_iter().filter(|g| !self.is_active(&s.id, g)).collect();
+            let tenure = b.store.tenure(&s.id);
+            let Ok(groups) = b.store.offset_groups(&s.id) else { continue };
+            let idle: Vec<String> = {
+                let mut all = code_sql::lock(&self.idle);
+                let was = all.remove(&s.id).filter(|(t, _)| *t == tenure).map(|(_, idle)| idle).unwrap_or_default();
+                let since = |g: String| (was.get(&g).copied().unwrap_or_else(Instant::now), g);
+                let idle: HashMap<_, _> = groups.into_iter().filter(|g| !self.is_active(&s.id, g)).map(since).map(|(t, g)| (g, t)).collect();
+                let empty = idle.iter().filter(|(_, t)| t.elapsed() >= back).map(|(g, _)| g.clone()).collect();
+                all.insert(s.id.clone(), (tenure, idle));
+                empty
+            };
             if let Ok(n) = b.store.expire_offsets(&s.id, &idle, cutoff)
                 && n > 0
             {

@@ -169,3 +169,93 @@ async fn whatever_runs_at_once_all_of_it_ends() {
         }
     }
 }
+
+/// Statements that had a long call and wait for something else now, sixteen in each of an owner's four databases: with a turn each they
+/// would have all that the node has. Others with long calls go on beside them all the same, in one of these databases and in another
+/// owner's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_waits_for_something_else_keeps_no_turn_for_long_calls() {
+    let _alone = ALONE.lock().await;
+    let cores = budget::cores::Cores::new(4);
+    let addr = databases_of(Config { cores: cores.clone(), sleep_after: Duration::from_secs(600), ..quick() }, 5, |db| if db == "my-5" { "b" } else { "a" }.to_string()).await;
+    let connect = async |n: usize| Client::connect(addr, &format!("app.my-{n}")).await;
+    // Long enough in a debug build to be asked in the middle of it. (In a release build it's no long call, and nobody has a turn.)
+    let long = format!("LENGTH({}CONCAT(a.n + b.n, '\\''){}) > 0", "QUOTE(".repeat(19), ")".repeat(19));
+    let (mut holds, mut waits) = (vec![], vec![]);
+    for n in 1..=5 {
+        let mut c = connect(n).await;
+        for sql in [
+            "CREATE DATABASE d", "CREATE TABLE d.s (n INT PRIMARY KEY)", "INSERT INTO d.s VALUES (1), (2), (3)", "CREATE TABLE d.t (n INT PRIMARY KEY, v INT)",
+            "CREATE TABLE d.u (n INT PRIMARY KEY)", "CREATE FUNCTION d.f(n INT) RETURNS INT READS SQL DATA RETURN (SELECT COUNT(*) FROM d.u) + n",
+        ] {
+            c.query(sql).await.unwrap();
+        }
+        if n < 5 {
+            holds.push(c);
+            for _ in 0..16 {
+                waits.push(connect(n).await);
+            }
+        }
+    }
+    let mut kills = [connect(1).await, connect(2).await, connect(3).await, connect(4).await];
+    let mut late = vec![];
+    // (Between the two it may have a turn.)
+    let after = |what: &str| format!("SELECT {long} FROM d.s a JOIN d.s b WHERE a.n = 1 AND b.n < 2 UNION ALL SELECT {what} FROM d.s b WHERE b.n < 2");
+    for (what, hold, wait, gives) in [
+        ("SLEEP", "SELECT 1", after("SLEEP(60 * b.n) = 0"), "SELECT 1"),
+        ("GET_LOCK", "SELECT GET_LOCK('l', 0)", after("GET_LOCK('l', 60 * b.n) = 1"), "SELECT RELEASE_LOCK('l')"),
+        ("a row", "BEGIN; INSERT INTO d.t VALUES (9, 0)", format!("INSERT INTO d.t SELECT 9, {long} FROM d.s a STRAIGHT_JOIN d.s b ON b.n < 2 WHERE a.n < 2"), "ROLLBACK"),
+        ("a table", "LOCK TABLES d.u WRITE", after("d.f(b.n) = 1"), "UNLOCK TABLES"),
+    ] {
+        for c in &mut holds {
+            for sql in hold.split("; ") {
+                c.query(sql).await.unwrap();
+            }
+        }
+        for c in &mut waits {
+            c.command(&[b"\x03", wait.as_bytes()].concat()).await;
+        }
+        // All have had their call when nobody asks for a core for a while.
+        let (began, mut quiet) = (Instant::now(), 0);
+        while quiet < 25 {
+            assert!(began.elapsed() < Duration::from_secs(60), "{what}: they don't wait");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            quiet = if cores.wanted() { 0 } else { quiet + 1 };
+        }
+        for (n, whose) in [(1, "one of them"), (5, "another owner's")] {
+            let sql = format!("SELECT COUNT(*) FROM d.s a STRAIGHT_JOIN d.s b ON b.n < 2 AND {long}");
+            let (answer, without) = without_a_turn(connect(n).await, connect(n).await, sql).await;
+            println!("{what}, a statement in {whose}: {answer:?}, without a turn for {without:.1?} at most");
+            if answer != Ok(vec!["3".into()]) || without > Duration::from_secs(5) {
+                late.push(format!("{what}, in {whose}: {answer:?}, {without:?}"));
+            }
+        }
+        for (n, c) in waits.iter().enumerate() {
+            kills[n / 16].query(&format!("KILL QUERY {}", c.id)).await.unwrap();
+        }
+        for c in &mut holds {
+            c.query(gives).await.unwrap();
+        }
+        for c in &mut waits {
+            c.result().await;
+        }
+    }
+    assert!(late.is_empty(), "{late:#?}");
+}
+
+/// What `c` is answered, and for how long it waited for a turn at most, as `looks` sees it.
+async fn without_a_turn(mut c: Client, mut looks: Client, sql: String) -> (Result<Vec<String>, (u16, String)>, Duration) {
+    let state = format!("SELECT IFNULL(state, '') FROM information_schema.processlist WHERE id = {}", c.id);
+    let asks = tokio::spawn(PATIENCE.scope(Duration::from_secs(120), async move { c.query(&sql).await }));
+    let (mut since, mut longest) = (None, Duration::ZERO);
+    while !asks.is_finished() {
+        let now = PATIENCE.scope(Duration::from_secs(120), looks.query(&state)).await.unwrap();
+        if now == ["Waiting for its turn"] {
+            longest = longest.max(since.get_or_insert_with(Instant::now).elapsed());
+        } else {
+            since = None;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (asks.await.unwrap(), longest)
+}

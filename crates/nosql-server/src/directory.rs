@@ -324,15 +324,31 @@ impl std::fmt::Display for OpenError {
     }
 }
 
+/// Whether there is such a database can't be told just now: the catalog doesn't answer. (Not the same as one that isn't there: a driver
+/// that hears of bad credentials gives up.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unread;
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the database can't be looked up just now, retry")
+    }
+}
+
+impl std::error::Error for Unread {}
+
+/// What a name leads to: `None`, if to nothing.
+pub type Routed<T> = Result<Option<T>, Unread>;
+
 pub trait Directory: Send + Sync + 'static {
     fn settings(&self) -> &ServerSettings;
     /// The database a TLS server name names (or the directory's default without one).
-    fn route_sni<'a>(&'a self, sni: Option<&'a str>) -> BoxFuture<'a, Option<Arc<DbSpec>>>;
+    fn route_sni<'a>(&'a self, sni: Option<&'a str>) -> BoxFuture<'a, Routed<Arc<DbSpec>>>;
     /// The database a SASL PLAIN user names (`role@db`), with the role inside it.
-    fn route_user<'a>(&'a self, user: &'a str) -> BoxFuture<'a, Option<(Arc<DbSpec>, String)>>;
+    fn route_user<'a>(&'a self, user: &'a str) -> BoxFuture<'a, Routed<(Arc<DbSpec>, String)>>;
     /// The database an HTTP token (`<db>_<secret>`, or the directory's default with none)
     /// grants access to.
-    fn route_token<'a>(&'a self, token: Option<&'a str>) -> BoxFuture<'a, Option<Arc<DbSpec>>>;
+    fn route_token<'a>(&'a self, token: Option<&'a str>) -> BoxFuture<'a, Routed<Arc<DbSpec>>>;
     /// Loads the database if needed and takes a lease on it.
     fn open<'a>(&'a self, spec: &'a Arc<DbSpec>) -> BoxFuture<'a, Result<Lease, OpenError>>;
     /// Where connections for `spec` are served when nodes share databases ([`crate::fleet`]):
@@ -351,12 +367,12 @@ pub trait Directory: Send + Sync + 'static {
     }
     /// The database of an Alternator request: named by its SigV4 access key (`role@db`) or its
     /// `Host` (`<db>.alternator.<domain>`), else the directory's default.
-    fn route_alternator<'a>(&'a self, host: Option<&'a str>, access_key: Option<&'a str>) -> BoxFuture<'a, Option<Arc<DbSpec>>> {
+    fn route_alternator<'a>(&'a self, host: Option<&'a str>, access_key: Option<&'a str>) -> BoxFuture<'a, Routed<Arc<DbSpec>>> {
         Box::pin(async move {
             if let Some(k) = access_key.filter(|k| k.contains('@'))
-                && let Some((spec, _)) = self.route_user(k).await
+                && let Some((spec, _)) = self.route_user(k).await?
             {
-                return Some(spec);
+                return Ok(Some(spec));
             }
             self.route_sni(host).await
         })
@@ -404,15 +420,15 @@ impl Directory for Single {
         &self.settings
     }
 
-    fn route_sni<'a>(&'a self, _: Option<&'a str>) -> BoxFuture<'a, Option<Arc<DbSpec>>> {
-        Box::pin(async move { Some(self.loaded.spec.clone()) })
+    fn route_sni<'a>(&'a self, _: Option<&'a str>) -> BoxFuture<'a, Routed<Arc<DbSpec>>> {
+        Box::pin(async move { Ok(Some(self.loaded.spec.clone())) })
     }
 
-    fn route_user<'a>(&'a self, user: &'a str) -> BoxFuture<'a, Option<(Arc<DbSpec>, String)>> {
-        Box::pin(async move { Some((self.loaded.spec.clone(), user.to_string())) })
+    fn route_user<'a>(&'a self, user: &'a str) -> BoxFuture<'a, Routed<(Arc<DbSpec>, String)>> {
+        Box::pin(async move { Ok(Some((self.loaded.spec.clone(), user.to_string()))) })
     }
 
-    fn route_token<'a>(&'a self, token: Option<&'a str>) -> BoxFuture<'a, Option<Arc<DbSpec>>> {
+    fn route_token<'a>(&'a self, token: Option<&'a str>) -> BoxFuture<'a, Routed<Arc<DbSpec>>> {
         Box::pin(async move {
             let spec = &self.loaded.spec;
             let ok = match token {
@@ -423,7 +439,7 @@ impl Directory for Single {
                 }
                 None => false,
             };
-            ok.then(|| spec.clone())
+            Ok(ok.then(|| spec.clone()))
         })
     }
 

@@ -262,8 +262,9 @@ struct State {
     numbers: u64,
     watched: bool,
     waiting: usize,
-    /// If anybody waits: since when somebody does without a break.
+    /// If anybody waits: since when somebody does without a break. And when the last of them was let in.
     wanted: Instant,
+    let_in: Instant,
     /// The longest that one of them waited for a place which somebody else had, and when that was ([`PIECE`]).
     longest: (f64, Instant),
     owners: HashMap<Arc<str>, Owner>,
@@ -322,7 +323,7 @@ impl Cores {
     pub fn new(places: usize) -> Arc<Cores> {
         let (places, now) = (places.max(1), Instant::now());
         LazyLock::force(&EPOCH);
-        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], passing: VecDeque::new(), passed: now, numbers: 0, watched: false, waiting: 0, wanted: now, longest: (0.0, now), owners: HashMap::new(), asking: HashSet::new(), last: 0.0, held: 0, calm: now, short: false, era: 0, sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), places })
+        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], passing: VecDeque::new(), passed: now, numbers: 0, watched: false, waiting: 0, wanted: now, let_in: now, longest: (0.0, now), owners: HashMap::new(), asking: HashSet::new(), last: 0.0, held: 0, calm: now, short: false, era: 0, sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), places })
     }
 
     fn alone(&self, now: Instant) -> bool {
@@ -353,12 +354,18 @@ impl Cores {
         drop(state);
         let mut owner = std::hash::DefaultHasher::new();
         who.owner.hash(&mut owner);
-        Arc::new(Runs { cores: self.clone(), who: who.clone(), owner: owner.finish() as usize | 1, had, now: Mutex::default(), tells: OnceLock::new() })
+        Arc::new(Runs { cores: self.clone(), who: who.clone(), owner: owner.finish() as usize | 1, had, now: Mutex::default(), goes_back: Mutex::default(), tells: OnceLock::new() })
     }
 
     /// Somebody waits for a place: who has one gives it back after a slice.
     pub fn wanted(&self) -> bool {
         self.state.lock().waiting > 0
+    }
+
+    /// For how long somebody waits by now and nobody was let in (tests).
+    pub fn stands_still(&self) -> Duration {
+        let (now, state) = (Instant::now(), self.state.lock());
+        if state.waiting == 0 { Duration::ZERO } else { now.saturating_duration_since(state.wanted.max(state.let_in)) }
     }
 
     /// Whether nothing is kept here (tests).
@@ -678,6 +685,7 @@ impl State {
             (self.last, o.last) = (self.last.max(at), o.last.max(of_database));
         }
         self.one_less(&name, &database, now);
+        self.let_in = now;
         // (Who goes takes its place in the queue along, under the same lock: this one is there.)
         if let Asked::Waits(waker) = std::mem::replace(&mut *ask.0.lock(), Asked::Has(Place { turn, since: now, counted: Some(now) })) {
             waker.wake();
@@ -732,8 +740,12 @@ pub struct Runs {
     /// What its owner had, and its database.
     had: [Arc<Had>; 2],
     now: Mutex<Now>,
+    /// Called when others have the thread ([`Runs::with_its_place`]).
+    goes_back: Mutex<Option<GoesBack>>,
     tells: OnceLock<Tells>,
 }
+
+type GoesBack = Arc<dyn Fn() + Send + Sync>;
 
 /// Told of working time.
 pub type Tells = Arc<dyn Fn(Duration) + Send + Sync>;
@@ -911,15 +923,30 @@ impl Runs {
         }
         let much = now.work >= TOLD;
         drop(now);
+        let goes_back = self.goes_back.lock().clone();
+        if let Some(give) = goes_back {
+            give();
+        }
         if much {
             self.told(TOLD);
         }
+    }
+
+    /// Something else that is only for who computes: `give` is called each time that others have the thread, whatever is waited for,
+    /// as its place goes back then. (Not in [`Runs::go_on`], which waits for a place and nothing else.)
+    pub fn with_its_place(&self, give: impl Fn() + Send + Sync + 'static) {
+        *self.goes_back.lock() = Some(Arc::new(give));
     }
 
     /// The one way to a place.
     fn enter(&self, now: &Now, rested: Option<Instant>, waker: impl FnOnce() -> Waker) -> Result<Place, Arc<Ask>> {
         debug_assert!(now.place.is_none() && now.ask.is_none(), "who has a place, or waits for one, asks for no other");
         self.cores.enter(&self.who, rested, waker)
+    }
+
+    /// Whom it computes for.
+    pub fn who(&self) -> &Who {
+        &self.who
     }
 
     /// Whether it may compute now. If not, it hears when.
@@ -1633,12 +1660,15 @@ mod tests {
             all.iter().for_each(|t| t.abort());
             had
         };
-        let without = within(false).await;
-        // (Three times: on a busy machine whoever is late may bring it back by chance.)
+        // (The middle one of three: on a busy machine the turns come unevenly.)
+        let mut had = [vec![], vec![]];
         for _ in 0..3 {
-            let with = within(true).await;
-            assert!(with > without * 0.75, "{with:.0} turns a second after a place was stuck, {without:.0} if none was");
+            for stuck in [false, true] {
+                had[usize::from(stuck)].push(within(stuck).await);
+            }
         }
+        had.iter_mut().for_each(|h| h.sort_by(f64::total_cmp));
+        assert!(had[1][1] > had[0][1] * 0.75, "turns a second if no place was stuck, and after one was: {had:.0?}");
         runtime.shutdown_background();
     }
 

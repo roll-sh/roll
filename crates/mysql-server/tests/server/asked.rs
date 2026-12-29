@@ -4,6 +4,7 @@
 
 use crate::common::*;
 use crate::gone::ALONE;
+use budget::cores::Cores;
 use mysql_server::{Config, Node};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -15,16 +16,23 @@ use tokio::net::{TcpListener, TcpStream};
 /// Such a statement goes on for half a minute and more if nobody notices. (Alone on a machine it's a fraction of a second.)
 const SOON: Duration = Duration::from_secs(8);
 
+/// An answer to a client that stays may take so long on a machine that has far too much to do.
+const LATE: Duration = Duration::from_secs(120);
+
 /// What a connection takes that nobody reads, at the least: a client's end waits behind what is more. (Kernels differ in
 /// what they take by themselves.)
 const TAKEN: usize = 100 << 10;
 
 async fn start(sleep_after: Duration, tls: Option<tokio_rustls::TlsAcceptor>) -> SocketAddr {
+    start_on(quick().cores, sleep_after, tls).await
+}
+
+async fn start_on(cores: Arc<Cores>, sleep_after: Duration, tls: Option<tokio_rustls::TlsAcceptor>) -> SocketAddr {
     let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
     let store = kv_store::Store::new(tenant_log::Log::start("node", bucket, Default::default()).await.unwrap(), Default::default()).unwrap();
     store.create("mysql/my-1", Duration::from_secs(3600)).await.unwrap();
     let users = Arc::new(Users::default());
-    let node = Node::new(Config { memory: budget::Budget::new(bytes(1 << 30)), sleep_after, ..quick() }, users.clone(), mysql(store, &users));
+    let node = Node::new(Config { memory: budget::Budget::new(bytes(1 << 30)), sleep_after, cores, ..quick() }, users.clone(), mysql(store, &users));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     // (Its connections have the same.)
     socket2::SockRef::from(&listener).set_recv_buffer_size(2 * TAKEN).unwrap();
@@ -45,12 +53,14 @@ fn long_calls(rows: usize) -> String {
 }
 
 /// Clients in long calls, silent all the while, beside hundreds that connect, ask and go in every way: sockets' numbers
-/// are used again and again. All of the first get their answers, and their sessions go on.
+/// are used again and again. All of the first get their answers, and their sessions go on. How long an answer takes says how
+/// busy the machine is; what mustn't be is that somebody waits for a place and nobody is let in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn who_is_there_is_never_taken_for_gone_beside_many_that_go() {
     let _alone = ALONE.lock().await;
     let (acceptor, connector) = tls_ends();
-    let addr = start(Duration::from_secs(60), Some(acceptor)).await;
+    let cores = Cores::of_machine();
+    let addr = start_on(cores.clone(), Duration::from_secs(60), Some(acceptor)).await;
     let want = Client::connect(addr, "app.my-1").await.query(&long_calls(3)).await.unwrap();
     async fn stays<S: AsyncRead + AsyncWrite + Unpin>(mut c: Client<S>, n: usize, want: Vec<String>) -> usize {
         c.query("SET @mine = 7").await.unwrap();
@@ -58,7 +68,6 @@ async fn who_is_there_is_never_taken_for_gone_beside_many_that_go() {
         c.query(&format!("UPDATE d.t SET v = v + 1 WHERE id = {n}")).await.unwrap();
         let (began, mut times) = (Instant::now(), 0);
         while began.elapsed() < Duration::from_secs(8) {
-            // (The test's client waits 20 s for an answer.)
             assert_eq!(c.query(&long_calls(3)).await.unwrap(), want);
             assert_eq!(c.query("SELECT @mine, CONNECTION_ID()").await.unwrap(), ["7", &c.id.to_string()]);
             times += 1;
@@ -67,6 +76,18 @@ async fn who_is_there_is_never_taken_for_gone_beside_many_that_go() {
         times
     }
     let over = Arc::new(AtomicBool::new(false));
+    // (A thread of its own: the runtime's are what is looked at.)
+    let looks = std::thread::spawn({
+        let over = over.clone();
+        move || {
+            let mut longest = Duration::ZERO;
+            while !over.load(SeqCst) {
+                longest = longest.max(cores.stands_still());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            longest
+        }
+    });
     let gone = Arc::new(AtomicUsize::new(0));
     let churn: Vec<_> = (0..6).map(|k| {
         let (over, gone) = (over.clone(), gone.clone());
@@ -86,9 +107,9 @@ async fn who_is_there_is_never_taken_for_gone_beside_many_that_go() {
     }).collect();
     let mut all = vec![];
     for n in 1..=4 {
-        all.push(tokio::spawn(stays(Client::connect(addr, "app.my-1").await, n, want.clone())));
+        all.push(tokio::spawn(PATIENCE.scope(LATE, stays(Client::connect(addr, "app.my-1").await, n, want.clone()))));
         let tls = with_tls(TcpStream::connect(addr).await.unwrap(), connector.clone(), "app.my-1", None).await;
-        all.push(tokio::spawn(stays(tls, n + 10, want.clone())));
+        all.push(tokio::spawn(PATIENCE.scope(LATE, stays(tls, n + 10, want.clone()))));
     }
     let mut times = vec![];
     for t in all {
@@ -98,7 +119,10 @@ async fn who_is_there_is_never_taken_for_gone_beside_many_that_go() {
     for t in churn {
         t.await.unwrap();
     }
-    println!("8 clients had {times:?} answers of long calls each, while {} others came and went", gone.load(SeqCst));
+    let longest = looks.join().unwrap();
+    println!("8 clients had {times:?} answers of long calls each, while {} others came and went; nobody was let in for {longest:?} at most", gone.load(SeqCst));
+    // (Three of these at once on four processors, in debug builds: 3 s. Then all places are in long calls.)
+    assert!(longest < SOON, "somebody waited for a place, and nobody was let in for {longest:?}");
     assert!(gone.load(SeqCst) > 30);
     assert_eq!(Client::connect(addr, "app.my-1").await.query("SELECT SUM(v) FROM d.t").await.unwrap(), ["8"]);
 }
