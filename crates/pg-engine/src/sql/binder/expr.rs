@@ -1558,6 +1558,13 @@ impl Binder<'_, '_> {
                 && items.iter().all(|x| matches!(x, Expr::Col(..) | Expr::Outer(..))))
             && !self.cat.composites.contains_key(&fields.oid);
         if fields.oid == 0 || rel_row || nullable_whole_row(base).is_some() {
+            // (The row of a function in FROM: its column is the type's.)
+            if let Expr::Row(items, _) = base
+                && let Some(x) = items.get(i)
+            {
+                let col = self.scope().rels.iter().flat_map(|r| &r.cols).find(|c| c.expr.same_as(x)).and_then(|c| c.rowtype_col);
+                self.note_rowtype_col(col);
+            }
             return;
         }
         let col = (self.rowtype_attnums(fields.oid))
@@ -9546,6 +9553,7 @@ impl Binder<'_, '_> {
         let mut at = self.sql_fn_at(&fdef, &coerced, FnPlace::Scalar);
         let hidden_rtes = self.hidden_rtes;
         // (What is planned as the statement runs: a body written as a string, in place or folded, is read then.)
+        self.procs.rules_call |= self.planned_as_run;
         let as_run = self.planned_as_run && (fdef.language != "sql" || fdef.sql_body.is_none());
         let when_called = as_run && self.ctx.sess.bodies_when_called.get();
         if as_run && fdef.language == "sql" {

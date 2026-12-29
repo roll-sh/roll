@@ -163,6 +163,38 @@ impl Read {
     }
 }
 
+/// Whether portal's plan `b`, bound over `was`, runs as it is over `now`: nothing it reads or writes has changed. (18.6 runs the
+/// plan of the Bind whatever happened since, and looks again only for what the executor starts with: a written table's
+/// partitions, indexes, triggers and domains. A name that would find something else now is no matter.) `own`: the
+/// transaction changed the catalog itself; it holds no lock against that.
+pub(super) fn runs_as_bound(was: &Catalog, now: &Catalog, b: &BoundQuery, own: bool) -> bool {
+    fn all_same<T>(a: &BTreeMap<u32, Arc<T>>, b: &BTreeMap<u32, Arc<T>>) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|((i, a), (j, b))| i == j && Arc::ptr_eq(a, b))
+    }
+    let p = &b.perms;
+    if !p.locks.iter().map(|l| l.0).chain(p.rels.iter().map(|r| r.oid)).all(|o| Read::of(was, o).kind == Read::of(now, o).kind) {
+        return false;
+    }
+    let written: Vec<u32> = p.locks.iter().filter(|l| l.1 >= LockMode::RowExclusive && now.tables.contains_key(&l.0)).map(|l| l.0).collect();
+    // (An INSERT locks nothing between its Bind and the calls of its functions: 18.6 finds them as they were. The others open
+    // their relations first, and see what others have done by then.)
+    if own || !written.is_empty() && p.command != Some("INSERT") {
+        let funcs = p.funcs.iter().all(|f| same(&was.functions.get(f).cloned(), &now.functions.get(f).cloned()));
+        if !funcs || own && !(all_same(&was.composites, &now.composites) && all_same(&was.enums, &now.enums) && all_same(&was.base_types, &now.base_types) && all_same(&was.domains, &now.domains)) {
+            return false;
+        }
+    }
+    let triggers = |cat: &Catalog, o: u32| -> Vec<Arc<Trigger>> { cat.triggers.values().filter(|t| t.table == o).cloned().collect() };
+    let starts_with = |o: u32| {
+        let trigs = triggers(now, o);
+        was.inheritors(o) == now.inheritors(o)
+            && same_all(&triggers(was, o), &trigs)
+            && trigs.iter().all(|t| same(&was.functions.get(&t.function).cloned(), &now.functions.get(&t.function).cloned()))
+            && was.referencing_fks(o).iter().map(|(t, c)| (t.oid, c.oid)).eq(now.referencing_fks(o).iter().map(|(t, c)| (t.oid, c.oid)))
+    };
+    written.is_empty() || all_same(&was.domains, &now.domains) && (!b.procs.rules_call || was.functions.ptr_eq(&now.functions)) && written.iter().all(|o| starts_with(*o))
+}
+
 impl Reads {
     /// `b`'s, bound over `cat`, naming `named` besides. None: it is bound again after any DDL.
     pub(super) fn of(cat: &Catalog, b: &BoundQuery, named: Named) -> Option<Reads> {

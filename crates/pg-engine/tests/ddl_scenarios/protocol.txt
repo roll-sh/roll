@@ -1069,3 +1069,70 @@ s1: RESET search_path
 s1: DROP SCHEMA near CASCADE
 s1: DROP TABLE read_by
 s1: DROP FUNCTION public.reads, public.folds
+== a bound write goes to the table its Bind found, whatever another session has made nearer since
+s1: CREATE SCHEMA near
+s1: CREATE TABLE goes(a int, b int)
+s1: INSERT INTO goes VALUES (1, 1)
+s1: CREATE FUNCTION public.num() RETURNS int LANGUAGE sql STABLE AS 'SELECT 1'
+s1: SET search_path=near,public
+s1: \parse a INSERT INTO goes VALUES (2, num())
+s1: \parse b UPDATE goes SET b = b + num() RETURNING tableoid::regclass, *
+s1: \parse c MERGE INTO goes g USING (VALUES (1)) v(a) ON g.a = v.a WHEN MATCHED THEN UPDATE SET b = 10
+s1: \parse d DELETE FROM goes WHERE a = 1
+s1: BEGIN
+s1: \bind a pa
+s1: \bind b pb
+s1: \bind c pc
+s1: \bind d pd
+s1: \sync
+s2: CREATE TABLE near.goes(a int, b int)
+s2: CREATE FUNCTION near.num() RETURNS int LANGUAGE sql STABLE AS 'SELECT 100'
+s1: \execute pa
+s1: \execute pb
+s1: \execute pc
+s1: \sync
+s1: SELECT * FROM public.goes ORDER BY 1
+s1: \execute pd
+s1: \sync
+s1: COMMIT
+s1: SELECT * FROM public.goes ORDER BY 1
+s1: SELECT * FROM near.goes
+s1: DROP SCHEMA near CASCADE
+s1: BEGIN
+s1: \bind a pa
+s1: \bind b pb
+s1: \sync
+s1: CREATE TEMP TABLE goes(a int, b int)
+s1: \execute pa
+s1: \execute pb
+s1: \sync
+s1: COMMIT
+s1: SELECT * FROM public.goes ORDER BY 1
+s1: SELECT * FROM goes
+s1: DROP TABLE pg_temp.goes
+s1: RESET search_path
+s1: DROP TABLE goes
+s1: DROP FUNCTION public.num
+== what a bound write starts with is looked up at its Execute: a partition attached, an index and a trigger made since the Bind
+s1: CREATE TABLE begun(a int, b int) PARTITION BY LIST (a)
+s1: CREATE TABLE begun1 PARTITION OF begun FOR VALUES IN (1)
+s1: CREATE TABLE begun2(a int, b int)
+s1: CREATE TABLE logged(x text)
+s1: CREATE FUNCTION public.logs() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO logged VALUES (TG_TABLE_NAME || NEW.b); RETURN NEW; END'
+s1: \parse a INSERT INTO begun VALUES (2, 1)
+s1: \parse b INSERT INTO begun VALUES (1, 1)
+s1: BEGIN
+s1: \bind a pa
+s1: \bind b pb
+s1: \sync
+s2: ALTER TABLE begun ATTACH PARTITION begun2 FOR VALUES IN (2)
+s1: \execute pa
+s1: \sync
+s1: CREATE TRIGGER t AFTER INSERT ON begun1 FOR EACH ROW EXECUTE FUNCTION logs()
+s1: \execute pb
+s1: \sync
+s1: SELECT tableoid::regclass, * FROM begun ORDER BY a
+s1: SELECT * FROM logged
+s1: COMMIT
+s1: DROP TABLE begun, logged
+s1: DROP FUNCTION public.logs
