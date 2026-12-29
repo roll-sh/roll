@@ -112,6 +112,16 @@ impl<'a> Cx<'a> {
         Ok(())
     }
 
+    /// Before functions are computed: a statement with long calls has a turn for them. (Whatever it waited for since the last ones, it
+    /// has none since then.)
+    pub async fn turn(&mut self) -> Result<()> {
+        let place = self.killer.place();
+        if place.is_long() {
+            place.take_turn(&self.turns, self.budget.work.turns(), self.killer).await?;
+        }
+        Ok(())
+    }
+
     /// What an operator is about to keep in memory is counted in one of these.
     pub fn charge(&self) -> Charge {
         Charge::new(&self.budget)
@@ -242,12 +252,7 @@ impl Block {
         }
         let mut done = Vec::new();
         loop {
-            // (Whatever it waited for since the row before, it has no turn since then.)
-            let place = cx.killer.place();
-            if place.is_long() {
-                cx.step().await?;
-                place.take_turn(&cx.turns, cx.budget.work.turns(), cx.killer).await?;
-            }
+            cx.turn().await?;
             // What is evaluated again warns again.
             let warned = (cx.env.warnings.kept.len(), cx.env.warnings.count);
             let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, done: &mut done, met: 0, shows: false };
@@ -615,7 +620,11 @@ impl Cursor {
                 Ok(Some(self.placed(first, &rows)))
             }
             (State::Sorted(rows), Op::Sort { by, .. }) => rows.batch(by).await,
-            (State::Groups(g), Op::Aggregate { aggregates, .. }) => g.batch(aggregates, cx.env).await,
+            (State::Groups(g), Op::Aggregate { aggregates, .. }) => {
+                // (A large GROUP_CONCAT or JSON_ARRAYAGG is made at its group's end.)
+                cx.turn().await?;
+                g.batch(aggregates, cx.env).await
+            }
             (State::Scan(s), _) => {
                 s.enough = usize::try_from(self.enough).unwrap_or(usize::MAX);
                 s.next(cx, block).await

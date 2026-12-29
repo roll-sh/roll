@@ -12,7 +12,6 @@
 use crate::api::Killer;
 use mysql_types::{Error, Result};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -34,6 +33,12 @@ const SHORT: usize = 64;
 /// Statements that have a place, beside those.
 const PLACES: usize = 16;
 const PLACES_NODE: usize = 64;
+/// Of a node's, so many are for owners who have fewer than so many: one call may take minutes, and nobody can have all in such calls.
+const KEPT: usize = 16;
+const FEW: usize = 2;
+/// The same of the calls that may wait without a place, one in four of each limit.
+const KEPT_WAITING: usize = 4;
+const FEW_WAITING: usize = 8;
 
 /// Places for so many statements. The next one goes to the owner who has the fewest, and there to who came first: however many
 /// databases somebody has, another owner's statement doesn't wait behind all of theirs.
@@ -41,7 +46,11 @@ struct Places(Mutex<Given>);
 
 struct Given {
     free: usize,
+    /// The last so many are for those who have [`FEW`].
+    kept: usize,
     came: u64,
+    /// So many wait. (Some may have gone meanwhile.)
+    wait: usize,
     /// Those who have one or wait for one.
     owners: HashMap<Arc<str>, Owner>,
 }
@@ -49,7 +58,6 @@ struct Given {
 #[derive(Default)]
 struct Owner {
     has: usize,
-    /// (Some may have gone meanwhile.)
     wait: VecDeque<(u64, oneshot::Sender<OnePlace>)>,
 }
 
@@ -73,10 +81,12 @@ impl Given {
     /// `owner` has one less, or one more waits.
     fn hand_out(&mut self, of: &Arc<Places>, owner: &Arc<str>) {
         while self.free > 0 {
-            let next = self.owners.iter().filter_map(|(name, o)| o.wait.front().map(|w| (o.has, w.0, name))).min();
+            let may = |o: &Owner| self.free > self.kept || o.has < FEW;
+            let next = self.owners.iter().filter(|(_, o)| may(o)).filter_map(|(name, o)| o.wait.front().map(|w| (o.has, w.0, name))).min();
             let Some(name) = next.map(|n| n.2.clone()) else { break };
             let o = self.owners.get_mut(&name).expect("just seen");
             let (_, told) = o.wait.pop_front().expect("just seen");
+            self.wait -= 1;
             match told.send(OnePlace { of: Some(of.clone()), owner: name.clone() }) {
                 Ok(()) => (o.has, self.free) = (o.has + 1, self.free - 1),
                 Err(mut place) => {
@@ -96,15 +106,15 @@ impl Given {
 }
 
 impl Places {
-    fn new(free: usize) -> Arc<Places> {
-        Arc::new(Places(Mutex::new(Given { free, came: 0, owners: HashMap::new() })))
+    fn new(free: usize, kept: usize) -> Arc<Places> {
+        Arc::new(Places(Mutex::new(Given { free, kept, came: 0, wait: 0, owners: HashMap::new() })))
     }
 
     async fn one(self: &Arc<Self>, owner: &Arc<str>) -> OnePlace {
         let (told, hears) = oneshot::channel();
         {
             let mut g = self.0.lock().unwrap();
-            g.came += 1;
+            (g.came, g.wait) = (g.came + 1, g.wait + 1);
             let came = g.came;
             g.owners.entry(owner.clone()).or_default().wait.push_back((came, told));
             g.hand_out(self, owner);
@@ -118,10 +128,49 @@ impl Places {
     }
 }
 
+/// How many wait on a thread, in all and by owner.
+#[derive(Default)]
+struct Count(Mutex<(usize, HashMap<Arc<str>, usize>)>);
+
+impl Count {
+    /// One more of `owner`, if there are fewer than `most`: and of those the last quarter is for owners who have few, if `keeps`.
+    fn one_more(&self, owner: &Arc<str>, most: usize, keeps: bool) -> bool {
+        let mut c = self.0.lock().unwrap();
+        let (all, own) = (c.0, c.1.get(owner).copied().unwrap_or(0));
+        let there_is = all < most && (!keeps || own < FEW_WAITING || all < most - most / KEPT_WAITING);
+        if there_is {
+            c.0 += 1;
+            *c.1.entry(owner.clone()).or_default() += 1;
+        }
+        there_is
+    }
+
+    fn one_less(&self, owner: &Arc<str>) {
+        let mut c = self.0.lock().unwrap();
+        c.0 -= 1;
+        let own = c.1.get_mut(owner).expect("it was counted");
+        *own -= 1;
+        if *own == 0 {
+            c.1.remove(owner);
+        }
+    }
+
+    fn all(&self) -> usize {
+        self.0.lock().unwrap().0
+    }
+
+    #[cfg(test)]
+    fn are(&self, n: usize) {
+        *self.0.lock().unwrap() = (n, [("others".into(), n)].into());
+    }
+}
+
 /// How many wait for a turn, of a database's or of a node's.
 pub struct Turns {
-    waiting: AtomicUsize,
-    short: AtomicUsize,
+    waiting: Count,
+    short: Count,
+    /// A node's keeps some for owners who have few.
+    keeps: bool,
     places: Arc<Places>,
     /// Who waits for memory and keeps what they have. (Of a database.)
     pub line: budget::line::Line,
@@ -130,7 +179,7 @@ pub struct Turns {
 /// A database's.
 impl Default for Turns {
     fn default() -> Turns {
-        Turns::of(PLACES)
+        Turns::of(PLACES, 0)
     }
 }
 
@@ -145,31 +194,40 @@ pub async fn place(database: &Turns, node: &Turns, owner: &Arc<str>, most: Durat
 }
 
 impl Turns {
-    fn of(places: usize) -> Turns {
-        Turns { waiting: AtomicUsize::new(0), short: AtomicUsize::new(0), places: Places::new(places), line: Default::default() }
+    fn of(places: usize, kept: usize) -> Turns {
+        Turns { waiting: Count::default(), short: Count::default(), keeps: kept > 0, places: Places::new(places, kept), line: Default::default() }
     }
 
     pub fn of_node() -> Turns {
-        Turns::of(PLACES_NODE)
+        Turns::of(PLACES_NODE, KEPT)
+    }
+
+    /// Whether there is much room for calls without a place, too.
+    pub fn has_room(&self) -> bool {
+        self.waiting.all() < WAITING
+    }
+
+    /// Whether somebody waits for a place.
+    pub fn wanted(&self) -> bool {
+        self.places.0.lock().unwrap().wait > 0
     }
 }
 
 /// One more that waits, until it is dropped.
-struct Waits<'a>(&'a AtomicUsize);
+struct Waits<'a>(&'a Count, &'a Arc<str>);
 
 impl<'a> Waits<'a> {
-    fn new(count: &'a AtomicUsize, most: usize) -> Result<Waits<'a>> {
-        let waits = Waits(count);
-        if count.fetch_add(1, Relaxed) >= most {
+    fn new(turns: &Turns, count: &'a Count, owner: &'a Arc<str>, most: usize) -> Result<Waits<'a>> {
+        if !count.one_more(owner, most, turns.keeps) {
             return Err(Error::new(1041, "Out of resources: too many statements are in long function calls at once"));
         }
-        Ok(waits)
+        Ok(Waits(count, owner))
     }
 }
 
 impl Drop for Waits<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Relaxed);
+        self.0.one_less(self.1);
     }
 }
 
@@ -187,7 +245,8 @@ pub fn next(database: &Turns, node: &Turns, killer: &Killer) -> Result<()> {
     let mut waits = None;
     runs.go_on(|| {
         if waits.is_none() && !killer.place().is_placed() {
-            let (d, n) = (Waits::new(of_database, most), Waits::new(of_node, most_node));
+            let owner = &runs.who().owner;
+            let (d, n) = (Waits::new(database, of_database, owner, most), Waits::new(node, of_node, owner, most_node));
             waits = Some(d.and_then(|d| Ok((d, n?))).inspect_err(|_| killer.place().crowded())?);
         }
         killer.listen()
@@ -210,7 +269,8 @@ pub fn until(database: &Turns, node: &Turns, killer: &Killer, most: Duration, mu
         return Ok(false);
     }
     tokio::task::block_in_place(|| {
-        let (Ok(_a), Ok(_b)) = (Waits::new(&database.waiting, WAITING), Waits::new(&node.waiting, WAITING_NODE)) else { return Ok(false) };
+        let owner = killer.runs().map_or_else(|| "".into(), |r| r.who().owner.clone());
+        let (Ok(_a), Ok(_b)) = (Waits::new(database, &database.waiting, &owner, WAITING), Waits::new(node, &node.waiting, &owner, WAITING_NODE)) else { return Ok(false) };
         let began = Instant::now();
         let mut wait = || {
             while began.elapsed() < most {
@@ -233,6 +293,7 @@ pub fn until(database: &Turns, node: &Turns, killer: &Killer, most: Duration, mu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
 
     /// The error it ends with. (Who is killed may be let through first, and hears of it when it asks again.)
     fn ends(database: &Turns, node: &Turns, killer: &Killer) -> u16 {
@@ -261,18 +322,20 @@ mod tests {
         while calls.iter().filter(|c| c.is_finished()).count() < 3 {
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(a.waiting.load(Relaxed), WAITING * MORE);
+        assert_eq!(a.waiting.all(), WAITING * MORE);
         killers.iter().for_each(Killer::kill_query);
         let mut ended: Vec<u16> = calls.into_iter().map(|c| c.join().unwrap()).collect();
         ended.sort_unstable();
         assert_eq!((ended.iter().filter(|c| **c == 1041).count(), ended.last()), (3, Some(&1317)), "{ended:?}");
-        assert_eq!((a.waiting.load(Relaxed), node.waiting.load(Relaxed)), (0, 0));
+        assert_eq!((a.waiting.all(), node.waiting.all()), (0, 0));
     }
 
     /// One database's short calls, as many as come, leave another's long one its thread.
     #[test]
     fn short_calls_take_no_thread_from_a_long_one() {
         let (node, a, b) = (Arc::new(Turns::of_node()), Arc::new(Turns::default()), Arc::new(Turns::default()));
+        // (Some of the node's are kept for other owners.)
+        let most = SHORT - SHORT / KEPT_WAITING;
         let cores = budget::cores::Cores::new(1);
         let of = |who: &str, short: bool| {
             let killer = Killer::default();
@@ -286,7 +349,7 @@ mod tests {
         let short: Vec<Killer> = (0..WAITING_NODE * MORE_NODE).map(|_| of("a", true)).collect();
         let mut calls = vec![];
         for (i, killer) in short.iter().enumerate() {
-            if i >= SHORT {
+            if i >= most {
                 assert_eq!(next(&a, &node, killer).unwrap_err().code, 1041);
                 continue;
             }
@@ -294,7 +357,7 @@ mod tests {
                 let (killer, a, node) = (killer.clone(), a.clone(), node.clone());
                 move || ends(&a, &node, &killer)
             }));
-            while node.short.load(Relaxed) <= i {
+            while node.short.all() <= i {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -303,10 +366,10 @@ mod tests {
             let (long, b, node) = (long.clone(), b.clone(), node.clone());
             move || next(&b, &node, &long).map_err(|e| e.code)
         });
-        while b.waiting.load(Relaxed) == 0 && !call.is_finished() {
+        while b.waiting.all() == 0 && !call.is_finished() {
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!((node.short.load(Relaxed), node.waiting.load(Relaxed)), (SHORT, 1));
+        assert_eq!((node.short.all(), node.waiting.all()), (most, 1));
         short.iter().for_each(Killer::kill_query);
         assert!(calls.into_iter().all(|c| c.join().unwrap() == 1317));
         // Its place goes to the long one.
@@ -337,8 +400,8 @@ mod tests {
         call.aside_if_there_is_room().unwrap();
         goes.join().unwrap();
         // Others come, and one of them has the core.
-        turns.waiting.store(WAITING * MORE, Relaxed);
-        turns.short.store(SHORT, Relaxed);
+        turns.waiting.are(WAITING * MORE);
+        turns.short.are(SHORT);
         let other = Killer::default();
         other.computes(cores.runs(&budget::Who::new("b", "b")));
         let waits = std::thread::spawn({
@@ -360,7 +423,7 @@ mod tests {
     /// The next place is the owner's who has the fewest, however many of another's came before; and nothing is kept of who has gone.
     #[tokio::test]
     async fn the_next_place_goes_to_who_has_the_fewest() {
-        let (places, order) = (Places::new(2), Arc::new(Mutex::new(vec![])));
+        let (places, order) = (Places::new(2, 0), Arc::new(Mutex::new(vec![])));
         let settles = async || for _ in 0..5 { tokio::task::yield_now().await };
         let come = |owner: &'static str| {
             let (places, order) = (places.clone(), order.clone());
@@ -400,6 +463,28 @@ mod tests {
         assert_eq!((g.free, g.owners.len()), (2, 0));
     }
 
+    /// One owner can't have all of a node's, nor of the threads for calls without: who has few finds one.
+    #[tokio::test]
+    async fn the_last_ones_are_kept_for_owners_who_have_few() {
+        let node = Turns::of_node();
+        let one = async |owner: &str| tokio::time::timeout(Duration::from_millis(20), node.places.one(&owner.into())).await.ok();
+        let (mut a, mut b) = (vec![], vec![]);
+        while let Some(place) = one("a").await {
+            a.push(place);
+        }
+        assert_eq!((a.len(), node.wanted()), (PLACES_NODE - KEPT, true));
+        while let Some(place) = one("b").await {
+            b.push(place);
+        }
+        assert_eq!(b.len(), FEW);
+        drop((a, b));
+        let (x, y): (Arc<str>, Arc<str>) = ("x".into(), "y".into());
+        let as_many = |owner: &Arc<str>| (0..).take_while(|_| node.waiting.one_more(owner, 128, true)).count();
+        assert_eq!((as_many(&x), as_many(&y)), (96, FEW_WAITING));
+        (0..96).for_each(|_| node.waiting.one_less(&x));
+        assert_eq!(node.waiting.all(), FEW_WAITING);
+    }
+
     /// A hundred and sixty statements in ten databases of one owner who only compute, without an end, and one of another owner's: that one
     /// has a turn between their pieces. If they kept theirs until they are through, it would wait for as long as it may.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -431,26 +516,29 @@ mod tests {
                         let began = Instant::now();
                         killer.place().take_turn(&database, &node, &killer).await.unwrap();
                         longest = longest.max(began.elapsed());
-                        std::thread::sleep(Duration::from_millis(2));
+                        // (As a long call does, it leaves the worker to others.)
+                        tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(2)));
                     }
                 });
                 budget::cores::Timed::new(&runs, None, work).await;
                 longest
             }
         };
-        let mut others = vec![];
+        let (began, mut others) = (Instant::now(), vec![]);
         for _ in 0..10 {
             let database = Arc::new(Turns::default());
             others.extend((0..16).map(|_| tokio::spawn(statement("a", &database, usize::MAX))));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
         let longest = tokio::time::timeout(Duration::from_secs(20), statement("b", &Default::default(), 50)).await;
+        let whole = began.elapsed();
         others.iter().for_each(|o| o.abort());
         assert!(longest.as_ref().is_ok_and(|l| *l < Duration::from_secs(1)), "{longest:?}");
+        assert!(whole < Duration::from_secs(8), "nothing else ran for {whole:?}");
     }
 
-    /// A turn goes back whenever its statement waits. Who has had one waits for the next as long as it takes. Who has waited for the
-    /// first in vain goes on without until it next waits, or it would wait before each row.
+    /// A turn goes back whenever its statement waits. Who has waited for one in vain goes on without until it next waits, or it would
+    /// wait before each row. But who has had one waits on while many are without: they might hear 1041 for having given it back.
     #[tokio::test(start_paused = true)]
     async fn a_turn_goes_back_with_the_place_and_is_waited_for_once() {
         let (database, node, cores) = (Turns::default(), Turns::of_node(), budget::cores::Cores::new(1));
@@ -477,10 +565,16 @@ mod tests {
             assert!(!take(&never).await);
             assert_eq!(began.elapsed() > Duration::from_secs(1), waits);
         }
-        let mut next = std::pin::pin!(take(&had));
-        assert!(tokio::time::timeout(Duration::from_secs(600), &mut next).await.is_err());
+        database.waiting.are(WAITING);
+        {
+            let mut next = std::pin::pin!(take(&had));
+            assert!(tokio::time::timeout(Duration::from_secs(600), &mut next).await.is_err());
+            database.waiting.are(0);
+            assert!(!next.await);
+        }
+        had.runs().unwrap().waits(|| ());
         drop(others);
-        assert!(next.await);
+        assert!(take(&had).await);
         assert!(!take(&never).await);
         never.runs().unwrap().waits(|| ());
         assert!(take(&never).await);
@@ -498,8 +592,8 @@ mod tests {
         first.computes(cores.runs(&who));
         next(&Turns::default(), &Turns::default(), &first).unwrap();
         let (turns, killer) = (Arc::new(Turns::default()), Killer::default());
-        turns.waiting.store(WAITING * MORE, Relaxed);
-        turns.short.store(SHORT, Relaxed);
+        turns.waiting.are(WAITING * MORE);
+        turns.short.are(SHORT);
         killer.computes(cores.runs(&who));
         let call = Evaluation::new(Budget::new(work, None), killer.clone(), turns);
         // One that can wait begins again, and waits for a turn. When it had none it goes on.
