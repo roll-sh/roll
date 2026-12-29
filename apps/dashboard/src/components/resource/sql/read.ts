@@ -4,12 +4,26 @@ import type { GridRow } from "../grid";
 import { useSql, type Parts, type Tables } from "./host";
 import type { Table } from "./tables";
 
-/** What a page asks of the branch by itself, while that's awake: until then, only what's known already. */
+/**
+ * What a page asks of the branch by itself, while that's awake or where asking doesn't wake it (`kept`):
+ * else only what's known already. `needsWake`: nobody can say before it's woken.
+ */
 function useAsked<T>(what: string | null, read: () => Promise<T>) {
-  const { path, asleep, sleeping } = useSql();
-  const heard = useKnown<T>(what === null ? null : `${path}#${what}`, { still: asleep, read });
+  const { path, asleep, kept, sleeping } = useSql();
+  const heard = useKnown<T>(what === null ? null : `${path}#${what}`, { still: asleep && !kept, read });
+  useWoken(asleep, !!kept, heard.again);
+  const slept = !!sleeping?.(heard.error);
   // That's the branch's to say, not an error of what was asked.
-  return sleeping?.(heard.error) ? { ...heard, error: undefined } : heard;
+  return { ...heard, error: slept ? undefined : heard.error, needsWake: asleep && (!kept || slept) };
+}
+
+/** What was read of one that slept is read anew once it's awake. */
+export function useWoken(asleep: boolean, kept: boolean, again: () => Promise<void>) {
+  const slept = useRef(asleep);
+  useEffect(() => {
+    if (kept && slept.current && !asleep) void again();
+    slept.current = asleep;
+  }, [asleep, kept, again]);
 }
 
 export function useTables() {

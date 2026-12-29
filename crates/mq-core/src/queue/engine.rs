@@ -687,7 +687,13 @@ impl Engine {
                 }
             }
             QueueCmd::ChannelClosed { channel } => {
+                let unseen: Vec<u64> = self.consumers.iter().filter(|c| c.spec.channel == channel).flat_map(|c| c.spec.sink.unseen()).collect();
                 self.consumers.retain(|c| c.spec.channel != channel);
+                for seq in unseen {
+                    if self.unacked.get(&seq).is_some_and(|u| u.holder.channel() == Some(channel)) {
+                        self.release(seq);
+                    }
+                }
                 self.fix_active();
                 self.timed_out_channels.remove(&channel);
                 let held: Vec<u64> = self.held_by(channel);

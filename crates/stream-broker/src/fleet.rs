@@ -6,7 +6,8 @@
 //!   connections, HTTP requests, partitions, coordinators and background work all run there.
 //! - **Connections** are accepted by any node. The first request that needs the stream (after
 //!   SASL) picks where the connection runs: here if this node owns the stream, else the rest of
-//!   the connection is spliced to the owner ([`Splicer`]), with the bytes already read first.
+//!   the connection is spliced to the owner ([`Splicer`]), with the bytes already read first. An owner that
+//!   died is asked after again until there is another; a connection that is there already ends with its node.
 //!   While the stream moves, the connection waits (riding out the move) instead of failing.
 //! - **Acknowledgements** come from object storage, not the local disk ([`stream_log::LogConfig::remote`]):
 //!   the owner writes what its partitions appended to a write-ahead log object every
@@ -27,11 +28,12 @@
 //!
 //! [`Store::claim`]: crate::store::Store::claim
 
-use crate::broker::{Broker, Partition, Stream};
-use crate::store::{WalRow, is_fenced};
+use crate::broker::{Broker, Partition, Stream, Topic};
+use crate::store::{Store, TopicRow, WalRow, is_fenced};
 use crate::wal;
 use bytes::Bytes;
 use futures::future::BoxFuture;
+use futures::{StreamExt, TryStreamExt};
 use roll_cluster::{Cluster, Guard, Node, Ownership, Route};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -39,8 +41,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Notify, mpsc, watch};
-use tracing::{debug, info, warn};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use tracing::{debug, error, info, warn};
 
 const KEY_PREFIX: &str = "stream:cluster:";
 /// How long a connection or request waits for its stream to get an owner that serves it.
@@ -48,7 +50,16 @@ pub const RIDE_OUT: Duration = Duration::from_secs(15);
 /// Write-ahead log objects are kept this long after chunks cover them: a producer retrying a
 /// batch whose acknowledgement a move cut off is still recognised as a duplicate by the next
 /// owner, which rebuilds producer state from them.
-const WAL_RETAIN_MS: i64 = 60_000;
+const WAL_RETAIN: Duration = Duration::from_secs(60);
+/// Rows looked at in one go when they're deleted, and how often in a row for a stream.
+const GC_ROWS: usize = 500;
+const GC_TURNS: usize = 10;
+const GC_DELETES: usize = 16;
+/// Write-ahead log objects read at a time in a takeover, and how many megabytes of them.
+const READS: usize = 32;
+const READ_MB: usize = 64;
+/// Rows of the catalog read at a time then.
+const READ_ROWS: usize = 1000;
 /// Unacknowledged bytes a stream may hold before produce is refused (object storage is down).
 const MAX_PENDING: usize = 256 << 20;
 
@@ -67,6 +78,7 @@ pub trait Io: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Io for T {}
 
 /// What the owner needs to carry on a connection another node accepted.
+#[derive(Clone)]
 pub struct Hop {
     /// The stream the connection authenticated as.
     pub stream: String,
@@ -76,14 +88,13 @@ pub struct Hop {
     pub peer: SocketAddr,
     /// The broker address the client was told (the tenant hostname it connected with).
     pub advertised: Option<(String, u16)>,
-    /// What the accepting node already read from the client: the owner reads it first.
-    pub first: Bytes,
 }
 
-/// Hands a client connection to another node (rolld: `roll_edge::splice`; tests: in process).
-/// The owner serves it with [`crate::server::serve_spliced`].
+/// Opens a connection to another node for a client's (rolld: `roll_edge::splice`; tests: in process), or fails within some
+/// seconds. The owner serves it with [`crate::server::serve_spliced`], and reads there first what the accepting node already
+/// read from the client.
 pub trait Splicer: Send + Sync + 'static {
-    fn splice(&self, to: &Node, io: Box<dyn Io>, hop: Hop) -> BoxFuture<'static, std::io::Result<()>>;
+    fn connect(&self, to: &Node, hop: Hop) -> BoxFuture<'static, std::io::Result<Box<dyn Io>>>;
 }
 
 /// The broker's part in the fleet.
@@ -93,13 +104,15 @@ pub struct Fleet {
     /// How long the write-ahead log gathers appends before writing an object: `acks=all`
     /// latency against object-storage requests (one PUT per busy stream per round).
     pub linger: Duration,
+    /// How long write-ahead log objects are kept once chunks cover them.
+    pub retain: Duration,
     /// Ownership changes, in order, per stream.
     workers: Mutex<HashMap<String, mpsc::UnboundedSender<Ownership>>>,
 }
 
 impl Fleet {
     pub fn new(cluster: Arc<Cluster>, splicer: Arc<dyn Splicer>) -> Self {
-        Self { cluster, splicer, linger: Duration::from_millis(50), workers: Mutex::default() }
+        Self { cluster, splicer, linger: Duration::from_millis(50), retain: WAL_RETAIN, workers: Mutex::default() }
     }
 }
 
@@ -148,7 +161,7 @@ impl Tenure {
         self.serving.subscribe()
     }
 
-    fn set(&self, s: Serving) {
+    pub(crate) fn set(&self, s: Serving) {
         self.serving.send_replace(s);
         self.wake.notify_one();
     }
@@ -159,7 +172,15 @@ impl Tenure {
     }
 
     fn is(&self, generation: i64) -> bool {
-        matches!(self.serving(), Serving::Yes { generation: g, .. } if g == generation)
+        self.generation() == Some(generation)
+    }
+
+    /// Under which the stream is served here, everything replayed.
+    pub(crate) fn generation(&self) -> Option<i64> {
+        match self.serving() {
+            Serving::Yes { generation, .. } => Some(generation),
+            _ => None,
+        }
     }
 
     /// A partition appended: queue it for the next write-ahead log object.
@@ -230,6 +251,18 @@ pub enum Routed {
     Unavailable,
 }
 
+/// Where a client's connection for a stream goes on.
+pub enum Reached {
+    Here(Lease),
+    /// At its owner: the open connection there, on which nothing was sent yet.
+    Owner(Box<dyn Io>),
+    /// No owner took it within [`RIDE_OUT`].
+    Nowhere,
+}
+
+/// Who couldn't reach a stream's owner asks again after so long who that is.
+const ASK_AGAIN: Duration = Duration::from_millis(200);
+
 impl Broker {
     pub(crate) fn fleet(&self) -> &Fleet {
         self.fleet.as_ref().expect("on the fleet")
@@ -245,11 +278,37 @@ impl Broker {
         self.streams().into_iter().filter(|s| self.serves(s)).collect()
     }
 
+    /// The owner of `stream` for a client's connection, riding out a move for up to [`RIDE_OUT`]. When the owner died its lease
+    /// names it for some seconds more, and it doesn't answer: then this asks again until there is another.
+    pub async fn reach_owner(self: &Arc<Self>, stream: &Arc<Stream>, hop: Hop) -> Reached {
+        let cluster = &self.fleet().cluster;
+        let deadline = Instant::now() + RIDE_OUT;
+        loop {
+            let node = match self.route_stream_until(stream, deadline).await {
+                Routed::Local(lease) => return Reached::Here(lease),
+                Routed::Forward(node) => node,
+                Routed::Unavailable => return Reached::Nowhere,
+            };
+            match self.fleet().splicer.connect(&node, hop.clone()).await {
+                Ok(owner) => return Reached::Owner(Box::new(cluster.attach(&node.url, owner))),
+                Err(e) => debug!(stream = %stream.id, to = %node.id, error = %e, "the stream's owner didn't take a connection; asking again who it is"),
+            }
+            cluster.forget(&key(&stream.id));
+            if Instant::now() + ASK_AGAIN >= deadline {
+                return Reached::Nowhere;
+            }
+            tokio::time::sleep(ASK_AGAIN).await;
+        }
+    }
+
     /// Route `stream` to its owner, riding out a move for up to [`RIDE_OUT`].
     pub async fn route_stream(self: &Arc<Self>, stream: &Arc<Stream>) -> Routed {
+        self.route_stream_until(stream, Instant::now() + RIDE_OUT).await
+    }
+
+    async fn route_stream_until(self: &Arc<Self>, stream: &Arc<Stream>, deadline: Instant) -> Routed {
         let fleet = self.fleet();
         let key = key(&stream.id);
-        let deadline = Instant::now() + RIDE_OUT;
         loop {
             let wait = match fleet.cluster.route_async(&key).await {
                 Ok(Route::Local(guard)) => match self.wait_serving(stream, guard.epoch(), deadline).await {
@@ -349,10 +408,13 @@ impl Broker {
         let k = key(id);
         let (me, sid) = (self.clone(), id.to_string());
         let (row, topics, generation, rows, remote) = blocking(move || {
-            let Some(row) = me.store.stream(&sid)? else { return Ok((None, vec![], 0, vec![], vec![])) };
-            let topics = me.store.topics_of(&row.id)?;
+            let gone = || Ok((None, vec![], 0, vec![], vec![]));
+            let Some(row) = me.store.stream(&sid)? else { return gone() };
             let generation = me.store.claim(&row.id, me.fleet().cluster.node_id())?;
-            let rows = me.store.wal(&row.id)?;
+            // From here on nobody else changes what's read.
+            let Some(row) = me.store.stream(&row.id)? else { return gone() };
+            let topics = me.store.topics_of(&row.id)?;
+            let rows = needed_wal(&me.store, &row.id, &topics, me.fleet().retain)?;
             let remote = me.store.partitions_with_chunks(&row.id)?;
             Ok((Some(row), topics, generation, rows, remote))
         })
@@ -363,17 +425,28 @@ impl Broker {
             self.fleet().cluster.retire(&k);
             return Ok(None);
         };
-        let s = self.adopt(row, topics);
-        s.tenure.set(Serving::Recovering { lease });
+        let s = self.adopt(row, topics, lease);
         self.wipe_local(&s).await;
         // What the previous owner acknowledged after its last chunks.
         let mut replayed = 0usize;
-        for r in &rows {
-            let data = self.objects.get(&r.key).await?.ok_or_else(|| anyhow::anyhow!("write-ahead log object {} is missing", r.key))?;
+        let (objects, next) = (rows.len(), rows.last().map_or(1, |r| r.seq + 1));
+        let room = Arc::new(Semaphore::new(READ_MB));
+        let reads = futures::stream::iter(rows).map(|r| {
+            let (b, room) = (self.clone(), room.clone());
+            async move {
+                // Given back once it's replayed. (Whoever is first in order is first here.)
+                let held = room.acquire_many_owned(((r.bytes >> 20) + 1).clamp(1, READ_MB as i64) as u32).await?;
+                let data = b.objects.get(&r.key).await?.ok_or_else(|| anyhow::anyhow!("write-ahead log object {} is missing", r.key))?;
+                anyhow::Ok((data, held))
+            }
+        });
+        let mut reads = std::pin::pin!(reads.buffered(READS));
+        while let Some((data, _held)) = reads.try_next().await? {
             for (topic, index, batch) in wal::decode(&data)? {
                 let Some(t) = s.topic_by_id(&topic) else { continue };
                 let Some(p) = t.partition(index) else { continue };
                 let log = self.log(&t, &p).map_err(|e| anyhow::anyhow!(e.message()))?;
+                self.bridge(&t, &p, &log, &batch).await?;
                 if log.replay(batch, crate::ids::now_ms())? {
                     replayed += 1;
                 }
@@ -386,12 +459,14 @@ impl Broker {
         }
         let (me, sid) = (self.clone(), s.id.clone());
         let unfinished = blocking(move || me.txns.recover_stream(&me, &sid)).await?;
-        *s.tenure.seq.lock().await = rows.last().map_or(1, |r| r.seq + 1);
+        *s.tenure.seq.lock().await = next;
         if self.fleet().cluster.epoch(&k) != Some(lease) {
             anyhow::bail!("the lease moved during the takeover");
         }
+        // (Requests from before may have asked for some meanwhile.)
+        self.groups.drop_stream(&s.id);
         s.tenure.set(Serving::Yes { lease, generation });
-        debug!(stream = %s.id, objects = rows.len(), batches = replayed, "replayed the write-ahead log");
+        debug!(stream = %s.id, objects, batches = replayed, "replayed the write-ahead log");
         Ok(Some((s, generation, unfinished)))
     }
 
@@ -453,6 +528,11 @@ impl Broker {
         while s.tenure.is(generation) {
             let _ = tokio::time::timeout(Duration::from_secs(1), s.tenure.wake.notified()).await;
             if !s.tenure.is(generation) {
+                break;
+            }
+            // Whatever was refused in the catalog, it's lost: there needn't be anything to write here.
+            if self.store.tenure(&s.id) != Some(generation) {
+                self.fenced(&s).await;
                 break;
             }
             if s.tenure.dirty.lock().unwrap().is_empty() {
@@ -554,28 +634,83 @@ impl Broker {
         drop(guard);
     }
 
-    /// Delete write-ahead log objects whose records are all in chunks (after
-    /// [`WAL_RETAIN_MS`], and never one an open transaction still needs), oldest first.
+    /// Compacted chunks may end before the first batch replayed, or within it: what came after them is
+    /// gone, and an empty batch has its offsets. The log's own start may be within it as well, then the
+    /// log begins with the whole batch ([`stream_log::Log::replay`]). Any other gap means that something
+    /// is missing, and is an error.
+    async fn bridge(self: &Arc<Self>, t: &Topic, p: &Partition, log: &stream_log::Log, batch: &Bytes) -> anyhow::Result<()> {
+        let (from, h) = (log.log_end(), stream_log::batch::parse_header(batch)?);
+        let straddles = h.base_offset < from;
+        let to = if straddles { h.next_offset() } else { h.base_offset };
+        if to <= from {
+            return Ok(());
+        }
+        // (README, "When a takeover fails".)
+        let refused = |what: String| Err(anyhow::anyhow!("topic {} ({}), partition {}: {what}", t.name, t.id, p.index));
+        if from != log.uploaded_end() {
+            return if straddles { Ok(()) } else { refused(format!("offsets {from} to {} are missing within the write-ahead log", to - 1)) };
+        }
+        let (b, id, index, start) = (self.clone(), t.id, p.index, log.log_start());
+        // (Those below the start are gone, though their rows may still be there.)
+        let last = blocking(move || b.store.chunks(&id, index)).await?.pop().filter(|c| c.last >= start);
+        match last {
+            Some(c) if crate::config::is_compacted_key(&c.key) => {}
+            Some(_) => return refused(format!("offsets {from} to {} are neither in chunks nor in the write-ahead log", to - 1)),
+            None if straddles => return Ok(()),
+            // Retention took them, whatever the topic's policy is by now: only that moves the start of a log. Or
+            // compaction left nothing at all. (A write-ahead log object goes once chunks have what's in it.)
+            None if from > 0 || t.effective().compact => {}
+            None => return refused(format!("no chunk is left and the write-ahead log begins at offset {to}")),
+        }
+        error!(topic = %t.name, partition = p.index, from, to, "compacted chunks end before the write-ahead log goes on; an empty batch fills the gap");
+        log.fill(to, crate::ids::now_ms())?;
+        Ok(())
+    }
+
+    /// Delete write-ahead log objects whose records are all in chunks, or before their log's start
+    /// (after [`Fleet::retain`], and never one an open transaction still needs), oldest first.
     pub(crate) async fn gc_wal(self: &Arc<Self>, s: &Arc<Stream>) -> anyhow::Result<usize> {
+        let mut all = 0;
+        for _ in 0..GC_TURNS {
+            let n = self.gc_wal_turn(s).await?;
+            all += n;
+            if n < GC_ROWS {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    async fn gc_wal_turn(self: &Arc<Self>, s: &Arc<Stream>) -> anyhow::Result<usize> {
+        // Only its owner knows what's open, and only once it has taken over.
+        let tenure = s.tenure.serving();
+        if !matches!(tenure, Serving::Yes { .. }) {
+            return Ok(0);
+        }
         let (b, id) = (self.clone(), s.id.clone());
-        let rows = blocking(move || b.store.wal(&id)).await?;
+        let rows = blocking(move || b.store.wal_after(&id, -1, GC_ROWS)).await?;
         let now = crate::ids::now_ms();
         let mut done = vec![];
+        // As the catalog has it, read when it's needed. (The next owner starts from that.)
+        let mut ends = None;
         for r in rows {
-            if now - r.created_at < WAL_RETAIN_MS {
+            if now - r.created_at < self.fleet().retain.as_millis() as i64 {
                 break;
             }
             let mut covered = true;
             for (topic, index, _, end) in &r.ends {
                 let Some(p) = s.topic_by_id(topic).and_then(|t| t.partition(*index)) else { continue };
-                covered &= match p.loaded() {
-                    Some(log) => log.stats().pending_upload_bytes == 0 && log.uploaded_end() >= *end && log.open_txns().iter().all(|(_, first)| first >= end),
+                let (stored, open) = match p.loaded() {
+                    Some(log) => (log.uploaded_end() >= *end, log.open_txns().iter().any(|(_, first)| first < end)),
                     // Closed partitions are fully uploaded and have no open transactions.
-                    None => {
-                        let (b, t, i) = (self.clone(), *topic, *index);
-                        blocking(move || b.store.uploaded_end(&t, i)).await?.unwrap_or(0) >= *end
-                    }
+                    None => (false, false),
                 };
+                if !stored && !open && ends.is_none() {
+                    let (b, id) = (self.clone(), s.id.clone());
+                    ends = Some(blocking(move || b.store.stored_ends(&id)).await?);
+                }
+                let recorded = || ends.as_ref().and_then(|e| e.get(&(*topic, *index))).is_some_and(|e| e >= end);
+                covered = !open && (stored || recorded());
                 if !covered {
                     break;
                 }
@@ -585,17 +720,41 @@ impl Broker {
             }
             done.push(r);
         }
-        if done.is_empty() {
+        if done.is_empty() || s.tenure.serving() != tenure {
             return Ok(0);
         }
-        let (b, id, seqs) = (self.clone(), s.id.clone(), done.iter().map(|r| r.seq).collect::<Vec<_>>());
-        blocking(move || b.store.delete_wal(&id, &seqs)).await?;
-        for r in &done {
-            if let Err(e) = self.objects.delete(&r.key).await {
-                debug!(key = %r.key, error = %e, "deleting a write-ahead log object");
+        let (b, id, last) = (self.clone(), s.id.clone(), done[done.len() - 1].seq);
+        blocking(move || b.store.delete_wal(&id, last)).await?;
+        let n = done.len();
+        let deletes = futures::stream::iter(done).map(|r| {
+            let b = self.clone();
+            async move {
+                if let Err(e) = b.objects.delete(&r.key).await {
+                    debug!(key = %r.key, error = %e, "deleting a write-ahead log object");
+                }
             }
-        }
-        Ok(done.len())
+        });
+        deletes.buffer_unordered(GC_DELETES).collect::<()>().await;
+        Ok(n)
+    }
+}
+
+/// The write-ahead log a new owner has to read: all of it from the first object on that
+/// [`Broker::gc_wal`] would have left. The time counts back from the newest one, however long ago
+/// that was: whoever got no answer then sends its batch again now.
+fn needed_wal(store: &Store, stream: &str, topics: &[TopicRow], retain: Duration) -> anyhow::Result<Vec<WalRow>> {
+    let Some(newest) = store.newest_wal(stream)? else { return Ok(vec![]) };
+    let open = store.txns_of(stream)?.into_iter().filter(|t| crate::txn::is_open(&t.state)).map(|t| t.started_at).min();
+    let before = open.unwrap_or(i64::MAX).min(newest).saturating_sub(retain.as_millis() as i64);
+    let ends = store.stored_ends(stream)?;
+    let (mut rows, mut seq) = (vec![], -1);
+    loop {
+        let page = store.wal_after(stream, seq, READ_ROWS)?;
+        let Some(last) = page.last() else { return Ok(rows) };
+        seq = last.seq;
+        let stored = |r: &WalRow| r.created_at < before && r.ends.iter().all(|(t, p, _, end)| ends.get(&(*t, *p)).is_some_and(|e| e >= end) || topics.iter().all(|x| x.id != *t));
+        let skip = if rows.is_empty() { page.iter().take_while(|r| stored(r)).count() } else { 0 };
+        rows.extend(page.into_iter().skip(skip));
     }
 }
 

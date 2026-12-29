@@ -1,0 +1,280 @@
+> create schema a375tn
+-- CREATE SCHEMA
+
+> set search_path = a375tn
+-- SET
+
+> create type en as enum ('a', 'b')
+-- CREATE TYPE
+
+> create domain dm as int check (value > 0)
+-- CREATE DOMAIN
+
+> create type co as (a int)
+-- CREATE TYPE
+
+> create type ra as range (subtype = int4)
+-- CREATE TYPE
+
+> create table keep (id int, e en, d dm, c co, r ra, es en[])
+-- CREATE TABLE
+
+> insert into keep values (1, 'a', 1, row(1), '[1,2)', '{a,b}')
+-- INSERT 0 1
+
+> create type lone as enum ('x')
+-- CREATE TYPE
+
+> create view vw as select 1 as a
+-- CREATE VIEW
+
+> drop type en[] cascade
+ERROR 2BP01: cannot drop type en[] because type en requires it
+HINT: You can drop type en instead.
+
+> drop type if exists en[] cascade
+ERROR 2BP01: cannot drop type en[] because type en requires it
+HINT: You can drop type en instead.
+
+> drop type _en cascade
+ERROR 2BP01: cannot drop type en[] because type en requires it
+HINT: You can drop type en instead.
+
+> drop type en[][]
+ERROR 2BP01: cannot drop type en[] because type en requires it
+HINT: You can drop type en instead.
+
+> drop type dm[] cascade
+ERROR 2BP01: cannot drop type dm[] because type dm requires it
+HINT: You can drop type dm instead.
+
+> drop domain dm[] cascade
+ERROR 42809: "dm[]" is not a domain
+
+> drop domain if exists dm[] cascade
+ERROR 42809: "dm[]" is not a domain
+
+> drop type co[] cascade
+ERROR 2BP01: cannot drop type co[] because type co requires it
+HINT: You can drop type co instead.
+
+> drop type ra[] cascade
+ERROR 2BP01: cannot drop type ra[] because type ra requires it
+HINT: You can drop type ra instead.
+
+> drop type ra_multirange cascade
+ERROR 2BP01: cannot drop type ra_multirange because type ra requires it
+HINT: You can drop type ra instead.
+
+> drop type ra_multirange[] cascade
+ERROR 2BP01: cannot drop type ra_multirange[] because type ra_multirange requires it
+HINT: You can drop type ra_multirange instead.
+
+> drop type lone[]
+ERROR 2BP01: cannot drop type lone[] because type lone requires it
+HINT: You can drop type lone instead.
+
+> drop type a375tn.lone[] restrict
+ERROR 2BP01: cannot drop type lone[] because type lone requires it
+HINT: You can drop type lone instead.
+
+> drop type lone, en[] cascade
+ERROR 2BP01: cannot drop type en[] because type en requires it
+HINT: You can drop type en instead.
+
+> select * from keep
+id:int4 | e:user | d:int4 | c:user | r:user | es:user
+1 | a | 1 | (1) | [1,2) | {a,b}
+-- SELECT 1
+
+> drop type keep
+ERROR 2BP01: cannot drop type keep because table keep requires it
+HINT: You can drop table keep instead.
+
+> drop type keep cascade
+ERROR 2BP01: cannot drop type keep because table keep requires it
+HINT: You can drop table keep instead.
+
+> drop type if exists keep
+ERROR 2BP01: cannot drop type keep because table keep requires it
+HINT: You can drop table keep instead.
+
+> drop type keep[]
+ERROR 2BP01: cannot drop type keep[] because type keep requires it
+HINT: You can drop type keep instead.
+
+> drop type vw
+ERROR 2BP01: cannot drop type vw because view vw requires it
+HINT: You can drop view vw instead.
+
+> drop domain keep
+ERROR 42809: "keep" is not a domain
+
+> begin
+-- BEGIN
+
+> drop type lone[], lone
+-- DROP TYPE
+
+> drop type ra_multirange, ra, ra[] cascade
+NOTICE 00000: drop cascades to column r of table keep
+-- DROP TYPE
+
+> select typname from pg_type where typnamespace = 'a375tn'::regnamespace and typname ~ 'lone|ra' order by 1
+typname:name
+-- SELECT 0
+
+> rollback
+-- ROLLBACK
+
+> drop type int4
+ERROR 2BP01: cannot drop type integer because it is required by the database system
+
+> drop type if exists int4[]
+ERROR 2BP01: cannot drop type integer[] because it is required by the database system
+
+> drop type pg_class
+ERROR 2BP01: cannot drop type pg_class because it is required by the database system
+
+> drop type "any"
+ERROR 2BP01: cannot drop type "any" because it is required by the database system
+
+> drop type information_schema.tables cascade
+ERROR 2BP01: cannot drop type information_schema.tables because view information_schema.tables requires it
+HINT: You can drop view information_schema.tables instead.
+
+> drop domain int4
+ERROR 42809: "int4" is not a domain
+
+> drop type nosuch[]
+ERROR 42704: type "nosuch[]" does not exist
+
+> drop type if exists nosuch[], nosuch
+NOTICE 00000: type "nosuch[]" does not exist, skipping
+NOTICE 00000: type "nosuch" does not exist, skipping
+-- DROP TYPE
+
+> drop type if exists nosuch.t[]
+NOTICE 00000: schema "nosuch" does not exist, skipping
+-- DROP TYPE
+
+> drop domain if exists nosuch[]
+NOTICE 00000: type "nosuch[]" does not exist, skipping
+-- DROP DOMAIN
+
+> select * from keep
+id:int4 | e:user | d:int4 | c:user | r:user | es:user
+1 | a | 1 | (1) | [1,2) | {a,b}
+-- SELECT 1
+
+> create role a375_tn_owner
+-- CREATE ROLE
+
+> create role a375_tn_other
+-- CREATE ROLE
+
+> grant usage, create on schema a375tn to a375_tn_owner, a375_tn_other
+-- GRANT
+
+> set role a375_tn_owner
+-- SET
+
+> create type mine as enum ('m')
+-- CREATE TYPE
+
+> create function mine_int(mine[]) returns int language sql as 'select 1'
+-- CREATE FUNCTION
+
+> set role a375_tn_other
+-- SET
+
+> drop type mine[]
+ERROR 42501: must be owner of type mine
+
+> drop type mine
+ERROR 42501: must be owner of type mine
+
+> drop type keep
+ERROR 42501: must be owner of type keep
+
+> create cast (mine[] as int) with function mine_int(mine[])
+ERROR 42501: must be owner of type mine[] or type integer
+
+> create cast (mine[] as bigint) with inout
+ERROR 42501: must be owner of type mine[] or type bigint
+
+> set role a375_tn_owner
+-- SET
+
+> create cast (mine[] as int) with function mine_int(mine[])
+-- CREATE CAST
+
+> create cast (mine[] as text) without function
+ERROR 42501: must be superuser to create a cast WITHOUT FUNCTION
+
+> create cast (bigint as mine[]) with inout
+-- CREATE CAST
+
+> select '{m}'::mine[]::int
+int4:int4
+1
+-- SELECT 1
+
+> drop type mine[]
+ERROR 2BP01: cannot drop type mine[] because type mine requires it
+HINT: You can drop type mine instead.
+
+> drop cast (mine[] as int)
+-- DROP CAST
+
+> drop cast (bigint as mine[])
+-- DROP CAST
+
+> drop function mine_int(mine[])
+-- DROP FUNCTION
+
+> drop type mine
+-- DROP TYPE
+
+> reset role
+-- RESET
+
+> create schema a375tn2 authorization a375_tn_other
+-- CREATE SCHEMA
+
+> create type a375tn2.theirs as enum ('t')
+-- CREATE TYPE
+
+> create type a375tn2.shell
+-- CREATE TYPE
+
+> set role a375_tn_other
+-- SET
+
+> drop type a375tn2.theirs[]
+ERROR 2BP01: cannot drop type a375tn2.theirs[] because type a375tn2.theirs requires it
+HINT: You can drop type a375tn2.theirs instead.
+
+> drop type a375tn2.shell[]
+ERROR 42704: type "a375tn2.shell[]" does not exist
+
+> drop type a375tn2.shell, a375tn2.theirs
+-- DROP TYPE
+
+> reset role
+-- RESET
+
+> drop schema a375tn, a375tn2 cascade
+NOTICE 00000: drop cascades to 7 other objects
+DETAIL: drop cascades to type en
+DETAIL: drop cascades to type dm
+DETAIL: drop cascades to type co
+DETAIL: drop cascades to type ra
+DETAIL: drop cascades to table keep
+DETAIL: drop cascades to type lone
+DETAIL: drop cascades to view vw
+-- DROP SCHEMA
+
+> drop role a375_tn_owner, a375_tn_other
+-- DROP ROLE
+

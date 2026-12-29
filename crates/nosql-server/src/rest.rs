@@ -111,7 +111,11 @@ type Params = BTreeMap<String, String>;
 
 async fn handle(State(st): State<RestState>, method: Method, uri: Uri, headers: HeaderMap, Query(q): Query<Params>) -> Response {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).map(|h| h.rsplit_once(':').map_or(h, |(a, _)| a).to_string());
-    let Some(spec) = st.dir.route_sni(host.as_deref()).await else { return RestError::not_found().into_response() };
+    let spec = match st.dir.route_sni(host.as_deref()).await {
+        Ok(Some(spec)) => spec,
+        Ok(None) => return RestError::not_found().into_response(),
+        Err(e) => return RestError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    };
     let lease = match st.dir.open(&spec).await {
         Ok(l) => l,
         Err(e) => return RestError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),

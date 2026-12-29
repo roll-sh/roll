@@ -8,6 +8,7 @@
 import { newestVersionFirst } from "./versions";
 import { filterQuery, type CommitFilter } from "./commit-filter";
 import { ApiError, isIndexing, isNotFound, type ChangesetSummary, type CodeApi, type Owner, type OwnerProfile, type Repo, type RunFilter, type Tree } from "./code-api";
+import { authorName } from "./code-names";
 import { topRepos } from "./owner-page";
 import type { ReleasesApi } from "./releases-api";
 import { parseChangeQuery, parseWorkQuery } from "./change-query";
@@ -57,7 +58,7 @@ export async function readOwner(code: CodeApi, name: string): Promise<OwnerPage>
   const shown = topRepos(owner.repos).filter((r) => r.head);
   const logs = await Promise.all(shown.map((r) => code.log(r.full_name, { rev: r.default_branch, limit: 3 }).catch(() => null)));
   const landings = logs
-    .flatMap((log, i) => (log?.items ?? []).map((c) => ({ repo: shown[i].full_name, id: c.id, message: c.message, author: c.author.name, at: c.author.time })))
+    .flatMap((log, i) => (log?.items ?? []).map((c) => ({ repo: shown[i].full_name, id: c.id, message: c.message, author: authorName(c.author), at: c.author.time })))
     .sort((a, b) => b.at - a.at);
   return { owner, landings, profile: await profile, now: nowSeconds() };
 }

@@ -156,6 +156,7 @@ async fn all(texts: &[(&str, &str)]) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_statement_that_computes_ends_with_its_client() {
+    let _alone = ALONE.lock().await;
     let late = all(&COMPUTE).await;
     assert!(late.is_empty(), "{late:#?}");
 }
@@ -235,7 +236,8 @@ async fn who_waits_for_long_calls_or_sends_ahead_isnt_taken_for_gone() {
         let (mut raw, mut seen) = (Vec::new(), 0);
         // Two results of a column's count, its definition, a row and the end.
         while seen < 8 {
-            let n = tokio::time::timeout(Duration::from_secs(20), tokio::io::AsyncReadExt::read_buf(&mut r, &mut raw)).await.expect("an answer in time").unwrap();
+            // (Its calls alone take a debug build 12 to 15 s on a slow machine.)
+            let n = tokio::time::timeout(Duration::from_secs(60), tokio::io::AsyncReadExt::read_buf(&mut r, &mut raw)).await.expect("an answer in time").unwrap();
             assert!(n > 0, "it was taken for gone after {seen} packets");
             let (mut at, mut all) = (0, 0);
             while raw.len() >= at + 4 && raw.len() >= at + 4 + u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], 0]) as usize {

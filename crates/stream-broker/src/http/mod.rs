@@ -95,7 +95,10 @@ async fn produce_here(b: &Arc<Broker>, stream: &Arc<Stream>, topic: &Arc<Topic>,
 
 /// `POST /internal/streams/{s}/topics/{t}/record`: [`produce_one`] from another node (signed).
 async fn internal_record(State(api): S, Path((s, t)): Path<(String, String)>, Json(one): Json<OneRecord>) -> Response {
-    let Some(stream) = api.b.find_stream(&s) else { return ApiError::not_found(format!("stream {s} not found")).into_response() };
+    let stream = match stream_of(&api, &s) {
+        Ok(stream) => stream,
+        Err(e) => return e.into_response(),
+    };
     let Some(topic) = stream.topic(&t) else { return ApiError::not_found(format!("topic {t} not found")).into_response() };
     match produce_here(&api.b, &stream, &topic, one).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -248,7 +251,15 @@ impl IntoResponse for ApiError {
         if self.status == StatusCode::UNAUTHORIZED {
             resp.headers_mut().insert(header::WWW_AUTHENTICATE, header::HeaderValue::from_static("Basic realm=\"roll\""));
         }
+        ask_later(&mut resp);
         resp
+    }
+}
+
+/// A 503 says when to ask again.
+fn ask_later(resp: &mut Response) {
+    if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+        resp.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
     }
 }
 
@@ -317,7 +328,7 @@ pub fn data_stream(api: &Api, headers: &Caller, key: &str) -> ApiResult<Arc<Stre
 /// [`data_stream`], and the key it was opened with.
 fn data_stream_as(api: &Api, headers: &Caller, key: &str) -> ApiResult<(Arc<Stream>, Option<String>)> {
     let cred = principal(api, headers)?;
-    let stream = api.b.find_stream(key).ok_or_else(|| ApiError::not_found(format!("stream {key} not found")))?;
+    let stream = stream_of(api, key)?;
     match &cred {
         Some(c) if c.stream_id == stream.id => {}
         Some(_) => return Err(ApiError::new(StatusCode::FORBIDDEN, "forbidden", "this API key belongs to another stream")),
@@ -337,7 +348,7 @@ async fn body(req: Request) -> ApiResult<bytes::Bytes> {
 }
 
 fn stream_of(api: &Api, key: &str) -> ApiResult<Arc<Stream>> {
-    api.b.find_stream(key).ok_or_else(|| ApiError::not_found(format!("stream {key} not found")))
+    api.b.look_up_stream(key).map_err(KafkaError::stored)?.ok_or_else(|| ApiError::not_found(format!("stream {key} not found")))
 }
 
 fn topic_of(stream: &Stream, name: &str) -> ApiResult<Arc<Topic>> {
@@ -528,7 +539,7 @@ async fn get_stream(State(api): S, Path(key): Path<String>) -> ApiResult<Json<Va
     let s = stream_of(&api, &key)?;
     let mut v = stream_view(&api, &s);
     v["topic_list"] = Value::Array(s.topics().iter().map(|t| topic_summary(t)).collect());
-    v["keys"] = Value::Array(api.b.store.credentials(&s.id).map_err(KafkaError::internal)?.iter().map(key_view).collect());
+    v["keys"] = Value::Array(api.b.store.credentials(&s.id).map_err(KafkaError::stored)?.iter().map(key_view).collect());
     lineage(&api, &s, &mut v)?;
     Ok(Json(v))
 }
@@ -537,11 +548,11 @@ async fn get_stream(State(api): S, Path(key): Path<String>) -> ApiResult<Json<Va
 /// split into its own and what it shares with a parent or branches (`storage`).
 fn lineage(api: &Api, s: &Stream, v: &mut Value) -> ApiResult<()> {
     let b = &api.b.store;
-    v["branch_of"] = match b.branch_of(&s.id).map_err(KafkaError::internal)? {
+    v["branch_of"] = match b.branch_of(&s.id).map_err(KafkaError::stored)? {
         Some((parent, at)) => json!({ "stream": parent, "created_at": at }),
         None => Value::Null,
     };
-    v["storage"] = json!(b.remote_bytes_of(&s.id).map_err(KafkaError::internal)?);
+    v["storage"] = json!(b.remote_bytes_of(&s.id).map_err(KafkaError::stored)?);
     Ok(())
 }
 
@@ -590,7 +601,7 @@ async fn delete_stream(State(api): S, Path(key): Path<String>) -> ApiResult<Stat
 
 async fn list_keys(State(api): S, Path(key): Path<String>) -> ApiResult<Json<Value>> {
     let s = stream_of(&api, &key)?;
-    let keys = api.b.store.credentials(&s.id).map_err(KafkaError::internal)?;
+    let keys = api.b.store.credentials(&s.id).map_err(KafkaError::stored)?;
     Ok(Json(Value::Array(keys.iter().map(key_view).collect())))
 }
 
@@ -699,7 +710,7 @@ async fn delete_topic(State(api): S, Path((key, name)): Path<(String, String)>) 
 
 /// Per-partition committed offsets and lag of a group.
 fn group_lag(b: &Broker, s: &Stream, group: &str) -> ApiResult<(Vec<Value>, i64)> {
-    let rows = b.store.offsets(&s.id, group).map_err(KafkaError::internal)?;
+    let rows = b.store.offsets(&s.id, group).map_err(KafkaError::stored)?;
     let mut total = 0;
     let mut out = vec![];
     for r in rows {
@@ -726,14 +737,14 @@ async fn list_groups(State(api): S, Path(key): Path<String>) -> ApiResult<Json<V
     for (id, protocol_type, state) in api.b.groups.list(&api.b, &s.id) {
         let (_, lag) = group_lag(&api.b, &s, &id)?;
         let members = api.b.groups.describe(&api.b, &s.id, &id).map(|g| g.members.len()).unwrap_or(0);
-        let http = api.leases.consumers(&s.id, &id);
+        let http = api.leases.consumers(&s, &id);
         out.push(json!({ "group_id": id, "protocol_type": protocol_type, "state": state, "members": members, "http_consumers": http.len(), "lag": lag }));
         seen.insert(id);
     }
-    for id in api.leases.groups(&s.id) {
+    for id in api.leases.groups(&s) {
         if !seen.contains(&id) {
             let (_, lag) = group_lag(&api.b, &s, &id)?;
-            let http = api.leases.consumers(&s.id, &id);
+            let http = api.leases.consumers(&s, &id);
             out.push(json!({ "group_id": id, "protocol_type": "http", "state": "Stable", "members": 0, "http_consumers": http.len(), "lag": lag }));
         }
     }
@@ -743,7 +754,7 @@ async fn list_groups(State(api): S, Path(key): Path<String>) -> ApiResult<Json<V
 async fn get_group(State(api): S, Path((key, group)): Path<(String, String)>) -> ApiResult<Json<Value>> {
     let s = stream_of(&api, &key)?;
     let info = api.b.groups.describe(&api.b, &s.id, &group);
-    let http = api.leases.consumers(&s.id, &group);
+    let http = api.leases.consumers(&s, &group);
     if info.is_none() && http.is_empty() {
         return Err(ApiError::not_found(format!("group {group} not found")));
     }
@@ -759,7 +770,7 @@ async fn get_group(State(api): S, Path((key, group)): Path<(String, String)>) ->
 
 async fn delete_group(State(api): S, Path((key, group)): Path<(String, String)>) -> ApiResult<StatusCode> {
     let s = stream_of(&api, &key)?;
-    if api.leases.is_active(&s.id, &group) {
+    if api.leases.is_active(&s, &group) {
         return Err(ApiError::conflict("the group has active HTTP consumers"));
     }
     api.b.groups.delete(&api.b, &s.id, &group).map_err(KafkaError::code)?;
@@ -780,7 +791,8 @@ struct ResetGroup {
 /// must be inactive.
 async fn reset_group(State(api): S, Path((key, group)): Path<(String, String)>, Json(req): Json<ResetGroup>) -> ApiResult<Json<Value>> {
     let s = stream_of(&api, &key)?;
-    if api.b.groups.is_active(&s.id, &group) || api.leases.is_active(&s.id, &group) {
+    let tenure = s.tenure.generation();
+    if api.b.groups.is_active(&s.id, &group) || api.leases.is_active(&s, &group) {
         return Err(ApiError::conflict("stop the group's consumers before resetting offsets"));
     }
     let t = topic_of(&s, &req.topic)?;
@@ -807,7 +819,7 @@ async fn reset_group(State(api): S, Path((key, group)): Path<(String, String)>, 
         };
         rows.push(crate::store::OffsetRow { topic: t.name.clone(), partition: p.index, offset, leader_epoch: -1, metadata: None, committed_at: now() });
     }
-    api.b.store.commit_offsets(&s.id, &group, &rows).map_err(KafkaError::internal)?;
+    api.b.store.commit_offsets(&s.id, tenure, &group, &rows).map_err(KafkaError::stored)?;
     api.leases.drop_group(&s.id, &group);
     let (offsets, lag) = group_lag(&api.b, &s, &group)?;
     Ok(Json(json!({ "group_id": group, "offsets": offsets, "lag": lag })))
@@ -825,9 +837,9 @@ async fn usage(State(api): S, Path(key): Path<String>, Query(q): Query<UsageQuer
     api.b.flush_usage();
     let hours = q.hours.unwrap_or(24 * 7).clamp(1, 24 * 90);
     let since = now() - hours * 3600;
-    let rows = api.b.store.usage_since(&s.id, since).map_err(KafkaError::internal)?;
-    let storage = api.b.store.storage_since(&s.id, since).map_err(KafkaError::internal)?;
-    let remote = api.b.store.remote_bytes_of(&s.id).map_err(KafkaError::internal)?;
+    let rows = api.b.store.usage_since(&s.id, since).map_err(KafkaError::stored)?;
+    let storage = api.b.store.storage_since(&s.id, since).map_err(KafkaError::stored)?;
+    let remote = api.b.store.remote_bytes_of(&s.id).map_err(KafkaError::stored)?;
     Ok(Json(json!({
         "stream": s.id,
         "hours": hours,

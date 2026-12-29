@@ -70,7 +70,9 @@ keyless records, aborted transactional data and, after `delete.retention.ms`, to
 uploaded chunks, writes the survivors to new objects (`.c<generation>.kb`, never reusing a key) and
 swaps them into the catalog atomically. Offsets don't change. The triggers are
 `min.cleanable.dirty.ratio`, `min.compaction.lag.ms` and `max.compaction.lag.ms`. Old objects are
-deleted after a grace period, so in-flight reads still find them.
+deleted after a grace period, so in-flight reads still find them. If a pass drops the last records
+of what it compacts, an empty batch has their offsets (as in Kafka), so the chunks end where they
+did.
 
 **Branches** (`branch.rs`, `POST /v1/streams/{s}/branches {name}`, `roll stream branch`). A branch
 is a new stream, with its own id and its first key (the secret is in the answer, once), that has
@@ -123,7 +125,9 @@ default lets a client that has signed in go on.
   same partition a Kafka client would pick.
 - Read with stateless cursors, with long polling, or as Server-Sent Events.
 - Server-managed groups lease partitions to consumers and commit for them. These are the same
-  committed offsets that Kafka groups see.
+  committed offsets that Kafka groups see. The leases are in the memory of the stream's owner and end
+  with its tenure: after a move consumers go on from what's committed.
+- A request that a move cuts off answers 503 with `Retry-After`.
 - Confluent REST v3 and the control plane (streams, keys, topics, configs, usage) are under the same
   router.
 
@@ -164,8 +168,9 @@ watermark moves only when what's below it is in object storage. Every
 object with what all of the stream's partitions appended since the last one (records not decoded:
 the batches as written, framed by partition), `streams/<stream>/wal/<generation>-<seq>.wal`,
 records it in the catalog, and only then moves the high watermarks. Chunks are uploaded as on one
-node (8 MB / 10 s) and also move the watermark; a log object is deleted once chunks cover it, a
-minute has passed and no open transaction needs it.
+node (8 MB / 10 s), and hold what the write-ahead log has by then; a log object is deleted, oldest
+first, once chunks cover it (or its records are before their log's start), a minute has passed and
+no open transaction needs it. Later appends that aren't in chunks yet don't keep it.
 
 | `acks` | answered | survives losing the owner |
 | --- | --- | --- |
@@ -190,17 +195,19 @@ hands its lease on.
 
 **Takeover** (after a crash, or a handoff): the new owner claims the stream, drops whatever it has
 of it locally (a stale cache), reads the stream's topics and the chunk index, replays the
-write-ahead log after what the chunks hold (this also rebuilds idempotent-producer and open
-transaction state, so a producer's retry of a batch whose acknowledgement the move cut off is
-recognised as a duplicate), loads the transaction coordinator's state, and serves; transactions
+write-ahead log from the first object the last owner had to keep (judged by the catalog alone; the
+minute counts back from the newest object), reading up to 32 objects or 64 MB at a time, and appends
+what's after the chunks (this also rebuilds idempotent-producer and open transaction state, so a
+producer's retry of a batch whose acknowledgement the move cut off is recognised as a duplicate), loads the transaction coordinator's state, and serves; transactions
 the last owner left mid-commit get their markers right after. Offsets committed in an open
 transaction are in the catalog (`txn_offsets`) from the moment they're acknowledged, and become the
 group's in the write that completes it, so a transaction ends the same wherever it ends. Taking over costs a few catalog
-reads and a GET per log object, whatever the size of the stream.
+reads and a GET per log object it has to read, whatever the size of the stream.
 
 **Handoff** (a drain, rebalancing): the stream's connections close at random moments over up to a
 second (so its clients don't all reconnect at once) while the owner keeps serving; requests in
-flight finish; the owner writes the last write-ahead log object and uploads its partitions; only
+flight finish (within 2 s, except produce: what waits for a group's other members or a long poll doesn't
+hold up the move); the owner writes the last write-ahead log object and uploads its partitions; only
 then is the lease released. A client sees its connection close and reconnects to the same
 hostname, which reaches the new owner (librdkafka and the Java client do this on their own; an
 idempotent producer neither loses nor duplicates anything). If the stream is lost rather than
@@ -209,7 +216,21 @@ acknowledgement gets `NOT_LEADER_OR_FOLLOWER`, a fetch parked on the partition g
 `NOT_LEADER_OR_FOLLOWER`, and a group request waiting for a rebalance or committing offsets gets
 `NOT_COORDINATOR`, as Kafka answers when leadership moves; clients refresh their metadata and retry
 on the new owner. Group membership isn't carried over: consumers rejoin, from their committed
-offsets.
+offsets. Those expire 7 days after the group was last in use (`offsets.retention.minutes`), which its
+owner records at least every 6 hours, so a move doesn't shorten it.
+
+**When a takeover fails** it's tried again, at least every 5 s. Until it succeeds none of the stream's
+topics is served: Kafka connections close, and HTTP answers 503. The log says why (`taking the stream over
+failed`):
+
+- `topic … (<id>), partition P: no chunk is left and the write-ahead log begins at offset N`: nothing before
+  N is recorded any more. If that's as it should be (compaction or retention removed it; what's still there
+  is under `streams/<stream>/<id without dashes>/P/`), let the partition begin there, and the next try serves
+  everything from N on. Only the operator may do that, straight in the catalog, and it's for good: readers
+  never see anything before N again.
+  `INSERT INTO streams.partitions (topic_id, partition, log_start) VALUES ('<id>', P, N) ON CONFLICT (topic_id, partition) DO UPDATE SET log_start = excluded.log_start`
+- `… offsets A to B are neither in chunks nor in the write-ahead log`: these are missing. Look for them first;
+  the same statement would also hide the records before A.
 
 **Per-partition ownership** (a later step) would need: a lease per partition (and per coordinator)
 instead of per stream; metadata naming a different (virtual) broker per partition, which means a
@@ -389,7 +410,9 @@ These are planned work, not design limits:
   catalog. The fleet has neither limit.
 - **Producer state across a close.** Idempotent-producer state is rebuilt from local segments when a
   partition opens (on the fleet, also from the write-ahead log on a takeover). So a retry of a batch
-  sent before the partition closed (after 10 idle minutes) isn't recognised as a duplicate. Open
+  sent before the partition closed (after 10 idle minutes), or over a minute before a stream's last
+  append when it moves to another node, isn't recognised as a duplicate. A producer nothing is known of goes on
+  with whatever sequence number comes next. Open
   transactions keep their segments local (and their write-ahead log objects), so their state is
   always rebuilt. Snapshotting producer state to object storage would close this gap.
 - **Orphaned objects.** An owner fenced in the middle of an upload leaves a chunk object nothing

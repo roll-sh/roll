@@ -1,6 +1,7 @@
 //! What databases did, by day: counted in memory while they're used, written once a minute, and
 //! only for those that were.
 
+use crate::batch::PART;
 use crate::{Catalog, DAY_MS, PRICES, Prices, Result};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -10,8 +11,9 @@ use std::time::Duration;
 
 const FLUSH_EVERY: Duration = Duration::from_secs(60);
 
-/// What a database did since it was last counted.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What a database did since it was last counted. What its clients did stays its own when a restore gives it other data: how
+/// large data is goes with the data.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Used {
     pub queries: i64,
     pub rows_read: i64,
@@ -23,7 +25,16 @@ pub struct Used {
     /// for one that failed, was stopped, or whose client left. No waiting is in it (for a lock, storage, the client, a turn), and
     /// nothing that roll does by itself: opening and closing, merges, uploads.
     pub work_us: i64,
-    /// Its data now, when it's known.
+    /// Data that was closed: each tenant's as it was last.
+    pub closed: Vec<Closed>,
+}
+
+/// How large a tenant's data is. It counts for the database that has that data when it's written, whichever that is then: after
+/// a restore it's the one in the trash, which is on a bill until it's purged. Where none has it any more it counts for nobody.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Closed {
+    /// [`Database::tenant`](crate::Database::tenant).
+    pub tenant: String,
     pub size_bytes: Option<i64>,
     /// What it stores that no other database shares (its history too), when it's known.
     pub stored_bytes: Option<i64>,
@@ -50,15 +61,27 @@ impl Used {
         ] {
             *mine = mine.saturating_add(more).clamp(0, MOST);
         }
-        self.size_bytes = o.size_bytes.or(self.size_bytes);
-        self.stored_bytes = o.stored_bytes.or(self.stored_bytes);
+        for c in o.closed {
+            match self.closed.iter_mut().find(|m| m.tenant == c.tenant) {
+                Some(mine) => (mine.size_bytes, mine.stored_bytes) = (c.size_bytes.or(mine.size_bytes), c.stored_bytes.or(mine.stored_bytes)),
+                None => self.closed.push(c),
+            }
+        }
     }
 }
 
 #[derive(Default)]
 struct Pending {
     used: HashMap<String, Used>,
+    /// Nobody knows whether this was written: it's done again as it is, before anything else.
+    unsure: Option<Part>,
     timer: bool,
+}
+
+/// What is written in one transaction, and which one it is of this process's.
+struct Part {
+    nth: i64,
+    used: Vec<(String, Used)>,
 }
 
 /// Told which databases did something since the last time.
@@ -70,6 +93,10 @@ pub struct Usage {
     pending: Mutex<Pending>,
     written: std::sync::OnceLock<OnWritten>,
     every: Duration,
+    /// This process, in the catalog.
+    me: String,
+    /// Whoever writes holds it: one at a time, so that each part's number is larger than the last one's, which is in it.
+    writing: Arc<tokio::sync::Mutex<i64>>,
 }
 
 impl Usage {
@@ -78,7 +105,7 @@ impl Usage {
     }
 
     fn writing(catalog: Catalog, every: Duration) -> Arc<Self> {
-        Arc::new(Self { catalog, pending: Mutex::default(), written: Default::default(), every })
+        Arc::new(Self { catalog, pending: Mutex::default(), written: Default::default(), every, me: crate::random_name(16), writing: Default::default() })
     }
 
     /// Tell `f` which databases did something, after each time that is written, and of none when none did. Set once.
@@ -109,7 +136,7 @@ impl Usage {
                     let none = me.pending() == 0;
                     me.flush().await;
                     let mut p = me.pending.lock();
-                    if none && p.used.is_empty() {
+                    if none && p.used.is_empty() && p.unsure.is_none() {
                         *p = Pending::default();
                         return;
                     }
@@ -120,34 +147,27 @@ impl Usage {
 
     /// Write what was counted. What can't be written is kept for the next time.
     pub async fn flush(self: &Arc<Self>) {
+        let mut last = self.writing.clone().lock_owned().await;
         // (Taken, not drained: that would keep room for as many as there ever were.)
-        let used: Vec<(String, Used)> = std::mem::take(&mut self.pending.lock().used).into_iter().collect();
-        if used.is_empty() {
+        let (unsure, used) = {
+            let mut p = self.pending.lock();
+            (p.unsure.take(), std::mem::take(&mut p.used))
+        };
+        if unsure.is_none() && used.is_empty() {
             if let Some(f) = self.written.get() {
                 f(&[]);
             }
             return;
         }
         let me = self.clone();
+        // (It has the lock with it: should nobody wait for it any more, it's written all the same.)
         let written = tokio::task::spawn_blocking(move || {
-            let ids: Vec<String> = used.iter().map(|u| u.0.clone()).collect();
-            for part in used.chunks(500) {
-                if me.catalog.record(part).is_err() {
-                    // Each by itself: what is wrong with one is no reason to lose count of the others.
-                    let left: Vec<_> = part.iter().filter_map(|one| Some((one, me.catalog.record(std::slice::from_ref(one)).err()?))).collect();
-                    let Some((_, e)) = left.first() else { continue };
-                    tracing::warn!(error = %e, databases = left.len(), "counting what databases did failed; trying again in a minute");
-                    let mut p = me.pending.lock();
-                    for ((id, u), _) in left {
-                        // Counted since: the sizes there are newer.
-                        let mut u = *u;
-                        if let Some(newer) = p.used.get(id) {
-                            u.add(*newer);
-                        }
-                        p.used.insert(id.clone(), u);
-                    }
-                }
-            }
+            let mut used: Vec<_> = used.into_iter().collect();
+            used.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            let mut ids: Vec<_> = unsure.iter().flat_map(|p| &p.used).chain(&used).map(|u| u.0.clone()).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            me.write(&mut last, unsure, &used);
             if let Some(f) = me.written.get() {
                 f(&ids);
             }
@@ -157,9 +177,46 @@ impl Usage {
         }
     }
 
+    /// Each part is written whole or not at all. One that fails is no reason to lose count of the others.
+    fn write(&self, last: &mut i64, unsure: Option<Part>, used: &[(String, Used)]) {
+        let failed = |n: usize, e: &code_sql::Error| tracing::warn!(error = %e, databases = n, "counting what databases did failed; trying again in a minute");
+        // Another error than before doesn't tell what became of it either. And once a later one is written it can't be done again.
+        let done = self.catalog.wrote().and_then(|()| unsure.as_ref().map_or(Ok(()), |p| self.catalog.record(&self.me, p.nth, &p.used)));
+        if let Err(e) = done {
+            failed(used.len() + unsure.as_ref().map_or(0, |p| p.used.len()), &e);
+            self.pending.lock().unsure = unsure;
+            return self.keep(used);
+        }
+        let mut parts = used.chunks(PART);
+        while let Some(part) = parts.next() {
+            *last = code_sql::now_ms().max(*last + 1);
+            let Err(e) = self.catalog.record(&self.me, *last, part) else { continue };
+            failed(part.len(), &e);
+            if matches!(e, code_sql::Error::CommitUnknown(_)) {
+                self.pending.lock().unsure = Some(Part { nth: *last, used: part.to_vec() });
+                return parts.for_each(|p| self.keep(p));
+            }
+            self.keep(part);
+        }
+    }
+
+    /// It wasn't written: it counts with what comes.
+    fn keep(&self, used: &[(String, Used)]) {
+        let mut p = self.pending.lock();
+        for (id, u) in used {
+            // Counted since: the sizes there are newer.
+            let mut u = u.clone();
+            if let Some(newer) = p.used.remove(id) {
+                u.add(newer);
+            }
+            p.used.insert(id.clone(), u);
+        }
+    }
+
     /// Databases counted and not written yet (tests: none while idle).
     pub fn pending(&self) -> usize {
-        self.pending.lock().used.len()
+        let p = self.pending.lock();
+        p.used.len() + p.unsure.as_ref().map_or(0, |u| u.used.len())
     }
 }
 
@@ -293,6 +350,77 @@ mod tests {
             assert_eq!(std::mem::take(&mut *told.lock()), [1, 0]);
             assert!(!usage.pending.lock().timer, "its timer runs on an idle node");
         }
+    }
+
+    fn many(db: code_sql::Db, n: usize) -> (Arc<Usage>, Vec<String>) {
+        let c = Catalog::open(db, crate::Product { name: "sqlite", id_prefix: "sq-" }).unwrap();
+        let ids: Vec<String> = (0..n).map(|i| format!("sq-{i}")).collect();
+        let sql = "INSERT INTO databases (id, name, region, tenant, history_days, protected, size_bytes, created_ms) VALUES (?1, ?1, '', ?1, 7, 0, 0, 1) ON CONFLICT (id) DO NOTHING";
+        c.sql().write(|c| c.execute_many(sql, ids.iter().map(|id| [id]))).unwrap();
+        (Usage::new(c), ids)
+    }
+
+    fn sum(u: &Usage, of: &str) -> i64 {
+        u.catalog.sql().query_row(&format!("SELECT CAST({of} AS BIGINT)"), (), |r| r.get(0)).unwrap()
+    }
+
+    /// One part fails in its last statement: nothing of it was done, all of the others was, and it counts the next time. One of
+    /// which nobody knows whether it was written counts once whether it was or not, also when it fails once more in between.
+    #[tokio::test]
+    async fn what_fails_halfway_counts_once() {
+        const COMMITS: &str = "(SELECT SUM(commits) FROM usage_days)";
+        let dir = tempfile::tempdir().unwrap();
+        let (usage, ids) = many(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("c.db")), "usage_parts").unwrap(), 2 * PART + 9);
+        let ddl = |sql: &str| usage.catalog.sql().write(|c| c.execute_batch(sql)).unwrap();
+        let (fails, works) = ("CREATE UNIQUE INDEX one_has_77 ON usage_days (queries) WHERE queries = 77", "DROP INDEX one_has_77");
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        ddl(fails);
+        for (i, id) in sorted.iter().enumerate() {
+            usage.add(id, Used { queries: if [PART, PART + 1].contains(&i) { 77 } else { 1 }, commits: 2, ..Default::default() });
+        }
+        usage.flush().await;
+        assert_eq!((usage.pending(), sum(&usage, COMMITS), sum(&usage, "(SELECT COUNT(*) FROM databases WHERE last_used_ms IS NULL)")), (PART, 2 * (PART as i64 + 9), PART as i64));
+        ddl(works);
+        usage.flush().await;
+        let all = 2 * ids.len() as i64;
+        assert_eq!((usage.pending(), sum(&usage, COMMITS)), (0, all));
+
+        ddl("DELETE FROM usage_days");
+        let part = |nth| Part { nth, used: sorted[..2].iter().map(|id| (id.clone(), Used { queries: 77, commits: 5, ..Default::default() })).collect() };
+        let nth = code_sql::now_ms();
+        usage.catalog.record(&usage.me, nth, &part(nth).used).unwrap();
+        usage.pending.lock().unsure = Some(part(nth));
+        usage.flush().await;
+        assert_eq!((usage.pending(), sum(&usage, COMMITS)), (0, 10), "it was written");
+        ddl("DELETE FROM usage_days");
+        ddl(fails);
+        usage.pending.lock().unsure = Some(part(nth + 1));
+        usage.add(&ids[5], Used { commits: 1, ..Default::default() });
+        usage.flush().await;
+        assert!(usage.pending.lock().unsure.is_some() && usage.pending() == 3);
+        ddl(works);
+        usage.flush().await;
+        assert_eq!((usage.pending(), sum(&usage, COMMITS)), (0, 11), "it wasn't");
+    }
+
+    /// Databases that move while they're used: both nodes count them, each in its own order.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_nodes_count_the_same_databases_at_once() {
+        const ROUNDS: usize = 12;
+        let dir = tempfile::tempdir().unwrap();
+        let node = || many(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("c.db")), "usage_nodes").unwrap(), PART + 88);
+        let ((a, ids), (b, _)) = (node(), node());
+        let counts = async |u: &Arc<Usage>| {
+            for _ in 0..ROUNDS {
+                ids.iter().for_each(|id| u.add(id, Used { commits: 1, rows_read: 3, ..Default::default() }));
+                u.flush().await;
+            }
+            assert_eq!(u.pending(), 0);
+        };
+        tokio::join!(counts(&a), counts(&b));
+        let each = 2 * ROUNDS as i64;
+        assert_eq!(sum(&a, &format!("(SELECT COUNT(*) FROM usage_days WHERE commits = {each} AND rows_read = 3 * {each})")), ids.len() as i64);
     }
 
     #[test]

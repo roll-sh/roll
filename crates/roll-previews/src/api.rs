@@ -255,6 +255,7 @@ impl IntoResponse for Error {
             Error::Forbidden(_) | Error::ApprovalRequired(_) => StatusCode::FORBIDDEN,
             Error::TooMany(_) => StatusCode::TOO_MANY_REQUESTS,
             Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Error::Db(e) if e.is_unavailable() => StatusCode::SERVICE_UNAVAILABLE,
             Error::Db(_) | Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let mut answer = json!({ "error": self.to_string() });
@@ -1834,7 +1835,8 @@ fn mark_guests(v: &mut Value) {
 }
 
 fn mark_outside(e: &crate::Engine, id: &str, v: &mut Value, key: Option<&str>) {
-    if !e.store.row(id).is_ok_and(|r| !r.trusted) {
+    // (One whose row can't be read is marked too.)
+    if e.store.row(id).is_ok_and(|r| r.trusted) {
         return;
     }
     match key {
@@ -2339,7 +2341,7 @@ async fn activity(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<V
     .await?;
     // A fork's activity quotes its code: the hosts it tried to reach, a failed build's first line
     // (MCP's lockdown).
-    if e2.store.row(&id2).is_ok_and(|r| !r.trusted) {
+    if !e2.store.row(&id2).is_ok_and(|r| r.trusted) {
         for a in v.as_array_mut().into_iter().flatten() {
             a["outside"] = json!(true);
         }

@@ -8,6 +8,7 @@ pub mod aggregate;
 mod dedup;
 pub mod eval;
 mod join;
+mod near;
 pub(crate) mod scan;
 mod sort;
 pub mod spill;
@@ -106,12 +107,18 @@ impl<'a> Cx<'a> {
         self.killer.check()?;
         if self.since.elapsed() >= SLICE {
             tokio::task::yield_now().await;
-            let place = self.killer.place();
-            if place.is_long() {
-                place.take_turn(&self.turns, self.budget.work.turns(), self.killer).await?;
-            }
             self.since = Instant::now();
             self.env.work.rested();
+        }
+        Ok(())
+    }
+
+    /// Before functions are computed: a statement with long calls has a turn for them. (Whatever it waited for since the last ones, it
+    /// has none since then.)
+    pub async fn turn(&mut self) -> Result<()> {
+        let place = self.killer.place();
+        if place.is_long() {
+            place.take_turn(&self.turns, self.budget.work.turns(), self.killer).await?;
         }
         Ok(())
     }
@@ -246,6 +253,7 @@ impl Block {
         }
         let mut done = Vec::new();
         loop {
+            cx.turn().await?;
             // What is evaluated again warns again.
             let warned = (cx.env.warnings.kept.len(), cx.env.warnings.count);
             let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, done: &mut done, met: 0, shows: false };
@@ -613,7 +621,11 @@ impl Cursor {
                 Ok(Some(self.placed(first, &rows)))
             }
             (State::Sorted(rows), Op::Sort { by, .. }) => rows.batch(by).await,
-            (State::Groups(g), Op::Aggregate { aggregates, .. }) => g.batch(aggregates, cx.env).await,
+            (State::Groups(g), Op::Aggregate { aggregates, .. }) => {
+                // (A large GROUP_CONCAT or JSON_ARRAYAGG is made at its group's end.)
+                cx.turn().await?;
+                g.batch(aggregates, cx.env).await
+            }
             (State::Scan(s), _) => {
                 s.enough = usize::try_from(self.enough).unwrap_or(usize::MAX);
                 s.next(cx, block).await
@@ -740,7 +752,7 @@ async fn answer(cx: &mut Cx<'_>, q: &Query, shown: bool, want: Want) -> Result<A
                 continue;
             }
             let mut key = Vec::new();
-            match by.0.by == As::Decimal && !shown {
+            match by.0.by == As::Decimal {
                 true => exact_part(&r[0], &mut key),
                 false => key_part(&r[0], &ty, &by, cx.env, &mut key)?,
             }

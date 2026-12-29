@@ -37,6 +37,7 @@ import {
   WINDOW_ARG,
   type AgentsTarget,
   type DeepLink,
+  type DesktopDesk,
   type DesktopNotice,
   type DesktopStatus,
   type DesktopWindow,
@@ -51,7 +52,7 @@ import { isOfflinePage, isUnreachable, offlinePage } from "./offline.ts";
 import { decideNavigation, decideTrip, httpOrigin, isInApp, permissionAllowed, type Origins } from "./policy.ts";
 import { loadSettings } from "./settings.ts";
 import { DEFAULT_SIZE, fitBounds, MIN_SIZE, readState, writeState } from "./state.ts";
-import { Announcer, noticeFor, parseDaemonLine, parseNotice, parseStatus, trayModel, type LinkState, type LoginState, type TrayModel } from "./status.ts";
+import { Announcer, noticeFor, parseDaemonLine, parseDesks, parseNotice, parseStatus, trayModel, type LinkState, type LoginState, type TrayModel } from "./status.ts";
 import { FileLog, Supervisor, type DaemonState, type Log } from "./supervisor.ts";
 import { startUpdater } from "./updater.ts";
 import { agentsUrl, delivery, parseAgentsTarget, routeLink, targetLink } from "./windows.ts";
@@ -570,6 +571,12 @@ async function main(): Promise<void> {
     const n = parseNotice(raw);
     if (n) notify(n);
   });
+  let desks: DesktopDesk[] = [];
+  ipcMain.on(ipc.setDesks, (e, raw: unknown) => {
+    if (fromApp(e) !== "main") return;
+    desks = parseDesks(raw);
+    refresh();
+  });
   ipcMain.on(ipc.openAgents, (e, raw: unknown) => {
     if (!fromApp(e)) return;
     const target = parseAgentsTarget(raw);
@@ -606,6 +613,14 @@ async function main(): Promise<void> {
     openAgents: () => openAgents({ kind: "canvas" }),
     back: () => BrowserWindow.getFocusedWindow()?.webContents.navigationHistory.goBack(),
     forward: () => BrowserWindow.getFocusedWindow()?.webContents.navigationHistory.goForward(),
+    desk: (pick) => {
+      const w = ensureMain();
+      reveal(w);
+      w.webContents.send(ipc.deskPick, pick);
+      // A menu's tick follows the pick, not the page: put back what's so.
+      last = "";
+      refresh();
+    },
     pause: () => {
       state.paused = true;
       saveState();
@@ -646,10 +661,10 @@ async function main(): Promise<void> {
   let last = "";
   function refresh(): void {
     const m = model();
-    const key = JSON.stringify(m);
+    const key = JSON.stringify([m, desks]);
     if (key === last) return;
     last = key;
-    Menu.setApplicationMenu(Menu.buildFromTemplate(appMenu(process.platform, m, actions)));
+    Menu.setApplicationMenu(Menu.buildFromTemplate(appMenu(process.platform, m, actions, desks)));
     if (tray) {
       tray.setContextMenu(Menu.buildFromTemplate(trayMenu(m, actions)));
       tray.setToolTip(m.tooltip);

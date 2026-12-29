@@ -824,6 +824,7 @@ struct CommitBody {
 
 async fn commit(State(api): S, Path((s, g)): Path<(String, String)>, headers: Caller, req: Request) -> ApiResult<Json<Value>> {
     let stream = data_stream(&api, &headers, &s)?;
+    let tenure = stream.tenure.generation();
     let body: CommitBody = serde_json::from_slice(&super::body(req).await?).map_err(|e| ApiError::bad(e.to_string()))?;
     if api.b.groups.is_active(&stream.id, &g) {
         return Err(ApiError::conflict(format!("group {g} has Kafka members; commit through the Kafka protocol")));
@@ -836,17 +837,18 @@ async fn commit(State(api): S, Path((s, g)): Path<(String, String)>, headers: Ca
         }
         rows.push(crate::store::OffsetRow { topic: o.topic, partition: o.partition, offset: o.offset, leader_epoch: -1, metadata: o.metadata, committed_at: crate::ids::now() });
     }
-    api.b.store.commit_offsets(&stream.id, &g, &rows).map_err(KafkaError::internal)?;
-    api.leases.committed(&stream.id, &g, body.consumer.as_deref(), &rows);
+    api.b.store.commit_offsets(&stream.id, tenure, &g, &rows).map_err(KafkaError::stored)?;
+    api.leases.committed(&stream, &g, body.consumer.as_deref(), &rows);
     Ok(Json(json!({ "group": g, "committed": rows.len() })))
 }
 
 /// Leave a group: commit what was delivered (in `auto` mode) and free the partitions now.
 async fn leave(State(api): S, Path((s, g, c)): Path<(String, String, String)>, headers: Caller) -> ApiResult<StatusCode> {
     let stream = data_stream(&api, &headers, &s)?;
-    let rows = api.leases.leave(&stream.id, &g, &c);
+    let tenure = stream.tenure.generation();
+    let rows = api.leases.leave(&stream, &g, &c);
     if !rows.is_empty() {
-        api.b.store.commit_offsets(&stream.id, &g, &rows).map_err(KafkaError::internal)?;
+        api.b.store.commit_offsets(&stream.id, tenure, &g, &rows).map_err(KafkaError::stored)?;
     }
     Ok(StatusCode::NO_CONTENT)
 }

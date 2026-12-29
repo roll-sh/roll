@@ -1,21 +1,27 @@
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import type { AgentsData } from "@/lib/agents-store";
 import type { Thread } from "@/lib/agents-api";
+import { DeskOf, desksState } from "@/lib/desks";
 import { type Answer, isNo } from "@/lib/known";
+import { useAgentsOwner } from "@/lib/on-space";
 import { useAgentsSnapshot, useHold } from "../agents/use-agents";
 import { useAgentsConnection, useDemoParam } from "../agents/use-connection";
+import { Pictured } from "../shell-context";
 
 /**
  * The agents where the work is (docs/code/agents.md): how many work on Home, in the sidebar and
- * in a project (the threads in agent projects whose repository the project holds).
+ * in a project (the threads in agent projects whose repository the project holds). An organisation's space shows
+ * the organisation's.
  */
 export const useAgents = (): AgentsData | null => useHeard().data;
 
 /** Those, and whether they were heard. Nobody has any where there's no owner to have them, and on a roll without agents. */
 function useHeard(): { data: AgentsData | null; said: Answer; retry?: () => void } {
   // On `?demo` the header's agents are the demo owner's: the sidebar and Home show the same ones.
-  const conn = useAgentsConnection({ demo: useDemoParam() });
-  useHold(conn.client);
+  const conn = useAgentsConnection({ demo: useDemoParam(), ...useAgentsOwner() });
+  // A neighbour's sidebar says what's known already: only the space they're in follows its agents live.
+  const [of, pictured] = [useContext(DeskOf), useContext(Pictured)];
+  useHold(!of || pictured || of === desksState().current ? conn.client : null);
   const snap = useAgentsSnapshot(conn.client);
   const none = conn.need || conn.none || isNo({ status: snap?.errorStatus });
   const said = snap?.loaded || none ? "here" : conn.error || snap?.error ? "lost" : "coming";

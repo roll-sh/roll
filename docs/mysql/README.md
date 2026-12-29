@@ -417,7 +417,9 @@ one budget holds everything that clients make the node keep in memory:
 
 Not counted, but bounded: the rows of one step of a scan, 256 at most. Read through a secondary index each may lie in a
 block of its own, which is 8 MB. Whoever keeps rows for longer copies their short texts out of the blocks first
-(`Charge::keep`): `mysql-engine/tests/kept.rs` compares what is kept with what is counted, for every way to keep a row.
+(`Charge::keep`). A sort copies them only where it keeps few rows of a block (`exec/near.rs`), and counts the rest of the
+blocks it keeps. Until it has looked, the rows of the last 32 blocks aren't counted for them, 1 to 2 MB for each sort.
+`mysql-engine/tests/kept.rs` compares what is kept with what is counted, for every way to keep a row.
 
 | Budget | Node | Owner | Database | Where |
 | --- | ---: | ---: | ---: | --- |
@@ -510,7 +512,9 @@ one asks for more stack as it goes (`walk.rs`, `deeper` in mysql-parser):
   not counted, PREPARE and EXPLAIN neither, which `max_execution_time` isn't for (3024; `WorkOptions::binding`).
   `tests/bounds.rs` makes the repaired forms double again.
 - A statement ends about a second after KILL or `max_execution_time` at the latest, and lets other connections have the
-  thread meanwhile. A function goes through one long text in one piece: whether to end is asked before each.
+  thread meanwhile. A function goes through one long text in one piece: whether to end is asked before each, and from a
+  megabyte on it leaves its thread to others first. (16 MB took `QUOTE` 0.3 s, `CONVERT` 0.5 s and `WEIGHT_STRING` 1 s on GitHub's
+  machines, 29 December 2026.) Meanwhile it keeps its place on the cores.
 - Stored programs call one another 300 levels deep (1436), cascades are 15 (3008). A JSON document has at most 100
   arrays and objects in one another (3157), whatever makes it. MySQL has the same limit, but looks when one is stored,
   sent or kept: `JSON_DEPTH(JSON_ARRAY(j))` of the deepest `j` is 102 there and 3157 here.
@@ -529,6 +533,76 @@ the next one: with `ROLL_STACK=tight` in a debug build each gets a stack of half
 
 A statement gives its thread back every 5 ms of work, and sorts of more than 2,000 rows run beside the threads that
 serve connections. One call of a function isn't divided. `max_execution_time` and its hint end a `SELECT` (3024).
+
+**Many at once** (`budget::cores`). A statement that has run for 5 ms needs a place to go on, and a node has as many as
+processors. It has it until it gives its thread back; then the next goes in: of the owner whose databases had the least
+(for their plan) since anybody waits, of that owner's database that had the least, and there who has waited longest. So
+a thousand statements of one customer have the time of one customer, and one customer alone has all of it.
+
+The first 5 ms of a command need no place, unless its owner had more than a quarter of a processor lately and somebody
+else has asked for anything in the last ten seconds: then many short statements count as one long one. A place that was
+in use for 2 ms stays empty until its thread has done whatever else was ready, so a point read waits for the statements
+that compute, not for those that want to. If that thread is in a long call meanwhile, another one that sleeps is asked after
+20 ms, and after 200 ms the next has the place whatever the threads do. (A thread of its own sees to that. It begins with the
+first place that somebody waits for, stays, and sleeps without a timer while none is on its way.) (That is for a place on its way. Whoever has one keeps it for as
+long as they compute, and also while their own task waits behind something else on a thread that is busy.) Every command counts, not
+only statements.
+
+What no place covers: reading what clients send and sending them answers, which grows with their connections, of which an
+owner has a bounded number; logging in, and opening a database; and what a node does by itself with what was written,
+writing it out and merging its tables.
+
+What a point read of one customer takes beside another's connections, with two processors for the node and two for the
+clients (`--example shares`, GitHub's arm64 runner, kernel 7.0, 28 December 2026; medians of three rounds of 8 s):
+
+| Beside | Half under, before | 99% under, before | Half under | 99% under |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000 statements without an end | 2.2 s | 2.2 s | 0.4 ms | 5.6 ms |
+| 1,000 connections with statements of about 16 ms | 1.7 s | 1.9 s | 1.3 ms | 5.8 ms |
+| 1,000 connections with point reads | 9 ms | 71 ms | 0.7 ms | 2.0 ms |
+| 60 connections that ask for the 600 columns of a table (COM_FIELD_LIST), measured later | 36 ms | 54 ms | 2.3 ms | 4.6 ms |
+
+A new connection to the node that asks whether it is well had its answer in 3.5 to 6.4 ms (99%), and in 0.1 to 4 s before.
+The customer with the 1,000 point reads gets 10 to 16% fewer of them done while somebody else is there. Alone, a customer
+who fills the node gets fewer point reads done than without all this: on arm64 1.4 to 3.4% with 64 connections and 2.7 to
+3.6% with 1,000, on x86-64 1.0 and 1.4% (medians of 40 pairs of runs on five machines each, three measurements on arm64 and
+one on x86-64, most of them with working time counted too). A single client who asks one thing after another gets 1 to 2% fewer
+point reads and joins of 20 ms done, on arm64 and x86-64, and as many updates by key (29 December 2026; the places themselves are a
+bit less than half of that, the rest differs from build to build). Measurements of the same code differ by 1 to 2% on arm64. Of long
+statements it's about as many; four at once were 3 to 4% fewer in one measurement, whose runs differed by more than that. Of four
+customers' joins of 25 to 60 ms, on eight connections each, it's 9% fewer on arm64 and 3% on x86-64, and of their long calls of
+functions as many as before. One customer alone gets nearly twice as many of those done, which had half of the processors at most
+before. 99% of the calls take less than 0.5 s with eight at once and 2 s with thirty-two, where it was 2.4 to 7.7 s (two processors,
+29 December 2026, medians of eight runs).
+
+**Where a machine has far too much to do, answers take longer than without all this**: by a fifth on arm64 and a quarter on x86-64, for
+clients in long calls of functions with three such nodes on one machine of four processors (a debug build, 29 December 2026; half
+under 13.9 s where it was 11.6 on arm64, and 19 where it was 15.6 on x86-64). Nobody stands still there: while somebody waited, the
+next was let in after 3 s at most, when all places were in long calls.
+
+Beside customers whose statements are long calls of functions, with pieces of 60 to 300 ms (`QUOTE` 18 times in one another), a
+customer's join takes 1.09 and 1.12 times as long as its fair share of two processors would let it, beside six such customers
+and beside thirty (arm64; on x86-64 1.21 and 1.23 in one measurement and 1.61 and 1.76 in another, on other machines; medians of
+six and eight runs; the node held to two processors, as the fleet's nodes have, and its clients on two others).
+
+Whoever asks again after a short pause goes before others by what they were kept from, and no more: at most three of the longest
+pieces that somebody waited for lately, each counted as 150 ms at most. Who uses less than their share saves nothing up. The price
+is paid beside pieces near a second, which large sorts have and functions on many megabytes of text: there a customer with short pieces on one connection has about
+0.8 of their share, and beside customers of a smaller plan less, as a piece counts for more there: 0.5 beside pro, 0.3 beside
+free. Up to 150 ms nobody loses anything, with any plan (measured with places held by sleeping, two of them).
+
+**What a node full of long calls gets done depends on the processor.** 24 connections of three customers in long calls of
+functions for 18 s, an ordinary client of a fourth beside them, two processors for the node: on arm64, which the fleet has, 14
+to 22% more calls than without places, and each is through sooner (99% within 1.7 to 1.9 s instead of 5 s). On x86-64 it was
+between 8% more and 2% fewer on an EPYC 9V74 and 9V45 and a Xeon 6975P, but 13% fewer on a Xeon 8370C and 24 to 27% fewer on an
+EPYC 7763, where the ordinary client got more done than before; without that client 15% fewer on a Xeon 8573C. Why isn't known:
+the processors are busy all the time, and on the EPYC 7763 one client alone is as quick in these calls as before. To be looked
+into before a node runs on x86-64 (29 December 2026).
+
+**Before larger nodes** this is to be measured again. With four places the same join had 0.32 of a processor beside six such
+customers, where 0.57 is fair, and 0.08 beside thirty, where 0.13 is; but there the clients had the same four processors as
+the node. Where everybody only sleeps in their places, so that processors play no part, a statement has about 0.8 of its share
+with two, four and eight places.
 
 Under load (`busy -- mixed`): 64 connections for a minute on 200,000 rows, half of what they ask point reads, the rest
 sorted reads of 100 rows, joins, aggregates of 5,000 rows, and 28% writes, each its own commit:
@@ -600,9 +674,15 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 
 - Beside an integer a text of digits is an integer, and any other number a `DECIMAL(65,30)`; beside a `DECIMAL` every
   number is one. So amounts and large ids are calculated with exactly. A double that was sent as one stays one.
-- What is made of parameters alone (`? + ?`, `-?`, `COALESCE(?, ?)`) takes its type from what stands around that, up to
-  the column it is assigned to. Where nothing does, arithmetic is of doubles and anything else a text.
+- What is made of parameters alone (`? + ?`, `-?`, `ABS(?)`, `FLOOR(?)`, `COALESCE(?, ?)`) takes its type from what stands around that, up to
+  the column it is assigned to, in `INSERT … SELECT` too. Where nothing does, arithmetic is of doubles and anything else a text. In a text (`CONCAT(? / ?)`) it is
+  calculated with what was sent: a decimal is a DECIMAL(65,30) and shows its thirty places, a text is a double.
 - `SET column = ?` stores what was sent, as a literal would be stored.
+- A quotient has the digits that the sent values give it, as with literals: `c = ? / ?` with 1 and 3 is `c = 0.333333333` beside a DECIMAL.
+  By themselves two sent values are doubles: `SET d = ? / ?` stores 0.3333333333333333 in a DOUBLE.
+- Beside a subquery it depends on what is done with it, as in MySQL. `? / ? IN (SELECT …)` as a condition is a join and goes by the column; `NOT IN`,
+  a UNION in the subquery, an UPDATE or DELETE with ORDER BY or LIMIT and a select list calculate with what was sent. Two texts are doubles
+  then, and 0.3333333333333333 isn't among 0.333333333: a driver that sends numbers as texts deletes other rows there.
 - What a statement calculates goes into a column as it is, and not as a query would show it: `INSERT INTO stats SELECT id, hits / total`
   stores 0.333333333 in a DOUBLE, though the query shows 0.3333. An INTEGER is rounded once.
 - So a DECIMAL that goes straight into a text column keeps the digits its value has, written or sent: `v = COALESCE(n, 0)` stores `0` and
@@ -621,6 +701,15 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 integers of later runs. Here each run is by itself. And a number written as a text in the statement (`b + '1'`) is a double
 in both.
 
+- **A sent quotient times a whole number**, `? / ? * 3`: MySQL cuts the quotient to a whole number where whole numbers were sent, 1 and 3 give 0 and 5
+  and 2 give 6. Written in the statement it stores 0.999999999 and 7.5. Here it is always the latter. (The same with `? / ? + 0`,
+  `COALESCE(? / ?, 0)`, `IF(…, ? / ?, 0)` and GREATEST. `tests/compat/sql/query/sent_quotients.sql` has it as a difference that is meant.)
+- **A number that is sent to a text column**, `SET v = ?, d = ? / ?`, makes MySQL prepare the statement anew by what was sent, and `d` is then
+  calculated exactly, 0.333333333. Here it is the double that it is without `v`.
+- **Zeros at the end of a number that goes into a text column**: of two equal numbers `GREATEST(1.5, c)` hands on another one in MySQL, `1.500000000`
+  and not `1.5`; `IF(g > 1, ? / ?, w)` beside a text `w` stores a sent quotient's thirty places there and those it has here; and `n + ?` through a
+  UNION stores thirty places here and those of `n` there. The number is the same.
+
 **The digits of a quotient.** `1 / 3` shows 0.3333 and is 0.333333333. What MySQL writes into a table of its own on the way has the
 digits its column shows, and everything else has all of them; so has it here (`digits.rs`; the table of 8.4.13's answers is
 `tests/compat/sql/query/calculated_digits.sql`, and `calculated_digits_by_plan.sql` for larger tables):
@@ -634,13 +723,67 @@ digits its column shows, and everything else has all of them; so has it here (`d
   table and whatever else, `GROUP BY id, name`, is no grouping: all digits.)
 - ORDER BY and window functions sort by the shown digits, also in `DELETE … ORDER BY a / b LIMIT 1`: of 1/3 and 333333/1000000, which both
   show 0.333333, the next key of the order decides which goes. (A DOUBLE sorts by all its digits.)
-- `c IN (SELECT a / b …)` and EXISTS compare the shown digits; in an UPDATE, a `DELETE … LIMIT` and a `DELETE t FROM …` all of them.
+- What a subquery finds is such a table too: `x IN (SELECT a / b …)`, `= ANY`, NOT IN, `<> ALL` and EXISTS compare the digits it shows,
+  and those with all the digits of `x` (`tests/compat/sql/query/found_by_subqueries.sql`). Six things differ from that:
+  - A SELECT with IN or EXISTS as a condition of WHERE by itself compares the shown digits of both: `WHERE a / b IN (SELECT c / d …)` finds
+    1/3 among 1/3, and 333333/1000000 too. (Not where the subquery has them from a derived table with a LIMIT, DISTINCT or UNION.)
+  - UPDATE and DELETE with an ORDER BY or a LIMIT compare all digits of both, but those of a derived table in the subquery as they show.
+  - So does every statement where the subquery is a UNION (one inside a derived table counts as it shows), and where it reads the row
+    around it and stands in NOT IN, beside OR or in the select list.
+  - Where the subquery reads the row around it by something else than `its = around` or a condition on that row alone (`r.g <> t.id`, BETWEEN, OR), an UPDATE or DELETE
+    compares all digits of both, and a SELECT as many as the wider of the two shows. (IN, EXISTS and NOT EXISTS by themselves in WHERE.)
+  - A value that reads no row, written, sent or `@v`: `DELETE … WHERE ? IN (SELECT a / b …)` compares all digits of both. So 0.3333 isn't
+    found where 1/3 is, and 0.333333333 is. (In the select list, and out of a derived table with a LIMIT, the subquery's are as they show.)
+  - Where the subquery's WHERE gives a whole unique key of a table in it, by constants or the row around it, it is joined: `WHERE a / b IN
+    (SELECT c / d FROM r WHERE r.id = t.r)` compares all digits of both, in every statement. (Not with NOT IN and NOT EXISTS.)
 
-MySQL itself decides the last one by its plan: the same statement finds other rows on a small table than on a large one; ours always does
-what it does on large ones. With `c` 0.3333 in one row and 0.333333333 in another, `DELETE FROM t WHERE c IN (SELECT a / b FROM r)`
-deletes the first of them here, and in MySQL from some hundred rows on or with an index; on ten rows without one MySQL deletes the second.
-A query that joins on a quotient, `t JOIN r ON t.c = r.a / r.b`, depends on MySQL's plan too, and here mostly compares all digits.
-`optimizer_switch` changes none of this here.
+**Two quotients that show the same digits but aren't equal**, 1/3 and 333333/1000000: which one matches can differ from MySQL, in a SELECT and
+in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always does the above:
+
+- On very small tables, of fewer than about 20 rows, MySQL compares all digits of both: `DELETE FROM t WHERE c IN (SELECT a / b FROM r)` with
+  0.3333 and 0.333333333 in `c` deletes the second there, and the first here and in larger tables.
+- In a SELECT it compares all digits of the left side once the subquery has as many rows as the table, and then finds fewer.
+- A row that shows the same digits as the row just before it gets that row's answer there (NOT IN, OR, the select list, groups in the subquery).
+- A window function in the subquery of an UPDATE or DELETE with an ORDER BY or a LIMIT is refused there (1235). Here it is done.
+- `optimizer_switch` and hints such as `NO_MERGE` in a DELETE with a join change it there, and nothing here.
+
+**An ENUM or a SET beside the numbers of a subquery**, `e IN (SELECT i …)`, is the number of its member, as in `e + 0`. Where the list above has
+all digits of both, it is the number that its text says ('7' is 7, 'x' is 0), and in EXISTS and beside what is found by a whole key always the member's. (With an index on a DECIMAL
+column of the subquery MySQL refuses a change of the second kind, with 1366. Here it's done.)
+
+**A DATE beside the whole numbers of another table**, `d IN (SELECT i FROM p)` with 20240102 in `i`: here the day is the number it is written as, in
+every statement. MySQL gives no answer one can count on: from some 30 rows on `IN` mostly finds nothing, or is refused where `d` has an index, and
+`DELETE FROM c WHERE d NOT IN (SELECT i FROM p)` deletes every row, those too that are in the list. Here it deletes those that aren't.
+
+**Where a change does something else than in MySQL.** Of 3,866 UPDATEs and DELETEs that were written to find such places
+(`tests/compat/sql/{query,types}`), these are not copied, because MySQL itself does what is done here once the tables have more rows, or with its
+own settings. They compare quotients, texts with numbers, and dates with numbers:
+
+| Statement | MySQL | Here | Why |
+|---|---|---|---|
+| `DELETE FROM c WHERE v IN (SELECT i / 3 FROM k)`, `… (SELECT n / 3 FROM k)`, `v` a DECIMAL, DOUBLE or VARCHAR, some with an index (10) | takes 0.333333333 | takes 0.3333 | 4 and 3 rows. From about 20 rows on MySQL takes 0.3333 |
+| `DELETE FROM c WHERE v IN (SELECT s.x FROM view s)`, the view's `x` is `i / 3` (1) | the same | the same | 5 and 4 rows |
+| The same with `optimizer_switch = 'materialization=off'` and `'derived_condition_pushdown=off'` (2) | the same | the same | A switch, which isn't followed here |
+| `DELETE FROM c WHERE id IN (SELECT s.id FROM (SELECT id, i / 3 x FROM k) s WHERE s.x = 0.3333)`, also with DISTINCT, GROUP BY, HAVING or UNION ALL in it (5) | deletes a row | deletes none | `derived_condition_pushdown=off`. Without it MySQL deletes none |
+| `DELETE /*+ NO_MERGE(s) */ c FROM c JOIN (SELECT id, i / 3 x FROM k) s ON c.v = s.x` (1) | takes 0.3333 | takes 0.333333333 | A hint, on 5 and 4 rows |
+| `DELETE FROM c WHERE v IN (SELECT k FROM p)` and `EXISTS`, `v` a VARCHAR with a word in some row, `k` a number with an index (4) | refused, 1292 | done | 2 rows in `p`. With 30 MySQL does it |
+| `UPDATE c LEFT JOIN p ON p.k = c.v AND p.x > 0 SET …`, the same columns (2) | refused, 1292 | done | The same |
+| `UPDATE o JOIN c ON o.i = c.d SET …`, `i` a whole number that is no date, `d` a DATE with an index (26) | changes nothing | refused, 1292 | 2 rows each. With 30 MySQL refuses it |
+| `UPDATE a SET … WHERE d IN (SELECT i FROM b)`, `… IN (SELECT MAX(i) FROM b …)`, `d` a DATE (3) | changes nothing | changes the days that are in it | See above |
+| `DELETE FROM t WHERE i BETWEEN t.i AND (? + ?)`, sent a DATE and a TIME (1) | finds no row | refused, 1292 | Two values that aren't numbers |
+| `INSERT INTO w WITH z AS (SELECT 0.0 * 5 x FROM a) SELECT COALESCE(x, 0) FROM z`, into a text column (1) | stores `0` | stores `0.0` | The number is the same |
+
+A query that joins on a quotient, `t JOIN r ON t.c = r.a / r.b`, depends on MySQL's plan too, and here mostly compares all digits. So does
+`SELECT id FROM m WHERE n / k IN (SELECT n / k FROM a)`, plain, with GROUP BY or out of a derived table: over tables of a few rows MySQL compares all
+digits, and here the digits that show are compared, as MySQL does it once the tables have more rows (51 queries found so far).
+
+**Still to be repaired before roll mysql is switched on**: these changes take other rows here than in MySQL.
+
+- **A constant or sent quotient inside IF, CASE, COALESCE, IFNULL or GREATEST beside a subquery**: `DELETE FROM t WHERE COALESCE(? / ?, ?) NOT IN
+  (SELECT c FROM r)`, sent 1, 3 and '5.5' (as many drivers send a decimal), deletes every row in MySQL and none here.
+- **Numbers sent as texts with `<= ALL`, `> ALL` and the like**, over a subquery that reads the outer row or under IS TRUE: `DELETE FROM t WHERE
+  ? / ? <= ALL (SELECT a / b FROM r WHERE r.g = t.g)`, sent '1' and '3', takes 500 of 1,000 rows in MySQL and 667 here.
+- **`= ALL`, `<> ANY`, `<= ALL` and the like over `SELECT DISTINCT a / b`**: MySQL compares all digits, and here those that show are compared.
 
 **Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
 whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that. CAST of a
@@ -709,6 +852,10 @@ number is asked for: `LEAST(da, 'x') + 0` is 0 there. Compare columns of one typ
 `UPDATE k JOIN (SELECT id j, (SELECT AVG(n) FROM k o) x FROM k) s ON s.j = k.id SET k.v = s.x`. MySQL answers 1093, as it can't open
 the table a second time there. Without the inner sub-select both do it.
 
+**A change that looks for a DECIMAL among texts** (`UPDATE k ... WHERE EXISTS (SELECT 1 FROM r WHERE r.n = k.x)`, `k.x` a TEXT that holds
+a word in some row) is done here. MySQL's answer depends on its plan: it refuses with 1366 where it keeps the sub-select in a temporary
+table, and changes the same rows as here where it doesn't.
+
 ### What a function may take
 
 A few words of SQL make a call that needs gigabytes or minutes. Two things hold for every built-in
@@ -728,12 +875,23 @@ value, and a document's text on its way to the client, one value at a time.
 whether it goes on: `KILL`, and a time limit, end a call in the middle.
 
 **Others go on meanwhile.** A call that has had its worker thread for 20 ms hands the thread's other work to
-another one. After that it runs in turns (`exec/turns.rs`): at once at most half as many such calls as there are
-processors for a database, and as many as processors for the node. Up to 32 of a database and 128 of the node
-wait for a turn on a thread. The statement of one more begins again if it can, as one that finds no memory does, and
-waits for one of 16 places (64 on the node) without a thread; 1041 if it can't, or after 30 s. Whoever had a long call once
-takes such a place before each batch of rows, and gives it back while its client reads or it waits for a row's lock. A time
-limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
+another one. After that it asks every few milliseconds whether it is somebody else's turn (`exec/turns.rs`, "Many at
+once"), and waits for its next one on its thread: up to 32 of a database and 128 of the node do. The statement of one more
+begins again if it can, as one that finds no memory does, and waits for one of 16 places (64 on the node) without a thread;
+1041 if it can't, or after 30 s. A function on 1 to 16 MB of text takes milliseconds, and isn't worth an error: its statement
+begins again once, and then up to 64 of those wait on a thread, counted by themselves so that they take none from other
+databases' long calls. One more goes on without a turn. Whoever had a long call once
+takes such a place before functions are computed, and gives it back whenever it doesn't compute: while it waits for a lock,
+`SLEEP`, storage, memory or its client, and between two long calls. The next one goes to the owner who has the fewest, and
+of theirs to the database that has the fewest. A call of minutes keeps its place for as long, so the last 16 of the node's are
+for owners who have fewer than two, and a quarter of the threads for calls without one for those who have fewer than eight there.
+Who has had a place and waits for the next in vain goes on without one while there is much room for that, and waits on otherwise,
+rather than hear 1041 for having given it back, in the same place in the line; a transaction keeps its locks meanwhile. (Before that, sixteen statements that slept with a place each kept the other long calls of
+their database waiting for 30 s, and those of four databases everybody's.) Beside 160 statements of one owner who only compute,
+another owner's with five calls of 60 ms takes 0.4 to 0.9 s on arm64 and 0.5 to 1.2 s on x86-64 (four processors, optimised,
+29 December 2026). One with three such calls beside eight owners with four databases each, 16 statements in every one: at most
+0.3 s on arm64 and 0.8 s on x86-64, where it takes 0.1 s alone, and in a debug build 3.9 and 6.3 s, where it takes up to 0.9 and 1 s
+(two processors for the node and its clients, sixteen runs on four machines of each kind; the fair share of nine owners there is four and a half times as long as alone). A time limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
 thread's other work on before it is parsed and bound, which have nowhere to wait.
 
 | | Grows with | |

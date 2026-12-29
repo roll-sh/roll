@@ -10,9 +10,11 @@ export type Tables = {
   total: number;
   /** It has more than these, and nobody says how many. */
   cut?: boolean;
+  /** From before it fell asleep: when that was (unix seconds). */
+  asOf?: number;
 };
 /** What a table is made of. */
-export type Parts = Omit<PgTableParts, "definitions_hidden" | "indexes"> & {
+export type Parts = Omit<PgTableParts, "definitions_hidden" | "indexes" | "as_of"> & {
   /** `bytes`, and how often it's `used`, are left out where the database doesn't say. */
   indexes: (Omit<PgTableParts["indexes"][number], "bytes" | "used"> & { bytes?: number | null })[];
 };
@@ -29,6 +31,8 @@ export type SqlHost = {
   at: { id: string; name: string };
   /** It has to be woken by somebody before it answers. */
   asleep: boolean;
+  /** Its tables and what they're made of are known while it sleeps: asking for them never wakes it. */
+  kept?: boolean;
   /** The menu of branches, first in every bar. */
   menu: ReactNode;
   /** What stands where something can't be read before it's woken. */

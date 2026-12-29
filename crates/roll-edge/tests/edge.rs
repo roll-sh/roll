@@ -409,7 +409,7 @@ async fn a_stop_answers_on_every_connection_it_took() {
 
     let stop = tokio::spawn({
         let drain = drain.clone();
-        async move { drain.stop(Duration::ZERO, async {}).await }
+        async move { drain.stop(Duration::ZERO, Duration::ZERO, async {}).await }
     });
     drain.refusing().await;
     let moment = || tokio::time::sleep(Duration::from_millis(200));
@@ -441,7 +441,7 @@ async fn a_stop_answers_on_every_connection_it_took() {
 async fn a_stop_closes_a_silent_connection_without_a_reset() {
     let (addr, c, drain) = serving(axum::Router::new().route("/", get(|| async { "answer" }))).await;
     let mut kept = kept_open(addr, &c).await;
-    let stop = tokio::spawn(async move { drain.stop(Duration::ZERO, async {}).await });
+    let stop = tokio::spawn(async move { drain.stop(Duration::ZERO, Duration::ZERO, async {}).await });
     let mut buf = [0; 64];
     let n = tokio::time::timeout(Duration::from_secs(5), kept.read(&mut buf)).await.expect("closed").unwrap();
     assert_eq!(n, 0, "nothing was asked");
@@ -452,6 +452,53 @@ async fn a_stop_closes_a_silent_connection_without_a_reset() {
     kept.shutdown().await.expect("no reset");
     tokio::time::timeout(Duration::from_millis(500), stop).await.expect("over once the client closed").unwrap();
     assert!(kept.get_ref().0.take_error().unwrap().is_none(), "no reset");
+}
+
+/// What asks for something to be done is answered however long it takes, within the time a stop has. So is an answer
+/// under way. An event stream isn't waited for, nor is a read that hasn't begun its answer.
+#[tokio::test]
+async fn a_stop_waits_for_what_was_asked_to_be_done() {
+    let go = Arc::new(tokio::sync::Notify::new());
+    let slow = |go: Arc<tokio::sync::Notify>| async move {
+        go.notified().await;
+        "answer"
+    };
+    let api = axum::Router::new()
+        .route("/", get(|| async { "answer" }).post({
+            let go = go.clone();
+            move || slow(go)
+        }))
+        .route("/never", get(std::future::pending::<&'static str>))
+        .route("/events", get(|| async { ([("content-type", "text/event-stream")], axum::body::Body::from_stream(futures_util::stream::iter([Ok::<_, std::io::Error>("data: 1\n\n")]).chain(futures_util::stream::pending()))) }));
+    let from: SocketAddr = "203.0.113.7:1".parse().unwrap();
+    let asking = async |addr: SocketAddr, c: &TlsConnector, what: &str| {
+        let mut io = tls_connect(addr, from, "api.roll.test", c).await;
+        io.write_all(format!("{what} HTTP/1.1\r\nHost: api.roll.test\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+        io
+    };
+    // (More than the few seconds every connection gets.)
+    let long = Duration::from_secs(6);
+
+    let (addr, c, drain) = serving(api.clone()).await;
+    let _events = asking(addr, &c, "GET /events").await;
+    let _never = asking(addr, &c, "GET /never").await;
+    let mut post = asking(addr, &c, "POST /").await;
+    drop(kept_open(addr, &c).await);
+    let stop = tokio::spawn(async move { drain.stop(Duration::ZERO, Duration::from_secs(20), async {}).await });
+    tokio::time::sleep(long).await;
+    assert!(!stop.is_finished(), "the stop is over before its answer");
+    go.notify_one();
+    let got = rest(&mut post).await;
+    assert!(got.starts_with("HTTP/1.1 200") && got.ends_with("answer"), "{got}");
+    tokio::time::timeout(Duration::from_secs(2), stop).await.expect("over with the last answer").unwrap();
+
+    // No longer than it has.
+    let (addr, c, drain) = serving(api).await;
+    let _post = asking(addr, &c, "POST /").await;
+    drop(kept_open(addr, &c).await);
+    let began = std::time::Instant::now();
+    tokio::time::timeout(long + Duration::from_secs(3), drain.stop(Duration::ZERO, long, async {})).await.expect("no longer than it has");
+    assert!(began.elapsed() >= long);
 }
 
 /// A stop waits for the answers under way (the process ends after it, and would cut them), and no
@@ -501,7 +548,7 @@ async fn a_stop_waits_for_the_answers_under_way() {
     let head = String::from_utf8_lossy(&head[..n]).to_lowercase();
     assert!(head.starts_with("http/1.1 200") && !head.contains("connection: close"), "{head}");
 
-    let stop = tokio::spawn(async move { drain.stop(Duration::ZERO, async {}).await });
+    let stop = tokio::spawn(async move { drain.stop(Duration::ZERO, Duration::ZERO, async {}).await });
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!stop.is_finished(), "the stop is over with an answer under way");
     ws.send(tokio_tungstenite::tungstenite::Message::text("ping")).await.unwrap();
@@ -519,7 +566,7 @@ async fn a_stop_waits_for_the_answers_under_way() {
 
 #[tokio::test]
 async fn a_spliced_connection_reaches_the_owner_with_its_first_bytes() {
-    use roll_edge::splice::{Handlers, Hop, Signer, splice};
+    use roll_edge::splice::{Handlers, Hop, Signer, connect};
     let signer = Signer::new("cluster-secret-0123456789").unwrap();
     let handlers = Handlers::default();
     // The owner's product: everything it reads, said back with what it was told.
@@ -538,19 +585,49 @@ async fn a_spliced_connection_reaches_the_owner_with_its_first_bytes() {
     let owner = format!("http://{}", spawn_router(roll_edge::splice::router(signer.clone(), handlers)).await);
     let hop = Hop { product: "echo".into(), tenant: "t1".into(), client: "203.0.113.9:5000".parse().unwrap(), sni: Some("t1.redis.r1.roll.test".into()), login: None, hops: 0 };
 
-    let (mut client, here) = tokio::io::duplex(1 << 16);
-    let (o, s, h) = (owner.clone(), signer.clone(), hop.clone());
-    let spliced = tokio::spawn(async move { splice(here, &o, &s, &h, b"AUTH t1\r\n").await });
-    client.write_all(b"PING\r\n").await.unwrap();
-    client.shutdown().await.unwrap();
+    let mut there = connect(&owner, &signer, &hop).await.unwrap();
+    there.write_all(b"AUTH t1\r\n").await.unwrap();
+    there.write_all(b"PING\r\n").await.unwrap();
+    there.shutdown().await.unwrap();
     let mut got = String::new();
-    client.read_to_string(&mut got).await.unwrap();
+    there.read_to_string(&mut got).await.unwrap();
     assert_eq!(got, "t1 203.0.113.9:5000 Some(\"t1.redis.r1.roll.test\"): AUTH t1\r\nPING\r\n");
-    spliced.await.unwrap().unwrap();
 
     // A hop signed with another secret, or for a product the owner doesn't serve, is refused.
     let wrong = Signer::new("another-secret-0123456789").unwrap();
-    assert!(roll_edge::splice::connect(&owner, &wrong, &hop).await.unwrap_err().to_string().contains("403"));
+    assert!(connect(&owner, &wrong, &hop).await.unwrap_err().to_string().contains("403"));
     let unknown = Hop { product: "nope".into(), ..hop };
-    assert!(roll_edge::splice::connect(&owner, &signer, &unknown).await.unwrap_err().to_string().contains("404"));
+    assert!(connect(&owner, &signer, &unknown).await.unwrap_err().to_string().contains("404"));
+}
+
+/// A machine that is gone says nothing: neither to a connection attempt, nor to a hop on a connection it still took.
+/// Whoever has the client hears that soon, and can ask for the owner again.
+#[tokio::test]
+async fn an_owner_that_doesnt_answer_is_waited_for_only_shortly() {
+    use roll_edge::splice::{Hop, Signer, connect};
+    let signer = Signer::new("cluster-secret-0123456789").unwrap();
+    let hop = Hop { product: "echo".into(), tenant: "t1".into(), client: "203.0.113.9:5000".parse().unwrap(), sni: None, login: None, hops: 0 };
+    let waits = async |to: std::net::SocketAddr| {
+        let began = std::time::Instant::now();
+        let e = connect(&format!("http://{to}"), &signer, &hop).await.unwrap_err();
+        (e.kind(), began.elapsed())
+    };
+
+    // Nobody accepts here, and its queue is full: from then on it doesn't answer.
+    let full = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    full.bind(&"127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
+    full.listen(0).unwrap();
+    let to = full.local_addr().unwrap().as_socket().unwrap();
+    let mut queue = vec![];
+    while let Ok(c) = tokio::time::timeout(Duration::from_millis(300), tokio::net::TcpStream::connect(to)).await {
+        queue.push(c.unwrap());
+        assert!(queue.len() < 5000, "its queue is never full");
+    }
+    let (kind, took) = waits(to).await;
+    assert!(kind == std::io::ErrorKind::TimedOut && took < Duration::from_secs(2), "{kind:?} after {took:?}");
+
+    // This one is connected to, and says nothing.
+    let mute = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (kind, took) = waits(mute.local_addr().unwrap()).await;
+    assert!(kind == std::io::ErrorKind::TimedOut && took < Duration::from_secs(7), "{kind:?} after {took:?}");
 }

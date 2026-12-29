@@ -200,8 +200,22 @@ async fn create_schema(client: &Client) -> anyhow::Result<()> {
     // One statement per transaction. As one batch (a single transaction) the index's table lock
     // (taken even when the index exists) would be held while the version row waits for another
     // node's running write, and that write's insert into the table would deadlock with it.
+    // What's there isn't made again: an index would wait for every open write on its table first.
+    let there: std::collections::HashSet<String> = client
+        .query(
+            "SELECT CAST(c.relname AS TEXT) FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+             WHERE c.relnamespace = CAST('mq' AS regnamespace) AND i.indisvalid IS NOT FALSE",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let makes = |statement: &str| statement.split_once("IF NOT EXISTS ").and_then(|(_, s)| s.split_whitespace().next()).map(|n| n.trim_start_matches("mq.").to_string());
     for statement in SCHEMA.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-        client.batch_execute(statement).await?;
+        if makes(statement).is_none_or(|name| !there.contains(&name)) {
+            client.batch_execute(statement).await?;
+        }
     }
     Ok(())
 }

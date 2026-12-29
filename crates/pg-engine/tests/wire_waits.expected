@@ -126,9 +126,40 @@ statement_timeout < transaction_timeout: ok, ok, 57014 canceling statement due t
 transaction_timeout set in a block: ok, ok, ok; then connection closed; connection: FATAL 25P04 terminating connection due to transaction timeout
 idle_session outside a block: ok, ok; then connection closed; connection: FATAL 57P05 terminating connection due to idle-session timeout
 idle_session in a block: ok, ok, ok; then ok; connection: closed cleanly
+SET LOCAL in a DO block: ERROR 55P03 canceling statement due to lock timeout (CONTEXT: SQL statement "SELECT pg_advisory_lock(7)" | PL/pgSQL function inline_code_block line 1 at PERFORM), ok; connection: closed cleanly
+SET LOCAL in a DO block, a row: ERROR 55P03 canceling statement due to lock timeout (CONTEXT: while updating tuple (…) in relation "t" | SQL statement "UPDATE t SET v = 1 WHERE id = 5" | PL/pgSQL function inline_code_block line 1 at SQL statement), ok; connection: closed cleanly
+SET LOCAL in a DO block, DDL: ERROR 55P03 canceling statement due to lock timeout (CONTEXT: SQL statement "ALTER TABLE t ADD z int" | PL/pgSQL function inline_code_block line 1 at SQL statement), ok; connection: closed cleanly
+set_config in the select list: ERROR 55P03 canceling statement due to lock timeout, ok; connection: closed cleanly
+a function's SET clause: ERROR 55P03 canceling statement due to lock timeout (CONTEXT: SQL statement "SELECT pg_advisory_lock(7)" | PL/pgSQL function limited(text) line 1 at EXECUTE), ok; connection: closed cleanly
+a function's SET clause is over: ERROR 57014 canceling statement due to statement timeout (CONTEXT: SQL statement "SELECT pg_advisory_lock(7)" | PL/pgSQL function inline_code_block line 1 at PERFORM), ok; connection: closed cleanly
+lifted in a DO block: ok, ERROR 57014 canceling statement due to statement timeout (CONTEXT: SQL statement "SELECT pg_advisory_lock(7)" | PL/pgSQL function inline_code_block line 1 at PERFORM), ok; connection: closed cleanly
+RESET in a DO block: ok, ERROR 57014 canceling statement due to statement timeout (CONTEXT: SQL statement "SELECT pg_advisory_lock(7)" | PL/pgSQL function inline_code_block line 1 at PERFORM), ok; connection: closed cleanly
+RESET ALL in a block: ok, ok, ok, ok, ERROR 57014 canceling statement due to statement timeout, ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block; connection: closed cleanly
+undone by an exception: ERROR 57014 canceling statement due to statement timeout (CONTEXT: SQL statement "SELECT pg_advisory_lock(7)" | PL/pgSQL function inline_code_block line 1 at PERFORM), ok; connection: closed cleanly
+its lifting undone by an exception: ERROR 55P03 canceling statement due to lock timeout (CONTEXT: SQL statement "SELECT pg_advisory_lock(7)" | PL/pgSQL function inline_code_block line 1 at PERFORM), ok; connection: closed cleanly
+SET, then COMMIT in a DO block: ERROR 55P03 canceling statement due to lock timeout (CONTEXT: SQL statement "SELECT pg_advisory_lock(7)" | PL/pgSQL function inline_code_block line 1 at PERFORM), ok; connection: closed cleanly
+SET LOCAL, then COMMIT in a DO block: ERROR 57014 canceling statement due to statement timeout (CONTEXT: SQL statement "SELECT pg_advisory_lock(7)" | PL/pgSQL function inline_code_block line 1 at PERFORM), ok; connection: closed cleanly
+transaction_timeout in a DO block: FATAL 25P04 terminating connection due to transaction timeout (CONTEXT: SQL statement "SELECT pg_sleep(1)" | PL/pgSQL function inline_code_block line 1 at PERFORM), connection closed; connection: connection closed
+transaction_timeout lifted in a DO block: ok, ok, ok; connection: closed cleanly
+transaction_timeout SET LOCAL, then COMMIT: ok, ok; connection: closed cleanly
+transaction_timeout SET, then COMMIT: FATAL 25P04 terminating connection due to transaction timeout (CONTEXT: SQL statement "SELECT pg_sleep(1)" | PL/pgSQL function inline_code_block line 1 at PERFORM), connection closed; connection: connection closed
+transaction_timeout set in a block, idle at once: ok, ok, connection closed; connection: FATAL 25P04 terminating connection due to transaction timeout
+transaction_timeout raised in a block: ok, ok, ok, FATAL 25P04 terminating connection due to transaction timeout, connection closed; connection: connection closed
+transaction_timeout lowered in a block: ok, ok, ok, ok, ok; connection: closed cleanly
+transaction_timeout undone with a savepoint: ok, ok, ok, ok, ok, ok; connection: closed cleanly
+transaction_timeout undone with a savepoint, set again: ok, ok, ok, ok, ok, FATAL 25P04 terminating connection due to transaction timeout, connection closed; connection: connection closed
+transaction_timeout's lifting undone with a savepoint: ok, ok, ok, ok, ok, ok, ok; connection: closed cleanly
+transaction_timeout after an error: ok, ok, ok, ERROR 22012 division by zero, ok, ok; connection: closed cleanly
+transaction_timeout in a function's SET clause: ok, ok, ok, FATAL 25P04 terminating connection due to transaction timeout (CONTEXT: SQL statement "SELECT pg_sleep(1)" | PL/pgSQL function ended(text) line 1 at EXECUTE), connection closed; connection: connection closed
+transaction_timeout in a function's SET clause, over: ok, ok; connection: closed cleanly
+transaction_timeout lifted by a function's SET clause: ok, ok, FATAL 25P04 terminating connection due to transaction timeout (CONTEXT: SQL statement "SELECT pg_sleep(1)" | PL/pgSQL function inline_code_block line 1 at PERFORM), connection closed; connection: connection closed
+transaction_timeout runs from BEGIN: ok, ok, ok, ok, ok, connection closed; connection: FATAL 25P04 terminating connection due to transaction timeout
+transaction_timeout runs from AND CHAIN: ok, ok, ok, ok, ok, ok, connection closed; connection: FATAL 25P04 terminating connection due to transaction timeout
+transaction_timeout and a prepared transaction: ok, ok, ok, ok, ok, ok; connection: closed cleanly
 deadlock (rows): victim ERROR 40P01 deadlock detected (DETAIL: Process N waits for ShareLock on transaction N; blocked by process N. | Process N waits for ShareLock on transaction N; blocked by process N.) (HINT: See server log for query details.) (CONTEXT: while updating tuple (…) in relation "t"); the other ok
 deadlock (relations): victim ERROR 40P01 deadlock detected (DETAIL: Process N waits for ExclusiveLock on relation N of database N; blocked by process N. | Process N waits for ExclusiveLock on relation N of database N; blocked by process N.) (HINT: See server log for query details.); the other ok
 deadlock (advisory): victim ERROR 40P01 deadlock detected (DETAIL: Process N waits for ExclusiveLock on advisory lock [N,N,N,N]; blocked by process N. | Process N waits for ExclusiveLock on advisory lock [N,N,N,N]; blocked by process N.) (HINT: See server log for query details.); the other ok
+deadlock (deadlock_timeout changed inside the statement): victim ERROR 40P01 deadlock detected (DETAIL: Process N waits for ExclusiveLock on advisory lock [N,N,N,N]; blocked by process N. | Process N waits for ExclusiveLock on advisory lock [N,N,N,N]; blocked by process N.) (HINT: See server log for query details.) (CONTEXT: SQL statement "SELECT pg_advisory_xact_lock(11)" | PL/pgSQL function inline_code_block line 1 at PERFORM); the other ok
 cancel a lock wait: pg_cancel_backend ok; the session: ERROR 57014 canceling statement due to user request (CONTEXT: while updating tuple (…) in relation "t"); then ok; connection: closed cleanly
 cancel a sleep: pg_cancel_backend ok; the session: ERROR 57014 canceling statement due to user request; then ok; connection: closed cleanly
 cancel an idle session: pg_cancel_backend ok; the session: idle; then ok; connection: closed cleanly

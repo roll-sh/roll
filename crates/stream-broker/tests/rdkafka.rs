@@ -15,6 +15,7 @@ use rdkafka::types::RDKafkaErrorCode;
 use rdkafka::{Offset, TopicPartitionList};
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
+use stream_broker::store::OffsetRow;
 
 const T: Duration = Duration::from_secs(20);
 
@@ -156,7 +157,8 @@ async fn headers_timestamps_and_null_values() {
     let tb = TestBroker::start("rdk-headers").await;
     let addr = tb.addr.clone();
     blocking(move || {
-        create_topic(&addr, "h", 1, &[]);
+        // (The first record is from 2023.)
+        create_topic(&addr, "h", 1, &[("retention.ms", "-1")]);
         let p = producer(&addr, &[]);
         let headers = OwnedHeaders::new().insert(Header { key: "a", value: Some("1") }).insert(Header { key: "b", value: None::<&str> });
         p.send(BaseRecord::to("h").key("k").payload("v").headers(headers).timestamp(1_700_000_000_000)).map_err(|e| e.0).unwrap();
@@ -276,6 +278,80 @@ async fn consumer_group_rebalance_and_resume() {
     .await;
 }
 
+/// Offsets of which nothing is left, as compaction leaves them: at the end of the log and before more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_without_records_is_read_past() {
+    let tb = TestBroker::start("rdk-empty").await;
+    let addr = tb.addr.clone();
+    let stream = tb.broker.find_stream("test").unwrap();
+    blocking(move || {
+        create_topic(&addr, "gaps", 1, &[]);
+        let p = producer(&addr, &[]);
+        send(&p, "gaps", "k", "first");
+        p.flush(T).unwrap();
+        stream.topic("gaps").unwrap().partition(0).unwrap().loaded().unwrap().fill(5, stream_broker::ids::now_ms()).unwrap();
+        let all = consumer(&addr, "all", &[("enable.partition.eof", "true")]);
+        all.subscribe(&["gaps"]).unwrap();
+        assert_eq!(drain(&all, 1)[0].1, 0);
+        let until = Instant::now() + T;
+        while !matches!(all.poll(Duration::from_millis(200)), Some(Err(KafkaError::PartitionEOF(0)))) {
+            assert!(Instant::now() < until, "it never got to the end");
+        }
+        send(&p, "gaps", "k", "second");
+        p.flush(T).unwrap();
+        assert_eq!(drain(&all, 1)[0], (0, 5, "k".into(), "second".into()));
+        let within = consumer(&addr, "within", &[]);
+        let mut tpl = TopicPartitionList::new();
+        tpl.add_partition_offset("gaps", 0, Offset::Offset(3)).unwrap();
+        within.assign(&tpl).unwrap();
+        assert_eq!(drain(&within, 1)[0].1, 5);
+    })
+    .await;
+}
+
+/// Old offsets go with a group that is empty, not with one whose members are about to come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offsets_expire_once_a_group_stays_empty() {
+    let session = Duration::from_secs(7);
+    let tb = TestBroker::start_with("rdk-expire", |c| {
+        c.groups.offsets_retention_ms = 4_000;
+        c.groups.max_session_timeout_ms = session.as_millis() as i32;
+    })
+    .await;
+    let (addr, b, stream) = (tb.addr.clone(), tb.broker.clone(), tb.stream_id.clone());
+    blocking(move || {
+        create_topic(&addr, "quiet", 1, &[]);
+        let p = producer(&addr, &[]);
+        send(&p, "quiet", "k", "v");
+        p.flush(T).unwrap();
+        let row = |at| OffsetRow { topic: "quiet".into(), partition: 0, offset: 0, leader_epoch: -1, metadata: None, committed_at: at };
+        b.store.commit_offsets(&stream, None, "g", &[row(stream_broker::ids::now() - 3600)]).unwrap();
+        let left = || {
+            b.groups.expire_offsets(&b);
+            b.store.offsets(&stream, "g").unwrap().len()
+        };
+        // Nobody has joined yet, as after a restart.
+        assert_eq!(left(), 1);
+        std::thread::sleep(session / 2);
+        let c = consumer(&addr, "g", &[]);
+        c.subscribe(&["quiet"]).unwrap();
+        drain(&c, 1);
+        // It has committed nothing for long, but it's in use. Its next owner knows that too.
+        let hour_ago = stream_broker::ids::now() - 3600;
+        b.store.save_group(&stream, None, "g", "consumer", 1, hour_ago).unwrap();
+        b.store.commit_offsets(&stream, None, "g", &[row(hour_ago)]).unwrap();
+        assert_eq!(left(), 1);
+        assert_eq!(b.store.expire_offsets(&stream, None, &["g".into()], stream_broker::ids::now() - 4).unwrap(), 0);
+        drop(c);
+        std::thread::sleep(session / 2 + Duration::from_millis(200));
+        // (A member was there since it was first seen empty.)
+        assert_eq!(left(), 1);
+        std::thread::sleep(session + Duration::from_millis(200));
+        assert_eq!(left(), 0);
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn manual_assign_seek_and_watermarks() {
     let tb = TestBroker::start("rdk-assign").await;
@@ -283,8 +359,10 @@ async fn manual_assign_seek_and_watermarks() {
     blocking(move || {
         create_topic(&addr, "seek", 1, &[]);
         let p = producer(&addr, &[]);
+        // (Older than the retention, they could be gone at any time.)
+        let start = stream_broker::ids::now_ms() - 200_000;
         for i in 0..100 {
-            p.send(BaseRecord::to("seek").key("k").payload(&i.to_string()).timestamp(1_000_000 + i * 1000)).map_err(|e| e.0).unwrap();
+            p.send(BaseRecord::to("seek").key("k").payload(&i.to_string()).timestamp(start + i * 1000)).map_err(|e| e.0).unwrap();
         }
         p.flush(T).unwrap();
         let c = consumer(&addr, "unused", &[]);
@@ -297,11 +375,11 @@ async fn manual_assign_seek_and_watermarks() {
 
         // Offsets for times: the first record at or after the timestamp.
         let mut q = TopicPartitionList::new();
-        q.add_partition_offset("seek", 0, Offset::Offset(1_000_000 + 10_500)).unwrap();
+        q.add_partition_offset("seek", 0, Offset::Offset(start + 10_500)).unwrap();
         let r = c.offsets_for_times(q, T).unwrap();
         assert_eq!(r.find_partition("seek", 0).unwrap().offset(), Offset::Offset(11));
         let mut q = TopicPartitionList::new();
-        q.add_partition_offset("seek", 0, Offset::Offset(9_000_000)).unwrap();
+        q.add_partition_offset("seek", 0, Offset::Offset(start + 1_000_000)).unwrap();
         let r = c.offsets_for_times(q, T).unwrap();
         assert_eq!(r.find_partition("seek", 0).unwrap().offset(), Offset::End);
     })

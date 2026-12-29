@@ -8,6 +8,8 @@ import { PaletteHost } from "@/components/palette";
 import { ReauthDialog } from "@/components/reauth-dialog";
 import { PAGE } from "@/components/repo/public-header";
 import { InShell } from "@/components/shell-context";
+import { DesksOverviewHost } from "@/components/desks/overview-open";
+import { OrgSheetHost } from "@/components/orgs/org-sheet-open";
 import { NewProjectHost } from "@/components/workspace/new-project-open";
 import { ProjectIcon } from "@/components/workspace/project-icon";
 import { Sidebar } from "@/components/workspace/sidebar";
@@ -130,6 +132,8 @@ export function PublicSheet({ back, repo, crumb, search, tabs, flush, children }
               </PhoneNav>
             )}
             <NewProjectHost />
+            <OrgSheetHost />
+            <DesksOverviewHost />
             <NewBotHost />
             <ReauthDialog />
             <PaletteHost />

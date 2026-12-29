@@ -365,6 +365,8 @@ impl Fargate {
                         .name(GUARD)
                         .image(&c.guard_image)
                         .essential(true)
+                        // The image has no entrypoint, only a command, which this replaces whole.
+                        .command("roll-fetch")
                         .command("proxy")
                         .command("--listen")
                         .command(c.port.to_string())
@@ -542,6 +544,10 @@ impl Fargate {
 impl Runtime for Fargate {
     fn name(&self) -> &'static str {
         "fargate"
+    }
+
+    fn holds_images(&self, host: &str) -> bool {
+        super::aws::own_registry(&self.cfg.execution_role, host)
     }
 
     /// The stack's task architecture (`X86_64`, `ARM64`).

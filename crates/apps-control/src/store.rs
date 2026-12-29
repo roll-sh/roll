@@ -2335,7 +2335,7 @@ impl Store {
         for t in ["saved_queries", "saved_query_versions", "query_results", "query_history"] {
             db.add_column(t, "source", "TEXT NOT NULL DEFAULT 'template'")?;
         }
-        db.execute("CREATE INDEX IF NOT EXISTS events_project ON events (project, seq)", ())?;
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS events_project ON events (project, seq)")?;
         db.migrate("apps:events_project", |c| {
             c.execute("UPDATE events SET project = (SELECT project FROM services WHERE services.id = events.service) WHERE project IS NULL AND service <> ''", ())?;
             // Project-level entries written before named their project in their data only.
@@ -2364,7 +2364,7 @@ impl Store {
         // At every start, not once: an older binary run in between (a rollback) makes
         // `notify_once (target, event)` again, and it would refuse every escalated copy.
         db.execute("DROP INDEX IF EXISTS notify_once", ())?;
-        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS notify_once_escalated ON notify_deliveries (target, event, escalated)", ())?;
+        db.ensure_schema("CREATE UNIQUE INDEX IF NOT EXISTS notify_once_escalated ON notify_deliveries (target, event, escalated)")?;
         // A link revocation that failed waits until `next_at` (doubling, an hour at most); one
         // failing an hour is said once (`reported`).
         db.add_column("link_revocations", "next_at", "INTEGER NOT NULL DEFAULT 0")?;
@@ -8972,6 +8972,27 @@ impl Store {
             |r| Ok(UsageAdd { cpu_seconds: r.get(0)?, gb_seconds: r.get(1)?, requests: r.get(2)?, egress_bytes: r.get(3)?, build_seconds: r.get(4)?, stored_gb_hours: r.get(5)? }),
         )?;
         Ok((rows, gone))
+    }
+
+    /// Every project that has services or used anything since `since_hour`, and what it used.
+    pub fn usage_by_project(&self, since_hour: i64) -> Result<Vec<(String, UsageAdd)>> {
+        let mut all: std::collections::BTreeMap<String, UsageAdd> = self.services_by_project()?.into_iter().map(|(_, p)| (p, UsageAdd::default())).collect();
+        for sql in [
+            "SELECT s.project, SUM(u.cpu_seconds), SUM(u.gb_seconds), SUM(u.requests), SUM(u.egress_bytes), SUM(u.build_seconds), SUM(u.stored_gb_hours) FROM usage u JOIN services s ON s.id = u.service WHERE u.hour >= ? GROUP BY s.project",
+            "SELECT project, SUM(cpu_seconds), SUM(gb_seconds), SUM(requests), SUM(egress_bytes), SUM(build_seconds), SUM(stored_gb_hours) FROM project_usage WHERE hour >= ? GROUP BY project",
+        ] {
+            let rows = self.db.query(sql, [since_hour], |r| Ok((r.get::<_, String>(0)?, UsageAdd { cpu_seconds: r.get(1)?, gb_seconds: r.get(2)?, requests: r.get(3)?, egress_bytes: r.get(4)?, build_seconds: r.get(5)?, stored_gb_hours: r.get(6)? })))?;
+            for (project, u) in rows {
+                let sum = all.entry(project).or_default();
+                *sum = sum.plus(&u);
+            }
+        }
+        Ok(all.into_iter().collect())
+    }
+
+    /// Every service's id and project.
+    pub fn services_by_project(&self) -> Result<Vec<(String, String)>> {
+        Ok(self.db.query("SELECT id, project FROM services", (), |r| Ok((r.get(0)?, r.get(1)?)))?)
     }
 
     pub fn project_usage(&self, project: &str, since_hour: i64) -> Result<UsageAdd> {

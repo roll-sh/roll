@@ -282,7 +282,7 @@
   /* As high as the line it stands on, with room for a thumb around it. */
   .pc-node .pc-asked button { position: relative; padding: 0 11px; font-size: 13px; }
   .pc-node .pc-asked button::after { content: ""; position: absolute; inset: -9px -3px -7px; }
-  .pc-note, .pc-note[data-long] { position: fixed; z-index: 5; inset: auto 16px 16px; width: auto; max-width: none; transform: none; display: flex; align-items: center; justify-content: space-between; min-height: 48px; padding: 4px 6px 4px 16px; line-height: 19px; border: 1px solid var(--pop-line); border-radius: 12px; background: var(--popover); font-size: 13.5px; text-align: left; }
+  .pc-note, .pc-note[data-long] { position: fixed; z-index: 5; inset: auto 16px 16px; width: auto; max-width: none; transform: none; display: flex; align-items: center; justify-content: space-between; min-height: 48px; padding: 4px 6px 4px 16px; line-height: 19px; border-radius: 12px; background: var(--popover); font-size: 13.5px; text-align: left; }
   .pc-note[data-long] { justify-content: flex-end; padding: 13px 6px 4px 16px; }
   .pc .pc-note button { height: 40px; min-width: 48px; font-size: 13.5px; }
   .pc .pc-rest button { min-height: 44px; font-size: 15px; }

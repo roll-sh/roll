@@ -33,7 +33,7 @@ const waiting = (id: string, action: string, over: object = {}): Approval => {
 const who = vi.hoisted(() => ({ session: { status: "signed_out" } as object }));
 vi.mock("@/lib/accounts-session", async (orig) => ({ ...(await orig<typeof import("@/lib/accounts-session")>()), useSession: () => who.session }));
 const elevations = vi.hoisted(() => [] as object[]);
-vi.mock("@/lib/roll-api", async (orig) => ({ ...(await orig<typeof import("@/lib/roll-api")>()), call: async () => pending.list, callQuiet: async (path: string) => (path.endsWith("/members") ? [{ user: "usr_lee", handle: "lee" }] : elevations) }));
+vi.mock("@/lib/roll-api", async (orig) => ({ ...(await orig<typeof import("@/lib/roll-api")>()), call: async (_: string, path: string) => (path === "/v1/orgs" ? [] : pending.list), callQuiet: async (path: string) => (path === "/v1/orgs" ? [] : path.endsWith("/members") ? [{ user: "usr_lee", handle: "lee" }] : elevations) }));
 const there = vi.hoisted(() => ({ secrets: [] as object[], previews: [] as object[] }));
 vi.mock("@/lib/home-waiting", async (orig) => ({ ...(await orig<typeof import("@/lib/home-waiting")>()), useSecretAsks: () => there.secrets, usePreviewAsks: () => there.previews }));
 

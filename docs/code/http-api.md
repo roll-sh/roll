@@ -371,11 +371,11 @@ GET /log?rev=&path=&author=&q=&since=&until=&follow=&limit=&cursor= → {items: 
      half of the larger, git log --follow's similarity: of 8 at most, the same name first, then extension, each 1 MB
      at most and not binary); an item where it had another name has path, and cursor_path is the name the next page
      goes on with (send it as path with the cursor). A page follows 4 renames with edits at most (its cursor goes on).
-     author: the author's name or email holds it; q: the message holds it (any case); since/until: authored at or
+     author: the author's name or email holds it, or it's the handle (`@` or not) of the person who made it (Author, below); q: the message holds it (any case); since/until: authored at or
      after / before (unix seconds). A page reads at most 20,000 changesets: cursor is where the next one starts whenever
      history goes on, so a page shorter than limit with a cursor stopped there (the filters matched nothing more in it).
 GET /blame/{rev}/{*path} → {rev /* as asked */, changeset /* resolved */, path, lines, complete: bool, binary: bool,
-      ranges: [{start, end /* 1-based, inclusive */, changeset, git_commit: sha | null, author: {name, email, time},
+      ranges: [{start, end /* 1-based, inclusive */, changeset, git_commit: sha | null, author: Author,
                 time, message /* first line */, before: id | null, before_path: string | null}]}
       first-parent history (`git blame --first-parent`); `before` is the range's changeset's first parent when
       the file was there or where the changeset moved it from (an exact rename: `before_path` is its name there); null where
@@ -408,8 +408,12 @@ and `changesets` that aren't on the default branch; `/blob` and `?format=diff` a
 `x-roll-outside: true` header. A team's own branches and changes don't.
 
 ChangesetSummary = {id, git_commit: sha | null, generation, parents: string[],
-                    author: {name, email, time}, message, files_changed}
-Changeset = ChangesetSummary & {committer: {name, email, time}, files: FileDiff[],
+                    author: Author, message, files_changed}
+Author = {name, email, time, handle? /* the roll person whose address it is, where they have a hand in the repo: they can work in it, or
+          landed, opened or reviewed something there. Their account's address, their linked GitHub or Google account's, GitHub's private
+          one, or roll's `<handle>@users.roll.sh`. A commit says any address it likes: it's who it says it's by, never proof. In a log,
+          a changeset, a compare and a blame */}
+Changeset = ChangesetSummary & {committer: Author, files: FileDiff[],
             change?: {number, title, outside} | null /* GET /changesets/{id}: the change it landed as, where one did (a pull request a host merged: the one whose head it is); outside: an outsider's title (lockdown) */}
 FileDiff = {path, old_path: string | null /* a renamed file's old name */, change: "added" | "modified" | "deleted" | "renamed" /* the
             same bytes under a new name (git's exact rename: the same kind of file, the same name first, never an
@@ -674,7 +678,7 @@ Change  = {id, repo_id, repo /* full name */, number /* per-repo, from 1 */, tit
            created_at, updated_at}
 Blocker   = {kind: "state" | "draft" | "untrusted" | "checks" | "settings" /* queue repos: the default branch's roll.toml can't be used, the queue holds */
                    | "ci" /* queue repos: roll couldn't run the queue's checks lately; holds the queue, keeps no change out of line */ | "needs_approval" | "needs_codeowner"
-                   | "rules_unread" /* the default branch's .roll/review.yaml or CODEOWNERS couldn't be read: the rules aren't known (a direct landing opens a change); try again */ | "paths_unknown" /* its paths aren't known (no merge base within 5,000 of its own commits: too far from the default branch, or an unrelated history that long), while code owners or auto-approval are on; merging the default branch fixes the first */ | "changes_requested"
+                   | "rules_unread" /* what a rule needs couldn't be read (the default branch's .roll/review.yaml or CODEOWNERS, its reviews, who wrote it): the rules aren't known (a direct landing opens a change); try again */ | "secret_unread" /* roll secrets couldn't be asked whether it adds a secret's value; try again. The operator's `bypass` lands over it, audited as `secret_unread_bypass` */ | "paths_unknown" /* its paths aren't known (no merge base within 5,000 of its own commits: too far from the default branch, or an unrelated history that long), while code owners or auto-approval are on; merging the default branch fixes the first */ | "changes_requested"
                    | "unresolved_threads" | "review_pending" | "review_required"
                    | "base_branch" /* a host's merge request into another branch than the default one: roll lands on the default branch only, so its host merges it; no bypass lands over it */
                    | "visual" /* its preview's pages differ from main's, or a flow failed where main's didn't, and nobody accepted them (visual_review = "required") */

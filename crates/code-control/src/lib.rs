@@ -6,6 +6,7 @@ pub mod agents;
 pub mod ai;
 pub mod api;
 pub mod archive;
+pub mod authors;
 pub mod bots;
 pub mod broken;
 pub mod ci;
@@ -460,13 +461,23 @@ impl From<code_sql::Error> for Error {
     }
 }
 
+impl Error {
+    /// `what` isn't there for whoever asked, unless that can't be told just now.
+    pub(crate) fn or_not_found(self, what: impl FnOnce() -> String) -> Error {
+        match self {
+            e @ Error::Unavailable(_) => e,
+            _ => Error::NotFound(what()),
+        }
+    }
+}
+
 /// What a database error means for the caller, when it isn't a plain 500.
 fn db_error(e: &code_sql::Error) -> Option<Error> {
     match e {
         code_sql::Error::CommitUnknown(_) => Some(Error::Unavailable(
             "lost the database connection while saving; it may or may not have been saved, so check before retrying".into(),
         )),
-        code_sql::Error::PoolTimeout(_) => Some(Error::Unavailable("the database is busy; try again shortly".into())),
+        code_sql::Error::PoolTimeout(_) | code_sql::Error::Unavailable(_) => Some(Error::Unavailable("the database is busy; try again shortly".into())),
         // Postgres text can't hold NUL characters (SQLite's can): that's the caller's input.
         e if e.to_string().contains(NUL_TEXT) => Some(Error::Invalid("text can't contain NUL (\\u0000) characters".into())),
         _ => None,
@@ -673,6 +684,8 @@ pub struct Code {
     pub(crate) mailbox: std::sync::OnceLock<Arc<dyn mail::Mailbox>>,
     /// roll-access's answer to "may this grant read that repo" ([`Code::set_grant_reach`]).
     pub(crate) grant_reach: std::sync::OnceLock<Arc<dyn GrantReach>>,
+    /// The addresses people's accounts have, once rolld plugged them in ([`Code::set_addresses`]).
+    pub(crate) addresses: std::sync::OnceLock<Arc<dyn authors::Addresses>>,
     /// roll-access's flow guard policy for `/v1/code/mcp` ([`Code::set_flow_policy`]).
     pub(crate) flow_policy: std::sync::OnceLock<Arc<dyn FlowPolicy>>,
     /// roll's platform for bots' turns ([`Code::set_platform`]).
@@ -893,6 +906,7 @@ impl Code {
             profile_secrets: parking_lot::RwLock::new(None),
             mailbox: std::sync::OnceLock::new(),
             grant_reach: std::sync::OnceLock::new(),
+            addresses: std::sync::OnceLock::new(),
             flow_policy: std::sync::OnceLock::new(),
             platform: std::sync::OnceLock::new(),
             org_reach: std::sync::OnceLock::new(),

@@ -9,7 +9,8 @@
 //!
 //! Per Kafka's rules: records without a key are dropped, tombstones (null values) are kept for
 //! `delete.retention.ms` (measured from the tombstone's timestamp), records of aborted
-//! transactions are dropped, and transaction markers are kept.
+//! transactions are dropped, and transaction markers are kept. If the last record of the prefix goes,
+//! an empty batch keeps the offsets: a log that's opened from its chunks ends where they do.
 
 use crate::broker::{Broker, Partition, Stream, Topic};
 use crate::config;
@@ -207,7 +208,12 @@ impl Broker {
         let mut held: Vec<Option<Bytes>> = Vec::with_capacity(plan.chunks.len());
         let mut held_bytes = 0;
         for c in &plan.chunks {
-            let data = self.chunk_uncached(stream, c).await?;
+            let data = match self.chunk_uncached(stream, c).await {
+                Ok(data) => data,
+                // The next pass has its replacement.
+                Err(e) if self.chunk_replaced(topic, p, log, c, &e).await => return Ok(None),
+                Err(e) => return Err(e),
+            };
             index(&data, plan.log_start, &plan.aborted, &mut map)?;
             held_bytes += data.len() as u64;
             held.push((held_bytes <= HOLD_BYTES).then_some(data));
@@ -227,15 +233,22 @@ impl Broker {
             };
             for (h, b) in rewrite(&data, &plan, &map, tombstone_cutoff, &mut stats)? {
                 if pending_bytes > 0 && pending_bytes + b.len() > max_chunk {
-                    written.push(self.put_compacted(stream, topic, p, generation, std::mem::take(&mut pending)).await?);
+                    written.push(self.put_compacted(stream, topic, p, (generation, log.tenure()), std::mem::take(&mut pending)).await?);
                     pending_bytes = 0;
                 }
                 pending_bytes += b.len();
                 pending.push((h, b));
             }
         }
+        // The log goes on from the plan's end, whatever is left of its last batch.
+        let kept = pending.last().map(|(h, _)| h.last_offset()).or(written.last().map(|c| c.last));
+        let gap = kept.map_or(plan.chunks[0].first, |last| last + 1);
+        if gap < plan.end {
+            let b = batch::empty(gap, plan.end - 1);
+            pending.push((batch::parse_header(&b)?, b));
+        }
         if !pending.is_empty() {
-            written.push(self.put_compacted(stream, topic, p, generation, pending).await?);
+            written.push(self.put_compacted(stream, topic, p, (generation, log.tenure()), pending).await?);
         }
 
         let discard = |b: &Broker, chunks: Vec<Chunk>| {
@@ -251,7 +264,7 @@ impl Broker {
             return Ok(None);
         }
         let firsts: Vec<i64> = plan.chunks.iter().map(|c| c.first).collect();
-        let old = match self.store.replace_chunks(&stream.id, &topic.id, p.index, &firsts, &written, now()) {
+        let old = match self.store.replace_chunks(&stream.id, log.tenure(), &topic.id, p.index, &firsts, &written, now()) {
             // Only the old chunks no branch still reads.
             Ok(free) => free,
             Err(err) => {
@@ -282,7 +295,7 @@ impl Broker {
         Ok(Some(stats))
     }
 
-    async fn put_compacted(&self, s: &Stream, t: &Topic, p: &Partition, generation: i64, batches: Vec<(Header, Bytes)>) -> anyhow::Result<Chunk> {
+    async fn put_compacted(&self, s: &Stream, t: &Topic, p: &Partition, (generation, tenure): (i64, Option<i64>), batches: Vec<(Header, Bytes)>) -> anyhow::Result<Chunk> {
         let first = batches[0].0.base_offset;
         let last = batches.last().unwrap().0.last_offset();
         let max_timestamp = batches.iter().map(|(h, _)| h.max_timestamp).max().unwrap_or(-1);
@@ -290,8 +303,9 @@ impl Broker {
         for (_, b) in &batches {
             data.extend_from_slice(b);
         }
-        let key = config::compacted_chunk_key(&s.id, &t.id, p.index, first, last, generation, self.tenure_of(s)?);
+        let key = config::compacted_chunk_key(&s.id, &t.id, p.index, first, last, generation, tenure);
         let chunk = Chunk { first, last, max_timestamp, bytes: data.len() as u64, key };
+        self.under(s, tenure)?;
         self.objects.put(&chunk.key, data.freeze()).await?;
         s.usage.puts.fetch_add(1, Ordering::Relaxed);
         Ok(chunk)

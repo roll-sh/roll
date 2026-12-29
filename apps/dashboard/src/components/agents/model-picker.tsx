@@ -262,7 +262,7 @@ export function ModelPicker({
           ? { side: launcher ? "none" : "shift", align: "shift", fallbackAxisSide: "none" }
           : { fallbackAxisSide: "none" })}
         aria-label="Choose a model"
-        className={cn("overflow-hidden", composer && "agent-picker w-[min(31rem,calc(100vw-3rem))]")}
+        className={cn("overflow-hidden", composer && "w-[min(31rem,calc(100vw-3rem))]")}
         finalFocus={finalFocus}
       >
         <PickerContent providers={providers} value={value} onChange={onChange} onClose={() => setOpen(false)} multi={multi} composer={composer} />

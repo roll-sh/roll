@@ -5,7 +5,7 @@
 //! it changed. It holds until the database's next one, so one that sleeps has none, and any day can be added up
 //! later, for any price.
 
-use crate::{Catalog, Control, DAY_MS, Result};
+use crate::{Catalog, Control, DAY_MS, RECOVER_DAYS, Result};
 use code_sql::{OptionalExtension, params};
 use std::collections::HashMap;
 
@@ -157,6 +157,7 @@ impl Control {
             self.catalog.paid_by(&now)?;
         }
         self.catalog.sql().execute("DELETE FROM usage_days WHERE day < ?1 AND id NOT IN (SELECT id FROM databases)", params![ended - GONE_DAYS])?;
+        self.catalog.forget_counters((ended - RECOVER_DAYS) * DAY_MS)?;
         self.catalog.set_billed(ended)
     }
 }

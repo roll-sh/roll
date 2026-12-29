@@ -893,7 +893,7 @@ fn every_tool() -> Vec<Value> {
                 "repo": repo,
                 "rev": rev,
                 "path": s("Only changesets touching this path"),
-                "author": s("Only changesets whose author's name or email holds this (any case)"),
+                "author": s("Only changesets whose author's name or email holds this (any case), or by the person with this handle"),
                 "query": s("Only changesets whose message holds this (any case)"),
                 "since": int("Only changesets authored at or after this time (unix seconds)"),
                 "until": int("Only changesets authored before this time (unix seconds)"),
@@ -2371,10 +2371,7 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
                 }
             }
         };
-        let release = if outside { tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, work).await.unwrap_or(false) } else {
-            work.await;
-            true
-        };
+        let release = if outside { tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, work).await.unwrap_or(false) } else { work.await };
         if !release {
             let text = roll_auth::lockdown::HELD;
             result = json!({ "content": [{ "type": "text", "text": text }], "structuredContent": { "held": true, "error": text }, "isError": true });

@@ -69,6 +69,57 @@ pub fn ts_kind(class: u32) -> Option<super::tsearch::TsKind> {
     })
 }
 
+/// The objects in the temporary schemas of the proc array slots `of` takes, of every kind that has a schema. (Not what
+/// goes with one of them: indexes, row types, array types.)
+pub fn temporary_objects(cat: &Catalog, of: impl Fn(i32) -> bool) -> Vec<Addr> {
+    let schemas: BTreeSet<u32> = cat.schemas.values().filter(|s| temporary_slot(&s.name).is_some_and(&of)).map(|s| s.oid).collect();
+    if schemas.is_empty() {
+        return Vec::new();
+    }
+    let here = |s: u32| schemas.contains(&s);
+    let mut out: Vec<Addr> = Vec::new();
+    // (Told by the tables' index: a big catalog's tables are read on demand.)
+    if cat.tables.ix().rows.temporary != 0 {
+        out.extend(cat.tables.values().filter(|x| here(x.schema)).map(|x| (REL, x.oid, 0)));
+    }
+    out.extend(cat.views.values().filter(|x| here(x.schema)).map(|x| (REL, x.oid, 0)));
+    out.extend(cat.sequences.values().filter(|x| here(x.schema)).map(|x| (REL, x.oid, 0)));
+    out.extend(cat.functions.values().filter(|x| here(x.schema)).map(|x| (PROC, x.oid, 0)));
+    out.extend(types_and_others(cat, &schemas));
+    out
+}
+
+/// The proc array slots that have a temporary schema.
+pub fn temporary_slots(cat: &Catalog) -> Vec<i32> {
+    cat.schemas.values().filter_map(|s| temporary_slot(&s.name)).collect()
+}
+
+fn temporary_slot(schema: &str) -> Option<i32> {
+    schema.strip_prefix("pg_temp_")?.parse().ok()
+}
+
+/// `temporary_objects` but relations and functions.
+fn types_and_others(cat: &Catalog, schemas: &BTreeSet<u32>) -> Vec<Addr> {
+    let here = |s: u32| schemas.contains(&s);
+    let mut out: Vec<Addr> = Vec::new();
+    out.extend(cat.enums.values().filter(|x| here(x.schema)).map(|x| (TYPE, x.oid, 0)));
+    out.extend(cat.domains.values().filter(|x| here(x.schema)).map(|x| (TYPE, x.oid, 0)));
+    out.extend(cat.composites.values().filter(|x| here(x.schema)).map(|x| (TYPE, x.oid, 0)));
+    out.extend(cat.ranges.values().filter(|x| here(x.schema)).map(|x| (TYPE, x.oid, 0)));
+    out.extend(cat.base_types.values().filter(|x| here(x.ty.schema)).map(|x| (TYPE, x.oid(), 0)));
+    out.extend(cat.operators.values().filter(|x| here(x.schema)).map(|x| (OPERATOR, x.oid, 0)));
+    out.extend(cat.opclasses.values().filter(|x| here(x.schema)).map(|x| (OPCLASS, x.oid, 0)));
+    out.extend(cat.opfamilies.values().filter(|x| here(x.schema)).map(|x| (OPFAMILY, x.oid, 0)));
+    out.extend(cat.collations.values().filter(|x| here(x.namespace)).map(|x| (COLLATION, x.oid, 0)));
+    out.extend(cat.conversions.values().filter(|x| here(x.schema)).map(|x| (CONVERSION, x.oid, 0)));
+    out.extend(cat.statistics.values().filter(|x| here(x.schema)).map(|x| (STATEXT, x.oid, 0)));
+    out.extend(cat.ts_dicts.values().filter(|x| here(x.namespace)).map(|x| (TSDICT, x.oid, 0)));
+    out.extend(cat.ts_configs.values().filter(|x| here(x.namespace)).map(|x| (TSCONFIG, x.oid, 0)));
+    out.extend(cat.ts_parsers.values().filter(|x| here(x.namespace)).map(|x| (TSPARSER, x.oid, 0)));
+    out.extend(cat.ts_templates.values().filter(|x| here(x.namespace)).map(|x| (TSTEMPLATE, x.oid, 0)));
+    out
+}
+
 /// plpgsql: the language, its extension and the extension's functions.
 pub const PLPGSQL_LANG: u32 = 13681;
 pub const PLPGSQL_EXT: u32 = 13677;
@@ -780,7 +831,7 @@ impl Wanted {
 /// can't follow (a function, a schema, a type other than a row type, ...), when the
 /// catalog has pg_depend edits, or when the walk fails (a required object): the whole
 /// catalog's dependencies are then derived, as before.
-pub fn scoped_dependents(ctx: &ExecCtx, cat: &Arc<Catalog>, roots: &[Addr]) -> Option<Vec<Target>> {
+pub fn scoped_dependents(ctx: &ExecCtx, cat: &Arc<Catalog>, roots: &[Addr], keep_extensions: bool) -> Option<Vec<Target>> {
     if roots.is_empty() || !cat.depend_edits.is_empty() {
         return None;
     }
@@ -801,7 +852,7 @@ pub fn scoped_dependents(ctx: &ExecCtx, cat: &Arc<Catalog>, roots: &[Addr]) -> O
             scope.add(e);
         }
         let deps = depends_in(ctx, cat, &scope);
-        let targets = find_dependents_in(cat, &deps, roots, Some(&scope)).ok()?;
+        let targets = find_dependents_in(cat, &deps, roots, Some(&scope), keep_extensions).ok()?;
         todo = (targets.iter().map(|t| t.obj))
             .filter(|o| !seen.contains(&(o.0, o.1)))
             .collect();
@@ -2427,6 +2478,8 @@ pub struct Required {
 }
 
 struct Walk<'d> {
+    /// PERFORM_DELETION_SKIP_EXTENSIONS.
+    keep_extensions: bool,
     deps: &'d [Depend],
     pending: &'d [Addr],
     targets: Vec<Target>,
@@ -2535,8 +2588,8 @@ impl Walk<'_> {
                 // A member of the extension whose script is running may go (its update
                 // scripts drop objects of their own), and a session's temporary object at its end.
                 'e' if other.0 == EXTENSION
-                    && (crate::session::ddl::extension::creating_extension() == Some(other.1)
-                        || crate::session::ddl::keeps_extensions()) => {}
+                    && (self.keep_extensions
+                        || crate::session::ddl::extension::creating_extension() == Some(other.1)) => {}
                 'i' | 'e' => {
                     if stack.is_empty() {
                         if self.pending.contains(&other) {
@@ -2652,13 +2705,15 @@ fn stack_present_add_flags(stack: &mut [(Addr, u16)], obj: Addr, flags: u16) -> 
     found
 }
 
-/// Everything deleting `roots` (together) deletes, in deletion order (`performMultipleDeletions`).
+/// Everything deleting `roots` (together) deletes, in deletion order (`performMultipleDeletions`). `keep_extensions`:
+/// an object goes without the extension it is a member of (PERFORM_DELETION_SKIP_EXTENSIONS).
 pub fn find_dependents(
     cat: &Catalog,
     deps: &[Depend],
     roots: &[Addr],
+    keep_extensions: bool,
 ) -> Result<Vec<Target>, Required> {
-    find_dependents_in(cat, deps, roots, None)
+    find_dependents_in(cat, deps, roots, None, keep_extensions)
 }
 
 /// `find_dependents` over the rows of `scope`'s objects (`depends_in`).
@@ -2667,6 +2722,7 @@ fn find_dependents_in(
     deps: &[Depend],
     roots: &[Addr],
     scope: Option<&Scope>,
+    keep_extensions: bool,
 ) -> Result<Vec<Target>, Required> {
     let mut w = Walk {
         deps,
@@ -2677,6 +2733,7 @@ fn find_dependents_in(
         by_ref: deps_by(deps, |d| d.refobj),
         target_ix: Default::default(),
         met: Default::default(),
+        keep_extensions,
     };
     for &r in roots {
         w.find(r, flag::ORIGINAL, &mut Vec::new())?;

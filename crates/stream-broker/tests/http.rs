@@ -125,6 +125,8 @@ async fn produce_formats_and_partitioning() {
     let tb = TestBroker::start("http-produce").await;
     let (c, base) = (client(), format!("{}/v1/streams/test", tb.http));
     create_topic(&c, &tb.http, "test", "events", 4).await;
+    // (The first record is from 2023: retention would take it at any time.)
+    ok(c.patch(format!("{base}/topics/events")).json(&json!({ "configs": { "retention.ms": "-1" } }))).await;
     let url = format!("{base}/topics/events/records");
 
     // One JSON record, with a key, headers and a timestamp.
@@ -190,6 +192,8 @@ async fn stateless_reads_offsets_timestamps_long_poll() {
     let tb = TestBroker::start("http-read").await;
     let (c, base) = (client(), format!("{}/v1/streams/test", tb.http));
     create_topic(&c, &tb.http, "test", "log", 1).await;
+    // (Its records are from 1970: retention would take them at any time.)
+    ok(c.patch(format!("{base}/topics/log")).json(&json!({ "configs": { "retention.ms": "-1" } }))).await;
     let url = format!("{base}/topics/log/records");
     let recs: Vec<Value> = (0..100).map(|i| json!({ "value": i, "timestamp": 1_000_000 + i * 1000 })).collect();
     ok(c.post(&url).json(&recs)).await;
@@ -345,9 +349,17 @@ async fn managed_groups_share_partitions_and_redeliver() {
     let (got, _) = group_read(&c, &format!("{url}?group=workers&consumer=rescuer"), 1).await;
     assert_eq!(got, vec![100]);
 
+    // A consumer whose connection broke while it waited goes on with its partitions.
+    let gone = c.get(format!("{url}?group=workers&consumer=rescuer&wait_ms=20000")).timeout(Duration::from_millis(500)).send().await;
+    assert!(gone.is_err(), "{gone:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    ok(c.post(&url).json(&json!({ "value": 101, "partition": 0 }))).await;
+    let (got, _) = group_read(&c, &format!("{url}?group=workers&consumer=rescuer&wait_ms=100"), 1).await;
+    assert_eq!(got, vec![101]);
+
     // Manual commits.
     ok(c.post(&url).json(&json!({ "value": 200, "partition": 1 }))).await;
-    let (got, last) = group_read(&c, &format!("{url}?group=manual&commit=manual"), 41).await;
+    let (got, last) = group_read(&c, &format!("{url}?group=manual&commit=manual"), 42).await;
     assert!(got.contains(&200));
     let consumer = last["consumer"].as_str().unwrap().to_string();
     assert!(consumer.starts_with("http-"));
@@ -370,12 +382,12 @@ async fn managed_groups_share_partitions_and_redeliver() {
     })
     .await
     .unwrap();
-    assert_eq!(committed, 42);
+    assert_eq!(committed, 43);
     let (st, _) = status(c.post(format!("{}/v1/streams/test/groups/manual/reset", tb.http)).json(&json!({ "topic": "jobs", "to": "earliest" }))).await;
     assert_eq!(st, StatusCode::CONFLICT, "active HTTP consumers block resets");
     ok(c.delete(format!("{base}/groups/manual/consumers/{consumer}"))).await;
     let r = ok(c.post(format!("{}/v1/streams/test/groups/manual/reset", tb.http)).json(&json!({ "topic": "jobs", "to": "earliest" }))).await;
-    assert_eq!(r["lag"], 42);
+    assert_eq!(r["lag"], 43);
     let groups = ok(c.get(format!("{}/v1/streams/test/groups", tb.http))).await;
     assert!(groups.as_array().unwrap().iter().any(|g| g["group_id"] == "manual"));
 }
@@ -464,7 +476,7 @@ async fn confluent_rest_v3() {
     let cid = clusters["data"][0]["cluster_id"].as_str().unwrap().to_string();
     assert_eq!(cid, tb.broker.find_stream("test").unwrap().cluster_id);
 
-    let t = ok(c.post(format!("{base}/clusters/{cid}/topics")).json(&json!({ "topic_name": "v3", "partitions_count": 2, "configs": [{ "name": "retention.ms", "value": "60000" }] }))).await;
+    let t = ok(c.post(format!("{base}/clusters/{cid}/topics")).json(&json!({ "topic_name": "v3", "partitions_count": 2, "configs": [{ "name": "retention.ms", "value": "-1" }] }))).await;
     assert_eq!(t["partitions_count"], 2);
     assert_eq!(ok(c.get(format!("{base}/clusters/{cid}/topics"))).await["data"].as_array().unwrap().len(), 1);
     assert_eq!(ok(c.get(format!("{base}/clusters/{cid}/topics/v3/partitions"))).await["data"].as_array().unwrap().len(), 2);
@@ -627,4 +639,33 @@ async fn a_branch_starts_from_the_parents_records_and_offsets() {
     assert_eq!(offsets_and_values(&c, &parent, "orders", 0, "").await.last().unwrap(), &(10, "parent".to_string()));
     assert!(offsets_and_values(&c, &parent, "orders", 1, "").await.contains(&(10, "open".to_string())), "committed in the parent");
     assert_eq!(offsets_and_values(&c, &branch, "orders", 1, "").await.len(), 10, "still aborted in the branch");
+}
+
+/// A consumer that has read everything keeps its place for as long as it asks, and a while longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_in_use_keeps_its_offsets() {
+    let tb = TestBroker::start_with("http-in-use", |c| {
+        c.groups.offsets_retention_ms = 2_000;
+        c.groups.max_session_timeout_ms = 500;
+    })
+    .await;
+    let c = client();
+    create_topic(&c, &tb.http, "test", "quiet", 1).await;
+    let url = format!("{}/v1/streams/test/topics/quiet/records", tb.http);
+    ok(c.post(&url).json(&json!({ "value": 0 }))).await;
+    let row = stream_broker::store::OffsetRow { topic: "quiet".into(), partition: 0, offset: 1, leader_epoch: -1, metadata: None, committed_at: stream_broker::ids::now() - 3600 };
+    let (b, stream) = (tb.broker.clone(), tb.stream_id.clone());
+    b.store.commit_offsets(&stream, None, "g", &[row]).unwrap();
+    let left = || {
+        b.groups.expire_offsets(&b);
+        b.store.offsets(&stream, "g").unwrap().len()
+    };
+    // (Its first read commits its place once more. After that nothing is new.)
+    for _ in 0..8 {
+        assert!(values(&ok(c.get(format!("{url}?group=g&consumer=c&wait_ms=100"))).await).is_empty());
+        assert_eq!(left(), 1);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    assert_eq!(left(), 0);
 }

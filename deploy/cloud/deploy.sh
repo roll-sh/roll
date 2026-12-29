@@ -347,20 +347,24 @@ prune_releases() {
 # older than the last 30 the repository keeps (its lifecycle policy): a node that ECS replaces
 # (Spot, a failed instance, scaling out) or a rollback would then have nothing to pull. Each image
 # the fleet may need carries a live-<tag> tag, which the policy's second rule never expires: the
-# tasks' image, the one a rollback goes back to, and the stack's fetch image (isolated tasks'
-# templates name fetch-<ImageTag>). Any other image's live- tag goes (only the tag).
+# tasks' image and the one a rollback goes back to, each with its fetch image, and the stack's
+# fetch image (isolated tasks' templates name fetch-<ImageTag>). Any other image's live- tag goes (only the tag).
 LIVE=live-
 
 stack_image_tag() {
   aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Parameters[?ParameterKey=='ImageTag'].ParameterValue | [0]" --output text
 }
 
-# Tags live-<tag> onto the images of task definitions $@ and the stack's fetch image, and takes
+# Tags live-<tag> onto the images of task definitions $@, theirs and the stack's fetch images, and takes
 # it off every other one. Fails (status 1) when it can't.
 protect_images() {
   local keep=() td t it tags
   for td in "$@"; do
-    [ -n "$td" ] && keep+=("$(tag_of "$td")")
+    [ -n "$td" ] || continue
+    t=$(tag_of "$td")
+    keep+=("$t")
+    # A stack update passes this tag as ImageTag, and the isolated tasks' templates then name it.
+    ! image_exists "fetch-$t" || keep+=("fetch-$t")
   done
   it=$(stack_image_tag) && [ -n "$it" ] && [ "$it" != None ] && image_exists "fetch-$it" && keep+=("fetch-$it")
   for t in "${keep[@]}"; do

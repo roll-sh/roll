@@ -11,7 +11,8 @@
 //!     WIRE_WAITS_REF=127.0.0.1:55499 WIRE_WAITS_PASSWORD=pw \
 //!       cargo test -p pg-engine --test wire_waits -- --ignored --nocapture
 //!
-//! (it makes and drops a database `wire_waits` there and prints the transcript).
+//! (it makes and drops a database `wire_waits` there and prints the transcript; the reference needs
+//! max_prepared_transactions).
 
 use pg_engine::engine::{Engine, EngineOptions};
 use pg_engine::server::{AuthMethod, ServerOptions};
@@ -43,7 +44,7 @@ impl Target {
             shared_preload_libraries: Vec::new(),
             locale: Default::default(),
             outbound: Vec::new(),
-            max_prepared_transactions: 0,
+            max_prepared_transactions: 2,
             auth_files: Default::default(),
             settings: Vec::new(),
         };
@@ -432,6 +433,77 @@ async fn session_timeout_cases(t: &Target) -> Vec<String> {
     out
 }
 
+/// lock_timeout and transaction_timeout changed while a statement or a transaction runs: a lock wait has the value there is
+/// then (55P03; 57014, the statement_timeout behind it, where there is none), and transaction_timeout's clock starts and
+/// stops as assign_transaction_timeout has it. `~n` is n idle milliseconds. All at the same time, each its own session.
+async fn changed_limit_cases(t: &Target) -> Vec<String> {
+    let cases: &[(&str, &[&str])] = &[
+        ("SET LOCAL in a DO block", &["DO $$ BEGIN SET LOCAL lock_timeout = 200; PERFORM pg_advisory_lock(7); END $$"]),
+        ("SET LOCAL in a DO block, a row", &["DO $$ BEGIN SET LOCAL lock_timeout = 200; UPDATE t SET v = 1 WHERE id = 5; END $$"]),
+        ("SET LOCAL in a DO block, DDL", &["DO $$ BEGIN SET LOCAL lock_timeout = 200; ALTER TABLE t ADD z int; END $$"]),
+        ("set_config in the select list", &["SELECT set_config('lock_timeout', '200', false), pg_advisory_lock(7)"]),
+        ("a function's SET clause", &["SELECT limited('pg_advisory_lock(7)')"]),
+        ("a function's SET clause is over", &["DO $$ BEGIN PERFORM limited('1'); PERFORM pg_advisory_lock(7); END $$"]),
+        ("lifted in a DO block", &["SET lock_timeout = 200", "DO $$ BEGIN SET LOCAL lock_timeout = 0; PERFORM pg_advisory_lock(7); END $$"]),
+        ("RESET in a DO block", &["SET lock_timeout = 200", "DO $$ BEGIN RESET lock_timeout; PERFORM pg_advisory_lock(7); END $$"]),
+        ("RESET ALL in a block", &["SET lock_timeout = 200", "BEGIN", "RESET ALL", "SET statement_timeout = 1500", "SELECT pg_advisory_lock(7)"]),
+        ("undone by an exception", &["DO $$ BEGIN BEGIN SET LOCAL lock_timeout = 200; RAISE division_by_zero; EXCEPTION WHEN division_by_zero THEN END; PERFORM pg_advisory_lock(7); END $$"]),
+        ("its lifting undone by an exception", &["DO $$ BEGIN SET LOCAL lock_timeout = 200; BEGIN SET LOCAL lock_timeout = 0; RAISE division_by_zero; EXCEPTION WHEN division_by_zero THEN END; PERFORM pg_advisory_lock(7); END $$"]),
+        ("SET, then COMMIT in a DO block", &["DO $$ BEGIN SET lock_timeout = 200; COMMIT; PERFORM pg_advisory_lock(7); END $$"]),
+        ("SET LOCAL, then COMMIT in a DO block", &["DO $$ BEGIN SET LOCAL lock_timeout = 200; COMMIT; PERFORM pg_advisory_lock(7); END $$"]),
+        ("transaction_timeout in a DO block", &["DO $$ BEGIN SET LOCAL transaction_timeout = 300; PERFORM pg_sleep(1); END $$"]),
+        ("transaction_timeout lifted in a DO block", &["SET transaction_timeout = 300", "DO $$ BEGIN SET LOCAL transaction_timeout = 0; PERFORM pg_sleep(0.7); END $$"]),
+        ("transaction_timeout SET LOCAL, then COMMIT", &["DO $$ BEGIN SET LOCAL transaction_timeout = 300; COMMIT; PERFORM pg_sleep(0.7); END $$"]),
+        ("transaction_timeout SET, then COMMIT", &["DO $$ BEGIN SET transaction_timeout = 300; COMMIT; PERFORM pg_sleep(1); END $$"]),
+        ("transaction_timeout set in a block, idle at once", &["BEGIN", "SET transaction_timeout = 300", "~800"]),
+        ("transaction_timeout raised in a block", &["SET transaction_timeout = 500", "BEGIN", "SET transaction_timeout = 5000", "SELECT pg_sleep(1)"]),
+        ("transaction_timeout lowered in a block", &["SET transaction_timeout = 5000", "BEGIN", "SET transaction_timeout = 300", "SELECT pg_sleep(0.7)"]),
+        ("transaction_timeout undone with a savepoint", &["BEGIN", "SAVEPOINT s", "SET transaction_timeout = 300", "ROLLBACK TO s", "SELECT pg_sleep(0.7)"]),
+        ("transaction_timeout undone with a savepoint, set again", &["BEGIN", "SAVEPOINT s", "SET transaction_timeout = 700", "ROLLBACK TO s", "SET transaction_timeout = 5000", "SELECT pg_sleep(1.2)"]),
+        ("transaction_timeout's lifting undone with a savepoint", &["SET transaction_timeout = 500", "BEGIN", "SAVEPOINT s", "SET transaction_timeout = 0", "ROLLBACK TO s", "SELECT pg_sleep(1)"]),
+        ("transaction_timeout after an error", &["SET transaction_timeout = 500", "BEGIN", "SAVEPOINT s", "SELECT 1/0", "~800", "ROLLBACK TO s"]),
+        ("transaction_timeout in a function's SET clause", &["SET transaction_timeout = 5000", "BEGIN", "SET transaction_timeout = 0", "SELECT ended('pg_sleep(1)')"]),
+        ("transaction_timeout in a function's SET clause, over", &["DO $$ BEGIN PERFORM ended('1'); PERFORM pg_sleep(0.7); END $$"]),
+        ("transaction_timeout lifted by a function's SET clause", &["SET transaction_timeout = 500", "DO $$ BEGIN PERFORM unlimited('pg_sleep(0.8)'); END $$", "DO $$ BEGIN PERFORM unlimited('1'); PERFORM pg_sleep(1); END $$"]),
+        ("transaction_timeout runs from BEGIN", &["SET transaction_timeout = 500", "~800", "BEGIN", "SELECT pg_sleep(0.1)", "COMMIT", "BEGIN", "~800"]),
+        ("transaction_timeout runs from AND CHAIN", &["SET transaction_timeout = 1000", "BEGIN", "SELECT pg_sleep(0.7)", "COMMIT AND CHAIN", "SELECT pg_sleep(0.7)", "ROLLBACK AND CHAIN", "~1300"]),
+        ("transaction_timeout and a prepared transaction", &["SET transaction_timeout = 300", "BEGIN", "INSERT INTO u VALUES (77)", "PREPARE TRANSACTION 'limits'", "~700", "COMMIT PREPARED 'limits'"]),
+    ];
+    let holder = t.connect(DB).await;
+    holder.batch_execute("CREATE FUNCTION limited(q text) RETURNS void LANGUAGE plpgsql SET lock_timeout = 200 AS $$ BEGIN EXECUTE 'SELECT ' || q; END $$;
+        CREATE FUNCTION ended(q text) RETURNS void LANGUAGE plpgsql SET transaction_timeout = 300 AS $$ BEGIN EXECUTE 'SELECT ' || q; END $$;
+        CREATE FUNCTION unlimited(q text) RETURNS void LANGUAGE plpgsql SET transaction_timeout = 0 AS $$ BEGIN EXECUTE 'SELECT ' || q; END $$;").await.unwrap();
+    holder.batch_execute("BEGIN; SELECT pg_advisory_xact_lock(7); UPDATE t SET v = v WHERE id = 5").await.unwrap();
+    let mut running = Vec::new();
+    for &(name, steps) in cases {
+        let (c, ended) = connect_watched(t).await;
+        running.push(tokio::spawn(async move {
+            c.batch_execute("SET statement_timeout = 1500").await.unwrap();
+            let mut got = Vec::new();
+            for s in steps {
+                match s.strip_prefix('~') {
+                    Some(ms) => tokio::time::sleep(Duration::from_millis(ms.parse().unwrap())).await,
+                    None => got.push(full(c.simple_query(s).await)),
+                }
+            }
+            got.push(full(c.simple_query("SELECT 1").await));
+            drop(c);
+            let end = match tokio::time::timeout(Duration::from_secs(5), ended).await {
+                Ok(Ok(Ok(()))) => "closed cleanly".to_string(),
+                Ok(Ok(Err(e))) => full::<()>(Err(e)),
+                _ => "still open".to_string(),
+            };
+            format!("{name}: {}; connection: {end}", got.join(", "))
+        }));
+    }
+    let mut out = Vec::new();
+    for r in running {
+        out.push(r.await.unwrap());
+    }
+    holder.batch_execute("ROLLBACK").await.unwrap();
+    out
+}
+
 /// A connection whose task's end (the error it ended with: a FATAL sent while idle) is kept.
 async fn connect_watched(
     t: &Target,
@@ -482,13 +554,17 @@ async fn deadlock_and_signal_cases(t: &Target) -> Vec<String> {
     let mut out = Vec::new();
     // (holder steps, victim steps; then the holder's last step waits and the victim's
     // closes the cycle: the victim runs the deadlock check first, deadlock_timeout 100ms.)
-    let deadlocks: [(&str, &str, &str, &str, &str); 3] = [
+    let deadlocks: [(&str, &str, &str, &str, &str); 4] = [
         ("rows", "UPDATE t SET v = v WHERE id = 1", "UPDATE t SET v = v WHERE id = 2",
          "UPDATE t SET v = v WHERE id = 2", "UPDATE t SET v = v WHERE id = 1"),
         ("relations", "LOCK TABLE t IN SHARE MODE", "LOCK TABLE u IN SHARE MODE",
          "LOCK TABLE u IN EXCLUSIVE MODE", "LOCK TABLE t IN EXCLUSIVE MODE"),
         ("advisory", "SELECT pg_advisory_xact_lock(11)", "SELECT pg_advisory_xact_lock(12)",
          "SELECT pg_advisory_xact_lock(12)", "SELECT pg_advisory_xact_lock(11)"),
+        // (Else the other, which has waited longer, is the victim.)
+        ("deadlock_timeout changed inside the statement", "SELECT pg_advisory_xact_lock(11)",
+         "COMMIT; SET deadlock_timeout = '10s'; BEGIN; SELECT pg_advisory_xact_lock(12)", "SELECT pg_advisory_xact_lock(12)",
+         "DO $$ BEGIN SET LOCAL deadlock_timeout = '100ms'; PERFORM pg_advisory_xact_lock(11); END $$"),
     ];
     for (name, h1, v1, h2, v2) in deadlocks {
         let holder = t.connect(DB).await;
@@ -606,6 +682,9 @@ async fn transcript(t: &Target) -> Vec<String> {
     }
     note(bounded("idle cancel".into(), idle_cancel_case(t)).await);
     for line in session_timeout_cases(t).await {
+        note(line);
+    }
+    for line in changed_limit_cases(t).await {
         note(line);
     }
     for line in deadlock_and_signal_cases(t).await {

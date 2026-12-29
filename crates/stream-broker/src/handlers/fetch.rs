@@ -72,7 +72,7 @@ pub async fn read_raw(
             ReadPlan::Remote(chunk) => match b.chunk(stream, chunk).await {
                 Ok(data) => batch::slice_for_fetch(&data, offset, upper, max),
                 // Compaction (or retention) replaced the chunk after the read was planned.
-                Err(_) if attempt < 3 && !log.has_chunk(&chunk.key) => {
+                Err(e) if attempt < 3 && b.chunk_replaced(topic, p, &log, chunk, &e).await => {
                     attempt += 1;
                     continue;
                 }

@@ -1,17 +1,7 @@
-//! PL/pgSQL condition names (from Postgres errcodes.txt): name → SQLSTATE.
+//! PL/pgSQL condition names (from Postgres errcodes.txt): name → SQLSTATE. Errors alone, as in
+//! plerrcodes.h (no warnings, no successful_completion); a few names are two codes'.
 
 pub const CONDITIONS: &[(&str, &str)] = &[
-    ("successful_completion", "00000"),
-    ("warning", "01000"),
-    ("dynamic_result_sets_returned", "0100C"),
-    ("implicit_zero_bit_padding", "01008"),
-    ("null_value_eliminated_in_set_function", "01003"),
-    ("privilege_not_granted", "01007"),
-    ("privilege_not_revoked", "01006"),
-    ("string_data_right_truncation", "01004"),
-    ("deprecated_feature", "01P01"),
-    ("no_data", "02000"),
-    ("no_additional_dynamic_result_sets_returned", "02001"),
     ("sql_statement_not_yet_complete", "03000"),
     ("connection_exception", "08000"),
     ("connection_does_not_exist", "08003"),

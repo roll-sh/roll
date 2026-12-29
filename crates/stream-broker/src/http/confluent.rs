@@ -50,7 +50,9 @@ impl From<crate::error::KafkaError> for V3Error {
 impl IntoResponse for V3Error {
     fn into_response(self) -> Response {
         let status = self.0.status;
-        (status, axum::Json(json!({ "error_code": status.as_u16(), "message": self.0.message }))).into_response()
+        let mut resp = (status, axum::Json(json!({ "error_code": status.as_u16(), "message": self.0.message }))).into_response();
+        super::ask_later(&mut resp);
+        resp
     }
 }
 
@@ -62,7 +64,11 @@ fn base(api: &Api) -> String {
 
 /// The stream behind a cluster id (its Kafka cluster id, stream id or name).
 fn cluster_stream(api: &Api, headers: &Caller, c: &str) -> ApiResult<Arc<Stream>> {
-    let Some(s) = api.b.streams().into_iter().find(|s| s.cluster_id == c).or_else(|| api.b.find_stream(c)) else {
+    let s = match api.b.streams().into_iter().find(|s| s.cluster_id == c) {
+        Some(s) => Some(s),
+        None => api.b.look_up_stream(c).map_err(crate::error::KafkaError::stored)?,
+    };
+    let Some(s) = s else {
         // Which clusters exist is for callers that may call at all.
         if super::principal(api, headers)?.is_none() && api.b.config.http_require_auth && !headers.operator {
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "an API key is required"));
