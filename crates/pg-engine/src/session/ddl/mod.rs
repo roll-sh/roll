@@ -85,7 +85,7 @@ pub(super) const AUTH_MEMBERS_CLASS: u32 = 1261;
 fn locked_as(c: &Catalog, class: u32, oid: u32) -> Option<(u32, u32)> {
     match class {
         TYPE_CLASS => type_behind(c, oid).map(|t| (class, t)),
-        NAMESPACE_CLASS | PROC_CLASS | FDW_CLASS => Some((class, oid)).filter(|_| oid >= crate::catalog::FIRST_USER_OID),
+        NAMESPACE_CLASS | PROC_CLASS | FDW_CLASS => (oid >= crate::catalog::FIRST_USER_OID).then_some((class, oid)),
         _ => lockable(c, class, oid).filter(|there| *there).map(|_| (class, oid)),
     }
 }
