@@ -24,6 +24,9 @@ use pg_query::protobuf::{self as pb, Node};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+/// What the query of an INSERT is called among its rules' actions' relations.
+pub(crate) const ROWS_QUERY: &str = "*SELECT*";
+
 /// The FROM item an action reads the statement's rows through.
 pub(crate) const RULE_RTE: &str = "*RULE*";
 
@@ -36,9 +39,141 @@ pub(crate) struct RuleSource {
     /// Where OLD's and NEW's columns start in its rows (one per table column).
     pub old: Option<usize>,
     pub new: Option<usize>,
+    /// Whether its plan ends in the statement's own target list (not what a query it reads gives).
+    pub own_list: bool,
+}
+
+/// The columns of a statement's new row that a rule's action or condition reads.
+#[derive(Default)]
+struct NewRead {
+    columns: BTreeSet<String>,
+    whole: bool,
+}
+
+impl NewRead {
+    /// Adds what `n` reads (`bare`: NEW's columns go without its name there, too).
+    fn add(&mut self, n: &Node, bare: bool) {
+        let read = ast::each_column_ref(&mut n.clone(), &mut |c| match c.fields.as_slice() {
+            [q] if ast::sval(q) == Some("new") => self.whole = true,
+            [c] if bare => self.columns.extend(ast::sval(c).map(str::to_string)),
+            [q, c, ..] if ast::sval(q) == Some("new") => match ast::sval(c) {
+                Some(c) => drop(self.columns.insert(c.to_string())),
+                None => self.whole = true,
+            },
+            _ => {}
+        });
+        self.whole |= read.is_err();
+    }
+
+    /// Adds what the generated columns of `table` that are read are made of.
+    fn add_generated(&mut self, table: &Table) -> Result<()> {
+        for d in table.live_columns().filter(|(_, c)| self.has(&c.name)).filter_map(|(_, c)| c.generated.as_ref()).collect::<Vec<_>>() {
+            let mut n: Node = (*d.look_expr()?.apart().0).clone();
+            let read = ast::each_column_ref(&mut n, &mut |c| match c.fields.last().and_then(ast::sval) {
+                Some(c) => drop(self.columns.insert(c.to_string())),
+                None => self.whole = true,
+            });
+            self.whole |= read.is_err();
+        }
+        Ok(())
+    }
+
+    fn has(&self, column: &str) -> bool {
+        self.whole || self.columns.contains(column)
+    }
+}
+
+/// `plan`'s outputs that aren't `read`, as nothing: they aren't computed. What a query gives (not the statement's `own` target
+/// list, nor its one row of `values`) still calls what is volatile in it (remove_unused_subquery_outputs); several rows of
+/// VALUES are computed whole.
+fn leave_unread(plan: Plan, own: bool, values: bool, read: &dyn Fn(usize) -> bool) -> Plan {
+    let bare = |e: &Expr| matches!(e, Expr::Col(..) | Expr::Const(..));
+    let volatile = |e: &Expr| {
+        let mut v = false;
+        e.walk(&mut |x| {
+            v |= match x {
+                Expr::Call(d, ..) => d.volatility == 'v',
+                Expr::Subquery(s) => s.func == Some('v') || s.func.is_none() && crate::sql::paths::plan_volatile_deep(&s.plan),
+                Expr::Srf(..) => true,
+                _ => false,
+            }
+        });
+        v
+    };
+    let none = |i: usize, e: Expr, own: bool| if read(i) || bare(&e) || !own && volatile(&e) { e } else { Expr::null(e.ty()) };
+    match plan {
+        Plan::With { ctes, body, names } => {
+            let body = Arc::try_unwrap(body).unwrap_or_else(|a| (*a).clone());
+            Plan::With { ctes, body: Arc::new(leave_unread(body, own, values, read)), names }
+        }
+        Plan::Values { rows, ncols, rti } if rows.len() == 1 => {
+            let rows = rows.into_iter().map(|r| r.into_iter().enumerate().map(|(i, e)| none(i, e, values)).collect()).collect();
+            Plan::Values { rows, ncols, rti }
+        }
+        Plan::Project { input, exprs } => {
+            // (Those of the lists under it, too, a cast's or the query's own: read there only where they are read here.)
+            let mut below = BTreeSet::new();
+            let exprs: Vec<Expr> = exprs.into_iter().enumerate().map(|(i, e)| none(i, e, own)).collect();
+            for (_, e) in exprs.iter().enumerate().filter(|(i, e)| read(*i) || !bare(e)) {
+                below.extend(e.columns());
+            }
+            let input = match &*input {
+                Plan::Project { .. } | Plan::Values { .. } => {
+                    let input = Arc::try_unwrap(input).unwrap_or_else(|a| (*a).clone());
+                    Arc::new(leave_unread(input, false, own, &|i| below.contains(&i)))
+                }
+                _ => input,
+            };
+            Plan::Project { input, exprs }
+        }
+        plan => plan,
+    }
+}
+
+/// The query of the INSERT these rows are of, where it is a level of its own (`Binder::query_of_rows`).
+fn rows_query(p: &Plan) -> Option<&Arc<Plan>> {
+    match p {
+        Plan::With { body, .. } => rows_query(body),
+        Plan::Project { input, .. } => rows_query(input),
+        Plan::Barrier { input, alias, .. } if alias == ROWS_QUERY => Some(input),
+        _ => None,
+    }
+}
+
+fn query_apart(p: &Plan) -> bool {
+    rows_query(p).is_some()
+}
+
+/// `p` with that query among its own relations.
+fn query_joined(p: Plan) -> Plan {
+    let own = |p: Arc<Plan>| Arc::try_unwrap(p).unwrap_or_else(|a| (*a).clone());
+    match p {
+        Plan::With { ctes, body, names } => Plan::With { ctes, body: Arc::new(query_joined(own(body))), names },
+        Plan::Project { input, exprs } => Plan::Project { input: Arc::new(query_joined(own(input))), exprs },
+        Plan::Barrier { input, alias, .. } if alias == ROWS_QUERY => own(input),
+        p => p,
+    }
 }
 
 impl RuleSource {
+    /// Its rows for an action that reads `read` of NEW: the statement's target list is put where NEW is
+    /// (ReplaceVarsFromTargetList), so what isn't read isn't there. `cmd`: the action's.
+    fn for_reader(mut self, read: &NewRead, cmd: char) -> RuleSource {
+        let Some(new) = self.new else { return self };
+        // (An action that updates or deletes carries the whole row of a query that isn't pulled up along, and each of its
+        // columns is computed: the planner would leave out what nothing reads of a level of its own.)
+        if matches!(cmd, 'u' | 'd') && query_apart(&self.plan) {
+            let plan = Arc::try_unwrap(self.plan).unwrap_or_else(|a| (*a).clone());
+            self.plan = Arc::new(query_joined(plan));
+            return self;
+        }
+        let table = self.table.clone();
+        let is_read = |i: usize| i.checked_sub(new).and_then(|i| table.columns.get(i)).is_none_or(|c| read.has(&c.name));
+        let plan = Arc::try_unwrap(self.plan).unwrap_or_else(|a| (*a).clone());
+        self.plan = Arc::new(leave_unread(plan, self.own_list, true, &is_read));
+        self
+    }
+
     /// No rows of `table`'s OLD and NEW.
     pub fn none(table: &Arc<Table>) -> RuleSource {
         let n = table.columns.len();
@@ -47,6 +182,7 @@ impl RuleSource {
             table: table.clone(),
             old: Some(0),
             new: Some(n),
+            own_list: false,
         }
     }
 
@@ -982,6 +1118,18 @@ impl Binder<'_, '_> {
             }),
             _ => false,
         };
+        // (`SET (a, b) = (SELECT ..)`: the sub-select's columns have no expression of their own to put where NEW is.)
+        let multiple = match inner(n) {
+            Some(NodeEnum::UpdateStmt(s)) => assigned_together(&s.target_list),
+            _ => Vec::new(),
+        };
+        let refuse_multiple = |read: &NewRead| match multiple.iter().any(|c| read.has(c)) {
+            true => Err(Error::new(
+                code::FEATURE_NOT_SUPPORTED,
+                "NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the subject UPDATE command",
+            )),
+            false => Ok(()),
+        };
         let mut pieces: Vec<Piece> = Vec::new();
         let mut instead = false;
         let mut quals: Vec<Arc<Rule>> = Vec::new();
@@ -999,6 +1147,13 @@ impl Binder<'_, '_> {
                 };
                 if qsrc == QSrc::QualInstead {
                     quals.push(r.clone());
+                }
+                // (Put into the statement itself, too, turned round: whatever the rule does.)
+                let mut asked = NewRead::default();
+                if let Some(q) = &r.qual {
+                    asked.add(&q.look_expr()?.apart().0, true);
+                    asked.add_generated(&table)?;
+                    refuse_multiple(&asked)?;
                 }
                 for a in &r.actions {
                     let (tree, mode) = a.look()?.apart();
@@ -1053,6 +1208,13 @@ impl Binder<'_, '_> {
                     } else {
                         self.over_target(noted, |b| b.statement_rows(n, &table, oid, false))?
                     };
+                    let mut read = NewRead::default();
+                    read.add(&node, false);
+                    read.columns.extend(asked.columns.iter().cloned());
+                    read.whole |= asked.whole;
+                    read.add_generated(&table)?;
+                    refuse_multiple(&read)?;
+                    let source = source.for_reader(&read, command(&node));
                     let source = match &r.qual {
                         Some(q) => {
                             let (n, mode) = q.look_expr()?.apart();
@@ -1729,12 +1891,13 @@ impl Binder<'_, '_> {
                 self.written_through.checks = checks;
                 self.rule_target = saved;
                 let (plan, _) = r?;
-                let plan = new_rows(plan, table)?;
+                let (plan, own_list) = new_rows(plan, table)?;
                 Ok(RuleSource {
                     plan: Arc::new(plan),
                     table: table.clone(),
                     old: None,
                     new: Some(0),
+                    own_list,
                 })
             }
             Some(NodeEnum::UpdateStmt(s)) => {
@@ -1752,6 +1915,7 @@ impl Binder<'_, '_> {
                     table: table.clone(),
                     old: full.then_some(0),
                     new: full.then_some(ncols),
+                    own_list: true,
                 })
             }
             Some(NodeEnum::DeleteStmt(s)) => {
@@ -1769,6 +1933,7 @@ impl Binder<'_, '_> {
                     table: table.clone(),
                     old: full.then_some(0),
                     new: None,
+                    own_list: true,
                 })
             }
             _ => Err(crate::error::internal("not a rule event")),
@@ -2946,15 +3111,13 @@ fn expr_rel(name: &str, t: &Arc<Table>, exprs: Vec<Expr>) -> ScopeRel {
 
 /// An INSERT's NEW rows from its bound plan: one value per table column (the value given,
 /// else the column's default, else NULL).
-fn new_rows(plan: Plan, t: &Arc<Table>) -> Result<Plan> {
+/// (And whether they are a list of their own over the statement's source.)
+fn new_rows(plan: Plan, t: &Arc<Table>) -> Result<(Plan, bool)> {
     match plan {
         Plan::With { ctes, body, names } => {
             let body = Arc::try_unwrap(body).unwrap_or_else(|a| (*a).clone());
-            Ok(Plan::With {
-                ctes,
-                body: Arc::new(new_rows(body, t)?),
-                names,
-            })
+            let (body, own) = new_rows(body, t)?;
+            Ok((Plan::With { ctes, body: Arc::new(body), names }, own))
         }
         Plan::Insert(ip) => {
             let exprs: Vec<Expr> = t
@@ -2973,10 +3136,25 @@ fn new_rows(plan: Plan, t: &Arc<Table>) -> Result<Plan> {
                 })
                 .collect();
             let source = Arc::try_unwrap(ip.source).unwrap_or_else(|a| (*a).clone());
-            Ok(super::optimize::project(source, exprs))
+            // (`project` leaves a list out that is the source's.)
+            let own = super::optimize::width(&source) != exprs.len() || !exprs.iter().enumerate().all(|(i, e)| matches!(e, Expr::Col(j, _) if i == *j));
+            Ok((super::optimize::project(source, exprs), own))
         }
         _ => Err(crate::error::internal("INSERT rule rows")),
     }
+}
+
+/// The columns a SET list gives a sub-select's together.
+fn assigned_together(list: &[Node]) -> Vec<String> {
+    list.iter()
+        .filter_map(|t| match inner(t) {
+            Some(NodeEnum::ResTarget(rt)) => match rt.val.as_deref().and_then(inner) {
+                Some(NodeEnum::MultiAssignRef(m)) if matches!(m.source.as_deref().and_then(inner), Some(NodeEnum::SubLink(_))) => Some(rt.name.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 /// Errors from statements the rule system made point nowhere in the query text.

@@ -1,0 +1,3102 @@
+> CREATE SCHEMA a365_ru
+-- CREATE SCHEMA
+
+> SET search_path = a365_ru
+-- SET
+
+> CREATE TABLE l(n serial, t text)
+-- CREATE TABLE
+
+> CREATE TABLE b(id int, x text, y int DEFAULT 7)
+-- CREATE TABLE
+
+> CREATE TABLE r0(id int, x text, y int)
+-- CREATE TABLE
+
+> INSERT INTO r0 VALUES (1, 'ta', 1), (2, 'tb', 2), (3, 'tc', 3)
+-- INSERT 0 3
+
+> CREATE FUNCTION rs() RETURNS void LANGUAGE sql AS $$TRUNCATE b; INSERT INTO b VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'); TRUNCATE l RESTART IDENTITY$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN INSERT INTO l(t) VALUES (TG_OP || ' ' || coalesce(OLD.id || OLD.x, '') || '>' || coalesce(NEW.id || NEW.x, '')); RETURN coalesce(NEW, OLD); END$$
+-- CREATE FUNCTION
+
+> CREATE TRIGGER tg BEFORE INSERT OR UPDATE OR DELETE ON b FOR EACH ROW EXECUTE FUNCTION tg()
+-- CREATE TRIGGER
+
+> CREATE FUNCTION lg(s text) RETURNS text LANGUAGE plpgsql AS $$BEGIN INSERT INTO l(t) VALUES (s); RETURN s; END$$
+-- CREATE FUNCTION
+
+> DROP RULE IF EXISTS r ON r0
+NOTICE 00000: rule "r" for relation "r0" does not exist, skipping
+-- DROP RULE
+
+> CREATE RULE r AS ON UPDATE TO r0 DO INSTEAD DELETE FROM b WHERE id = old.id
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = 'z' || (SELECT count(*) FROM q0)
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+4 | q1 | 7
+-- SELECT 1
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | DELETE 1a>
+2 | DELETE 2b>
+3 | DELETE 3c>
+4 | UPDATE 4d>4q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = 'z' || (SELECT count(*) FROM q0) WHERE id < 3
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+3 | q1 | 7
+4 | q1 | 7
+-- SELECT 2
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | DELETE 1a>
+2 | DELETE 2b>
+3 | UPDATE 3c>3q1
+4 | UPDATE 4d>4q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET (x, y) = (SELECT 'z' || count(*), count(*) FROM q0)
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+4 | q1 | 7
+-- SELECT 1
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | DELETE 1a>
+2 | DELETE 2b>
+3 | DELETE 3c>
+4 | UPDATE 4d>4q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = q0.x FROM q0 WHERE q0.id = r0.id
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | UPDATE 1a>1q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = lg('called ' || id)
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+4 | q1 | 7
+-- SELECT 1
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | DELETE 1a>
+2 | DELETE 2b>
+3 | DELETE 3c>
+4 | UPDATE 4d>4q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON UPDATE TO r0 DO INSTEAD DELETE FROM b WHERE id = old.id RETURNING b.id, b.x, b.y
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = 'z' || (SELECT count(*) FROM q0) RETURNING id
+id:int4
+1
+2
+3
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+4 | q1 | 7
+-- SELECT 1
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | DELETE 1a>
+2 | DELETE 2b>
+3 | DELETE 3c>
+4 | UPDATE 4d>4q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON UPDATE TO r0 DO INSTEAD UPDATE b SET x = new.x WHERE id = old.id
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = 'z' || (SELECT count(*) FROM q0)
+-- UPDATE 1
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | z3 | 7
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | UPDATE 1a>1z3
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = 'z' || (SELECT count(*) FROM q0) WHERE id < 3
+-- UPDATE 1
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | z3 | 7
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | UPDATE 1a>1z3
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET (x, y) = (SELECT 'z' || count(*), count(*) FROM q0)
+ERROR 0A000: NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the subject UPDATE command
+
+> SELECT * FROM b ORDER BY id, x
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> TABLE r0 ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = q0.x FROM q0 WHERE q0.id = r0.id
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | UPDATE 1a>1q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON UPDATE TO r0 DO INSTEAD UPDATE b SET x = new.x WHERE id = old.id RETURNING b.id, b.x, b.y
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = 'z' || (SELECT count(*) FROM q0) RETURNING id
+id:int4
+1
+-- UPDATE 1
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | z3 | 7
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | UPDATE 1a>1z3
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON UPDATE TO r0 DO INSTEAD UPDATE b SET y = new.y WHERE id = old.id
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = 'z' || (SELECT count(*) FROM q0)
+-- UPDATE 3
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | a | 1
+2 | b | 2
+3 | c | 3
+4 | q1 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 1a>1a
+2 | UPDATE 2b>2b
+3 | UPDATE 3c>3c
+4 | UPDATE 4d>4q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = 'z' || (SELECT count(*) FROM q0) WHERE id < 3
+-- UPDATE 2
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | a | 1
+2 | b | 2
+3 | q1 | 7
+4 | q1 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 1a>1a
+2 | UPDATE 2b>2b
+3 | UPDATE 3c>3q1
+4 | UPDATE 4d>4q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET (x, y) = (SELECT 'z' || count(*), count(*) FROM q0)
+ERROR 0A000: NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the subject UPDATE command
+
+> SELECT * FROM b ORDER BY id, x
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> TABLE r0 ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = q0.x FROM q0 WHERE q0.id = r0.id
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | UPDATE 1a>1q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = lg('called ' || id)
+-- UPDATE 3
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | a | 1
+2 | b | 2
+3 | c | 3
+4 | q1 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 1a>1a
+2 | UPDATE 2b>2b
+3 | UPDATE 3c>3c
+4 | UPDATE 4d>4q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON UPDATE TO r0 DO INSTEAD UPDATE b SET y = new.y WHERE id = old.id RETURNING b.id, b.x, b.y
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = 'z' || (SELECT count(*) FROM q0) RETURNING id
+id:int4
+1
+2
+3
+-- UPDATE 3
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | a | 1
+2 | b | 2
+3 | c | 3
+4 | q1 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 1a>1a
+2 | UPDATE 2b>2b
+3 | UPDATE 3c>3c
+4 | UPDATE 4d>4q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON UPDATE TO r0 DO INSTEAD INSERT INTO b(id) VALUES (old.id + 50)
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = 'z' || (SELECT count(*) FROM q0)
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q1 | 7
+3 | q1 | 7
+4 | q1 | 7
+51 | NULL | 7
+52 | NULL | 7
+53 | NULL | 7
+-- SELECT 7
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | INSERT >
+2 | INSERT >
+3 | INSERT >
+4 | UPDATE 1a>1q1
+5 | UPDATE 2b>2q1
+6 | UPDATE 3c>3q1
+7 | UPDATE 4d>4q1
+-- SELECT 7
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = 'z' || (SELECT count(*) FROM q0) WHERE id < 3
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q1 | 7
+3 | q1 | 7
+4 | q1 | 7
+51 | NULL | 7
+52 | NULL | 7
+-- SELECT 6
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | INSERT >
+2 | INSERT >
+3 | UPDATE 1a>1q1
+4 | UPDATE 2b>2q1
+5 | UPDATE 3c>3q1
+6 | UPDATE 4d>4q1
+-- SELECT 6
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET (x, y) = (SELECT 'z' || count(*), count(*) FROM q0)
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q1 | 7
+3 | q1 | 7
+4 | q1 | 7
+51 | NULL | 7
+52 | NULL | 7
+53 | NULL | 7
+-- SELECT 7
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | INSERT >
+2 | INSERT >
+3 | INSERT >
+4 | UPDATE 1a>1q1
+5 | UPDATE 2b>2q1
+6 | UPDATE 3c>3q1
+7 | UPDATE 4d>4q1
+-- SELECT 7
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = q0.x FROM q0 WHERE q0.id = r0.id
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+52 | NULL | 7
+53 | NULL | 7
+-- SELECT 6
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | INSERT >
+5 | INSERT >
+6 | UPDATE 1a>1q1
+-- SELECT 6
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = lg('called ' || id)
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q1 | 7
+3 | q1 | 7
+4 | q1 | 7
+51 | NULL | 7
+52 | NULL | 7
+53 | NULL | 7
+-- SELECT 7
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | INSERT >
+2 | INSERT >
+3 | INSERT >
+4 | UPDATE 1a>1q1
+5 | UPDATE 2b>2q1
+6 | UPDATE 3c>3q1
+7 | UPDATE 4d>4q1
+-- SELECT 7
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON UPDATE TO r0 DO INSTEAD INSERT INTO b(id) VALUES (old.id + 50) RETURNING b.id, b.x, b.y
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = 'z' || (SELECT count(*) FROM q0) RETURNING id
+id:int4
+51
+52
+53
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q1 | 7
+3 | q1 | 7
+4 | q1 | 7
+51 | NULL | 7
+52 | NULL | 7
+53 | NULL | 7
+-- SELECT 7
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | INSERT >
+2 | INSERT >
+3 | INSERT >
+4 | UPDATE 1a>1q1
+5 | UPDATE 2b>2q1
+6 | UPDATE 3c>3q1
+7 | UPDATE 4d>4q1
+-- SELECT 7
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON UPDATE TO r0 DO INSTEAD DELETE FROM b WHERE id = old.id AND new.x IS NOT NULL
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = 'z' || (SELECT count(*) FROM q0)
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | DELETE 1a>
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = 'z' || (SELECT count(*) FROM q0) WHERE id < 3
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | DELETE 1a>
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET (x, y) = (SELECT 'z' || count(*), count(*) FROM q0)
+ERROR 0A000: NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the subject UPDATE command
+
+> SELECT * FROM b ORDER BY id, x
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> TABLE r0 ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = q0.x FROM q0 WHERE q0.id = r0.id
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | UPDATE 1a>1q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = lg('called ' || id)
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+4 | q1 | 7
+-- SELECT 1
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | called 1
+2 | called 2
+3 | called 3
+4 | DELETE 1a>
+5 | DELETE 2b>
+6 | DELETE 3c>
+7 | UPDATE 4d>4q1
+-- SELECT 7
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON UPDATE TO r0 DO INSTEAD DELETE FROM b WHERE id = old.id AND new.x IS NOT NULL RETURNING b.id, b.x, b.y
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') UPDATE r0 SET x = 'z' || (SELECT count(*) FROM q0) RETURNING id
+id:int4
+1
+-- UPDATE 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | DELETE 1a>
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON UPDATE TO r0 DO ALSO DELETE FROM b WHERE id = old.id
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x) UPDATE r0 SET x = lg('called ' || id)
+ERROR 0A000: WITH cannot be used in a query that is rewritten by rules into multiple queries
+
+> SELECT * FROM b ORDER BY id, x
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> TABLE r0 ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON UPDATE TO r0 DO ALSO UPDATE b SET x = new.x WHERE id = old.id
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x) UPDATE r0 SET x = lg('called ' || id)
+ERROR 0A000: WITH cannot be used in a query that is rewritten by rules into multiple queries
+
+> SELECT * FROM b ORDER BY id, x
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> TABLE r0 ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON UPDATE TO r0 DO ALSO UPDATE b SET y = new.y WHERE id = old.id
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x) UPDATE r0 SET x = lg('called ' || id)
+ERROR 0A000: WITH cannot be used in a query that is rewritten by rules into multiple queries
+
+> SELECT * FROM b ORDER BY id, x
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> TABLE r0 ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON UPDATE TO r0 DO ALSO INSERT INTO b(id) VALUES (old.id + 50)
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x) UPDATE r0 SET x = lg('called ' || id)
+ERROR 0A000: WITH cannot be used in a query that is rewritten by rules into multiple queries
+
+> SELECT * FROM b ORDER BY id, x
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> TABLE r0 ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON UPDATE TO r0 DO ALSO DELETE FROM b WHERE id = old.id AND new.x IS NOT NULL
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x) UPDATE r0 SET x = lg('called ' || id)
+ERROR 0A000: WITH cannot be used in a query that is rewritten by rules into multiple queries
+
+> SELECT * FROM b ORDER BY id, x
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> TABLE r0 ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON INSERT TO r0 DO INSTEAD DELETE FROM b WHERE id = new.id
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) VALUES (2, (SELECT count(*) FROM q0))
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+3 | q1 | 7
+4 | q1 | 7
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | DELETE 2b>
+2 | UPDATE 1a>1q1
+3 | UPDATE 3c>3q1
+4 | UPDATE 4d>4q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) VALUES (2, (SELECT count(*) FROM q0)), (3, 'k')
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | UPDATE 1a>1q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) SELECT id, x FROM q0 WHERE id > 2
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | UPDATE 1a>1q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) SELECT g, (SELECT count(*) FROM q0) FROM generate_series(1, 2) g
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+3 | q1 | 7
+4 | q1 | 7
+-- SELECT 2
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | DELETE 1a>
+2 | DELETE 2b>
+3 | UPDATE 3c>3q1
+4 | UPDATE 4d>4q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) VALUES (2, lg('called'))
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+3 | q1 | 7
+4 | q1 | 7
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | DELETE 2b>
+2 | UPDATE 1a>1q1
+3 | UPDATE 3c>3q1
+4 | UPDATE 4d>4q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON INSERT TO r0 DO INSTEAD INSERT INTO b(id, x) VALUES (new.id, new.x)
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) VALUES (2, (SELECT count(*) FROM q0))
+-- INSERT 0 1
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | 3 | 7
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+-- SELECT 5
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | INSERT >23
+5 | UPDATE 1a>1q1
+-- SELECT 5
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) VALUES (2, (SELECT count(*) FROM q0)), (3, 'k')
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | 3 | 7
+2 | q0 | 7
+3 | k | 7
+3 | q0 | 7
+4 | q0 | 7
+-- SELECT 6
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | INSERT >23
+5 | INSERT >3k
+6 | UPDATE 1a>1q1
+-- SELECT 6
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) SELECT id, x FROM q0 WHERE id > 2
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q0 | 7
+3 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+4 | q0 | 7
+-- SELECT 6
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | INSERT >3q0
+4 | UPDATE 4d>4q0
+5 | INSERT >4q0
+6 | UPDATE 1a>1q1
+-- SELECT 6
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) SELECT g, (SELECT count(*) FROM q0) FROM generate_series(1, 2) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | 3 | 7
+1 | q1 | 7
+2 | 3 | 7
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+-- SELECT 6
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | INSERT >13
+5 | INSERT >23
+6 | UPDATE 1a>1q1
+-- SELECT 6
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) VALUES (2, lg('called'))
+-- INSERT 0 1
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | called | 7
+2 | q1 | 7
+3 | q1 | 7
+4 | q1 | 7
+-- SELECT 5
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | called
+2 | INSERT >2called
+3 | UPDATE 1a>1q1
+4 | UPDATE 2b>2q1
+5 | UPDATE 3c>3q1
+6 | UPDATE 4d>4q1
+-- SELECT 6
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON INSERT TO r0 DO INSTEAD UPDATE b SET y = new.y WHERE id = new.id
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) VALUES (2, (SELECT count(*) FROM q0))
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | b | NULL
+3 | q1 | 7
+4 | q1 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2b
+2 | UPDATE 1a>1q1
+3 | UPDATE 3c>3q1
+4 | UPDATE 4d>4q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) VALUES (2, (SELECT count(*) FROM q0)), (3, 'k')
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | UPDATE 1a>1q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) SELECT id, x FROM q0 WHERE id > 2
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | UPDATE 1a>1q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) SELECT g, (SELECT count(*) FROM q0) FROM generate_series(1, 2) g
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | a | NULL
+2 | b | NULL
+3 | q1 | 7
+4 | q1 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 1a>1a
+2 | UPDATE 2b>2b
+3 | UPDATE 3c>3q1
+4 | UPDATE 4d>4q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) VALUES (2, lg('called'))
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | b | NULL
+3 | q1 | 7
+4 | q1 | 7
+-- SELECT 4
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2b
+2 | UPDATE 1a>1q1
+3 | UPDATE 3c>3q1
+4 | UPDATE 4d>4q1
+-- SELECT 4
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON INSERT TO r0 DO INSTEAD INSERT INTO b(id) VALUES (50)
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) VALUES (2, (SELECT count(*) FROM q0))
+-- INSERT 0 1
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q1 | 7
+3 | q1 | 7
+4 | q1 | 7
+50 | NULL | 7
+-- SELECT 5
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | INSERT >
+2 | UPDATE 1a>1q1
+3 | UPDATE 2b>2q1
+4 | UPDATE 3c>3q1
+5 | UPDATE 4d>4q1
+-- SELECT 5
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) VALUES (2, (SELECT count(*) FROM q0)), (3, 'k')
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+50 | NULL | 7
+50 | NULL | 7
+-- SELECT 6
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | UPDATE 4d>4q0
+4 | INSERT >
+5 | INSERT >
+6 | UPDATE 1a>1q1
+-- SELECT 6
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) SELECT id, x FROM q0 WHERE id > 2
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q0 | 7
+3 | q0 | 7
+4 | q0 | 7
+50 | NULL | 7
+50 | NULL | 7
+-- SELECT 6
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | UPDATE 2b>2q0
+2 | UPDATE 3c>3q0
+3 | INSERT >
+4 | UPDATE 4d>4q0
+5 | INSERT >
+6 | UPDATE 1a>1q1
+-- SELECT 6
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) SELECT g, (SELECT count(*) FROM q0) FROM generate_series(1, 2) g
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q1 | 7
+3 | q1 | 7
+4 | q1 | 7
+50 | NULL | 7
+50 | NULL | 7
+-- SELECT 6
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | INSERT >
+2 | INSERT >
+3 | UPDATE 1a>1q1
+4 | UPDATE 2b>2q1
+5 | UPDATE 3c>3q1
+6 | UPDATE 4d>4q1
+-- SELECT 6
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x), q1 AS (UPDATE b SET x = 'q1') INSERT INTO r0(id, x) VALUES (2, lg('called'))
+-- INSERT 0 1
+
+> SELECT * FROM b ORDER BY id, x
+id:int4 | x:text | y:int4
+1 | q1 | 7
+2 | q1 | 7
+3 | q1 | 7
+4 | q1 | 7
+50 | NULL | 7
+-- SELECT 5
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | INSERT >
+2 | UPDATE 1a>1q1
+3 | UPDATE 2b>2q1
+4 | UPDATE 3c>3q1
+5 | UPDATE 4d>4q1
+-- SELECT 5
+
+> TABLE r0 ORDER BY id
+id:int4 | x:text | y:int4
+1 | ta | 1
+2 | tb | 2
+3 | tc | 3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON INSERT TO r0 DO ALSO DELETE FROM b WHERE id = new.id
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x) INSERT INTO r0(id, x) VALUES (2, lg('called'))
+ERROR 0A000: WITH cannot be used in a query that is rewritten by rules into multiple queries
+
+> SELECT * FROM b ORDER BY id, x
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> TABLE r0 ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON INSERT TO r0 DO ALSO INSERT INTO b(id, x) VALUES (new.id, new.x)
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x) INSERT INTO r0(id, x) VALUES (2, lg('called'))
+ERROR 0A000: WITH cannot be used in a query that is rewritten by rules into multiple queries
+
+> SELECT * FROM b ORDER BY id, x
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> TABLE r0 ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON INSERT TO r0 DO ALSO UPDATE b SET y = new.y WHERE id = new.id
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x) INSERT INTO r0(id, x) VALUES (2, lg('called'))
+ERROR 0A000: WITH cannot be used in a query that is rewritten by rules into multiple queries
+
+> SELECT * FROM b ORDER BY id, x
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> TABLE r0 ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> CREATE RULE r AS ON INSERT TO r0 DO ALSO INSERT INTO b(id) VALUES (50)
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q0 AS (UPDATE b SET x = 'q0' WHERE id > 1 RETURNING id, x) INSERT INTO r0(id, x) VALUES (2, lg('called'))
+ERROR 0A000: WITH cannot be used in a query that is rewritten by rules into multiple queries
+
+> SELECT * FROM b ORDER BY id, x
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> TABLE r0 ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE SCHEMA a365_ru2
+-- CREATE SCHEMA
+
+> SET search_path = a365_ru2
+-- SET
+
+> CREATE TABLE r0(id int, x text, y int)
+-- CREATE TABLE
+
+> CREATE TABLE b(id int, x text)
+-- CREATE TABLE
+
+> INSERT INTO b VALUES (1,'a'),(2,'b'),(3,'c')
+-- INSERT 0 3
+
+> CREATE TABLE l(n serial, t text)
+-- CREATE TABLE
+
+> CREATE FUNCTION lg(s text) RETURNS text LANGUAGE plpgsql AS $$BEGIN INSERT INTO l(t) VALUES (s); RETURN s; END$$
+-- CREATE FUNCTION
+
+> CREATE RULE r AS ON INSERT TO r0 DO INSTEAD DELETE FROM b WHERE id = new.id
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id, x) SELECT g, lg('sel' || g) FROM generate_series(1, 2) g
+-- INSERT 0 0
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+1 | sel1
+2 | sel2
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id, x) SELECT g, lg('sel' || g) FROM generate_series(1, 2) g LIMIT 1
+-- INSERT 0 0
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+3 | sel1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id, x) SELECT g, (SELECT lg('sub' || g)) FROM generate_series(1, 2) g
+-- INSERT 0 0
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+4 | sub1
+5 | sub2
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (UPDATE b SET x = 'q' WHERE id > 1 RETURNING id) INSERT INTO r0 SELECT g, (SELECT count(*) FROM q), 1 FROM generate_series(1, 2) g
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+3 | q
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (UPDATE b SET x = 'q' WHERE id > 1 RETURNING id) INSERT INTO r0 SELECT g, (SELECT count(*) FROM q), 1 FROM generate_series(1, 2) g ORDER BY 1
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+2 | q
+3 | q
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (UPDATE b SET x = 'q' WHERE id > 1 RETURNING id) INSERT INTO r0 SELECT DISTINCT g, (SELECT count(*) FROM q), 1 FROM generate_series(1, 2) g
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+2 | q
+3 | q
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (UPDATE b SET x = 'q' WHERE id > 1 RETURNING id) INSERT INTO r0 SELECT 1, (SELECT count(*) FROM q), 1 UNION ALL SELECT 2, 0, 0
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+2 | q
+3 | q
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> ALTER TABLE r0 ALTER x SET DEFAULT lg('default')
+-- ALTER TABLE
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id) SELECT g FROM generate_series(1, 2) g
+-- INSERT 0 0
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id) VALUES (1), (2)
+-- INSERT 0 0
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id, x) VALUES (1, DEFAULT), (2, 'k')
+-- INSERT 0 0
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+6 | default
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id, x) SELECT 1, generate_series(1, 3)::text
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+2 | b
+3 | c
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id, y) SELECT g, 1 / (g - g) FROM generate_series(1, 2) g
+-- INSERT 0 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id, y) VALUES (1, 1 / (SELECT 0))
+-- INSERT 0 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE RULE u AS ON UPDATE TO r0 WHERE new.y > 0 DO INSTEAD DELETE FROM b WHERE id = old.id
+-- CREATE RULE
+
+> INSERT INTO b VALUES (9, 'k')
+-- INSERT 0 1
+
+> ALTER TABLE r0 DISABLE RULE r
+-- ALTER TABLE
+
+> INSERT INTO r0 VALUES (9, 'z', 1), (2, 'z', 2)
+-- INSERT 0 2
+
+> BEGIN
+-- BEGIN
+
+> UPDATE r0 SET y = length(lg('cond')), x = 'n'
+-- UPDATE 0
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+7 | cond
+8 | cond
+9 | cond
+10 | cond
+-- SELECT 4
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+3 | c
+-- SELECT 2
+
+> SELECT * FROM r0 ORDER BY id
+id:int4 | x:text | y:int4
+2 | z | 2
+9 | z | 1
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE r0 SET x = lg('stays'), y = y - 1
+-- UPDATE 1
+
+> SELECT * FROM l ORDER BY n
+n:int4 | t:text
+11 | stays
+-- SELECT 1
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+3 | c
+9 | k
+-- SELECT 3
+
+> SELECT * FROM r0 ORDER BY id
+id:int4 | x:text | y:int4
+2 | z | 2
+9 | stays | 0
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE SCHEMA a365_ru3
+-- CREATE SCHEMA
+
+> SET search_path = a365_ru3
+-- SET
+
+> CREATE TABLE r0(id int, x text, y int)
+-- CREATE TABLE
+
+> CREATE TABLE r1(id int, x bigint, y int)
+-- CREATE TABLE
+
+> CREATE TABLE b(id int, x text)
+-- CREATE TABLE
+
+> INSERT INTO b VALUES (1,'a'),(2,'b'),(3,'c')
+-- INSERT 0 3
+
+> CREATE RULE r AS ON INSERT TO r0 DO INSTEAD DELETE FROM b WHERE id = new.id
+-- CREATE RULE
+
+> CREATE RULE r AS ON INSERT TO r1 DO INSTEAD DELETE FROM b WHERE id = new.id
+-- CREATE RULE
+
+> EXPLAIN (COSTS OFF) INSERT INTO r0 SELECT g, (SELECT count(*) FROM b), 1 FROM generate_series(1, 2) g
+QUERY PLAN:text
+Delete on b
+  ->  Hash Join
+        Hash Cond: (b.id = g.g)
+        ->  Seq Scan on b
+        ->  Hash
+              ->  Function Scan on generate_series g
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) INSERT INTO r1 SELECT g, (SELECT count(*) FROM b), 1 FROM generate_series(1, 2) g
+QUERY PLAN:text
+Delete on b
+  ->  Hash Join
+        Hash Cond: (b.id = g.g)
+        ->  Seq Scan on b
+        ->  Hash
+              ->  Function Scan on generate_series g
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) INSERT INTO r1(id, x) SELECT g, (SELECT count(*) FROM b) FROM generate_series(1, 2) g
+QUERY PLAN:text
+Delete on b
+  ->  Hash Join
+        Hash Cond: (b.id = g.g)
+        ->  Seq Scan on b
+        ->  Hash
+              ->  Function Scan on generate_series g
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) INSERT INTO r1(id, x) VALUES (1, (SELECT count(*) FROM b))
+QUERY PLAN:text
+Delete on b
+  ->  Seq Scan on b
+        Filter: (id = 1)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT g FROM (SELECT g, (SELECT count(*) FROM b) FROM generate_series(1, 2) g) s
+QUERY PLAN:text
+Function Scan on generate_series g
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) INSERT INTO r1 SELECT g, (SELECT count(*) FROM b WHERE b.id = g), 1 FROM generate_series(1, 2) g
+QUERY PLAN:text
+Delete on b
+  ->  Hash Join
+        Hash Cond: (b.id = g.g)
+        ->  Seq Scan on b
+        ->  Hash
+              ->  Function Scan on generate_series g
+-- EXPLAIN
+
+> CREATE TABLE r2(id int, x bigint)
+-- CREATE TABLE
+
+> CREATE RULE r AS ON INSERT TO r2 DO INSTEAD DELETE FROM b WHERE id = 2
+-- CREATE RULE
+
+> EXPLAIN (COSTS OFF) INSERT INTO r2 SELECT g, (SELECT count(*) FROM b) FROM generate_series(1, 2) g
+QUERY PLAN:text
+Delete on b
+  ->  Nested Loop
+        ->  Function Scan on generate_series g
+        ->  Materialize
+              ->  Seq Scan on b
+                    Filter: (id = 2)
+-- EXPLAIN
+
+> CREATE SCHEMA a365_ru4
+-- CREATE SCHEMA
+
+> SET search_path = a365_ru4
+-- SET
+
+> CREATE TABLE gs(a int, b int GENERATED ALWAYS AS (gs.a * 2) STORED, c int, d int GENERATED ALWAYS AS (c + a) VIRTUAL)
+-- CREATE TABLE
+
+> CREATE TABLE lg(op text, o int, n int)
+-- CREATE TABLE
+
+> CREATE RULE u AS ON UPDATE TO gs DO ALSO INSERT INTO lg VALUES ('b', OLD.b, NEW.b)
+-- CREATE RULE
+
+> CREATE RULE i AS ON INSERT TO gs DO ALSO INSERT INTO lg VALUES ('b', NULL, NEW.b)
+-- CREATE RULE
+
+> INSERT INTO gs(a, c) VALUES (1, 5)
+-- INSERT 0 1
+
+> UPDATE gs SET a = 10
+-- UPDATE 1
+
+> UPDATE gs SET a = (SELECT max(b) FROM gs), c = 7
+-- UPDATE 1
+
+> SELECT * FROM lg
+op:text | o:int4 | n:int4
+b | 2 | 20
+b | 20 | 40
+b | NULL | 2
+-- SELECT 3
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> CREATE OR REPLACE RULE u AS ON UPDATE TO gs DO ALSO INSERT INTO lg VALUES ('d', OLD.d, NEW.d)
+-- CREATE RULE
+
+> CREATE OR REPLACE RULE i AS ON INSERT TO gs DO ALSO INSERT INTO lg VALUES ('d', NULL, NEW.d)
+-- CREATE RULE
+
+> INSERT INTO gs(a, c) VALUES (2, 6), (3, 7)
+-- INSERT 0 2
+
+> INSERT INTO gs(a) SELECT 4
+-- INSERT 0 1
+
+> UPDATE gs SET c = a + 1 WHERE a > 2
+-- UPDATE 3
+
+> SELECT * FROM lg ORDER BY op, o, n
+op:text | o:int4 | n:int4
+d | 10 | 7
+d | 27 | 41
+d | NULL | 8
+d | NULL | 9
+d | NULL | 10
+d | NULL | NULL
+-- SELECT 6
+
+> TRUNCATE lg
+-- TRUNCATE TABLE
+
+> UPDATE gs SET (a, c) = (SELECT 1, 2)
+ERROR 0A000: NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the subject UPDATE command
+
+> DROP RULE u ON gs
+-- DROP RULE
+
+> CREATE RULE q AS ON UPDATE TO gs WHERE NEW.b > 100 DO INSTEAD NOTHING
+-- CREATE RULE
+
+> UPDATE gs SET a = 100
+-- UPDATE 0
+
+> UPDATE gs SET (a, c) = (SELECT 1, 2)
+ERROR 0A000: NEW variables in ON UPDATE rules cannot reference columns that are part of a multiple assignment in the subject UPDATE command
+
+> SELECT * FROM gs ORDER BY a, c
+a:int4 | b:int4 | c:int4 | d:int4
+2 | 4 | 6 | 8
+3 | 6 | 4 | 7
+4 | 8 | 5 | 9
+20 | 40 | 21 | 41
+-- SELECT 4
+
+> DROP RULE q ON gs
+-- DROP RULE
+
+> UPDATE gs SET a = 1 WHERE a = 2
+-- UPDATE 1
+
+> CREATE RULE q AS ON UPDATE TO gs WHERE NEW.d > 100 DO INSTEAD INSERT INTO lg VALUES ('q', 0, 0)
+-- CREATE RULE
+
+> UPDATE gs SET a = 99, c = 5 WHERE a = 1
+-- UPDATE 0
+
+> SELECT * FROM lg
+op:text | o:int4 | n:int4
+q | 0 | 0
+-- SELECT 1
+
+> SELECT * FROM gs ORDER BY a, c
+a:int4 | b:int4 | c:int4 | d:int4
+1 | 2 | 6 | 7
+3 | 6 | 4 | 7
+4 | 8 | 5 | 9
+20 | 40 | 21 | 41
+-- SELECT 4
+
+> CREATE SCHEMA a365_ru5
+-- CREATE SCHEMA
+
+> SET search_path = a365_ru5
+-- SET
+
+> CREATE TABLE r0(id int, x bigint, y int)
+-- CREATE TABLE
+
+> CREATE TABLE b(id int, x text)
+-- CREATE TABLE
+
+> CREATE TABLE s(id int, z int)
+-- CREATE TABLE
+
+> INSERT INTO s VALUES (1, 0), (2, 0), (3, 1)
+-- INSERT 0 3
+
+> CREATE TABLE l(n int)
+-- CREATE TABLE
+
+> CREATE FUNCTION rs() RETURNS void LANGUAGE sql AS $$TRUNCATE b, l; INSERT INTO b VALUES (1, 'a'), (2, 'b'), (3, 'c')$$
+-- CREATE FUNCTION
+
+> DROP RULE IF EXISTS r ON r0
+NOTICE 00000: rule "r" for relation "r0" does not exist, skipping
+-- DROP RULE
+
+> CREATE RULE r AS ON INSERT TO r0 DO INSTEAD INSERT INTO l VALUES (new.id)
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0 SELECT id, 1 / z, 1 FROM s
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id) SELECT id FROM (SELECT id, 1 / z, 1 FROM s) k(id, a, c)
+-- INSERT 0 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0 SELECT id, 1 / z, 1 FROM s ORDER BY id
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id) SELECT id FROM (SELECT id, 1 / z, 1 FROM s ORDER BY id) k(id, a, c)
+-- INSERT 0 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0 SELECT DISTINCT id, 1 / z, 1 FROM s
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id) SELECT id FROM (SELECT DISTINCT id, 1 / z, 1 FROM s) k(id, a, c)
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0 SELECT id, 1 / z, 1 FROM s LIMIT 2
+-- INSERT 0 2
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+-- SELECT 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id) SELECT id FROM (SELECT id, 1 / z, 1 FROM s LIMIT 2) k(id, a, c)
+-- INSERT 0 2
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0 SELECT id, min(1 / z), 1 FROM s GROUP BY id
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id) SELECT id FROM (SELECT id, min(1 / z), 1 FROM s GROUP BY id) k(id, a, c)
+-- INSERT 0 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0 SELECT id, 1 / z, count(*) OVER () FROM s
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id) SELECT id FROM (SELECT id, 1 / z, count(*) OVER () FROM s) k(id, a, c)
+-- INSERT 0 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0 SELECT id, 1 / z, 1 FROM s UNION SELECT 2, 1, 1
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id) SELECT id FROM (SELECT id, 1 / z, 1 FROM s UNION SELECT 2, 1, 1) k(id, a, c)
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0 SELECT id, 1 / z, generate_series(1, 2) FROM s
+-- INSERT 0 6
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+1
+2
+2
+3
+3
+-- SELECT 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id) SELECT id FROM (SELECT id, 1 / z, generate_series(1, 2) FROM s) k(id, a, c)
+-- INSERT 0 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0 SELECT id, 1 / z, (random() * 0)::int FROM s
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> INSERT INTO r0(id) SELECT id FROM (SELECT id, 1 / z, (random() * 0)::int FROM s) k(id, a, c)
+-- INSERT 0 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH q AS (UPDATE b SET x = 'q' WHERE id > 1 RETURNING id) INSERT INTO r0 SELECT id, (SELECT count(*) FROM q), 1 FROM s ORDER BY id
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | q
+3 | q
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> WITH q AS (UPDATE b SET x = 'q' WHERE id > 1 RETURNING id) INSERT INTO r0(id) SELECT id FROM (SELECT id, (SELECT count(*) FROM q), 1 FROM s ORDER BY id) k(id, a, c)
+-- INSERT 0 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> EXPLAIN (COSTS OFF) INSERT INTO r0 SELECT id, z, 1 FROM s ORDER BY id
+QUERY PLAN:text
+Insert on l
+  ->  Subquery Scan on "*SELECT*"
+        ->  Sort
+              Sort Key: s.id
+              ->  Seq Scan on s
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) INSERT INTO r0 SELECT DISTINCT id, z, 1 FROM s
+QUERY PLAN:text
+Insert on l
+  ->  Subquery Scan on "*SELECT*"
+        ->  HashAggregate
+              Group Key: s.id, s.z
+              ->  Seq Scan on s
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) INSERT INTO r0 SELECT id, z, 1 FROM s LIMIT 2
+QUERY PLAN:text
+Insert on l
+  ->  Subquery Scan on "*SELECT*"
+        ->  Limit
+              ->  Seq Scan on s
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) INSERT INTO r0 SELECT id, z, 1 FROM s
+QUERY PLAN:text
+Insert on l
+  ->  Seq Scan on s
+-- EXPLAIN
+
