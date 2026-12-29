@@ -1348,6 +1348,38 @@ fn an_index_that_compares_under_a_collation_is_built_again() {
     assert!(named.len() == 1 && named[0].contains("public.t") && named[0].contains("\"g\"") && !named[0].contains("\"h\""), "{text}");
 }
 
+/// An upgrade that ended half way goes on with the indexes still INVALID where this build began it. Where a build before did, for its
+/// own format, what that one has made valid is in its keys, and is built again too.
+#[test]
+fn an_upgrade_a_build_before_began_starts_over() {
+    let current = pg_engine::storage::keys::INDEX_KEY_FORMAT;
+    for (to, again) in [(0, true), (current - 1, true), (current, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false); \
+                 CREATE FUNCTION f(text) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT CASE $1 COLLATE public.ci WHEN 'A' THEN 1 ELSE 0 END $$; \
+                 CREATE TABLE t (z text, i int); CREATE INDEX t_f ON t (f(z)); CREATE INDEX t_p ON t (i) WHERE f(z) = 1; INSERT INTO t VALUES ('a', 1), ('A', 2), ('b', 3)")
+            .unwrap();
+        let files = |s: &mut Session| rows(s, "SELECT pg_relation_filenode('t_f') UNION ALL SELECT pg_relation_filenode('t_p')");
+        let before = files(&mut s);
+        drop(s);
+        engine.set_index_key_format_for_test("postgres", 5).unwrap();
+        engine.begin_index_upgrade_for_test("postgres", to, "t_p").unwrap();
+        engine.shutdown();
+        drop(engine);
+        let engine = open(dir.path());
+        let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+        let after = files(&mut s);
+        assert_eq!((before[0] != after[0], before[1] != after[1]), (again, true), "begun for {to}: {before:?} {after:?}");
+        assert_eq!(engine.index_key_format_for_test("postgres").unwrap(), current);
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_index WHERE NOT indisvalid"), ["Int8(0)"]);
+        s.query("SET enable_seqscan = off; SET enable_sort = off; SET enable_bitmapscan = off").unwrap();
+        assert_eq!(rows(&mut s, "SELECT i FROM t WHERE f(z) = 1 AND i > 0 ORDER BY i"), ["Int4(1)", "Int4(2)"]);
+        engine.shutdown();
+    }
+}
+
 /// Rows a build before let into an exclusion constraint conflict under its keys now: it takes new rows and refuses further
 /// conflicts, as a unique index does, and is whole again once the owner has deleted them and says REINDEX.
 #[test]

@@ -2667,6 +2667,18 @@ impl Engine {
         Self::set_index_key_format(&db, format)
     }
 
+    /// Testing: an upgrade of `dbname` to index key format `to` (0: of a build that didn't say) that ended with `index` still to do.
+    #[doc(hidden)]
+    pub fn begin_index_upgrade_for_test(&self, dbname: &str, to: u32, index: &str) -> Result<()> {
+        let entry = self.entry(dbname).ok_or_else(|| internal(format!("no database {dbname}")))?;
+        let db = self.open_db(&entry)?;
+        let oid = db.catalog().indexes.values().find(|ix| ix.name == index).map(|ix| ix.oid).ok_or_else(|| internal("no such index"))?;
+        Self::change_catalog(&db, "the start of an index key upgrade", |c| {
+            (c.index_keys_begun, c.index_keys_for) = (true, to);
+            Self::to_rebuild(c, oid);
+        })
+    }
+
     /// Testing: index `index` as the upgrade to format 4 left one over rows its new keys found equal:
     /// INVALID, kept up on the bpchar keys before (`Catalog::bpchar_legacy_keys`), the database in format 4.
     #[doc(hidden)]
