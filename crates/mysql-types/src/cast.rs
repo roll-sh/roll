@@ -576,8 +576,9 @@ pub fn to_json_scalar(v: &Value, t: &Type, env: &mut Env) -> Result<Arc<Doc>> {
         Value::DateTime(_) | Value::Timestamp(_) => Json::DateTime(local(v, env)),
         Value::Time(x) => Json::Time(*x),
         Value::Json(j) => return Ok(j.clone()),
-        Value::Bytes(b) if t.is_binary() => Json::Opaque(protocol_type(t), b.clone()),
-        Value::Bytes(b) if t.kind == Kind::Geometry => Json::Opaque(255, b.clone()),
+        // (A document counts its own bytes: these may be a part of the block or row they were read from.)
+        Value::Bytes(b) if t.is_binary() => Json::Opaque(protocol_type(t), Bytes::copy_from_slice(b)),
+        Value::Bytes(b) if t.kind == Kind::Geometry => Json::Opaque(255, Bytes::copy_from_slice(b)),
         Value::Bytes(b) => {
             let held = env.work.take(b.len())?;
             let s = Json::string(&*in_utf8(b, t.charset(), env)?);

@@ -12,10 +12,19 @@
 
 use crate::catalog::{Index, IndexKind, IndexPart, Table, keys};
 use bytes::Bytes;
-use kv_store::Span;
+use crate::exec::work::{Budget, Charge};
+use kv_store::{Pieces, Span};
 use mysql_types::codec::{self, KeyPart, Prefix};
 use mysql_types::{Error, Result, Type, Value, Work};
 use std::sync::Arc;
+
+/// A value from this size is a piece of its row by itself.
+pub(crate) const LARGE: usize = 256 << 10;
+
+/// Whether a text of a row is so much shorter than the row that it's better copied than kept as a part of it.
+pub(crate) fn is_a_little_of(text: usize, row: usize) -> bool {
+    row >= 4 << 10 && text < row / 4
+}
 
 /// A table with what reading and writing it needs worked out once.
 pub struct Rows {
@@ -67,17 +76,36 @@ impl Rows {
         }
     }
 
-    /// The row as the clustered index stores it.
-    pub fn encode(&self, row: &[Value]) -> Bytes {
+    fn by_id(&self, row: &[Value]) -> Vec<Value> {
         let mut by_id = vec![Value::Null; self.stored.len()];
         for (c, v) in self.table.columns.iter().zip(row) {
             by_id[c.id as usize] = v.clone();
         }
+        by_id
+    }
+
+    /// The row as the clustered index stores it.
+    pub fn encode(&self, row: &[Value]) -> Bytes {
         let mut out = Vec::new();
-        codec::encode(&by_id, &self.stored, &mut out);
+        codec::encode(&self.by_id(row), &self.stored, &mut out);
         // It stays in memory until it is in a table, and nobody counts what is to spare: a small row is copied
         // without it. A large value has next to nothing.
         if out.capacity() - out.len() > out.len() / 8 { Bytes::copy_from_slice(&out) } else { out.into() }
+    }
+
+    /// The same for the store, in pieces: a large value isn't copied to be in the row. What is made for it all the same (a
+    /// large document, or a buffer of many smaller values) is counted first, for as long as the charge is there.
+    pub fn pieces(&self, row: &[Value], budget: &Arc<Budget>) -> Result<(Pieces, Option<Charge>)> {
+        // (Where a row of a few hundred bytes is written this is all it costs.)
+        if row.iter().map(Value::heap_size).sum::<usize>() < LARGE {
+            return Ok((self.encode(row).into(), None));
+        }
+        let made: usize = row.iter().filter(|v| matches!(v, Value::Json(_)) || v.heap_size() < LARGE).map(Value::heap_size).sum();
+        let mut held = None;
+        if made >= LARGE {
+            held.insert(Charge::new(budget)).add(made)?;
+        }
+        Ok((Pieces(codec::encode_pieces(&self.by_id(row), &self.stored, LARGE)), held))
     }
 
     /// Some columns, by their places in a statement's row, as [`Rows::fill`] finds them.
@@ -100,6 +128,9 @@ impl Rows {
         codec::decode_with(stored, &self.stored, &wanted.ids, &mut values, work)?;
         for (c, v) in wanted.places.iter().zip(values) {
             row[*c] = match v {
+                // Texts are parts of the row as it is stored. Whoever keeps a short one would keep all of that, and count
+                // the text.
+                Some(Value::Bytes(b)) if is_a_little_of(b.len(), stored.len()) => Value::bytes(b.to_vec()),
                 Some(v) => v,
                 None => self.absent(*c)?,
             };

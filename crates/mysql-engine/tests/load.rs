@@ -83,6 +83,41 @@ async fn a_clients_file_becomes_rows() {
     assert_eq!(rows(&mut c, "SELECT id, name FROM t WHERE id > 6").await, ["7|seven", "8|"]);
 }
 
+/// Rows larger than a transaction keeps in memory, between small ones, and once more in place of those that are there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_of_large_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = ours::Server::on([("root", "root", false)], kv_store::StoreOptions { spill_dir: Some(dir.path().into()), ..Default::default() }).await;
+    let mut c = Conn::new(Opts::from_url(&server.url).unwrap()).await.unwrap();
+    c.query_drop("USE test").await.unwrap();
+    c.query_drop("CREATE TABLE big (id INT PRIMARY KEY, n INT, b LONGTEXT, KEY n (n))").await.unwrap();
+    let mut x = 88172645463325252u64;
+    let mut some = |size: usize| -> String {
+        let noise: String = (0..size.min(1 << 20)).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            char::from(b'a' + (x >> 40) as u8 % 26)
+        }).collect();
+        noise.repeat(size / (1 << 20) + 1)[..size].into()
+    };
+    for way in ["INTO", "REPLACE INTO"] {
+        let file_of: Vec<String> = [10, 20 << 20, 300 << 10, 9 << 20, 0, 5 << 20].map(&mut some).into();
+        let file: String = file_of.iter().enumerate().map(|(id, b)| format!("{id}\t{}\t{b}\n", id % 2)).collect();
+        let pieces: Vec<_> = file.as_bytes().chunks(100_000).map(|b| Ok(b.to_vec().into())).collect();
+        c.set_infile_handler(async move { Ok(futures::stream::iter(pieces).boxed()) });
+        let way = way.replace("INTO", "INTO TABLE big");
+        c.query_drop(format!("LOAD DATA LOCAL INFILE 'x' {way}")).await.unwrap();
+        let mut want = Vec::new();
+        for (id, b) in file_of.iter().enumerate() {
+            let sum: String = c.exec_first("SELECT MD5(?)", (b,)).await.unwrap().unwrap();
+            want.push(format!("{id}|{}|{}|{sum}", id % 2, b.len()));
+        }
+        assert_eq!(rows(&mut c, "SELECT id, n, LENGTH(b), MD5(b) FROM big ORDER BY id").await, want, "{way}");
+        assert_eq!(rows(&mut c, "SELECT COUNT(*), SUM(LENGTH(b)) FROM big FORCE INDEX (n) WHERE n >= 0").await, rows(&mut c, "SELECT COUNT(*), SUM(LENGTH(b)) FROM big IGNORE INDEX (n)").await);
+    }
+}
+
 /// What a trigger reads is of one moment for all rows of a statement, however many pieces it goes in by, while
 /// others commit: at READ COMMITTED too, where each statement has its own.
 #[tokio::test(flavor = "multi_thread")]

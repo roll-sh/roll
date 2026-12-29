@@ -1,10 +1,10 @@
 //! Transactions: plain reads of a snapshot, locking reads of the newest rows, changes.
 
-use crate::codec::Value;
+use crate::codec::{Large, Pieces, Value};
 use crate::db::DbInner;
 use crate::locks::{Answer, Ask, Cut, Free, TxId, Verdict};
 use crate::merge::{Head, Merge, NEWEST, Step};
-use crate::room::{Counted, Grow};
+use crate::room::{Counted, Grow, Reads};
 use crate::tree::{Commit, read_large};
 use crate::writes::{self, Writes};
 use crate::*;
@@ -13,6 +13,7 @@ use futures::future::BoxFuture;
 use futures::stream::FuturesOrdered;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::time::Instant;
 use tokio::sync::oneshot;
@@ -74,11 +75,15 @@ pub(crate) struct TxInner {
     used_ms: AtomicU64,
     tally: Arc<Tally>,
     grow: Option<Grow>,
+    reads: OnceLock<Reads>,
     /// What it said when this began.
     began: Used,
     /// Tables whose counters go with it, unless that was undone.
     counters: Mutex<Vec<u64>>,
 }
+
+/// From so many bytes on a value that is read is counted before it is, and read alone.
+const COUNTED: usize = 256 << 10;
 
 /// What came of asking for a lock.
 enum Got {
@@ -146,6 +151,7 @@ impl TxInner {
             began: o.tally.used(),
             tally: o.tally,
             grow: o.grow,
+            reads: o.reads.map_or_else(OnceLock::new, OnceLock::from),
             db,
             counters: Mutex::default(),
         })
@@ -315,19 +321,22 @@ impl TxInner {
         self.state.lock().writes.disk_bytes()
     }
 
-    /// Its own change of `key`.
-    async fn own(&self, key: &[u8]) -> Result<Option<Value>> {
-        let (runs, undone) = {
+    /// Its own change of `key`, for `reader`: itself, or another that reads what isn't committed.
+    async fn own(&self, key: &[u8], reader: &TxInner) -> Result<Option<Value>> {
+        let (here, runs, undone) = {
             let st = self.state.lock();
-            if let Some(v) = st.writes.get(key) {
-                return Ok(Some(v));
-            }
-            if st.writes.runs.is_empty() {
-                return Ok(None);
-            }
-            (st.writes.runs.clone(), st.writes.undone.clone())
+            (st.writes.get(key), st.writes.runs.clone(), st.writes.undone.clone())
         };
-        writes::get_on_disk(&runs, &undone, key).await
+        let found = match here {
+            None if runs.is_empty() => return Ok(None),
+            None => writes::get_on_disk(&runs, &undone, key).await?,
+            v => v,
+        };
+        Ok(match found {
+            // Now, while `runs` keep its file: whose transaction it is may end at any moment.
+            Some(Value::Large(l)) => Some(Value::Put(reader.large(&l).await?)),
+            v => v,
+        })
     }
 
     fn own_heads(self: &Arc<Self>, from: &Bytes, to: &Bytes, backward: bool, rows: usize, window: usize, out: &mut Vec<Head>) {
@@ -340,17 +349,30 @@ impl TxInner {
         out.extend(writes::disk_heads(&st.writes.runs, &st.writes.undone, from, to, backward, window));
     }
 
+    /// Room for what is about to be read, until whoever asked for it has it and counts it.
+    fn room_to_read(&self, bytes: usize) -> Result<Option<Box<dyn Send + Sync>>> {
+        match self.reads.get() {
+            Some(r) if bytes >= COUNTED => (r.0)(bytes).map(Some).map_err(Error::Reader),
+            _ => Ok(None),
+        }
+    }
+
+    async fn large(&self, l: &Large) -> Result<Bytes> {
+        let _room = self.room_to_read(l.room())?;
+        Ok(read_large(&self.db.store.cache, l).await?)
+    }
+
     async fn resolve(&self, v: Value) -> Result<Option<Bytes>> {
         Ok(match v {
             Value::Put(b) => Some(b),
-            Value::Large(l) => Some(read_large(&self.db.store.cache, &l).await?),
+            Value::Large(l) => Some(self.large(&l).await?),
             Value::Delete => None,
         })
     }
 
     /// The newest row of `key`: its own, or the last committed.
     async fn newest(&self, key: &[u8]) -> Result<Option<Bytes>> {
-        let v = match self.own(key).await? {
+        let v = match self.own(key, self).await? {
             Some(v) => Some(v),
             None => self.db.tree().get(key, NEWEST).await?,
         };
@@ -389,10 +411,44 @@ impl TxInner {
         Ok(row.map_or_else(|| (index.start.clone(), false), |r| (r.0, true)))
     }
 
+    /// A row as the transaction keeps it. One that is larger than what it may keep in memory, or for which there is no
+    /// room now, goes to disk from its pieces, and is never there as a whole.
+    async fn made(&self, value: Pieces) -> Result<Value> {
+        let (size, options) = (value.size(), &self.db.store.options);
+        if options.spill_dir.is_none() || value.0.len() == 1 && size <= options.tx_memory {
+            return Ok(Value::Put(value.joined()));
+        }
+        {
+            // (Smaller ones go to disk together with others, or there would be a file for each.)
+            let mut st = self.state.lock();
+            let all = st.writes.bytes() + size;
+            let here = all < options.tx_memory || size <= options.tx_memory / 2;
+            // Counted before it is made; the write finds that it is.
+            if here && st.counted.grow(self.db.room.get(), self.grow.as_ref(), all).is_ok() {
+                return Ok(Value::Put(value.joined()));
+            }
+        }
+        self.may_spill(size as u64)?;
+        let _room = self.db.store.work.spill(options.tx_memory).await;
+        writes::spill_value(self.db.store.clone(), value).await
+    }
+
+    /// So many bytes more go to disk, as far as that is known before they are packed.
+    fn may_spill(&self, bytes: u64) -> Result<()> {
+        let options = &self.db.store.options;
+        if self.db.spilled() + bytes > options.spill_bytes {
+            return Err(Error::TooLarge(options.spill_bytes));
+        }
+        if self.db.store.cache.spilled.load(Relaxed) + bytes > options.spill_bytes_all {
+            return Err(Error::NoRoom);
+        }
+        Ok(())
+    }
+
     async fn write(&self, key: Bytes, value: Value) -> Result<()> {
         self.tally.written.fetch_add(1, Relaxed);
         let options = &self.db.store.options;
-        let (rows, n) = {
+        let (rows, n, bytes) = {
             let mut st = self.state.lock();
             st.writes.put(key, value);
             let bytes = st.writes.bytes();
@@ -406,17 +462,12 @@ impl TxInner {
             if bytes <= options.tx_memory && !spills {
                 return Ok(());
             }
-            (st.writes.sorted(), st.writes.n)
+            (st.writes.sorted(), st.writes.n, bytes as u64)
         };
         if options.spill_dir.is_none() {
             return Err(Error::TooLarge(options.tx_memory as u64));
         }
-        if self.db.spilled() > options.spill_bytes {
-            return Err(Error::TooLarge(options.spill_bytes));
-        }
-        if self.db.store.cache.spilled.load(Relaxed) > options.spill_bytes_all {
-            return Err(Error::NoRoom);
-        }
+        self.may_spill(bytes)?;
         let keys = rows.iter().map(|r| r.0.clone()).collect();
         let run = {
             let _room = self.db.store.work.spill(options.tx_memory.max(1)).await;
@@ -571,8 +622,15 @@ impl Tx {
     }
 
     async fn get_plain(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        match self.find_plain(key).await? {
+            Some(v) => self.0.resolve(v).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn find_plain(&self, key: &[u8]) -> Result<Option<Value>> {
         let tx = &self.0;
-        let mut v = tx.own(key).await?;
+        let mut v = tx.own(key, tx).await?;
         if v.is_none() && tx.isolation == Isolation::ReadUncommitted {
             v = self.get_uncommitted(key).await?;
         }
@@ -587,9 +645,15 @@ impl Tx {
             };
             v = tx.db.tree().get(key, at).await?;
         }
-        match v {
-            Some(v) => tx.resolve(v).await,
-            None => Ok(None),
+        Ok(v)
+    }
+
+    /// The row, unless it is so large that whoever reads several takes one after the other.
+    async fn find_small(&self, key: &[u8]) -> Result<Result<Option<Bytes>, Large>> {
+        match self.find_plain(key).await? {
+            Some(Value::Large(l)) if l.raw as usize >= COUNTED => Ok(Err(l)),
+            Some(v) => self.0.resolve(v).await.map(Ok),
+            None => Ok(Ok(None)),
         }
     }
 
@@ -600,29 +664,45 @@ impl Tx {
             (l.writer(key), l.spillers(tx.id).1)
         };
         for other in writer.into_iter().chain(spillers).filter_map(|id| tx.db.tx(id)) {
-            if let Some(v) = other.own(key).await? {
+            if let Some(v) = other.own(key, tx).await? {
                 return Ok(Some(v));
             }
         }
         Ok(None)
     }
 
+    /// [`TxOptions::reads`], for one that was begun without.
+    pub fn reads_with(&self, reads: Reads) {
+        _ = self.0.reads.set(reads);
+    }
+
     /// The rows of `keys`, in their order, read together.
     pub async fn multi_get(&self, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>> {
+        self.multi_get_some(keys, usize::MAX).await
+    }
+
+    /// The same of the first of them, at least one: no more once there are `most` bytes.
+    pub async fn multi_get_some(&self, keys: &[Bytes], most: usize) -> Result<Vec<Option<Bytes>>> {
         let _call = self.0.call()?;
         self.0.reads(keys.len());
         // Not `stream::iter(keys).map(…)`: a closure over borrowed keys that lives over an await keeps the
         // compiler from seeing that this future is `Send`, and the engine's sessions are spawned.
-        let mut rows = FuturesOrdered::<BoxFuture<'_, Result<Option<Bytes>>>>::new();
+        let mut rows = FuturesOrdered::<BoxFuture<'_, Result<Result<Option<Bytes>, Large>>>>::new();
         let mut keys = keys.iter();
         let mut out = Vec::with_capacity(keys.len());
-        loop {
+        let mut bytes = 0;
+        while bytes < most {
             while rows.len() < 32 {
                 let Some(k) = keys.next() else { break };
-                rows.push_back(Box::pin(self.get_plain(k)));
+                rows.push_back(Box::pin(self.find_small(k)));
             }
             let Some(r) = rows.next().await else { break };
-            out.push(r?);
+            let row = match r? {
+                Err(l) => Some(self.0.large(&l).await?),
+                Ok(row) => row,
+            };
+            bytes += row.as_ref().map_or(0, Bytes::len);
+            out.push(row);
         }
         Ok(out)
     }
@@ -681,9 +761,14 @@ impl Tx {
     /// `duplicate` says. Waits for a transaction that has locked the gap, or has written the key
     /// and isn't over.
     pub async fn insert(&self, index: &Span, key: Bytes, value: Bytes, duplicate: DuplicateLock) -> Result<Inserted> {
+        self.insert_pieces(index, key, value.into(), duplicate).await
+    }
+
+    /// The same of a row in pieces. A large one isn't put together in memory.
+    pub async fn insert_pieces(&self, index: &Span, key: Bytes, value: Pieces, duplicate: DuplicateLock) -> Result<Inserted> {
         let tx = &self.0;
         let _call = tx.call()?;
-        let own = tx.own(&key).await?;
+        let own = tx.own(&key, tx).await?;
         if let Some(v) = &own
             && let Some(row) = tx.resolve(v.clone()).await?
         {
@@ -711,31 +796,48 @@ impl Tx {
                 tx.db.locks.lock().uninsert(tx.id, &key, matches!(got, Got::Lock { new: true }));
                 continue;
             }
-            tx.write(key, Value::Put(value)).await?;
+            let value = tx.made(value).await?;
+            tx.write(key, value).await?;
             return Ok(Inserted::Yes);
         }
     }
 
     /// Change the row of a key that has one (it is locked if it isn't yet).
     pub async fn update(&self, key: Bytes, value: Bytes) -> Result<()> {
-        self.change(key, Value::Put(value)).await
+        self.change(key, Some(value.into())).await
+    }
+
+    pub async fn update_pieces(&self, key: Bytes, value: Pieces) -> Result<()> {
+        self.change(key, Some(value)).await
     }
 
     pub async fn delete(&self, key: Bytes) -> Result<()> {
-        self.change(key, Value::Delete).await
+        self.change(key, None).await
     }
 
-    async fn change(&self, key: Bytes, value: Value) -> Result<()> {
+    async fn change(&self, key: Bytes, value: Option<Pieces>) -> Result<()> {
         let _call = self.0.call()?;
         self.0.lock(Ask::Row { key: key.clone(), mode: LockMode::Exclusive, gap: None, write: true, free: None }, OnLocked::Wait).await?;
+        let value = match value {
+            Some(v) => self.0.made(v).await?,
+            None => Value::Delete,
+        };
         self.0.write(key, value).await
     }
 
     /// Write without a lock: into a table or index nobody else can see yet (CREATE INDEX, a
     /// copying ALTER TABLE, the engine's catalog under its own lock).
     pub async fn load(&self, key: Bytes, value: Option<Bytes>) -> Result<()> {
+        self.load_pieces(key, value.map(Into::into)).await
+    }
+
+    pub async fn load_pieces(&self, key: Bytes, value: Option<Pieces>) -> Result<()> {
         let _call = self.0.call()?;
-        self.0.write(key, value.map_or(Value::Delete, Value::Put)).await
+        let value = match value {
+            Some(v) => self.0.made(v).await?,
+            None => Value::Delete,
+        };
+        self.0.write(key, value).await
     }
 
     /// The table's AUTO_INCREMENT counter goes at commit, with whatever is done later with a
@@ -805,13 +907,13 @@ impl Tx {
         let mut counters = std::mem::take(&mut *tx.counters.lock());
         for i in (0..counters.len()).rev() {
             // Undone since, with its statement.
-            if !matches!(tx.own(&crate::db::counter_key(counters[i])).await?, Some(Value::Delete)) {
+            if !matches!(tx.own(&crate::db::counter_key(counters[i]), &tx).await?, Some(Value::Delete)) {
                 counters.swap_remove(i);
             }
         }
         let (rows, drops) = {
             let mut st = tx.state.lock();
-            let rows = st.writes.runs.is_empty().then(|| st.writes.take_rows());
+            let rows = (st.writes.runs.is_empty() && st.writes.beside == 0).then(|| st.writes.take_rows());
             (rows, std::mem::take(&mut st.writes.drops))
         };
         let ranges = drops.iter().map(|d| (d.1.clone(), d.2.clone())).collect();
@@ -826,8 +928,8 @@ impl Tx {
                     tx.own_heads(&Bytes::new(), &end, false, 1024, 64, &mut heads);
                     heads
                 };
-                let bytes = tx.state.lock().writes.disk_bytes() as usize;
-                let tables = tx.db.write_unversioned(heads, bytes, &drops).await?;
+                let (bytes, largest) = tx.state.lock().writes.table_bytes();
+                let tables = tx.db.write_unversioned(heads, bytes, largest, &drops).await?;
                 let lsn = tx.db.commit_tables(tables, ranges, &counters).await?;
                 drop((call, me));
                 tx.db.stored(lsn).await?;
@@ -841,7 +943,7 @@ impl Tx {
         let lsn = {
             // Its encoding goes before the wait for storage.
             let commit = Commit { rows, drops: ranges, tables: Vec::new() };
-            let body = commit.encode()?;
+            let body = commit.pieces()?;
             db.append(&body, commit.rows, commit.drops, &counters)?
         };
         // The log has them in memory until they are stored.
@@ -931,6 +1033,7 @@ impl Cursor {
                 }
             }
         }
+        let _room = tx.room_to_read(large.iter().map(|(_, l)| l.room()).sum())?;
         let read = futures::future::try_join_all(large.iter().map(|(_, l)| read_large(&tx.db.store.cache, l))).await?;
         for ((i, _), v) in large.iter().zip(read) {
             batch.values[*i] = v;
@@ -1081,7 +1184,7 @@ impl LockCursor {
         let (key, mut value) = self.rows.pop_front().expect("it was just looked at");
         // The transaction may have changed it since the rows were read.
         if self.own_at != self.tx.state.lock().writes.n
-            && let Some(v) = self.tx.own(&key).await?
+            && let Some(v) = self.tx.own(&key, &self.tx).await?
         {
             value = v;
         }

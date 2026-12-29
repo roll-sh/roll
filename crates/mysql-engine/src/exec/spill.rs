@@ -9,6 +9,7 @@
 
 use super::BATCH;
 use super::work::{Budget, Charge, DiskCharge};
+use bytes::Bytes;
 use mysql_types::json::{pack_datetime, unpack_datetime};
 use mysql_types::{Decimal, Error, Json, Result, Row, Time, Value};
 use std::fs::File;
@@ -21,6 +22,24 @@ const CHUNK: usize = 128 << 10;
 
 /// The files a hash is split into.
 pub const FAN: usize = 16;
+
+/// The large ones of a run being written, and where in what is beside them each has its place: they aren't copied.
+type Apart = Vec<(usize, Bytes)>;
+
+fn put_large(v: &Value, out: &mut Vec<u8>, apart: &mut Apart) {
+    let (tag, b) = match v {
+        Value::Bytes(b) if b.len() >= CHUNK => (8, b.clone()),
+        Value::Json(j) if j.heap_size() >= CHUNK => {
+            let mut b = Vec::new();
+            j.encode(&mut b);
+            (9, b.into())
+        }
+        v => return put(v, out),
+    };
+    out.push(tag);
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    apart.push((out.len(), b));
+}
 
 fn put(v: &Value, out: &mut Vec<u8>) {
     let mut sized = |tag: u8, b: &[u8]| {
@@ -65,7 +84,8 @@ fn put(v: &Value, out: &mut Vec<u8>) {
     }
 }
 
-fn take(b: &mut &[u8]) -> Option<Value> {
+/// `whole`: a row that `b` is of, when it is large: a large value is a part of it then, and not a copy.
+fn take(b: &mut &[u8], whole: Option<&Bytes>) -> Option<Value> {
     fn cut<'b>(b: &mut &'b [u8], n: usize) -> Option<&'b [u8]> {
         let (a, rest) = b.split_at_checked(n)?;
         *b = rest;
@@ -80,7 +100,10 @@ fn take(b: &mut &[u8]) -> Option<Value> {
         let x = cut(b, n)?;
         return Some(match tag {
             4 => Value::Decimal(Decimal::parse(x)?.0),
-            8 => Value::bytes(x.to_vec()),
+            8 => match whole {
+                Some(w) if !crate::rows::is_a_little_of(x.len(), w.len()) => Value::Bytes(w.slice_ref(x)),
+                _ => Value::bytes(x.to_vec()),
+            },
             _ => Value::Json(Arc::new(Json::decode(x)?.try_into().ok()?)),
         });
     }
@@ -96,7 +119,7 @@ fn take(b: &mut &[u8]) -> Option<Value> {
     })
 }
 
-fn failed(e: impl std::fmt::Display) -> Error {
+pub(super) fn failed(e: impl std::fmt::Display) -> Error {
     Error::new(3, format!("Error writing or reading temporary rows: {e}"))
 }
 
@@ -122,21 +145,37 @@ impl Writer {
 
     /// A row in parts, one after the other.
     pub async fn push(&mut self, parts: &[&[Value]]) -> Result<()> {
-        let from = self.buffer.len();
+        let (from, mut apart) = (self.buffer.len(), Apart::new());
+        // A large document is made once more, for the file.
+        let large = |v: &&Value| matches!(v, Value::Json(j) if j.heap_size() >= CHUNK);
+        let made: usize = parts.iter().copied().flatten().filter(large).map(Value::heap_size).sum();
+        let mut held = Charge::new(&self.disk.budget);
+        if made > 0 {
+            held.add(made)?;
+        }
         self.buffer.extend_from_slice(&[0; 4]);
-        parts.iter().copied().flatten().for_each(|v| put(v, &mut self.buffer));
-        let n = u32::try_from(self.buffer.len() - from - 4).map_err(|_| failed("a row of 4 GB"))?;
+        parts.iter().copied().flatten().for_each(|v| put_large(v, &mut self.buffer, &mut apart));
+        let n = self.buffer.len() - from - 4 + apart.iter().map(|a| a.1.len()).sum::<usize>();
+        let n = u32::try_from(n).map_err(|_| failed("a row of 4 GB"))?;
         self.buffer[from..from + 4].copy_from_slice(&n.to_le_bytes());
-        if self.buffer.len() >= CHUNK { self.flush().await } else { Ok(()) }
+        if self.buffer.len() >= CHUNK || !apart.is_empty() { self.flush(apart).await } else { Ok(()) }
     }
 
-    async fn flush(&mut self) -> Result<()> {
+    async fn flush(&mut self, apart: Apart) -> Result<()> {
         let bytes = std::mem::take(&mut self.buffer);
-        self.disk.add(bytes.len() as u64)?;
-        let (file, at) = (self.file.clone(), self.written);
-        self.written += bytes.len() as u64;
+        let n = (bytes.len() + apart.iter().map(|a| a.1.len()).sum::<usize>()) as u64;
+        self.disk.add(n)?;
+        let (file, mut at) = (self.file.clone(), self.written);
+        self.written += n;
         self.buffer = blocking(move || {
-            file.write_all_at(&bytes, at)?;
+            let mut write = |b: &[u8]| file.write_all_at(b, at).inspect(|()| at += b.len() as u64);
+            let mut from = 0;
+            for (to, large) in apart {
+                write(&bytes[from..to])?;
+                write(&large)?;
+                from = to;
+            }
+            write(&bytes[from..])?;
             let mut empty = bytes;
             empty.clear();
             Ok(empty)
@@ -145,15 +184,15 @@ impl Writer {
     }
 
     pub async fn finish(mut self) -> Result<Run> {
-        self.flush().await?;
-        Ok(Run(Arc::new(Written { file: self.file, len: self.written, _disk: self.disk })))
+        self.flush(Apart::new()).await?;
+        Ok(Run(Arc::new(Written { file: self.file, len: self.written, disk: self.disk })))
     }
 }
 
 struct Written {
     file: Arc<File>,
     len: u64,
-    _disk: DiskCharge,
+    disk: DiskCharge,
 }
 
 /// Rows on disk, until nobody has them any more.
@@ -162,7 +201,7 @@ pub struct Run(Arc<Written>);
 
 impl Run {
     pub fn read(&self) -> RunReader {
-        RunReader { run: self.clone(), at: 0, buffer: Vec::new(), used: 0 }
+        RunReader { run: self.clone(), at: 0, buffer: Vec::new(), used: 0, held: None }
     }
 }
 
@@ -171,26 +210,68 @@ pub struct RunReader {
     at: u64,
     buffer: Vec<u8>,
     used: usize,
+    /// The large rows it gave last.
+    held: Option<Charge>,
 }
 
 impl RunReader {
-    /// The next row; `None` at the end.
+    /// What counts the row it gave last, if that is large: whoever keeps the row longer keeps this too.
+    pub fn handed(&mut self) -> Option<Charge> {
+        self.held.take()
+    }
+
+    /// The next row; `None` at the end. Whoever asks for it has done with the one before.
     pub async fn next(&mut self) -> Result<Option<Row>> {
+        self.held = None;
+        self.another().await
+    }
+
+    /// The next beside those before.
+    async fn another(&mut self) -> Result<Option<Row>> {
         if self.buffer.len() - self.used < 4 && !self.fill(4).await? {
             return Ok(None);
         }
         let head: [u8; 4] = self.buffer[self.used..self.used + 4].try_into().expect("four bytes");
         let n = u32::from_le_bytes(head) as usize + 4;
+        if n > CHUNK {
+            return self.large(n).await.map(Some);
+        }
         if self.buffer.len() - self.used < n && !self.fill(n).await? {
             return Err(failed("a row is cut off"));
         }
         let mut b = &self.buffer[self.used + 4..self.used + n];
         let mut row = Vec::new();
         while !b.is_empty() {
-            row.push(take(&mut b).ok_or_else(|| failed("a value can't be read"))?);
+            row.push(take(&mut b, None).ok_or_else(|| failed("a value can't be read"))?);
         }
         self.used += n;
         Ok(Some(row))
+    }
+
+    /// The next row, of `n` bytes: they are its large values' then.
+    async fn large(&mut self, n: usize) -> Result<Row> {
+        let here = n.min(self.buffer.len() - self.used);
+        let more = n - here;
+        if more as u64 > self.run.0.len - self.at {
+            return Err(failed("a row is cut off"));
+        }
+        self.held.get_or_insert_with(|| Charge::new(&self.run.0.disk.budget)).add(n)?;
+        let mut whole = Vec::with_capacity(n);
+        whole.extend_from_slice(&self.buffer[self.used..self.used + here]);
+        self.used += here;
+        let (file, at) = (self.run.0.file.clone(), self.at);
+        self.at += more as u64;
+        let whole: Bytes = blocking(move || {
+            whole.resize(n, 0);
+            file.read_exact_at(&mut whole[here..], at)?;
+            Ok(whole)
+        }).await?.into();
+        let mut b = &whole[4..];
+        let mut row = Vec::new();
+        while !b.is_empty() {
+            row.push(take(&mut b, Some(&whole)).ok_or_else(|| failed("a value can't be read"))?);
+        }
+        Ok(row)
     }
 
     /// Have `need` bytes at hand. False when the file ends before.
@@ -227,8 +308,8 @@ impl List {
         List { rows: Vec::new(), count: 0, charge: Charge::new(budget), file: None }
     }
 
-    pub async fn push(&mut self, row: Row) -> Result<()> {
-        self.charge.row(&row)?;
+    pub async fn push(&mut self, mut row: Row) -> Result<()> {
+        self.charge.keep(&mut row)?;
         self.rows.push(row);
         self.count += 1;
         if self.charge.is_full() {
@@ -303,8 +384,14 @@ impl Reader {
     }
 
     pub async fn next(&mut self) -> Result<Option<Row>> {
+        self.run.iter_mut().for_each(|r| r.held = None);
+        self.another().await
+    }
+
+    /// The same beside those it gave before.
+    async fn another(&mut self) -> Result<Option<Row>> {
         if let Some(run) = &mut self.run {
-            if let Some(row) = run.next().await? {
+            if let Some(row) = run.another().await? {
                 return Ok(Some(row));
             }
             self.run = None;
@@ -317,8 +404,9 @@ impl Reader {
     pub async fn batch(&mut self) -> Result<Option<Vec<Row>>> {
         let mut out = Vec::new();
         let mut bytes = 0;
+        self.run.iter_mut().for_each(|r| r.held = None);
         while out.len() < BATCH && bytes < super::BATCH_BYTES {
-            let Some(row) = self.next().await? else { break };
+            let Some(row) = self.another().await? else { break };
             bytes += super::work::row_size(&row);
             out.push(row);
         }
@@ -375,8 +463,9 @@ mod tests {
             vec![
                 Value::Null, Value::Int(-n), Value::UInt(u64::MAX), Value::Real(-0.5), Value::Decimal(Decimal::parse(b"-12.340").unwrap().0),
                 Value::DateTime(DateTime::date(2024, 2, 29)), Value::Timestamp(n), Value::Time(Time(-1)), Value::str("text"),
-                // Now and then one larger than what is read at once.
+                // Now and then one larger than what is read at once, and one that is as large by several values.
                 Value::bytes(vec![7; if n % 50 == 3 { 200_000 } else { 0 }]), Value::Json(Arc::new(Json::Array(vec![Json::Int(n), Json::Null]).try_into().unwrap())),
+                Value::str(&"a".repeat(if n % 50 > 47 { 70_000 } else { 1 })), Value::str(&"b".repeat(if n % 50 > 47 { 140_000 } else { 2 })), Value::Int(n),
             ]
         };
         {

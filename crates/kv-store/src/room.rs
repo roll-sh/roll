@@ -19,6 +19,18 @@ impl std::fmt::Debug for Grow {
     }
 }
 
+/// Room for so many bytes of rows that are read, for as long as what it answers is there.
+#[derive(Clone)]
+pub struct Reads(pub Arc<Asks>);
+
+type Asks = dyn Fn(usize) -> Result<Box<dyn Send + Sync>, Box<dyn std::error::Error + Send + Sync>> + Send + Sync;
+
+impl std::fmt::Debug for Reads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reads")
+    }
+}
+
 /// It is taken in steps of so much, so that most rows cost no look at the budget.
 const STEP: usize = 64 << 10;
 
