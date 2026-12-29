@@ -9960,23 +9960,66 @@ fn keys_by_value(p: &Plan, keys: &[Expr], dirs: &[(bool, bool, Option<Arc<crate:
     let by_value = |&(i, k): &(usize, &Expr)| {
         dirs.get(i).is_none_or(|d| d.2.is_none())
             && matches!(column_order(p, k, ctx), Some(None))
-            && (!sorted || ordered_by_value(p, k, ctx) == Some(true))
+            && (!sorted || matches!(found_order(p, k, ctx), Some(By::Value)))
     };
     keys.iter().enumerate().take_while(by_value).count()
 }
 
-/// Whether what `p` says of its order agrees with `keys`, which the plan takes it to come sorted by: each by the values, or neither.
-/// The Sort a merge join has its outer side in is by the values, or by the collation it compares under (`merge_dirs`), a window's
-/// by the column's; an ORDER BY or a set operation above by either. Whoever leaves a sort out because of its input's order asks
-/// this first.
+/// What a column's rows are in the order of.
+#[derive(Clone)]
+enum By {
+    /// The values as they are (`Value`'s own order).
+    Value,
+    /// A collation, an enum's places, a composite's fields, a made operator class (`Collation`: its oid is that order's identity).
+    Coll(Arc<crate::types::collation::Collation>),
+    /// Another operator, `USING`'s, by its name.
+    Op(Arc<str>),
+}
+
+impl By {
+    fn coll(c: Option<Arc<crate::types::collation::Collation>>) -> By {
+        // (A made operator class's comparison function stands in as a collation that has nothing else of one.)
+        c.filter(|c| !c.bytewise() || crate::catalog::partition::comparator_fn(c).is_some()).map_or(By::Value, By::Coll)
+    }
+
+    fn using(u: Option<&Arc<crate::sql::func::FuncDef>>) -> By {
+        match u {
+            None => By::Value,
+            Some(u) if u.coll.is_some() => By::coll(u.coll.clone()),
+            Some(u) => By::Op(u.name.to_string().into()),
+        }
+    }
+
+    fn same(&self, o: &By) -> bool {
+        match (self, o) {
+            (By::Value, By::Value) => true,
+            (By::Coll(a), By::Coll(b)) => match (crate::catalog::partition::comparator_fn(a), crate::catalog::partition::comparator_fn(b)) {
+                (None, None) => a.oid == b.oid,
+                (f, g) => f == g,
+            },
+            (By::Op(a), By::Op(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Whether what `p` says of its order agrees with `keys`, which the plan takes it to come sorted by: each in the same order, not only
+/// sorted (two collations' orders of one column are two: a set operation over a DISTINCT read in the one's while it compares by the
+/// other's loses rows, and invents some). The Sort a merge join has its outer side in is by the values, or by the collation it
+/// compares under (`merge_dirs`), a window's by the column's; an ORDER BY or a set operation above by either. Whoever leaves a sort
+/// out because of its input's order asks this first.
 fn same_orders(p: &Arc<Plan>, keys: &[SortKey], ctx: &ExecCtx) -> bool {
-    runs_sorted(p, ctx) && keys.iter().all(|k| match ordered_by_value(p, &k.expr, ctx) {
-        Some(v) => v == key_by_value(k),
-        // (Not found. By the values: only certain of a column that sorts by them whoever sorts it. Else: a merge join may have
-        // sorted them by the values.)
-        None if key_by_value(k) => matches!(column_order(p, &k.expr, ctx), Some(None)),
-        None => !over_merge(p, ctx),
-    })
+    runs_sorted(p, ctx) && keys.iter().all(|k| order_of(p, &k.expr, false, &own_order, ctx).is_some_and(|o| o.same(&By::using(k.using.as_ref()))))
+}
+
+/// The order of `e` over the rows of `p`, a node that names no key of its own for it: its column's (a DISTINCT, a grouping, a window
+/// and a set operation sort by that). None: not known, or a merge join (`merged`: one above, below which `p` is) may have sorted
+/// them by the values. By the values: certain of a column that sorts by them whoever sorts it.
+fn own_order(p: &Plan, e: &Expr, merged: bool, ctx: &ExecCtx) -> Option<By> {
+    match By::coll(column_order(p, e, ctx)?) {
+        By::Value => Some(By::Value),
+        o => (!merged && !over_merge(p, ctx)).then_some(o),
+    }
 }
 
 /// Whether no DISTINCT that gives `p` its order is hashed as it runs: that is decided for it alone, whatever the plan above took it to
@@ -10040,7 +10083,7 @@ fn over_merge_in(p: &Plan, seen: &mut Vec<usize>, ctx: &ExecCtx) -> bool {
         }
         // (What RETURNING gives comes as the rows were found.)
         Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_) => true,
-        // (In an order of its own, which `ordered_by_value` reads.)
+        // (In an order of its own, which `order_of` reads.)
         Plan::Sort { .. } => false,
         // (No join below.)
         Plan::One
@@ -10058,44 +10101,65 @@ fn over_merge_in(p: &Plan, seen: &mut Vec<usize>, ctx: &ExecCtx) -> bool {
 
 /// Whether a Sort by `k` compares the values as they are.
 fn key_by_value(k: &SortKey) -> bool {
-    k.using.as_ref().is_none_or(|u| u.coll.as_ref().is_some_and(|c| c.bytewise()))
+    matches!(By::using(k.using.as_ref()), By::Value)
 }
 
-/// Of a Sort or an index scan that gives `p` its order: whether `e` is a key of it that goes by the values. None: not a key of it, or
-/// none is found.
-fn ordered_by_value(p: &Plan, e: &Expr, ctx: &ExecCtx) -> Option<bool> {
+/// Of a Sort or an index scan that gives `p` its order: the order `e`, a key of it, is in. None: not a key of it, or none is found.
+fn found_order(p: &Plan, e: &Expr, ctx: &ExecCtx) -> Option<By> {
+    order_of(p, e, false, &|_, _, _, _| None, ctx)
+}
+
+/// `found_order`, and what `own` says of the node none is found below (`merged`: of one a merge join above it takes its order from).
+fn order_of(p: &Plan, e: &Expr, merged: bool, own: &dyn Fn(&Plan, &Expr, bool, &ExecCtx) -> Option<By>, ctx: &ExecCtx) -> Option<By> {
     let e = e.uncollated();
-    match p {
+    let found = match p {
         Plan::Sort { keys, .. } => match keys.iter().find(|k| k.expr.uncollated().same_as(e)) {
-            Some(k) => Some(key_by_value(k)),
+            Some(k) => Some(By::using(k.using.as_ref())),
             // (By another member of its class: certain only where all of the Sort is by the values.)
-            None => keys.iter().all(key_by_value).then_some(true),
+            None => keys.iter().all(key_by_value).then_some(By::Value),
         },
-        Plan::Scan(s) => {
-            let (Expr::Col(c, _), (ix, b)) = (e, s.index.as_ref()?) else { return None };
-            let i = ix.columns.iter().position(|k| matches!(k.key, crate::catalog::IndexKey::Column(at) if at == *c))?;
+        Plan::Scan(s) => match (e, s.index.as_ref()) {
             // (`order`: by a made operator class, all of the index's keys in it.)
-            Some(b.order.get(i).is_none_or(|k| k.using.is_none()) && b.coll(i).is_none_or(|k| k.trims_only()))
-        }
-        Plan::Project { input, exprs } => ordered_by_value(input, &super::agg::through_projection(e, exprs)?, ctx),
-        Plan::Filter { input, .. } | Plan::Barrier { input, .. } | Plan::Limit { input, .. } => ordered_by_value(input, e, ctx),
+            (Expr::Col(c, _), Some((ix, b))) => ix
+                .columns
+                .iter()
+                .position(|k| matches!(k.key, crate::catalog::IndexKey::Column(at) if at == *c))
+                .map(|i| match (b.order.get(i).and_then(|k| k.using.as_ref()), b.coll(i)) {
+                    (Some(u), _) => By::using(Some(u)),
+                    (None, Some(k)) if !k.trims_only() => By::Coll(if k.bpchar { k.coll.blank_trimmed() } else { k.coll.clone() }),
+                    _ => By::Value,
+                }),
+            _ => None,
+        },
+        Plan::Project { input, exprs } => match super::agg::through_projection(e, exprs) {
+            Some(e) => return order_of(input, &e, merged, own, ctx),
+            None => None,
+        },
+        Plan::Filter { input, .. } | Plan::Barrier { input, .. } | Plan::Limit { input, .. } => return order_of(input, e, merged, own, ctx),
         Plan::Join { left, hash, nleft, meta, .. } => {
+            let merge = meta.method == Some(crate::sql::plan::JoinMethod::Merge);
             // (A key it compares under a collation: its rows come in that one's order.)
-            let collated = |i: usize| meta.method == Some(crate::sql::plan::JoinMethod::Merge) && meta.merge_dirs.get(i).is_some_and(|d| d.2.is_some());
+            let collated = |i: usize| meta.merge_dirs.get(i).filter(|_| merge).and_then(|d| d.2.as_ref()).map(|u| By::using(Some(u)));
+            let below = |e: &Expr| order_of(left, e, merged || merge, own, ctx);
             if e.columns().iter().all(|c| c < nleft) {
                 let key = hash.as_ref().and_then(|(l, _)| l.iter().position(|x| x.uncollated().same_as(e)));
-                return if key.is_some_and(collated) { Some(false) } else { ordered_by_value(left, e, ctx) };
+                return key.and_then(collated).or_else(|| below(e));
             }
             // (A column of the inner side comes in the order of the outer's that it equals.)
-            let (l, r) = hash.as_ref()?;
-            let i = r.iter().position(|x| x.clone().remap_cols(&|c| c + nleft).uncollated().same_as(e))?;
-            if collated(i) { Some(false) } else { ordered_by_value(left, &l[i], ctx) }
+            match hash.as_ref().and_then(|(l, r)| Some((l, r.iter().position(|x| x.clone().remap_cols(&|c| c + nleft).uncollated().same_as(e))?))) {
+                Some((l, i)) => return collated(i).or_else(|| below(&l[i])),
+                None => None,
+            }
         }
-        Plan::CteScan { id, .. } => ctx.cte_plans.borrow().get(id).cloned().and_then(|p| ordered_by_value(p.plan(), e, ctx)),
+        Plan::CteScan { id, .. } => match ctx.cte_plans.borrow().get(id).cloned() {
+            Some(p) => return order_of(p.plan(), e, merged, own, ctx),
+            None => None,
+        },
         // (A system table's columns: a name, an oid, a number.)
-        Plan::SysScan { .. } => Some(true),
+        Plan::SysScan { .. } => Some(By::Value),
         _ => None,
-    }
+    };
+    found.or_else(|| own(p, e, merged, ctx))
 }
 
 /// The order of `e` over `plan`'s rows as its type and collation sort it. Some(None): by value; None: not known.
