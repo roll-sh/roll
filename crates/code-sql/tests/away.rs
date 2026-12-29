@@ -89,14 +89,23 @@ const PATIENCE: Patience = Patience { suspect: Duration::from_millis(300), check
 fn database(schema: &str, patience: Patience) -> Option<(Arc<Db>, Between)> {
     let url = std::env::var(code_sql::TEST_DATABASE_ENV).ok()?;
     let (_, rest) = url.split_once('@').expect("a URL with a login");
-    let (host, path) = rest.split_once('/').unwrap();
-    let between = Between::new(host.to_string());
-    let login = url.split_once('@').unwrap().0;
-    let url = format!("{login}@127.0.0.1:{}/{path}", between.port);
-    let options = PgOptions { max_connections: 4, patience, ..Default::default() };
+    let between = Between::new(rest.split_once('/').unwrap().0.to_string());
+    Some((pool(&between, schema, patience), between))
+}
+
+/// One pool more to what is behind `between`.
+fn pool(between: &Between, schema: &str, patience: Patience) -> Arc<Db> {
+    pool_of(4, between, schema, patience)
+}
+
+fn pool_of(max_connections: usize, between: &Between, schema: &str, patience: Patience) -> Arc<Db> {
+    let url = std::env::var(code_sql::TEST_DATABASE_ENV).unwrap();
+    let (login, rest) = url.split_once('@').unwrap();
+    let url = format!("{login}@127.0.0.1:{}/{}", between.port, rest.split_once('/').unwrap().1);
+    let options = PgOptions { max_connections, patience, ..Default::default() };
     let db = Db::connect(&url, &format!("away_{schema}_{}", std::process::id()), options).unwrap();
     db.write(|c| c.execute_batch("CREATE TABLE IF NOT EXISTS t (a BIGINT)")).unwrap();
-    Some((Arc::new(db), between))
+    Arc::new(db)
 }
 
 fn one(db: &Db) -> Result<i64, Error> {
@@ -190,6 +199,33 @@ fn a_server_that_answers_is_never_away() {
     assert_eq!(db.query_row("SELECT 1 FROM pg_sleep(3)", (), |r| r.get::<_, i64>(0)).unwrap(), 1);
 }
 
+/// Away is only for as long as nobody is answered: a server that lets nobody in as quickly as a check asks for is there again all the
+/// same, and so is one that answers those who are in while it lets nobody in.
+#[test]
+fn a_server_that_is_back_and_slow_is_there() {
+    let Some((db, between)) = database("back", PATIENCE) else { return };
+    let away = || until("away", || one(&db).is_err_and(|e| e.is_unavailable()));
+    between.is.send(Is::Silent).unwrap();
+    away();
+    // (A login takes several answers.)
+    between.is.send(Is::Slow(Duration::from_millis(600))).unwrap();
+    until("there again", || one(&db).is_ok());
+    // And it stays so.
+    for _ in 0..3 {
+        one(&db).unwrap();
+    }
+    between.is.send(Is::There).unwrap();
+    one(&db).unwrap();
+
+    // Another pool to the same server, whose connection is there from before.
+    let other = pool(&between, "back_too", PATIENCE);
+    one(&other).unwrap();
+    between.is.send(Is::Silent).unwrap();
+    away();
+    between.is.send(Is::SilentToNew).unwrap();
+    until("answered", || one(&other).is_ok());
+}
+
 /// A write whose COMMIT is on its way when the server goes silent: whoever asked hears that it was written if it was, or that nobody
 /// knows; never that it wasn't.
 #[test]
@@ -228,12 +264,86 @@ fn a_commit_under_way_is_never_said_to_have_failed() {
     }
 }
 
-/// So many wait, and one more is refused at once, by this process alone. Those who wait have their answers.
+/// While there are answers nobody is refused, however many they are. Once somebody has to ask whether the server is there, so many go on
+/// waiting, and one more is refused at once.
 #[test]
 fn only_so_many_wait() {
-    let Some((db, _between)) = database("many", PATIENCE) else { return };
-    let all: Vec<_> = (0..24).map(|_| std::thread::spawn({ let db = db.clone(); move || db.query_row("SELECT 1 FROM pg_sleep(0.5)", (), |r| r.get::<_, i64>(0)) })).collect();
-    let (ok, refused): (Vec<_>, Vec<_>) = all.into_iter().map(|a| a.join().unwrap()).partition(Result::is_ok);
-    assert_eq!((ok.len(), refused.len()), (16, 8));
-    assert!(refused.into_iter().all(|r| r.unwrap_err().is_unavailable()));
+    let Some((db, between)) = database("many", PATIENCE) else { return };
+    let ask = |n: usize| -> Vec<_> { (0..n).map(|_| std::thread::spawn({ let db = db.clone(); move || db.query_row("SELECT 1 FROM pg_sleep(0.05)", (), |r| r.get::<_, i64>(0)) })).collect() };
+    assert!(ask(48).into_iter().all(|a| a.join().unwrap().is_ok()));
+    between.is.send(Is::Silent).unwrap();
+    let waiting = ask(16);
+    // Suspected after 0.3 s and a moment, and away after another second.
+    std::thread::sleep(Duration::from_millis(800));
+    let began = Instant::now();
+    assert!(one(&db).unwrap_err().to_string().contains("too many wait") && began.elapsed() < Duration::from_millis(200), "{:?}", began.elapsed());
+    assert!(waiting.into_iter().all(|w| w.join().unwrap().unwrap_err().is_unavailable()));
+}
+
+/// Whoever waits for a connection keeps their place, however long it takes: the one who waited longest is next.
+#[test]
+fn a_connection_goes_to_who_waited_longest() {
+    let Ok(url) = std::env::var("ROLL_CODE_TEST_DATABASE") else { return };
+    let db = Db::connect(&url, "away_line", PgOptions { max_connections: 1, ..Default::default() }).unwrap();
+    let order = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        s.spawn(|| db.query_row("SELECT 1 FROM pg_sleep(1.5)", (), |r| r.get::<_, i64>(0)).unwrap());
+        for n in 0..12 {
+            std::thread::sleep(Duration::from_millis(40));
+            let (db, order) = (&db, &order);
+            s.spawn(move || {
+                db.read(|c| {
+                    order.lock().unwrap().push(n);
+                    c.query_row("SELECT 1 FROM pg_sleep(0.02)", (), |r| r.get::<_, i64>(0))
+                })
+                .unwrap()
+            });
+        }
+    });
+    assert_eq!(order.into_inner().unwrap(), (0..12).collect::<Vec<_>>());
+}
+
+/// Whoever is in line for a connection hears that the server is away, also who gets in line at that very moment: nobody sleeps on until
+/// there is a connection.
+#[test]
+fn nobody_in_line_misses_that_the_server_is_away() {
+    let patience = Patience { suspect: Duration::from_millis(100), check: Duration::from_millis(200), again: Duration::from_millis(100), waiting: 2000, beyond: Duration::from_secs(2) };
+    let Some((other, between)) = database("line", patience) else { return };
+    let db = pool_of(1, &between, "line_of_one", patience);
+    for _ in 0..3 {
+        until("there", || one(&db).is_ok() && one(&other).is_ok());
+        // Its only connection is held by somebody who asks the server nothing, so nothing but the news itself can wake those in line.
+        let (held, holds) = std::sync::mpsc::channel();
+        let (done, ends) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                db.read(|_| {
+                    held.send(()).unwrap();
+                    let _ = ends.recv();
+                    Ok::<_, Error>(())
+                })
+            }
+        });
+        holds.recv().unwrap();
+        between.is.send(Is::Silent).unwrap();
+        let notices = std::thread::spawn({ let other = other.clone(); move || one(&other) });
+        // They get in line one after another until it's known, and some more then.
+        let (mut line, mut more) = (Vec::new(), 30);
+        while more > 0 {
+            line.push(std::thread::spawn({ let db = db.clone(); move || one(&db) }));
+            std::thread::sleep(Duration::from_millis(10));
+            more -= usize::from(notices.is_finished());
+            assert!(line.len() < 1500, "it's never away");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        // (Now and then one is let through although it's away: that one waits for its turn.)
+        let (all, asleep) = (line.len(), line.iter().filter(|l| !l.is_finished()).count());
+        assert!(notices.join().unwrap().unwrap_err().is_unavailable());
+        between.is.send(Is::There).unwrap();
+        done.send(()).unwrap();
+        holder.join().unwrap().unwrap();
+        let heard = line.into_iter().map(|l| l.join().unwrap()).filter(|r| r.as_ref().is_err_and(|e| e.is_unavailable())).count();
+        assert!(asleep <= 2 && heard + 2 >= all, "{asleep} of {all} slept on, {heard} heard of it");
+    }
 }

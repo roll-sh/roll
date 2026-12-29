@@ -97,8 +97,8 @@ Tokio worker so the health route can still run.
 whether the database is there: on a connection of its own, outside the cap, which has two seconds to log in and answer `SELECT 1`. After
 two in a row without an answer, about five seconds in all, whoever waits is let go, and nobody waits until it answers again: requests
 that need it get 503 with `Retry-After` (a write that was being committed is asked about afterwards, and whoever made it hears if that
-can't be told). It's asked again every second. **Any answer, on any connection, says that it's there**: one that is only slow refuses
-nobody. Besides, at most 256 calls wait at a time, and a statement is waited for ten seconds longer than it may take there (a minute).
+can't be told). It's asked again every second, beside one question that has longer and longer (up to 15 seconds), and every ten seconds
+one call goes through as if nothing were. **Any answer, on any connection, says that it's there**: one that is only slow refuses nobody. Once somebody has to ask, at most 256 calls go on waiting and one more is refused; while there are answers nobody is, however many they are. And a statement is waited for ten seconds longer than it may take there (a minute).
 The log says when it begins and when it's over, and `SystemDatabaseAway` counts it ("Metrics"). `ROLL_SYSTEM_DB_SUSPECT_MS`, `_CHECK_MS`,
 `_AGAIN_MS`, `_WAITING` and `_BEYOND_MS` change these numbers.
 

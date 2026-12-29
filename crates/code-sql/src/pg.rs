@@ -4,7 +4,7 @@
 //! talks to its connection's task through channels, and that task runs on our runtime, so this
 //! works from any thread, inside another runtime's tasks included, and can't deadlock it.
 
-use crate::away::{Failed, Server, Wonders};
+use crate::away::{Failed, LOOK_UP, Server, Wonders};
 use crate::{Error, Isolation, PgOptions, Result, ValueRef, translate};
 use bytes::{BufMut, BytesMut};
 use parking_lot::{Condvar, Mutex};
@@ -31,7 +31,7 @@ const MAX_CONNECTION_RETRIES: u32 = 10;
 /// Rows pipelined at once by `execute_many`.
 const PIPELINE: usize = 1024;
 /// Longest a connection takes to be opened, logged in and set up.
-const OPENING: Duration = Duration::from_secs(15);
+pub(crate) const OPENING: Duration = Duration::from_secs(15);
 
 pub(crate) fn rt() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -284,9 +284,13 @@ impl Pool {
         if let Some(cap) = &pool.inner.cap {
             cap.pools.lock().push(Arc::downgrade(&pool.inner));
         }
+        if !membership {
+            rt().spawn(PoolInner::let_go(Arc::downgrade(&pool.inner), pool.inner.server.away()));
+        }
         // Connect now, so a bad URL fails at startup, and make sure the schema exists. Nodes
         // starting together may race to create it. A read-only pool creates nothing: the schema
         // is the home's, and a replica can't.
+        let _call = membership.then(crate::away::apart);
         let first = pool.inner.open_conn(false, 0)?;
         if read_only {
             return Ok(pool);
@@ -308,7 +312,6 @@ impl Pool {
     fn get(&self) -> Result<Lease<'_>> {
         let inner = &*self.inner;
         let deadline = Instant::now() + inner.opts.acquire_timeout;
-        let mut wonders = inner.server.wonders();
         inner.here()?;
         let mut st = inner.state.lock();
         loop {
@@ -331,13 +334,14 @@ impl Pool {
                     }
                 };
             }
-            // (It looks up now and then: whoever has them may wait for a server that is away.)
-            if inner.freed.wait_until(&mut st, deadline.min(Instant::now() + LOOK_UP)).timed_out() {
-                if Instant::now() >= deadline {
-                    return Err(Error::PoolTimeout(inner.opts.acquire_timeout));
-                }
-                inner.here()?;
-                inner.server.wonder(&mut wonders);
+            // In line, whoever waited longest first: it's only left with a connection, at the deadline, or once the server is away. (Whoever
+            // has the connections asks whether it is; [`PoolInner::let_go`].)
+            if let Err(e) = inner.here() {
+                inner.freed.notify_one();
+                return Err(e);
+            }
+            if inner.freed.wait_until(&mut st, deadline).timed_out() {
+                return Err(Error::PoolTimeout(inner.opts.acquire_timeout));
             }
         }
     }
@@ -345,12 +349,13 @@ impl Pool {
     /// A connection; `None` after a failed attempt to open one that's worth retrying (the
     /// server restarting, a connection killed while it was being set up), having waited.
     fn lease(&self, drops: &mut u32) -> Option<Result<Lease<'_>>> {
+        let before = self.inner.server.answers();
         match self.get() {
             Ok(l) => Some(Ok(l)),
             Err(Error::Postgres(e)) if *drops < MAX_CONNECTION_RETRIES => {
                 *drops += 1;
                 tracing::warn!(db = %self.inner.url, attempt = *drops, error = %describe(&e), "can't open a database connection; retrying");
-                self.inner.server.look();
+                self.inner.server.look_unless_answered(before);
                 self.reconnect_backoff(*drops);
                 None
             }
@@ -780,13 +785,24 @@ fn backoff(attempt: u32) {
     std::thread::sleep(Duration::from_micros(ms * 500 + nanos % (ms * 500)));
 }
 
-/// Whoever waits for a place looks so often whether the server is away.
-const LOOK_UP: Duration = Duration::from_millis(100);
-
 impl PoolInner {
     /// One more call that may wait.
-    fn enter(&self) -> Result<Option<crate::away::Call>> {
-        if self.membership { Ok(None) } else { self.server.enter().map(Some) }
+    fn enter(&self) -> Result<crate::away::Call<'_>> {
+        if self.membership { Ok(crate::away::apart()) } else { self.server.enter() }
+    }
+
+    /// Each time the server turns out to be away, whoever is in line for a connection hears of it.
+    async fn let_go(pool: std::sync::Weak<PoolInner>, mut away: tokio::sync::watch::Receiver<bool>) {
+        while away.wait_for(|a| *a).await.is_ok() {
+            let Some(p) = pool.upgrade() else { return };
+            // (Whoever saw it there still is in line once this has the lock.)
+            drop(p.state.lock());
+            p.freed.notify_all();
+            drop(p);
+            if away.wait_for(|a| !*a).await.is_err() {
+                return;
+            }
+        }
     }
 
     fn here(&self) -> Result<()> {
