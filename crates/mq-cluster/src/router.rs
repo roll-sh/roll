@@ -821,11 +821,20 @@ impl Router {
     /// Returns true when the router should stop.
     async fn handle(&mut self, cmd: QueueCmd) -> bool {
         if matches!(self.target, Target::None) {
-            if let QueueCmd::Wake = cmd {
-                if let Some(me) = self.me.upgrade() {
-                    me.woke();
+            match cmd {
+                QueueCmd::Wake => {
+                    if let Some(me) = self.me.upgrade() {
+                        me.woke();
+                    }
+                    return false;
                 }
-                return false;
+                // Nothing runs here, and it doesn't matter where it does. (A node's queues stop one
+                // after the other: with a lease store that doesn't answer, each would wait for that.)
+                QueueCmd::Stop { reply } => {
+                    let _ = reply.send(());
+                    return true;
+                }
+                _ => {}
             }
             let _ = self.resolve(false).await;
         }
