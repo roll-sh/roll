@@ -1,0 +1,80 @@
+> CREATE TABLE lwo_a (id int PRIMARY KEY, y int)
+-- CREATE TABLE
+
+> INSERT INTO lwo_a SELECT i, i % 7 FROM generate_series(1, 200) i
+-- INSERT 0 200
+
+> CREATE TABLE lwo_m (id int PRIMARY KEY, x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO lwo_m SELECT i, nullif((i * 7919) % 2000, 0), i % 7 FROM generate_series(1, 20000) i
+-- INSERT 0 20000
+
+> CREATE INDEX ON lwo_m (x)
+-- CREATE INDEX
+
+> ANALYZE lwo_a, lwo_m
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT a.id FROM lwo_a a CROSS JOIN LATERAL (SELECT * FROM lwo_m m WHERE m.x = a.y AND m.y = a.y) m
+QUERY PLAN:text
+Merge Join
+  Merge Cond: (m.x = a.y)
+  ->  Index Scan using lwo_m_x_idx on lwo_m m
+        Filter: (x = y)
+  ->  Sort
+        Sort Key: a.y
+        ->  Seq Scan on lwo_a a
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT a.id FROM lwo_a a CROSS JOIN LATERAL (SELECT * FROM lwo_m m WHERE m.x = a.y AND m.y = a.y) m WHERE m.y IN (SELECT i.id FROM lwo_m i WHERE i.x < 9)
+QUERY PLAN:text
+Nested Loop
+  ->  Merge Join
+        Merge Cond: (i.id = a.y)
+        ->  Index Scan using lwo_m_pkey on lwo_m i
+              Filter: (x < 9)
+        ->  Sort
+              Sort Key: a.y
+              ->  Seq Scan on lwo_a a
+  ->  Index Scan using lwo_m_x_idx on lwo_m m
+        Index Cond: (x = a.y)
+        Filter: (x = y)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT a.id FROM lwo_a a CROSS JOIN LATERAL (SELECT * FROM lwo_m m WHERE m.x = a.y AND m.y = a.y) m WHERE EXISTS (SELECT 1 FROM lwo_m i WHERE i.id = m.y AND i.x > a.id)
+QUERY PLAN:text
+Merge Join
+  Merge Cond: (a.y = m.x)
+  ->  Merge Join
+        Merge Cond: (i.id = a.y)
+        Join Filter: (i.x > a.id)
+        ->  Index Scan using lwo_m_pkey on lwo_m i
+        ->  Sort
+              Sort Key: a.y
+              ->  Seq Scan on lwo_a a
+  ->  Index Scan using lwo_m_x_idx on lwo_m m
+        Filter: (x = y)
+-- EXPLAIN
+
+> SELECT count(*), sum(m.id) FROM lwo_a a CROSS JOIN LATERAL (SELECT * FROM lwo_m m WHERE m.x = a.y AND m.y = a.y) m WHERE m.y IN (SELECT i.y FROM lwo_m i WHERE i.x = a.id UNION ALL SELECT i.y FROM lwo_a i WHERE i.id = a.y)
+count:int8 | sum:int8
+172 | 2216042
+-- SELECT 1
+
+> SELECT count(*), sum(m.id) FROM lwo_a a CROSS JOIN LATERAL (SELECT * FROM lwo_m m WHERE m.x = a.y AND m.y = a.y) m WHERE m.y IN (SELECT DISTINCT i.y FROM lwo_m i WHERE i.x = a.id)
+count:int8 | sum:int8
+172 | 2216042
+-- SELECT 1
+
+> SELECT count(*), sum(m.id) FROM lwo_a a CROSS JOIN LATERAL (SELECT * FROM lwo_m m WHERE m.y = a.y AND m.x = a.y) m WHERE m.x IN (SELECT i.id FROM lwo_m i WHERE i.x > a.id ORDER BY i.id LIMIT 5)
+count:int8 | sum:int8
+144 | 1877970
+-- SELECT 1
+
+> DROP TABLE lwo_a, lwo_m
+-- DROP TABLE
+

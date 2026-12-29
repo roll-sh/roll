@@ -8898,6 +8898,10 @@ fn written_eqs(p: &Plan, off: usize, virt: &mut usize, semis: bool, out: &mut Ve
                     })
                     .expect("a join's clause over the group's row")
             };
+            // (A LATERAL subquery's WHERE pulled up: a FROM list of its own, before what is written of its join.)
+            if *kind == JoinKind::Inner {
+                out.extend(crate::sql::binder::optimize::written_equalities(&meta.lateral_quals).iter().map(map));
+            }
             // (A semi join's: the sub-select's WHERE as written, `sublink::exists_join`, in a
             // group of semi joins.)
             if !semi || semis {

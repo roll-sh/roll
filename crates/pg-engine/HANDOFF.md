@@ -50669,3 +50669,8 @@ Golden `a368_lateral_below_semi`: the NULL rows, sub-selects that are queries of
 
 `r LEFT JOIN LATERAL (SELECT .. FROM u JOIN w ON w.id = u.id WHERE u.id = r.id) l ON true`: the sub-select's level makes `u.id = r.id` and `w.id = r.id` of its two conditions (one equivalence class with a value from outside), and pulled up under an outer join both were that join's: u and w were joined without a condition, 250,374 for 18.6's 378, 4 s for
 16 ms on 5,000 rows. `relate_hoisted` (paths/joinpath/lift.rs) makes the second of two equalities with the same outside value one of the sub-select's own columns again, a condition of the inner join; that says the same. Same operator, collation and types only. Below an inner join the class of the query above does it. Golden `a368_lateral_join_inside`.
+
+## A LATERAL's equalities make their class in the order written (agent 368, cand/a368-62, 2026-12-29)
+
+`a CROSS JOIN LATERAL (SELECT * FROM m WHERE m.x = a.y AND m.y = a.y) m WHERE m.y IN (..)`: the class {m.x, a.y, m.y} listed m.y first, the IN's, as the order the pulled-up WHERE was written in was lost; the join's rows were estimated by y (7 values) for x (2,000): 2,857 for 18.6's 10. With an IN ordered among the joins (a368-49) that cost 71,921 for 423,
+1.1 s for 50 ms. `written_eqs` (paths/joinpath.rs) gives a LATERAL's equalities (`JoinMeta::lateral_quals`) before the join's own. Written `m.y = a.y AND m.x = a.y` 18.6 estimates by y as well. Golden `a368_lateral_written_order`.
