@@ -24,9 +24,9 @@ const WAITING_NODE: usize = 128;
 /// One that can't begin again finds a thread when there are so many times as many.
 const MORE: usize = 3;
 const MORE_NODE: usize = 2;
-/// And one whose call isn't worth an error when there are so many. Computing at once instead, 250 of them took six times as long.
-const SHORT: usize = 8;
-const SHORT_NODE: usize = 3;
+/// Those whose call isn't worth an error, of a database or of all, counted by themselves: they never take a thread that a
+/// long one would have an error without. With so many waiting the next one computes at once.
+const SHORT: usize = 128;
 /// Statements that have a place, beside those.
 const PLACES: usize = 16;
 const PLACES_NODE: usize = 64;
@@ -34,6 +34,7 @@ const PLACES_NODE: usize = 64;
 /// How many wait for a turn, of a database's or of a node's.
 pub struct Turns {
     waiting: AtomicUsize,
+    short: AtomicUsize,
     places: Arc<Semaphore>,
 }
 
@@ -55,7 +56,7 @@ pub async fn place(database: &Turns, node: &Turns, most: Duration) -> Option<Pla
 
 impl Turns {
     fn of(places: usize) -> Turns {
-        Turns { waiting: AtomicUsize::new(0), places: Arc::new(Semaphore::new(places)) }
+        Turns { waiting: AtomicUsize::new(0), short: AtomicUsize::new(0), places: Arc::new(Semaphore::new(places)) }
     }
 
     pub fn of_node() -> Turns {
@@ -64,12 +65,12 @@ impl Turns {
 }
 
 /// One more that waits, until it is dropped.
-struct Waits<'a>(&'a Turns);
+struct Waits<'a>(&'a AtomicUsize);
 
 impl<'a> Waits<'a> {
-    fn new(t: &'a Turns, most: usize) -> Result<Waits<'a>> {
-        let waits = Waits(t);
-        if t.waiting.fetch_add(1, Relaxed) >= most {
+    fn new(count: &'a AtomicUsize, most: usize) -> Result<Waits<'a>> {
+        let waits = Waits(count);
+        if count.fetch_add(1, Relaxed) >= most {
             return Err(Error::new(1041, "Out of resources: too many statements are in long function calls at once"));
         }
         Ok(waits)
@@ -78,7 +79,7 @@ impl<'a> Waits<'a> {
 
 impl Drop for Waits<'_> {
     fn drop(&mut self) {
-        self.0.waiting.fetch_sub(1, Relaxed);
+        self.0.fetch_sub(1, Relaxed);
     }
 }
 
@@ -87,11 +88,16 @@ impl Drop for Waits<'_> {
 pub fn next(database: &Turns, node: &Turns, killer: &Killer) -> Result<()> {
     let Some(runs) = killer.runs() else { return Ok(()) };
     let place = killer.place();
-    let (more, more_node) = if place.is_without() { (SHORT, SHORT_NODE) } else if place.can_begin_again() { (1, 1) } else { (MORE, MORE_NODE) };
+    let ((of_database, most), (of_node, most_node)) = if place.is_without() {
+        ((&database.short, SHORT), (&node.short, SHORT))
+    } else {
+        let (more, more_node) = if place.can_begin_again() { (1, 1) } else { (MORE, MORE_NODE) };
+        ((&database.waiting, WAITING * more), (&node.waiting, WAITING_NODE * more_node))
+    };
     let mut waits = None;
     runs.go_on(|| {
         if waits.is_none() && !killer.place().is_placed() {
-            let (d, n) = (Waits::new(database, WAITING * more), Waits::new(node, WAITING_NODE * more_node));
+            let (d, n) = (Waits::new(of_database, most), Waits::new(of_node, most_node));
             waits = Some(d.and_then(|d| Ok((d, n?))).inspect_err(|_| killer.place().crowded())?);
         }
         killer.listen()
@@ -114,7 +120,7 @@ pub fn until(database: &Turns, node: &Turns, killer: &Killer, most: Duration, mu
         return Ok(false);
     }
     tokio::task::block_in_place(|| {
-        let (Ok(_a), Ok(_b)) = (Waits::new(database, WAITING), Waits::new(node, WAITING_NODE)) else { return Ok(false) };
+        let (Ok(_a), Ok(_b)) = (Waits::new(&database.waiting, WAITING), Waits::new(&node.waiting, WAITING_NODE)) else { return Ok(false) };
         let began = Instant::now();
         let mut wait = || {
             while began.elapsed() < most {
@@ -164,6 +170,49 @@ mod tests {
         assert_eq!((a.waiting.load(Relaxed), node.waiting.load(Relaxed)), (0, 0));
     }
 
+    /// One database's short calls, as many as come, leave another's long one its thread.
+    #[test]
+    fn short_calls_take_no_thread_from_a_long_one() {
+        let (node, a, b) = (Arc::new(Turns::of_node()), Arc::new(Turns::default()), Arc::new(Turns::default()));
+        let cores = budget::cores::Cores::new(1);
+        let of = |who: &str, short: bool| {
+            let killer = Killer::default();
+            killer.computes(cores.runs(&budget::Who::new(who, who)));
+            killer.place().is_short(short);
+            assert_eq!(killer.place().goes_without(), short);
+            killer
+        };
+        let first = of("c", false);
+        next(&a, &node, &first).unwrap();
+        let go = |killer: &Killer, turns: &Arc<Turns>| {
+            let (killer, turns, node) = (killer.clone(), turns.clone(), node.clone());
+            std::thread::spawn(move || next(&turns, &node, &killer).map_err(|e| e.code))
+        };
+        let short: Vec<Killer> = (0..WAITING_NODE * MORE_NODE).map(|_| of("a", true)).collect();
+        let mut calls = vec![];
+        for (i, killer) in short.iter().enumerate() {
+            let call = go(killer, &a);
+            if i >= SHORT {
+                assert_eq!(call.join().unwrap(), Err(1041));
+                continue;
+            }
+            calls.push(call);
+            while node.short.load(Relaxed) <= i {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let long = of("b", false);
+        let call = go(&long, &b);
+        while b.waiting.load(Relaxed) == 0 && !call.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!((node.short.load(Relaxed), node.waiting.load(Relaxed)), (SHORT, 1));
+        short.iter().for_each(Killer::kill_query);
+        assert!(calls.into_iter().all(|c| c.join().unwrap() == Err(1317)));
+        first.runs().unwrap().end();
+        assert_eq!(call.join().unwrap(), Ok(()));
+    }
+
     /// With no room for one more, a call of some milliseconds goes on without a turn, and so do its checks. A long one ends its statement.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_short_call_is_no_error_when_too_many_wait() {
@@ -176,7 +225,8 @@ mod tests {
         first.computes(cores.runs(&who));
         next(&Turns::default(), &Turns::default(), &first).unwrap();
         let (turns, killer) = (Arc::new(Turns::default()), Killer::default());
-        turns.waiting.store(WAITING * SHORT, Relaxed);
+        turns.waiting.store(WAITING * MORE, Relaxed);
+        turns.short.store(SHORT, Relaxed);
         killer.computes(cores.runs(&who));
         let call = Evaluation::new(Budget::new(work, None), killer.clone(), turns);
         // One that can wait begins again, and waits for a turn. When it had none it goes on.
