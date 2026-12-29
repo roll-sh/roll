@@ -46,6 +46,8 @@ pub struct Place {
     without: AtomicBool,
     /// It has begun again for one.
     began_again: AtomicBool,
+    /// It has begun again as often as it may, for whatever.
+    last: AtomicBool,
     turn: Mutex<Option<Placed>>,
 }
 
@@ -96,6 +98,7 @@ impl Place {
         self.end();
         self.long.store(false, Relaxed);
         self.is_short(false);
+        self.last.store(false, Relaxed);
     }
 
     /// Its calls that find no room are short from here on, or aren't.
@@ -107,7 +110,9 @@ impl Place {
         }
     }
 
-    pub fn begins_anew(&self) {
+    /// (`last`: and not once more.)
+    pub fn begins_anew(&self, last: bool) {
+        self.last.store(last, Relaxed);
         self.began_again.fetch_or(self.short.load(Relaxed), Relaxed);
     }
 
@@ -125,7 +130,7 @@ impl Place {
     /// Whether it can begin again and then wait for a turn for long: its transaction has no locks. (For a short call only once: it may
     /// only so many times.)
     pub fn can_wait(&self) -> bool {
-        self.can_begin_again() && !self.brief.load(Relaxed) && !self.began_again.load(Relaxed)
+        self.can_begin_again() && !self.brief.load(Relaxed) && !self.began_again.load(Relaxed) && !self.last.load(Relaxed)
     }
 
     pub fn is_taken(&self) -> bool {

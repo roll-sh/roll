@@ -233,9 +233,14 @@ mod tests {
         killer.place().begin(false, &Default::default());
         assert_eq!(call.aside_if_there_is_room().unwrap_err().code, 1041);
         assert_eq!(call.aside_if_there_is_room().unwrap_err().code, 1041, "nobody began again for the first");
-        killer.place().begins_anew();
+        killer.place().begins_anew(false);
         call.aside_if_there_is_room().unwrap();
         assert!(killer.place().is_without());
+        killer.place().over();
+        // Nor one that has begun again for memory as often as it may.
+        killer.place().begins_anew(true);
+        killer.place().begin(false, &Default::default());
+        call.aside_if_there_is_room().unwrap();
         killer.place().over();
         // Not one whose transaction has locks.
         killer.place().begin(true, &Default::default());

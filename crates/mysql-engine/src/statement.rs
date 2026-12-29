@@ -31,6 +31,9 @@ use mysql_types::{Charset, Collation, Env, Error, Kind, Result, Row, Type, Value
 /// Where the numbers of rows without a key are counted, beside the AUTO_INCREMENT counters.
 pub(crate) const HIDDEN: u64 = 1 << 32;
 
+/// So often a statement begins again at most, for memory or for a turn.
+const TRIES: u32 = 3;
+
 type Params = [(Value, Type)];
 
 /// A statement begins in the transaction. One of a stored function or a trigger reads what the statement
@@ -723,7 +726,7 @@ impl Session {
     /// [`crate::exec::place::Place::begins_again`], and it hasn't too often.
     fn may_begin_again<T>(&self, out: &Result<T>, tries: u32) -> Option<usize> {
         let short = matches!(out, Err(e) if e.code == 1041);
-        if short && tries < 3 && self.programs.nested.is_none() { self.killer.place().begins_again() } else { None }
+        if short && tries < TRIES && self.programs.nested.is_none() { self.killer.place().begins_again() } else { None }
     }
 
     /// Back to where the statement began, holding nothing, until there is a larger place for it: twice what it
@@ -733,7 +736,7 @@ impl Session {
         let next = self.transaction.tx.as_ref().map(|t| (Some(t.isolation()), Some(self.transaction.read_only)));
         self.statement_ended(out).await?;
         self.warnings = self.fresh_warnings();
-        self.killer.place().begins_anew();
+        self.killer.place().begins_anew(tries == TRIES);
         self.killer.place().end();
         // The memory first: whoever has a turn runs, and waits for nobody. (The statement's tree stays.)
         if wanted > 0 {

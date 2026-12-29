@@ -250,6 +250,8 @@ struct State {
     /// ([`Watch`]).
     passing: VecDeque<Passing>,
     passed: Instant,
+    /// So many ever set out.
+    numbers: u64,
     watched: bool,
     waiting: usize,
     /// If anybody waits: since when somebody does without a break.
@@ -274,6 +276,8 @@ struct State {
 
 /// A place on its way.
 struct Passing {
+    /// Its task brings this back. (One that arrived for any other would hide that this one's own is stuck.)
+    n: u64,
     since: Instant,
     /// What it goes by, unless that was asked again.
     runtime: Option<tokio::runtime::Handle>,
@@ -310,7 +314,7 @@ impl Cores {
     pub fn new(places: usize) -> Arc<Cores> {
         let (places, now) = (places.max(1), Instant::now());
         LazyLock::force(&EPOCH);
-        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], passing: VecDeque::new(), passed: now, watched: false, waiting: 0, wanted: now, longest: (0.0, now), owners: HashMap::new(), asking: HashSet::new(), last: 0.0, held: 0, calm: now, short: false, era: 0, sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), places })
+        Arc::new(Cores { state: Mutex::new(State { free: vec![(now, now); places], passing: VecDeque::new(), passed: now, numbers: 0, watched: false, waiting: 0, wanted: now, longest: (0.0, now), owners: HashMap::new(), asking: HashSet::new(), last: 0.0, held: 0, calm: now, short: false, era: 0, sweeping: false }), last: AtomicUsize::new(0), changed: AtomicU32::new(Lately::ms(now).wrapping_sub(ALONE)), places })
     }
 
     fn alone(&self, now: Instant) -> bool {
@@ -425,35 +429,38 @@ impl Cores {
             state.settle(turn, now, self.places);
             return;
         }
-        state.passing.push_back(Passing { since: now, runtime: tokio::runtime::Handle::try_current().ok() });
+        state.numbers += 1;
+        let n = state.numbers;
+        state.passing.push_back(Passing { n, since: now, runtime: tokio::runtime::Handle::try_current().ok() });
         state.passed = now;
         let first = !std::mem::replace(&mut state.watched, true);
         drop(state);
-        self.pass();
+        self.pass(n);
         if first {
             Watch::over(self);
         }
     }
 
     /// Let the runtime have its turn, and then let in whoever's turn it is.
-    fn pass(self: &Arc<Self>) {
+    fn pass(self: &Arc<Self>, n: u64) {
         let me = self.clone();
         match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => _ = runtime.spawn(me.goes_by()),
-            Err(_) => _ = std::thread::spawn(move || me.arrives()),
+            Ok(runtime) => _ = runtime.spawn(me.goes_by(n)),
+            Err(_) => _ = std::thread::spawn(move || me.arrives(n)),
         }
     }
 
     /// It comes back when its worker has nothing else to run, and has looked at the sockets.
-    async fn goes_by(self: Arc<Self>) {
+    async fn goes_by(self: Arc<Self>, n: u64) {
         tokio::task::yield_now().await;
-        self.arrives();
+        self.arrives(n);
     }
 
     /// One that was on its way is there, unless it was late, and the next one has it already.
-    fn arrives(&self) {
+    fn arrives(&self, n: u64) {
         let mut state = self.state.lock();
-        if state.passing.pop_front().is_some() {
+        if let Some(at) = state.passing.iter().position(|p| p.n == n) {
+            state.passing.remove(at);
             let now = Instant::now();
             state.settle(now, now, self.places);
         }
@@ -466,12 +473,12 @@ impl Cores {
             let mut state = self.state.lock();
             state.lost(now, self.places);
             let late = state.passing.iter_mut().filter(|p| now.saturating_duration_since(p.since) >= LATE);
-            let again: Vec<_> = late.filter_map(|p| p.runtime.take_if(|r| has_a_sleeper(r))).collect();
+            let again: Vec<_> = late.filter_map(|p| p.runtime.take_if(|r| has_a_sleeper(r)).map(|r| (p.n, r))).collect();
             state.watched = !state.passing.is_empty() || now.saturating_duration_since(state.passed) < WATCHED;
             (again, state.watched)
         };
-        for runtime in again {
-            drop(runtime.spawn(self.clone().goes_by()));
+        for (n, runtime) in again {
+            drop(runtime.spawn(self.clone().goes_by(n)));
         }
         watched
     }
@@ -1497,6 +1504,43 @@ mod tests {
             assert!(longest[0] < most && longest[2] < 700 * MS, "all threads busy: {all}, {longest:?}");
             runtime.shutdown_background();
         }
+    }
+
+    /// A thread that is busy after giving back its place keeps it from the others for a moment only, while theirs go on their way
+    /// all the time.
+    #[tokio::test]
+    async fn one_busy_thread_doesnt_hide_a_place_behind_the_others() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(6).enable_all().build().unwrap();
+        let (cores, turns) = (Cores::new(2), Arc::new(AtomicUsize::new(0)));
+        let place = cores.runs(&who("gives", "d")).beside().await;
+        for n in 0..4 {
+            let (runs, turns) = (cores.runs(&who(&format!("o{n}"), "d")), turns.clone());
+            runtime.spawn(async move {
+                loop {
+                    let place = runs.beside().await;
+                    tokio::time::sleep(5 * MS).await;
+                    drop(place);
+                    turns.fetch_add(1, Relaxed);
+                }
+            });
+        }
+        let within = async |most: Duration| {
+            let (was, began) = (turns.load(Relaxed), Instant::now());
+            tokio::time::sleep(most).await;
+            (turns.load(Relaxed) - was) as f64 / began.elapsed().as_secs_f64()
+        };
+        within(200 * MS).await;
+        let busy = runtime.spawn(async move {
+            drop(place);
+            std::thread::sleep(1500 * MS);
+        });
+        within(100 * MS).await;
+        let beside = within(1200 * MS).await;
+        busy.await.unwrap();
+        within(100 * MS).await;
+        let after = within(1200 * MS).await;
+        assert!(beside > after * 0.75, "{beside:.0} turns a second beside a busy thread, {after:.0} without one");
+        runtime.shutdown_background();
     }
 
     /// A place that is on its way when its runtime ends isn't lost.
