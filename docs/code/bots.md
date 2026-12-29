@@ -4202,7 +4202,7 @@ right under the nav; the phone's drawer has it too)
   the head large and alive, the name edited in place, its handle and the "bot" chip, what it
   does in one line, its look (the face picker and ten colours), all applied at once with a
   quiet "Saved · Undo". Then groups folded to one line each with their current value, one open
-  at a time: **Instructions** (full width; its versions fold under "Version 3 · by @ada · 9h
+  at a time: **Job description** (its instructions, §7.8; full width; its versions fold under "Version 3 · by @ada · 9h
   ago", each a diff; the one thing with a Save), **Memory**, **Model** (where it runs, provider,
   model and effort), **Who pays** (the credential picker, §10.3), **Access**, **Routines**
   (each in words, "Every weekday at 9:00" or "Once, tomorrow 14:00", its condition, Run now,
@@ -4269,6 +4269,9 @@ over Home)
   - **Colour**: the ten swatches, starting on one the owner's bots don't have yet,
   - **Role** offers Engineer (the default), Reviewer, Writer and Manager. A manager works
     directly in chat and leads other bots on bigger goals (`lib/bot-templates.ts`),
+  - **Job description**, optional: exactly what it has to do, in the maker's words. It opens the
+    bot's instructions (§7.8) under "Your job", ahead of the role's own, so every turn reads it. What's
+    typed is kept when the popup closes; ⌘Enter creates,
   - **Reports to**, only when the role isn't Manager and the owner has managers: a row of chips,
     Nobody (the default) and each manager with its head,
   - **Full access** starts on for every role. Turn it off to choose repositories after creation,
@@ -4298,7 +4301,7 @@ a session at `…/sessions/$id`; a lead's goal at `…/goals/$work`)
   agent is its thread's own card from the owner's mirror (`thread` ids of `live.agents` and
   `Turn.agents`), or its name and state when the viewer can't read the thread. Clicking one, there or
   in the chat, opens its conversation in the canvas's place; a teammate opens its own page.
-- **Instructions** (in the profile): an editor and revisions; each revision opens as a diff.
+- **Job description** (the bot's instructions, in the profile): an editor and revisions; each revision opens as a diff.
 - **What it remembers**: a list of entries with a "private" tag where it applies, provenance
   ("from a session on !214, 3 Dec" or "added by @ana"), edit and delete.
 

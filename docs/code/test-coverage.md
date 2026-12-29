@@ -2647,7 +2647,7 @@ jsdom (`vitest.config.mts` projects `node` and `dom`, setup in `src/test/`).
 
 | Area | Tests |
 | --- | --- |
-| The new bot dialog (§10.2, screen 3) defaults to Full access for every role, even before the first repo. A failed lookup preserves the opt-out. The gallery saves the face, colour and role. The panel opens on the new bot | `src/components/bots/new-bot.test.tsx` |
+| The new bot dialog (§10.2, screen 3) defaults to Full access for every role, even before the first repo. A failed lookup preserves the opt-out. The gallery saves the face, colour and role. A job description opens the bot's instructions, ahead of its role's. The panel opens on the new bot | `src/components/bots/new-bot.test.tsx` |
 | a bot that can't run says why in one sentence with the one thing that fixes it (nothing set up, its computer offline, its provider signed out, paused, no account on the model gateway: "Connect Claude to the gateway"), and nothing when it can | `src/lib/bot-blocker.test.ts` |
 | what a bot runs on (docs/code/bots.md §6.1): "Auto: the model gateway" once the owner runs one, "Model gateway" a choice, and not one where none runs | `src/components/bots/credential-picker.test.tsx` |
 | the sidebar's bots (docs/code/bots.md §10.2): a face and a name each, following its bot live (what it's doing, its question, idle, paused, in its accessible name), a number when it asks, never changing places | `src/components/bots/sidebar-bots.test.tsx` ("follows each bot live") |
