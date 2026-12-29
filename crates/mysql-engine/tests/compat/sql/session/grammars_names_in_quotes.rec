@@ -1,0 +1,17 @@
+>>> a8c7bd95 s1 SELECT `cast`(1)
+  error 1630 42000 FUNCTION test.cast does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> 746f1a0a s1 SELECT `case`(1, 2)
+  error 1630 42000 FUNCTION test.case does not exist. Check the 'Function Name Parsing and Resolution' section in the Reference Manual
+>>> e4e2ea67 s1 CREATE FUNCTION `case`(x INT, y INT) RETURNS INT NO SQL RETURN x + y
+  ok 0
+  note 1585 This function 'case' has the same name as a native function
+>>> d0bcddef s1 SELECT `case`(1, 2), CAST('7' AS SIGNED), CASE 1 WHEN 1 THEN 2 END
+# `case`(1, 2) long(11) charset 63
+# CAST('7' AS SIGNED) longlong(21) charset 63 not_null binary
+# CASE 1 WHEN 1 THEN 2 END longlong(2) charset 63 binary
+  = `case`(1, 2) | CAST('7' AS SIGNED) | CASE 1 WHEN 1 THEN 2 END
+  3 | 7 | 2
+  rows 1
+  note 1585 This function 'case' has the same name as a native function
+>>> d54a4d0d s1 DROP FUNCTION `case`
+  ok 0

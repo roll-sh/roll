@@ -1,0 +1,157 @@
+>>> 72f1c8cd s1 CREATE DATABASE extremes_of_texts
+  ok 1
+>>> e0f85bbb s1 USE extremes_of_texts
+  ok 0
+>>> 27775b83 s1 CREATE TABLE t (i INT, s VARCHAR(20), tt TINYTEXT, x TEXT, g LONGTEXT, vb VARBINARY(20), bl BLOB, h 
+  ok 0
+>>> e9e55071 s1 INSERT INTO t VALUES (10, '11:00:00', '11:00:00', '11:00:00', '11:00:00', '11:00:00', '11:00:00', '1
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> bc7956b9 s1 SELECT i, GREATEST(h, s) + 0, GREATEST(h, tt) + 0, GREATEST(h, x) + 0, GREATEST(h, g) + 0, GREATEST(
+# i long(11) charset 63 from extremes_of_texts.t
+# GREATEST(h, s) + 0 double(23,31) charset 63 binary
+# GREATEST(h, tt) + 0 double(23,31) charset 63 binary
+# GREATEST(h, x) + 0 double(23,31) charset 63 binary
+# GREATEST(h, g) + 0 double(23,31) charset 63 binary
+# GREATEST(h, vb) + 0 double(23,31) charset 63 binary
+# GREATEST(h, bl) + 0 double(23,31) charset 63 binary
+  = i | GREATEST(h, s) + 0 | GREATEST(h, tt) + 0 | GREATEST(h, x) + 0 | GREATEST(h, g) + 0 | GREATEST(h, vb) + 0 | GREATEST(h, bl) + 0
+  10 | 100000 | 11 | 11 | 11 | 100000 | 11
+  11 | 100000 | 5 | 5 | 5 | 100000 | 5
+  100000 | 100000 | 0 | 0 | 0 | 100000 | 0
+  rows 3
+  warning 1292 Truncated incorrect DOUBLE value: '11:00:00'
+  warning 1292 Truncated incorrect DOUBLE value: '11:00:00'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 4a75ce05 s1 SELECT i, LEAST(h, s) + 0, LEAST(h, tt) + 0, LEAST(h, x) + 0, LEAST(h, g) + 0, LEAST(h, vb) + 0, LEA
+# i long(11) charset 63 from extremes_of_texts.t
+# LEAST(h, s) + 0 double(23,31) charset 63 binary
+# LEAST(h, tt) + 0 double(23,31) charset 63 binary
+# LEAST(h, x) + 0 double(23,31) charset 63 binary
+# LEAST(h, g) + 0 double(23,31) charset 63 binary
+# LEAST(h, vb) + 0 double(23,31) charset 63 binary
+# LEAST(h, bl) + 0 double(23,31) charset 63 binary
+  = i | LEAST(h, s) + 0 | LEAST(h, tt) + 0 | LEAST(h, x) + 0 | LEAST(h, g) + 0 | LEAST(h, vb) + 0 | LEAST(h, bl) + 0
+  10 | 11 | 10 | 10 | 10 | 11 | 10
+  11 | 5 | 10 | 10 | 10 | 5 | 10
+  100000 | 0 | 10 | 10 | 10 | 0 | 10
+  rows 3
+  warning 1292 Truncated incorrect DOUBLE value: '11:00:00'
+  warning 1292 Truncated incorrect DOUBLE value: '11:00:00'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 6bac5974 s1 SELECT i, GREATEST(d, s) + 0, GREATEST(d, tt) + 0, GREATEST(d, x) + 0, GREATEST(d, bl) + 0 FROM t OR
+# i long(11) charset 63 from extremes_of_texts.t
+# GREATEST(d, s) + 0 double(23,31) charset 63 binary
+# GREATEST(d, tt) + 0 double(23,31) charset 63 binary
+# GREATEST(d, x) + 0 double(23,31) charset 63 binary
+# GREATEST(d, bl) + 0 double(23,31) charset 63 binary
+  = i | GREATEST(d, s) + 0 | GREATEST(d, tt) + 0 | GREATEST(d, x) + 0 | GREATEST(d, bl) + 0
+  10 | 20200101 | 2020 | 2020 | 2020
+  11 | 20200101 | 2020 | 2020 | 2020
+  100000 | 20200101 | 2020 | 2020 | 2020
+  rows 3
+  warning 1292 Incorrect date value: '11:00:00' for column 'd' at row 1
+  warning 1292 Incorrect date value: '11:00:00' for column 'd' at row 1
+  warning 1292 Incorrect date value: '11:00:00' for column 'd' at row 1
+  warning 1292 Incorrect date value: '11:00:00' for column 'd' at row 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'abc' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'abc' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'abc' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'abc' for column 'd' at row 3
+>>> 69bbc53f s1 SELECT i, GREATEST(y, s) + 0, GREATEST(y, x) + 0, LEAST(y, s) + 0, LEAST(y, x) + 0 FROM t ORDER BY i
+# i long(11) charset 63 from extremes_of_texts.t
+# GREATEST(y, s) + 0 double(23,31) charset 63 binary
+# GREATEST(y, x) + 0 double(23,31) charset 63 binary
+# LEAST(y, s) + 0 double(23,31) charset 63 binary
+# LEAST(y, x) + 0 double(23,31) charset 63 binary
+  = i | GREATEST(y, s) + 0 | GREATEST(y, x) + 0 | LEAST(y, s) + 0 | LEAST(y, x) + 0
+  10 | 2020 | 2020 | 11 | 11
+  11 | 2020 | 5 | 5 | 2020
+  100000 | 2020 | 0 | 0 | 2020
+  rows 3
+  warning 1292 Truncated incorrect DOUBLE value: '11:00:00'
+  warning 1292 Truncated incorrect DOUBLE value: '11:00:00'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 5edcb21c s1 SELECT i FROM t WHERE i = GREATEST(h, x) ORDER BY i
+# i long(11) charset 63 from extremes_of_texts.t
+  = i
+  rows 0
+>>> 097887e1 s1 SELECT i FROM t WHERE i = GREATEST(h, s) ORDER BY i
+# i long(11) charset 63 from extremes_of_texts.t
+  = i
+  100000
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '11:00:00'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> aef77e3c s1 SELECT i, GREATEST(h, x), IF(GREATEST(h, x), 1, 0), -GREATEST(h, x), GREATEST(h, CONCAT(x, '')) + 0,
+# i long(11) charset 63 from extremes_of_texts.t
+# GREATEST(h, x) blob(1048560,31) charset 255
+# IF(GREATEST(h, x), 1, 0) longlong(2) charset 63 not_null binary
+# -GREATEST(h, x) double(23,31) charset 63 binary
+# GREATEST(h, CONCAT(x, '')) + 0 double(23,31) charset 63 binary
+# GREATEST(h, LEFT(x, 20)) + 0 double(23,31) charset 63 binary
+  = i | GREATEST(h, x) | IF(GREATEST(h, x), 1, 0) | -GREATEST(h, x) | GREATEST(h, CONCAT(x, '')) + 0 | GREATEST(h, LEFT(x, 20)) + 0
+  10 | 11:00:00 | 1 | -11 | 11 | 100000
+  11 | 5 | 1 | -5 | 5 | 100000
+  100000 | abc | 0 | -0 | 0 | 100000
+  rows 3
+  warning 1292 Truncated incorrect DOUBLE value: '11:00:00'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> 76535e81 s1 SET @x = '11:00:00'
+  ok 0
+>>> dbe3e4b9 s1 SELECT i = GREATEST(TIME '10:00:00', @x) AS same, COUNT(*) FROM t GROUP BY same ORDER BY same
+# same long(1) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = same | COUNT(*)
+  0 | 2
+  1 | 1
+  rows 2
+>>> 361242c1 s1 SELECT GREATEST(h, @x) + 0, LEAST(h, @x) + 0, GREATEST(d, @x) + 0, GREATEST(y, @x) + 0, GREATEST(h, 
+# GREATEST(h, @x) + 0 double(23,31) charset 63 binary
+# LEAST(h, @x) + 0 double(23,31) charset 63 binary
+# GREATEST(d, @x) + 0 double(23,31) charset 63 binary
+# GREATEST(y, @x) + 0 double(23,31) charset 63 binary
+# GREATEST(h, @x, 5) + 0 double(23,31) charset 63 binary
+  = GREATEST(h, @x) + 0 | LEAST(h, @x) + 0 | GREATEST(d, @x) + 0 | GREATEST(y, @x) + 0 | GREATEST(h, @x, 5) + 0
+  11 | 10 | 2020 | 2020 | 5
+  rows 1
+  warning 1292 Incorrect date value: '11:00:00' for column 'd' at row 1
+>>> efad41b2 s1 SELECT GREATEST(h, IFNULL(@x, '1')) + 0, GREATEST(h, IF(@x = '11:00:00', s, '1')) + 0, GREATEST(h, L
+# GREATEST(h, IFNULL(@x, '1')) + 0 double(23,31) charset 63 binary
+# GREATEST(h, IF(@x = '11:00:00', s, '1')) + 0 double(23,31) charset 63 binary
+# GREATEST(h, LEFT(@x, 20)) + 0 double(23,31) charset 63 binary
+  = GREATEST(h, IFNULL(@x, '1')) + 0 | GREATEST(h, IF(@x = '11:00:00', s, '1')) + 0 | GREATEST(h, LEFT(@x, 20)) + 0
+  11 | 100000 | 100000
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '11:00:00'
+  warning 1292 Truncated incorrect DOUBLE value: '11:00:00'
+>>> 991d3efc s1 SET @x = 5
+  ok 0
+>>> 2c545161 s1 SELECT i, GREATEST(h, @x) + 0, LEAST(h, @x) + 0 FROM t ORDER BY i
+# i long(11) charset 63 from extremes_of_texts.t
+# GREATEST(h, @x) + 0 double(23,31) charset 63 binary
+# LEAST(h, @x) + 0 double(23,31) charset 63 binary
+  = i | GREATEST(h, @x) + 0 | LEAST(h, @x) + 0
+  10 | 100000 | 5
+  11 | 100000 | 5
+  100000 | 100000 | 5
+  rows 3
+>>> d8f418f0 s1 SET @x = NULL
+  ok 0
+>>> d57b8b77 s1 SELECT i, GREATEST(h, @x) + 0, GREATEST(h, IFNULL(@x, s)) + 0 FROM t ORDER BY i
+# i long(11) charset 63 from extremes_of_texts.t
+# GREATEST(h, @x) + 0 double(23,31) charset 63 binary
+# GREATEST(h, IFNULL(@x, s)) + 0 double(23,31) charset 63 binary
+  = i | GREATEST(h, @x) + 0 | GREATEST(h, IFNULL(@x, s)) + 0
+  10 | \N | 100000
+  11 | \N | 100000
+  100000 | \N | 100000
+  rows 3
+>>> d089463a s1 DROP DATABASE extremes_of_texts
+  ok 1
