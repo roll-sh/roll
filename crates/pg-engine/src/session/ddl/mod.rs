@@ -2163,12 +2163,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
         Ok(n)
     }
 
-    /// A table's rows with its partitions' (over its columns).
-    fn tree_rows(&self, t: &Table) -> Result<Vec<Row>> {
-        self.tree_rows_at(t, false)
-    }
-
-    /// `tree_rows`, or (`latest`) over the newest committed rows (`table_rows_at`).
+    /// A table's rows with its partitions' (over its columns); `latest`: the newest committed ones (`table_rows_at`).
     fn tree_rows_at(&self, t: &Table, latest: bool) -> Result<Vec<Row>> {
         if t.partkey.is_none() {
             return Ok(self.table_rows_at(t, latest)?.into_iter().map(|(_, r)| r).collect());
