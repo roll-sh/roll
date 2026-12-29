@@ -51101,3 +51101,10 @@ A database that closes when idle has a session of the engine's own since a371-54
 
 `CREATE VIEW v AS SELECT $1` was accepted, `CREATE TABLE t AS SELECT $1` too: `there is no parameter $1` now, as for a SELECT (`Ddl::binder`). Golden a371_no_parameters. **Open, only shown**: pg_get_partition_constraintdef
 leaves out the COLLATE of a bound's value (`z = 'a'::text COLLATE ci`), and the key's cast beside it (~/.cache/a371/wr/partcon.sql).
+
+### An index's collation as its column gets another type (a371-77)
+
+`CREATE UNIQUE INDEX ON c (v COLLATE "C")` over a column that is COLLATE "C" kept "C" as the column became `text COLLATE ci`: **it took A beside a**, where 18.6, which makes the index again from its printed definition, refuses
+it (that prints no COLLATE that is the key's own, so the key takes the new one). Exclusion constraints, partitions' indexes and expression keys had it too. And an index that does name another collation was kept as its column became
+an int, which 18.6 refuses (42804): a dump of it didn't restore. `classes_of_new_type` goes by `named_collation`, what the definition names. Golden a371_index_collation_retyped. **Older databases** keep an index made so before: REINDEX
+doesn't help, it has to be made again.
