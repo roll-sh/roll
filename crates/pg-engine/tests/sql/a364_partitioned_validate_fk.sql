@@ -15,4 +15,17 @@ ALTER TABLE vp1 VALIDATE CONSTRAINT k;
 SELECT conrelid::regclass, convalidated FROM pg_constraint WHERE confrelid = 'vr'::regclass ORDER BY conrelid::regclass::text;
 ALTER TABLE vp VALIDATE CONSTRAINT k;
 SELECT conrelid::regclass, convalidated FROM pg_constraint WHERE confrelid = 'vr'::regclass ORDER BY conrelid::regclass::text;
-DROP TABLE vp, vr;
+-- a detached partition's key has triggers of its own, with oids of their own
+ALTER TABLE vp1 DISABLE TRIGGER ALL;
+ALTER TABLE vp DETACH PARTITION vp1;
+CREATE TABLE vp3 PARTITION OF vp FOR VALUES FROM (20) TO (30);
+ALTER TABLE vp DETACH PARTITION vp2;
+SELECT count(*) - count(DISTINCT oid) AS twice, count(*) FROM pg_trigger WHERE tgconstraint IN (SELECT oid FROM pg_constraint WHERE confrelid = 'vr'::regclass);
+SELECT tgrelid::regclass, tgtype, tgenabled, conrelid::regclass, tgparentid <> 0 AS under FROM pg_trigger JOIN pg_constraint c ON c.oid = tgconstraint WHERE confrelid = 'vr'::regclass ORDER BY conrelid::regclass::text, tgrelid::regclass::text, tgtype;
+INSERT INTO vp1 VALUES (3, 78);
+INSERT INTO vp21 VALUES (12, 78);
+DELETE FROM vr;
+ALTER TABLE vp DROP CONSTRAINT k;
+ALTER TABLE vp ATTACH PARTITION vp2 FOR VALUES FROM (10) TO (20);
+INSERT INTO vp VALUES (12, 78);
+DROP TABLE vp, vp1, vr;
