@@ -21,7 +21,6 @@ use std::time::{Duration, Instant};
 pub const LONG: Duration = Duration::from_secs(30);
 const IN_ALL: Duration = Duration::from_secs(40);
 pub const BRIEF: Duration = Duration::from_secs(2);
-const AS_LONG_AS_IT_TAKES: Duration = Duration::from_secs(86_400);
 
 #[derive(Default)]
 pub struct Place {
@@ -209,8 +208,8 @@ impl Place {
     }
 
     /// Before functions are computed of one that has long calls: a turn among them. Without one it goes on as others do, until it
-    /// next waits. But who has had one waits for the next as long as it takes, as for a place on the cores: they come free all the
-    /// time, and among those without one it might be told that there are too many (1041), in the middle of what it does.
+    /// next waits. But who has had one does that only while few others do: among many it might be told that there are too many (1041),
+    /// for nothing but having let others have theirs.
     #[cold]
     pub async fn take_turn(&self, database: &Turns, node: &Turns, killer: &Killer) -> Result<bool> {
         // (Who has no share of the cores takes none: nothing would tell when to give it back.)
@@ -223,8 +222,12 @@ impl Place {
             tokio::task::yield_now().await;
         }
         if matches!(*self.turn.lock().unwrap(), Turn::No) {
-            let most = if self.had_turn.load(Relaxed) { AS_LONG_AS_IT_TAKES } else { self.patience() };
-            let placed = killer.wait("Waiting for its turn", std::pin::pin!(turns::place(database, node, &runs.who().owner, most))).await?;
+            let placed = loop {
+                let placed = killer.wait("Waiting for its turn", std::pin::pin!(turns::place(database, node, &runs.who().owner, self.patience()))).await?;
+                if placed.is_some() || !self.had_turn.load(Relaxed) || database.has_room() && node.has_room() {
+                    break placed;
+                }
+            };
             self.had_turn.fetch_or(placed.is_some(), Relaxed);
             *self.turn.lock().unwrap() = placed.map_or(Turn::InVain, |p| Turn::Has(p, Instant::now()));
             // Then there are many pauses, and it is back on such a thread after each: what else that has to do goes on on another one
