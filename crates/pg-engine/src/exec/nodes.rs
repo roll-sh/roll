@@ -9979,11 +9979,16 @@ fn same_orders(p: &Arc<Plan>, keys: &[SortKey], ctx: &ExecCtx) -> bool {
     })
 }
 
-/// Whether no DISTINCT that gives `p` its order is hashed as it runs: that is decided for it alone, whatever the plan above took it to
+/// Whether no DISTINCT or GROUP BY that gives `p` its order is hashed as it runs: that is decided for it alone, whatever the plan above took it to
 /// be (with sorts and hashed grouping both disabled, sorted there and hashed here).
 fn runs_sorted(p: &Arc<Plan>, ctx: &ExecCtx) -> bool {
     match &**p {
         Plan::Distinct { on: None, .. } => super::pghash::distinct_order(p, ctx).is_some(),
+        // (With a DISTINCT or ordered aggregate it sorts its groups in any case: `AggNode::group_order`.)
+        Plan::Agg { groups, sets: None, aggs, .. } => {
+            groups.is_empty() || aggs.iter().any(|a| a.distinct || !a.order_by.is_empty()) || super::pghash::agg_estimate(p, ctx).sorted.is_some()
+        }
+        Plan::Agg { sets: Some(_), .. } => false,
         Plan::Project { input, .. }
         | Plan::Filter { input, .. }
         | Plan::Barrier { input, .. }

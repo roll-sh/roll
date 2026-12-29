@@ -51167,11 +51167,14 @@ Found by the farm (recursive queries with SEARCH in a function). Golden a371_rec
 
 ### Small ones from the farm (a371-85)
 
-`'NaN'::numeric::money` (and an infinity) is 0A000, "cannot convert NaN to bigint", as 18.6's numeric_int8 says it (`cast::finite`); it was 22003. Golden a371_money_not_finite. The checked build's `re-planned "UPDATE ..."` (litplan.rs)
-came up beside concurrent index builds: the two plannings are compared only where neither the catalog nor a size they read changed since the lookup began, and the message shows where they part. (513,052 writes beside concurrent index builds: none left, one in some thousands before. A release build runs no such plan: `perms::locked` asks
-for the catalog's version once it has the locks, and binds again.) `kept plan of ..` had the same with a relation's size: it compares another two plans before it fails.
+`'NaN'::numeric::money` (and an infinity) is 0A000, "cannot convert NaN to bigint", as 18.6's numeric_int8 says it (`cast::finite`); it was 22003. Golden a371_money_not_finite. **Open**: a checked build's `re-planned ".."` and `kept plan of ..` (litplan.rs, session/mod.rs) can still
+be false alarms beside another session's DDL or writes: they plan twice, up to five times, and what they read may change each time. Comparing only while the catalog's version and the sizes stand still cured that (513,052 and 254,529 writes beside concurrent
+index builds without one, some in a few thousand before; commit e0f55c3e9f), but nobody has a case where such a check must fire, so whether that one still does isn't known: no undone DDL gave a stale plan on the tree before 1e1df3dc1c either, in the forms tried. A release build runs no such plan: `perms::locked` asks for the
+catalog's version once it has the locks, and binds again.
 
 ### A DISTINCT that runs hashed gives no order (a371-87)
 
 An INTERSECT or EXCEPT over a join of DISTINCTs under a collation that isn't deterministic lost a row where nested loops, hash joins, sorts and hashed grouping were all disabled (rv-a371-5's nest79.py; before a371-40 too): the plan has the DISTINCT
 sorted, at run time it is judged alone and hashed, and the set operation read its rows as sorted. `same_orders` asks what the DISTINCT really does (`runs_sorted`, `pghash::distinct_order`, which the node itself goes by). Test locale a371_distinct_not_sorted.
+The same for a GROUP BY (a371-91, found by rv-a371-5): `runs_sorted` asks the grouping's own estimate (`agg_estimate`), as the node does; grouping sets give no order. Before, rows were lost with hashed grouping, sorts, hash joins and nested loops all
+disabled; with default settings neither 247 random queries nor the reviewer's showed it. Test locale a371_group_not_sorted.
