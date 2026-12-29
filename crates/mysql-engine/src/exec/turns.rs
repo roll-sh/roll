@@ -144,6 +144,15 @@ pub fn until(database: &Turns, node: &Turns, killer: &Killer, most: Duration, mu
 mod tests {
     use super::*;
 
+    /// The error it ends with. (Who is killed may be let through first, and hears of it when it asks again.)
+    fn ends(database: &Turns, node: &Turns, killer: &Killer) -> u16 {
+        loop {
+            if let Err(e) = next(database, node, killer) {
+                return e.code;
+            }
+        }
+    }
+
     #[test]
     fn a_waiting_call_ends_with_its_statement_and_not_too_many_wait() {
         let (node, a) = (Arc::new(Turns::default()), Arc::new(Turns::default()));
@@ -156,7 +165,7 @@ mod tests {
         let calls: Vec<_> = killers.iter().map(|killer| {
             killer.computes(cores.runs(&who));
             let (node, a, killer) = (node.clone(), a.clone(), killer.clone());
-            std::thread::spawn(move || next(&a, &node, &killer).unwrap_err().code)
+            std::thread::spawn(move || ends(&a, &node, &killer))
         }).collect();
         // Three find no place, whichever they are; the others wait until they are told.
         while calls.iter().filter(|c| c.is_finished()).count() < 3 {
@@ -184,31 +193,30 @@ mod tests {
         };
         let first = of("c", false);
         next(&a, &node, &first).unwrap();
-        let go = |killer: &Killer, turns: &Arc<Turns>| {
-            let (killer, turns, node) = (killer.clone(), turns.clone(), node.clone());
-            std::thread::spawn(move || next(&turns, &node, &killer).map_err(|e| e.code))
-        };
         let short: Vec<Killer> = (0..WAITING_NODE * MORE_NODE).map(|_| of("a", true)).collect();
         let mut calls = vec![];
         for (i, killer) in short.iter().enumerate() {
-            let call = go(killer, &a);
             if i >= SHORT {
-                assert_eq!(call.join().unwrap(), Err(1041));
+                assert_eq!(next(&a, &node, killer).unwrap_err().code, 1041);
                 continue;
             }
-            calls.push(call);
+            let (killer, a, node) = (killer.clone(), a.clone(), node.clone());
+            calls.push(std::thread::spawn(move || ends(&a, &node, &killer)));
             while node.short.load(Relaxed) <= i {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
         let long = of("b", false);
-        let call = go(&long, &b);
+        let call = std::thread::spawn({
+            let (long, b, node) = (long.clone(), b.clone(), node.clone());
+            move || next(&b, &node, &long).map_err(|e| e.code)
+        });
         while b.waiting.load(Relaxed) == 0 && !call.is_finished() {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!((node.short.load(Relaxed), node.waiting.load(Relaxed)), (SHORT, 1));
         short.iter().for_each(Killer::kill_query);
-        assert!(calls.into_iter().all(|c| c.join().unwrap() == Err(1317)));
+        assert!(calls.into_iter().all(|c| c.join().unwrap() == 1317));
         first.runs().unwrap().end();
         assert_eq!(call.join().unwrap(), Ok(()));
     }
