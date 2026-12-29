@@ -342,11 +342,16 @@ impl Planner<'_, '_> {
             hash,
             params,
             nleft,
+            meta,
             ..
         } = p
         else {
             return None;
         };
+        // (A function in FROM: a scan, which calls it whether or not anything reads its row, no join of the query's.)
+        if meta.from_call.is_some() {
+            return None;
+        }
         let outer_left = match kind {
             JoinKind::Left => true,
             JoinKind::Right => false,
