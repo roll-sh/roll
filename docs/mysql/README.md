@@ -677,8 +677,11 @@ whether it goes on: `KILL`, and a time limit, end a call in the middle.
 
 **Others go on meanwhile.** A call that has had its worker thread for 20 ms hands the thread's other work to
 another one. After that it asks every few milliseconds whether it is somebody else's turn (`exec/turns.rs`, "Many at
-once"), and waits for its next one on its thread: up to 32 of a database and 128 of the node do. The statement of one more begins again if it can, as one that finds no memory does, and
-waits for one of 16 places (64 on the node) without a thread; 1041 if it can't, or after 30 s. Whoever had a long call once
+once"), and waits for its next one on its thread: up to 32 of a database and 128 of the node do. The statement of one more
+begins again if it can, as one that finds no memory does, and waits for one of 16 places (64 on the node) without a thread;
+1041 if it can't, or after 30 s. A function on 1 to 16 MB of text takes milliseconds, and isn't worth an error: its statement
+begins again once, and then up to 64 of those wait on a thread, counted by themselves so that they take none from other
+databases' long calls. One more goes on without a turn. Whoever had a long call once
 takes such a place before each batch of rows, and gives it back while its client reads or it waits for a row's lock. A time
 limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
 thread's other work on before it is parsed and bound, which have nowhere to wait.
