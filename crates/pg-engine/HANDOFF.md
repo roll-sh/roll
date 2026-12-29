@@ -50722,9 +50722,16 @@ Open, older: the planner proves nothing from a CHECK under a user's collation (c
 ### ROWS FROM with columns' definitions and WITH ORDINALITY (agent 367, cand/a367-75, 2026-12-29)
 
 A view, rule or BEGIN ATOMIC body over `ROWS FROM (f() AS (a int)) WITH ORDINALITY`, or over a function named with its database, couldn't be printed: what stands in its place fails when it is read, so a dump lost it (older builds showed the stored text). Printed as 18.6 does (get_from_clause_item), and `CURRENT_DATE`, `COALESCE(..)` in such a place. Without ORDINALITY an alias' column names were left out for the definitions' own: `ROWS FROM (f() AS (a int, b int)) x(b, a)` made again read the other column, in a policy too. After every CREATE and ALTER of 18.6's regression files nothing else is left unprinted.
-A catalog's row (pg_rewrite, pg_views, pg_policy ..) warns of nothing any more (`system::view_shown`, `def_shown`): it is of everybody's objects. pg_get_viewdef and its kin still do. Golden `a367_75_ordinality`, `what_cannot_be_printed_is_closed_and_fails`.
-Open: a function read in FROM without an alias, renamed: the stored definition fails with XX000 (the alias is its name then, `decisions::Ask::Column`).
-Open, older: COLLATE in such a column list is ignored, and not printed. CREATE VIEW and CREATE RULE look into a SQL function's body and fail where it names a table that search_path doesn't have, as in the restore of a dump; 18.6 doesn't look.
+A catalog's row (pg_rewrite, pg_views, pg_policy ..) doesn't warn of what can't be printed any more (`system::view_shown`, `def_shown`): it is of everybody's objects. pg_get_viewdef and its kin still do. Golden `a367_75_ordinality`, `what_cannot_be_printed_is_closed_and_fails`.
+Open, older: COLLATE in such a column list is ignored, and not printed.
+
+### SQL functions under stored definitions, and functions in FROM (agent 367, cand/a367-76, 2026-12-29)
+
+**A SQL function's body is read when it runs, not when a view, a rule or a body over it is made** (`or_when_called`): one that doesn't bind there, as with the empty search_path of a dump's restore, is left to its call. CREATE RULE doesn't plan its actions (`unplanned`).
+**A function in FROM without an alias keeps its old name as its alias when it is renamed** (`stored::call_names`), and so does a cast to a type that is renamed; several in ROWS FROM keep their columns' names too (`RefLog::calls`).
+NULLIF and the JSON functions in FROM have a text to be stored as (`deparse::func_expr_windowless`; libpg_query's printer leaves them out, so BEGIN ATOMIC failed over them). TREAT, XML functions and SQL's own syntax there print as 18.6's.
+Goldens `a367_76_unread_bodies`, `a367_76_call_names`, `a367_76_in_from`.
+Open: `FROM treat(x AS int)` names its column `?column?` (18.6: int4); stored definitions say so, the name can't change without them. `FROM CAST(f(1) AS int)` over a set-returning f is refused. A rule's `FROM f(new.a)` prints without LATERAL.
 
 ## The row a hash join reads before its build (agent 365, cand/a365-83, 2026-12-28)
 

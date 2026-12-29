@@ -1,0 +1,53 @@
+-- NULLIF, TREAT and the JSON and XML functions standing in FROM, in a view and in a body.
+create table t(a int);
+insert into t values (1), (2);
+create view v1 as select * from nullif(4, 5);
+create view v2 as select * from json_object('a': 4);
+create view v3 as select * from json_array(4, 2 returning jsonb) x;
+create view v4 as select * from json_scalar(4);
+create view v5 as select * from json_serialize('{"a": 1}' returning text);
+create view v6 as select * from json('{"a": 1}');
+create view v7 as select * from json_value('{"a": 1}', '$.a' returning int);
+create view v8 as select * from json_query('{"a": [1]}', '$.a') with ordinality;
+create view v9 as select * from json_exists('{"a": 1}', '$.a');
+create view v10 as select * from json_array(select a from t order by a);
+create view v11 as select * from t, rows from (nullif(t.a, 1), generate_series(1, 2)) f(n, g);
+create view v12 as select * from treat(4 as int) f(n);
+create view v13 as select * from t, rows from (treat(t.a as int), generate_series(1, 2)) f(n, g);
+create view v14 as select * from xmlelement(name a, 4);
+create view v15 as select * from t, xmlforest(t.a as f) with ordinality;
+create view v16 as select * from xmlconcat('<a/>'::xml, '<b/>'::xml);
+create view v17 as select * from overlay('abc' placing 'x' from 2) with ordinality f(c, o);
+create view v18 as select * from rows from (substring('abc' from 2 for 1), trim(both 'x' from 'xax'));
+create function b1() returns setof int begin atomic select * from nullif(4, 5); end;
+create function b2() returns setof int begin atomic select * from json_value('{"a": 1}', '$.a' returning int); end;
+create function b3() returns bigint begin atomic select count(*) from json_object('a': 4), json_array(4), json_scalar(4), json('1'), json_serialize('1'), json_query('1', '$'), json_exists('1', '$'); end;
+select * from v1;
+select * from v2;
+select * from v3;
+select * from v4;
+select * from v5;
+select * from v6;
+select * from v7;
+select * from v8;
+select * from v9;
+select * from v10;
+select * from v11 order by 1, 3;
+select * from v12;
+select * from v13 order by 1, 3;
+select * from v14;
+select * from v15 order by 1;
+select * from v16;
+select * from v17;
+select * from v18;
+select b1(), b2(), b3();
+select viewname, definition from pg_views where schemaname = 'public' order by length(viewname), viewname;
+select pg_get_functiondef('b1'::regproc);
+select pg_get_functiondef('b2'::regproc);
+select pg_get_functiondef('b3'::regproc);
+-- Made again from their texts, they say the same.
+do $$ declare v record; begin
+  for v in select viewname, definition from pg_views where schemaname = 'public' loop
+    execute format('create view again_%s as %s', v.viewname, v.definition);
+    if pg_get_viewdef(('again_' || v.viewname)::regclass) <> v.definition then raise notice '% differs', v.viewname; end if;
+  end loop; end $$;

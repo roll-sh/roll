@@ -8938,7 +8938,7 @@ impl Binder<'_, '_> {
             return self.bind_user_body_in(fdef, written, args, by_statement, inline, row);
         }
         // (Neither does parse analysis read it, nor a printer.)
-        if self.closed_bodies || self.deparse {
+        if std::mem::take(&mut self.body_later) || self.closed_bodies || self.deparse {
             return Ok(run_when_called(self, fdef, args, row));
         }
         if fdef.security_definer && !by_statement && self.owner_path_differs(fdef) {
@@ -9002,6 +9002,7 @@ impl Binder<'_, '_> {
                 format!("{tag} is not allowed in an SQL function"),
             ));
         }
+        let depth = self.levels.len();
         let mut lvl = super::Level::new();
         lvl.barrier = true;
         lvl.fn_name = fdef.name.clone();
@@ -9069,7 +9070,8 @@ impl Binder<'_, '_> {
         drop(as_owner);
         (self.check_as, self.definer) = (saved_as, saved_definer);
         self.back_in_statement(saved_reach);
-        self.levels.pop();
+        // (One that failed may have left levels of its own.)
+        self.levels.truncate(depth);
         r
     }
 
@@ -9187,7 +9189,7 @@ impl Binder<'_, '_> {
             self.call_collation(&args)?;
         }
         let at = self.sql_fn_at(fdef, &args, FnPlace::Run);
-        let (body, cols) = self.in_sql_fn(fdef, at, |b| b.srf_fn_body(fdef, &args))?;
+        let (body, cols) = self.or_when_called(fdef, |b| b.in_sql_fn(fdef, at, |b| b.srf_fn_body(fdef, &args)))?;
         let body = self.sql_fn_plan(fdef, at, body, Some((crate::sql::plan::SqlFnPlace::Srf, &args)));
         let ncols = cols.len();
         let ty = match &fdef.ret {
@@ -9550,11 +9552,9 @@ impl Binder<'_, '_> {
         self.skip_procs = skip;
         let (plan, cols) = match bound {
             Ok(x) => x,
-            // Postgres reads a SQL function's body only when it plans the call (inlining)
-            // or runs it, never for a query it only stores (a view, a rule, CREATE TABLE AS
-            // ... WITH NO DATA): a body that doesn't bind here (it names a table not on this
-            // search_path, as in a pg_dump restore) leaves the call as it is.
-            Err(_) if self.unplanned && fdef.language == "sql" => {
+            // (`or_when_called`: the call as it is.)
+            Err(_) if (self.unplanned || self.nothing_runs) && fdef.language == "sql" => {
+                self.fn_perms = None;
                 return Ok(Expr::Call(func::display_def(&fdef), coerced, ret));
             }
             Err(e) => return Err(e),
@@ -10078,7 +10078,9 @@ impl Binder<'_, '_> {
             }
         } else {
             // `inline_function` analyzes the body before it checks it is a simple SELECT.
+            // (A SQL-standard body was analyzed as it was made: looking at it fails in nothing.)
             let tried = place == FnPlace::Scalar
+                && f.sql_body.is_none()
                 && !evaluated
                 && !recursive
                 && !f.procedure
@@ -10095,6 +10097,22 @@ impl Binder<'_, '_> {
                 },
             }
         })
+    }
+
+    /// A call of `f` as `bind` binds it, its body read. Postgres reads a SQL function's body only when it plans the
+    /// call (inlining) or runs it, never for a query it only stores (a view, a rule, CREATE TABLE AS ... WITH NO DATA):
+    /// one that doesn't bind here (it names a table not on this search_path, as in a pg_dump restore) is left to when
+    /// it runs.
+    pub(crate) fn or_when_called<T>(&mut self, f: &crate::catalog::Function, mut bind: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
+        let r = bind(self);
+        if r.is_ok() || f.language != "sql" || !(self.unplanned || self.nothing_runs) {
+            return r;
+        }
+        self.fn_perms = None;
+        self.body_later = true;
+        let r = bind(self);
+        self.body_later = false;
+        r
     }
 
     /// Bind (part of) a call of SQL function `f` inside its frame (`sql_fn_at`). A position

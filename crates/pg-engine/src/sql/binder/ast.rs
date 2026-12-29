@@ -118,6 +118,19 @@ pub fn join_place(j: &pb::JoinExpr) -> (i32, i32) {
     (first(j.larg.as_deref()), first(j.rarg.as_deref()))
 }
 
+/// The expression of one of a RangeFunction's functions.
+pub fn function_of(f: &Node) -> Option<&Node> {
+    match f.node.as_ref()? {
+        NodeEnum::List(l) => l.items.first(),
+        _ => None,
+    }
+}
+
+/// Where one of a RangeFunction's functions is in the text.
+pub fn function_at(f: &Node) -> Option<i32> {
+    function_of(f).map(location).filter(|l| *l >= 0)
+}
+
 /// Whether a JOIN was written NATURAL, also where it is stored with the columns it joins on.
 pub fn natural(j: &pb::JoinExpr) -> bool {
     j.is_natural || j.using_clause.last().and_then(sval) == Some(IMPLICIT_USING)

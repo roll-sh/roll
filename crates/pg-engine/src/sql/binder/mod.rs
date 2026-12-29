@@ -1265,6 +1265,8 @@ pub struct Binder<'b, 'a> {
     pub(crate) text_at: i32,
     /// The next body bound is the definition whose names the mode finds: one being made, or renamed.
     pub(crate) body_here: bool,
+    /// The body bound next is left to when it runs (`or_when_called`).
+    pub(crate) body_later: bool,
     /// A stored definition's `ROW(...)::composite` whose type's columns have other types now.
     pub(crate) stale_rows: Vec<StaleRow>,
     /// A partition's trigger condition is bound over the partitioned table it was written for: that one's oid and the partition's,
@@ -1447,6 +1449,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             stale_rows: Vec::new(),
             rows_of: None,
             body_here: false,
+            body_later: false,
             closed_bodies: false,
             following: false,
             own_scopes: false,

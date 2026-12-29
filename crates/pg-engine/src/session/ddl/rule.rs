@@ -103,6 +103,7 @@ impl Ddl<'_, '_> {
         self.lock_rule_actions(s)?;
         let actions = {
             let mut b = self.binder();
+            b.unplanned = true;
             b.check_rule(
                 &table,
                 event,

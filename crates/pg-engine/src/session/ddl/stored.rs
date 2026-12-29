@@ -17,7 +17,8 @@
 //! - a column's references (and INSERT / UPDATE target names) are replaced, except through a
 //!   FROM item whose column a JOIN USING joins on: that column keeps its old name through
 //!   column aliases the engine adds (which Postgres shows the same way, `t t(a, b)`);
-//! - functions, types and reg* literals naming the object are replaced.
+//! - functions, types and reg* literals naming the object are replaced; a function in FROM without an alias, whose name
+//!   its columns are read by, gets the old one as its alias (which Postgres shows with any function there).
 
 use super::Ddl;
 use crate::catalog::{Catalog, ConstraintKind, IndexKey, quote_ident};
@@ -1306,6 +1307,50 @@ fn join_lists(text: &str, new: Option<String>, expr: bool, log: &RefLog, changes
     if expr { ast::deparse_expr(&node) } else { ast::deparse_stmt(&node) }.ok().or(new)
 }
 
+/// `text`, recorded in `log`, whose edits made `new` of it: a function in FROM without an alias is known by its name, or by that of
+/// the column or type it casts. One that has another name now keeps the old one, as its alias.
+fn call_names(text: &str, new: Option<String>, expr: bool, log: &RefLog) -> Option<String> {
+    use pg_query::protobuf::{Alias, RangeFunction};
+    let edited = new.as_deref()?;
+    let parse = |t: &str| if expr { ast::parse_written_expr(t) } else { ast::parse_written_stmt(t) }.ok();
+    fn each(n: &mut pg_query::protobuf::Node, f: &mut dyn FnMut(&mut RangeFunction)) {
+        crate::sql::nodewalk::node(n, &mut |n| {
+            if let Some(pg_query::NodeEnum::RangeFunction(rf)) = n.node.as_mut()
+                && rf.alias.is_none()
+            {
+                f(rf);
+            }
+        });
+    }
+    let names = |rf: &RangeFunction| -> Vec<String> {
+        rf.functions.iter().filter_map(ast::function_of).map(crate::sql::binder::figure_colname).collect()
+    };
+    let Some(mut was) = parse(text) else { return new };
+    let mut old: Vec<(Vec<String>, i32)> = Vec::new();
+    each(&mut was, &mut |rf| old.push((names(rf), rf.functions.iter().find_map(ast::function_at).unwrap_or(-1))));
+    if old.is_empty() {
+        return new;
+    }
+    let Some(mut node) = parse(edited) else { return new };
+    let mut old = old.into_iter();
+    let mut changed = false;
+    each(&mut node, &mut |rf| {
+        let Some((was, at)) = old.next() else { return };
+        if names(rf) == was {
+            return;
+        }
+        let Some(first) = was.first() else { return };
+        // (Several functions' columns are named by each of them, a lone one's by the alias.)
+        let cols = if was.len() > 1 { log.calls.iter().find(|c| c.0 == at).map(|c| c.1.clone()).unwrap_or_default() } else { Vec::new() };
+        rf.alias = Some(Alias { aliasname: first.clone(), colnames: cols.iter().map(|c| string_node(c)).collect() });
+        changed = true;
+    });
+    if !changed {
+        return new;
+    }
+    if expr { ast::deparse_expr(&node) } else { ast::deparse_stmt(&node) }.ok().or(new)
+}
+
 /// Whether `changes` only take columns from lists of names, or give them one. A definition that such a change can't be followed
 /// in stays as it is, and says so where it is used: the ALTER isn't refused for it.
 fn only_lists(changes: &[Change]) -> bool {
@@ -1356,6 +1401,7 @@ impl Ddl<'_, '_> {
         };
         let edits = t.edits(changes)?;
         let new = (!edits.is_empty()).then(|| apply(text, edits));
+        let new = call_names(text, new, base != 0, &log);
         Ok(join_lists(text, new, base != 0, &log, changes))
     }
 
@@ -1943,6 +1989,7 @@ impl Ddl<'_, '_> {
                 let off = start + lead;
                 let mine = t.edits(changes)?;
                 let new = (!mine.is_empty()).then(|| apply(text, mine));
+                let new = call_names(text, new, false, &log);
                 if let Some(new) = join_lists(text, new, false, &log, changes) {
                     // The statement as a whole (its output names kept).
                     edits.push(Edit {
