@@ -703,6 +703,21 @@ pub struct EstWaits {
     pub end: bool,
 }
 
+/// Estimates held back (`ExecCtx::hold_estimates`).
+pub(crate) struct HeldEstimates<'a> {
+    of: &'a std::cell::Cell<(bool, EstWaits)>,
+    /// How it was before; None: they were held back already.
+    was: Option<(bool, EstWaits)>,
+}
+
+impl Drop for HeldEstimates<'_> {
+    fn drop(&mut self) {
+        if let Some(was) = self.was {
+            self.of.set(was);
+        }
+    }
+}
+
 /// The partitions a statement routed rows to, as they are under their locks, by `PartRouting::id`.
 #[derive(Default)]
 pub struct RoutesNow {
@@ -2289,6 +2304,15 @@ impl<'a> ExecCtx<'a> {
     /// when the statement is planned for an execution (`Procs::deferred`, `Procs::ends`).
     pub fn defer_estimates(&self, on: bool) -> EstWaits {
         self.est_defer.replace((on, EstWaits::default())).1
+    }
+
+    /// While it lives, what is planned is only analyzed, as under `defer_estimates`; then as it was before.
+    pub(crate) fn hold_estimates(&self) -> HeldEstimates<'_> {
+        let was = self.est_defer.get();
+        if !was.0 {
+            self.est_defer.set((true, EstWaits::default()));
+        }
+        HeldEstimates { of: &self.est_defer, was: (!was.0).then_some(was) }
     }
 
     /// Whether the statement is only being prepared (`defer_estimates`): a planning
