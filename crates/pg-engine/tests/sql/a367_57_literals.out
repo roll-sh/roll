@@ -1,0 +1,443 @@
+> create schema a367lit
+-- CREATE SCHEMA
+
+> set search_path = a367lit
+-- SET
+
+> set timezone = 'Asia/Tokyo'
+-- SET
+
+> set datestyle = 'ISO, DMY'
+-- SET
+
+> set intervalstyle = 'sql_standard'
+-- SET
+
+> create table t(id int, ts timestamptz default '2026-06-01 00:00', n timestamptz default 'now', d date default '03/04/2026', tz timetz default '10:00',
+>   td date default 'today', i interval default '-1-2', im interval minute default '5', p timestamptz(0) default '2026-06-01 00:00:00.7')
+-- CREATE TABLE
+
+> create table c(ts timestamptz check (ts >= '2026-06-01 00:00'), d date check (d >= '03/04/2026'), i interval check (i > '-1 2:00:00'))
+-- CREATE TABLE
+
+> create table g(ts timestamptz, b bool generated always as (ts > '2026-06-01 00:00'::timestamptz) stored)
+-- CREATE TABLE
+
+> create table ix(ts timestamptz)
+-- CREATE TABLE
+
+> insert into ix values ('2026-06-01 00:00+09'), ('2026-06-01 05:00+09')
+-- INSERT 0 2
+
+> create index ixp on ix(ts) where ts > '2026-06-01 00:00'::timestamptz
+-- CREATE INDEX
+
+> create view v as select ts from ix where ts > '2026-06-01 00:00'::timestamptz
+-- CREATE VIEW
+
+> create view bare as select ts from ix where ts > '2026-06-01' and ts in ('2026-06-01 05:00', '2026-06-01 06:00') union select '2026-06-01 07:00'
+-- CREATE VIEW
+
+> create view steps as select '2026-06-01 00:00'::text::timestamptz a, '03/04/2026'::text::date b, '2026-06-01'::date::timestamptz c, '-1 2:00:00'::text::interval d
+-- CREATE VIEW
+
+> create view many as select '{2026-06-01 00:00,NULL}'::timestamptz[] a, '[2026-06-01 00:00,2026-06-02 00:00)'::tstzrange r, '{[2026-06-01 00:00,2026-06-02 00:00)}'::tstzmultirange m,
+>   '[03/04/2026,05/04/2026]'::daterange dr, '03/04/2026'::date d, date '03/04/2026' d2, timestamptz '2026-06-01 00:00' z, '2026-06-01 00:00'::timestamptz(0) z0, '1 day -2 hours'::interval i,
+>   '-1-2'::interval j, '-1 2:03:04'::interval k, interval '5' minute l, '10:00'::timetz o, 'infinity'::timestamptz p, '0044-03-15 12:00 BC'::timestamptz q, '\x6162'::bytea b
+-- CREATE VIEW
+
+> create view abbr as select 1 a
+-- CREATE VIEW
+
+> set timezone_abbreviations = 'India'
+-- SET
+
+> create or replace view abbr as select 1 a, '2026-01-01 00:00 IST'::timestamptz z
+-- CREATE VIEW
+
+> reset timezone_abbreviations
+-- RESET
+
+> create type co as (ts timestamptz, r regclass, d date)
+-- CREATE TYPE
+
+> create table named()
+-- CREATE TABLE
+
+> create view comp as select '("2026-06-01 00:00",named,03/04/2026)'::co x, '{"(\"2026-06-01 00:00\",named,)"}'::co[] y
+-- CREATE VIEW
+
+> create domain dm as timestamptz default '2026-06-01 00:00' check (value > '2020-01-01 00:00'::timestamptz)
+-- CREATE DOMAIN
+
+> create table dt(x dm, y int)
+-- CREATE TABLE
+
+> create view domains as select '2026-06-01 00:00'::dm x
+-- CREATE VIEW
+
+> create function f(x timestamptz default '2026-06-01 00:00') returns timestamptz language sql as 'select x'
+-- CREATE FUNCTION
+
+> create function b(out timestamptz, out date) language sql begin atomic select '2026-06-01 00:00'::timestamptz, '03/04/2026'::date; end
+-- CREATE FUNCTION
+
+> create function s() returns timestamptz language sql as $$ select '2026-06-01 00:00'::timestamptz $$
+-- CREATE FUNCTION
+
+> create rule ru as on insert to c do also insert into g values ('2026-06-01 12:00')
+-- CREATE RULE
+
+> create table w(ts timestamptz)
+-- CREATE TABLE
+
+> create function wf() returns trigger language plpgsql as 'begin raise notice $$fired$$; return new; end'
+-- CREATE FUNCTION
+
+> create trigger wt before insert on w for each row when (new.ts > '2026-06-01 00:00') execute function wf()
+-- CREATE TRIGGER
+
+> create table pt(ts timestamptz) partition by range (ts)
+-- CREATE TABLE
+
+> create table p1 partition of pt for values from ('2026-06-01 00:00') to ('2026-07-01 00:00')
+-- CREATE TABLE
+
+> create table p2 partition of pt default
+-- CREATE TABLE
+
+> create type mine
+-- CREATE TYPE
+
+> create function mine_in(cstring, oid, int4) returns mine language internal stable strict as 'timestamptz_in'
+NOTICE 42809: return type mine is only a shell
+-- CREATE FUNCTION
+
+> create function mine_out(mine) returns cstring language internal stable strict as 'timestamptz_out'
+NOTICE 42809: argument type mine is only a shell (at 26)
+-- CREATE FUNCTION
+
+> create type mine (input = mine_in, output = mine_out, like = timestamptz)
+-- CREATE TYPE
+
+> create view own as select '2026-06-01 00:00'::mine x, '{2026-06-01 00:00}'::mine[] y
+-- CREATE VIEW
+
+> set xmloption = content
+-- SET
+
+> create view doc as select 'no document'::xml x
+-- CREATE VIEW
+
+> create view q as select 'the'::tsquery x, ''::tsquery y
+NOTICE 00000: text-search query doesn't contain lexemes: "" (at 43)
+-- CREATE VIEW
+
+> insert into t(id) values (1)
+-- INSERT 0 1
+
+> set search_path = pg_catalog
+-- SET
+
+> set timezone = 'America/New_York'
+-- SET
+
+> set datestyle = 'SQL, MDY'
+-- SET
+
+> set intervalstyle = 'postgres'
+-- SET
+
+> set xmloption = document
+-- SET
+
+> set bytea_output = 'escape'
+-- SET
+
+> select pg_sleep(0.02)
+pg_sleep:void
+
+-- SELECT 1
+
+> insert into a367lit.t(id) values (2)
+-- INSERT 0 1
+
+> select ts, d, tz, i, im, p, count(*), count(distinct n) as ns, count(distinct td) as tds from a367lit.t group by 1, 2, 3, 4, 5, 6
+ts:timestamptz | d:date | tz:timetz | i:interval | im:interval | p:timestamptz | count:int8 | ns:int8 | tds:int8
+05/31/2026 11:00:00 EDT | 04/03/2026 | 10:00:00+09 | -1 years -2 mons | 00:05:00 | 05/31/2026 11:00:01 EDT | 2 | 1 | 1
+-- SELECT 1
+
+> insert into a367lit.c values ('2026-06-01 00:30+09', '2026-04-03', '-1 day')
+-- INSERT 0 1
+
+> insert into a367lit.c values ('2026-05-31 23:30+09', '2026-04-03', '-1 day')
+ERROR 23514: new row for relation "c" violates check constraint "c_ts_check"
+DETAIL: Failing row contains (05/31/2026 10:30:00 EDT, 04/03/2026, -1 days).
+OBJECTS: schema=a367lit table=c constraint=c_ts_check
+
+> insert into a367lit.c values ('2026-06-01 00:30+09', '2026-04-02', '-1 day')
+ERROR 23514: new row for relation "c" violates check constraint "c_d_check"
+DETAIL: Failing row contains (05/31/2026 11:30:00 EDT, 04/02/2026, -1 days).
+OBJECTS: schema=a367lit table=c constraint=c_d_check
+
+> insert into a367lit.c values ('2026-06-01 00:30+09', '2026-04-03', '-1 day -2 hours')
+ERROR 23514: new row for relation "c" violates check constraint "c_i_check"
+DETAIL: Failing row contains (05/31/2026 11:30:00 EDT, 04/03/2026, -1 days -02:00:00).
+OBJECTS: schema=a367lit table=c constraint=c_i_check
+
+> insert into a367lit.g values ('2026-06-01 02:00+09') returning b
+b:bool
+t
+-- INSERT 0 1
+
+> select * from a367lit.g order by 1
+ts:timestamptz | b:bool
+05/31/2026 13:00:00 EDT | t
+05/31/2026 23:00:00 EDT | t
+-- SELECT 2
+
+> select * from a367lit.v
+ts:timestamptz
+05/31/2026 16:00:00 EDT
+-- SELECT 1
+
+> select * from a367lit.bare order by 1
+ts:timestamptz
+05/31/2026 16:00:00 EDT
+05/31/2026 18:00:00 EDT
+-- SELECT 2
+
+> select * from a367lit.steps
+a:timestamptz | b:date | c:timestamptz | d:interval
+06/01/2026 00:00:00 EDT | 03/04/2026 | 06/01/2026 00:00:00 EDT | -1 days +02:00:00
+-- SELECT 1
+
+> \x on
+> select * from a367lit.many
+ERROR 42601: syntax error at or near "\" (at 1)
+
+> \x off
+> select * from a367lit.abbr
+ERROR 42601: syntax error at or near "\" (at 1)
+
+> select * from a367lit.comp
+x:user | y:user
+("05/31/2026 11:00:00 EDT",a367lit.named,04/03/2026) | {"(\"05/31/2026 11:00:00 EDT\",a367lit.named,)"}
+-- SELECT 1
+
+> insert into a367lit.ix values ('2026-06-01 08:00+09')
+-- INSERT 0 1
+
+> set enable_seqscan = off
+-- SET
+
+> set enable_bitmapscan = off
+-- SET
+
+> explain (costs off) select ts from a367lit.ix where ts > '2026-06-01 00:00+09'::timestamptz
+QUERY PLAN:text
+Index Only Scan using ixp on ix
+-- EXPLAIN
+
+> select ts from a367lit.ix where ts > '2026-06-01 00:00+09'::timestamptz order by 1
+ts:timestamptz
+05/31/2026 16:00:00 EDT
+05/31/2026 19:00:00 EDT
+-- SELECT 2
+
+> reset enable_seqscan
+-- RESET
+
+> reset enable_bitmapscan
+-- RESET
+
+> insert into a367lit.dt(y) values (1) returning x
+x:timestamptz
+05/31/2026 11:00:00 EDT
+-- INSERT 0 1
+
+> select * from a367lit.domains
+x:timestamptz
+05/31/2026 11:00:00 EDT
+-- SELECT 1
+
+> select a367lit.f(), a367lit.b(), a367lit.s()
+f:timestamptz | b:record | s:timestamptz
+05/31/2026 11:00:00 EDT | ("05/31/2026 11:00:00 EDT",04/03/2026) | 06/01/2026 00:00:00 EDT
+-- SELECT 1
+
+> insert into a367lit.w values ('2026-06-01 00:30+09'), ('2026-05-31 23:30+09')
+NOTICE 00000: fired
+CONTEXT: PL/pgSQL function a367lit.wf() line 1 at RAISE
+-- INSERT 0 2
+
+> insert into a367lit.pt values ('2026-06-01 02:00+09'), ('2026-05-31 23:00+09') returning tableoid::regclass, ts
+tableoid:regclass | ts:timestamptz
+a367lit.p1 | 05/31/2026 13:00:00 EDT
+a367lit.p2 | 05/31/2026 10:00:00 EDT
+-- INSERT 0 2
+
+> select * from a367lit.own
+x:user | y:user
+05/31/2026 11:00:00 EDT | {"05/31/2026 11:00:00 EDT"}
+-- SELECT 1
+
+> select * from a367lit.doc
+x:xml
+no document
+-- SELECT 1
+
+> select * from a367lit.q
+x:3615 | y:3615
+'the' | 
+-- SELECT 1
+
+> select pg_get_viewdef('a367lit.many', true)
+pg_get_viewdef:text
+ SELECT '{"05/31/2026 11:00:00 EDT",NULL}'::timestamp with time zone[] AS a,
+    '["05/31/2026 11:00:00 EDT","06/01/2026 11:00:00 EDT")'::tstzrange AS r,
+    '{["05/31/2026 11:00:00 EDT","06/01/2026 11:00:00 EDT")}'::tstzmultirange AS m,
+    '[04/03/2026,04/06/2026)'::daterange AS dr,
+    '04/03/2026'::date AS d,
+    '04/03/2026'::date AS d2,
+    '05/31/2026 11:00:00 EDT'::timestamp with time zone AS z,
+    '05/31/2026 11:00:00 EDT'::timestamp(0) with time zone AS z0,
+    '1 day -02:00:00'::interval AS i,
+    '-1 years -2 mons'::interval AS j,
+    '-1 days -02:03:04'::interval AS k,
+    '00:05:00'::interval minute AS l,
+    '10:00:00+09'::time with time zone AS o,
+    'infinity'::timestamp with time zone AS p,
+    '03/14/0044 21:44:59 LMT BC'::timestamp with time zone AS q,
+    'ab'::bytea AS b;
+-- SELECT 1
+
+> select viewname, definition from pg_views where schemaname = 'a367lit' and viewname <> 'many' order by 1
+viewname:name | definition:text
+abbr |  SELECT 1 AS a,
+    '12/31/2025 13:30:00 EST'::timestamp with time zone AS z;
+bare |  SELECT ix.ts
+   FROM a367lit.ix
+  WHERE ((ix.ts > '05/31/2026 11:00:00 EDT'::timestamp with time zone) AND (ix.ts = ANY (ARRAY['05/31/2026 16:00:00 EDT'::timestamp with time zone, '05/31/2026 17:00:00 EDT'::timestamp with time zone])))
+UNION
+ SELECT '05/31/2026 18:00:00 EDT'::timestamp with time zone AS ts;
+comp |  SELECT '("05/31/2026 11:00:00 EDT",a367lit.named,04/03/2026)'::a367lit.co AS x,
+    '{"(\"05/31/2026 11:00:00 EDT\",a367lit.named,)"}'::a367lit.co[] AS y;
+doc |  SELECT 'no document'::xml AS x;
+domains |  SELECT ('05/31/2026 11:00:00 EDT'::timestamp with time zone)::a367lit.dm AS x;
+own |  SELECT '05/31/2026 11:00:00 EDT'::a367lit.mine AS x,
+    '{"05/31/2026 11:00:00 EDT"}'::a367lit.mine[] AS y;
+q |  SELECT '''the'''::tsquery AS x,
+    ''::tsquery AS y;
+steps |  SELECT ('2026-06-01 00:00'::text)::timestamp with time zone AS a,
+    ('03/04/2026'::text)::date AS b,
+    ('06/01/2026'::date)::timestamp with time zone AS c,
+    ('-1 2:00:00'::text)::interval AS d;
+v |  SELECT ts
+   FROM a367lit.ix
+  WHERE (ts > '05/31/2026 11:00:00 EDT'::timestamp with time zone);
+-- SELECT 9
+
+> select attname, pg_get_expr(adbin, adrelid) from pg_attrdef join pg_attribute on attrelid = adrelid and attnum = adnum where adrelid = 'a367lit.t'::regclass and attname not in ('n', 'td') order by adnum
+attname:name | pg_get_expr:text
+ts | '05/31/2026 11:00:00 EDT'::timestamp with time zone
+d | '04/03/2026'::date
+tz | '10:00:00+09'::time with time zone
+i | '-1 years -2 mons'::interval
+im | '00:05:00'::interval minute
+p | '05/31/2026 11:00:00.7 EDT'::timestamp with time zone
+-- SELECT 6
+
+> select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'a367lit.c'::regclass order by conname
+pg_get_constraintdef:text
+CHECK ((d >= '04/03/2026'::date))
+CHECK ((i > '-1 days -02:00:00'::interval))
+CHECK ((ts >= '05/31/2026 11:00:00 EDT'::timestamp with time zone))
+-- SELECT 3
+
+> select pg_get_indexdef('a367lit.ixp'::regclass), pg_get_function_arguments('a367lit.f'::regproc), pg_get_triggerdef(oid) from pg_trigger where tgname = 'wt'
+pg_get_indexdef:text | pg_get_function_arguments:text | pg_get_triggerdef:text
+CREATE INDEX ixp ON a367lit.ix USING btree (ts) WHERE (ts > '05/31/2026 11:00:00 EDT'::timestamp with time zone) | x timestamp with time zone DEFAULT '05/31/2026 11:00:00 EDT'::timestamp with time zone | CREATE TRIGGER wt BEFORE INSERT ON a367lit.w FOR EACH ROW WHEN ((new.ts > '05/31/2026 11:00:00 EDT'::timestamp with time zone)) EXECUTE FUNCTION a367lit.wf()
+-- SELECT 1
+
+> select definition from pg_rules where rulename = 'ru'
+definition:text
+CREATE RULE ru AS
+    ON INSERT TO a367lit.c DO  INSERT INTO a367lit.g (ts)
+  VALUES ('05/31/2026 23:00:00 EDT'::timestamp with time zone);
+-- SELECT 1
+
+> select prosrc = '' as no_source, pg_get_functiondef(oid) from pg_proc where oid = 'a367lit.b'::regproc
+no_source:bool | pg_get_functiondef:text
+t | CREATE OR REPLACE FUNCTION a367lit.b(OUT timestamp with time zone, OUT date)
+ RETURNS record
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT '05/31/2026 11:00:00 EDT'::timestamp with time zone AS timestamptz,
+     '04/03/2026'::date AS date;
+END
+
+-- SELECT 1
+
+> select pg_get_expr(relpartbound, oid) from pg_class where relname = 'p1' and relnamespace = 'a367lit'::regnamespace
+pg_get_expr:text
+FOR VALUES FROM ('05/31/2026 11:00:00 EDT') TO ('06/30/2026 11:00:00 EDT')
+-- SELECT 1
+
+> create or replace view a367lit.v as select ts from a367lit.ix where ts > '2026-06-01 00:00'::timestamptz
+-- CREATE VIEW
+
+> alter table a367lit.t alter ts set default '2026-06-01 00:00', alter d set default '03/04/2026'
+-- ALTER TABLE
+
+> alter table a367lit.c rename ts to stamp
+-- ALTER TABLE
+
+> alter table a367lit.c alter d type timestamp
+-- ALTER TABLE
+
+> alter table a367lit.t alter tz type timetz(0), alter p type timestamptz(3), alter i type interval(0)
+-- ALTER TABLE
+
+> alter type a367lit.co rename attribute d to e
+-- ALTER TYPE
+
+> alter table a367lit.named rename to renamed
+-- ALTER TABLE
+
+> set timezone = 'UTC'
+-- SET
+
+> set datestyle = 'ISO, YMD'
+-- SET
+
+> set search_path = a367lit
+-- SET
+
+> table v
+ts:timestamptz
+-- SELECT 0
+
+> insert into t(id) values (3) returning ts, d, tz, p, i
+ts:timestamptz | d:date | tz:timetz | p:timestamptz | i:interval
+2026-06-01 04:00:00+00 | 2026-03-04 | 10:00:00+09 | 2026-05-31 15:00:00.7+00 | -1 years -2 mons
+-- INSERT 0 1
+
+> select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid = 'c'::regclass order by 1
+conname:name | pg_get_constraintdef:text
+c_d_check | CHECK ((d >= '2026-04-03'::date))
+c_i_check | CHECK ((i > '-1 days -02:00:00'::interval))
+c_ts_check | CHECK ((stamp >= '2026-05-31 15:00:00+00'::timestamp with time zone))
+-- SELECT 3
+
+> table comp
+x:user | y:user
+("2026-05-31 15:00:00+00",renamed,2026-04-03) | {"(\"2026-05-31 15:00:00+00\",renamed,)"}
+-- SELECT 1
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a367lit cascade
+-- DROP SCHEMA
+

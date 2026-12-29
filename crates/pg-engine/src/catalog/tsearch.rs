@@ -217,6 +217,7 @@ impl Catalog {
 
     /// Whether the name is the one the search path finds (`TS*IsVisible`).
     pub fn ts_visible(&self, kind: TsKind, oid: u32, search_path: &[String]) -> bool {
+        let _open = super::seal::seal(false);
         let Some((_, name)) = self.ts_ident(kind, oid) else {
             return false;
         };

@@ -7,6 +7,7 @@ use super::Ddl;
 use super::rights::Done;
 use crate::catalog::CompositeType;
 use crate::error::{Error, Result, code};
+use crate::sql::binder::place::Place;
 use crate::sql::binder::ast::inner;
 use crate::sql::binder::resolve_type_name;
 use crate::types::{DataType, RowType, Value};
@@ -72,6 +73,18 @@ impl Ddl<'_, '_> {
 
     /// ALTER TYPE name ADD / DROP / ALTER ATTRIBUTE ...
     pub(super) fn alter_composite(&mut self, s: &pb::AlterTableStmt) -> Result<String> {
+        use pb::AlterTableType as A;
+        // (What reads a retyped attribute is printed, and the indexes bound anew, before one is added: ATPostAlterTypeCleanup.)
+        let is = |c: &pb::Node, t: A| matches!(inner(c), Some(NodeEnum::AlterTableCmd(c)) if A::try_from(c.subtype).ok() == Some(t));
+        if s.cmds.iter().any(|c| is(c, A::AtAddColumn)) && s.cmds.iter().any(|c| is(c, A::AtAlterColumnType)) {
+            let (added, first): (Vec<_>, Vec<_>) = s.cmds.iter().cloned().partition(|c| is(c, A::AtAddColumn));
+            self.alter_composite_pass(&pb::AlterTableStmt { cmds: first, ..s.clone() }, true)?;
+            return self.alter_composite_pass(&pb::AlterTableStmt { cmds: added, ..s.clone() }, false);
+        }
+        self.alter_composite_pass(s, false)
+    }
+
+    fn alter_composite_pass(&mut self, s: &pb::AlterTableStmt, adding: bool) -> Result<String> {
         use pb::AlterTableType as A;
         let rv = s.relation.as_ref().unwrap();
         let (comp, _) = self.composite_to_alter(rv)?;
@@ -217,33 +230,23 @@ impl Ddl<'_, '_> {
                 }
             }
         }
-        // A domain over the type checks its constraints against the new attribute types
-        // (ATPostAlterTypeParse remakes them).
-        if cmds
-            .iter()
-            .any(|c| A::try_from(c.subtype).ok() == Some(A::AtAlterColumnType))
-        {
-            let new_base = CompositeType {
-                fields: fields.clone(),
-                ..(*comp).clone()
+        // What reads an attribute that gets another type is refused, or made anew (ATPostAlterTypeParse); a domain over the
+        // type checks its constraints against the new types first.
+        for c in cmds.iter().filter(|c| A::try_from(c.subtype).ok() == Some(A::AtAlterColumnType)) {
+            let Some(k) = comp.fields.iter().position(|(n, _)| *n == c.name) else { continue };
+            self.attribute_type_dependents(comp.relid, comp.attnum(k), &c.name)?;
+            if fields.iter().any(|(n, now)| *n == c.name && *now != comp.fields[k].1) || dims.collations.get(&c.name) != comp.collations.get(&c.name) {
+                self.print_row_readers(comp.oid, k, 0)?;
             }
-            .data_type();
-            let mut domains: Vec<Arc<crate::catalog::Domain>> = self
-                .cat
-                .domains
-                .values()
-                .filter(|d| d.base.row_oid() == Some(comp.oid))
-                .cloned()
-                .collect();
-            domains.sort_by_key(|d| d.oid);
-            for d in domains {
-                for (_, sql) in &d.checks {
+        }
+        if cmds.iter().any(|c| A::try_from(c.subtype).ok() == Some(A::AtAlterColumnType)) {
+            let new_base = CompositeType { fields: fields.clone(), ..(*comp).clone() }.data_type();
+            for d in self.cat.domains.values().filter(|d| d.base.row_oid() == Some(comp.oid)) {
+                for (_, c) in &d.checks {
                     // The stored (cooked) expression: its constants keep the types they got.
-                    let cooked = crate::sql::ruleutils::domain_check(self.ctx, &d.base, sql, false);
-                    let node = crate::sql::binder::ast::parse_expr(cooked.as_deref().unwrap_or(sql))?;
-                    self.binder()
-                        .as_bound(|b| b.bind_domain_check(&node, &new_base))
-                        .map_err(|e| e.without_position())?;
+                    let cooked = crate::sql::ruleutils::def_text(self.ctx, Place::Domain(&d.base), c, false)?;
+                    let node = crate::sql::binder::ast::parse_written_expr(&cooked)?;
+                    self.binder().as_bound(|b| b.bind_domain_check(&node, &new_base)).map_err(|e| e.without_position())?;
                 }
             }
         }
@@ -295,7 +298,7 @@ impl Ddl<'_, '_> {
                 self.typed_cascade = false;
                 r?;
                 self.flush_type_rebuilds(Some(&mut nt))?;
-                self.flush_stat_rebuilds();
+                self.flush_stat_rebuilds(None)?;
                 self.cat.put_table(nt.into_table());
             }
             // Then the typed tables' new TOAST tables and rewrites (ATRewriteTables).
@@ -328,6 +331,11 @@ impl Ddl<'_, '_> {
             },
             layout,
         )?;
+        self.store_row_readers(adding)?;
+        self.flush_stat_rebuilds(None)?;
+        if !adding {
+            self.build_retyped()?;
+        }
         self.save()?;
         Ok("ALTER TYPE".into())
     }
@@ -377,10 +385,7 @@ impl Ddl<'_, '_> {
         let mut domain_deps: Vec<(u32, String)> = Vec::new();
         for d in &domains {
             for (name, sql) in &d.checks {
-                let Ok(node) = crate::sql::binder::ast::parse_expr(sql) else {
-                    continue;
-                };
-                let Ok(e) = self.binder().as_bound(|b| b.bind_domain_check(&node, &d.base)) else {
+                let Ok(e) = self.binder().bind_def_at(Place::Domain(&d.base), sql) else {
                     continue;
                 };
                 let mut uses = false;
@@ -596,9 +601,9 @@ impl Ddl<'_, '_> {
                     if key.ty().contains_row(oid)
                         && ix_col.as_ref().is_none_or(|x| b.index.oid < x.0)
                     {
-                        let name = crate::sql::binder::ast::parse_expr(e)
+                        let name = e.look_expr()
                             .ok()
-                            .and_then(|n| crate::sql::binder::figure_index_colname(&n))
+                            .and_then(|n| n.index_colname())
                             .unwrap_or_else(|| "expr".into());
                         ix_col = Some((b.index.oid, b.index.name.clone(), name));
                     }
@@ -630,7 +635,11 @@ impl Ddl<'_, '_> {
     /// After ALTER TABLE changed `old`'s columns: the values of its row type stored
     /// elsewhere (a column of it, …) take the new layout, the added columns null.
     pub(super) fn retype_relation_rows(&mut self, old: &crate::catalog::Table) -> Result<()> {
-        if old.rowtype == 0 || self.column_using(old.rowtype).is_none() {
+        // (Another type may hold it, though no column has either.)
+        let held = |cat: &crate::catalog::Catalog| {
+            cat.composites.values().any(|c| c.fields.iter().any(|(_, t)| t.contains_row(old.rowtype))) || cat.domains.values().any(|d| d.base.contains_row(old.rowtype))
+        };
+        if old.rowtype == 0 || self.column_using(old.rowtype).is_none() && !held(&self.cat) {
             return Ok(());
         }
         let Some(DataType::Row(rt)) = self.cat.row_type_of(old.oid) else {

@@ -1,0 +1,56 @@
+> insert into v values (1, 'a', 2)
+
+> insert into w values (2, 'b', 3)
+
+> update base set b = 'c' where id = 2
+
+> delete from base where id = 7
+
+> select * from base order by id
+1|a|2
+2|c|3
+12|b|3
+> select * from log order by x, y
+2|c|upd
+7|old|7
+> insert into more values (1, 'm')
+
+> select * from more_log
+1|m|more
+> create table s1(z int, like s including all)
+
+> insert into s1 values (0, 1, 'x')
+
+> insert into s1 values (0, null, null)
+ERROR: new row for relation "s1" violates check constraint "k"
+> insert into s values (null, null)
+ERROR: new row for relation "s" violates check constraint "k"
+> insert into s values (2, 'y')
+
+> analyze s1
+
+> select pg_get_indexdef(indexrelid) from pg_index where indrelid = 's'::regclass order by indexrelid
+CREATE INDEX si ON public.s USING btree (id) WHERE (ROW(id, b) IS NOT NULL)
+CREATE INDEX se ON public.s USING btree (((ROW(id, b, 1) IS NULL)))
+> select pg_get_constraintdef(oid) from pg_constraint where conname = 'k' order by conrelid
+CHECK ((ROW(id, b) IS NOT NULL))
+CHECK ((ROW(id, b) IS NOT NULL))
+> alter table base rename b to bb
+
+> insert into v values (3, 'a', 2)
+
+> select definition from pg_rules where tablename in ('v', 'w', 'more') order by tablename
+CREATE RULE ins AS
+    ON INSERT TO public.more DO  INSERT INTO more_log (id, b, what)
+  VALUES (new.id, new.b, 'more'::text);
+CREATE RULE ins AS
+    ON INSERT TO public.v DO INSTEAD  INSERT INTO base (id, bb, c)
+  VALUES (new.id, new.b, new.c);
+CREATE RULE listed AS
+    ON INSERT TO public.w DO INSTEAD  INSERT INTO base (id, bb, c) VALUES (new.id,new.b,new.c), ((new.id + 10),new.b,new.c);
+> delete from base where id = 3
+
+> select * from log order by x, y
+2|c|upd
+3|a|2
+7|old|7
