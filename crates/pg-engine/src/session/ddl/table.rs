@@ -9554,14 +9554,13 @@ impl Ddl<'_, '_> {
             };
             if recurse && recurses {
                 self.lock_inheritors(t.oid, level)?;
-                // (CheckAlterTableIsSafe of each.)
-                let mine = self.cat.schema_unchecked("pg_temp").map(|s| s.oid);
-                let theirs = |c: &u32| self.cat.table(*c).is_some_and(|c| c.temporary && Some(c.schema) != mine);
-                if self.cat.inheritors(t.oid).iter().skip(1).any(theirs) {
-                    return Err(Error::new(
-                        code::FEATURE_NOT_SUPPORTED,
-                        "cannot alter temporary tables of other sessions",
-                    ));
+                // (CheckAlterTableIsSafe of each. EnableDisableTrigger goes down by itself, without.)
+                let triggers = matches!(super::foreign::alter_action(A::try_from(c.subtype).unwrap_or(A::Undefined)), Some(a) if a.contains("TRIGGER"));
+                for c in self.cat.inheritors(t.oid).into_iter().skip(1).filter(|_| !triggers) {
+                    if let Some(c) = self.cat.table(c) {
+                        self.not_others(c.schema, "alter")?;
+                        self.not_in_use(c.oid, "ALTER TABLE", &c.name)?;
+                    }
                 }
             }
             match A::try_from(c.subtype).unwrap_or(A::Undefined) {
