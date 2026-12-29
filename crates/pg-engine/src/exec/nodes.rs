@@ -593,6 +593,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             let mut ran = None;
             let mut snap = None;
             let run = || {
+                let _caller = ctx.sess.still_uses();
                 ctx.sess.framed(frame.clone(), |_| {
                     let _frame = crate::stack::FnFrame::enter(pg_frame)?;
                     // (Planned per call: a custom plan, or the generic one bound here.)
@@ -7962,8 +7963,14 @@ impl Node for AppendNode {
                     }
                     return Ok(None);
                 };
-                if self.commands && self.i > 0 {
-                    ctx.next_command();
+                if self.commands {
+                    if self.i > 0 {
+                        ctx.next_command();
+                    }
+                    // (What the ones before it had open is closed.)
+                    let mut open = Vec::new();
+                    crate::sql::binder::perms::plan_reads(p, true, &mut open);
+                    ctx.sess.uses(open);
                 }
                 // (ExecAppendAsyncBegin: each async member's request goes out now, one per
                 // connection: a member sharing one sends its own when its turn comes.)
@@ -12421,6 +12428,7 @@ impl ContextNode {
         let frame = &self.frame;
         let pg_frame = self.pg_frame;
         let mut run = || {
+            let _caller = ctx.sess.still_uses();
             ctx.sess.framed(frame.clone(), |_| {
                 let _frame = crate::stack::FnFrame::enter(pg_frame)?;
                 input.next(ctx)
