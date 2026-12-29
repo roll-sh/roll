@@ -691,7 +691,9 @@ for the capacity provider's spare instance, then a minute a node). A swap keeps 
    old one stops accepting and hands its leases over as on SIGTERM (new owners load from object
    storage, as on any handoff). It still answers on the HTTP connections it took, each closing with
    its answer, and closes the silent ones after 10 s (`roll_edge::drain::HANDOVER_LINGER`): their
-   request may be on the way. One that crosses such a close gets no answer and is logged ("a
+   request may be on the way. What it was asked to do (any request but a `GET` or `HEAD`), and an
+   answer under way, it finishes within 30 s of the switch (`roll_edge::drain::Asked`; not an event
+   stream or a WebSocket). One that crosses such a close gets no answer and is logged ("a
    request came on a connection just closed"). The old dashboard server keeps its connections (the
    edge may reuse an idle one), answers on them with `Connection: close`, and exits once they're
    gone (40 s at most). The sockets stay open in the supervisor throughout, so nothing is refused
