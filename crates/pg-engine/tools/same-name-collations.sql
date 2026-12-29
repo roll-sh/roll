@@ -4,9 +4,11 @@
 --   * a column, index, domain, range or attribute, and an expression that names one, may compare by the wrong collation: other rows for =, another order, a unique index that takes a duplicate or refuses a new value;
 --   * DROP COLLATION .. CASCADE, DROP SCHEMA .. CASCADE and DROP OWNED BY .. CASCADE of ONE of them take the columns of the OTHER with them, and their data. What is lost so can only come back from a backup.
 -- EMPTY LISTS DON'T CLEAR A DATABASE IN WHICH A COLLATION WAS RENAMED (ALTER COLLATION .. RENAME TO): its columns kept the old name, and compare by another collation of that name or, where there is none, by the default one.
+-- RENAME IT BACK BEFORE the server runs a build with the cure (and SET SCHEMA back what was moved): ALTER COLLATION s.new RENAME TO old; its columns and expressions then mean it again, and the upgrade keeps that. After the upgrade renaming back mends
+-- nothing. (Not where another collation has the old name by now.) What was written meanwhile was compared by the other one: REINDEX the unique indexes over it, which finds duplicates, and compute STORED columns again (REPAIR, b).
 --
 -- Where the lists name anything:
---   1. Before the server runs a build with the cure: don't drop any of these collations, their schemas or their owner's things with CASCADE, and don't rename one.
+--   1. Before the server runs a build with the cure: don't drop any of these collations, their schemas or their owner's things with CASCADE, and don't rename one, but to give it back the name it had.
 --   2. After the change to such a build everything stays with the collation the old build used for it, which needn't be the one it was declared with. That build's log names each doubtful one when it opens the database.
 --      Give each its right one FIRST, by the steps at the end of this file (REPAIR). Only then drop or rename one of the two: a CASCADE before that takes the columns on the new build too, a whole partitioned table by its key.
 --      Look before: DROP COLLATION or DROP SCHEMA without CASCADE names what still depends on it, and takes nothing.
@@ -64,7 +66,9 @@ GROUP BY 1, 2, 3 ORDER BY 1, 2;
 -- column's indexes; a unique one can then find duplicates that the wrong collation let in. Have a backup.
 --   a) A column, with its OWN type as the list has it, or varchar(9) becomes text and a domain is lost:
 --        ALTER TABLE t ALTER v TYPE varchar(9) COLLATE b.x;
---      A foreign key: the referenced column first, then the referencing one. It is refused where something else reads the column (a view, a policy, a trigger with WHEN or OF, a rule): drop that, ALTER, make it again as it was.
+--      A foreign key's two columns must have the same collation where one is not deterministic (42P21 else): without the key, both, then the key again, which looks at every row:
+--        BEGIN; ALTER TABLE c DROP CONSTRAINT c_v_fkey; ALTER TABLE t ALTER v TYPE text COLLATE b.x; ALTER TABLE c ALTER v TYPE text COLLATE b.x; ALTER TABLE c ADD CONSTRAINT c_v_fkey FOREIGN KEY (v) REFERENCES t (v); COMMIT;
+--      It is refused where something else reads the column (a view, a policy, a trigger with WHEN or OF, a rule): drop that, ALTER, make it again as it was.
 --        BEGIN; DROP POLICY p ON t; ALTER TABLE t ALTER v TYPE text COLLATE b.x; CREATE POLICY p ON t USING (v = 'a'); COMMIT;
 --      (pg_get_viewdef, pg_get_triggerdef and pg_policies have the definitions. Keep a view's, a policy's and a trigger's rights, owner and ENABLE state.)
 --   b) A STORED generated column whose expression NAMES one (`v = 'a' COLLATE b.x`): give the expression the right one with SET EXPRESSION if it names the wrong one now; every row has to be written again: UPDATE t SET v = v;
