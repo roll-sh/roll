@@ -11,6 +11,7 @@ use kafka_protocol::ResponseError;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::OwnedMutexGuard;
 use tracing::{debug, info, warn};
 
 /// Whether a transaction's records may still wait for its end.
@@ -52,12 +53,26 @@ fn unsaved(e: &anyhow::Error) -> ResponseError {
     ResponseError::CoordinatorNotAvailable
 }
 
+/// There's no such transaction, or a takeover hasn't loaded it yet.
+fn unknown(b: &Broker, stream: &str) -> ResponseError {
+    match b.fleet.is_none() || b.stream_cached(stream).is_some_and(|s| s.tenure.generation().is_some()) {
+        true => ResponseError::InvalidProducerIdMapping,
+        false => ResponseError::NotCoordinator,
+    }
+}
+
 /// `t` as it is aborted for its producer, whose epoch is over: nothing of it counts from here on. (The same id: its markers are that one's.)
 fn aborted(t: &TxnRow) -> TxnRow {
     TxnRow { state: PREPARE_ABORT.into(), epoch: t.epoch.saturating_add(1), updated_at: now_ms(), ..t.clone() }
 }
 
 impl Txns {
+    /// Whether `e` is still the one there is of `t`. Whoever waited for its lock asks: the stream may
+    /// have moved meanwhile, and be here again with what its last owner stored.
+    fn is_current(&self, e: &Entry, t: &TxnRow) -> bool {
+        self.map.lock().unwrap().get(&(t.stream_id.clone(), t.txn_id.clone())).is_some_and(|now| Arc::ptr_eq(now, e))
+    }
+
     fn entry(&self, stream: &str, txn_id: &str) -> Option<Entry> {
         self.map.lock().unwrap().get(&(stream.to_string(), txn_id.to_string())).cloned()
     }
@@ -96,7 +111,7 @@ impl Txns {
                 if row.state == ONGOING {
                     warn!(stream = %row.stream_id, txn = %row.txn_id, "aborting a transaction whose offsets an older server had in memory");
                     row = aborted(&row);
-                    self.persist(b, &row)?;
+                    b.store.save_txn(&row, b.store.tenure(&row.stream_id))?;
                 } else if row.state == PREPARE_COMMIT {
                     warn!(stream = %row.stream_id, txn = %row.txn_id, groups = ?row.groups, "completing a transaction an older server was committing: its offsets may be missing");
                 }
@@ -117,12 +132,12 @@ impl Txns {
         for (stream, id) in unfinished {
             if let Some(e) = self.entry(&stream, &id) {
                 let mut t = e.lock().await;
-                if t.state != PREPARE_COMMIT && t.state != PREPARE_ABORT {
+                if !self.is_current(&e, &t) || (t.state != PREPARE_COMMIT && t.state != PREPARE_ABORT) {
                     continue;
                 }
                 let commit = t.state == PREPARE_COMMIT;
                 info!(%stream, txn = %id, commit, "finishing transaction interrupted by restart");
-                if let Err(e) = self.complete(b, &mut t, commit).await {
+                if let Err(e) = self.complete(b, &e, &mut t, commit).await {
                     warn!(%stream, txn = %id, error = %e, "finishing transaction");
                 }
             }
@@ -175,6 +190,9 @@ impl Txns {
             }
         };
         let mut t = entry.lock().await;
+        if !self.is_current(&entry, &t) {
+            return err(ResponseError::NotCoordinator);
+        }
         if pid >= 0 && (pid != t.producer_id || epoch != t.epoch) && t.epoch >= 0 {
             // KIP-360 retry with a stale identity.
             return err(ResponseError::ProducerFenced);
@@ -182,7 +200,7 @@ impl Txns {
         match t.state.as_str() {
             PREPARE_COMMIT | PREPARE_ABORT => {
                 let commit = t.state == PREPARE_COMMIT;
-                if let Err(e) = self.complete(b, &mut t, commit).await {
+                if let Err(e) = self.complete(b, &entry, &mut t, commit).await {
                     warn!(error = %e, "completing transaction");
                     return err(ResponseError::ConcurrentTransactions);
                 }
@@ -190,19 +208,18 @@ impl Txns {
             ONGOING => {
                 // A new instance fences the old one: abort its transaction with a bumped epoch.
                 let next = aborted(&t);
-                if let Err(e) = self.become_(b, &mut t, next) {
+                if let Err(e) = self.become_(b, &entry, &mut t, next) {
                     return err(e);
                 }
-                if let Err(e) = self.complete(b, &mut t, false).await {
+                if let Err(e) = self.complete(b, &entry, &mut t, false).await {
                     warn!(error = %e, "aborting fenced transaction");
                     return err(ResponseError::ConcurrentTransactions);
                 }
                 // (The last epoch there is only ends a transaction. The producer gets another id then.)
                 if t.epoch < i16::MAX {
                     // (Its end is stored, with this epoch.)
-                    t.state = EMPTY.into();
-                    t.timeout_ms = timeout_ms;
-                    let _ = self.persist(b, &t);
+                    let next = TxnRow { state: EMPTY.into(), timeout_ms, ..t.clone() };
+                    let _ = self.become_(b, &entry, &mut t, next);
                     return InitResult { error: 0, producer_id: t.producer_id, epoch: t.epoch };
                 }
             }
@@ -222,19 +239,29 @@ impl Txns {
         next.timeout_ms = timeout_ms;
         next.partitions.clear();
         next.groups.clear();
-        match self.become_(b, &mut t, next) {
+        match self.become_(b, &entry, &mut t, next) {
             Ok(()) => InitResult { error: 0, producer_id: t.producer_id, epoch: t.epoch },
             Err(e) => err(e),
         }
     }
 
-    fn persist(&self, b: &Broker, t: &TxnRow) -> anyhow::Result<()> {
-        b.store.save_txn(t)
+    /// The tenure under which the stream is served here and `e` is what it has of `t`: first the one,
+    /// then the other, so what's stored under it can't be from before. (`None` on one node.)
+    fn ours(&self, b: &Broker, e: &Entry, t: &TxnRow) -> Result<Option<i64>, ResponseError> {
+        let tenure = match b.fleet {
+            None => None,
+            Some(_) => Some(b.stream_cached(&t.stream_id).and_then(|s| s.tenure.generation()).ok_or(ResponseError::NotCoordinator)?),
+        };
+        match self.is_current(e, t) {
+            true => Ok(tenure),
+            false => Err(ResponseError::NotCoordinator),
+        }
     }
 
     /// Store it as `next`, and only then is it so.
-    fn become_(&self, b: &Broker, t: &mut TxnRow, next: TxnRow) -> Result<(), ResponseError> {
-        self.persist(b, &next).map_err(|e| unsaved(&e))?;
+    fn become_(&self, b: &Broker, e: &Entry, t: &mut TxnRow, next: TxnRow) -> Result<(), ResponseError> {
+        let tenure = self.ours(b, e, t)?;
+        b.store.save_txn(&next, tenure).map_err(|e| unsaved(&e))?;
         if (t.producer_id, t.epoch) != (next.producer_id, next.epoch) {
             let mut ids = self.by_pid.lock().unwrap();
             ids.remove(&(t.stream_id.clone(), t.producer_id));
@@ -244,9 +271,12 @@ impl Txns {
         Ok(())
     }
 
-    async fn locked(&self, stream: &str, txn_id: &str, pid: i64, epoch: i16) -> Result<tokio::sync::OwnedMutexGuard<TxnRow>, ResponseError> {
-        let e = self.entry(stream, txn_id).ok_or(ResponseError::InvalidProducerIdMapping)?;
-        let t = e.lock_owned().await;
+    async fn locked(&self, b: &Broker, stream: &str, txn_id: &str, pid: i64, epoch: i16) -> Result<OwnedMutexGuard<TxnRow>, ResponseError> {
+        let e = self.entry(stream, txn_id).ok_or_else(|| unknown(b, stream))?;
+        let t = e.clone().lock_owned().await;
+        if !self.is_current(&e, &t) {
+            return Err(ResponseError::NotCoordinator);
+        }
         if t.producer_id != pid {
             return Err(ResponseError::InvalidProducerIdMapping);
         }
@@ -261,7 +291,7 @@ impl Txns {
 
     /// AddPartitionsToTxn for one transaction. `partitions` must already be validated as existing.
     pub async fn add_partitions(&self, b: &Broker, stream: &str, txn_id: &str, pid: i64, epoch: i16, partitions: &[(String, i32)]) -> Result<(), ResponseError> {
-        let mut t = self.locked(stream, txn_id, pid, epoch).await?;
+        let mut t = self.locked(b, stream, txn_id, pid, epoch).await?;
         if t.state == PREPARE_COMMIT || t.state == PREPARE_ABORT {
             return Err(ResponseError::ConcurrentTransactions);
         }
@@ -283,18 +313,18 @@ impl Txns {
         }
         if changed {
             next.updated_at = now_ms();
-            self.become_(b, &mut t, next)?;
+            self.become_(b, &OwnedMutexGuard::mutex(&t).clone(), &mut t, next)?;
         }
         Ok(())
     }
 
     /// Check whether a partition is part of a transaction (verification of transactional produce,
     /// as in KIP-890), returning the error to report otherwise.
-    pub async fn verify(&self, stream: &str, pid: i64, epoch: i16, topic: &str, partition: i32) -> Result<(), ResponseError> {
+    pub async fn verify(&self, b: &Broker, stream: &str, pid: i64, epoch: i16, topic: &str, partition: i32) -> Result<(), ResponseError> {
         let Some(txn_id) = self.by_pid.lock().unwrap().get(&(stream.to_string(), pid)).cloned() else {
-            return Err(ResponseError::InvalidProducerIdMapping);
+            return Err(unknown(b, stream));
         };
-        let t = self.locked(stream, &txn_id, pid, epoch).await?;
+        let t = self.locked(b, stream, &txn_id, pid, epoch).await?;
         if t.state == ONGOING && t.partitions.get(topic).is_some_and(|ps| ps.contains(&partition)) {
             Ok(())
         } else {
@@ -303,7 +333,7 @@ impl Txns {
     }
 
     pub async fn add_offsets(&self, b: &Broker, stream: &str, txn_id: &str, pid: i64, epoch: i16, group: &str) -> Result<(), ResponseError> {
-        let mut t = self.locked(stream, txn_id, pid, epoch).await?;
+        let mut t = self.locked(b, stream, txn_id, pid, epoch).await?;
         if t.state == PREPARE_COMMIT || t.state == PREPARE_ABORT {
             return Err(ResponseError::ConcurrentTransactions);
         }
@@ -318,12 +348,12 @@ impl Txns {
             next.groups.push(group.into());
         }
         next.updated_at = now_ms();
-        self.become_(b, &mut t, next)
+        self.become_(b, &OwnedMutexGuard::mutex(&t).clone(), &mut t, next)
     }
 
     /// TxnOffsetCommit is only valid for a group added to the producer's open transaction.
-    pub async fn check_offsets(&self, stream: &str, txn_id: &str, pid: i64, epoch: i16, group: &str) -> Result<(), ResponseError> {
-        let t = self.locked(stream, txn_id, pid, epoch).await?;
+    pub async fn check_offsets(&self, b: &Broker, stream: &str, txn_id: &str, pid: i64, epoch: i16, group: &str) -> Result<(), ResponseError> {
+        let t = self.locked(b, stream, txn_id, pid, epoch).await?;
         if t.state != ONGOING || !t.groups.iter().any(|g| g == group) {
             return Err(ResponseError::InvalidTxnState);
         }
@@ -334,11 +364,12 @@ impl Txns {
     #[allow(clippy::too_many_arguments)]
     pub async fn stage_offsets(&self, b: &Broker, stream: &str, txn_id: &str, pid: i64, epoch: i16, group: &str, rows: &[OffsetRow]) -> Result<(), ResponseError> {
         // Checked and written under the transaction's lock: it can't end in between.
-        let t = self.locked(stream, txn_id, pid, epoch).await?;
+        let t = self.locked(b, stream, txn_id, pid, epoch).await?;
         if t.state != ONGOING || !t.groups.iter().any(|g| g == group) {
             return Err(ResponseError::InvalidTxnState);
         }
-        match b.store.stage_offsets(&t, group, rows) {
+        let tenure = self.ours(b, OwnedMutexGuard::mutex(&t), &t)?;
+        match b.store.stage_offsets(&t, tenure, group, rows) {
             Ok(true) => Ok(()),
             Ok(false) => Err(ResponseError::InvalidCommitOffsetSize),
             Err(e) => Err(unsaved(&e)),
@@ -346,7 +377,7 @@ impl Txns {
     }
 
     pub async fn end(&self, b: &Broker, stream: &str, txn_id: &str, pid: i64, epoch: i16, commit: bool) -> Result<(), ResponseError> {
-        let mut t = self.locked(stream, txn_id, pid, epoch).await?;
+        let mut t = self.locked(b, stream, txn_id, pid, epoch).await?;
         match (t.state.as_str(), commit) {
             (ONGOING, _) => {}
             (COMPLETE_COMMIT, true) | (COMPLETE_ABORT, false) => return Ok(()),
@@ -357,31 +388,35 @@ impl Txns {
         let mut next = t.clone();
         next.state = if commit { PREPARE_COMMIT } else { PREPARE_ABORT }.into();
         next.updated_at = now_ms();
-        self.become_(b, &mut t, next)?;
+        let e = OwnedMutexGuard::mutex(&t).clone();
+        self.become_(b, &e, &mut t, next)?;
         // (Ending it again goes on from here.)
-        self.complete(b, &mut t, commit).await.map_err(|e| unsaved(&e))
+        self.complete(b, &e, &mut t, commit).await.map_err(|e| unsaved(&e))
     }
 
     /// Phase two: markers on every partition, then the group offsets and `Complete*` in one
     /// write. If that fails, or a marker can't be kept, it stays as it is, and ending it again does it: by its client, by
     /// [`Txns::expire`], or by the stream's next owner. (A second marker ends nothing: the first did.)
-    async fn complete(&self, b: &Broker, t: &mut TxnRow, commit: bool) -> anyhow::Result<()> {
+    async fn complete(&self, b: &Broker, e: &Entry, t: &mut TxnRow, commit: bool) -> anyhow::Result<()> {
         let stream = b.stream(&t.stream_id).ok_or_else(|| anyhow::anyhow!("stream is gone"))?;
+        let tenure = self.ours(b, e, t).map_err(|_| anyhow::anyhow!("the stream isn't served here any more"))?;
         let mut waits = Vec::new();
         for (topic_name, parts) in &t.partitions {
             let Some(topic) = stream.topic(topic_name) else { continue };
             for &i in parts {
                 let Some(p) = topic.partition(i) else { continue };
-                let log = b.log(&topic, &p).map_err(|e| anyhow::anyhow!(e.message()))?;
                 // The marker and its row together, as far as a branch's cut can tell.
                 let _marking = b.markers.read().await;
+                // (Nothing waits from here to the marker.)
+                let log = b.log_to_write(&stream, &topic, &p).map_err(|e| anyhow::anyhow!(e.message()))?;
+                anyhow::ensure!(log.tenure() == tenure, "the stream has moved meanwhile");
                 let (offset, aborted) = log
                     .append_marker(t.producer_id, t.epoch, commit, 0, now_ms())
                     .map_err(|e| anyhow::anyhow!("marker on {topic_name}-{i}: {e}"))?;
                 // (An earlier try may have ended it, or the stream's owner before: that has the same range.)
                 let ended = || log.aborted().into_iter().filter(|a| a.producer_id == t.producer_id).max_by_key(|a| a.last_offset);
                 if !commit && let Some(a) = aborted.or_else(ended) {
-                    b.store.insert_aborted(&stream.id, &topic.id, i, &a)?;
+                    b.store.insert_aborted(&stream.id, tenure, &topic.id, i, &a)?;
                 }
                 drop(_marking);
                 b.request_flush(&p, &log, 0);
@@ -404,7 +439,7 @@ impl Txns {
         done.partitions.clear();
         done.groups.clear();
         done.updated_at = now_ms();
-        for g in b.store.complete_txn(&done, commit)? {
+        for g in b.store.complete_txn(&done, tenure, commit)? {
             b.groups.got_offsets(b, &t.stream_id, &g);
         }
         *t = done;
@@ -418,20 +453,22 @@ impl Txns {
         let now = now_ms();
         for e in entries {
             let Ok(mut t) = e.try_lock() else { continue };
+            // (The ones before it may have taken a while.)
+            let Ok(tenure) = self.ours(b, &e, &t) else { continue };
             if t.state == ONGOING && now - t.started_at > t.timeout_ms as i64 {
                 info!(stream = %t.stream_id, txn = %t.txn_id, "aborting timed out transaction");
                 let next = aborted(&t);
-                if self.become_(b, &mut t, next).is_err() {
+                if self.become_(b, &e, &mut t, next).is_err() {
                     continue;
                 }
-                if let Err(err) = self.complete(b, &mut t, false).await {
+                if let Err(err) = self.complete(b, &e, &mut t, false).await {
                     warn!(error = %err, "aborting timed out transaction");
                 }
             } else if (t.state == PREPARE_COMMIT || t.state == PREPARE_ABORT) && now - t.updated_at > b.config.txn.finish_after_ms {
                 // Its client may never ask again.
                 let commit = t.state == PREPARE_COMMIT;
                 info!(stream = %t.stream_id, txn = %t.txn_id, commit, "finishing a transaction that was left halfway");
-                if let Err(err) = self.complete(b, &mut t, commit).await {
+                if let Err(err) = self.complete(b, &e, &mut t, commit).await {
                     warn!(error = %err, "finishing a transaction");
                     t.updated_at = now_ms();
                 }
@@ -439,10 +476,14 @@ impl Txns {
                 && now - t.updated_at > b.config.txn.id_expiration_ms
             {
                 let key = (t.stream_id.clone(), t.txn_id.clone());
-                self.by_pid.lock().unwrap().remove(&(t.stream_id.clone(), t.producer_id));
-                let _ = b.store.delete_txn(&t.stream_id, &t.txn_id);
-                drop(t);
-                self.map.lock().unwrap().remove(&key);
+                let _ = b.store.delete_txn(&t.stream_id, tenure, &t.txn_id);
+                // (Before its lock goes: whoever waits for that finds it gone. A takeover may have
+                // loaded another one since.)
+                let mut map = self.map.lock().unwrap();
+                if map.get(&key).is_some_and(|now| Arc::ptr_eq(now, &e)) {
+                    map.remove(&key);
+                    self.by_pid.lock().unwrap().remove(&(t.stream_id.clone(), t.producer_id));
+                }
             }
         }
     }

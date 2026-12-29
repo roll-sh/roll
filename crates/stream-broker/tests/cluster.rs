@@ -62,6 +62,7 @@ on_every_backend!(
     connections_and_requests_reach_the_owner,
     a_deleted_key_ends_what_it_opened,
     the_owner_dies_and_no_acknowledged_record_is_lost,
+    who_comes_while_the_owner_is_silent_is_served_by_the_next,
     a_drain_hands_off_with_only_a_reconnect,
     a_transactions_offsets_are_there_after_a_takeover,
     a_stream_claimed_elsewhere_has_one_writer,
@@ -72,16 +73,26 @@ on_every_backend!(
 
 type Registry = Arc<RwLock<HashMap<String, Arc<Broker>>>>;
 
-/// The edge's splice, in process: the owner serves the connection as if it had accepted it.
-struct InProcess(Registry);
+/// The edge's splice, in process: the owner serves the connection as if it had accepted it. A node that isn't there says
+/// nothing, and is given up after a moment.
+struct InProcess {
+    nodes: Registry,
+    /// How often one was tried that isn't there.
+    unanswered: Arc<AtomicUsize>,
+}
 
 impl Splicer for InProcess {
-    fn splice(&self, to: &Node, io: Box<dyn Io>, hop: Hop) -> BoxFuture<'static, std::io::Result<()>> {
-        let owner = self.0.read().unwrap().get(&to.id).cloned();
+    fn connect(&self, to: &Node, hop: Hop) -> BoxFuture<'static, std::io::Result<Box<dyn Io>>> {
+        let (owner, unanswered) = (self.nodes.read().unwrap().get(&to.id).cloned(), self.unanswered.clone());
         Box::pin(async move {
-            let owner = owner.ok_or_else(|| std::io::Error::other(format!("node {} is gone", hop.stream)))?;
-            server::serve_spliced(owner, io, hop).await;
-            Ok(())
+            let Some(owner) = owner else {
+                unanswered.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                return Err(std::io::ErrorKind::TimedOut.into());
+            };
+            let (here, there) = tokio::io::duplex(64 << 10);
+            tokio::spawn(server::serve_spliced(owner, there, hop));
+            Ok(Box::new(here) as Box<dyn Io>)
         })
     }
 }
@@ -99,6 +110,7 @@ struct Fleet {
     dir: PathBuf,
     storage: pg_storage::StorageConfig,
     registry: Registry,
+    unanswered: Arc<AtomicUsize>,
     /// Upload chunks only after a long while: acknowledged records are in the write-ahead log
     /// alone.
     lazy_uploads: bool,
@@ -135,7 +147,7 @@ impl Fleet {
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.join("catalog.db")), "streams").unwrap();
         // One object store for every node (S3 under one prefix with ROLL_E2E_S3_BUCKET).
         let storage = test_config(&dir).storage;
-        Some(Fleet { leases, scale, db, dir, storage, registry: Registry::default(), lazy_uploads: false, retain: Duration::from_secs(60), clean_interval_ms: 200 })
+        Some(Fleet { leases, scale, db, dir, storage, registry: Registry::default(), unanswered: Arc::default(), lazy_uploads: false, retain: Duration::from_secs(60), clean_interval_ms: 200 })
     }
 
     fn timings(&self, id: &str, url: &str) -> ClusterConfig {
@@ -175,7 +187,7 @@ impl Fleet {
             config.upload.min_bytes = 64 << 20;
             config.upload.max_age_ms = 600_000;
         }
-        let mut f = fleet::Fleet::new(cluster.clone(), Arc::new(InProcess(self.registry.clone())));
+        let mut f = fleet::Fleet::new(cluster.clone(), Arc::new(InProcess { nodes: self.registry.clone(), unanswered: self.unanswered.clone() }));
         f.linger = Duration::from_millis(5);
         f.retain = self.retain;
         let broker = Broker::on_fleet(config, self.db.clone(), f).await.unwrap();
@@ -458,6 +470,48 @@ async fn the_owner_dies_and_no_acknowledged_record_is_lost(kind: Kind) {
         assert_eq!(p.context().ok.load(Ordering::Relaxed), 1);
     })
     .await;
+}
+
+/// The owner doesn't answer, as a machine that just died: its lease names it for a while yet. A client that comes then waits on the
+/// connection it has, until the owner answers again or there is another; one that leaves isn't passed on any more.
+async fn who_comes_while_the_owner_is_silent_is_served_by_the_next(kind: Kind) {
+    let Some(f) = Fleet::new(kind, "silent") else { return };
+    let nodes = f.nodes(&["a", "b", "c"]).await;
+    let (owner, _) = owner_and_other(&nodes);
+    let id = stream_id(owner);
+    assert!(http_produce(&owner.http, "orders", "0").await.status().is_success());
+    assert!(http_produce(&owner.http, "orders", "1").await.status().is_success());
+    let (key, secret) = owner.broker.create_key(&owner.broker.find_stream("test").unwrap(), "app").unwrap();
+    // One that won't own the stream next: it passes the connection on, before and after.
+    let next = placement::rendezvous(&fleet::key(&id), nodes.iter().map(|n| n.id.as_str()).filter(|n| *n != owner.id)).unwrap();
+    let via = nodes.iter().find(|n| n.id != owner.id && n.id != next).unwrap();
+
+    // The owner has its lease, and doesn't answer. A client that leaves meanwhile isn't passed on any more.
+    let there = f.registry.write().unwrap().remove(&owner.id).unwrap();
+    let tried = || f.unanswered.load(Ordering::SeqCst);
+    let before = tried();
+    let leaves = waiting(&via.kafka, &key.username, &secret).await;
+    eventually("the owner is tried again", T, || tried() >= before + 3).await;
+    drop(leaves);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let after = tried();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(tried() <= after + 1, "a client that is gone is still passed on");
+
+    // It answers again: whoever waited goes on there.
+    let mut stays = waiting(&via.kafka, &key.username, &secret).await;
+    eventually("the owner is tried", T, || tried() > after + 1).await;
+    f.registry.write().unwrap().insert(owner.id.clone(), there);
+    assert!(tokio::time::timeout(T, stays.recv_frame()).await.expect("an answer").is_some());
+
+    // It dies: who comes at once waits for the next owner, on the same connection.
+    owner.broker.halt().await;
+    f.kill(owner);
+    let before = tried();
+    let mut comes = waiting(&via.kafka, &key.username, &secret).await;
+    assert!(tokio::time::timeout(T, comes.recv_frame()).await.expect("an answer").is_some(), "it was closed");
+    assert!(tried() > before, "nothing was asked of the one that died");
+    assert!(nodes.iter().any(|n| n.id == next && serving(n, &id)));
 }
 
 /// Draining the owner hands the stream to another node while an idempotent producer and a

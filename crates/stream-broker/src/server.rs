@@ -13,7 +13,7 @@
 
 use crate::auth;
 use crate::broker::{Broker, Stream};
-use crate::fleet::{Hop, Io, Lease, Routed};
+use crate::fleet::{Hop, Io, Lease, Reached, Routed};
 use crate::handlers::{self, Handled, Reply};
 use crate::open::{Cut, Opened};
 use crate::sign_in::{self, SigningIn};
@@ -24,7 +24,7 @@ use kafka_protocol::protocol::{Decodable, Encodable};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -109,7 +109,7 @@ pub async fn serve_on(broker: Arc<Broker>, listener: TcpListener) -> anyhow::Res
                     match signing_in.during(acceptor.accept(sock)).await {
                         Some(Ok(s)) => {
                             let entry = default_stream(&b).map_or(Entry::New(signing_in), Entry::Open);
-                            run(b, s, Bytes::new(), peer, true, None, entry).await
+                            run(b, s, peer, true, None, entry).await
                         }
                         Some(Err(e)) => debug!(%peer, error = %e, "TLS handshake failed"),
                         None => debug!(%peer, "no TLS handshake in time"),
@@ -133,7 +133,7 @@ pub async fn serve_connection<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tl
             Entry::New(b.sign_ins.enter(&b.config, peer.ip(), time))
         }
     };
-    run(b, io, Bytes::new(), peer, tls, advertised, entry).await
+    run(b, io, peer, tls, advertised, entry).await
 }
 
 /// The stream of connections that don't sign in, on a listener that has one.
@@ -142,14 +142,13 @@ fn default_stream(b: &Broker) -> Option<Arc<Stream>> {
 }
 
 /// Serve a connection another node accepted and spliced here (the fleet): it authenticated as
-/// `hop.stream` with `hop.key` there, `hop.first` is what that node read of it, and the client
-/// was told `hop.advertised`.
+/// `hop.stream` with `hop.key` there, and the client was told `hop.advertised`.
 pub async fn serve_spliced<S: Io>(b: Arc<Broker>, io: S, hop: Hop) {
     let Some(stream) = b.stream(&hop.stream) else {
         debug!(peer = %hop.peer, stream = hop.stream, "a spliced connection for a stream that doesn't exist");
         return;
     };
-    run(b, io, hop.first, hop.peer, true, hop.advertised, Entry::Spliced(stream, hop.key)).await
+    run(b, io, hop.peer, true, hop.advertised, Entry::Spliced(stream, hop.key)).await
 }
 
 /// `f`'s answer, or `None` once a connection that's signing in is out of time or lost its place.
@@ -178,10 +177,19 @@ async fn read_frame(r: &mut (impl AsyncRead + Unpin), len: usize) -> std::io::Re
 
 const FIRST_READ: usize = 64 * 1024;
 
-async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: bool, advertised: Option<(String, u16)>, entry: Entry) {
+/// Returns when the client closed its connection, if it said nothing before that which nobody has read yet. (Not in the
+/// first second: mostly the owner has the connection by then, and one who wants no answer may be gone already.)
+async fn left(r: &mut (impl AsyncBufRead + Unpin)) {
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    if matches!(r.fill_buf().await, Ok(more) if !more.is_empty()) {
+        std::future::pending().await
+    }
+}
+
+async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertised: Option<(String, u16)>, entry: Entry) {
     let advertised = Arc::new(advertised.unwrap_or_else(|| (b.config.advertised_host.clone(), b.config.advertised_port)));
     let (r, w) = tokio::io::split(io);
-    let mut reader = BufReader::with_capacity(64 * 1024, std::io::Cursor::new(first).chain(r));
+    let mut reader = BufReader::with_capacity(64 * 1024, r);
     let (tx, rx) = mpsc::channel::<Out>(b.config.max_in_flight.max(1));
     let mut writer = tokio::spawn(write_loop(BufWriter::with_capacity(64 * 1024, w), rx));
     let was_spliced = matches!(entry, Entry::Spliced(..));
@@ -289,14 +297,30 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: 
 
         if b.fleet.is_some() && needs_stream && session.lease.is_none() {
             let stream = session.stream.clone().expect("checked above");
-            match b.route_stream(&stream).await {
-                Routed::Local(lease) => {
+            let reached = if was_spliced {
+                // It never moves on again: the client reconnects instead.
+                match b.route_stream(&stream).await {
+                    Routed::Local(lease) => Reached::Here(lease),
+                    Routed::Forward(_) | Routed::Unavailable => Reached::Nowhere,
+                }
+            } else {
+                let hop = Hop { stream: stream.id.clone(), key: session.principal.clone(), peer, advertised: Some((*session.advertised).clone()) };
+                tokio::select! {
+                    biased;
+                    reached = b.reach_owner(&stream, hop) => reached,
+                    () = left(&mut reader) => {
+                        debug!(%peer, stream = %stream.id, "the client left before its stream had an owner");
+                        break;
+                    }
+                }
+            };
+            match reached {
+                Reached::Here(lease) => {
                     leaving = leave_when_moving(&b, &lease);
                     session.lease = Some(lease);
                     session.pinned = true;
                 }
-                // A connection spliced here never moves on again: the client reconnects instead.
-                Routed::Forward(node) if !was_spliced => {
+                Reached::Owner(mut owner) => {
                     let _ = tx.send(Out::Detach).await;
                     drop(tx);
                     let Ok(Some(w)) = writer.await else { return };
@@ -304,16 +328,20 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, first: Bytes, peer: SocketAddr, tls: 
                     first.put_u32(len as u32);
                     first.put_slice(&raw);
                     first.put_slice(reader.buffer());
-                    let (_, r) = reader.into_inner().into_inner();
-                    let io = r.unsplit(w.into_inner());
-                    let hop = Hop { stream: stream.id.clone(), key: session.principal.clone(), peer, advertised: Some((*session.advertised).clone()), first: first.freeze() };
-                    debug!(%peer, stream = %stream.id, to = %node.id, "splicing the connection to the stream's owner");
-                    if let Err(e) = b.fleet().splicer.splice(&node, Box::new(io), hop).await {
-                        debug!(%peer, stream = %stream.id, to = %node.id, error = %e, "a spliced connection ended with an error");
+                    let mut io = reader.into_inner().unsplit(w.into_inner());
+                    debug!(%peer, stream = %stream.id, "splicing the connection to the stream's owner");
+                    // From the first byte on the connection is this owner's: when that fails it closes, and nothing is sent to another.
+                    let spliced = async {
+                        owner.write_all(&first).await?;
+                        owner.flush().await?;
+                        tokio::io::copy_bidirectional(&mut io, &mut owner).await
+                    };
+                    if let Err(e) = spliced.await {
+                        debug!(%peer, stream = %stream.id, error = %e, "a spliced connection ended with an error");
                     }
                     return;
                 }
-                _ => {
+                Reached::Nowhere => {
                     debug!(%peer, stream = %stream.id, "the stream has no owner that can serve it; closing");
                     break;
                 }
