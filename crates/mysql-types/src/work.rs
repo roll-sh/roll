@@ -93,10 +93,11 @@ impl Work {
         if bytes < 1 << 20 {
             return self.step(1 + bytes / 64);
         }
-        self.ask()?;
         if bytes < 16 << 20 {
+            self.steps = 0;
             return self.host.as_ref().map_or(Ok(()), |h| h.aside_if_there_is_room());
         }
+        self.ask()?;
         self.aside()
     }
 

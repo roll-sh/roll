@@ -51,10 +51,10 @@ const ROUND: Duration = Duration::from_millis(2);
 /// A place that nobody had for so long: the runtime has had its turn meanwhile.
 const RESTED: Duration = Duration::from_micros(200);
 /// A place that is given back goes by way of the runtime ([`Cores::pass`]). The runtime's thread that has the task for it may be in a long
-/// piece of work, and no other one can take it from there. So after this it is asked again, from outside: then any of its threads can, if
-/// it has nothing else to run. (While all have, the place waits, for that is what it goes by the runtime for. And a thread has whoever
-/// computes on it for a slice of 5 ms or more: that is nothing unusual. With this at 5 ms, point reads beside a thousand long statements
-/// took 9 to 15 ms and not 4 to 6, 99% under.)
+/// piece of work, and no other one can take it from there. So after this it is asked again, from outside, if one of its threads sleeps
+/// meanwhile: then that one can. (While all have something to do the place waits, for that is what it goes by the runtime for. Point
+/// reads beside forty statements that began at once took 15 ms else, and not 7, 99% under. And a slice of 5 ms or more on the same
+/// thread is nothing unusual.)
 const LATE: Duration = Duration::from_millis(20);
 /// And when none did after so long, the next one has the place all the same: all of them are in a long piece, or the runtime has ended.
 /// (Not sooner: with this at 5 ms, point reads beside a thousand long statements took 30 ms and not 4, 99% under.)
@@ -464,7 +464,8 @@ impl Cores {
         let (again, watched) = {
             let mut state = self.state.lock();
             state.lost(now, self.places);
-            let again: Vec<_> = state.passing.iter_mut().filter(|p| now.saturating_duration_since(p.since) >= LATE).filter_map(|p| p.runtime.take()).collect();
+            let late = state.passing.iter_mut().filter(|p| now.saturating_duration_since(p.since) >= LATE);
+            let again: Vec<_> = late.filter_map(|p| p.runtime.take_if(|r| has_a_sleeper(r))).collect();
             state.watched = !state.passing.is_empty() || now.saturating_duration_since(state.passed) < WATCHED;
             (again, state.watched)
         };
@@ -533,6 +534,13 @@ fn shrink<T>(map: &mut HashMap<Arc<str>, T>) {
     if map.capacity() > 64 && map.len() < map.capacity() / 8 {
         map.shrink_to(map.len() * 2);
     }
+}
+
+/// Whether a thread of it has nothing to do.
+fn has_a_sleeper(runtime: &tokio::runtime::Handle) -> bool {
+    let m = runtime.metrics();
+    // (Once for falling asleep, and once for waking up.)
+    (0..m.num_workers()).any(|w| m.worker_park_unpark_count(w) % 2 == 1)
 }
 
 /// Looks after places on their way: one thread for all, which has nothing to do with any runtime. While there are none it sleeps, without

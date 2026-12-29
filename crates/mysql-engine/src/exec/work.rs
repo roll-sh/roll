@@ -264,11 +264,13 @@ pub(crate) struct Evaluation {
     turns: Arc<Turns>,
     /// When others last had the thread.
     given: Mutex<Instant>,
+    /// It is in short calls that go on without a turn, as there was no room.
+    without: AtomicBool,
 }
 
 impl Evaluation {
     pub fn new(budget: Arc<Budget>, killer: Killer, turns: Arc<Turns>) -> Evaluation {
-        Evaluation { budget, killer, turns, given: Mutex::new(Instant::now()) }
+        Evaluation { budget, killer, turns, given: Mutex::new(Instant::now()), without: AtomicBool::new(false) }
     }
 
     /// Whatever else this worker thread has to do goes on on another one, and this one keeps the call.
@@ -282,6 +284,20 @@ impl Evaluation {
                 turns::next(&self.turns, &self.budget.work.turns, &self.killer)
             })?;
         }
+        self.rested();
+        Ok(())
+    }
+
+    /// The same of a call that isn't worth an error: with too many waiting, a statement that can't begin again goes on without a turn,
+    /// until there is room or a call that is.
+    fn give_way_if_there_is_room(&self) -> Result<()> {
+        let turn = self.give_way();
+        let without = matches!(&turn, Err(e) if e.code == 1041) && !self.killer.place().can_begin_again();
+        self.without.store(without, Relaxed);
+        if !without {
+            return turn;
+        }
+        turns::hand_on();
         self.rested();
         Ok(())
     }
@@ -303,14 +319,21 @@ impl Host for Evaluation {
     fn tick(&self) -> Result<()> {
         self.killer.check()?;
         let held = self.given.lock().unwrap().elapsed();
-        if held < turns::HOLD { Ok(()) } else { self.give_way() }
+        if held < turns::HOLD {
+            Ok(())
+        } else if self.without.load(Relaxed) {
+            self.give_way_if_there_is_room()
+        } else {
+            self.give_way()
+        }
     }
 
     fn aside_if_there_is_room(&self) -> Result<()> {
-        turns::or_without(self.give_way(), &self.killer)
+        self.give_way_if_there_is_room()
     }
 
     fn aside(&self) -> Result<()> {
+        self.without.store(false, Relaxed);
         self.give_way()
     }
 

@@ -94,17 +94,6 @@ pub fn next(database: &Turns, node: &Turns, killer: &Killer) -> Result<()> {
     })
 }
 
-/// Of a call that isn't worth an error: with too many waiting, a statement that can't begin again goes on without a turn.
-pub fn or_without(turn: Result<()>, killer: &Killer) -> Result<()> {
-    match turn {
-        Err(e) if e.code == 1041 && !killer.place().can_begin_again() => {
-            hand_on();
-            Ok(())
-        }
-        turn => turn,
-    }
-}
-
 /// What comes now is one long piece without anywhere to ask (a long text and what is made of it): whatever else this
 /// worker has to do goes on on another thread, until the statement next waits.
 pub fn hand_on() {
@@ -164,16 +153,37 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(a.waiting.load(Relaxed), WAITING * MORE);
-        // A short one goes on all the same.
-        let short = Killer::default();
-        short.computes(cores.runs(&who));
-        assert!(!short.place().can_begin_again());
-        assert_eq!(next(&a, &node, &short).unwrap_err().code, 1041);
-        or_without(next(&a, &node, &short), &short).unwrap();
         killers.iter().for_each(Killer::kill_query);
         let mut ended: Vec<u16> = calls.into_iter().map(|c| c.join().unwrap()).collect();
         ended.sort_unstable();
         assert_eq!((ended.iter().filter(|c| **c == 1041).count(), ended.last()), (3, Some(&1317)), "{ended:?}");
         assert_eq!((a.waiting.load(Relaxed), node.waiting.load(Relaxed)), (0, 0));
+    }
+
+    /// With no room for one more, a call of some milliseconds goes on without a turn, and so do its checks. A long one ends its statement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_short_call_is_no_error_when_too_many_wait() {
+        use crate::exec::work::{Budget, Evaluation, Work, WorkOptions};
+        use mysql_types::Host;
+        let dir = tempfile::tempdir().unwrap();
+        let work = Work::new(WorkOptions::new(dir.path())).unwrap();
+        let (cores, who) = (budget::cores::Cores::new(1), budget::Who::new("a", "a"));
+        let first = Killer::default();
+        first.computes(cores.runs(&who));
+        next(&Turns::default(), &Turns::default(), &first).unwrap();
+        let (turns, killer) = (Arc::new(Turns::default()), Killer::default());
+        turns.waiting.store(WAITING * MORE, Relaxed);
+        killer.computes(cores.runs(&who));
+        assert!(!killer.place().can_begin_again());
+        let call = Evaluation::new(Budget::new(work, None), killer, turns);
+        let later = || std::thread::sleep(HOLD + Duration::from_millis(5));
+        for _ in 0..2 {
+            call.aside_if_there_is_room().unwrap();
+            later();
+            call.tick().unwrap();
+        }
+        assert_eq!(call.aside().unwrap_err().code, 1041);
+        later();
+        assert_eq!(call.tick().unwrap_err().code, 1041);
     }
 }
