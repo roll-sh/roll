@@ -681,6 +681,7 @@ pub fn lock(perms: &Perms, ctx: &ExecCtx) -> Result<bool> {
         }
     }
     lock_over(&planned, perms, ctx, perms.locks.len())?;
+    ctx.txn.borrow_mut().hears();
     if perms.current(ctx) {
         return Ok(true);
     }

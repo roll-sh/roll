@@ -379,6 +379,10 @@ pub struct Portal {
     settings: Option<Arc<settings::Settings>>,
     /// The catalog its plan was bound over: whether what the plan uses has changed since (`plandeps::runs_as_bound`).
     catalog: Option<Arc<crate::catalog::Catalog>>,
+    /// That one's version, for the parts it is run in after the first (`SessionState::bodies_anew`).
+    over: Option<u64>,
+    /// `SessionState::knew` of those.
+    knew: Option<Arc<crate::catalog::Catalog>>,
     /// A SELECT not run yet, READ COMMITTED: the snapshot it reads by, its Bind's (`TxnState::bind_snapshot`).
     snapshot: Option<(u64, u64)>,
     /// A SELECT, whether it has run or not (`SessionState::portal_reads`).
@@ -3025,7 +3029,7 @@ impl Session {
                     if bind_took.is_some() && read_otherwise || moved && !stays && (own || bq.plan.writes()) {
                         return Ok(None);
                     }
-                    ctx.sess.bodies_anew.set(moved);
+                    ctx.sess.bodies_anew.set(bound_over.as_ref().filter(|_| moved).map(|c| c.version));
                     ctx.sess.anew_writes.set(moved && bq.plan.writes());
                     // (Over this catalog now: its own, for the plan may be a prepared statement's too, which looks its names up again.)
                     kept_over = stays.then(|| {
@@ -3138,7 +3142,7 @@ impl Session {
                 }
                 Ok(Some(ctx.processed.get()))
             });
-            self.state.bodies_anew.set(false);
+            self.state.bodies_anew.set(None);
             if let Ok(None) = r {
                 // (Nothing ran: bound again over the catalog the locks found, then locked as
                 // that binding needs, as the loop above does.)
@@ -4019,6 +4023,8 @@ impl Session {
                 lazy: None,
                 planned,
                 settings: None,
+                over: catalog.as_ref().map(|c| c.version),
+                knew: None,
                 catalog,
                 snapshot,
                 reads,
@@ -4138,6 +4144,9 @@ impl Session {
         }
         self.fetch_limit = 0;
         pt.lazy = self.suspended.take();
+        if let (Some(_), Some(over), Some(t)) = (&pt.lazy, pt.over, &self.txn) {
+            pt.knew = t.borrow().heard_since(over).cloned();
+        }
         let out = match out {
             Ok(o) => o,
             Err(e) => {
@@ -4297,6 +4306,8 @@ impl Session {
         let mut sink = self.row_sink.take();
         let cols = pt.cols.clone().unwrap_or_default();
         let mut sent = None;
+        self.state.bodies_anew.set(pt.over);
+        *self.state.knew.borrow_mut() = Some(pt.knew.clone());
         let r = self.with_ctx(&pt.params.clone(), |ctx| match sink.as_deref_mut() {
             Some(k) => {
                 let mut feed = sink::Feed::new(k, &cols);
@@ -4308,6 +4319,8 @@ impl Session {
             }
             None => lazy.next_rows(ctx, max_rows, &mut rows),
         });
+        self.state.bodies_anew.set(None);
+        *self.state.knew.borrow_mut() = None;
         self.row_sink = sink;
         self.sent = sent;
         // (The rows made before an error went out before it.)

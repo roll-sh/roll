@@ -524,10 +524,13 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     vec![Vec::new()]
                 }
             } else {
-                // (A PL/pgSQL function is compiled at the call. 18.6 has heard by then that another session replaced it where the
-                // statement writes, or the function's SET clauses had it looked up; else it runs the one it knew.)
-                let heard = || ctx.sess.anew_writes.get() || !func.config.is_empty();
-                let now = (func.language == "plpgsql" && ctx.sess.bodies_anew.get() && heard()).then(|| ctx.with_catalog(|cat| cat.functions.get(&func.oid).cloned())).flatten();
+                // (18.6 compiles a PL/pgSQL function at the call, and has looked it up by then where the statement writes, or the
+                // function has SET clauses or runs as its owner.)
+                let looks = || ctx.sess.knew.borrow().is_none() && (ctx.sess.anew_writes.get() || !func.config.is_empty() || func.security_definer);
+                let now = match func.language == "plpgsql" && ctx.sess.bodies_anew.get().is_some() && looks() {
+                    true => ctx.with_catalog(|cat| cat.functions.get(&func.oid).cloned()),
+                    false => ctx.heard_function(func)?,
+                };
                 crate::plpgsql::call_function_coll(ctx, now.as_ref().unwrap_or(func), vals, coll.as_deref())?
             };
             // (An empty row: a NULL result.)
@@ -618,7 +621,9 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     let planned = match custom {
                         // (`SessionState::bodies_anew`: the function as it was, what its body names as that is now.)
                         // (Not of one that 18.6 has folded into the plan.)
-                        Some(c) if ctx.sess.bodies_anew.get() && !(c.func.volatility == 'i' && !c.func.returns_set && c.arg_types.is_empty()) && perms.as_ref().is_none_or(|p| !p.over_this(ctx)) => {
+                        Some(c) if ctx.sess.bodies_anew.get().is_some() && !(c.func.volatility == 'i' && !c.func.returns_set && c.arg_types.is_empty()) && perms.as_ref().is_none_or(|p| !p.over_this(ctx)) => {
+                            let heard = ctx.heard_function(&c.func)?.map(|func| crate::sql::plan::SqlFnCustom { func, ..(**c).clone() });
+                            let c = heard.as_ref().unwrap_or(c);
                             if ctx.names_stale() { again(&ctx.resynced(), c).map(Some) } else { again(ctx, c).map(Some) }
                         }
                         Some(c) => crate::plpgsql::sql_fn_context_plan(ctx, c, input, folds.as_deref()).map(|made| made.map(|(plan, own)| (plan, Arc::new(own)))),
