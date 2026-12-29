@@ -51174,3 +51174,8 @@ order. Now a grouping's sort, a merge's and `same_orders` ask one lookup (paths/
 
 `SELECT x.c FROM f('x' COLLATE "C") x(c) ORDER BY x.c`, f in PL/pgSQL (or a SQL function that isn't inlined), sorted and compared under the database's collation, `=` under a nondeterministic one by bytes. `WITH ORDINALITY`, `ROWS FROM` and a built-in had
 the call's already; `bind_user_range_function` takes it now too. Golden a371_function_collation. **Left**: a set-returning SQL function that is inlined compares under its body's column's collation, 18.6 under the call's (and sorts by the body's).
+
+### A filter's conditions in 18.6's order, casts counted (a371-80)
+
+`k::numeric(5,1) = 1.1 AND k::int = 1.1` raised an overflow 18.6 doesn't reach: the filter's order (`optimize::qual_cost`) counted any cast as one function. `costs::cast_calls` is the rule for both now: a length coercion is one more, a
+conversion through text two, a cast to a length of a string's own type one. Golden a371_filter_order.
