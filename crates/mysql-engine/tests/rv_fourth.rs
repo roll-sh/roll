@@ -224,6 +224,40 @@ async fn a1_nobody_is_refused_for_the_others() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A sort leaves a table's texts in the blocks they were read from: it takes a little longer than reading them does. (It copied each
+/// one once, and took half as long again; under many connections twice as long.) By how much is asked of the same machine, a moment
+/// before and after; the best of a few rounds counts, as others are at work beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a2_a_sort_copies_no_table() {
+    let n = Node::start().await;
+    let mut c = n.connect(Some("test")).await.0;
+    all(&mut c, "SET cte_max_recursion_depth = 100000; CREATE TABLE short (id INT PRIMARY KEY, b TEXT, n INT);
+        INSERT INTO short WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 12000) SELECT n, REPEAT(CHAR(97 + n % 26), 2000), n FROM q").await;
+    // (Each row is before all that came, so none is dropped before it is taken in.)
+    for (table, most) in [("short", 1.25), ("b", 1.95)] {
+        let (sort, reads) = (format!("SELECT id, b FROM {table} ORDER BY n DESC LIMIT 200"), format!("SELECT MAX(LENGTH(b)), COUNT(*) FROM {table}"));
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let mut took = [Vec::new(), Vec::new()];
+            for _ in 0..30 {
+                for (q, took) in [&sort, &reads].into_iter().zip(&mut took) {
+                    let began = Instant::now();
+                    assert!(!failed(&c.run(q).await), "{q}");
+                    took.push(began.elapsed());
+                }
+            }
+            // A quarter of them were faster than this.
+            let [sorts, reads] = took.map(|mut t| { t.sort_unstable(); t[t.len() / 4].as_secs_f64() });
+            seen.push(sorts / reads);
+            if sorts / reads < most {
+                break;
+            }
+        }
+        println!("a sort of {table} takes {seen:.2?} times what reading it does");
+        assert!(seen.last().is_some_and(|s| *s < most), "a sort of {table} takes {seen:.2?} times what reading it does, and {most} at most");
+    }
+}
+
 /// Thirty at once take about as long as one after the other, also when the memory is full: a sort that wants 200 rows
 /// writes no more to disk than it reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
