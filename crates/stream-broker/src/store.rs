@@ -842,6 +842,10 @@ impl Store {
     pub fn insert_aborted(&self, stream: &str, topic: &Uuid, partition: i32, a: &AbortedTxn) -> anyhow::Result<()> {
         let id = topic.to_string();
         self.fenced(stream, |c| {
+            let there = "SELECT 1 FROM aborted_txns WHERE topic_id = ?1 AND partition = ?2 AND last = ?3 AND producer_id = ?4";
+            if c.query_row(there, params![id, partition, a.last_offset, a.producer_id], |_| Ok(())).optional()?.is_some() {
+                return Ok(());
+            }
             c.execute("INSERT INTO aborted_txns (topic_id, partition, producer_id, first, last) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, partition, a.producer_id, a.first_offset, a.last_offset])
                 .map(drop)
         })

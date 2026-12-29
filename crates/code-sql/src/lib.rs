@@ -39,7 +39,7 @@ mod sqlite;
 pub mod translate;
 mod value;
 
-pub use pg::{ConnectionLimit, in_recovery, limit_connections, pg_config, read_only_server};
+pub use pg::{ConnectionLimit, blocking, in_recovery, limit_connections, lock, pg_config, read_only_server};
 pub use sqlite::uncounted_allocations;
 pub use value::{FromValue, Params, ToValue, Value, ValueRef};
 
@@ -126,6 +126,11 @@ impl Error {
             e => Error::Other(e.to_string()),
         }
     }
+}
+
+/// Whether `e` says that no connection could be had: nothing ran, and it's to be tried again.
+pub fn unavailable(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<Error>().is_some_and(|e| matches!(e, Error::PoolTimeout(_))))
 }
 
 /// `query_row(…).optional()`: no row is `None`, not an error.

@@ -178,6 +178,24 @@ struct PoolState {
     generation: u64,
 }
 
+/// Do what may take seconds, as a statement can: the Tokio worker is handed on meanwhile, so that unrelated work (in particular
+/// /healthz and the supervisor's readiness signals) is still polled.
+pub fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
+/// A lock that somebody may hold while they ask the database: who waits for it waits as long, and as [`blocking`] does.
+pub fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match m.try_lock() {
+        Err(std::sync::TryLockError::WouldBlock) => blocking(|| m.lock()).unwrap(),
+        g => g.unwrap(),
+    }
+}
+
 impl Pool {
     pub(crate) fn connect(url: &str, schema: &str, opts: PgOptions, membership: bool, read_only: bool) -> Result<Pool> {
         let (mut config, tls) = pg_config(url, opts.ca.as_deref())?;

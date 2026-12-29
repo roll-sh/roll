@@ -36,6 +36,15 @@ pub struct InitResult {
     pub epoch: i16,
 }
 
+/// What a client hears when a transaction can't be stored: to find its coordinator and try again.
+fn unsaved(e: &anyhow::Error) -> ResponseError {
+    if is_fenced(e) {
+        return ResponseError::NotCoordinator;
+    }
+    warn!(error = %e, "storing a transaction");
+    ResponseError::CoordinatorNotAvailable
+}
+
 impl Txns {
     fn entry(&self, stream: &str, txn_id: &str) -> Option<Entry> {
         self.map.lock().unwrap().get(&(stream.to_string(), txn_id.to_string())).cloned()
@@ -119,7 +128,7 @@ impl Txns {
             }
             return match b.next_producer_id() {
                 Ok(id) => InitResult { error: 0, producer_id: id, epoch: 0 },
-                Err(_) => err(ResponseError::UnknownServerError),
+                Err(e) => err(unsaved(&e)),
             };
         };
         if timeout_ms <= 0 || timeout_ms > b.config.txn.max_timeout_ms {
@@ -127,11 +136,15 @@ impl Txns {
         }
         let key = (stream.to_string(), txn_id.to_string());
         let entry = {
-            let mut m = self.map.lock().unwrap();
-            match m.get(&key) {
-                Some(e) => e.clone(),
+            let known = self.map.lock().unwrap().get(&key).cloned();
+            match known {
+                Some(e) => e,
                 None => {
-                    let Ok(id) = b.next_producer_id() else { return err(ResponseError::UnknownServerError) };
+                    // (Nobody waits for the others' transactions meanwhile.)
+                    let id = match b.next_producer_id() {
+                        Ok(id) => id,
+                        Err(e) => return err(unsaved(&e)),
+                    };
                     let row = TxnRow {
                         stream_id: stream.into(),
                         txn_id: txn_id.into(),
@@ -145,9 +158,7 @@ impl Txns {
                         updated_at: now_ms(),
                         offsets_missing: false,
                     };
-                    let e = Arc::new(tokio::sync::Mutex::new(row));
-                    m.insert(key, e.clone());
-                    e
+                    self.map.lock().unwrap().entry(key).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(row))).clone()
                 }
             }
         };
@@ -187,8 +198,8 @@ impl Txns {
         t.timeout_ms = timeout_ms;
         t.partitions.clear();
         t.groups.clear();
-        if self.persist(b, &t).is_err() {
-            return err(ResponseError::UnknownServerError);
+        if let Err(e) = self.persist(b, &t) {
+            return err(unsaved(&e));
         }
         InitResult { error: 0, producer_id: t.producer_id, epoch: t.epoch }
     }
@@ -208,6 +219,13 @@ impl Txns {
 
     fn persist(&self, b: &Broker, t: &TxnRow) -> anyhow::Result<()> {
         b.store.save_txn(t)
+    }
+
+    /// Store it as `next`, and only then is it so.
+    fn become_(&self, b: &Broker, t: &mut TxnRow, next: TxnRow) -> Result<(), ResponseError> {
+        self.persist(b, &next).map_err(|e| unsaved(&e))?;
+        *t = next;
+        Ok(())
     }
 
     async fn locked(&self, stream: &str, txn_id: &str, pid: i64, epoch: i16) -> Result<tokio::sync::OwnedMutexGuard<TxnRow>, ResponseError> {
@@ -232,14 +250,15 @@ impl Txns {
             return Err(ResponseError::ConcurrentTransactions);
         }
         let mut changed = t.state != ONGOING;
+        let mut next = t.clone();
         if t.state != ONGOING {
-            t.state = ONGOING.into();
-            t.started_at = now_ms();
-            t.partitions.clear();
-            t.groups.clear();
+            next.state = ONGOING.into();
+            next.started_at = now_ms();
+            next.partitions.clear();
+            next.groups.clear();
         }
         for (topic, p) in partitions {
-            let ps = t.partitions.entry(topic.clone()).or_default();
+            let ps = next.partitions.entry(topic.clone()).or_default();
             if !ps.contains(p) {
                 ps.push(*p);
                 ps.sort();
@@ -247,8 +266,8 @@ impl Txns {
             }
         }
         if changed {
-            t.updated_at = now_ms();
-            self.persist(b, &t).map_err(|_| ResponseError::UnknownServerError)?;
+            next.updated_at = now_ms();
+            self.become_(b, &mut t, next)?;
         }
         Ok(())
     }
@@ -272,17 +291,18 @@ impl Txns {
         if t.state == PREPARE_COMMIT || t.state == PREPARE_ABORT {
             return Err(ResponseError::ConcurrentTransactions);
         }
+        let mut next = t.clone();
         if t.state != ONGOING {
-            t.state = ONGOING.into();
-            t.started_at = now_ms();
-            t.partitions.clear();
-            t.groups.clear();
+            next.state = ONGOING.into();
+            next.started_at = now_ms();
+            next.partitions.clear();
+            next.groups.clear();
         }
-        if !t.groups.iter().any(|g| g == group) {
-            t.groups.push(group.into());
+        if !next.groups.iter().any(|g| g == group) {
+            next.groups.push(group.into());
         }
-        t.updated_at = now_ms();
-        self.persist(b, &t).map_err(|_| ResponseError::UnknownServerError)
+        next.updated_at = now_ms();
+        self.become_(b, &mut t, next)
     }
 
     /// TxnOffsetCommit is only valid for a group added to the producer's open transaction.
@@ -305,12 +325,7 @@ impl Txns {
         match b.store.stage_offsets(&t, group, rows) {
             Ok(true) => Ok(()),
             Ok(false) => Err(ResponseError::InvalidCommitOffsetSize),
-            Err(e) if is_fenced(&e) => Err(ResponseError::NotCoordinator),
-            Err(e) => {
-                warn!(error = %e, "keeping a transaction's offsets");
-                // Clients try again after this one.
-                Err(ResponseError::CoordinatorNotAvailable)
-            }
+            Err(e) => Err(unsaved(&e)),
         }
     }
 
@@ -325,15 +340,14 @@ impl Txns {
         }
         t.state = if commit { PREPARE_COMMIT } else { PREPARE_ABORT }.into();
         t.updated_at = now_ms();
-        self.persist(b, &t).map_err(|_| ResponseError::UnknownServerError)?;
-        self.complete(b, &mut t, commit).await.map_err(|e| {
-            warn!(error = %e, "writing transaction markers");
-            ResponseError::UnknownServerError
-        })
+        // (Ending it again goes on from here.)
+        self.persist(b, &t).map_err(|e| unsaved(&e))?;
+        self.complete(b, &mut t, commit).await.map_err(|e| unsaved(&e))
     }
 
     /// Phase two: markers on every partition, then the group offsets and `Complete*` in one
-    /// write. If that fails nothing of it happened, and ending the transaction again does it.
+    /// write. If that fails, or a marker can't be kept, it stays as it is, and ending it again does it: by its client, by
+    /// [`Txns::expire`], or by the stream's next owner. (A second marker ends nothing: the first did.)
     async fn complete(&self, b: &Broker, t: &mut TxnRow, commit: bool) -> anyhow::Result<()> {
         let stream = b.stream(&t.stream_id).ok_or_else(|| anyhow::anyhow!("stream is gone"))?;
         let mut waits = Vec::new();
@@ -347,7 +361,9 @@ impl Txns {
                 let (offset, aborted) = log
                     .append_marker(t.producer_id, t.epoch, commit, 0, now_ms())
                     .map_err(|e| anyhow::anyhow!("marker on {topic_name}-{i}: {e}"))?;
-                if let Some(a) = aborted {
+                // (An earlier try may have ended it, or the stream's owner before: that has the same range.)
+                let ended = || log.aborted().into_iter().filter(|a| a.producer_id == t.producer_id).max_by_key(|a| a.last_offset);
+                if !commit && let Some(a) = aborted.or_else(ended) {
                     b.store.insert_aborted(&stream.id, &topic.id, i, &a)?;
                 }
                 drop(_marking);
@@ -356,9 +372,14 @@ impl Txns {
             }
         }
         if b.acks_wait() {
-            for (mut rx, target) in waits {
-                let _ = tokio::time::timeout(Duration::from_secs(30), rx.wait_for(|hw| *hw >= target)).await;
-            }
+            // It's complete once they are kept.
+            let kept = async {
+                for (rx, target) in &mut waits {
+                    rx.wait_for(|hw| *hw >= *target).await?;
+                }
+                anyhow::Ok(())
+            };
+            tokio::time::timeout(b.config.txn.markers_timeout, kept).await.map_err(|_| anyhow::anyhow!("its markers aren't durable yet"))??;
         }
         let mut done = t.clone();
         done.state = if commit { COMPLETE_COMMIT } else { COMPLETE_ABORT }.into();
@@ -387,6 +408,14 @@ impl Txns {
                 let _ = self.persist(b, &t);
                 if let Err(err) = self.complete(b, &mut t, false).await {
                     warn!(error = %err, "aborting timed out transaction");
+                }
+            } else if (t.state == PREPARE_COMMIT || t.state == PREPARE_ABORT) && now - t.updated_at > b.config.txn.finish_after_ms {
+                // Its client may never ask again.
+                let commit = t.state == PREPARE_COMMIT;
+                info!(stream = %t.stream_id, txn = %t.txn_id, commit, "finishing a transaction that was left halfway");
+                if let Err(err) = self.complete(b, &mut t, commit).await {
+                    warn!(error = %err, "finishing a transaction");
+                    t.updated_at = now_ms();
                 }
             } else if (t.state == EMPTY || t.state == COMPLETE_COMMIT || t.state == COMPLETE_ABORT)
                 && now - t.updated_at > b.config.txn.id_expiration_ms

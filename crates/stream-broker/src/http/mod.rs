@@ -528,7 +528,7 @@ async fn get_stream(State(api): S, Path(key): Path<String>) -> ApiResult<Json<Va
     let s = stream_of(&api, &key)?;
     let mut v = stream_view(&api, &s);
     v["topic_list"] = Value::Array(s.topics().iter().map(|t| topic_summary(t)).collect());
-    v["keys"] = Value::Array(api.b.store.credentials(&s.id).map_err(KafkaError::internal)?.iter().map(key_view).collect());
+    v["keys"] = Value::Array(api.b.store.credentials(&s.id).map_err(KafkaError::stored)?.iter().map(key_view).collect());
     lineage(&api, &s, &mut v)?;
     Ok(Json(v))
 }
@@ -537,11 +537,11 @@ async fn get_stream(State(api): S, Path(key): Path<String>) -> ApiResult<Json<Va
 /// split into its own and what it shares with a parent or branches (`storage`).
 fn lineage(api: &Api, s: &Stream, v: &mut Value) -> ApiResult<()> {
     let b = &api.b.store;
-    v["branch_of"] = match b.branch_of(&s.id).map_err(KafkaError::internal)? {
+    v["branch_of"] = match b.branch_of(&s.id).map_err(KafkaError::stored)? {
         Some((parent, at)) => json!({ "stream": parent, "created_at": at }),
         None => Value::Null,
     };
-    v["storage"] = json!(b.remote_bytes_of(&s.id).map_err(KafkaError::internal)?);
+    v["storage"] = json!(b.remote_bytes_of(&s.id).map_err(KafkaError::stored)?);
     Ok(())
 }
 
@@ -590,7 +590,7 @@ async fn delete_stream(State(api): S, Path(key): Path<String>) -> ApiResult<Stat
 
 async fn list_keys(State(api): S, Path(key): Path<String>) -> ApiResult<Json<Value>> {
     let s = stream_of(&api, &key)?;
-    let keys = api.b.store.credentials(&s.id).map_err(KafkaError::internal)?;
+    let keys = api.b.store.credentials(&s.id).map_err(KafkaError::stored)?;
     Ok(Json(Value::Array(keys.iter().map(key_view).collect())))
 }
 
@@ -699,7 +699,7 @@ async fn delete_topic(State(api): S, Path((key, name)): Path<(String, String)>) 
 
 /// Per-partition committed offsets and lag of a group.
 fn group_lag(b: &Broker, s: &Stream, group: &str) -> ApiResult<(Vec<Value>, i64)> {
-    let rows = b.store.offsets(&s.id, group).map_err(KafkaError::internal)?;
+    let rows = b.store.offsets(&s.id, group).map_err(KafkaError::stored)?;
     let mut total = 0;
     let mut out = vec![];
     for r in rows {
@@ -807,7 +807,7 @@ async fn reset_group(State(api): S, Path((key, group)): Path<(String, String)>, 
         };
         rows.push(crate::store::OffsetRow { topic: t.name.clone(), partition: p.index, offset, leader_epoch: -1, metadata: None, committed_at: now() });
     }
-    api.b.store.commit_offsets(&s.id, &group, &rows).map_err(KafkaError::internal)?;
+    api.b.store.commit_offsets(&s.id, &group, &rows).map_err(KafkaError::stored)?;
     api.leases.drop_group(&s.id, &group);
     let (offsets, lag) = group_lag(&api.b, &s, &group)?;
     Ok(Json(json!({ "group_id": group, "offsets": offsets, "lag": lag })))
@@ -825,9 +825,9 @@ async fn usage(State(api): S, Path(key): Path<String>, Query(q): Query<UsageQuer
     api.b.flush_usage();
     let hours = q.hours.unwrap_or(24 * 7).clamp(1, 24 * 90);
     let since = now() - hours * 3600;
-    let rows = api.b.store.usage_since(&s.id, since).map_err(KafkaError::internal)?;
-    let storage = api.b.store.storage_since(&s.id, since).map_err(KafkaError::internal)?;
-    let remote = api.b.store.remote_bytes_of(&s.id).map_err(KafkaError::internal)?;
+    let rows = api.b.store.usage_since(&s.id, since).map_err(KafkaError::stored)?;
+    let storage = api.b.store.storage_since(&s.id, since).map_err(KafkaError::stored)?;
+    let remote = api.b.store.remote_bytes_of(&s.id).map_err(KafkaError::stored)?;
     Ok(Json(json!({
         "stream": s.id,
         "hours": hours,

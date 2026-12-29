@@ -199,12 +199,12 @@ impl Partition {
 
     /// The log, if it's open.
     pub fn loaded(&self) -> Option<Arc<Log>> {
-        self.log.lock().unwrap().clone()
+        code_sql::lock(&self.log).clone()
     }
 
     /// Close the log without anything else (its stream moved away).
     pub(crate) fn close(&self) {
-        self.log.lock().unwrap().take();
+        code_sql::lock(&self.log).take();
         self.remote_data.store(false, Ordering::Relaxed);
         self.next_clean_ms.store(0, Ordering::Relaxed);
     }
@@ -252,7 +252,7 @@ pub fn validate_topic_name(name: &str) -> std::result::Result<(), String> {
 pub(crate) fn stream_exists(e: anyhow::Error, name: &str) -> KafkaError {
     match crate::store::is_duplicate(&e) {
         true => KafkaError::new(ResponseError::DuplicateResource, format!("stream {name} already exists")),
-        false => KafkaError::internal(e),
+        false => KafkaError::stored(e),
     }
 }
 
@@ -450,7 +450,8 @@ impl Broker {
     /// The fleet: a stream another node created, from the catalog.
     fn stream_from_catalog(&self, key: &str) -> Option<Arc<Stream>> {
         let row = self.store.stream(key).ok().flatten()?;
-        let topics = self.store.topics_of(&row.id).unwrap_or_default();
+        // (It's kept with its topics, or not at all.)
+        let topics = self.store.topics_of(&row.id).ok()?;
         let s = Arc::new(self.stream_from(row));
         *s.topics.write().unwrap() = self.topic_map(topics);
         Some(self.streams.write().unwrap().entry(s.id.clone()).or_insert(s).clone())
@@ -529,7 +530,7 @@ impl Broker {
         let row = StreamRow { id: new_id("st"), name: name.into(), region: "local".into(), created_at: now(), settings };
         self.store.insert_stream(&row).map_err(|e| stream_exists(e, name))?;
         let (cred, secret) = auth::new_credential(&row.id, "default");
-        self.store.insert_credential(&cred).map_err(KafkaError::internal)?;
+        self.store.insert_credential(&cred).map_err(KafkaError::stored)?;
         let stream = Arc::new(self.stream_from(row));
         self.streams.write().unwrap().insert(stream.id.clone(), stream.clone());
         info!(stream = %stream.id, name, "stream created");
@@ -563,7 +564,7 @@ impl Broker {
         if s.default_partitions < 1 || s.max_partitions < 1 {
             return Err(KafkaError::invalid_request("partition counts must be positive"));
         }
-        self.store.update_settings(&stream.id, &s).map_err(KafkaError::internal)?;
+        self.store.update_settings(&stream.id, &s).map_err(KafkaError::stored)?;
         row.settings = s.clone();
         Ok(s)
     }
@@ -573,7 +574,7 @@ impl Broker {
         for t in stream.topics() {
             self.delete_topic(&stream, &t).await?;
         }
-        let free = self.store.delete_stream(&stream.id).map_err(KafkaError::internal)?;
+        let free = self.store.delete_stream(&stream.id).map_err(KafkaError::stored)?;
         self.groups.drop_stream(&stream.id);
         self.txns.drop_stream(&stream.id);
         self.streams.write().unwrap().remove(&stream.id);
@@ -589,13 +590,13 @@ impl Broker {
 
     pub fn create_key(&self, stream: &Stream, label: &str) -> Result<(Credential, String)> {
         let (cred, secret) = auth::new_credential(&stream.id, label);
-        self.store.insert_credential(&cred).map_err(KafkaError::internal)?;
+        self.store.insert_credential(&cred).map_err(KafkaError::stored)?;
         Ok((cred, secret))
     }
 
     /// Deletes a stream's API key and ends what's open with it. Whether there was one.
     pub fn delete_key(&self, stream: &Stream, username: &str) -> Result<bool> {
-        let was = self.store.delete_credential(&stream.id, username).map_err(KafkaError::internal)?;
+        let was = self.store.delete_credential(&stream.id, username).map_err(KafkaError::stored)?;
         if was {
             self.open.key_deleted(&stream.id, username);
         }
@@ -667,7 +668,7 @@ impl Broker {
             return Ok(None);
         }
         let row = TopicRow { id: new_uuid(), stream_id: stream.id.clone(), name: name.into(), partitions, configs, created_at: now() };
-        self.store.insert_topic(&row).map_err(KafkaError::internal)?;
+        self.store.insert_topic(&row).map_err(KafkaError::stored)?;
         let topic = self.topic_from(row);
         let mut m = stream.topics.write().unwrap();
         m.by_id.insert(topic.id, topic.clone());
@@ -691,7 +692,7 @@ impl Broker {
         if topic.deleted.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let free = self.store.delete_topic(&stream.id, &topic.id, &topic.name).map_err(KafkaError::internal)?;
+        let free = self.store.delete_topic(&stream.id, &topic.id, &topic.name).map_err(KafkaError::stored)?;
         if topic.deleted.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
@@ -701,7 +702,7 @@ impl Broker {
             m.by_id.remove(&topic.id);
         }
         for p in topic.partitions() {
-            p.log.lock().unwrap().take();
+            code_sql::lock(&p.log).take();
         }
         let dir = self.config.topic_dir(&topic.id);
         let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
@@ -758,7 +759,7 @@ impl Broker {
         if validate_only {
             return Ok(());
         }
-        self.store.set_partitions(&stream.id, &topic.id, count).map_err(KafkaError::internal)?;
+        self.store.set_partitions(&stream.id, &topic.id, count).map_err(KafkaError::stored)?;
         let mut parts = topic.partitions.write().unwrap();
         for i in current..count {
             parts.push(Partition::new(topic, i));
@@ -772,7 +773,7 @@ impl Broker {
         if validate_only {
             return Ok(());
         }
-        self.store.set_configs(&topic.stream_id, &topic.id, &configs).map_err(KafkaError::internal)?;
+        self.store.set_configs(&topic.stream_id, &topic.id, &configs).map_err(KafkaError::stored)?;
         let effective = topic_config::effective(&configs, &self.config.topics);
         let log_config = self.log_config(&effective);
         *topic.configs.write().unwrap() = configs;
@@ -823,7 +824,7 @@ impl Broker {
     }
 
     fn open(&self, topic: &Topic, p: &Partition) -> Result<Arc<Log>> {
-        let mut slot = p.log.lock().unwrap();
+        let mut slot = code_sql::lock(&p.log);
         if let Some(log) = &*slot {
             return Ok(log.clone());
         }
@@ -893,7 +894,7 @@ impl Broker {
 
     /// Allocate a producer id (in blocks, so the catalog is touched rarely).
     pub fn next_producer_id(&self) -> anyhow::Result<i64> {
-        let mut g = self.producer_ids.lock().unwrap();
+        let mut g = code_sql::lock(&self.producer_ids);
         if g.0 >= g.1 {
             let start = self.store.allocate_producer_ids(1000)?;
             *g = (start, start + 1000);
@@ -1015,7 +1016,15 @@ impl Broker {
         let jobs = jobs.into_iter().filter(|(_, _, p, _)| !p.uploading.load(Ordering::Acquire));
         let (min, age) = if force { (1, 0) } else { (cfg.min_bytes, cfg.max_age_ms) };
         let futs = jobs.map(|(s, t, p, log)| async move {
+            /// Until it's through, or dropped on the way.
+            struct Uploading<'a>(&'a AtomicBool);
+            impl Drop for Uploading<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
             p.uploading.store(true, Ordering::Release);
+            let _uploading = Uploading(&p.uploading);
             let mut n = 0;
             while let Some(plan) = log.upload_plan(min, cfg.max_bytes, age, now_ms()) {
                 match self.upload(&s, &t, &p, &log, &plan).await {
@@ -1026,7 +1035,6 @@ impl Broker {
                     }
                 }
             }
-            p.uploading.store(false, Ordering::Release);
             n
         });
         futures::stream::iter(futs).buffer_unordered(at_once.max(1)).collect::<Vec<_>>().await.into_iter().sum()
@@ -1043,6 +1051,7 @@ impl Broker {
         if t.deleted.load(Ordering::SeqCst) {
             return Ok(());
         }
+        // (Nothing waits from here to `uploaded`: an upload may be dropped wherever one does, and is planned again.)
         self.store.insert_chunk(&s.id, &t.id, p.index, &chunk, now())?;
         log.uploaded(plan, chunk, now_ms());
         Ok(())
@@ -1136,7 +1145,7 @@ impl Broker {
     /// Close an idle partition once it's durable and fully uploaded. It's marked clean so the
     /// next open skips validation, and remembers when cleanup next has anything to do.
     fn unload(&self, t: &Topic, p: &Partition) {
-        let mut slot = p.log.lock().unwrap();
+        let mut slot = code_sql::lock(&p.log);
         if let Some(log) = &*slot
             && Arc::strong_count(log) == 1
             && !log.needs_flush()
