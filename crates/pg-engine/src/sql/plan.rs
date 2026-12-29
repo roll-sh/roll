@@ -248,6 +248,27 @@ pub struct ScanPlan {
     pub probed: ProbedEnds,
     /// What was found of it, under row security (`vet`).
     pub vetted: Vetted,
+    /// Whether it was asked if its table is under row security (`optimize::police`).
+    pub policed: Policed,
+}
+
+/// `ScanPlan::policed`: what came of asking for a table's policies, beside the list of what they ask (`ScanPlan::secured`),
+/// which could be lost and a table without policies has none of either. Not part of its Debug text.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Policed {
+    /// Nobody asked yet: no scan runs so.
+    #[default]
+    Unasked,
+    /// None hold whoever reads it, or what they ask is always true.
+    Free,
+    /// There are some: the scan has their list.
+    Listed,
+}
+
+impl std::fmt::Debug for Policed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("_")
+    }
 }
 
 /// `ScanPlan::vetted`: whether this very plan was looked at. A copy that is changed is another plan. Not part of its Debug text.

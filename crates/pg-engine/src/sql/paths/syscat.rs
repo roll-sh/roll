@@ -509,6 +509,7 @@ fn stand_in_scan(table: Arc<Table>, filter: Option<Expr>) -> ScanPlan {
         est: Default::default(),
         probed: Default::default(),
         vetted: Default::default(),
+        policed: crate::sql::plan::Policed::Free,
     }
 }
 

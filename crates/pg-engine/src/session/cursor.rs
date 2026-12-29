@@ -414,7 +414,7 @@ fn split_target(plan: &Plan) -> Option<(Plan, Vec<Expr>)> {
 fn split_qual(
     plan: &Plan,
     under_limit: bool,
-    #[cfg_attr(not(debug_assertions), allow(unused))] ctx: &ExecCtx,
+    ctx: &ExecCtx,
 ) -> Option<(Plan, Expr, Option<(Option<Expr>, Option<Expr>)>)> {
     let leaf = |p: &Plan| {
         matches!(p, Plan::FunctionScan { .. } | Plan::Values { .. })
@@ -427,12 +427,13 @@ fn split_qual(
                 && s.sample.is_none()
                 && (s.limit.is_none() || under_limit) =>
         {
-            #[cfg(debug_assertions)]
-            crate::sql::binder::optimize::check_security_order(&ctx.catalog(), s).ok()?;
+            // (One that isn't as it should be isn't taken apart, nor read as it is.)
+            crate::sql::vet::scanned(s, ctx).ok()?;
             let mut s = s.clone();
             // (Asked over the scan, in its order: the scan has no conditions left, a policy's neither.)
             let qual = s.filter.take()?;
             s.secured = None;
+            s.policed = crate::sql::plan::Policed::Free;
             s.limit = None;
             Some((Plan::Scan(s), qual, None))
         }

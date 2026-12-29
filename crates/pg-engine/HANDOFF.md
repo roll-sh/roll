@@ -50759,5 +50759,12 @@ sub-select, a UNION or a WITH, whose levels are planned as they are bound (`Step
 - **With debug assertions a scan that opens without a `vet` having seen it is an error**: a place that makes plans and forgets to ask shows in any test that goes there.
 - **A policy's condition with a sub-select has to be there too.** It was let pass when it wasn't found as it was given; `same_clause` knows it by what it asks. It is never a hash key (`exists_hashed_from`).
 - The error names the table alone; the condition only with debug assertions: what a policy asks isn't told to who is held by it.
-- Not looked at: a security_barrier view that is read: its conditions are below a `Barrier` and the statement's own stay above it (those of one written through are in the scan's levels, and are looked at); the order inside a `Filter` above a join; a scan whose `secured` list was lost.
+- Not looked at: a security_barrier view that is read: its conditions are below a `Barrier` and the statement's own stay above it (those of one written through are in the scan's levels, and are looked at); the order inside a `Filter` above a join.
 - Tests: `sql/vet_tests.rs` gives the check scans as a fault of the planner would leave them.
+
+## A scan says whether it was asked for its table's policies (agent 368, cand/a368-66, 2026-12-29)
+
+A scan that lost its policies' conditions and the list of them too (`ScanPlan::secured`) looked like one of a table without policies, and both checks above let it by. `ScanPlan::policed` tells them apart: `Unasked`, how a scan is made; `Free`, no policy holds who reads, or what they ask is always true; `Listed`, there are some, and the list is on the scan.
+The four places that make a table's scan say it right after `rls_using` (`optimize::police`: a FROM item's, MERGE's target, UPDATE's, DELETE's; an inheritance tree's members have their parent's answer). A scan that should have the list and hasn't stays `Unasked`. `vet` and `scanned` refuse one that is `Listed` without a list, or `Unasked` of a table under row security; with debug assertions `Unasked` of any table, so that a new place that makes scans shows in every test.
+`Perms::rels` wouldn't do: it says who reads what, not whether the policies ask anything (`USING (true)` rightly leaves no list).
+Also: a scroll cursor that takes a scan's conditions off to ask them above it checks the scan first in every build (`session/cursor.rs`), and kept nodes that take another plan's scan in check it as they start again (`ScanNode::restart`).

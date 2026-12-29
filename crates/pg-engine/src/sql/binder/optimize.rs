@@ -223,6 +223,41 @@ fn security_levels(levels: &[Expr]) -> Vec<Vec<Expr>> {
         .collect()
 }
 
+/// Whether policies ask anything (`rls_using`'s levels): one that is true asks nothing.
+pub(crate) fn policies_ask(levels: &[Expr]) -> bool {
+    !security_levels(levels).is_empty()
+}
+
+/// The scans in `p` that nobody was asked for yet, a table's or its whole tree's: its policies were (`rls_using`), and are on them if
+/// they ask anything (`asks`). A scan that should have them and hasn't stays as it is: it doesn't run (`vet`). EVERY place that
+/// makes a scan of a table says what came of asking.
+pub(crate) fn police(p: &mut Plan, asks: bool) {
+    use crate::sql::plan::Policed;
+    fn unasked(p: &Plan) -> bool {
+        match p {
+            Plan::Scan(s) => s.policed == Policed::Unasked,
+            p => crate::sql::explain::plan_children(p).into_iter().any(|c| unasked(c)),
+        }
+    }
+    if let Plan::Scan(s) = p {
+        if s.policed == Policed::Unasked && (!asks || s.secured.is_some()) {
+            s.policed = if asks { Policed::Listed } else { Policed::Free };
+        }
+        return;
+    }
+    for c in crate::sql::explain::plan_inputs_mut(p) {
+        if unasked(c) {
+            police(Arc::make_mut(c), asks);
+        }
+    }
+}
+
+/// `p`, `police`d.
+pub(crate) fn policed(mut p: Plan, asks: bool) -> Plan {
+    police(&mut p, asks);
+    p
+}
+
 /// The scan of the relation a policy was put on, first in join tree `p`, is under row security wherever
 /// the policy's quals went.
 fn mark_secured(p: &mut Plan) {
@@ -3842,8 +3877,8 @@ fn first_out_of_level<'e>(cat: &Catalog, levels: &[usize], quals: &'e [Expr]) ->
 
 /// Whether scan `s` lets no condition see a row before the quals of the lower security levels passed it:
 /// it has every level's quals, they ascend but for leakproof ones, and what finds its rows (an index's
-/// conditions, a bitmap's) is of the lowest level or leakproof. Checked of every scan of a finished plan
-/// (`vet`), and as it is opened in a build with debug assertions, where the error shows the condition.
+/// conditions, a bitmap's) is of the lowest level or leakproof. Checked of every scan of a finished plan, and
+/// of each as it is opened (`vet`). With debug assertions the error shows the condition.
 pub(crate) fn check_security_order(cat: &Catalog, s: &ScanPlan) -> crate::error::Result<()> {
     use crate::sql::plan::{Access, BitmapQual, IndexQual};
     let Some(secured) = &s.secured else { return Ok(()) };

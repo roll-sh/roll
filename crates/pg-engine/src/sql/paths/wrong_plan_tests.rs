@@ -147,9 +147,12 @@ fn a_wrong_plan_is_one_statements() {
         s.query(
             "CREATE FUNCTION tries() RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN
                BEGIN PERFORM count(*) FROM broken; EXCEPTION WHEN internal_error THEN NULL; END;
-               RETURN (SELECT count(*) FROM fine); END $$",
+               RETURN (SELECT count(*) FROM fine); END $$;
+             CREATE FUNCTION picks() RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE n bigint := 1; BEGIN n := CASE WHEN n = 1 THEN 1 ELSE (SELECT count(*) FROM broken) END; RETURN n; END $$",
         )
         .unwrap();
+        // (An expression by itself is planned whole, like a statement, whichever part of it runs.)
+        assert_eq!(run(s, "SELECT picks()"), WRONG);
         assert_eq!(run(s, "SELECT tries()::text"), "5");
         assert_eq!(run(s, "SELECT count(*)::text FROM fine WHERE tries() = 5 AND id IN (SELECT id FROM fine)"), "5");
         assert_eq!(run(s, "SELECT * FROM broken"), WRONG);

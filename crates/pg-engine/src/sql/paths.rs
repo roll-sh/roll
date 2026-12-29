@@ -8070,6 +8070,7 @@ fn unchosen(kept: &ScanPlan, filter: Option<Expr>) -> ScanPlan {
         est,
         probed,
         vetted: _,
+        policed,
     } = kept;
     ScanPlan {
         table: table.clone(),
@@ -8104,6 +8105,7 @@ fn unchosen(kept: &ScanPlan, filter: Option<Expr>) -> ScanPlan {
         est: *est,
         probed: probed.clone(),
         vetted: Default::default(),
+        policed: *policed,
     }
 }
 
