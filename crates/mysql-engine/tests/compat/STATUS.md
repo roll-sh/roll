@@ -311,11 +311,16 @@ MySQL Connector/J       runs through, 20 lines differ
 ### Random queries
 
 ```text
-2026-12-30, main at 8b9756fcd8 with the repair for tables without a key (seeds from 3051000 to 3063000, prepared from 3071000, a shop's from 3081000):
-a third of the tables has no key now, or only one that takes NULLs, and rows that are there twice. @@ALL@@
+2026-12-30, main at 8b9756fcd8 with the repair for tables without a key. A third of the random tables has no key now, or only one that takes
+several NULLs, and rows that are there twice. Seeds from 3051000 to 3063000, prepared from 3071000, a shop's from 3081000: 5,167 statements, 619 of
+them writes, 22 differ, all of kinds that are below. No index disagreed with its table. Without the repair the seeds 3051000, 3052000 and 3053000
+find it after two seconds, and ten times in three minutes: SELECT DISTINCT showed rows twice.
+
 2026-12-29, engine of 7211475300 (seeds from 3011000 to 3013000, a shop's from 3021000 to 3023000): 8,365 statements over random schemas, 1,135 of
 them writes, 19 differ. Prepared, with parameters (3031000 to 3033000): 3,228 statements, 322 of them writes, 19 differ. Words in the languages'
 collations (3041000 to 3043000): 15,023 statements, 1,794 of them writes, one differs. No index disagreed with its table.
+Found, and to be repaired: BETWEEN with a day there isn't and a number finds other rows; the name of a sent value in parentheses; columns that a GROUP
+BY decides through a join or a condition are refused.
 
 2026-12-29, engine of f2ac84b449 (seeds from 3001000, 3002000 and 3003000): 5,848 statements over random schemas, 811 of them writes, 12 differ.
 Prepared, with parameters (3006000 to 3008000): 979 statements, 126 of them writes, 8 differ. No index disagreed with its table. 300,000 rows of 40
