@@ -424,19 +424,36 @@ counts for both, down to 32 MB, which any database has.
 
 - The views a statement names expand to 1,000 views at most, those inside of them counted each time: more is error
   1116.
-- A statement that would fit by itself isn't refused because others have the memory (`exec/place.rs`). As long as it has
-  sent nothing and changed nothing that shows, it goes back to its text and gives back all it holds, the parsed text too:
-  who waits with a part keeps from the others what they wait for. It waits in the budget's queue for a larger place, and is
-  parsed and runs again in that: for twice what it had wanted, then for three quarters of the database's memory, then for
-  all there is beside what sessions and transactions keep. It waits up to 30 s each time, or 2 s in a transaction that has
-  locks; `KILL` ends that, and `max_execution_time` for a query that had begun. What the store keeps of its changes and
-  locks is in that place too. What has no text of its own keeps its tree meanwhile: SET, DO, SELECT INTO, and what a
-  procedure runs. One that can't begin again (it has sent rows, given a variable a value, taken a named lock, called a
-  stored function, or fires triggers) waits a third as long where it is. `SHOW PROCESSLIST` says `Waiting for memory`.
-  **Not for statements that each need nearly all of it.** Measured with 96 MB: twenty lists of 150,000 numbers at once were
-  all answered, in 7 s, but of eight with 185,000 (about 89 MB each) two were, and the rest got 1041 after 30 to 60 s. What
-  waits keeps its text (1.2 MB there), so with enough of them the place that the next one needs may never be free: that is
-  the likely reason, and not proven.
+- A statement that would fit by itself isn't refused because others have the memory. The whole rule, and why, is in
+  `crates/budget/src/line.rs`; in short:
+  - **As long as it has sent nothing and changed nothing that shows** it goes back to its text and gives back all it holds,
+    the parsed text too: who waits with a part keeps from the others what they wait for. It waits in the budget's queue
+    for a larger place, and is parsed and runs again in that. What has no text of its own keeps its tree meanwhile: SET,
+    DO, SELECT INTO, and what a procedure runs.
+  - **One that can't begin again** (it has sent rows, given a variable a value, taken a named lock, called a stored
+    function, or fires triggers) waits in the middle of its work, for its rows and for what its triggers bind, and keeps
+    what it has. It comes before the queue, except while it waits for a lock on a name. When those who wait like that hold together what one of them lacks, whoever is
+    refused goes at once, so that the others get on.
+  - **How long:** 10 s for each wait in the middle, not for each statement, and 40 s for all of these together; 30 s for one
+    place in the queue, and 40 s for all places a statement needs, however often it is parsed again. In a transaction that
+    has locks it's 0.7 s, and 2 s for each of the others. `KILL` ends that, and
+    `max_execution_time` for a query that had begun. `SHOW PROCESSLIST` says `Waiting for memory`.
+  - **What isn't seen:** row locks, and what sessions and open transactions keep in other databases. Somebody in the middle
+    keeps their row locks while they wait, so whoever wants such a row waits longer, by up to 10 s each time; and if who has the memory
+    waits for such a row, only the time ends it.
+  - **Who is starved:** when small statements whose triggers need much come again and again, they use up what comes free, and
+    a large one in the queue may never find its place. Measured with 12 connections that insert without a pause, with a
+    trigger of 20,000 numbers, beside 12 that ask with lists of 100,000: about half of the large ones were refused, after 30
+    to 40 s.
+  - **Who waits for the largest:** while a database's largest statements keep waiting in the middle without a pause, its
+    middle-sized ones (100 KB to 1 MB of text) can wait two to three seconds, and a few are refused. Measured beside four
+    connections that insert with a list of 20,000 numbers and a trigger of 80,000: half of the SELECTs with a list of 100 KB
+    took no longer than 94 ms, but one of a hundred 2.2 s, and of the INSERTs of 4,000 rows about 3 of 100 were refused. Its small
+    statements and other databases don't wait for that.
+  - **With 96 MB for the database,** in the model that is tested (`crates/budget/tests/waiting.rs`): twenty lists of
+    150,000 numbers at once are all answered, and three of 185,000 (about 89 MB each), but of eight of these about six, as
+    what waits keeps its text (1.2 MB there). With others holding 40 % of the node, 18 of 20 small statements at once are
+    answered whose trigger has a list of 60,000 numbers, and 23 of 40.
 - Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
   command that finds no room while it is still coming in ends its connection after the same error.
 - **How long one expression may be** is a difference from MySQL. With 96 MB a list `n IN (…)` can have about 200,000
