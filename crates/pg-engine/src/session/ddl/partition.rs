@@ -968,7 +968,10 @@ impl Ddl<'_, '_> {
         self.attaching = false;
         let mut nt = nt?;
         self.clone_triggers(&parent, &nt)?;
-        self.partition_fks(&parent, &mut nt, true)?;
+        self.attaching_rows = true;
+        let cloned = self.partition_fks(&parent, &mut nt, true);
+        self.attaching_rows = false;
+        cloned?;
         let parent = Arc::new(parent);
         // Existing rows must belong in the partition.
         let siblings: Vec<PartBound> = self
@@ -2542,7 +2545,8 @@ impl Ddl<'_, '_> {
                 c.islocal = false;
                 c.inhcount = 1;
                 c.from_parent = true;
-                if attach && part.partkey.is_none() && con.validated {
+                // (An attached table's rows are checked below a NOT VALID key too.)
+                if attach && part.partkey.is_none() && (con.validated || self.attaching_rows && con.enforced) {
                     let rt = if *ref_table == part.oid {
                         Arc::new(part.clone())
                     } else {
