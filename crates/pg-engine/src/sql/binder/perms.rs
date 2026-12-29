@@ -671,6 +671,7 @@ fn stale(perms: &Perms) -> Result<()> {
 
 /// ExecCheckPermissions, of a statement whose relations are locked (`locked`).
 pub fn check(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
+    ctx.sess.uses(perms.locks.iter().map(|l| l.0));
     if perms.is_empty() {
         return Ok(());
     }
