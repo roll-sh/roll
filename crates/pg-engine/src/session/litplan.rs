@@ -344,11 +344,15 @@ impl Session {
                     true => uncounted(|| self.lit_replan(&u, &env.path)),
                     false => self.lit_replan(&u, &env.path),
                 };
-                // (Debug builds: what binding it again gives.)
+                // (Debug builds: what binding it again gives. Not where another session changed the catalog or a relation's size
+                // between the two.)
                 #[cfg(debug_assertions)]
                 {
+                    let cat = self.txn.as_ref().unwrap().borrow().next_catalog();
                     let again = uncounted(|| self.lit_bind(&generic, types, &env.path)).0;
+                    let still = Arc::ptr_eq(&cat, &self.txn.as_ref().unwrap().borrow().next_catalog()) && self.values_hold(&reads);
                     match (&b, again) {
+                        _ if !still => {}
                         (Some(b), Some(again)) => assert!(same_plan(&again.bq, b, &[], &[]), "re-planned {:?}", p.sql),
                         (None, None) => {}
                         (b, again) => panic!("re-planned {:?}: {} where binding gives {}", p.sql, b.is_some(), again.is_some()),

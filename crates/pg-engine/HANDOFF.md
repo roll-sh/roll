@@ -51048,3 +51048,8 @@ ADD FOREIGN KEY has (`fk_columns_fit`), for either side of the key and before a 
 
 `FOR r IN SELECT 1 a, row(1, 2) b LOOP RETURN NEXT r` of a function read `AS t(a int, b record)` failed, "Returned type record does not match expected type record": `row_mismatch` compared the rows' shapes, where 18.6 has one type for all of them.
 Found by the farm (recursive queries with SEARCH in a function). Golden a371_record_columns.
+
+### Small ones from the farm (a371-85)
+
+`'NaN'::numeric::money` (and an infinity) is 0A000, "cannot convert NaN to bigint", as 18.6's numeric_int8 says it (`cast::finite`); it was 22003. Golden a371_money_not_finite. The checked build's `re-planned "UPDATE ..."` (litplan.rs) was a false
+alarm where another session wrote or built an index between the two plannings it compares: they are compared only where nothing they read changed.

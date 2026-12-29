@@ -326,6 +326,14 @@ pub fn int_range_error(ty: &DataType) -> Error {
     err!(NUMERIC_VALUE_OUT_OF_RANGE, "{name} out of range")
 }
 
+/// numeric_int8_opt_error and its kin: neither NaN nor an infinity is an integer of type `to`.
+fn finite(n: &Numeric, to: &DataType) -> Result<()> {
+    if !n.is_finite() {
+        bail!(FEATURE_NOT_SUPPORTED, "cannot convert {} to {}", if n.is_nan() { "NaN" } else { "infinity" }, super::text::int_type_name(to));
+    }
+    Ok(())
+}
+
 fn int_from_i128(v: i128, ty: &DataType) -> Result<Value> {
     Ok(match ty {
         DataType::Int2 => Value::Int2(i16::try_from(v).map_err(|_| int_range_error(ty))?),
@@ -569,14 +577,7 @@ fn cast_value_here(
         (Value::Float4(f), T::Int2 | T::Int4 | T::Int8) => float_to_int(*f as f64, to)?,
         (Value::Float8(f), T::Int2 | T::Int4 | T::Int8) => float_to_int(*f, to)?,
         (Value::Numeric(n), T::Int2 | T::Int4 | T::Int8) => {
-            if !n.is_finite() {
-                bail!(
-                    FEATURE_NOT_SUPPORTED,
-                    "cannot convert {} to {}",
-                    if n.is_nan() { "NaN" } else { "infinity" },
-                    super::text::int_type_name(to)
-                );
-            }
+            finite(n, to)?;
             int_from_i128(n.to_i128_round().ok_or_else(|| int_range_error(to))?, to)?
         }
         // xid(xid8): the low 32 bits.
@@ -636,11 +637,10 @@ fn cast_value_here(
         (Value::Int4(_) | Value::Int8(_), T::Money) => {
             Value::Money(v.as_i64().unwrap().checked_mul(100).ok_or_else(|| int_range_error(&T::Int8))?)
         }
-        (Value::Numeric(n), T::Money) => Value::Money(
-            n.mul(&Numeric::from_i64(100))
-                .to_i64_round()
-                .ok_or_else(|| int_range_error(&T::Int8))?,
-        ),
+        (Value::Numeric(n), T::Money) => {
+            finite(n, &T::Int8)?;
+            Value::Money(n.mul(&Numeric::from_i64(100)).to_i64_round().ok_or_else(|| int_range_error(&T::Int8))?)
+        }
         // oids
         (
             Value::Int2(_) | Value::Int4(_) | Value::Int8(_),
