@@ -262,6 +262,13 @@ async fn a_slow_client_whose_database_goes_elsewhere_gets_nothing_that_cant_be_r
         let (shared, store) = (Shared::new(if loses { "rv6_lost" } else { "rv6_left" }), MemoryStore::new());
         let (a, ca) = join(&shared, &store, "node-a").await;
         let (b, cb) = join(&shared, &store, "node-b").await;
+        // (A node that doesn't know the other one yet takes every database for its own, and gives it away a moment later.)
+        let both = async {
+            while ca.nodes().len() < 2 || cb.nodes().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), both).await.expect("each knows the other");
         let (id, url) = a.create("d").await;
         a.connect(&url).await.unwrap().query_drop("SELECT 1 FROM DUAL WHERE 2 = 2").await.unwrap();
         // Where it stays: a node that has just joined takes its share of the databases.
@@ -273,6 +280,7 @@ async fn a_slow_client_whose_database_goes_elsewhere_gets_nothing_that_cant_be_r
         };
         tokio::time::timeout(Duration::from_secs(20), settled).await.expect("some node has it");
         let (owner, cluster) = if home(&ca) { (&a, &ca) } else { (&b, &cb) };
+        let tenure = cluster.tenure(&format!("mysql:db:{id}"));
         let mut held = a.connect(&url).await.unwrap();
         held.query_drop("BEGIN").await.unwrap();
         held.query_drop("CREATE TEMPORARY TABLE mine (a INT)").await.unwrap();
@@ -287,6 +295,7 @@ async fn a_slow_client_whose_database_goes_elsewhere_gets_nothing_that_cant_be_r
             }));
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(tenure.is_some() && cluster.tenure(&format!("mysql:db:{id}")) == tenure, "the database has moved before its node stops");
         if loses {
             cluster.fault_freeze(true);
             let lost = async { while owner.engine.node.is_loaded(&id) { tokio::time::sleep(Duration::from_millis(20)).await } };
