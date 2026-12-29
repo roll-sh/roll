@@ -51286,3 +51286,9 @@ Test locale a371_setop_inner_collate.
 the trailing spaces) and text ranges were wrong in a "C" database too, and a date beside a timestamp: `at >= DATE '..'` gave 6,153 rows for 11,289 (rv-a371-5, real111.py); `ON CONFLICT .. WHERE` took or refused the wrong index. Since the first commit. `proof_order` compares under the
 operators' collation, the same for both, and a date with a timestamp by the instant; it proves nothing of a made operator or type, between other values of two kinds (a timestamptz beside either: the time zone's), or of geometric ones, whose operators compare areas and lengths (`one_order`). Test
 a371_partial_proof.
+
+### An index of a made operator class gives its class's order (a371-98)
+
+`index_order` gave a btree index's keys in the type's order whatever its operator class, so everything above a scan in the order of a made one (`ORDER BY d USING <<<` in a subquery or a materialized CTE) took its rows as sorted by the type's: ORDER BY d came out in
+the class's order, a LIMIT over it took other rows, EXCEPT and INTERSECT over it lost rows and invented some, at default settings too. Its keys say `USING` the class's operator now, as the ORDER BY does. EXPLAIN shows NULLS FIRST / LAST after `USING`.
+Golden a371_class_order.
