@@ -218,6 +218,23 @@ impl Partition {
 }
 
 impl Stream {
+    /// What the catalog has of it now, if `still` holds once nobody else can change it. The partitions
+    /// it had are closed: nobody else does that later.
+    fn replace(&self, row: StreamRow, topics: TopicMap, still: impl FnOnce() -> bool) {
+        let old = {
+            // (Always in this order.)
+            let (mut now, mut list) = (self.row.write().unwrap(), self.topics.write().unwrap());
+            if !still() {
+                return;
+            }
+            *now = row;
+            std::mem::replace(&mut *list, topics)
+        };
+        for p in old.by_name.values().flat_map(|t| t.partitions()) {
+            p.close();
+        }
+    }
+
     pub fn topic(&self, name: &str) -> Option<Arc<Topic>> {
         self.topics.read().unwrap().by_name.get(name).cloned()
     }
@@ -423,24 +440,14 @@ impl Broker {
     }
 
     /// The fleet: the stream as the catalog has it now (taking it over), its topics fresh.
-    pub(crate) fn adopt(&self, row: StreamRow, topics: Vec<TopicRow>) -> Arc<Stream> {
-        let s = match self.stream_cached(&row.id) {
-            Some(s) => {
-                *s.row.write().unwrap() = row;
-                s
-            }
-            None => {
-                let s = Arc::new(self.stream_from(row));
-                self.streams.write().unwrap().entry(s.id.clone()).or_insert(s).clone()
-            }
-        };
-        let topics = self.topic_map(topics);
-        let old = std::mem::replace(&mut *s.topics.write().unwrap(), topics);
-        for t in old.by_name.values() {
-            for p in t.partitions() {
-                p.close();
-            }
-        }
+    pub(crate) fn adopt(&self, row: StreamRow, topics: Vec<TopicRow>, lease: i64) -> Arc<Stream> {
+        let s = self.stream_cached(&row.id).unwrap_or_else(|| {
+            let s = Arc::new(self.stream_from(row.clone()));
+            self.streams.write().unwrap().entry(s.id.clone()).or_insert(s).clone()
+        });
+        // (First: from here on nobody else replaces them.)
+        s.tenure.set(crate::fleet::Serving::Recovering { lease });
+        s.replace(row, self.topic_map(topics), || true);
         s
     }
 
@@ -479,11 +486,7 @@ impl Broker {
         for row in rows {
             let ts = topics.remove(&row.id).unwrap_or_default();
             match self.stream_cached(&row.id) {
-                Some(s) if self.serves(&s) => {}
-                Some(s) => {
-                    *s.row.write().unwrap() = row;
-                    *s.topics.write().unwrap() = self.topic_map(ts);
-                }
+                Some(s) => s.replace(row, self.topic_map(ts), || !self.serves(&s)),
                 None => {
                     let s = Arc::new(self.stream_from(row));
                     *s.topics.write().unwrap() = self.topic_map(ts);
@@ -686,6 +689,10 @@ impl Broker {
         self.store.insert_topic(&row).map_err(KafkaError::stored)?;
         let topic = self.topic_from(row);
         let mut m = stream.topics.write().unwrap();
+        // (A takeover may have read it already.)
+        if let Some(there) = m.by_id.get(&topic.id) {
+            return Ok(Some(there.clone()));
+        }
         m.by_id.insert(topic.id, topic.clone());
         m.by_name.insert(topic.name.clone(), topic.clone());
         debug!(stream = %stream.id, topic = name, partitions, "topic created");
@@ -847,8 +854,11 @@ impl Broker {
             return Err(KafkaError::code(ResponseError::UnknownTopicOrPartition));
         }
         // The fleet: only the stream's owner opens its partitions (another node's copy would be
-        // stale), and only while it serves it.
-        if self.fleet.is_some() && !self.stream_cached(&topic.stream_id).is_some_and(|s| self.serves(&s)) {
+        // stale), only while it serves it, and only as the stream has them now: one that a request
+        // kept while the stream was gone has the same files.
+        let served = || self.stream_cached(&topic.stream_id).filter(|s| self.serves(s));
+        let now = || served()?.topic_by_id(&topic.id)?.partition(p.index);
+        if self.fleet.is_some() && !now().is_some_and(|now| std::ptr::eq(&*now, p)) {
             return Err(KafkaError::code(ResponseError::NotLeaderOrFollower));
         }
         let tenure = self.fleet.as_ref().and_then(|_| self.store.tenure(&topic.stream_id));

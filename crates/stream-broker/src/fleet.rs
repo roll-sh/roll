@@ -160,7 +160,7 @@ impl Tenure {
         self.serving.subscribe()
     }
 
-    fn set(&self, s: Serving) {
+    pub(crate) fn set(&self, s: Serving) {
         self.serving.send_replace(s);
         self.wake.notify_one();
     }
@@ -378,8 +378,7 @@ impl Broker {
             self.fleet().cluster.retire(&k);
             return Ok(None);
         };
-        let s = self.adopt(row, topics);
-        s.tenure.set(Serving::Recovering { lease });
+        let s = self.adopt(row, topics, lease);
         self.wipe_local(&s).await;
         // What the previous owner acknowledged after its last chunks.
         let mut replayed = 0usize;
