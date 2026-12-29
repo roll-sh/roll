@@ -1,0 +1,44 @@
+-- UNIQUE and PRIMARY KEY with WITHOUT OVERLAPS are unique indexes, which a partitioned table with foreign partitions can't have; EXCLUDE isn't.
+create extension if not exists btree_gist;
+create foreign data wrapper a375fp_w;
+create server a375fp_s foreign data wrapper a375fp_w;
+create table a375fp (id int not null, d daterange not null) partition by list (id);
+create table a375fp1 partition of a375fp for values in (1);
+create foreign table a375fp2 partition of a375fp for values in (2) server a375fp_s;
+alter table a375fp add constraint u unique (id, d without overlaps);
+alter table a375fp add constraint p primary key (id, d without overlaps);
+alter table a375fp add constraint u unique (id, d);
+begin; alter table only a375fp add constraint u unique (id, d without overlaps); alter table only a375fp add constraint p primary key (id, d without overlaps); rollback;
+alter table a375fp add constraint x exclude using gist (id with =, d with &&);
+select conrelid::regclass, conname, contype, conperiod from pg_constraint where conrelid::regclass::text like 'a375fp%' and contype <> 'n' order by 1, 2;
+alter table a375fp drop constraint x;
+-- a level further down
+create table a375fq (id int not null, d daterange not null) partition by list (id);
+create table a375fq1 partition of a375fq for values in (1, 2) partition by list (id);
+create foreign table a375fq1a partition of a375fq1 for values in (1) server a375fp_s;
+alter table a375fq add constraint u unique (id, d without overlaps);
+alter table a375fq add constraint p primary key (id, d without overlaps);
+alter table a375fq add constraint x exclude using gist (id with =, d with &&);
+drop table a375fq;
+-- the constraint is there first
+create table a375fr (id int, d daterange, constraint u unique (id, d without overlaps)) partition by list (id);
+create foreign table a375fr1 partition of a375fr for values in (1) server a375fp_s;
+create foreign table a375fr2 (id int, d daterange) server a375fp_s;
+alter table a375fr attach partition a375fr2 for values in (2);
+create table a375fr3 partition of a375fr for values in (3) partition by list (id);
+create foreign table a375fr3a partition of a375fr3 for values in (3) server a375fp_s;
+create table a375fr4 (id int, d daterange) partition by list (id);
+create foreign table a375fr4a partition of a375fr4 for values in (4) server a375fp_s;
+alter table a375fr attach partition a375fr4 for values in (4);
+alter table a375fr drop constraint u;
+alter table a375fr add primary key (id, d without overlaps);
+create foreign table a375fr1 partition of a375fr for values in (1) server a375fp_s;
+alter table a375fr2 alter id set not null, alter d set not null;
+alter table a375fr attach partition a375fr2 for values in (2);
+drop table a375fr;
+create table a375fs (id int, d daterange, constraint x exclude using gist (id with =, d with &&)) partition by list (id);
+create foreign table a375fs1 partition of a375fs for values in (1) server a375fp_s;
+alter table a375fs attach partition a375fr2 for values in (2);
+select conrelid::regclass, conname, contype, conperiod from pg_constraint where conrelid::regclass::text like 'a375f%' and contype <> 'n' order by 1, 2;
+drop table a375fs, a375fp, a375fr4;
+drop foreign data wrapper a375fp_w cascade;
