@@ -1,0 +1,398 @@
+> create schema a375mo_a
+-- CREATE SCHEMA
+
+> create schema a375mo_b
+-- CREATE SCHEMA
+
+> create function a375mo_a.plus(int, int) returns int language sql immutable as 'select $1 + $2'
+-- CREATE FUNCTION
+
+> create operator a375mo_a.&&& (function = a375mo_a.plus, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> create function a375mo_a.neg(int) returns int language sql immutable as 'select -$1'
+-- CREATE FUNCTION
+
+> create operator a375mo_a.!!! (function = a375mo_a.neg, rightarg = int)
+-- CREATE OPERATOR
+
+> create function a375mo_a.same(text, text) returns bool language sql immutable as 'select lower($1) = lower($2)'
+-- CREATE FUNCTION
+
+> create operator a375mo_a.=== (function = a375mo_a.same, leftarg = text, rightarg = text)
+-- CREATE OPERATOR
+
+> create collation a375mo_a.cl from "C"
+-- CREATE COLLATION
+
+> create text search configuration a375mo_a.tc (copy = simple)
+-- CREATE TEXT SEARCH CONFIGURATION
+
+> create text search dictionary a375mo_a.td (template = simple)
+-- CREATE TEXT SEARCH DICTIONARY
+
+> create table a375mo_t (i int, s text, g int generated always as (i operator(a375mo_a.&&&) 1) stored, d int default (1 operator ( a375mo_a . &&& ) 2), check (i operator(a375mo_a.&&&) 1 > 0))
+-- CREATE TABLE
+
+> create index a375mo_x on a375mo_t ((i operator(a375mo_a.&&&) 5)) where i operator(a375mo_a.&&&) 1 > 3
+-- CREATE INDEX
+
+> create index a375mo_ts on a375mo_t using gin (to_tsvector('a375mo_a.tc', s))
+-- CREATE INDEX
+
+> create statistics a375mo_st on (i operator(a375mo_a.&&&) 1), s from a375mo_t
+-- CREATE STATISTICS
+
+> insert into a375mo_t (i, s) values (4, 'Abc')
+-- INSERT 0 1
+
+> set search_path = a375mo_a, public
+-- SET
+
+> create view public.a375mo_v1 as select i &&& 2 as x, !!! i as y, (!!! (i &&& (3 &&& i))) as z, 'a' === any (array['A', 'b']) as q, exists (select 1 from a375mo_t where s === 'ABC') as e from a375mo_t
+-- CREATE VIEW
+
+> create view public.a375mo_v2 as select s collate cl as s, s < ('b' collate cl) as l from a375mo_t order by s collate cl desc
+-- CREATE VIEW
+
+> create view public.a375mo_v3 as select to_tsvector('tc', s) as v, ts_lexize('td'::regdictionary, s) as l from a375mo_t
+-- CREATE VIEW
+
+> create view public.a375mo_v4 as select '&&&(int,int)'::regoperator as o, '!!!'::regoper as p, 'cl'::regcollation as c, 'a375mo_a'::regnamespace as n
+-- CREATE VIEW
+
+> create materialized view public.a375mo_m as select i &&& 2 as x from a375mo_t
+-- SELECT 1
+
+> create function public.a375mo_f(int) returns int language sql begin atomic select $1 &&& 1; end
+-- CREATE FUNCTION
+
+> create function public.a375mo_f2(text) returns bool language sql return $1 collate cl < 'b'
+-- CREATE FUNCTION
+
+> create domain public.a375mo_d as int check (value &&& 1 > 0)
+-- CREATE DOMAIN
+
+> create table public.a375mo_w (i int) partition by list ((i &&& 1))
+-- CREATE TABLE
+
+> create table public.a375mo_w1 partition of a375mo_w for values in (2, 3)
+-- CREATE TABLE
+
+> create table public.a375mo_r (i int)
+-- CREATE TABLE
+
+> create trigger tr before update on a375mo_r for each row when (new.i &&& 1 > 0) execute function suppress_redundant_updates_trigger()
+-- CREATE TRIGGER
+
+> create rule ru as on update to a375mo_r where old.i &&& 1 > 5 do also insert into a375mo_t (i) values (new.i &&& 1)
+-- CREATE RULE
+
+> create policy po on a375mo_r using (i &&& 1 > 0)
+-- CREATE POLICY
+
+> reset search_path
+-- RESET
+
+> insert into a375mo_r values (7)
+-- INSERT 0 1
+
+> create function a375mo_ask() returns table (what text) language plpgsql as $$
+> begin
+>   return query select v.viewname || pg_get_viewdef(('public.' || v.viewname)::regclass) from pg_views v where v.viewname in ('a375mo_v1', 'a375mo_v3', 'a375mo_v4') order by v.viewname collate "C";
+>   return query select pg_get_viewdef('a375mo_m'::regclass);
+>   return query select indexdef from pg_indexes where indexname in ('a375mo_x', 'a375mo_ts') order by indexname collate "C";
+>   return query select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'a375mo_t'::regclass or contypid = 'a375mo_d'::regtype order by oid;
+>   return query select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'a375mo_t'::regclass order by adnum;
+>   return query select pg_get_functiondef('a375mo_f'::regproc);
+>   return query select pg_get_triggerdef(oid) from pg_trigger where tgrelid = 'a375mo_r'::regclass;
+>   return query select pg_get_ruledef(oid) from pg_rewrite where rulename = 'ru' and ev_class = 'a375mo_r'::regclass;
+>   return query select pg_get_expr(polqual, polrelid) from pg_policy where polrelid = 'a375mo_r'::regclass;
+>   return query select pg_get_partkeydef('a375mo_w'::regclass);
+>   return query select pg_get_statisticsobjdef(oid) from pg_statistic_ext where stxname = 'a375mo_st';
+> end $$
+-- CREATE FUNCTION
+
+> create function a375mo_use() returns table (what text) language plpgsql as $$
+> begin
+>   return query select x::text from a375mo_v1 x order by 1;
+>   return query select x::text from a375mo_v2 x;
+>   return query select x::text from a375mo_v3 x order by 1;
+>   return query select x::text from a375mo_v4 x;
+>   return query select a375mo_f(1) || ' ' || a375mo_f2('a') || ' ' || 1::a375mo_d;
+>   refresh materialized view a375mo_m;
+>   return query insert into a375mo_t (i, s) values (5, 'q') returning g || ' ' || d;
+>   update a375mo_r set i = i + 1;
+>   insert into a375mo_w values (1);
+>   return query select count(*)::text from a375mo_t;
+> end $$
+-- CREATE FUNCTION
+
+> alter operator a375mo_a.&&&(int, int) set schema a375mo_b
+-- ALTER OPERATOR
+
+> alter operator a375mo_a.!!!(none, int) set schema a375mo_b
+-- ALTER OPERATOR
+
+> alter operator a375mo_a.===(text, text) set schema a375mo_b
+-- ALTER OPERATOR
+
+> select * from a375mo_ask()
+what:text
+ SELECT (i OPERATOR(a375mo_b.&&&) 2) AS x
+   FROM a375mo_t;
+((i OPERATOR(a375mo_b.&&&) 1) > 0)
+(1 OPERATOR(a375mo_b.&&&) 2)
+(i OPERATOR(a375mo_b.&&&) 1)
+CHECK (((VALUE OPERATOR(a375mo_b.&&&) 1) > 0))
+CHECK (((i OPERATOR(a375mo_b.&&&) 1) > 0))
+CREATE INDEX a375mo_ts ON public.a375mo_t USING gin (to_tsvector('a375mo_a.tc'::regconfig, s))
+CREATE INDEX a375mo_x ON public.a375mo_t USING btree (((i OPERATOR(a375mo_b.&&&) 5))) WHERE ((i OPERATOR(a375mo_b.&&&) 1) > 3)
+CREATE OR REPLACE FUNCTION public.a375mo_f(integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT ($1 OPERATOR(a375mo_b.&&&) 1);
+END
+
+CREATE RULE ru AS
+    ON UPDATE TO public.a375mo_r
+   WHERE ((old.i OPERATOR(a375mo_b.&&&) 1) > 5) DO  INSERT INTO a375mo_t (i)
+  VALUES ((new.i OPERATOR(a375mo_b.&&&) 1));
+CREATE STATISTICS public.a375mo_st ON s, (i OPERATOR(a375mo_b.&&&) 1) FROM a375mo_t
+CREATE TRIGGER tr BEFORE UPDATE ON public.a375mo_r FOR EACH ROW WHEN (((new.i OPERATOR(a375mo_b.&&&) 1) > 0)) EXECUTE FUNCTION suppress_redundant_updates_trigger()
+LIST (((i OPERATOR(a375mo_b.&&&) 1)))
+a375mo_v1 SELECT (i OPERATOR(a375mo_b.&&&) 2) AS x,
+    (OPERATOR(a375mo_b.!!!) i) AS y,
+    (OPERATOR(a375mo_b.!!!) (i OPERATOR(a375mo_b.&&&) (3 OPERATOR(a375mo_b.&&&) i))) AS z,
+    ('a'::text OPERATOR(a375mo_b.===) ANY (ARRAY['A'::text, 'b'::text])) AS q,
+    (EXISTS ( SELECT 1
+           FROM a375mo_t a375mo_t_1
+          WHERE (a375mo_t_1.s OPERATOR(a375mo_b.===) 'ABC'::text))) AS e
+   FROM a375mo_t;
+a375mo_v3 SELECT to_tsvector('a375mo_a.tc'::regconfig, s) AS v,
+    ts_lexize('a375mo_a.td'::regdictionary, s) AS l
+   FROM a375mo_t;
+a375mo_v4 SELECT 'a375mo_b.&&&(integer,integer)'::regoperator AS o,
+    'a375mo_b.!!!'::regoper AS p,
+    'a375mo_a.cl'::regcollation AS c,
+    'a375mo_a'::regnamespace AS n;
+-- SELECT 16
+
+> select * from a375mo_use()
+what:text
+("a375mo_b.&&&(integer,integer)",a375mo_b.!!!,a375mo_a.cl,a375mo_a)
+('abc':1,{abc})
+(Abc,t)
+2 true 1
+3
+6
+6 3
+-- SELECT 7
+
+> alter collation a375mo_a.cl rename to "C L"
+-- ALTER COLLATION
+
+> alter collation a375mo_a."C L" set schema a375mo_b
+-- ALTER COLLATION
+
+> alter text search configuration a375mo_a.tc rename to "T c"
+-- ALTER TEXT SEARCH CONFIGURATION
+
+> alter text search configuration a375mo_a."T c" set schema a375mo_b
+-- ALTER TEXT SEARCH CONFIGURATION
+
+> alter text search dictionary a375mo_a.td set schema a375mo_b
+-- ALTER TEXT SEARCH DICTIONARY
+
+> alter text search dictionary a375mo_b.td rename to tdd
+-- ALTER TEXT SEARCH DICTIONARY
+
+> select * from a375mo_ask()
+what:text
+ SELECT (i OPERATOR(a375mo_b.&&&) 2) AS x
+   FROM a375mo_t;
+((i OPERATOR(a375mo_b.&&&) 1) > 0)
+(1 OPERATOR(a375mo_b.&&&) 2)
+(i OPERATOR(a375mo_b.&&&) 1)
+CHECK (((VALUE OPERATOR(a375mo_b.&&&) 1) > 0))
+CHECK (((i OPERATOR(a375mo_b.&&&) 1) > 0))
+CREATE INDEX a375mo_ts ON public.a375mo_t USING gin (to_tsvector('a375mo_b."T c"'::regconfig, s))
+CREATE INDEX a375mo_x ON public.a375mo_t USING btree (((i OPERATOR(a375mo_b.&&&) 5))) WHERE ((i OPERATOR(a375mo_b.&&&) 1) > 3)
+CREATE OR REPLACE FUNCTION public.a375mo_f(integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT ($1 OPERATOR(a375mo_b.&&&) 1);
+END
+
+CREATE RULE ru AS
+    ON UPDATE TO public.a375mo_r
+   WHERE ((old.i OPERATOR(a375mo_b.&&&) 1) > 5) DO  INSERT INTO a375mo_t (i)
+  VALUES ((new.i OPERATOR(a375mo_b.&&&) 1));
+CREATE STATISTICS public.a375mo_st ON s, (i OPERATOR(a375mo_b.&&&) 1) FROM a375mo_t
+CREATE TRIGGER tr BEFORE UPDATE ON public.a375mo_r FOR EACH ROW WHEN (((new.i OPERATOR(a375mo_b.&&&) 1) > 0)) EXECUTE FUNCTION suppress_redundant_updates_trigger()
+LIST (((i OPERATOR(a375mo_b.&&&) 1)))
+a375mo_v1 SELECT (i OPERATOR(a375mo_b.&&&) 2) AS x,
+    (OPERATOR(a375mo_b.!!!) i) AS y,
+    (OPERATOR(a375mo_b.!!!) (i OPERATOR(a375mo_b.&&&) (3 OPERATOR(a375mo_b.&&&) i))) AS z,
+    ('a'::text OPERATOR(a375mo_b.===) ANY (ARRAY['A'::text, 'b'::text])) AS q,
+    (EXISTS ( SELECT 1
+           FROM a375mo_t a375mo_t_1
+          WHERE (a375mo_t_1.s OPERATOR(a375mo_b.===) 'ABC'::text))) AS e
+   FROM a375mo_t;
+a375mo_v3 SELECT to_tsvector('a375mo_b."T c"'::regconfig, s) AS v,
+    ts_lexize('a375mo_b.tdd'::regdictionary, s) AS l
+   FROM a375mo_t;
+a375mo_v4 SELECT 'a375mo_b.&&&(integer,integer)'::regoperator AS o,
+    'a375mo_b.!!!'::regoper AS p,
+    'a375mo_b."C L"'::regcollation AS c,
+    'a375mo_a'::regnamespace AS n;
+-- SELECT 16
+
+> select * from a375mo_use()
+what:text
+("a375mo_b.&&&(integer,integer)",a375mo_b.!!!,"a375mo_b.""C L""",a375mo_a)
+('abc':1,{abc})
+('q':1,{q})
+(,)
+(,)
+(Abc,t)
+(q,f)
+11
+2 true 1
+5
+6
+6 3
+7
+-- SELECT 13
+
+> alter schema a375mo_b rename to "a375mo B"
+-- ALTER SCHEMA
+
+> alter schema a375mo_a rename to a375mo_c
+-- ALTER SCHEMA
+
+> select * from a375mo_ask()
+what:text
+ SELECT (i OPERATOR("a375mo B".&&&) 2) AS x
+   FROM a375mo_t;
+((i OPERATOR("a375mo B".&&&) 1) > 0)
+(1 OPERATOR("a375mo B".&&&) 2)
+(i OPERATOR("a375mo B".&&&) 1)
+CHECK (((VALUE OPERATOR("a375mo B".&&&) 1) > 0))
+CHECK (((i OPERATOR("a375mo B".&&&) 1) > 0))
+CREATE INDEX a375mo_ts ON public.a375mo_t USING gin (to_tsvector('"a375mo B"."T c"'::regconfig, s))
+CREATE INDEX a375mo_x ON public.a375mo_t USING btree (((i OPERATOR("a375mo B".&&&) 5))) WHERE ((i OPERATOR("a375mo B".&&&) 1) > 3)
+CREATE OR REPLACE FUNCTION public.a375mo_f(integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT ($1 OPERATOR("a375mo B".&&&) 1);
+END
+
+CREATE RULE ru AS
+    ON UPDATE TO public.a375mo_r
+   WHERE ((old.i OPERATOR("a375mo B".&&&) 1) > 5) DO  INSERT INTO a375mo_t (i)
+  VALUES ((new.i OPERATOR("a375mo B".&&&) 1));
+CREATE STATISTICS public.a375mo_st ON s, (i OPERATOR("a375mo B".&&&) 1) FROM a375mo_t
+CREATE TRIGGER tr BEFORE UPDATE ON public.a375mo_r FOR EACH ROW WHEN (((new.i OPERATOR("a375mo B".&&&) 1) > 0)) EXECUTE FUNCTION suppress_redundant_updates_trigger()
+LIST (((i OPERATOR("a375mo B".&&&) 1)))
+a375mo_v1 SELECT (i OPERATOR("a375mo B".&&&) 2) AS x,
+    (OPERATOR("a375mo B".!!!) i) AS y,
+    (OPERATOR("a375mo B".!!!) (i OPERATOR("a375mo B".&&&) (3 OPERATOR("a375mo B".&&&) i))) AS z,
+    ('a'::text OPERATOR("a375mo B".===) ANY (ARRAY['A'::text, 'b'::text])) AS q,
+    (EXISTS ( SELECT 1
+           FROM a375mo_t a375mo_t_1
+          WHERE (a375mo_t_1.s OPERATOR("a375mo B".===) 'ABC'::text))) AS e
+   FROM a375mo_t;
+a375mo_v3 SELECT to_tsvector('"a375mo B"."T c"'::regconfig, s) AS v,
+    ts_lexize('"a375mo B".tdd'::regdictionary, s) AS l
+   FROM a375mo_t;
+a375mo_v4 SELECT '"a375mo B".&&&(integer,integer)'::regoperator AS o,
+    '"a375mo B".!!!'::regoper AS p,
+    '"a375mo B"."C L"'::regcollation AS c,
+    'a375mo_c'::regnamespace AS n;
+-- SELECT 16
+
+> select * from a375mo_use()
+what:text
+("""a375mo B"".&&&(integer,integer)","""a375mo B"".!!!","""a375mo B"".""C L""",a375mo_c)
+('abc':1,{abc})
+('q':1,{q})
+('q':1,{q})
+(,)
+(,)
+(,)
+(,)
+(Abc,t)
+(q,f)
+(q,f)
+11
+12
+2 true 1
+6
+6 3
+7
+7
+7
+-- SELECT 19
+
+> insert into a375mo_t (i) values (-5)
+ERROR 23514: new row for relation "a375mo_t" violates check constraint "a375mo_t_i_check"
+DETAIL: Failing row contains (-5, null, -4, 3).
+OBJECTS: schema=public table=a375mo_t constraint=a375mo_t_i_check
+
+> select 0 operator(a375mo_c.&&&) 1
+ERROR 42883: operator does not exist: integer a375mo_c.&&& integer (at 10)
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+
+> create type a375mo_en as enum ('x')
+-- CREATE TYPE
+
+> create function a375mo_c.en(a375mo_en, a375mo_en) returns bool language sql as 'select true'
+-- CREATE FUNCTION
+
+> create operator a375mo_c.~~~ (function = a375mo_c.en, leftarg = a375mo_en, rightarg = a375mo_en)
+-- CREATE OPERATOR
+
+> create view a375mo_v5 as select 'a375mo_c.~~~(a375mo_en,a375mo_en)'::regoperator as o
+-- CREATE VIEW
+
+> alter type a375mo_en rename to a375mo_en2
+-- ALTER TYPE
+
+> select * from a375mo_v5
+o:2204
+a375mo_c.~~~(a375mo_en2,a375mo_en2)
+-- SELECT 1
+
+> select pg_get_viewdef('a375mo_v5'::regclass)
+pg_get_viewdef:text
+ SELECT 'a375mo_c.~~~(a375mo_en2,a375mo_en2)'::regoperator AS o;
+-- SELECT 1
+
+> drop view a375mo_v1, a375mo_v2, a375mo_v3, a375mo_v4, a375mo_v5
+-- DROP VIEW
+
+> drop materialized view a375mo_m
+-- DROP MATERIALIZED VIEW
+
+> drop table a375mo_t, a375mo_r, a375mo_w cascade
+-- DROP TABLE
+
+> drop function a375mo_f, a375mo_f2, a375mo_ask, a375mo_use
+-- DROP FUNCTION
+
+> drop domain a375mo_d
+-- DROP DOMAIN
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema "a375mo B", a375mo_c cascade
+-- DROP SCHEMA
+
+> drop type a375mo_en2
+-- DROP TYPE
+
