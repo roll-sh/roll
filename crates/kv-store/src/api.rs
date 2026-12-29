@@ -77,7 +77,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub struct StoreOptions {
     /// Decoded blocks, indexes and filters in memory, for all databases together.
     pub cache_bytes: usize,
-    /// Pieces of objects on local disk, for all databases together. `None`: no disk cache.
+    /// Pieces of objects on local disk, for all databases together. `None`: no disk cache. What was read is written there
+    /// afterwards; when 16 MB wait for the disk, the next isn't.
     pub disk_cache: Option<(PathBuf, u64)>,
     /// A database writes its memory out once it holds this much.
     pub memtable_bytes: usize,

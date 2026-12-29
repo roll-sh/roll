@@ -104,6 +104,12 @@ every queue and its logs are local.
   pinged every 2 s from the side that opened it and dropped by either side after 8 s of silence
   (less than a lease), and what was in flight on it goes to the next owner
   (`an_owner_that_vanishes_without_a_word_holds_nothing_up`).
+- **One queue, one log.** A declaration claims the queue's row with a compare-and-set before it
+  opens a log, and a node that finds the row taken runs on the log it names. A node about to run a
+  queue asks the metadata which log that is, for 5 s at most; without an answer it opens the one it
+  knows if that's in use, and otherwise tries again. A row that was given another log runs on the one
+  it was served from last, by the objects' last-modified times (`crates/mq-cluster/src/naming.rs`);
+  after a bucket was copied or restored those say nothing about use.
 - **Queues that come and go.** A node that takes a lease for a queue of a vhost asleep here wakes
   the vhost. A deleted queue's owner gives its lease up for good (a new queue of that name has a
   new log); a queue that still exists keeps its lease record, because its log refuses epochs
@@ -113,7 +119,13 @@ every queue and its logs are local.
   serving for the load balancer, it closes its client connections spread over the rest of the
   drain (5–10 s), so they reconnect through the edge to the other nodes, not all at once.
 - **Metadata store.** The system database (`ROLL_SYSTEM_DATABASE`), schema `mq`; one connection
-  per node, re-established if it drops. TLS follows the URL's `sslmode` and always verifies the
+  per node, re-established if it drops, or if it doesn't answer within 10 s (30 s for many rows, and
+  for a write). A change a node reads of but can't apply is tried again until it can, first after a
+  second and then at most every 30 s, and holds up no others; a node that can't read or apply the
+  changes logs an error once a minute (`this node may not know every queue`). A declaration, a binding
+  or a deletion the metadata doesn't take fails and changes nothing on the node. The exception is a
+  queue's deletion: its messages are gone by then, so it stays as an empty queue and the client gets
+  an error (of a queue in parts, the other nodes refuse messages until its parts have moved). TLS follows the URL's `sslmode` and always verifies the
   server, against the system roots plus `ROLL_QUEUES_DATABASE_CA` (the image ships the RDS CA
   bundle). A metadata database from before (tables in `public`, with `mq_node` and `mq_owner`
   rows) is moved into the schema once and those rows are dropped: roll-cluster has them now.

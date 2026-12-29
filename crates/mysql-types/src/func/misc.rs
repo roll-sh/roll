@@ -182,15 +182,18 @@ fn case(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 fn extreme_type(c: &mut Call, env: &Env) -> Result<()> {
     unified(c, &(0..c.args.len()).collect::<Vec<_>>(), env)?;
     c.ty = c.ty.clone().counted();
-    // (A date's text: as a number it is that of its digits.)
+    // (A date's text: as a number it is that of its digits. But a TEXT is one like any other: the year.)
     let any = |of: fn(&Type) -> bool| (0..c.args.len()).any(|i| of(c.arg(i)));
-    c.ty.dated = c.ty.is_string() && (any(Type::has_date) || any(Type::is_temporal) && !any(Type::is_string));
+    c.ty.dated = c.ty.is_string() && !c.ty.is_blob() && (any(Type::has_date) || any(Type::is_temporal) && !any(Type::is_string));
     c.nullable = c.args.iter().any(|a| a.nullable);
     c.data = Some(Arc::new(Comparator::same(&c.ty)));
     Ok(())
 }
 
 fn extreme(c: &Call, a: &[Value], env: &mut Env, want: Ordering) -> Result<Value> {
+    if c.ty.kind == Kind::Double {
+        return extreme_number(c, a, env, want).map(Value::Real);
+    }
     if !c.ty.is_temporal() && (0..a.len()).any(|i| c.arg(i).has_date()) && let Some(date) = extreme_date(c, a, env, want)? {
         return Ok(date);
     }
@@ -200,6 +203,24 @@ fn extreme(c: &Call, a: &[Value], env: &mut Env, want: Ordering) -> Result<Value
         let v = give(c, a, i, env)?;
         if by.compare(&v, &best, env)? == Some(want) {
             best = v;
+        }
+    }
+    Ok(best)
+}
+
+/// Dates are compared as dates here too. Where one of them says no date LEAST is 0, as that one is.
+fn extreme_number(c: &Call, a: &[Value], env: &mut Env, want: Ordering) -> Result<f64> {
+    if (0..a.len()).any(|i| c.arg(i).has_date()) {
+        return match extreme_date(c, a, env, want)? {
+            Some(date) => cast::to_f64(&date, &Type { dated: true, ..Type::varchar(0, Collation::UTF8MB4_BIN) }, env),
+            None => Ok(0.0),
+        };
+    }
+    let mut best = cast::to_f64(&a[0], c.arg(0), env)?;
+    for (i, v) in a.iter().enumerate().skip(1) {
+        let r = cast::to_f64(v, c.arg(i), env)?;
+        if r.partial_cmp(&best) == Some(want) {
+            best = r;
         }
     }
     Ok(best)

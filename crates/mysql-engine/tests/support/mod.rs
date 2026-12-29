@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use kv_store::{Store, StoreOptions};
-use mysql_engine::{Access, ClientOptions, Column, Directory, Done, Engine, Login, Options, Session, Sink, Work, WorkOptions};
+use mysql_engine::{Access, ClientOptions, Column, Directory, Done, Engine, Login, Options, Room, Session, Sink, Work, WorkOptions};
 use mysql_types::{Result, Value, Zone, value};
 use pg_storage::{Objects, StorageConfig};
 use std::sync::Arc;
@@ -17,6 +17,7 @@ pub struct Server {
     pub work: Arc<Work>,
     pub log: Arc<Log>,
     options: StoreOptions,
+    room: Option<Arc<dyn Room>>,
     _dir: Arc<tempfile::TempDir>,
 }
 
@@ -39,17 +40,25 @@ impl Server {
     }
 
     pub async fn on(options: impl FnOnce(&mut WorkOptions), store: StoreOptions) -> Server {
-        let s = Server::bare(options, store, None).await;
+        let s = Server::bare(options, store, None, None).await;
         s.connect(None).await.run("CREATE DATABASE test").await;
         s
     }
 
     /// With a control plane, and no database in it.
     pub async fn start_with(directory: Option<Arc<dyn Directory>>) -> Server {
-        Server::bare(|_| {}, StoreOptions::default(), directory).await
+        Server::bare(|_| {}, StoreOptions::default(), directory, None).await
     }
 
-    async fn bare(options: impl FnOnce(&mut WorkOptions), mut store: StoreOptions, directory: Option<Arc<dyn Directory>>) -> Server {
+    /// Its memory is counted there.
+    #[allow(dead_code)]
+    pub async fn within(room: Arc<dyn Room>) -> Server {
+        let s = Server::bare(|_| {}, StoreOptions::default(), None, Some(room)).await;
+        s.connect(None).await.run("CREATE DATABASE test").await;
+        s
+    }
+
+    async fn bare(options: impl FnOnce(&mut WorkOptions), mut store: StoreOptions, directory: Option<Arc<dyn Directory>>, room: Option<Arc<dyn Room>>) -> Server {
         let dir = Arc::new(tempfile::tempdir().unwrap());
         let spill = dir.path().join("spill");
         std::fs::create_dir(&spill).unwrap();
@@ -61,8 +70,8 @@ impl Server {
         let options = store.clone();
         let store = Store::new(log.clone(), store).unwrap();
         store.create(TENANT, Duration::from_secs(3600)).await.unwrap();
-        let engine = Engine::open(Options { store: store.clone(), tenant: TENANT.into(), work: work.clone(), directory: directory.clone(), sleepers: None, room: None }).await.unwrap();
-        Server { engine, store, directory, work, log, options, _dir: dir }
+        let engine = Engine::open(Options { store: store.clone(), tenant: TENANT.into(), work: work.clone(), directory: directory.clone(), sleepers: None, room: room.clone() }).await.unwrap();
+        Server { engine, store, directory, work, log, options, room, _dir: dir }
     }
 
     /// The node is gone, wherever it was in its work: another has the database now.
@@ -74,8 +83,8 @@ impl Server {
         log.fence(TENANT).await.unwrap();
         let options = StoreOptions { spill_dir: Some(self._dir.path().join(format!("changes-{n}"))), ..self.options.clone() };
         let store = Store::new(log.clone(), options.clone()).unwrap();
-        let engine = Engine::open(Options { store: store.clone(), tenant: TENANT.into(), work: self.work.clone(), directory: self.directory.clone(), sleepers: None, room: None }).await.unwrap();
-        Server { engine, store, directory: self.directory.clone(), work: self.work.clone(), log, options, _dir: self._dir.clone() }
+        let engine = Engine::open(Options { store: store.clone(), tenant: TENANT.into(), work: self.work.clone(), directory: self.directory.clone(), sleepers: None, room: self.room.clone() }).await.unwrap();
+        Server { engine, store, directory: self.directory.clone(), work: self.work.clone(), log, options, room: self.room.clone(), _dir: self._dir.clone() }
     }
 
     /// What the database takes in object storage once it is unloaded, with nothing kept of its history.
@@ -83,7 +92,7 @@ impl Server {
         self.log.set_retention(TENANT, Duration::ZERO).await.unwrap();
         self.engine.close().await.unwrap();
         let bytes = self.log.stored_bytes(TENANT).await.unwrap().0;
-        let engine = Engine::open(Options { store: self.store.clone(), tenant: TENANT.into(), work: self.work.clone(), directory: self.directory.clone(), sleepers: None, room: None }).await.unwrap();
+        let engine = Engine::open(Options { store: self.store.clone(), tenant: TENANT.into(), work: self.work.clone(), directory: self.directory.clone(), sleepers: None, room: self.room.clone() }).await.unwrap();
         (Server { engine, ..self }, bytes)
     }
 
@@ -91,8 +100,8 @@ impl Server {
     pub async fn restart(self) -> Server {
         self.engine.close().await.unwrap();
         let work = self.work;
-        let engine = Engine::open(Options { store: self.store.clone(), tenant: TENANT.into(), work: work.clone(), directory: self.directory.clone(), sleepers: None, room: None }).await.unwrap();
-        Server { engine, store: self.store, directory: self.directory, work, log: self.log, options: self.options, _dir: self._dir }
+        let engine = Engine::open(Options { store: self.store.clone(), tenant: TENANT.into(), work: work.clone(), directory: self.directory.clone(), sleepers: None, room: self.room.clone() }).await.unwrap();
+        Server { engine, store: self.store, directory: self.directory, work, log: self.log, options: self.options, room: self.room, _dir: self._dir }
     }
 
     pub async fn connect(&self, database: Option<&str>) -> Client {

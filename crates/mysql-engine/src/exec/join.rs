@@ -324,7 +324,10 @@ async fn hash_of(cx: &mut Cx<'_>, block: &mut Block, keys: &[HashKey], side: Sid
         if v.is_null() && !k.null_safe {
             return Ok(None);
         }
-        key_part(&v, &e.ty, &k.by, cx.env, &mut out)?;
+        match k.exact {
+            true => super::exact_part(&v, &mut out),
+            false => key_part(&v, &e.ty, &k.by, cx.env, &mut out)?,
+        }
     }
     Ok(Some(out))
 }

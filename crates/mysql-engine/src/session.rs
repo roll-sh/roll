@@ -319,8 +319,20 @@ impl Session {
             exec::turns::hand_on();
         }
         for tries in 1.. {
+            let began = Instant::now();
             let out = parse(&mode, tree);
-            if tries > 3 || !matches!(&out, Err(e) if e.code == 1041) || !self.waits_for_room(tree, tries).await? {
+            let short = matches!(&out, Err(e) if e.code == 1041);
+            // Each time it may turn out to need more, and somebody else have taken that meanwhile: its time counts, and not how
+            // often. What it does once more is a part of that, or one that never waits for long would never end.
+            if tries > 1 {
+                self.killer.place().has_waited(began.elapsed());
+                if short && self.killer.place().patience_left().is_zero() {
+                    tree.give_up();
+                    self.has_room_enough();
+                    return Err(Error::new(1041, "Out of memory: others have too much of it for this statement now: try again in a moment"));
+                }
+            }
+            if !short || !self.waits_for_room(tree, tries).await? {
                 // (What is left of a place that was kept for it is for the statement itself.)
                 if out.is_err() {
                     self.has_room_enough();
@@ -345,7 +357,7 @@ impl Session {
     }
 
     /// `kept` had no room: a place is kept for it, unless it is part of a program's statement.
-    async fn waits_for_room(&self, kept: &mut Kept, tries: u32) -> Result<bool> {
+    pub(crate) async fn waits_for_room(&self, kept: &mut Kept, tries: u32) -> Result<bool> {
         let wanted = kept.give_up();
         if wanted == 0 || self.programs.nested.is_some() {
             return Ok(false);
@@ -356,11 +368,33 @@ impl Session {
         self.larger_place(wanted, tries).await.map(|()| true)
     }
 
+    /// What a statement that can't begin again binds found no room (`e`), and gave back what it had: it waits where it is, no
+    /// longer than for a row, until there is as much room as it lacked and it is its turn.
+    pub(crate) async fn waits_where_it_is(&self, waits: &mut budget::line::InMiddle<'_>, since: Instant, e: Error) -> Result<()> {
+        let place = self.killer.place();
+        let (Some(lacks), Some(room)) = (place.lacks(), &self.engine.room) else { return Err(e) };
+        let room = room.hold();
+        place.keeps_no_more();
+        waits.was_refused(room.fits(lacks));
+        loop {
+            let began = Instant::now();
+            if since.elapsed() > place.patience() / 3 || place.patience_midway().is_zero() || !waits.may(place.holds(), lacks, &room, self.engine.held.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(e);
+            }
+            // (First: whoever was refused with room there would try without a pause.)
+            self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(Duration::from_millis(20)))).await?;
+            place.has_waited_midway(began.elapsed());
+            if waits.is_its_turn(std::ptr::from_ref(place).addr(), lacks, |n| room.fits(n)) {
+                return Ok(());
+            }
+        }
+    }
+
     /// The statement that ran, whose tree is gone, is to begin again from its text: there is room for all of it now.
     async fn goes_back(&mut self, tree: &mut Kept) -> Result<bool> {
         let Some(wanted) = self.anew.wanted.take() else {
             self.anew = Anew::default();
-            self.has_room_enough();
+            self.leaves_place();
             return Ok(false);
         };
         tree.is(0);

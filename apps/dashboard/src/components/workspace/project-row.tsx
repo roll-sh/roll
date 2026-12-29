@@ -23,6 +23,9 @@ export function resourceAt(pathname: string, stream?: string): { kind: ResourceK
     const ref = decodeURIComponent(m[2]);
     return ["visit", "alerts"].includes(ref) && kind === "service" ? null : { kind, ref };
   }
+  // A repository's own pages light the project that holds it.
+  const at = pathname.split("/").filter(Boolean);
+  if (at.length > 1 && at[0] !== "dashboard") return { kind: "repo", ref: `${at[0]}/${at[1]}` };
   return pathname === "/dashboard/streams" && stream ? { kind: "stream", ref: stream } : null;
 }
 

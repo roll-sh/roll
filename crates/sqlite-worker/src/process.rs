@@ -1,14 +1,18 @@
 //! The worker processes of a node.
 
+use budget::cores::Cores;
 use budget::{Budget, Hold, Share, Who};
 use crate::control::{self, Order};
 use crate::db::Error;
 use crate::wire::{FRAME, MAX_ROW};
+use crate::turns::{AtWork, Seats};
 use crate::worker::READY;
 use crate::{Limits, MARK};
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, Read};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -54,6 +58,8 @@ pub struct Config {
     pub settle: Duration,
     /// The process that workers are forked from stays this long after the last start, so that the next one is quick.
     pub warm: Duration,
+    /// Who computes when many want to: the node's, for everything on it that takes turns.
+    pub cores: Arc<Cores>,
 }
 
 impl Config {
@@ -67,6 +73,7 @@ impl Config {
             wait: Duration::from_secs(5),
             settle: Duration::from_secs(30),
             warm: Duration::from_secs(10),
+            cores: Cores::of_machine(),
         }
     }
 }
@@ -137,6 +144,7 @@ pub struct Pool {
     pub(crate) answers: [Lane; 3],
     pub(crate) moving: Arc<Budget>,
     running: Arc<AtomicUsize>,
+    seats: Arc<Seats>,
     nursery: tokio::sync::Mutex<Kept>,
 }
 
@@ -171,7 +179,7 @@ impl Pool {
             Lane { size, room: Budget::of_parts(share, size), waiting: Budget::of_parts(Share { node: most, owner: half, database: half }, 1) }
         });
         cfg.limits.answer_bytes = cfg.limits.answer_bytes.min((room.answers[2].0 - FRAME) as u64);
-        Arc::new(Pool { workers: Budget::new(cfg.workers), memory: Budget::new(room.sent), answers, moving: Budget::new(room.moving), cfg, running: Arc::default(), nursery: Default::default() })
+        Arc::new(Pool { workers: Budget::new(cfg.workers), memory: Budget::new(room.sent), answers, moving: Budget::new(room.moving), seats: Seats::new(cfg.cores.clone()), cfg, running: Arc::default(), nursery: Default::default() })
     }
 
     /// How many workers there can be at a time.
@@ -194,19 +202,20 @@ impl Pool {
         self.running.load(Ordering::Relaxed)
     }
 
-    pub(crate) async fn take(self: &Arc<Self>, who: &Who) -> Result<Worker, Error> {
+    /// `tell` hears of the working time that nobody asked about when the worker ends.
+    pub(crate) async fn take(self: &Arc<Self>, who: &Who, tell: Tell) -> Result<Worker, Error> {
         let slot = self.workers.wait(who, 1, Instant::now() + self.cfg.wait).await.map_err(Error::Full)?;
         let mut kept = self.nursery.lock().await;
         kept.started += 1;
         // (It is there, unless something killed it: then its workers are gone too, and a new one starts.)
-        let mut worker = match kept.last.upgrade().and_then(|n| n.fork(kept.started).ok()) {
+        let mut worker = match kept.last.upgrade().and_then(|n| n.fork(kept.started, &self.seats).ok()) {
             Some(w) => w,
             None => {
                 let (cfg, running) = (self.cfg.clone(), self.running.clone());
                 let nursery = tokio::task::spawn_blocking(move || Nursery::start(&cfg, running)).await.map_err(io::Error::other).flatten().map_err(Error::Start)?;
                 let nursery = Arc::new(nursery);
                 kept.last = Arc::downgrade(&nursery);
-                nursery.fork(kept.started).map_err(Error::Start)?
+                nursery.fork(kept.started, &self.seats).map_err(Error::Start)?
             }
         };
         if !self.cfg.warm.is_zero() {
@@ -231,7 +240,7 @@ impl Pool {
                 });
             }
         }
-        worker.slot = Some(slot);
+        (worker.slot, worker.tell) = (Some(slot), Some(tell));
         Ok(worker)
     }
 }
@@ -277,7 +286,22 @@ struct Nursery {
     /// Taken when it's dropped.
     child: Option<Child>,
     running: Arc<AtomicUsize>,
+    processes: Mutex<Processes>,
 }
+
+/// The processes of a nursery's workers, as it says them.
+#[derive(Default)]
+struct Processes {
+    of: HashMap<u64, u32>,
+    said: Vec<u8>,
+    /// Workers that ended before it said theirs.
+    over: HashSet<u64>,
+    /// It's gone, and its workers with it: their numbers may be anybody's.
+    ended: bool,
+}
+
+/// Told of processor time, in microseconds.
+pub(crate) type Tell = Arc<dyn Fn(u64) + Send + Sync>;
 
 impl Nursery {
     fn start(cfg: &Config, running: Arc<AtomicUsize>) -> io::Result<Self> {
@@ -291,7 +315,7 @@ impl Nursery {
         // (It has the other end of the socket: rolld wouldn't see the nursery end.)
         drop(command);
         running.fetch_add(1, Ordering::Relaxed);
-        let mut nursery = Nursery { orders, pid: child.id(), child: Some(child), running };
+        let mut nursery = Nursery { orders, pid: child.id(), child: Some(child), running, processes: Mutex::default() };
         nursery.orders.set_read_timeout(Some(READY_IN))?;
         let said = line(&nursery.orders).map_err(|e| io::Error::other(format!("it wasn't ready within {} s ({e})", READY_IN.as_secs())))?;
         match said.as_str() {
@@ -304,12 +328,26 @@ impl Nursery {
         }
     }
 
-    fn fork(self: Arc<Self>, id: u64) -> io::Result<Worker> {
+    fn fork(self: Arc<Self>, id: u64, seats: &Arc<Seats>) -> io::Result<Worker> {
         // (A worker that doesn't take an order in this time is ended.)
         let (orders, theirs) = pair(Duration::from_millis(200))?;
         control::send(&self.orders, Order::Fork { id }, Some(theirs.as_fd()))?;
         self.running.fetch_add(1, Ordering::Relaxed);
-        Ok(Worker { id, orders, nursery: self, dead: AtomicBool::new(false), slot: None })
+        // (So that what it says is never too much for its socket.)
+        drop(self.hear());
+        Ok(Worker { id, orders, nursery: self, dead: AtomicBool::new(false), slot: None, worked: Mutex::default(), at_work: Mutex::default(), awaken: Arc::default(), seats: seats.clone(), tell: None })
+    }
+
+    fn hear(&self) -> parking_lot::MutexGuard<'_, Processes> {
+        let mut p = self.processes.lock();
+        let (more, ended) = control::processes(&self.orders, &mut p.said);
+        for (id, pid) in more {
+            if !p.over.remove(&id) {
+                p.of.insert(id, pid);
+            }
+        }
+        p.ended |= ended;
+        p
     }
 }
 
@@ -352,9 +390,108 @@ pub(crate) struct Worker {
     nursery: Arc<Nursery>,
     dead: AtomicBool,
     slot: Option<Hold>,
+    worked: Mutex<Worked>,
+    tell: Option<Tell>,
+    /// Its statements, which [`crate::turns`] looks after, and what wakes that when one begins.
+    pub at_work: Mutex<AtWork>,
+    pub awaken: Arc<tokio::sync::Notify>,
+    pub seats: Arc<Seats>,
+}
+
+#[derive(Default)]
+struct Worked {
+    /// Its process, and how much of its processor time is counted, in microseconds, once somebody looked. The process's number is its
+    /// own while this is held and the worker isn't `dead`.
+    clock: Option<(u32, u64)>,
+    /// The process itself, whatever becomes of its number: signals go there. (Without it, it never stands still.)
+    handle: Option<OwnedFd>,
+    /// What was counted of it altogether.
+    had: u64,
+    /// For how long it was made to stand still, and since when it does.
+    stood: Duration,
+    still: Option<Instant>,
 }
 
 impl Worker {
+    /// Its processor time since the last look, in microseconds, of all that runs in it: the kernel's word, not its own. (Also of one
+    /// that crashed: it's reaped only when it's told to end.) Its start isn't in it: that belongs to the wake. Several statements that
+    /// run at once are one count: whoever looks has what is new for all of them.
+    ///
+    /// What isn't known yet is in the next look: which process it is, or what its start took. Whoever ends it looks last
+    /// ([`Worker::kill`]). Where the kernel doesn't say, it's `passed`, the time since whoever asks began: too much rather than nothing.
+    pub fn worked(&self, passed: Duration) -> u64 {
+        self.look().unwrap_or_else(|| {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("this system doesn't say how much processor time SQLite's processes had: working time (work_ms) counts the time that statements took instead, their waiting too, and no database makes room for others"));
+            passed.as_micros() as u64
+        })
+    }
+
+    /// The same, or nothing where the kernel doesn't say.
+    pub fn look(&self) -> Option<u64> {
+        let mut w = self.worked.lock();
+        if self.dead() { Some(0) } else { self.count(&mut w) }
+    }
+
+    fn count(&self, w: &mut Worked) -> Option<u64> {
+        if w.clock.is_none() {
+            let Some(pid) = self.nursery.hear().of.get(&self.id).copied() else { return Some(0) };
+            let Some(start) = control::start(&self.orders) else { return Some(0) };
+            (w.clock, w.handle) = (Some((pid, start)), handle(pid));
+        }
+        let (pid, before) = w.clock.as_mut()?;
+        let now = processor_us(*pid);
+        // (Its socket ends before its workers do, so as long as it's there the number was the worker's.)
+        if self.nursery.hear().ended {
+            w.handle = None;
+            return Some(0);
+        }
+        let new = more(before, now?);
+        w.had += new;
+        Some(new)
+    }
+
+    /// Whoever pays for it hears of so much working time.
+    pub fn tell(&self, work_us: u64) {
+        if work_us > 0 && let Some(tell) = &self.tell {
+            tell(work_us);
+        }
+    }
+
+    /// All that was counted of it so far, in microseconds.
+    pub fn had(&self) -> u64 {
+        self.worked.lock().had
+    }
+
+    /// Whether it stands still from now on: nothing of it computes then, and what it's sent waits.
+    pub fn stand(&self, still: bool) {
+        let mut w = self.worked.lock();
+        if self.dead() || still == w.still.is_some() {
+            return;
+        }
+        if w.handle.as_ref().is_some_and(|h| signal(h, still)) {
+            let since = std::mem::replace(&mut w.still, still.then(Instant::now));
+            w.stood += since.map_or(Duration::ZERO, |s| s.elapsed());
+        }
+    }
+
+    /// How long it has stood still so far.
+    pub fn stood(&self) -> Duration {
+        let w = self.worked.lock();
+        w.stood + w.still.map_or(Duration::ZERO, |s| s.elapsed())
+    }
+
+    /// It computes on these cores only, all its threads. (Best effort: where the system doesn't let it, the kernel shares them.)
+    pub fn bind(&self, cores: &[usize]) {
+        let w = self.worked.lock();
+        if !self.dead()
+            && let Some((pid, _)) = w.clock
+            && !self.nursery.hear().ended
+        {
+            bind(pid, cores);
+        }
+    }
+
     pub fn order(&self, order: Order, socket: Option<BorrowedFd<'_>>) -> io::Result<()> {
         control::send(&self.orders, order, socket).inspect_err(|_| self.kill())
     }
@@ -367,15 +504,31 @@ impl Worker {
         tokio::net::UnixStream::from_std(ours)
     }
 
-    /// End it, now. Nothing it says counts any more.
+    /// End it, now. Nothing it says counts any more. What it worked since the last look does, for whoever its database's meter tells.
     pub fn kill(&self) {
-        if self.dead.swap(true, Ordering::Relaxed) {
+        let mut w = self.worked.lock();
+        if self.dead() {
             return;
         }
-        // (It says something only if it couldn't begin.)
-        if self.orders.set_nonblocking(true).is_ok()
+        let rest = self.count(&mut w).unwrap_or(0);
+        self.dead.store(true, Ordering::Relaxed);
+        let since = w.still.take();
+        w.stood += since.map_or(Duration::ZERO, |s| s.elapsed());
+        let began = w.clock.is_some();
+        drop(w);
+        self.tell(rest);
+        self.awaken.notify_one();
+        let mut p = self.nursery.hear();
+        if p.of.remove(&self.id).is_none() && !p.ended {
+            p.over.insert(self.id);
+        }
+        drop(p);
+        // (Why it couldn't begin. What one says that has begun is a tenant's word, and nobody's to read.)
+        if !began
+            && self.orders.set_nonblocking(true).is_ok()
             && let Ok(why) = line(&self.orders)
             && !why.is_empty()
+            && !why.starts_with('\0')
         {
             tracing::error!(why, "a worker of SQLite's ended before it began");
         }
@@ -390,6 +543,90 @@ impl Worker {
         self.dead.load(Ordering::Relaxed)
     }
 }
+
+/// What is new since `before`, which it is then.
+fn more(before: &mut u64, now: u64) -> u64 {
+    let more = now.saturating_sub(*before);
+    *before += more;
+    more
+}
+
+/// The processor time that process `pid` has had, in microseconds.
+#[cfg(target_os = "linux")]
+fn processor_us(pid: u32) -> Option<u64> {
+    let (mut clock, mut t) = (0, libc::timespec { tv_sec: 0, tv_nsec: 0 });
+    let read = unsafe { libc::clock_getcpuclockid(pid as libc::pid_t, &mut clock) == 0 && libc::clock_gettime(clock, &mut t) == 0 };
+    read.then_some(t.tv_sec as u64 * 1_000_000 + t.tv_nsec as u64 / 1_000)
+}
+
+/// Development only.
+#[cfg(not(target_os = "linux"))]
+fn processor_us(_: u32) -> Option<u64> {
+    None
+}
+
+/// The cores this process may use.
+#[cfg(target_os = "linux")]
+pub(crate) fn allowed() -> Vec<usize> {
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let read = unsafe { libc::sched_getaffinity(0, size_of_val(&set), &mut set) } == 0;
+    (0..libc::CPU_SETSIZE as usize).filter(|core| read && unsafe { libc::CPU_ISSET(*core, &set) }).collect()
+}
+
+/// What names the process `pid` for as long as this is kept, and nobody else once it's gone.
+#[cfg(target_os = "linux")]
+fn handle(pid: u32) -> Option<OwnedFd> {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd >= 0 {
+        return Some(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+    }
+    let error = io::Error::last_os_error();
+    // (One that has ended meanwhile has none, and that says nothing of the system.)
+    if error.raw_os_error() != Some(libc::ESRCH) {
+        SAID.call_once(|| tracing::warn!(%error, "this system gives no handle of a process (pidfd): SQLite's processes are never stopped, and an owner's databases can take the processor time of the others'"));
+    }
+    None
+}
+
+/// Stop a process, or let it go on. Whether it's there.
+#[cfg(target_os = "linux")]
+fn signal(process: &OwnedFd, still: bool) -> bool {
+    let signal = if still { libc::SIGSTOP } else { libc::SIGCONT };
+    unsafe { libc::syscall(libc::SYS_pidfd_send_signal, process.as_raw_fd(), signal, std::ptr::null::<libc::siginfo_t>(), 0) == 0 }
+}
+
+/// Development only.
+#[cfg(not(target_os = "linux"))]
+fn handle(_: u32) -> Option<OwnedFd> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn signal(_: &OwnedFd, _: bool) -> bool {
+    false
+}
+
+/// Every thread of the process `pid`. (It has all it will ever have.)
+#[cfg(target_os = "linux")]
+fn bind(pid: u32, cores: &[usize]) {
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    cores.iter().for_each(|core| unsafe { libc::CPU_SET(*core, &mut set) });
+    for thread in std::fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten() {
+        if let Some(thread) = thread.file_name().to_str().and_then(|t| t.parse().ok()) {
+            unsafe { libc::sched_setaffinity(thread, size_of_val(&set), &set) };
+        }
+    }
+}
+
+/// Development only.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn allowed() -> Vec<usize> {
+    vec![]
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bind(_: u32, _: &[usize]) {}
 
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -410,6 +647,12 @@ mod tests {
             let database = (node / 4).max(128);
             (node, Room::of(Share { node: node * MB, owner: (node / 2).max(database) * MB, database: database * MB }))
         })
+    }
+
+    #[test]
+    fn working_time_is_what_is_new() {
+        let mut before = 1_000;
+        assert_eq!([5_000, 5_000, 5_600].map(|now| more(&mut before, now)), [4_000, 0, 600]);
     }
 
     #[test]

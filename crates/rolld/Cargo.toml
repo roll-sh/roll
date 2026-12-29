@@ -150,6 +150,7 @@ fips = ["roll-tls/fips", "roll-secrets/fips", "roll-seal/fips", "instant-acme/fi
 
 [dev-dependencies]
 thread-heap.workspace = true
+tokio-tungstenite.workspace = true
 roll-gateway = { workspace = true, features = ["agent"] }
 aws-sdk-s3.workspace = true
 aws-smithy-http-client.workspace = true

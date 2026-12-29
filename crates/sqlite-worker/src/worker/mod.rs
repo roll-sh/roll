@@ -3,6 +3,7 @@
 mod confine;
 mod sql;
 mod sys;
+mod turns;
 mod vfs;
 
 use crate::Limits;
@@ -13,7 +14,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
 /// Runs code of a test in the worker, as a tenant would who found a bug in SQLite.
@@ -25,6 +26,8 @@ pub struct Running {
     /// The number of its request, as rolld counts them too, and SQLite's side of it while it's open.
     now: Mutex<(u64, *mut ffi::sqlite3)>,
     stopped: AtomicBool,
+    /// A request that is to stop, and isn't here yet: it comes on another socket than the order to.
+    early: AtomicU64,
 }
 // SQLite lets another thread interrupt a connection that's open: the pointer is only used under the lock, and taken out of it first.
 unsafe impl Send for Running {}
@@ -32,14 +35,14 @@ unsafe impl Sync for Running {}
 
 impl Running {
     fn new() -> Arc<Self> {
-        Arc::new(Running { now: Mutex::new((0, std::ptr::null_mut())), stopped: AtomicBool::new(false) })
+        Arc::new(Running { now: Mutex::new((0, std::ptr::null_mut())), stopped: AtomicBool::new(false), early: AtomicU64::new(0) })
     }
 
     /// The next request begins.
     fn next(&self) {
         let mut now = self.now.lock();
         now.0 += 1;
-        self.stopped.store(false, Ordering::Relaxed);
+        self.stopped.store(self.early.load(Ordering::Relaxed) == now.0, Ordering::Relaxed);
     }
 
     pub fn open(&self, db: *mut ffi::sqlite3) {
@@ -52,6 +55,9 @@ impl Running {
 
     fn stop(&self, request: u64) {
         let now = self.now.lock();
+        if request > now.0 {
+            self.early.store(request, Ordering::Relaxed);
+        }
         if now.0 == request {
             self.stopped.store(true, Ordering::Relaxed);
             if !now.1.is_null() {
@@ -97,6 +103,10 @@ pub fn worker_main() -> ! {
                 -1 => {}
                 pid => {
                     workers.insert(id, pid);
+                    // (Said here and not by the worker, which a tenant's code can be in: rolld reads that process's clock.)
+                    if std::io::Write::write_all(&mut &orders, &control::forked(id, pid as u32)).is_err() {
+                        break;
+                    }
                 }
             },
             (Order::End { id }, _) => {
@@ -186,10 +196,21 @@ fn has_memory(limits: &Limits) -> Result<(), String> {
 /// The whole life of a worker.
 fn work(orders: UnixStream, limits: Limits, nursery: u32) -> ! {
     match prepare(&limits, nursery) {
-        Ok(jobs) => obey(orders, limits, jobs),
+        Ok(jobs) => {
+            // (Before its first order: no tenant's code has run here yet, so rolld can believe it. It takes the first of these only.)
+            let _ = std::io::Write::write_all(&mut &orders, &control::began(process_us()));
+            obey(orders, limits, jobs)
+        }
         Err(why) => say(&orders, &why),
     }
     unsafe { libc::_exit(0) }
+}
+
+/// The processor time this process has had, in microseconds.
+fn process_us() -> u64 {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let read = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) } == 0;
+    if read { t.tv_sec as u64 * 1_000_000 + t.tv_nsec as u64 / 1_000 } else { 0 }
 }
 
 /// [`worker_main`] for tests of the confinement: SQL has a function `roll_probe(text)`, which calls `probe`.
@@ -279,6 +300,7 @@ fn serve(id: u64, socket: Arc<UnixStream>, shared: Arc<vfs::Shared>, running: Ar
                     ToWorker::Describe { sql: text, fresh } => sql.describe(&text, fresh),
                     _ => break,
                 };
+                sql.connection().turn.leave();
                 (result, sql.state(), std::mem::take(&mut sql.connection().cost))
             }
         };

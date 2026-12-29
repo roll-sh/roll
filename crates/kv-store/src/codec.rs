@@ -229,6 +229,12 @@ pub fn unseal(stored: &Bytes, raw: usize) -> Result<Bytes> {
     Ok(out.into())
 }
 
+/// The same in memory of its own. (A piece that didn't pack is a part of `stored`, and that of all that was read with it.)
+pub fn unseal_own(stored: &Bytes, raw: usize) -> Result<Bytes> {
+    let out = unseal(stored, raw)?;
+    Ok(if out.as_ptr() == stored.as_ptr() { Bytes::copy_from_slice(&out) } else { out })
+}
+
 /// The same of what comes in parts, one after the other.
 pub struct Unpack {
     to: zstd::stream::write::Decoder<'static, Room>,

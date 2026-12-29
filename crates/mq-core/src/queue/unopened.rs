@@ -17,22 +17,26 @@ use tracing::{error, info, warn};
 const PATIENCE: Duration = Duration::from_secs(30);
 /// How often it's said that the queue still can't be opened.
 const SAY_AGAIN: Duration = Duration::from_secs(60);
+/// How long whoever needs it at once waits for it to open.
+pub(crate) const OPENS_WITHIN: Duration = PATIENCE;
 /// Between two tries, at most.
 const TRY_AGAIN: Duration = Duration::from_secs(5);
 const MAILBOX: usize = 4096;
 
-/// Put the queue `meta` into its vhost, or something in its place until it opens.
-pub(crate) async fn open(vh: &Arc<VHost>, meta: QueueMeta, generation: String) {
+/// Put the queue `meta` into its vhost, or something in its place until it opens: after `within` at
+/// the latest.
+pub(crate) async fn open(vh: &Arc<VHost>, meta: QueueMeta, within: Duration) {
     // In a task of its own, so that a panic is one more way not to open.
-    let first = tokio::spawn({
-        let (vh, meta, generation) = (vh.clone(), meta.clone(), generation.clone());
-        async move { vh.start_queue(meta, &generation).await }
+    let mut first = tokio::spawn({
+        let (vh, meta) = (vh.clone(), meta.clone());
+        async move { vh.start_queue(meta).await }
     });
-    match first.await.unwrap_or_else(|e| Err(panicked(&meta, e))) {
-        Ok(q) => vh.restore_queue(q),
-        Err(e) => {
+    match tokio::time::timeout(within, &mut first).await.map(|r| r.unwrap_or_else(|e| Err(panicked(&meta, e)))) {
+        Ok(Ok(q)) => vh.restore_queue(q),
+        Err(_) => stand_in(vh, meta, Some(first)),
+        Ok(Err(e)) => {
             warn!(vhost = %vh.name, queue = %meta.name, error = %e, "a queue can't be opened; trying again, and what's sent to it waits");
-            stand_in(vh, meta, generation)
+            stand_in(vh, meta, None)
         }
     }
 }
@@ -41,7 +45,7 @@ fn panicked(meta: &QueueMeta, e: JoinError) -> AmqpError {
     AmqpError::internal(format!("queue '{}': opening it panicked: {e}", meta.name))
 }
 
-fn stand_in(vh: &Arc<VHost>, meta: QueueMeta, generation: String) {
+fn stand_in(vh: &Arc<VHost>, meta: QueueMeta, trying: Option<JoinHandle<Result<QueueRef>>>) {
     let kind = vh.kind_of(&meta).unwrap_or(QueueType::Classic);
     let shared = Arc::new(QueueShared::default());
     shared.unopened.store(true, Ordering::Release);
@@ -55,14 +59,15 @@ fn stand_in(vh: &Arc<VHost>, meta: QueueMeta, generation: String) {
     let me = Arc::downgrade(&handle);
     // In its place before the first try: only what is there is replaced.
     vh.restore_queue(handle);
-    tokio::spawn(Unopened { vh: Arc::downgrade(vh), me, meta, generation, shared, rx, srx }.run());
+    tokio::spawn(Unopened { vh: Arc::downgrade(vh), me, meta, trying: trying.map(Try), shared, rx, srx }.run());
 }
 
 struct Unopened {
     vh: Weak<VHost>,
     me: Weak<QueueHandle>,
     meta: QueueMeta,
-    generation: String,
+    /// The first try, if it still goes on.
+    trying: Option<Try>,
     shared: Arc<QueueShared>,
     rx: mpsc::Receiver<QueueCmd>,
     srx: mpsc::Receiver<StreamCmd>,
@@ -116,7 +121,7 @@ impl Unopened {
         let mut stop = self.shared.stopping.subscribe();
         let (mut held, mut held_stream) = (Vec::new(), Vec::new());
         let (mut tries, mut said) = (1u32, since);
-        let mut trying: Option<Try> = None;
+        let mut trying = self.trying.take();
         let mut next = since + Duration::from_millis(100);
         let mut patient = true;
         loop {
@@ -131,8 +136,8 @@ impl Unopened {
                 }
                 _ = tokio::time::sleep_until(next), if trying.is_none() => {
                     let vh = self.vh.upgrade()?;
-                    let (meta, generation) = (self.meta.clone(), self.generation.clone());
-                    trying = Some(Try(tokio::spawn(async move { vh.start_queue(meta, &generation).await })));
+                    let meta = self.meta.clone();
+                    trying = Some(Try(tokio::spawn(async move { vh.start_queue(meta).await })));
                 }
                 r = async { (&mut trying.as_mut().expect("guarded").0).await }, if trying.is_some() => {
                     trying = None;

@@ -300,8 +300,8 @@ export function Canvas({
     };
     for (const [a, b] of edges) {
       add(a, b);
-      // An app says what it uses; who calls it is on its page.
-      if (say.get(b)?.kind !== "service") add(b, a);
+      // An app says what it uses; who calls it is on its page. A repository only names what it deploys.
+      if (say.get(b)?.kind !== "service" && say.get(a)?.kind !== "ci") add(b, a);
     }
     return by;
   }, [edges, say]);

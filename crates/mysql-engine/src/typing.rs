@@ -15,6 +15,7 @@ fn may_be(e: &Expr, of: fn(&Type) -> bool) -> bool {
         ExprKind::Call { function, args } => match function.0.name() {
             "if" => args[1..].iter().any(|a| may_be(a, of)),
             "nullif" => may_be(&args[0], of),
+            name if is_extreme(name) => args.iter().any(|a| may_be(a, of)),
             _ => false,
         },
         ExprKind::Case { whens, otherwise } => whens.iter().map(|w| &w.1).chain(otherwise.as_deref()).any(|e| may_be(e, of)),
@@ -36,6 +37,8 @@ fn may_be_number(e: &Expr) -> bool {
 #[derive(Clone, Copy)]
 pub struct Typing<'a> {
     pub env: &'a Env,
+    /// What is bound goes straight into a text column: a call of constants alone keeps the digits it has too ([`with_its_digits`]).
+    pub kept: bool,
 }
 
 /// Where a constant stands beside what it is compared with.
@@ -189,19 +192,32 @@ pub fn with_its_digits(e: &mut Expr) {
     }
 }
 
-/// Whether it hands on the digits of what it is made of. (CAST and ROUND have their own, and so have columns and aggregates.)
+fn is_extreme(name: &str) -> bool {
+    matches!(name, "least" | "greatest")
+}
+
+/// The first argument whose digits a function hands on, if it does.
+fn hands_on_from(name: &str) -> Option<usize> {
+    match name {
+        "coalesce" | "ifnull" | "greatest" | "least" | "nullif" | "+" | "-" | "*" | "/" | "%" | "neg" | "abs" => Some(0),
+        "if" => Some(1),
+        _ => None,
+    }
+}
+
+/// Whether it hands on the digits of what it is made of. (CAST and ROUND have their own.)
 fn hands_on(e: &mut Expr) -> bool {
     if e.ty.kind != Kind::Decimal {
         return false;
     }
-    let of = |e: &mut Expr| drop(crate::walk::deeper(|| hands_on(e)));
+    let of = |e: &mut Expr| {
+        crate::walk::deeper(|| hands_on(e));
+    };
     match &mut e.kind {
+        // (A constant may have been calculated here already: `Typing::kept`. A slot has what somebody else calculated.)
+        ExprKind::Const(_) | ExprKind::Slot(_) | ExprKind::Outer(..) => {}
         ExprKind::Call { function, args } => {
-            let from = match function.0.name() {
-                "coalesce" | "ifnull" | "greatest" | "least" | "nullif" | "+" | "-" | "*" | "/" | "%" | "neg" | "abs" => 0,
-                "if" => 1,
-                _ => return false,
-            };
+            let Some(from) = hands_on_from(function.0.name()) else { return false };
             Arc::make_mut(&mut function.0).kept = true;
             args.iter_mut().skip(from).for_each(of);
         }
@@ -231,13 +247,16 @@ impl Typing<'_> {
             let c = args.remove(0);
             args.insert(0, self.as_position(c)?);
         }
-        let bound = func::resolve(name, args.iter().map(arg).collect(), self.env)?;
+        let mut bound = func::resolve(name, args.iter().map(arg).collect(), self.env)?;
+        bound.kept = self.kept && hands_on_from(bound.name()).is_some();
         let constants = args.iter().map(|a| match &a.kind {
             ExprKind::Const(v) => Some(v.clone()),
             _ => None,
         }).collect::<Option<Vec<_>>>();
         let (ty, nullable, strength) = (bound.ty.clone(), bound.nullable, bound.coercibility);
-        if let (Some(values), Volatility::Immutable) = (constants, bound.volatility()) {
+        // (`LEAST(TIME'10:00', 5)` is another value if it is counted with: see `as_number`.)
+        let undecided = is_extreme(bound.name()) && ty.is_string() && args.iter().any(|a| a.ty.kind == Kind::Time) && !args.iter().any(|a| a.ty.has_date());
+        if let (Some(values), Volatility::Immutable, false) = (constants, bound.volatility(), undecided) {
             let mut env = self.env.clone();
             env.warnings.clear();
             match bound.eval(&values, &mut env) {
@@ -273,6 +292,11 @@ impl Typing<'_> {
                 let otherwise = otherwise.map(|e| one(*e).map(Box::new)).transpose()?;
                 Ok(Expr { kind: ExprKind::Switch { operand, whens, otherwise }, ty: Type::new(Kind::Double), nullable: e.nullable, strength: Coercibility::Numeric })
             }
+            // (Of a TEXT, and a variable's text is one, it stays the text that it is: `'10:00:00'` is 10.)
+            ExprKind::Call { mut function, args } if is_extreme(function.0.name()) && !e.ty.is_blob() && args.iter().any(|a| a.ty.is_temporal() || a.ty.kind == Kind::Year) => {
+                Arc::make_mut(&mut function.0).compares_numbers();
+                Ok(Expr { kind: ExprKind::Call { function, args }, ty: Type::new(Kind::Double), nullable: e.nullable, strength: Coercibility::Numeric })
+            }
             // (Its first argument is evaluated for both, so only what costs nothing and is the same again.)
             ExprKind::Call { function, args } if function.0.name() == "nullif" && matches!(args[0].kind, ExprKind::Slot(_) | ExprKind::Outer(..)) && is_enum(&args[0].ty) => {
                 let its = args[0].clone();
@@ -285,15 +309,17 @@ impl Typing<'_> {
 
     /// What chooses an ENUM, as its position: beside a number, or as a condition. Anything else as it is.
     pub fn as_position(self, e: Expr) -> Result<Expr> {
-        let chooses = |e: &Expr| matches!(e.kind, ExprKind::Case { .. } | ExprKind::Switch { .. }) || matches!(&e.kind, ExprKind::Call { function, .. } if function.0.name() == "if");
-        if e.ty.is_string() && (may_be(&e, is_enum) || chooses(&e) && may_be(&e, Type::is_temporal)) { self.as_number(e) } else { Ok(e) }
+        let chooses = |e: &Expr| matches!(e.kind, ExprKind::Case { .. } | ExprKind::Switch { .. }) || matches!(&e.kind, ExprKind::Call { function, .. } if function.0.name() == "if" || is_extreme(function.0.name()));
+        let has_year = |e: &Expr| matches!(&e.kind, ExprKind::Call { function, args } if is_extreme(function.0.name()) && args.iter().any(|a| a.ty.kind == Kind::Year));
+        if e.ty.is_string() && (may_be(&e, is_enum) || chooses(&e) && may_be(&e, Type::is_temporal) || has_year(&e)) { self.as_number(e) } else { Ok(e) }
     }
 
     /// Whether a name is a built-in's, as a call may have it.
     pub fn is_builtin(name: &str) -> bool {
-        // Operators have names in the registry that no call can have.
+        // Operators have names in the registry that no call can have, and CAST and CASE have a grammar of their own: in quotes
+        // each is a stored function's name.
         let word = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        word && func::exists(name) && !matches!(name, "and" | "or" | "xor" | "not" | "in" | "between" | "like" | "div" | "neg")
+        word && func::exists(name) && !matches!(name, "and" | "or" | "xor" | "not" | "in" | "between" | "like" | "div" | "neg" | "cast" | "case")
     }
 
     /// A constant that is no date is like none here: where it is an error, [`Typing::literal`] said so.

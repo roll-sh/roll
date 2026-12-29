@@ -1314,6 +1314,8 @@ pub fn placement(row: &Row, params: &[(String, String)]) -> Option<(&'static str
         "mcp_upstream" => "mcp",
         "sqlite" => "sqlite",
         "mysql" => "mysql",
+        // Its card is only a way to it: whoever opens it is asked by roll code.
+        "ci" => "workspace",
         // An unknown kind: the workspace refuses it anyway; check it as the workspace's own.
         _ => "workspace",
     };
@@ -3964,9 +3966,6 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/code/repos/{owner}/{repo}/green", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/starter", "code", R, one(REPO, "repo")),
     row("GET", "/v1/code/repos/{owner}/{repo}/ci/estimate", "code", R, one(REPO, "repo")),
-    // Moving its GitHub Actions jobs to roll turns that on for its owner, who pays for them.
-    row("*", "/v1/code/repos/{owner}/{repo}/ci/actions", "code", ADMIN, one(REPO, "repo")),
-    row("GET", "/v1/code/repos/{owner}/{repo}/ci/actions", "code", R, one(REPO, "repo")),
     row("POST", "/v1/code/repos/{owner}/{repo}/queue/resume", "code", ADMIN, one(REPO, "repo")),
     // A webhook's signing secret (`rlw_…`), when roll made it, is answered once.
     row("*", "/v1/code/repos/{owner}/{repo}/webhooks", "code", ADMIN, one(REPO, "repo")).reveals(&["secret"]),
@@ -4063,6 +4062,11 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/code/owners/{owner}/ci/runners/{runner}", "code", ADMIN, Tgt::Product),
     // Whether its GitHub organisations' jobs run on roll's machines, which it pays for.
     row("*", "/v1/code/owners/{owner}/ci/actions", "code", ADMIN, Tgt::Product),
+    // Its repositories on GitHub, and moving one's jobs, which turns that on.
+    row("GET", "/v1/code/owners/{owner}/ci/actions/repos", "code", R, Tgt::Product),
+    row("POST", "/v1/code/owners/{owner}/ci/actions/repos/{account}/{repo}", "code", ADMIN, Tgt::Product),
+    // The GitHub repositories whose jobs ran here, of every owner the caller works in (roll code picks them).
+    row("GET", "/v1/code/ci/repos", "code", R, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}", "code", ADMIN, Tgt::Product),
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("POST", "/v1/code/review-apps/{id}/rotate", "code", ADMIN, Tgt::Product).reveals(&["token", "secret"]).needs_too(mints_credential),

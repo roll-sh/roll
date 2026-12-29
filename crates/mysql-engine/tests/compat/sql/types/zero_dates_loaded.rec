@@ -1,0 +1,239 @@
+>>> fe9aeda8 s1 CREATE DATABASE dumped
+  ok 1
+>>> c250b9ee s1 USE dumped
+  ok 0
+>>> 214838b8 s1 /*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */
+  ok 0
+>>> 51a6a620 s1 /*!50503 SET NAMES utf8mb4 */
+  ok 0
+>>> 4e3db1c4 s1 /*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */
+  ok 0
+>>> db991453 s1 /*!40103 SET TIME_ZONE='+00:00' */
+  ok 0
+>>> 355064a3 s1 /*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */
+  ok 0
+>>> f0b6861e s1 /*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */
+  ok 0
+>>> 86a53bcf s1 /*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */
+  ok 0
+>>> 0b746c3a s1 /*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */
+  ok 0
+>>> 9fedddfe s1 DROP TABLE IF EXISTS `z`
+  ok 0
+>>> 1b333a4d s1 CREATE TABLE `z` (`id` int NOT NULL AUTO_INCREMENT, `d` date NOT NULL DEFAULT '0000-00-00', `t` date
+  ok 0
+>>> fb048419 s1 LOCK TABLES `z` WRITE
+  ok 0
+>>> b92cb33d s1 /*!40000 ALTER TABLE `z` DISABLE KEYS */
+  ok 0
+>>> 4e88b098 s1 INSERT INTO `z` VALUES (1,'0000-00-00','0000-00-00 00:00:00','0000-00-00 00:00:00',1),(2,'2024-00-10
+  ok 3 id 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 633507be s1 /*!40000 ALTER TABLE `z` ENABLE KEYS */
+  ok 0
+>>> 5170328d s1 UNLOCK TABLES
+  ok 0
+>>> e415acfa s1 /*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */
+  ok 0
+>>> b84088d2 s1 /*!40101 SET SQL_MODE=@OLD_SQL_MODE */
+  ok 0
+>>> 0aaf1747 s1 /*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */
+  ok 0
+>>> 3a552673 s1 /*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */
+  ok 0
+>>> ec0549e1 s1 /*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */
+  ok 0
+>>> 663eb57e s1 SELECT * FROM z ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from dumped.z
+# d date(10) charset 63 not_null multiple_key binary part_key from dumped.z
+# t datetime(19) charset 63 not_null binary from dumped.z
+# s timestamp(19) charset 63 not_null binary from dumped.z
+# n long(11) charset 63 from dumped.z
+  = id | d | t | s | n
+  1 | 0000-00-00 | 0000-00-00 00:00:00 | 0000-00-00 00:00:00 | 1
+  2 | 2024-00-10 | 2024-01-00 10:00:00 | 2024-01-02 03:04:05 | 2
+  3 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-01-02 03:04:05 | 3
+  rows 3
+>>> 4bf7aa22 s1 UPDATE z SET n = n + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> f787c61c s1 UPDATE z SET n = 5, d = d WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b7675c87 s1 UPDATE z SET n = 6, d = '2024-02-01' WHERE id = 2
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8dadf2e8 s1 INSERT INTO z (id, d, t, s) VALUES (1, '2024-01-01', '2024-01-01', '2024-01-01') ON DUPLICATE KEY UP
+  ok 2 id 1
+>>> 70b8ff7c s1 INSERT INTO z (id, d, t, s) VALUES (1, '2024-01-01', '2024-01-01', '2024-01-01') ON DUPLICATE KEY UP
+  ok 2 id 1
+>>> 673eb711 s1 SELECT * FROM z ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from dumped.z
+# d date(10) charset 63 not_null multiple_key binary part_key from dumped.z
+# t datetime(19) charset 63 not_null binary from dumped.z
+# s timestamp(19) charset 63 not_null binary from dumped.z
+# n long(11) charset 63 from dumped.z
+  = id | d | t | s | n
+  1 | 0000-00-00 | 0000-00-00 00:00:00 | 0000-00-00 00:00:00 | 8
+  2 | 2024-02-01 | 2024-01-00 10:00:00 | 2024-01-02 03:04:05 | 6
+  3 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-01-02 03:04:05 | 4
+  rows 3
+>>> 0c19f9ff s1 INSERT INTO z (id) VALUES (9)
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'd' at row 1
+>>> 5a06ac85 s1 INSERT INTO z (id, d, n) VALUES (10, DEFAULT, 1)
+  error 1292 22007 Incorrect datetime value: '0000-00-00 00:00:00' for column 't' at row 1
+>>> 15d420db s1 INSERT INTO z () VALUES ()
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'd' at row 1
+>>> f173f139 s1 UPDATE z SET d = DEFAULT WHERE id = 3
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'd' at row 1
+>>> ab1b1fe5 s1 UPDATE z SET d = DEFAULT(d), n = 11 WHERE id = 10
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 72aad53a s1 CREATE TRIGGER g BEFORE INSERT ON z FOR EACH ROW SET NEW.n = 100
+  ok 0
+>>> fab5fb01 s1 INSERT INTO z (id) VALUES (12)
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'd' at row 1
+>>> 257f3f88 s1 INSERT INTO z (id, d) VALUES (13, '0000-00-00')
+  error 1292 22007 Incorrect datetime value: '0000-00-00 00:00:00' for column 't' at row 1
+>>> 4d889998 s1 REPLACE INTO z (id) VALUES (9)
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'd' at row 1
+>>> 643eb258 s1 SELECT * FROM z ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from dumped.z
+# d date(10) charset 63 not_null multiple_key binary part_key from dumped.z
+# t datetime(19) charset 63 not_null binary from dumped.z
+# s timestamp(19) charset 63 not_null binary from dumped.z
+# n long(11) charset 63 from dumped.z
+  = id | d | t | s | n
+  1 | 0000-00-00 | 0000-00-00 00:00:00 | 0000-00-00 00:00:00 | 8
+  2 | 2024-02-01 | 2024-01-00 10:00:00 | 2024-01-02 03:04:05 | 6
+  3 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-01-02 03:04:05 | 4
+  rows 3
+>>> 7ff73316 s1 SELECT COUNT(*) FROM z WHERE d = 0
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1
+>>> 7da73ba3 s1 DELETE FROM z WHERE d = 0
+  ok 1
+>>> 653eb3eb s1 SELECT * FROM z ORDER BY id
+# id long(11) charset 63 not_null pri_key auto_increment part_key from dumped.z
+# d date(10) charset 63 not_null multiple_key binary part_key from dumped.z
+# t datetime(19) charset 63 not_null binary from dumped.z
+# s timestamp(19) charset 63 not_null binary from dumped.z
+# n long(11) charset 63 from dumped.z
+  = id | d | t | s | n
+  2 | 2024-02-01 | 2024-01-00 10:00:00 | 2024-01-02 03:04:05 | 6
+  3 | 2024-02-29 | 2024-02-29 10:00:00 | 2024-01-02 03:04:05 | 4
+  rows 2
+>>> db367067 s1 SET sql_mode = 'NO_AUTO_VALUE_ON_ZERO'
+  ok 0
+>>> 0a5f63c9 s1 CREATE TABLE y (id INT PRIMARY KEY, d DATE, t DATETIME, n INT)
+  ok 0
+>>> 3599e875 s1 INSERT INTO y VALUES (1, '0000-00-00', '0000-00-00', 1), (2, '2024-00-10', '2024-01-00 10:00:00', 2)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c11bc68c s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 9c9c494f s1 UPDATE y SET n = n + 1
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 84f677c3 s1 ALTER TABLE y ADD INDEX (t)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 594b78d6 s1 ALTER TABLE y ADD COLUMN m INT DEFAULT 1
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 47fe4bdd s1 ALTER TABLE y ADD COLUMN k INT DEFAULT 1, ALGORITHM=COPY
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'd' at row 1
+>>> 199107d4 s1 ALTER TABLE y MODIFY n BIGINT
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'd' at row 1
+>>> 9ba57974 s1 ALTER TABLE y MODIFY d DATETIME
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 'd' at row 1
+>>> 0392652c s1 ALTER TABLE y ENGINE=InnoDB
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 297dc0b1 s1 CREATE TABLE copied AS SELECT * FROM y
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'd' at row 1
+>>> e0f61272 s1 CREATE TABLE same LIKE y
+  ok 0
+>>> 9da4e6e0 s1 INSERT INTO same SELECT * FROM y
+  error 1292 22007 Incorrect date value: '0000-00-00' for column 'd' at row 1
+>>> f7a7c4de s1 INSERT INTO same SELECT * FROM y WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 65ad0171 s1 SET sql_mode = ''
+  ok 0
+>>> e972b271 s1 INSERT INTO same SELECT * FROM y WHERE id < 3
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 287dbf1e s1 CREATE TABLE copied AS SELECT * FROM y
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c21bc81f s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 85fd4065 s1 SELECT id, d, t, n FROM same ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from dumped.same
+# d date(10) charset 63 binary from dumped.same
+# t datetime(19) charset 63 multiple_key binary part_key from dumped.same
+# n long(11) charset 63 from dumped.same
+  = id | d | t | n
+  1 | 0000-00-00 | 0000-00-00 00:00:00 | 2
+  2 | 2024-00-10 | 2024-01-00 10:00:00 | 3
+  3 | 2024-02-29 | 2024-02-29 10:00:00 | 4
+  rows 3
+>>> 77542167 s1 SELECT id, d, t, n FROM copied ORDER BY id
+# id long(11) charset 63 not_null no_default_value from dumped.copied
+# d date(10) charset 63 binary from dumped.copied
+# t datetime(19) charset 63 binary from dumped.copied
+# n long(11) charset 63 from dumped.copied
+  = id | d | t | n
+  1 | 0000-00-00 | 0000-00-00 00:00:00 | 2
+  2 | 2024-00-10 | 2024-01-00 10:00:00 | 3
+  3 | 2024-02-29 | 2024-02-29 10:00:00 | 4
+  rows 3
+>>> 09702830 s1 SET time_zone = '+00:00'
+  ok 0
+>>> 576e83d8 s1 CREATE TABLE fine (id INT PRIMARY KEY, m TIMESTAMP(3) NULL)
+  ok 0
+>>> 38713ff3 s1 INSERT INTO fine VALUES (1, '2038-01-19 03:14:07.999'), (2, '2038-01-19 03:14:07.499')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 0cb7f69d s1 CREATE TABLE whole (id INT PRIMARY KEY, m TIMESTAMP NULL)
+  ok 0
+>>> 1a535c96 s1 INSERT INTO whole SELECT id, m FROM fine WHERE id = 1
+  error 1292 22007 Incorrect datetime value: '2038-01-19 03:14:08' for column 'm' at row 1
+>>> bb6c76eb s1 INSERT INTO whole SELECT id, m FROM fine WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a3b6c5c2 s1 INSERT INTO whole VALUES (3, '2038-01-19 03:14:07.999')
+  error 1292 22007 Incorrect datetime value: '2038-01-19 03:14:07.999' for column 'm' at row 1
+>>> 902d8bc3 s1 INSERT INTO whole VALUES (4, TIMESTAMP'2038-01-19 03:14:07.999')
+  error 1292 22007 Incorrect datetime value: '2038-01-19 03:14:08' for column 'm' at row 1
+>>> 01a9d2e4 s1 UPDATE whole, fine SET whole.m = fine.m WHERE whole.id = 2 AND fine.id = 1
+  error 1292 22007 Incorrect datetime value: '2038-01-19 03:14:08' for column 'm' at row 1
+>>> 64acffde s1 SET sql_mode = ''
+  ok 0
+>>> 986fc1c2 s1 INSERT INTO whole SELECT id + 10, m FROM fine
+  ok 2 Records: 2  Duplicates: 0  Warnings: 1
+  warning 1264 Out of range value for column 'm' at row 1
+>>> 20b20317 s1 INSERT INTO whole VALUES (13, '2038-01-19 03:14:07.999')
+  ok 1
+  warning 1264 Out of range value for column 'm' at row 1
+>>> caf33b88 s1 INSERT INTO whole VALUES (14, TIMESTAMP'2038-01-19 03:14:07.999')
+  ok 1
+  warning 1264 Out of range value for column 'm' at row 1
+>>> da366ed4 s1 SET sql_mode = 'NO_AUTO_VALUE_ON_ZERO'
+  ok 0
+>>> f44f545d s1 INSERT INTO fine VALUES (21, '2038-01-19 03:14:07.999')
+  ok 1
+>>> a6d5f8cc s1 INSERT INTO whole VALUES (23, '2038-01-19 03:14:07.999')
+  ok 1
+  warning 1264 Out of range value for column 'm' at row 1
+>>> c31bc9b2 s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 30c3ad7a s1 ALTER TABLE fine MODIFY m TIMESTAMP NULL
+  error 1292 22007 Incorrect datetime value: '2038-01-19 03:14:08' for column 'm' at row 1
+>>> d0e00027 s1 SELECT * FROM whole ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from dumped.whole
+# m timestamp(19) charset 63 binary from dumped.whole
+  = id | m
+  2 | 2038-01-19 03:14:07
+  11 | 0000-00-00 00:00:00
+  12 | 2038-01-19 03:14:07
+  13 | 0000-00-00 00:00:00
+  14 | 0000-00-00 00:00:00
+  23 | 0000-00-00 00:00:00
+  rows 6
+>>> 421d1c00 s1 SELECT * FROM fine ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from dumped.fine
+# m timestamp(23,3) charset 63 binary from dumped.fine
+  = id | m
+  1 | 2038-01-19 03:14:07.999
+  2 | 2038-01-19 03:14:07.499
+  21 | 2038-01-19 03:14:07.999
+  rows 3

@@ -341,7 +341,10 @@ impl Session {
                 self.engine.has_room(&table.name)?;
                 let mut env = self.env();
                 env.writing = true;
-                Some(apart(|| self.bind_query(&env, params, q)).await?)
+                let mut plan = apart(|| self.bind_query(&env, params, q)).await?;
+                let kept = matches!(&q.body, mysql_parser::ast::QueryBody::Select(s) if s.options.buffer_result);
+                plan.goes_into_columns(plan.columns.len(), kept);
+                Some(plan)
             }
             None => None,
         };
@@ -403,7 +406,8 @@ impl Session {
         let mut run = crate::exec::Run::new(plan);
         let mut count = 0;
         while let Some(rows) = run.next(&mut cx).await? {
-            for answer in rows {
+            for mut answer in rows {
+                answer.iter_mut().zip(&plan.columns).for_each(|(v, c)| crate::exec::stored(v, &c.ty));
                 count += 1;
                 cx.env.row = count;
                 let mut row = Vec::with_capacity(t.columns.len());

@@ -30,7 +30,7 @@ use anyhow::{Context, bail};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::{StreamExt, TryStreamExt};
-use mq_core::log::{Log, LogStore, crc32};
+use mq_core::log::{LastUse, Log, LogStore, crc32};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 use parking_lot::Mutex;
@@ -144,7 +144,9 @@ impl S3ExpressStore {
         // so what it wrote is what we find.
         let closing = self.shared.lock().get(key).and_then(Weak::upgrade);
         if let Some(old) = closing {
-            let _ = tokio::time::timeout(Duration::from_secs(30), old.released()).await;
+            let closed = tokio::time::timeout(Duration::from_secs(30), old.released()).await.is_ok();
+            // Whatever is written now could be deleted with the rest.
+            anyhow::ensure!(closed || !old.dying.load(Ordering::Acquire), "log {key} is still being deleted");
         }
         let sh = open_shared(self.ctx.clone(), key, epoch).await?;
         self.shared.lock().insert(key.to_string(), Arc::downgrade(&sh));
@@ -174,6 +176,22 @@ impl LogStore for S3ExpressStore {
 
     fn describe(&self) -> String {
         format!("object log ({}/{})", self.ctx.cfg.store, self.ctx.cfg.prefix)
+    }
+
+    async fn last_use(&self, key: &str) -> anyhow::Result<Option<LastUse>> {
+        let dir = tier::log_dir(&self.ctx.cfg.prefix, key)?;
+        self.ctx.requests.list();
+        let objects: Vec<_> = self.ctx.cfg.store.list(Some(&dir)).try_collect().await.with_context(|| format!("list {dir}"))?;
+        // Only its owner writes markers, links and `epoch`. Entries are also copied here by whoever
+        // drains a dead node's stream, however long after.
+        let owners = objects.iter().filter(|m| m.location.filename() == Some("epoch") || matches!(m.size as usize, HEADER_LEN | LINK_LEN));
+        let written = || owners.clone().map(|m| m.last_modified);
+        let (Some(since), Some(at)) = (written().min(), written().max()) else { return Ok(None) };
+        // An opening leaves a fence marker each, at the next index. With nothing else beside them, and
+        // no index left out, no entry was ever there (what's cut is gone, but had its indices).
+        let fences: Vec<u64> = objects.iter().filter(|m| m.size as usize == HEADER_LEN).filter_map(|m| m.location.filename()?.parse().ok()).collect();
+        let held = objects.iter().filter(|m| m.location.filename() != Some("epoch")).count() > fences.len() || fences.iter().any(|&i| i >= fences.len() as u64);
+        Ok(Some(LastUse { since: since.into(), at: at.into(), held, bytes: objects.iter().map(|m| m.size).sum() }))
     }
 
     async fn released(&self, key: &str) {
@@ -235,6 +253,8 @@ struct Shared {
     maint: tokio::sync::Mutex<()>,
     wake: Notify,
     closed: AtomicBool,
+    /// Its objects are being deleted: whoever opens it waits for that.
+    dying: AtomicBool,
     /// Set once a closed log has materialized what it staged (or given up).
     done: tokio::sync::watch::Sender<bool>,
 }
@@ -252,7 +272,7 @@ impl ExpressLog {
 
     fn usable(&self) -> bool {
         let st = self.sh.st.lock();
-        st.fenced.is_none() && !st.destroyed
+        st.fenced.is_none() && !st.destroyed && !self.sh.dying.load(Ordering::Acquire)
     }
 
     /// Run one compaction pass now (normally done in the background).
@@ -522,6 +542,7 @@ async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc
         maint: tokio::sync::Mutex::new(()),
         wake: Notify::new(),
         closed: AtomicBool::new(false),
+        dying: AtomicBool::new(false),
         done: tokio::sync::watch::channel(false).0,
     }))
 }
@@ -1243,6 +1264,7 @@ impl Shared {
     }
 
     async fn destroy(&self) -> anyhow::Result<()> {
+        self.dying.store(true, Ordering::Release);
         let _m = self.maint.lock().await;
         let _w = self.write.lock().await;
         let store = &self.ctx.cfg.store;

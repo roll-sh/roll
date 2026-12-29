@@ -1,0 +1,1988 @@
+>>> bc0e7c3d s1 CREATE DATABASE stored_numbers
+  ok 1
+>>> 6ba666f3 s1 USE stored_numbers
+  ok 0
+>>> cc1826d4 s1 CREATE TABLE sd (id INT PRIMARY KEY, x DECIMAL(40,3))
+  ok 0
+>>> dc2c600f s1 INSERT INTO sd VALUES (0, '-0.2'), (1, '-0.5'), (2, '-0.6'), (3, '-1'), (4, '0.4'), (5, '0.5'), (6, 
+  ok 14 Records: 14  Duplicates: 0  Warnings: 0
+>>> cdd16151 s1 CREATE TABLE sf (id INT PRIMARY KEY, x FLOAT)
+  ok 0
+>>> 48baedd7 s1 INSERT INTO sf VALUES (0, '-0.2'), (1, '-0.5'), (2, '-0.6'), (3, '-1'), (4, '0.5'), (5, '1.5'), (6, 
+  ok 14 Records: 14  Duplicates: 0  Warnings: 0
+>>> ac14e838 s1 CREATE TABLE sr (id INT PRIMARY KEY, x DOUBLE)
+  ok 0
+>>> c827fb65 s1 INSERT INTO sr VALUES (0, '-0.2'), (1, '-0.5'), (2, '-0.6'), (3, '-1'), (4, '0.5'), (5, '1.5'), (6, 
+  ok 16 Records: 16  Duplicates: 0  Warnings: 0
+>>> 8acbeacb s1 CREATE TABLE st (id INT PRIMARY KEY, x VARCHAR(40))
+  ok 0
+>>> 3881e488 s1 INSERT INTO st VALUES (0, '-0.2'), (1, '-0.5'), (2, '-0.6'), (3, '0.5'), (4, '2.5'), (5, '255.5'), (
+  ok 8 Records: 8  Duplicates: 0  Warnings: 0
+>>> 0cba3452 s1 CREATE TABLE c0 (id INT PRIMARY KEY, v TINYINT)
+  ok 0
+>>> b9ff22fd s1 INSERT INTO c0 SELECT 1, x FROM sd WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a767eacb s1 INSERT INTO c0 SELECT 2, x FROM sd WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 179395d1 s1 INSERT INTO c0 SELECT 3, x FROM sd WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 910c0963 s1 INSERT INTO c0 SELECT 4, x FROM sd WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 79f83995 s1 INSERT INTO c0 SELECT 5, x FROM sd WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 00b9cfbb s1 INSERT INTO c0 SELECT 6, x FROM sd WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 26893621 s1 INSERT INTO c0 SELECT 7, x FROM sd WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 297c38e3 s1 INSERT INTO c0 SELECT 8, x FROM sd WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b947a1ed s1 INSERT INTO c0 SELECT 9, x FROM sd WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b1441388 s1 INSERT INTO c0 SELECT 10, x FROM sd WHERE id = 9
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 81dbb741 s1 INSERT INTO c0 SELECT 11, x FROM sd WHERE id = 10
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 23875ff1 s1 INSERT INTO c0 SELECT 12, x FROM sd WHERE id = 11
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 476b444d s1 INSERT INTO c0 SELECT 13, x FROM sd WHERE id = 12
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 98dd0715 s1 INSERT INTO c0 SELECT 14, x FROM sd WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> f903db4a s1 INSERT INTO c0 SELECT 15, x FROM sf WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 94f459f4 s1 INSERT INTO c0 SELECT 16, x FROM sf WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 36388366 s1 INSERT INTO c0 SELECT 17, x FROM sf WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 37b9e77c s1 INSERT INTO c0 SELECT 18, x FROM sf WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 972ae212 s1 INSERT INTO c0 SELECT 19, x FROM sf WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 026efcd9 s1 INSERT INTO c0 SELECT 20, x FROM sf WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 808d2c07 s1 INSERT INTO c0 SELECT 21, x FROM sf WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ed0ff32d s1 INSERT INTO c0 SELECT 22, x FROM sf WHERE id = 7
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 2246caf7 s1 INSERT INTO c0 SELECT 23, x FROM sf WHERE id = 8
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> c43e8e41 s1 INSERT INTO c0 SELECT 24, x FROM sf WHERE id = 9
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 10df84be s1 INSERT INTO c0 SELECT 25, x FROM sf WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2d5ea7f2 s1 INSERT INTO c0 SELECT 26, x FROM sf WHERE id = 11
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 5ce7d57e s1 INSERT INTO c0 SELECT 27, x FROM sf WHERE id = 12
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 7fe73612 s1 INSERT INTO c0 SELECT 28, x FROM sf WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 637bb5ed s1 INSERT INTO c0 SELECT 29, x FROM sr WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1cf59ddc s1 INSERT INTO c0 SELECT 30, x FROM sr WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4c2fabae s1 INSERT INTO c0 SELECT 31, x FROM sr WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c0d704c8 s1 INSERT INTO c0 SELECT 32, x FROM sr WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2b5df35e s1 INSERT INTO c0 SELECT 33, x FROM sr WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7027086c s1 INSERT INTO c0 SELECT 34, x FROM sr WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 06935816 s1 INSERT INTO c0 SELECT 35, x FROM sr WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8276f8b0 s1 INSERT INTO c0 SELECT 36, x FROM sr WHERE id = 7
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 3dcc9876 s1 INSERT INTO c0 SELECT 37, x FROM sr WHERE id = 8
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 2f93121c s1 INSERT INTO c0 SELECT 38, x FROM sr WHERE id = 9
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> ab38ccd1 s1 INSERT INTO c0 SELECT 39, x FROM sr WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f1143f2a s1 INSERT INTO c0 SELECT 40, x FROM sr WHERE id = 11
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 732b6ad6 s1 INSERT INTO c0 SELECT 41, x FROM sr WHERE id = 12
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 120de246 s1 INSERT INTO c0 SELECT 42, x FROM sr WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> b697c142 s1 INSERT INTO c0 SELECT 43, x FROM sr WHERE id = 14
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> bb5111da s1 INSERT INTO c0 SELECT 44, x FROM sr WHERE id = 15
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 0db0e025 s1 INSERT INTO c0 SELECT 45, x FROM st WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 77eccb93 s1 INSERT INTO c0 SELECT 46, x FROM st WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3ee99c19 s1 INSERT INTO c0 SELECT 47, x FROM st WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a76e9e43 s1 INSERT INTO c0 SELECT 48, x FROM st WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c6aa9695 s1 INSERT INTO c0 SELECT 49, x FROM st WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8901ad58 s1 INSERT INTO c0 SELECT 50, x FROM st WHERE id = 5
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 497a9ede s1 INSERT INTO c0 SELECT 51, x FROM st WHERE id = 6
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 11d356ac s1 INSERT INTO c0 SELECT 52, x FROM st WHERE id = 7
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 7a726b06 s1 INSERT INTO c0 VALUES (53, -0.2)
+  ok 1
+>>> f6456882 s1 INSERT INTO c0 VALUES (54, -0.5)
+  ok 1
+>>> 8642d3bc s1 INSERT INTO c0 VALUES (55, -0.6)
+  ok 1
+>>> 8c9a69ee s1 INSERT INTO c0 VALUES (56, -2e-1)
+  ok 1
+>>> 7c5f96c9 s1 INSERT INTO c0 VALUES (57, -6e-1)
+  ok 1
+>>> cdafe587 s1 INSERT INTO c0 VALUES (58, 0.5)
+  ok 1
+>>> d2fbb9a6 s1 INSERT INTO c0 VALUES (59, 2.5)
+  ok 1
+>>> 7845c601 s1 INSERT INTO c0 VALUES (60, 25e-1)
+  ok 1
+>>> 9e089e45 s1 INSERT INTO c0 VALUES (61, 1e30)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 092df26b s1 INSERT INTO c0 VALUES (62, -1e30)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 7c37dce4 s1 INSERT INTO c0 VALUES (63, 18446744073709551616)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> b9b9bb89 s1 INSERT INTO c0 VALUES (64, -1)
+  ok 1
+>>> 8e05bf5c s1 CREATE TABLE c1 (id INT PRIMARY KEY, v TINYINT UNSIGNED)
+  ok 0
+>>> 56c549e0 s1 INSERT INTO c1 SELECT 65, x FROM sd WHERE id = 0
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 66581812 s1 INSERT INTO c1 SELECT 66, x FROM sd WHERE id = 1
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 1b05b81c s1 INSERT INTO c1 SELECT 67, x FROM sd WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 4be2b96a s1 INSERT INTO c1 SELECT 68, x FROM sd WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> f60a4358 s1 INSERT INTO c1 SELECT 69, x FROM sd WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 080543d5 s1 INSERT INTO c1 SELECT 70, x FROM sd WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f6d1efaf s1 INSERT INTO c1 SELECT 71, x FROM sd WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c1016f01 s1 INSERT INTO c1 SELECT 72, x FROM sd WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ddd6755f s1 INSERT INTO c1 SELECT 73, x FROM sd WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7c361385 s1 INSERT INTO c1 SELECT 74, x FROM sd WHERE id = 9
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1d4b8c96 s1 INSERT INTO c1 SELECT 75, x FROM sd WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2d0869e6 s1 INSERT INTO c1 SELECT 76, x FROM sd WHERE id = 11
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 099f9d06 s1 INSERT INTO c1 SELECT 77, x FROM sd WHERE id = 12
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 910a4fde s1 INSERT INTO c1 SELECT 78, x FROM sd WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> b3a5fb77 s1 INSERT INTO c1 SELECT 79, x FROM sf WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c384a560 s1 INSERT INTO c1 SELECT 80, x FROM sf WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 96d45ea2 s1 INSERT INTO c1 SELECT 81, x FROM sf WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 63a7a5bc s1 INSERT INTO c1 SELECT 82, x FROM sf WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> e08b5052 s1 INSERT INTO c1 SELECT 83, x FROM sf WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1b2cb250 s1 INSERT INTO c1 SELECT 84, x FROM sf WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> aedf5e7a s1 INSERT INTO c1 SELECT 85, x FROM sf WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> dd002014 s1 INSERT INTO c1 SELECT 86, x FROM sf WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 28963f6a s1 INSERT INTO c1 SELECT 87, x FROM sf WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c3c00400 s1 INSERT INTO c1 SELECT 88, x FROM sf WHERE id = 9
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 22ef662d s1 INSERT INTO c1 SELECT 89, x FROM sf WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a6905d64 s1 INSERT INTO c1 SELECT 90, x FROM sf WHERE id = 11
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> a81f57ec s1 INSERT INTO c1 SELECT 91, x FROM sf WHERE id = 12
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> a2a99280 s1 INSERT INTO c1 SELECT 92, x FROM sf WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 8a1d4cf3 s1 INSERT INTO c1 SELECT 93, x FROM sr WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ac52721d s1 INSERT INTO c1 SELECT 94, x FROM sr WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 04230adb s1 INSERT INTO c1 SELECT 95, x FROM sr WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 29f9c1a1 s1 INSERT INTO c1 SELECT 96, x FROM sr WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 317c2063 s1 INSERT INTO c1 SELECT 97, x FROM sr WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0478fe55 s1 INSERT INTO c1 SELECT 98, x FROM sr WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 07abb56b s1 INSERT INTO c1 SELECT 99, x FROM sr WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8bad5c63 s1 INSERT INTO c1 SELECT 100, x FROM sr WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 06f9dc41 s1 INSERT INTO c1 SELECT 101, x FROM sr WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6da3173b s1 INSERT INTO c1 SELECT 102, x FROM sr WHERE id = 9
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> bcc397f4 s1 INSERT INTO c1 SELECT 103, x FROM sr WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c25945b0 s1 INSERT INTO c1 SELECT 104, x FROM sr WHERE id = 11
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 35089980 s1 INSERT INTO c1 SELECT 105, x FROM sr WHERE id = 12
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 2e499f94 s1 INSERT INTO c1 SELECT 106, x FROM sr WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 8be489ac s1 INSERT INTO c1 SELECT 107, x FROM sr WHERE id = 14
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 312e0340 s1 INSERT INTO c1 SELECT 108, x FROM sr WHERE id = 15
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> feaf23db s1 INSERT INTO c1 SELECT 109, x FROM st WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3886b696 s1 INSERT INTO c1 SELECT 110, x FROM st WHERE id = 1
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 87758950 s1 INSERT INTO c1 SELECT 111, x FROM st WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> a929711a s1 INSERT INTO c1 SELECT 112, x FROM st WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7a27f5c8 s1 INSERT INTO c1 SELECT 113, x FROM st WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3e4eeede s1 INSERT INTO c1 SELECT 114, x FROM st WHERE id = 5
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 474bb9a8 s1 INSERT INTO c1 SELECT 115, x FROM st WHERE id = 6
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> b737046a s1 INSERT INTO c1 SELECT 116, x FROM st WHERE id = 7
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 5da0dc12 s1 INSERT INTO c1 VALUES (117, -0.2)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 8a176676 s1 INSERT INTO c1 VALUES (118, -0.5)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 8dafecf0 s1 INSERT INTO c1 VALUES (119, -0.6)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 9b61979f s1 INSERT INTO c1 VALUES (120, -2e-1)
+  ok 1
+>>> 486b617c s1 INSERT INTO c1 VALUES (121, -6e-1)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 8a74d7e2 s1 INSERT INTO c1 VALUES (122, 0.5)
+  ok 1
+>>> 1576274f s1 INSERT INTO c1 VALUES (123, 2.5)
+  ok 1
+>>> f0319e8d s1 INSERT INTO c1 VALUES (124, 25e-1)
+  ok 1
+>>> 948e4249 s1 INSERT INTO c1 VALUES (125, 1e30)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 75d7f8df s1 INSERT INTO c1 VALUES (126, -1e30)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 83d3dc40 s1 INSERT INTO c1 VALUES (127, 18446744073709551616)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 50bffb6d s1 INSERT INTO c1 VALUES (128, -1)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 6b122899 s1 CREATE TABLE c2 (id INT PRIMARY KEY, v INT UNSIGNED)
+  ok 0
+>>> 41b57096 s1 INSERT INTO c2 SELECT 129, x FROM sd WHERE id = 0
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> f2fff79b s1 INSERT INTO c2 SELECT 130, x FROM sd WHERE id = 1
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> be4d1661 s1 INSERT INTO c2 SELECT 131, x FROM sd WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> fda7fe57 s1 INSERT INTO c2 SELECT 132, x FROM sd WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 71173b61 s1 INSERT INTO c2 SELECT 133, x FROM sd WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9a475c0b s1 INSERT INTO c2 SELECT 134, x FROM sd WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5f486031 s1 INSERT INTO c2 SELECT 135, x FROM sd WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 600d32df s1 INSERT INTO c2 SELECT 136, x FROM sd WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f8431101 s1 INSERT INTO c2 SELECT 137, x FROM sd WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 65a1e68b s1 INSERT INTO c2 SELECT 138, x FROM sd WHERE id = 9
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 596385c8 s1 INSERT INTO c2 SELECT 139, x FROM sd WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> aa689ffb s1 INSERT INTO c2 SELECT 140, x FROM sd WHERE id = 11
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b37da2db s1 INSERT INTO c2 SELECT 141, x FROM sd WHERE id = 12
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ce9b85cb s1 INSERT INTO c2 SELECT 142, x FROM sd WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 4fd48d54 s1 INSERT INTO c2 SELECT 143, x FROM sf WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4ea4ed86 s1 INSERT INTO c2 SELECT 144, x FROM sf WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2b82bee4 s1 INSERT INTO c2 SELECT 145, x FROM sf WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 21f2243a s1 INSERT INTO c2 SELECT 146, x FROM sf WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 3a891a6c s1 INSERT INTO c2 SELECT 147, x FROM sf WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 75d65316 s1 INSERT INTO c2 SELECT 148, x FROM sf WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0ba5c6ec s1 INSERT INTO c2 SELECT 149, x FROM sf WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4511fc39 s1 INSERT INTO c2 SELECT 150, x FROM sf WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8690df8b s1 INSERT INTO c2 SELECT 151, x FROM sf WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1e43df71 s1 INSERT INTO c2 SELECT 152, x FROM sf WHERE id = 9
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9f5e676e s1 INSERT INTO c2 SELECT 153, x FROM sf WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d378b1c6 s1 INSERT INTO c2 SELECT 154, x FROM sf WHERE id = 11
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> d1a8aee2 s1 INSERT INTO c2 SELECT 155, x FROM sf WHERE id = 12
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> c20d1faa s1 INSERT INTO c2 SELECT 156, x FROM sf WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> e923c695 s1 INSERT INTO c2 SELECT 157, x FROM sr WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 22b87e83 s1 INSERT INTO c2 SELECT 158, x FROM sr WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 63f3da3d s1 INSERT INTO c2 SELECT 159, x FROM sr WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> a7896b82 s1 INSERT INTO c2 SELECT 160, x FROM sr WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> da5de2d4 s1 INSERT INTO c2 SELECT 161, x FROM sr WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2658769a s1 INSERT INTO c2 SELECT 162, x FROM sr WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fa0a3c58 s1 INSERT INTO c2 SELECT 163, x FROM sr WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 52dd44d2 s1 INSERT INTO c2 SELECT 164, x FROM sr WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 40e63094 s1 INSERT INTO c2 SELECT 165, x FROM sr WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 84a1219a s1 INSERT INTO c2 SELECT 166, x FROM sr WHERE id = 9
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 181534db s1 INSERT INTO c2 SELECT 167, x FROM sr WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f2bed7e7 s1 INSERT INTO c2 SELECT 168, x FROM sr WHERE id = 11
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 541c204b s1 INSERT INTO c2 SELECT 169, x FROM sr WHERE id = 12
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 1ec3b7fe s1 INSERT INTO c2 SELECT 170, x FROM sr WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 309ba9ba s1 INSERT INTO c2 SELECT 171, x FROM sr WHERE id = 14
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 329d69f6 s1 INSERT INTO c2 SELECT 172, x FROM sr WHERE id = 15
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 3977c5b9 s1 INSERT INTO c2 SELECT 173, x FROM st WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f9e0735b s1 INSERT INTO c2 SELECT 174, x FROM st WHERE id = 1
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> e294b5c1 s1 INSERT INTO c2 SELECT 175, x FROM st WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 4ff20297 s1 INSERT INTO c2 SELECT 176, x FROM st WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 13c98341 s1 INSERT INTO c2 SELECT 177, x FROM st WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 15f0b173 s1 INSERT INTO c2 SELECT 178, x FROM st WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d21d3bd9 s1 INSERT INTO c2 SELECT 179, x FROM st WHERE id = 6
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 04eb2dd6 s1 INSERT INTO c2 SELECT 180, x FROM st WHERE id = 7
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 05ff577c s1 INSERT INTO c2 VALUES (181, -0.2)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 1b02efe4 s1 INSERT INTO c2 VALUES (182, -0.5)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 8129d3ba s1 INSERT INTO c2 VALUES (183, -0.6)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> b6a8c90c s1 INSERT INTO c2 VALUES (184, -2e-1)
+  ok 1
+>>> 00823af7 s1 INSERT INTO c2 VALUES (185, -6e-1)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 3cd226ed s1 INSERT INTO c2 VALUES (186, 0.5)
+  ok 1
+>>> 9cd34fb0 s1 INSERT INTO c2 VALUES (187, 2.5)
+  ok 1
+>>> a725f492 s1 INSERT INTO c2 VALUES (188, 25e-1)
+  ok 1
+>>> 734a3bfc s1 INSERT INTO c2 VALUES (189, 1e30)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 1c2cb94f s1 INSERT INTO c2 VALUES (190, -1e30)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 3a307530 s1 INSERT INTO c2 VALUES (191, 18446744073709551616)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 2b8be809 s1 INSERT INTO c2 VALUES (192, -1)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 7525194d s1 CREATE TABLE c3 (id INT PRIMARY KEY, v BIGINT)
+  ok 0
+>>> b09083b2 s1 INSERT INTO c3 SELECT 193, x FROM sd WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4fd925cc s1 INSERT INTO c3 SELECT 194, x FROM sd WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e5065712 s1 INSERT INTO c3 SELECT 195, x FROM sd WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> cc12c148 s1 INSERT INTO c3 SELECT 196, x FROM sd WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9695f79a s1 INSERT INTO c3 SELECT 197, x FROM sd WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 00e3c544 s1 INSERT INTO c3 SELECT 198, x FROM sd WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fd53b6aa s1 INSERT INTO c3 SELECT 199, x FROM sd WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 749323f2 s1 INSERT INTO c3 SELECT 200, x FROM sd WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e07f8558 s1 INSERT INTO c3 SELECT 201, x FROM sd WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2e45f38a s1 INSERT INTO c3 SELECT 202, x FROM sd WHERE id = 9
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c4328bb7 s1 INSERT INTO c3 SELECT 203, x FROM sd WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 616471ff s1 INSERT INTO c3 SELECT 204, x FROM sd WHERE id = 11
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c5444fbf s1 INSERT INTO c3 SELECT 205, x FROM sd WHERE id = 12
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9e1e0ddf s1 INSERT INTO c3 SELECT 206, x FROM sd WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> b8882d50 s1 INSERT INTO c3 SELECT 207, x FROM sf WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fa4fc452 s1 INSERT INTO c3 SELECT 208, x FROM sf WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 97904b90 s1 INSERT INTO c3 SELECT 209, x FROM sf WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ed09a5f5 s1 INSERT INTO c3 SELECT 210, x FROM sf WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8e6bdfff s1 INSERT INTO c3 SELECT 211, x FROM sf WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e2facee5 s1 INSERT INTO c3 SELECT 212, x FROM sf WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 11f1bd43 s1 INSERT INTO c3 SELECT 213, x FROM sf WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 785cffad s1 INSERT INTO c3 SELECT 214, x FROM sf WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ad93d777 s1 INSERT INTO c3 SELECT 215, x FROM sf WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f2bfa40d s1 INSERT INTO c3 SELECT 216, x FROM sf WHERE id = 9
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b6f2ebc2 s1 INSERT INTO c3 SELECT 217, x FROM sf WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 712decea s1 INSERT INTO c3 SELECT 218, x FROM sf WHERE id = 11
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> f7c778d6 s1 INSERT INTO c3 SELECT 219, x FROM sf WHERE id = 12
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> e57dd151 s1 INSERT INTO c3 SELECT 220, x FROM sf WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 0cfe3098 s1 INSERT INTO c3 SELECT 221, x FROM sr WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f5c4039e s1 INSERT INTO c3 SELECT 222, x FROM sr WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 78c483f4 s1 INSERT INTO c3 SELECT 223, x FROM sr WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> dcb65956 s1 INSERT INTO c3 SELECT 224, x FROM sr WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1e00cc80 s1 INSERT INTO c3 SELECT 225, x FROM sr WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 41b16e06 s1 INSERT INTO c3 SELECT 226, x FROM sr WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 92ca2064 s1 INSERT INTO c3 SELECT 227, x FROM sr WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 659bc2de s1 INSERT INTO c3 SELECT 228, x FROM sr WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f97739a8 s1 INSERT INTO c3 SELECT 229, x FROM sr WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2dd60a59 s1 INSERT INTO c3 SELECT 230, x FROM sr WHERE id = 9
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 25491dbe s1 INSERT INTO c3 SELECT 231, x FROM sr WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4b056f52 s1 INSERT INTO c3 SELECT 232, x FROM sr WHERE id = 11
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 8567e2de s1 INSERT INTO c3 SELECT 233, x FROM sr WHERE id = 12
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 5e1f5302 s1 INSERT INTO c3 SELECT 234, x FROM sr WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> a7e90b56 s1 INSERT INTO c3 SELECT 235, x FROM sr WHERE id = 14
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> d2bcaf22 s1 INSERT INTO c3 SELECT 236, x FROM sr WHERE id = 15
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 05d83b9d s1 INSERT INTO c3 SELECT 237, x FROM st WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0e42b0cf s1 INSERT INTO c3 SELECT 238, x FROM st WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 91b289f5 s1 INSERT INTO c3 SELECT 239, x FROM st WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ae70691a s1 INSERT INTO c3 SELECT 240, x FROM st WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7f6eedc8 s1 INSERT INTO c3 SELECT 241, x FROM st WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> fa077ac2 s1 INSERT INTO c3 SELECT 242, x FROM st WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4856e9bc s1 INSERT INTO c3 SELECT 243, x FROM st WHERE id = 6
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> bc7dfc6a s1 INSERT INTO c3 SELECT 244, x FROM st WHERE id = 7
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 9214bb46 s1 INSERT INTO c3 VALUES (245, -0.2)
+  ok 1
+>>> 4589802e s1 INSERT INTO c3 VALUES (246, -0.5)
+  ok 1
+>>> 0514c908 s1 INSERT INTO c3 VALUES (247, -0.6)
+  ok 1
+>>> 11790b16 s1 INSERT INTO c3 VALUES (248, -2e-1)
+  ok 1
+>>> 77b90eb1 s1 INSERT INTO c3 VALUES (249, -6e-1)
+  ok 1
+>>> 0ca90344 s1 INSERT INTO c3 VALUES (250, 0.5)
+  ok 1
+>>> dbd871b5 s1 INSERT INTO c3 VALUES (251, 2.5)
+  ok 1
+>>> aa095c37 s1 INSERT INTO c3 VALUES (252, 25e-1)
+  ok 1
+>>> 70f0e54f s1 INSERT INTO c3 VALUES (253, 1e30)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> b7983049 s1 INSERT INTO c3 VALUES (254, -1e30)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 17db452e s1 INSERT INTO c3 VALUES (255, 18446744073709551616)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 5372baef s1 INSERT INTO c3 VALUES (256, -1)
+  ok 1
+>>> 98a13061 s1 CREATE TABLE c4 (id INT PRIMARY KEY, v BIGINT UNSIGNED)
+  ok 0
+>>> 539776e8 s1 INSERT INTO c4 SELECT 257, x FROM sd WHERE id = 0
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> ce3ac91e s1 INSERT INTO c4 SELECT 258, x FROM sd WHERE id = 1
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 44312998 s1 INSERT INTO c4 SELECT 259, x FROM sd WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 109c0793 s1 INSERT INTO c4 SELECT 260, x FROM sd WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 2e4b40c5 s1 INSERT INTO c4 SELECT 261, x FROM sd WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2d62502b s1 INSERT INTO c4 SELECT 262, x FROM sd WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e0fca251 s1 INSERT INTO c4 SELECT 263, x FROM sd WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1027e30b s1 INSERT INTO c4 SELECT 264, x FROM sd WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 54603b25 s1 INSERT INTO c4 SELECT 265, x FROM sd WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 60aaec73 s1 INSERT INTO c4 SELECT 266, x FROM sd WHERE id = 9
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0c08a930 s1 INSERT INTO c4 SELECT 267, x FROM sd WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c74a9e88 s1 INSERT INTO c4 SELECT 268, x FROM sd WHERE id = 11
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> de9b339c s1 INSERT INTO c4 SELECT 269, x FROM sd WHERE id = 12
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9f18b335 s1 INSERT INTO c4 SELECT 270, x FROM sd WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 73f46f6a s1 INSERT INTO c4 SELECT 271, x FROM sf WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3951d514 s1 INSERT INTO c4 SELECT 272, x FROM sf WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> aafa5d86 s1 INSERT INTO c4 SELECT 273, x FROM sf WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> e9f98f94 s1 INSERT INTO c4 SELECT 274, x FROM sf WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 1a27c30a s1 INSERT INTO c4 SELECT 275, x FROM sf WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5559b6e4 s1 INSERT INTO c4 SELECT 276, x FROM sf WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> cedc09ee s1 INSERT INTO c4 SELECT 277, x FROM sf WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 379f8474 s1 INSERT INTO c4 SELECT 278, x FROM sf WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9c184dca s1 INSERT INTO c4 SELECT 279, x FROM sf WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7ec6838d s1 INSERT INTO c4 SELECT 280, x FROM sf WHERE id = 9
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a5c4c242 s1 INSERT INTO c4 SELECT 281, x FROM sf WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ad99d396 s1 INSERT INTO c4 SELECT 282, x FROM sf WHERE id = 11
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 16ebe772 s1 INSERT INTO c4 SELECT 283, x FROM sf WHERE id = 12
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> e0cf67d6 s1 INSERT INTO c4 SELECT 284, x FROM sf WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 27683af1 s1 INSERT INTO c4 SELECT 285, x FROM sr WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 614a1acb s1 INSERT INTO c4 SELECT 286, x FROM sr WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0eccdb25 s1 INSERT INTO c4 SELECT 287, x FROM sr WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 9863f813 s1 INSERT INTO c4 SELECT 288, x FROM sr WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 3f347001 s1 INSERT INTO c4 SELECT 289, x FROM sr WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f8ae57f0 s1 INSERT INTO c4 SELECT 290, x FROM sr WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9f1ec99a s1 INSERT INTO c4 SELECT 291, x FROM sr WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 93278874 s1 INSERT INTO c4 SELECT 292, x FROM sr WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0716ad72 s1 INSERT INTO c4 SELECT 293, x FROM sr WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c3b3f718 s1 INSERT INTO c4 SELECT 294, x FROM sr WHERE id = 9
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 38772d65 s1 INSERT INTO c4 SELECT 295, x FROM sr WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f21699f1 s1 INSERT INTO c4 SELECT 296, x FROM sr WHERE id = 11
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 85cffda1 s1 INSERT INTO c4 SELECT 297, x FROM sr WHERE id = 12
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7bb0852d s1 INSERT INTO c4 SELECT 298, x FROM sr WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 1f51e87d s1 INSERT INTO c4 SELECT 299, x FROM sr WHERE id = 14
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> a82e9f95 s1 INSERT INTO c4 SELECT 300, x FROM sr WHERE id = 15
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> d94af51c s1 INSERT INTO c4 SELECT 301, x FROM st WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1240e13e s1 INSERT INTO c4 SELECT 302, x FROM st WHERE id = 1
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> af3eb518 s1 INSERT INTO c4 SELECT 303, x FROM st WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 01445566 s1 INSERT INTO c4 SELECT 304, x FROM st WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 93bd90ac s1 INSERT INTO c4 SELECT 305, x FROM st WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 262210e6 s1 INSERT INTO c4 SELECT 306, x FROM st WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a2e7de10 s1 INSERT INTO c4 SELECT 307, x FROM st WHERE id = 6
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> d339c61e s1 INSERT INTO c4 SELECT 308, x FROM st WHERE id = 7
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 8adc1e7c s1 INSERT INTO c4 VALUES (309, -0.2)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> c3f13495 s1 INSERT INTO c4 VALUES (310, -0.5)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 8e2192ab s1 INSERT INTO c4 VALUES (311, -0.6)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> d5a43c23 s1 INSERT INTO c4 VALUES (312, -2e-1)
+  ok 1
+>>> 4c868d98 s1 INSERT INTO c4 VALUES (313, -6e-1)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> a8488aca s1 INSERT INTO c4 VALUES (314, 0.5)
+  ok 1
+>>> 0fdf2857 s1 INSERT INTO c4 VALUES (315, 2.5)
+  ok 1
+>>> 79f52139 s1 INSERT INTO c4 VALUES (316, 25e-1)
+  ok 1
+>>> 5b52493d s1 INSERT INTO c4 VALUES (317, 1e30)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> a4260ebf s1 INSERT INTO c4 VALUES (318, -1e30)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> b19cf220 s1 INSERT INTO c4 VALUES (319, 18446744073709551616)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> ce0276d6 s1 INSERT INTO c4 VALUES (320, -1)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> d0f063d8 s1 CREATE TABLE c5 (id INT PRIMARY KEY, v DECIMAL(10,0) UNSIGNED)
+  ok 0
+  warning 1681 UNSIGNED for decimal and floating point data types is deprecated and support for it will be removed in a future release.
+>>> a177f823 s1 INSERT INTO c5 SELECT 321, x FROM sd WHERE id = 0
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 97852b25 s1 INSERT INTO c5 SELECT 322, x FROM sd WHERE id = 1
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 73f511cf s1 INSERT INTO c5 SELECT 323, x FROM sd WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 1ea18ae5 s1 INSERT INTO c5 SELECT 324, x FROM sd WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> daa15273 s1 INSERT INTO c5 SELECT 325, x FROM sd WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> ee73f70d s1 INSERT INTO c5 SELECT 326, x FROM sd WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> b25ede47 s1 INSERT INTO c5 SELECT 327, x FROM sd WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 9365cf4d s1 INSERT INTO c5 SELECT 328, x FROM sd WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 7df2dc33 s1 INSERT INTO c5 SELECT 329, x FROM sd WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 4699f8ae s1 INSERT INTO c5 SELECT 330, x FROM sd WHERE id = 9
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 428a08f3 s1 INSERT INTO c5 SELECT 331, x FROM sd WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> e962b807 s1 INSERT INTO c5 SELECT 332, x FROM sd WHERE id = 11
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> dd22e207 s1 INSERT INTO c5 SELECT 333, x FROM sd WHERE id = 12
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3892eb23 s1 INSERT INTO c5 SELECT 334, x FROM sd WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 544d417c s1 INSERT INTO c5 SELECT 335, x FROM sf WHERE id = 0
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> a397f002 s1 INSERT INTO c5 SELECT 336, x FROM sf WHERE id = 1
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 48ab15c0 s1 INSERT INTO c5 SELECT 337, x FROM sf WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 6a4f0bfa s1 INSERT INTO c5 SELECT 338, x FROM sf WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> deb81b2c s1 INSERT INTO c5 SELECT 339, x FROM sf WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> e36e8e9b s1 INSERT INTO c5 SELECT 340, x FROM sf WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 9f76b9dd s1 INSERT INTO c5 SELECT 341, x FROM sf WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 4fa09777 s1 INSERT INTO c5 SELECT 342, x FROM sf WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 44ea7345 s1 INSERT INTO c5 SELECT 343, x FROM sf WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 942d951b s1 INSERT INTO c5 SELECT 344, x FROM sf WHERE id = 9
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> bafc1614 s1 INSERT INTO c5 SELECT 345, x FROM sf WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1e108adc s1 INSERT INTO c5 SELECT 346, x FROM sf WHERE id = 11
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 62bc1de4 s1 INSERT INTO c5 SELECT 347, x FROM sf WHERE id = 12
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 685edc3c s1 INSERT INTO c5 SELECT 348, x FROM sf WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> c27f2def s1 INSERT INTO c5 SELECT 349, x FROM sr WHERE id = 0
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 27711ffe s1 INSERT INTO c5 SELECT 350, x FROM sr WHERE id = 1
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 08a370d4 s1 INSERT INTO c5 SELECT 351, x FROM sr WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 57056212 s1 INSERT INTO c5 SELECT 352, x FROM sr WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 9646f8e4 s1 INSERT INTO c5 SELECT 353, x FROM sr WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> cce499e6 s1 INSERT INTO c5 SELECT 354, x FROM sr WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 84d84044 s1 INSERT INTO c5 SELECT 355, x FROM sr WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 16c095e2 s1 INSERT INTO c5 SELECT 356, x FROM sr WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 615bdee4 s1 INSERT INTO c5 SELECT 357, x FROM sr WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> c1ff70ae s1 INSERT INTO c5 SELECT 358, x FROM sr WHERE id = 9
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 6b19aee7 s1 INSERT INTO c5 SELECT 359, x FROM sr WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d10ea290 s1 INSERT INTO c5 SELECT 360, x FROM sr WHERE id = 11
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> a733b6e0 s1 INSERT INTO c5 SELECT 361, x FROM sr WHERE id = 12
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 1f995774 s1 INSERT INTO c5 SELECT 362, x FROM sr WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 41eb660c s1 INSERT INTO c5 SELECT 363, x FROM sr WHERE id = 14
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 7c02ea38 s1 INSERT INTO c5 SELECT 364, x FROM sr WHERE id = 15
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 7883fa23 s1 INSERT INTO c5 SELECT 365, x FROM st WHERE id = 0
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 16e04565 s1 INSERT INTO c5 SELECT 366, x FROM st WHERE id = 1
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 4e930def s1 INSERT INTO c5 SELECT 367, x FROM st WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> a9dc569d s1 INSERT INTO c5 SELECT 368, x FROM st WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 70dbecab s1 INSERT INTO c5 SELECT 369, x FROM st WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> f81b0106 s1 INSERT INTO c5 SELECT 370, x FROM st WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> d52774b0 s1 INSERT INTO c5 SELECT 371, x FROM st WHERE id = 6
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 04e48e72 s1 INSERT INTO c5 SELECT 372, x FROM st WHERE id = 7
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> aa3355a2 s1 INSERT INTO c5 VALUES (373, -0.2)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 3d6aba8e s1 INSERT INTO c5 VALUES (374, -0.5)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 09738868 s1 INSERT INTO c5 VALUES (375, -0.6)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 37591bd2 s1 INSERT INTO c5 VALUES (376, -2e-1)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 5ca211a5 s1 INSERT INTO c5 VALUES (377, -6e-1)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 6a3dabab s1 INSERT INTO c5 VALUES (378, 0.5)
+  ok 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> a5f30f6a s1 INSERT INTO c5 VALUES (379, 2.5)
+  ok 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> 50513141 s1 INSERT INTO c5 VALUES (380, 25e-1)
+  ok 1
+  note 1265 Data truncated for column 'v' at row 1
+>>> e7c7a905 s1 INSERT INTO c5 VALUES (381, 1e30)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 8b4164ab s1 INSERT INTO c5 VALUES (382, -1e30)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 69bafb24 s1 INSERT INTO c5 VALUES (383, 18446744073709551616)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 14a40fc9 s1 INSERT INTO c5 VALUES (384, -1)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 72e29cb6 s1 CREATE TABLE c6 (id INT PRIMARY KEY, v BIT(3))
+  ok 0
+>>> d0db519e s1 INSERT INTO c6 SELECT 385, x FROM sd WHERE id = 0
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 009d1fbc s1 INSERT INTO c6 SELECT 386, x FROM sd WHERE id = 1
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 89db3402 s1 INSERT INTO c6 SELECT 387, x FROM sd WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 96a967f4 s1 INSERT INTO c6 SELECT 388, x FROM sd WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> a50ece1e s1 INSERT INTO c6 SELECT 389, x FROM sd WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3a8a0c33 s1 INSERT INTO c6 SELECT 390, x FROM sd WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8bb7e659 s1 INSERT INTO c6 SELECT 391, x FROM sd WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 56d69c47 s1 INSERT INTO c6 SELECT 392, x FROM sd WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 037e2539 s1 INSERT INTO c6 SELECT 393, x FROM sd WHERE id = 8
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 126eebcb s1 INSERT INTO c6 SELECT 394, x FROM sd WHERE id = 9
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> a64ea688 s1 INSERT INTO c6 SELECT 395, x FROM sd WHERE id = 10
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 4be4dcd4 s1 INSERT INTO c6 SELECT 396, x FROM sd WHERE id = 11
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 239ca018 s1 INSERT INTO c6 SELECT 397, x FROM sd WHERE id = 12
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> c6bce9e4 s1 INSERT INTO c6 SELECT 398, x FROM sd WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 36319c71 s1 INSERT INTO c6 SELECT 399, x FROM sf WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b5648af5 s1 INSERT INTO c6 SELECT 400, x FROM sf WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2a5ef0cb s1 INSERT INTO c6 SELECT 401, x FROM sf WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 12996571 s1 INSERT INTO c6 SELECT 402, x FROM sf WHERE id = 3
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 15b9d7b3 s1 INSERT INTO c6 SELECT 403, x FROM sf WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e4ff6a15 s1 INSERT INTO c6 SELECT 404, x FROM sf WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 66ae53b3 s1 INSERT INTO c6 SELECT 405, x FROM sf WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 785e52b9 s1 INSERT INTO c6 SELECT 406, x FROM sf WHERE id = 7
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> b9dd360b s1 INSERT INTO c6 SELECT 407, x FROM sf WHERE id = 8
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 747bffd5 s1 INSERT INTO c6 SELECT 408, x FROM sf WHERE id = 9
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 3f8604ca s1 INSERT INTO c6 SELECT 409, x FROM sf WHERE id = 10
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> f54ee3ab s1 INSERT INTO c6 SELECT 410, x FROM sf WHERE id = 11
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> ce168b1f s1 INSERT INTO c6 SELECT 411, x FROM sf WHERE id = 12
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> f14b556b s1 INSERT INTO c6 SELECT 412, x FROM sf WHERE id = 13
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 598f60da s1 INSERT INTO c6 SELECT 413, x FROM sr WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b1fb5490 s1 INSERT INTO c6 SELECT 414, x FROM sr WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4b79ed12 s1 INSERT INTO c6 SELECT 415, x FROM sr WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e44133ac s1 INSERT INTO c6 SELECT 416, x FROM sr WHERE id = 3
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 986cbc4a s1 INSERT INTO c6 SELECT 417, x FROM sr WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5ca36d58 s1 INSERT INTO c6 SELECT 418, x FROM sr WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4152aca2 s1 INSERT INTO c6 SELECT 419, x FROM sr WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d2fc255d s1 INSERT INTO c6 SELECT 420, x FROM sr WHERE id = 7
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 39b685e7 s1 INSERT INTO c6 SELECT 421, x FROM sr WHERE id = 8
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> dae183e5 s1 INSERT INTO c6 SELECT 422, x FROM sr WHERE id = 9
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> cb135492 s1 INSERT INTO c6 SELECT 423, x FROM sr WHERE id = 10
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> ab507c62 s1 INSERT INTO c6 SELECT 424, x FROM sr WHERE id = 11
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 29a5532e s1 INSERT INTO c6 SELECT 425, x FROM sr WHERE id = 12
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 1244993e s1 INSERT INTO c6 SELECT 426, x FROM sr WHERE id = 13
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 3e0a55fa s1 INSERT INTO c6 SELECT 427, x FROM sr WHERE id = 14
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 75dad0ea s1 INSERT INTO c6 SELECT 428, x FROM sr WHERE id = 15
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 69af1eb5 s1 INSERT INTO c6 SELECT 429, x FROM st WHERE id = 0
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 6dd48d30 s1 INSERT INTO c6 SELECT 430, x FROM st WHERE id = 1
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> edec3276 s1 INSERT INTO c6 SELECT 431, x FROM st WHERE id = 2
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> deb2909c s1 INSERT INTO c6 SELECT 432, x FROM st WHERE id = 3
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> f2397a46 s1 INSERT INTO c6 SELECT 433, x FROM st WHERE id = 4
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> f2b3b860 s1 INSERT INTO c6 SELECT 434, x FROM st WHERE id = 5
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> eedbbbe6 s1 INSERT INTO c6 SELECT 435, x FROM st WHERE id = 6
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> df5f19b4 s1 INSERT INTO c6 SELECT 436, x FROM st WHERE id = 7
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 0b574cea s1 INSERT INTO c6 VALUES (437, -0.2)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> d515c1fe s1 INSERT INTO c6 VALUES (438, -0.5)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> bef47ad8 s1 INSERT INTO c6 VALUES (439, -0.6)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 2122af4b s1 INSERT INTO c6 VALUES (440, -2e-1)
+  ok 1
+>>> 72efb0a0 s1 INSERT INTO c6 VALUES (441, -6e-1)
+  ok 1
+>>> f10fec86 s1 INSERT INTO c6 VALUES (442, 0.5)
+  ok 1
+>>> d3bd6d73 s1 INSERT INTO c6 VALUES (443, 2.5)
+  ok 1
+>>> e928dc51 s1 INSERT INTO c6 VALUES (444, 25e-1)
+  ok 1
+>>> 1275b175 s1 INSERT INTO c6 VALUES (445, 1e30)
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 43d5d3fb s1 INSERT INTO c6 VALUES (446, -1e30)
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> 4881f5f4 s1 INSERT INTO c6 VALUES (447, 18446744073709551616)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> c4c48b91 s1 INSERT INTO c6 VALUES (448, -1)
+  error 1406 22001 Data too long for column 'v' at row 1
+>>> cf2d1a68 s1 CREATE TABLE c7 (id INT PRIMARY KEY, v BIT(64))
+  ok 0
+>>> 51401466 s1 INSERT INTO c7 SELECT 449, x FROM sd WHERE id = 0
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 071e5a2b s1 INSERT INTO c7 SELECT 450, x FROM sd WHERE id = 1
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 70190cb1 s1 INSERT INTO c7 SELECT 451, x FROM sd WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 4bfd62a7 s1 INSERT INTO c7 SELECT 452, x FROM sd WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> dbb55a31 s1 INSERT INTO c7 SELECT 453, x FROM sd WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ba03b51b s1 INSERT INTO c7 SELECT 454, x FROM sd WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c6aef781 s1 INSERT INTO c7 SELECT 455, x FROM sd WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 38606a6f s1 INSERT INTO c7 SELECT 456, x FROM sd WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b03740d1 s1 INSERT INTO c7 SELECT 457, x FROM sd WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3593ee9b s1 INSERT INTO c7 SELECT 458, x FROM sd WHERE id = 9
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e5177658 s1 INSERT INTO c7 SELECT 459, x FROM sd WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c6f1ef17 s1 INSERT INTO c7 SELECT 460, x FROM sd WHERE id = 11
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e16d4917 s1 INSERT INTO c7 SELECT 461, x FROM sd WHERE id = 12
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ed7c6777 s1 INSERT INTO c7 SELECT 462, x FROM sd WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> fb7c0cf8 s1 INSERT INTO c7 SELECT 463, x FROM sf WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3a442912 s1 INSERT INTO c7 SELECT 464, x FROM sf WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 08913150 s1 INSERT INTO c7 SELECT 465, x FROM sf WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5040ecb6 s1 INSERT INTO c7 SELECT 466, x FROM sf WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2b2769e0 s1 INSERT INTO c7 SELECT 467, x FROM sf WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5d1137c2 s1 INSERT INTO c7 SELECT 468, x FROM sf WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 46a36d48 s1 INSERT INTO c7 SELECT 469, x FROM sf WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 93319b35 s1 INSERT INTO c7 SELECT 470, x FROM sf WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b9588ecf s1 INSERT INTO c7 SELECT 471, x FROM sf WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3f5af765 s1 INSERT INTO c7 SELECT 472, x FROM sf WHERE id = 9
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ec12ddda s1 INSERT INTO c7 SELECT 473, x FROM sf WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 10cac72a s1 INSERT INTO c7 SELECT 474, x FROM sf WHERE id = 11
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9afb2e16 s1 INSERT INTO c7 SELECT 475, x FROM sf WHERE id = 12
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5f2d218e s1 INSERT INTO c7 SELECT 476, x FROM sf WHERE id = 13
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7e921279 s1 INSERT INTO c7 SELECT 477, x FROM sr WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0e275d3f s1 INSERT INTO c7 SELECT 478, x FROM sr WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 616b4ac9 s1 INSERT INTO c7 SELECT 479, x FROM sr WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4078b66a s1 INSERT INTO c7 SELECT 480, x FROM sr WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 26ee531c s1 INSERT INTO c7 SELECT 481, x FROM sr WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b72a38c2 s1 INSERT INTO c7 SELECT 482, x FROM sr WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 1b63b400 s1 INSERT INTO c7 SELECT 483, x FROM sr WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 247bf7fa s1 INSERT INTO c7 SELECT 484, x FROM sr WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a0e1d9ac s1 INSERT INTO c7 SELECT 485, x FROM sr WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a74d7d72 s1 INSERT INTO c7 SELECT 486, x FROM sr WHERE id = 9
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a8332433 s1 INSERT INTO c7 SELECT 487, x FROM sr WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6cb285cf s1 INSERT INTO c7 SELECT 488, x FROM sr WHERE id = 11
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4f8f8fb3 s1 INSERT INTO c7 SELECT 489, x FROM sr WHERE id = 12
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b85181b6 s1 INSERT INTO c7 SELECT 490, x FROM sr WHERE id = 13
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 408c7232 s1 INSERT INTO c7 SELECT 491, x FROM sr WHERE id = 14
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> dcb0266e s1 INSERT INTO c7 SELECT 492, x FROM sr WHERE id = 15
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0ce15281 s1 INSERT INTO c7 SELECT 493, x FROM st WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 005e79c3 s1 INSERT INTO c7 SELECT 494, x FROM st WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> dfe36d49 s1 INSERT INTO c7 SELECT 495, x FROM st WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6080e69f s1 INSERT INTO c7 SELECT 496, x FROM st WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5f3eaee9 s1 INSERT INTO c7 SELECT 497, x FROM st WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> cd33486b s1 INSERT INTO c7 SELECT 498, x FROM st WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 743a77d1 s1 INSERT INTO c7 SELECT 499, x FROM st WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7445908b s1 INSERT INTO c7 SELECT 500, x FROM st WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 63c46b19 s1 INSERT INTO c7 VALUES (501, -0.2)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 0ebf8151 s1 INSERT INTO c7 VALUES (502, -0.5)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 8d9ccb57 s1 INSERT INTO c7 VALUES (503, -0.6)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 98c8bdc3 s1 INSERT INTO c7 VALUES (504, -2e-1)
+  ok 1
+>>> 2ecadeb8 s1 INSERT INTO c7 VALUES (505, -6e-1)
+  ok 1
+>>> 025026ee s1 INSERT INTO c7 VALUES (506, 0.5)
+  ok 1
+>>> 3d5137fb s1 INSERT INTO c7 VALUES (507, 2.5)
+  ok 1
+>>> 07f49e91 s1 INSERT INTO c7 VALUES (508, 25e-1)
+  ok 1
+>>> 9f153335 s1 INSERT INTO c7 VALUES (509, 1e30)
+  ok 1
+>>> 2d118408 s1 INSERT INTO c7 VALUES (510, -1e30)
+  ok 1
+>>> 3a46226d s1 INSERT INTO c7 VALUES (511, 18446744073709551616)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> fe748a44 s1 INSERT INTO c7 VALUES (512, -1)
+  ok 1
+>>> e6101846 s1 CREATE TABLE c8 (id INT PRIMARY KEY, v SET('a','b','c'))
+  ok 0
+>>> 379681ed s1 INSERT INTO c8 SELECT 513, x FROM sd WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a407cb17 s1 INSERT INTO c8 SELECT 514, x FROM sd WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d70382fd s1 INSERT INTO c8 SELECT 515, x FROM sd WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4ba65093 s1 INSERT INTO c8 SELECT 516, x FROM sd WHERE id = 3
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 695589c5 s1 INSERT INTO c8 SELECT 517, x FROM sd WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ff78284f s1 INSERT INTO c8 SELECT 518, x FROM sd WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 578a36d5 s1 INSERT INTO c8 SELECT 519, x FROM sd WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a721b1ee s1 INSERT INTO c8 SELECT 520, x FROM sd WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9a596f5c s1 INSERT INTO c8 SELECT 521, x FROM sd WHERE id = 8
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 9dab85ce s1 INSERT INTO c8 SELECT 522, x FROM sd WHERE id = 9
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> a8f36693 s1 INSERT INTO c8 SELECT 523, x FROM sd WHERE id = 10
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 97f126f3 s1 INSERT INTO c8 SELECT 524, x FROM sd WHERE id = 11
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 28481dd3 s1 INSERT INTO c8 SELECT 525, x FROM sd WHERE id = 12
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 95ddbac3 s1 INSERT INTO c8 SELECT 526, x FROM sd WHERE id = 13
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 97644b1c s1 INSERT INTO c8 SELECT 527, x FROM sf WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b0fc9b66 s1 INSERT INTO c8 SELECT 528, x FROM sf WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4f489bc4 s1 INSERT INTO c8 SELECT 529, x FROM sf WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 86536a99 s1 INSERT INTO c8 SELECT 530, x FROM sf WHERE id = 3
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 59d3cefb s1 INSERT INTO c8 SELECT 531, x FROM sf WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b2a08291 s1 INSERT INTO c8 SELECT 532, x FROM sf WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> da10db5f s1 INSERT INTO c8 SELECT 533, x FROM sf WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b74f32e1 s1 INSERT INTO c8 SELECT 534, x FROM sf WHERE id = 7
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 1ec641c3 s1 INSERT INTO c8 SELECT 535, x FROM sf WHERE id = 8
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> c6b5c149 s1 INSERT INTO c8 SELECT 536, x FROM sf WHERE id = 9
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 9dc135a6 s1 INSERT INTO c8 SELECT 537, x FROM sf WHERE id = 10
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 5f84bc26 s1 INSERT INTO c8 SELECT 538, x FROM sf WHERE id = 11
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 5b493242 s1 INSERT INTO c8 SELECT 539, x FROM sf WHERE id = 12
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 765ec7a1 s1 INSERT INTO c8 SELECT 540, x FROM sf WHERE id = 13
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 08cf4348 s1 INSERT INTO c8 SELECT 541, x FROM sr WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0715bece s1 INSERT INTO c8 SELECT 542, x FROM sr WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> a431cce4 s1 INSERT INTO c8 SELECT 543, x FROM sr WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 39762706 s1 INSERT INTO c8 SELECT 544, x FROM sr WHERE id = 3
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> dbbf2530 s1 INSERT INTO c8 SELECT 545, x FROM sr WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> b0219db6 s1 INSERT INTO c8 SELECT 546, x FROM sr WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 644d2654 s1 INSERT INTO c8 SELECT 547, x FROM sr WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 62e1d4ce s1 INSERT INTO c8 SELECT 548, x FROM sr WHERE id = 7
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> c8cd7f18 s1 INSERT INTO c8 SELECT 549, x FROM sr WHERE id = 8
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 47cf4c09 s1 INSERT INTO c8 SELECT 550, x FROM sr WHERE id = 9
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 2a3849ee s1 INSERT INTO c8 SELECT 551, x FROM sr WHERE id = 10
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 97d0b7c2 s1 INSERT INTO c8 SELECT 552, x FROM sr WHERE id = 11
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 2bf2d78e s1 INSERT INTO c8 SELECT 553, x FROM sr WHERE id = 12
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> cc13b8b2 s1 INSERT INTO c8 SELECT 554, x FROM sr WHERE id = 13
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 505bed86 s1 INSERT INTO c8 SELECT 555, x FROM sr WHERE id = 14
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 24bfb9d2 s1 INSERT INTO c8 SELECT 556, x FROM sr WHERE id = 15
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 34ef974d s1 INSERT INTO c8 SELECT 557, x FROM st WHERE id = 0
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> a8fb51ff s1 INSERT INTO c8 SELECT 558, x FROM st WHERE id = 1
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> e3d5f965 s1 INSERT INTO c8 SELECT 559, x FROM st WHERE id = 2
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> f4122b26 s1 INSERT INTO c8 SELECT 560, x FROM st WHERE id = 3
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 7429d06c s1 INSERT INTO c8 SELECT 561, x FROM st WHERE id = 4
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 2954fca6 s1 INSERT INTO c8 SELECT 562, x FROM st WHERE id = 5
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> bcdcafd0 s1 INSERT INTO c8 SELECT 563, x FROM st WHERE id = 6
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 78f15656 s1 INSERT INTO c8 SELECT 564, x FROM st WHERE id = 7
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 2203ad54 s1 INSERT INTO c8 VALUES (565, -0.2)
+  ok 1
+>>> 198b97dc s1 INSERT INTO c8 VALUES (566, -0.5)
+  ok 1
+>>> e387e7d2 s1 INSERT INTO c8 VALUES (567, -0.6)
+  ok 1
+>>> f4f738cc s1 INSERT INTO c8 VALUES (568, -2e-1)
+  ok 1
+>>> 3ed0aab7 s1 INSERT INTO c8 VALUES (569, -6e-1)
+  ok 1
+>>> c3ad3bf2 s1 INSERT INTO c8 VALUES (570, 0.5)
+  ok 1
+>>> 47c6b85f s1 INSERT INTO c8 VALUES (571, 2.5)
+  ok 1
+>>> 553cb841 s1 INSERT INTO c8 VALUES (572, 25e-1)
+  ok 1
+>>> b63e6605 s1 INSERT INTO c8 VALUES (573, 1e30)
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 5a7b290f s1 INSERT INTO c8 VALUES (574, -1e30)
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 22d92ff0 s1 INSERT INTO c8 VALUES (575, 18446744073709551616)
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> aceb44c9 s1 INSERT INTO c8 VALUES (576, -1)
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 6e8dd4d4 s1 CREATE TABLE c9 (id INT PRIMARY KEY, v ENUM('a','b','c'))
+  ok 0
+>>> 012ab6fa s1 INSERT INTO c9 SELECT 577, x FROM sd WHERE id = 0
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> b39ffaac s1 INSERT INTO c9 SELECT 578, x FROM sd WHERE id = 1
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> e32dbaf2 s1 INSERT INTO c9 SELECT 579, x FROM sd WHERE id = 2
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 5b0e7445 s1 INSERT INTO c9 SELECT 580, x FROM sd WHERE id = 3
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 8a8ca0d3 s1 INSERT INTO c9 SELECT 581, x FROM sd WHERE id = 4
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 51b5faed s1 INSERT INTO c9 SELECT 582, x FROM sd WHERE id = 5
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 08e893a7 s1 INSERT INTO c9 SELECT 583, x FROM sd WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 17dca3d5 s1 INSERT INTO c9 SELECT 584, x FROM sd WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 089c188b s1 INSERT INTO c9 SELECT 585, x FROM sd WHERE id = 8
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> f258e2cd s1 INSERT INTO c9 SELECT 586, x FROM sd WHERE id = 9
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 4f71a17e s1 INSERT INTO c9 SELECT 587, x FROM sd WHERE id = 10
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 66c44c4a s1 INSERT INTO c9 SELECT 588, x FROM sd WHERE id = 11
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 1e71db8a s1 INSERT INTO c9 SELECT 589, x FROM sd WHERE id = 12
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 1845647b s1 INSERT INTO c9 SELECT 590, x FROM sd WHERE id = 13
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> a4299844 s1 INSERT INTO c9 SELECT 591, x FROM sf WHERE id = 0
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> ceb29bea s1 INSERT INTO c9 SELECT 592, x FROM sf WHERE id = 1
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 99944bc8 s1 INSERT INTO c9 SELECT 593, x FROM sf WHERE id = 2
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 7dbe1fea s1 INSERT INTO c9 SELECT 594, x FROM sf WHERE id = 3
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 9f0312dc s1 INSERT INTO c9 SELECT 595, x FROM sf WHERE id = 4
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 7125d222 s1 INSERT INTO c9 SELECT 596, x FROM sf WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> e9fa3628 s1 INSERT INTO c9 SELECT 597, x FROM sf WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3fd945c2 s1 INSERT INTO c9 SELECT 598, x FROM sf WHERE id = 7
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 922e2144 s1 INSERT INTO c9 SELECT 599, x FROM sf WHERE id = 8
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> fa408cf4 s1 INSERT INTO c9 SELECT 600, x FROM sf WHERE id = 9
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 9ba9d569 s1 INSERT INTO c9 SELECT 601, x FROM sf WHERE id = 10
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> e43bd055 s1 INSERT INTO c9 SELECT 602, x FROM sf WHERE id = 11
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 13076d2d s1 INSERT INTO c9 SELECT 603, x FROM sf WHERE id = 12
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> f3f4ff71 s1 INSERT INTO c9 SELECT 604, x FROM sf WHERE id = 13
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> e16e4f38 s1 INSERT INTO c9 SELECT 605, x FROM sr WHERE id = 0
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 11b010be s1 INSERT INTO c9 SELECT 606, x FROM sr WHERE id = 1
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> fcd59994 s1 INSERT INTO c9 SELECT 607, x FROM sr WHERE id = 2
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 2d269fce s1 INSERT INTO c9 SELECT 608, x FROM sr WHERE id = 3
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 92dad798 s1 INSERT INTO c9 SELECT 609, x FROM sr WHERE id = 4
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 126d2259 s1 INSERT INTO c9 SELECT 610, x FROM sr WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 30eb7caf s1 INSERT INTO c9 SELECT 611, x FROM sr WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 6e403315 s1 INSERT INTO c9 SELECT 612, x FROM sr WHERE id = 7
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> ef80556f s1 INSERT INTO c9 SELECT 613, x FROM sr WHERE id = 8
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 7b524a51 s1 INSERT INTO c9 SELECT 614, x FROM sr WHERE id = 9
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 0c2874b6 s1 INSERT INTO c9 SELECT 615, x FROM sr WHERE id = 10
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> bd4017ca s1 INSERT INTO c9 SELECT 616, x FROM sr WHERE id = 11
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> e94fd6f6 s1 INSERT INTO c9 SELECT 617, x FROM sr WHERE id = 12
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> eea571a2 s1 INSERT INTO c9 SELECT 618, x FROM sr WHERE id = 13
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 8915d5f6 s1 INSERT INTO c9 SELECT 619, x FROM sr WHERE id = 14
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 901029c5 s1 INSERT INTO c9 SELECT 620, x FROM sr WHERE id = 15
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> d2f8954c s1 INSERT INTO c9 SELECT 621, x FROM st WHERE id = 0
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 7cc857ee s1 INSERT INTO c9 SELECT 622, x FROM st WHERE id = 1
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 619eb048 s1 INSERT INTO c9 SELECT 623, x FROM st WHERE id = 2
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> fdcd7f96 s1 INSERT INTO c9 SELECT 624, x FROM st WHERE id = 3
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> a991a35c s1 INSERT INTO c9 SELECT 625, x FROM st WHERE id = 4
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> e6f12096 s1 INSERT INTO c9 SELECT 626, x FROM st WHERE id = 5
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 6788e200 s1 INSERT INTO c9 SELECT 627, x FROM st WHERE id = 6
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> b5d7b50e s1 INSERT INTO c9 SELECT 628, x FROM st WHERE id = 7
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 78ec441e s1 INSERT INTO c9 VALUES (629, -0.2)
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> c84f5f6b s1 INSERT INTO c9 VALUES (630, -0.5)
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> eb3720c5 s1 INSERT INTO c9 VALUES (631, -0.6)
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 3d025a01 s1 INSERT INTO c9 VALUES (632, -2e-1)
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> d72a1b5e s1 INSERT INTO c9 VALUES (633, -6e-1)
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> c5e9ffc4 s1 INSERT INTO c9 VALUES (634, 0.5)
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 95196e35 s1 INSERT INTO c9 VALUES (635, 2.5)
+  ok 1
+>>> 9705ecb7 s1 INSERT INTO c9 VALUES (636, 25e-1)
+  ok 1
+>>> 923e62cf s1 INSERT INTO c9 VALUES (637, 1e30)
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 51a1e561 s1 INSERT INTO c9 VALUES (638, -1e30)
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> bb1c28a6 s1 INSERT INTO c9 VALUES (639, 18446744073709551616)
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 7dc6b048 s1 INSERT INTO c9 VALUES (640, -1)
+  error 1265 01000 Data truncated for column 'v' at row 1
+>>> 3aa2d8d1 s1 CREATE TABLE c10 (id INT PRIMARY KEY, v YEAR)
+  ok 0
+>>> 3bdbe6c8 s1 INSERT INTO c10 SELECT 641, x FROM sd WHERE id = 0
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 3cdf78fa s1 INSERT INTO c10 SELECT 642, x FROM sd WHERE id = 1
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> a08ac364 s1 INSERT INTO c10 SELECT 643, x FROM sd WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> b7257cca s1 INSERT INTO c10 SELECT 644, x FROM sd WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> eddd11b8 s1 INSERT INTO c10 SELECT 645, x FROM sd WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> bc29c7d2 s1 INSERT INTO c10 SELECT 646, x FROM sd WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 39acbd6c s1 INSERT INTO c10 SELECT 647, x FROM sd WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> cfde6372 s1 INSERT INTO c10 SELECT 648, x FROM sd WHERE id = 7
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 3bcac4d8 s1 INSERT INTO c10 SELECT 649, x FROM sd WHERE id = 8
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 81a665bd s1 INSERT INTO c10 SELECT 650, x FROM sd WHERE id = 9
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 7fe8012e s1 INSERT INTO c10 SELECT 651, x FROM sd WHERE id = 10
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> cfcf497e s1 INSERT INTO c10 SELECT 652, x FROM sd WHERE id = 11
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> b283219e s1 INSERT INTO c10 SELECT 653, x FROM sd WHERE id = 12
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 03efdcbe s1 INSERT INTO c10 SELECT 654, x FROM sd WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 52fad657 s1 INSERT INTO c10 SELECT 655, x FROM sf WHERE id = 0
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> f9107aed s1 INSERT INTO c10 SELECT 656, x FROM sf WHERE id = 1
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 6dac76a3 s1 INSERT INTO c10 SELECT 657, x FROM sf WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 4854e575 s1 INSERT INTO c10 SELECT 658, x FROM sf WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> e9b71f7f s1 INSERT INTO c10 SELECT 659, x FROM sf WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9b33a014 s1 INSERT INTO c10 SELECT 660, x FROM sf WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 87632ade s1 INSERT INTO c10 SELECT 661, x FROM sf WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 474ae858 s1 INSERT INTO c10 SELECT 662, x FROM sf WHERE id = 7
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> c5bf1236 s1 INSERT INTO c10 SELECT 663, x FROM sf WHERE id = 8
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 9e8a3f6c s1 INSERT INTO c10 SELECT 664, x FROM sf WHERE id = 9
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 1c2b28a1 s1 INSERT INTO c10 SELECT 665, x FROM sf WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 5bca338d s1 INSERT INTO c10 SELECT 666, x FROM sf WHERE id = 11
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 5f502fa5 s1 INSERT INTO c10 SELECT 667, x FROM sf WHERE id = 12
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 1b42b961 s1 INSERT INTO c10 SELECT 668, x FROM sf WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> b4b83088 s1 INSERT INTO c10 SELECT 669, x FROM sr WHERE id = 0
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> efe7c4e9 s1 INSERT INTO c10 SELECT 670, x FROM sr WHERE id = 1
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 6a50dfd7 s1 INSERT INTO c10 SELECT 671, x FROM sr WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 623120bd s1 INSERT INTO c10 SELECT 672, x FROM sr WHERE id = 3
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 30ffd1e7 s1 INSERT INTO c10 SELECT 673, x FROM sr WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 73292eb9 s1 INSERT INTO c10 SELECT 674, x FROM sr WHERE id = 5
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 63dc370f s1 INSERT INTO c10 SELECT 675, x FROM sr WHERE id = 6
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> d2de3af5 s1 INSERT INTO c10 SELECT 676, x FROM sr WHERE id = 7
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> dc42c64f s1 INSERT INTO c10 SELECT 677, x FROM sr WHERE id = 8
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 892149d9 s1 INSERT INTO c10 SELECT 678, x FROM sr WHERE id = 9
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 5cbe143e s1 INSERT INTO c10 SELECT 679, x FROM sr WHERE id = 10
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f8db6941 s1 INSERT INTO c10 SELECT 680, x FROM sr WHERE id = 11
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 058d7b31 s1 INSERT INTO c10 SELECT 681, x FROM sr WHERE id = 12
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 141c2781 s1 INSERT INTO c10 SELECT 682, x FROM sr WHERE id = 13
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 95e33a49 s1 INSERT INTO c10 SELECT 683, x FROM sr WHERE id = 14
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 76d7ba39 s1 INSERT INTO c10 SELECT 684, x FROM sr WHERE id = 15
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 34598688 s1 INSERT INTO c10 SELECT 685, x FROM st WHERE id = 0
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9e5f7b9a s1 INSERT INTO c10 SELECT 686, x FROM st WHERE id = 1
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> f2c82f24 s1 INSERT INTO c10 SELECT 687, x FROM st WHERE id = 2
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 7d7f2422 s1 INSERT INTO c10 SELECT 688, x FROM st WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 654a3490 s1 INSERT INTO c10 SELECT 689, x FROM st WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 61f4251d s1 INSERT INTO c10 SELECT 690, x FROM st WHERE id = 5
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> c3c5f277 s1 INSERT INTO c10 SELECT 691, x FROM st WHERE id = 6
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 5a309d49 s1 INSERT INTO c10 SELECT 692, x FROM st WHERE id = 7
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 976747bf s1 INSERT INTO c10 VALUES (693, -0.2)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 839a925b s1 INSERT INTO c10 VALUES (694, -0.5)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> a05ac835 s1 INSERT INTO c10 VALUES (695, -0.6)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 6f761911 s1 INSERT INTO c10 VALUES (696, -2e-1)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> a4eef9ae s1 INSERT INTO c10 VALUES (697, -6e-1)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 5d38410c s1 INSERT INTO c10 VALUES (698, 0.5)
+  ok 1
+>>> 3d2c281d s1 INSERT INTO c10 VALUES (699, 2.5)
+  ok 1
+>>> 04ad16c7 s1 INSERT INTO c10 VALUES (700, 25e-1)
+  ok 1
+>>> 52b13b3f s1 INSERT INTO c10 VALUES (701, 1e30)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 149d0b9d s1 INSERT INTO c10 VALUES (702, -1e30)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> d3588ada s1 INSERT INTO c10 VALUES (703, 18446744073709551616)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> 8690a35f s1 INSERT INTO c10 VALUES (704, -1)
+  error 1264 22003 Out of range value for column 'v' at row 1
+>>> fe3fee83 s1 CREATE TABLE u (id INT PRIMARY KEY, n INT UNSIGNED, b BIT(3), e SET('a','b'))
+  ok 0
+>>> 431bbf20 s1 INSERT INTO u VALUES (1, 0, 0, 0)
+  ok 1
+>>> 7916f856 s1 UPDATE u SET n = n - 0.2 WHERE id = 1
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 41218428 s1 SELECT n, b + 0, e + 0 FROM u
+# n long(10) charset 63 unsigned from stored_numbers.u
+# b + 0 longlong(4) charset 63 unsigned binary
+# e + 0 double(23,31) charset 63 binary
+  = n | b + 0 | e + 0
+  0 | 0 | 0
+  rows 1
+>>> 7ee2dafa s1 UPDATE u SET n = n - 0.6 WHERE id = 1
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 422185bb s1 SELECT n, b + 0, e + 0 FROM u
+# n long(10) charset 63 unsigned from stored_numbers.u
+# b + 0 longlong(4) charset 63 unsigned binary
+# e + 0 double(23,31) charset 63 binary
+  = n | b + 0 | e + 0
+  0 | 0 | 0
+  rows 1
+>>> d2a103e3 s1 UPDATE u SET n = -0.2e0 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4321874e s1 SELECT n, b + 0, e + 0 FROM u
+# n long(10) charset 63 unsigned from stored_numbers.u
+# b + 0 longlong(4) charset 63 unsigned binary
+# e + 0 double(23,31) charset 63 binary
+  = n | b + 0 | e + 0
+  0 | 0 | 0
+  rows 1
+>>> 6771ba12 s1 UPDATE u SET n = 0.2 - 0.4 WHERE id = 1
+  error 1264 22003 Out of range value for column 'n' at row 1
+>>> 442188e1 s1 SELECT n, b + 0, e + 0 FROM u
+# n long(10) charset 63 unsigned from stored_numbers.u
+# b + 0 longlong(4) charset 63 unsigned binary
+# e + 0 double(23,31) charset 63 binary
+  = n | b + 0 | e + 0
+  0 | 0 | 0
+  rows 1
+>>> 8479257c s1 UPDATE u SET b = 1e30 WHERE id = 1
+  error 1406 22001 Data too long for column 'b' at row 1
+>>> 45218a74 s1 SELECT n, b + 0, e + 0 FROM u
+# n long(10) charset 63 unsigned from stored_numbers.u
+# b + 0 longlong(4) charset 63 unsigned binary
+# e + 0 double(23,31) charset 63 binary
+  = n | b + 0 | e + 0
+  0 | 0 | 0
+  rows 1
+>>> c1307600 s1 UPDATE u SET b = 7.4 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 46218c07 s1 SELECT n, b + 0, e + 0 FROM u
+# n long(10) charset 63 unsigned from stored_numbers.u
+# b + 0 longlong(4) charset 63 unsigned binary
+# e + 0 double(23,31) charset 63 binary
+  = n | b + 0 | e + 0
+  0 | 7 | 0
+  rows 1
+>>> 21b8c635 s1 UPDATE u SET b = 7.5 WHERE id = 1
+  error 1406 22001 Data too long for column 'b' at row 1
+>>> 47218d9a s1 SELECT n, b + 0, e + 0 FROM u
+# n long(10) charset 63 unsigned from stored_numbers.u
+# b + 0 longlong(4) charset 63 unsigned binary
+# e + 0 double(23,31) charset 63 binary
+  = n | b + 0 | e + 0
+  0 | 7 | 0
+  rows 1
+>>> 82abef2d s1 UPDATE u SET e = 1e30 WHERE id = 1
+  error 1265 01000 Data truncated for column 'e' at row 1
+>>> 48218f2d s1 SELECT n, b + 0, e + 0 FROM u
+# n long(10) charset 63 unsigned from stored_numbers.u
+# b + 0 longlong(4) charset 63 unsigned binary
+# e + 0 double(23,31) charset 63 binary
+  = n | b + 0 | e + 0
+  0 | 7 | 0
+  rows 1
+>>> 58b96de3 s1 UPDATE u SET e = 3.4 WHERE id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 39217790 s1 SELECT n, b + 0, e + 0 FROM u
+# n long(10) charset 63 unsigned from stored_numbers.u
+# b + 0 longlong(4) charset 63 unsigned binary
+# e + 0 double(23,31) charset 63 binary
+  = n | b + 0 | e + 0
+  0 | 7 | 3
+  rows 1
+>>> 473dbd56 s1 UPDATE u SET e = 3.5 WHERE id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3a217923 s1 SELECT n, b + 0, e + 0 FROM u
+# n long(10) charset 63 unsigned from stored_numbers.u
+# b + 0 longlong(4) charset 63 unsigned binary
+# e + 0 double(23,31) charset 63 binary
+  = n | b + 0 | e + 0
+  0 | 7 | 3
+  rows 1
+>>> 28f21f7a s1 UPDATE u SET e = 4 WHERE id = 1
+  error 1265 01000 Data truncated for column 'e' at row 1
+>>> a5c539d1 s1 SELECT n, b + 0, e + 0 FROM u
+# n long(10) charset 63 unsigned from stored_numbers.u
+# b + 0 longlong(4) charset 63 unsigned binary
+# e + 0 double(23,31) charset 63 binary
+  = n | b + 0 | e + 0
+  0 | 7 | 3
+  rows 1
+>>> 9fd264cf s1 SELECT * FROM c0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_numbers.c0
+# v tiny(4) charset 63 from stored_numbers.c0
+  = id | v
+  1 | 0
+  2 | -1
+  3 | -1
+  4 | -1
+  5 | 0
+  6 | 1
+  7 | 2
+  8 | 3
+  9 | 127
+  13 | 9
+  15 | 0
+  16 | 0
+  17 | -1
+  18 | -1
+  19 | 0
+  20 | 2
+  21 | 2
+  25 | 9
+  29 | 0
+  30 | 0
+  31 | -1
+  32 | -1
+  33 | 0
+  34 | 2
+  35 | 2
+  39 | 9
+  45 | 0
+  46 | -1
+  47 | -1
+  48 | 1
+  49 | 3
+  53 | 0
+  54 | -1
+  55 | -1
+  56 | 0
+  57 | -1
+  58 | 1
+  59 | 3
+  60 | 2
+  64 | -1
+  rows 40
+>>> 5412fe6c s1 SELECT * FROM c1 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_numbers.c1
+# v tiny(3) charset 63 unsigned from stored_numbers.c1
+  = id | v
+  69 | 0
+  70 | 1
+  71 | 2
+  72 | 3
+  73 | 127
+  74 | 128
+  75 | 255
+  77 | 9
+  79 | 0
+  80 | 0
+  83 | 0
+  84 | 2
+  85 | 2
+  86 | 128
+  87 | 255
+  89 | 9
+  93 | 0
+  94 | 0
+  97 | 0
+  98 | 2
+  99 | 2
+  100 | 128
+  101 | 255
+  103 | 9
+  109 | 0
+  112 | 1
+  113 | 3
+  120 | 0
+  122 | 1
+  123 | 3
+  124 | 2
+  rows 31
+>>> b1b1eab1 s1 SELECT * FROM c2 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_numbers.c2
+# v long(10) charset 63 unsigned from stored_numbers.c2
+  = id | v
+  133 | 0
+  134 | 1
+  135 | 2
+  136 | 3
+  137 | 127
+  138 | 128
+  139 | 255
+  140 | 256
+  141 | 9
+  143 | 0
+  144 | 0
+  147 | 0
+  148 | 2
+  149 | 2
+  150 | 128
+  151 | 255
+  152 | 256
+  153 | 9
+  157 | 0
+  158 | 0
+  161 | 0
+  162 | 2
+  163 | 2
+  164 | 128
+  165 | 255
+  166 | 256
+  167 | 9
+  173 | 0
+  176 | 1
+  177 | 3
+  178 | 256
+  184 | 0
+  186 | 1
+  187 | 3
+  188 | 2
+  rows 35
+>>> 342b5aee s1 SELECT * FROM c3 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_numbers.c3
+# v longlong(20) charset 63 from stored_numbers.c3
+  = id | v
+  193 | 0
+  194 | -1
+  195 | -1
+  196 | -1
+  197 | 0
+  198 | 1
+  199 | 2
+  200 | 3
+  201 | 127
+  202 | 128
+  203 | 255
+  204 | 256
+  205 | 9
+  207 | 0
+  208 | 0
+  209 | -1
+  210 | -1
+  211 | 0
+  212 | 2
+  213 | 2
+  214 | 128
+  215 | 255
+  216 | 256
+  217 | 9
+  221 | 0
+  222 | 0
+  223 | -1
+  224 | -1
+  225 | 0
+  226 | 2
+  227 | 2
+  228 | 128
+  229 | 255
+  230 | 256
+  231 | 9
+  237 | 0
+  238 | -1
+  239 | -1
+  240 | 1
+  241 | 3
+  242 | 256
+  245 | 0
+  246 | -1
+  247 | -1
+  248 | 0
+  249 | -1
+  250 | 1
+  251 | 3
+  252 | 2
+  256 | -1
+  rows 50
+>>> 9833eb43 s1 SELECT * FROM c4 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_numbers.c4
+# v longlong(20) charset 63 unsigned from stored_numbers.c4
+  = id | v
+  261 | 0
+  262 | 1
+  263 | 2
+  264 | 3
+  265 | 127
+  266 | 128
+  267 | 255
+  268 | 256
+  269 | 9
+  271 | 0
+  272 | 0
+  275 | 0
+  276 | 2
+  277 | 2
+  278 | 128
+  279 | 255
+  280 | 256
+  281 | 9
+  282 | 9999999980506447872
+  285 | 0
+  286 | 0
+  289 | 0
+  290 | 2
+  291 | 2
+  292 | 128
+  293 | 255
+  294 | 256
+  295 | 9
+  296 | 9300000000000000000
+  297 | 18000000000000000000
+  301 | 0
+  304 | 1
+  305 | 3
+  306 | 256
+  312 | 0
+  314 | 1
+  315 | 3
+  316 | 2
+  rows 38
+>>> 79bdf1b0 s1 SELECT * FROM c5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_numbers.c5
+# v newdecimal(10) charset 63 unsigned from stored_numbers.c5
+  = id | v
+  325 | 0
+  326 | 1
+  327 | 2
+  328 | 3
+  329 | 127
+  330 | 128
+  331 | 255
+  332 | 256
+  333 | 9
+  339 | 1
+  340 | 2
+  341 | 3
+  342 | 128
+  343 | 255
+  344 | 256
+  345 | 9
+  353 | 1
+  354 | 2
+  355 | 3
+  356 | 128
+  357 | 255
+  358 | 256
+  359 | 9
+  368 | 1
+  369 | 3
+  370 | 256
+  378 | 1
+  379 | 3
+  380 | 3
+  rows 29
+>>> 4806bec5 s1 SELECT * FROM c6 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_numbers.c6
+# v bit(3) charset 63 unsigned from stored_numbers.c6
+  = id | v
+  389 | 0x00
+  390 | 0x01
+  391 | 0x02
+  392 | 0x03
+  399 | 0x00
+  400 | 0x00
+  401 | 0x00
+  403 | 0x00
+  404 | 0x01
+  405 | 0x02
+  413 | 0x00
+  414 | 0x00
+  415 | 0x00
+  417 | 0x00
+  418 | 0x01
+  419 | 0x02
+  440 | 0x00
+  441 | 0x00
+  442 | 0x01
+  443 | 0x03
+  444 | 0x02
+  rows 21
+>>> ada51482 s1 SELECT * FROM c7 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_numbers.c7
+# v bit(64) charset 63 unsigned from stored_numbers.c7
+  = id | v
+  453 | 0x0000000000000000
+  454 | 0x0000000000000001
+  455 | 0x0000000000000002
+  456 | 0x0000000000000003
+  457 | 0x000000000000007f
+  458 | 0x0000000000000080
+  459 | 0x00000000000000ff
+  460 | 0x0000000000000100
+  461 | 0x0000000000000009
+  463 | 0x0000000000000000
+  464 | 0x0000000000000000
+  465 | 0x0000000000000000
+  466 | 0xffffffffffffffff
+  467 | 0x0000000000000000
+  468 | 0x0000000000000001
+  469 | 0x0000000000000002
+  470 | 0x000000000000007f
+  471 | 0x00000000000000ff
+  472 | 0x00000000000000ff
+  473 | 0x0000000000000009
+  474 | 0x7fffffffffffffff
+  475 | 0x7fffffffffffffff
+  476 | 0x8000000000000000
+  477 | 0x0000000000000000
+  478 | 0x0000000000000000
+  479 | 0x0000000000000000
+  480 | 0xffffffffffffffff
+  481 | 0x0000000000000000
+  482 | 0x0000000000000001
+  483 | 0x0000000000000002
+  484 | 0x000000000000007f
+  485 | 0x00000000000000ff
+  486 | 0x00000000000000ff
+  487 | 0x0000000000000009
+  488 | 0x7fffffffffffffff
+  489 | 0x7fffffffffffffff
+  490 | 0x7fffffffffffffff
+  491 | 0x7fffffffffffffff
+  492 | 0x8000000000000000
+  493 | 0x000000002d302e32
+  494 | 0x000000002d302e35
+  495 | 0x000000002d302e36
+  496 | 0x0000000000302e35
+  497 | 0x0000000000322e35
+  498 | 0x0000003235352e35
+  499 | 0x0000000031653330
+  500 | 0x0000002d31653330
+  504 | 0x0000000000000000
+  505 | 0x0000000000000000
+  506 | 0x0000000000000001
+  507 | 0x0000000000000003
+  508 | 0x0000000000000002
+  509 | 0x7fffffffffffffff
+  510 | 0x8000000000000000
+  512 | 0xffffffffffffffff
+  rows 55
+>>> 02a64037 s1 SELECT * FROM c8 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_numbers.c8
+# v string(20) charset 255 set from stored_numbers.c8
+  = id | v
+  513 | 
+  514 | 
+  515 | 
+  517 | 
+  518 | 
+  519 | a
+  520 | b
+  527 | 
+  528 | 
+  529 | 
+  531 | 
+  532 | a
+  533 | b
+  541 | 
+  542 | 
+  543 | 
+  545 | 
+  546 | a
+  547 | b
+  565 | 
+  566 | 
+  567 | 
+  568 | 
+  569 | 
+  570 | 
+  571 | b
+  572 | b
+  rows 27
+>>> de270214 s1 SELECT * FROM c9 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_numbers.c9
+# v string(4) charset 255 enum from stored_numbers.c9
+  = id | v
+  583 | a
+  584 | b
+  596 | a
+  597 | b
+  610 | a
+  611 | b
+  635 | b
+  636 | b
+  rows 8
+>>> 0eefe8b0 s1 SELECT * FROM c10 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_numbers.c10
+# v year(4) charset 63 unsigned zerofill from stored_numbers.c10
+  = id | v
+  645 | 0000
+  646 | 2001
+  647 | 2002
+  648 | 2003
+  653 | 2009
+  659 | 0000
+  660 | 2001
+  661 | 2002
+  665 | 2009
+  673 | 0000
+  674 | 2001
+  675 | 2002
+  679 | 2009
+  685 | 0000
+  688 | 2001
+  689 | 2003
+  698 | 2001
+  699 | 2003
+  700 | 2002
+  rows 19

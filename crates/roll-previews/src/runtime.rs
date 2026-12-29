@@ -289,16 +289,15 @@ impl Default for RuntimeConfig {
     }
 }
 
-/// How long the bases of projects' own preview domains are kept before they're read again.
+/// How often the bases of projects' own preview domains are read.
 const DOMAINS_FOR: Duration = Duration::from_secs(10);
 
 pub struct Runtime {
     cfg: RuntimeConfig,
     /// Services swapped for a laptop's process (`roll preview swap`), by preview and service.
     swaps: Mutex<HashMap<(String, String), crate::ports::Laptop>>,
-    /// Projects' own preview domains' bases, and when they were read (every request is matched
-    /// against them, so the store is read at most every [`DOMAINS_FOR`]).
-    domains: Mutex<(Option<std::time::Instant>, Arc<std::collections::HashSet<String>>)>,
+    /// Projects' own preview domains' bases, read every [`DOMAINS_FOR`] by a task of their own: every request is matched against them.
+    domains: Mutex<Arc<std::collections::HashSet<String>>>,
     iso: Arc<dyn Isolation>,
     trees: Arc<dyn Trees>,
     store: Arc<Store>,
@@ -585,7 +584,7 @@ impl Runtime {
             usage_every: Duration::from_secs(10),
         });
         Arc::new_cyclic(|me| Runtime {
-            domains: Mutex::new((None, Arc::new(std::collections::HashSet::new()))),
+            domains: Mutex::default(),
             image_builders,
             cfg,
             iso,
@@ -616,9 +615,19 @@ impl Runtime {
         })
     }
 
-    /// Connect to the engine (which builds services' environments) and start the idle reaper.
+    /// Connect to the engine (which builds services' environments), read the projects' own domains from here on, and start the idle
+    /// reaper.
     pub fn attach(self: &Arc<Self>, engine: &Arc<Engine>) {
         let _ = self.engine.set(Arc::downgrade(engine));
+        self.read_domains();
+        let this = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(DOMAINS_FOR).await;
+                let Some(rt) = this.upgrade() else { return };
+                let _ = tokio::task::spawn_blocking(move || rt.read_domains()).await;
+            }
+        });
         let this = Arc::downgrade(self);
         tokio::spawn(async move {
             // What a previous process left of kept builds (a crash, a preview deleted meanwhile)
@@ -1862,16 +1871,21 @@ impl Runtime {
         self.store.service_for_domain_host(label, base).ok().flatten()
     }
 
-    /// The bases of projects' own preview domains, read again after [`DOMAINS_FOR`].
+    /// The bases of projects' own preview domains as they were read last. No request reads them itself, or waits for whoever does.
     fn domain_bases(&self) -> Arc<std::collections::HashSet<String>> {
-        let mut d = self.domains.lock();
-        if d.0.is_none_or(|at| at.elapsed() > DOMAINS_FOR) {
-            if let Ok(bases) = self.store.domain_bases() {
-                d.1 = Arc::new(bases.into_iter().collect());
+        self.domains.lock().clone()
+    }
+
+    /// Read them. What was known before stays if that fails. A domain that is new meanwhile isn't served yet; one that is gone, or
+    /// another project's now, serves nothing: which preview a host names is asked for each request.
+    fn read_domains(&self) {
+        match self.store.domain_bases() {
+            Ok(bases) => {
+                let bases = Arc::new(bases.into_iter().collect());
+                *self.domains.lock() = bases;
             }
-            d.0 = Some(std::time::Instant::now());
+            Err(e) => warn!(error = %e, "previews: reading the projects' own domains"),
         }
-        d.1.clone()
     }
 
     /// The notes left on `path` of the preview's pages, as JSON (the latest 50; for whoever has

@@ -26,7 +26,9 @@ pub(crate) use define::names_of;
 
 use crate::access::privilege::Privileges;
 use crate::access::rights::Rights;
+use crate::api::Killer;
 use crate::catalog::programs::Kind;
+use crate::catalog::shelf::Compiled;
 use crate::catalog::{Made, Routine, Table, same_name};
 use crate::error::from_parser;
 use crate::exec::Cx;
@@ -52,6 +54,46 @@ pub struct Program {
     pub steps: Steps,
     /// The text its statements' spans are places in.
     pub source: Vec<u8>,
+    /// How high its highest tree is, about.
+    height: u32,
+    /// What it takes in memory. That is counted once, for as long as anybody has it: it is kept for the next call, and can go
+    /// when nobody runs it ([`Shelf`](crate::catalog::shelf::Shelf)).
+    pub bytes: usize,
+    _hold: Option<budget::Hold>,
+}
+
+/// A program that a statement has at hand.
+struct AtHand {
+    of: Compiled,
+    program: Arc<Program>,
+    killer: Killer,
+}
+
+impl AtHand {
+    fn new(of: &Compiled, program: &Arc<Program>, killer: &Killer) -> AtHand {
+        killer.place().uses(program.in_use());
+        AtHand { of: of.clone(), program: program.clone(), killer: killer.clone() }
+    }
+}
+
+impl Drop for AtHand {
+    fn drop(&mut self) {
+        self.killer.place().uses_no_more(self.program.in_use());
+    }
+}
+
+impl Program {
+    /// What stays in memory as long as it runs: itself and its definition, which is its text once more.
+    fn in_use(&self) -> usize {
+        self.bytes + self.source.len()
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let steps = std::mem::take(&mut self.steps);
+        crate::walk::tall(self.height, || drop(steps));
+    }
 }
 
 /// What a session knows of the programs it runs.
@@ -63,6 +105,9 @@ pub struct State {
     pub nested: Option<Nested>,
     /// PREPARE's and EXECUTE's text is at work: it sees no variables.
     pub dynamic: bool,
+    /// What the statement around a nested session has called: it stays until that is over, or a statement that calls
+    /// something for each row might compile it for each. Not very many: they can't go meanwhile.
+    at_hand: Vec<AtHand>,
     /// The variables of `EXECUTE … USING`, for the OUT parameters of the CALL it runs.
     pub using: Option<Vec<Ident>>,
     /// Relations of the statement that was bound last, when it may run programs.
@@ -170,12 +215,125 @@ pub fn ends_transaction() -> Error {
     Error::new(1422, "Explicit or implicit commit is not allowed in stored function or trigger.")
 }
 
-/// A definition's text, read as it was when it was made.
-pub fn read(text: &[u8], made: &Made) -> Result<ast::Statement> {
+/// A definition with a body.
+pub(crate) trait Body: Sync {
+    fn compiled(&self) -> &Compiled;
+    fn made(&self) -> &Made;
+    /// A whole statement that has the body, whatever it's for.
+    fn source(&self) -> Vec<u8>;
+    /// The body's steps, in that statement.
+    fn steps(&self, s: &ast::StatementKind) -> Result<Steps>;
+}
+
+/// So many programs a statement has at hand.
+const AT_HAND: usize = 4;
+
+/// A body's steps, its trees' height, and what they take. `tree` counts it all while it's made: three times what the
+/// statement's tree takes, of which that is one and the steps' copy another.
+fn compile(b: &impl Body, source: &[u8], tree: &mut Kept) -> Result<(Steps, u32, usize)> {
+    // As it was read when it was made.
     let mut vars = Vars::default();
-    vars.set_made(made)?;
-    let parsed = mysql_parser::parse(text, &vars.parser(false)).map_err(from_parser)?;
-    Ok(parsed.statement)
+    vars.set_made(b.made())?;
+    let mode = vars.parser(false);
+    let measure = thread_heap::Measure::begin();
+    let parsed = crate::kept::parse(source, &mode, tree).map_err(from_parser)?;
+    let height = parsed.height;
+    let steps = crate::walk::tall(height, || {
+        let steps = b.steps(&parsed.statement.kind);
+        drop(parsed);
+        steps
+    })?;
+    Ok((steps, height, measure.held() + size_of::<Program>()))
+}
+
+/// What is stored reads as what was written. The statement that makes it counts its own tree three times, and has no plan:
+/// so this is counted already.
+pub(crate) fn check(b: &impl Body) -> Result<()> {
+    let (steps, height, _) = compile(b, &b.source(), &mut Kept::default())?;
+    crate::walk::tall(height, || drop(steps));
+    Ok(())
+}
+
+impl Session {
+    /// What a routine or a trigger does, compiled if it isn't there any more, or wasn't yet.
+    pub(crate) async fn compiled(&self, b: &impl Body) -> Result<Arc<Program>> {
+        match self.engine.catalog.kept.body(b.compiled()) {
+            Some(p) => Ok(p),
+            None => crate::walk::deep(self.compile(b)).await,
+        }
+    }
+
+    async fn compile(&self, b: &impl Body) -> Result<Arc<Program>> {
+        let source = b.source();
+        if source.len() > crate::kept::LONG_WORK {
+            crate::exec::turns::hand_on();
+        }
+        let mut tree = Kept::of(&self.engine, &self.killer);
+        let (mut tries, began, mut waits) = (0, std::time::Instant::now(), self.engine.turns.line.middle());
+        loop {
+            // One at a time: the others take what it makes. Whoever has the turn computes, and waits for nothing with it.
+            let mut turn = self.killer.wait("Waiting for a program to be compiled", std::pin::pin!(b.compiled().turn())).await?;
+            if let Some(p) = self.engine.catalog.kept.body(b.compiled()) {
+                if tries > 0 {
+                    self.has_room_enough();
+                }
+                return Ok(p);
+            }
+            tries += 1;
+            // Where there is no room for what the last one was refused nobody needs to find that out again.
+            let made = tree.set(*turn).and_then(|()| {
+                tree.is(0);
+                compile(b, &source, &mut tree)
+            });
+            if made.is_err() {
+                *turn = tree.refused().max(*turn);
+                drop(turn);
+            }
+            match made {
+                // A statement that this is a part of doesn't wait here, holding what it has: it gives everything back, waits
+                // for a place for all of it, and begins again. (Binding one compiles a function when tables are locked.)
+                Err(e) if e.code == 1041 && tries <= 3 && !self.killer.place().is_taken() && self.waits_for_room(&mut tree, tries).await? => {}
+                // One that can't begin again, as it fires triggers, waits where it is, without what this try had.
+                Err(e) if e.code == 1041 => {
+                    tree.give_up();
+                    tries -= 1;
+                    self.waits_where_it_is(&mut waits, began, tree.why().unwrap_or(e)).await?;
+                }
+                out => {
+                    let (steps, height, bytes) = out?;
+                    let bytes = bytes + source.capacity();
+                    // From here on it is counted as large as it is, and for everybody.
+                    tree.set(bytes)?;
+                    let program = Arc::new(Program { steps, source, height, bytes, _hold: tree.shared() });
+                    if tries > 1 {
+                        self.has_room_enough();
+                    }
+                    return Ok(self.engine.catalog.kept.put_body(b.compiled(), program));
+                }
+            }
+        }
+    }
+
+    /// The same for what a statement calls, maybe for each of its rows.
+    pub(super) async fn called(&mut self, b: &impl Body) -> Result<Arc<Program>> {
+        let hand = &self.programs.at_hand;
+        if let Some(h) = hand.iter().find(|h| h.of.is(b.compiled())) {
+            return Ok(h.program.clone());
+        }
+        let mut found = self.compiled(b).await;
+        if matches!(&found, Err(e) if e.code == 1041) && !self.programs.at_hand.is_empty() {
+            // The others can go before it is refused.
+            self.programs.at_hand.clear();
+            found = self.compiled(b).await;
+        }
+        let p = found?;
+        let hand = &mut self.programs.at_hand;
+        if hand.len() == AT_HAND {
+            hand.remove(0);
+        }
+        hand.push(AtHand::new(b.compiled(), &p, &self.killer));
+        Ok(p)
+    }
 }
 
 impl TriggerRow {

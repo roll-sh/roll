@@ -5,21 +5,21 @@
 //! a larger place that is kept for it, and is parsed and runs in that ([`crate::session::Anew`]). So nobody waits for
 //! memory while they hold some, and whoever fits by themselves is served however many come at once. What has no text of
 //! its own (SET, DO, a procedure's statements) goes back to where it began and keeps its tree. One that can't begin again
-//! waits a while where it is, off the worker threads.
+//! waits a while where it is, off the worker threads. Who waits, for how much, and who goes when they wait for each other is
+//! [`budget::line`]'s.
 
 use super::turns::{self, Placed, Turns};
 use crate::api::Killer;
 use budget::{Full, Hold};
 use mysql_types::Result;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
-/// The least that is waited for.
-pub const LEAST: usize = 2 << 20;
-/// So long a statement waits for its place; and one whose transaction has locks, for which others may wait who have
-/// the memory.
+/// So long a statement waits for one place, and for all it needs, to be parsed and to run; and one whose transaction has locks,
+/// for which others may wait who have the memory. In the middle of its work it waits a third of the first.
 pub const LONG: Duration = Duration::from_secs(30);
+const IN_ALL: Duration = Duration::from_secs(40);
 pub const BRIEF: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
@@ -30,6 +30,9 @@ pub struct Place {
     has: AtomicUsize,
     /// What the store holds for its changes and locks. (It gives that back itself, when they go.)
     drawn: AtomicUsize,
+    /// What the programs take that it runs, and took when there was no room. They are counted for everybody.
+    uses: AtomicUsize,
+    used: AtomicUsize,
     /// A statement is in it.
     taken: AtomicBool,
     all: OnceLock<All>,
@@ -43,6 +46,10 @@ pub struct Place {
     long: AtomicBool,
     crowded: AtomicBool,
     turn: Mutex<Option<Placed>>,
+    /// So many milliseconds the statement has waited for a larger place, in all: to be parsed, and to run, maybe more than once.
+    waited: AtomicU64,
+    /// And in the middle of its work.
+    waited_midway: AtomicU64,
 }
 
 /// What a database's statements hold of the memory, and what is kept for them. The rest that is held stays however
@@ -57,7 +64,10 @@ struct Kept {
 /// A statement that is cancelled ends without a word.
 impl Drop for Kept {
     fn drop(&mut self) {
-        self.all.fetch_sub(self.hold.size(), Relaxed);
+        // In this order: whoever looks between the two mustn't think that it stays.
+        let n = self.hold.size();
+        self.hold.shrink_to(0);
+        self.all.fetch_sub(n, Relaxed);
     }
 }
 
@@ -77,6 +87,12 @@ impl Place {
         self.again.store(false, Relaxed);
     }
 
+    /// It waits where it is, with what it has taken: what is kept for it beside that is for others. (It was given twice what it
+    /// had wanted, and many who wait would keep all of the memory from each other.)
+    pub fn keeps_no_more(&self) {
+        *self.kept.lock().unwrap() = None;
+    }
+
     /// Everything that it has goes back.
     pub fn end(&self) {
         self.no_way_back();
@@ -91,6 +107,8 @@ impl Place {
         self.taken.store(false, Relaxed);
         self.end();
         self.long.store(false, Relaxed);
+        self.waited.store(0, Relaxed);
+        self.waited_midway.store(0, Relaxed);
     }
 
     pub fn is_taken(&self) -> bool {
@@ -109,7 +127,12 @@ impl Place {
     /// only a turn for its long calls.
     pub fn begins_again(&self) -> Option<usize> {
         let crowded = self.crowded.load(Relaxed).then_some(0);
-        self.wanted().or(crowded).filter(|_| self.can_begin_again())
+        self.wanted().map(|n| n + self.used.load(Relaxed)).or(crowded).filter(|_| self.can_begin_again())
+    }
+
+    /// It failed for want of what others have, in the middle of a statement that can't begin again: how much it lacks.
+    pub fn lacks(&self) -> Option<usize> {
+        self.wanted().filter(|_| self.is_taken() && !self.can_begin_again()).map(|n| n.saturating_sub(self.holds()))
     }
 
     pub fn is_placed(&self) -> bool {
@@ -155,6 +178,11 @@ impl Place {
         self.has.load(Relaxed)
     }
 
+    /// And with that what the store holds for it.
+    pub fn holds(&self) -> usize {
+        self.has() + self.drawn.load(Relaxed)
+    }
+
     /// Its transaction has locks: it doesn't wait for long.
     pub fn is_brief(&self, brief: bool) {
         self.brief.store(brief, Relaxed);
@@ -163,6 +191,28 @@ impl Place {
     /// How long it may wait for a place.
     pub fn patience(&self) -> Duration {
         if self.brief.load(Relaxed) { BRIEF } else { LONG }
+    }
+
+    /// The same, if so much is left after what it has waited for the places before this one.
+    pub fn patience_left(&self) -> Duration {
+        self.in_all().saturating_sub(Duration::from_millis(self.waited.load(Relaxed))).min(self.patience())
+    }
+
+    fn in_all(&self) -> Duration {
+        if self.brief.load(Relaxed) { BRIEF } else { IN_ALL }
+    }
+
+    /// How long it may wait in the middle of its work now: a third of that, and as long as for places in all.
+    pub fn patience_midway(&self) -> Duration {
+        self.in_all().saturating_sub(Duration::from_millis(self.waited_midway.load(Relaxed))).min(self.patience() / 3)
+    }
+
+    pub fn has_waited_midway(&self, long: Duration) {
+        self.waited_midway.fetch_add(long.as_millis() as u64, Relaxed);
+    }
+
+    pub fn has_waited(&self, long: Duration) {
+        self.waited.fetch_add(long.as_millis() as u64, Relaxed);
     }
 
     /// `n` more in `hold`: of what is kept, and then of what everybody has.
@@ -180,10 +230,10 @@ impl Place {
 
     fn take(&self, hold: &mut Hold, n: usize, all: Option<&All>) -> std::result::Result<(), Full> {
         let mut kept = self.kept.lock().unwrap();
-        let wanted = self.has.load(Relaxed) + self.drawn.load(Relaxed) + n;
+        let wanted = self.holds() + n;
         // Nobody passes those who wait, or they would wait for ever.
         if kept.is_none() && self.can_begin_again() && hold.goes_past(wanted) {
-            self.wanted.store(wanted, Relaxed);
+            self.refused(wanted);
             return Err(Full::Database);
         }
         let part = kept.as_mut().map(|k| k.hold.split(n));
@@ -196,7 +246,7 @@ impl Place {
             if let (Some(k), Some(part)) = (&mut *kept, part) {
                 k.hold.join(part);
             }
-            self.wanted.store(wanted, Relaxed);
+            self.refused(wanted);
             return Err(full);
         }
         if let Some(part) = part {
@@ -204,6 +254,11 @@ impl Place {
         }
         self.wanted.store(0, Relaxed);
         Ok(())
+    }
+
+    fn refused(&self, wanted: usize) {
+        self.used.store(self.uses.load(Relaxed), Relaxed);
+        self.wanted.store(wanted, Relaxed);
     }
 
     /// `n` of `hold` aren't needed any more: they stay the statement's when a place was kept for it.
@@ -217,6 +272,22 @@ impl Place {
             }
         }
         self.has.fetch_sub(n, Relaxed);
+    }
+
+    /// `n` of what it holds is no statement's any more.
+    pub fn hands_on(&self, n: usize, all: &All) {
+        all.fetch_sub(n, Relaxed);
+        self.has.fetch_sub(n, Relaxed);
+    }
+
+    /// It runs a program that takes so much, which isn't counted as the statement's: it begins again only where there is room
+    /// for both.
+    pub fn uses(&self, n: usize) {
+        self.uses.fetch_add(n, Relaxed);
+    }
+
+    pub fn uses_no_more(&self, n: usize) {
+        self.uses.fetch_sub(n, Relaxed);
     }
 }
 

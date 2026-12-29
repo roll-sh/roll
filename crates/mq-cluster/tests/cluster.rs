@@ -345,6 +345,165 @@ fn a_deleted_user_is_disconnected_on_every_node() {
     });
 }
 
+/// The nodes' metadata over one connection: a row's history takes a moment, one after the other.
+struct OneAtATime {
+    all: Arc<dyn MetaStore>,
+    turn: tokio::sync::Mutex<()>,
+    answered: parking_lot::Mutex<HashSet<String>>,
+    silent: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl MetaStore for OneAtATime {
+    async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<serde_json::Value>> {
+        self.all.get(kind, key).await
+    }
+    async fn put(&self, kind: &str, key: &str, value: &serde_json::Value) -> anyhow::Result<i64> {
+        self.all.put(kind, key, value).await
+    }
+    async fn delete(&self, kind: &str, key: &str) -> anyhow::Result<()> {
+        self.all.delete(kind, key).await
+    }
+    async fn list(&self, kind: &str) -> anyhow::Result<Vec<(String, serde_json::Value)>> {
+        self.all.list(kind).await
+    }
+    async fn cas(&self, kind: &str, key: &str, expected: Option<i64>, value: &serde_json::Value) -> anyhow::Result<Option<i64>> {
+        self.all.cas(kind, key, expected, value).await
+    }
+    async fn get_versioned(&self, kind: &str, key: &str) -> anyhow::Result<Option<(serde_json::Value, i64)>> {
+        self.all.get_versioned(kind, key).await
+    }
+    async fn changes_since(&self, version: i64) -> anyhow::Result<(Vec<mq_core::meta::Change>, i64)> {
+        self.all.changes_since(version).await
+    }
+    async fn history(&self, kind: &str, key: &str) -> anyhow::Result<Vec<Option<serde_json::Value>>> {
+        let _turn = self.turn.lock().await;
+        tokio::time::sleep(Duration::from_millis(if self.silent.load(Ordering::SeqCst) { 60_000 } else { 50 })).await;
+        self.answered.lock().insert(key.to_string());
+        self.all.history(kind, key).await
+    }
+    fn describe(&self) -> String {
+        "one at a time".into()
+    }
+}
+
+/// A node that takes over many queues at once finds out for each which log it has, however long the
+/// line. A store that answers nobody holds them up once, not one after the other.
+#[test]
+fn many_queues_that_move_at_once_are_all_asked_for() {
+    for silent in [false, true] {
+        let mut env = Env::memory();
+        let many = if silent { 20 } else { 200 };
+        let mut a = Node::start(&env, "a");
+        let meta = Arc::new(OneAtATime { all: env.meta.clone(), turn: Default::default(), answered: Default::default(), silent: AtomicBool::new(silent) });
+        env.meta = meta.clone();
+        let client = Runtime::new().unwrap();
+        client.block_on(async {
+            let (_a, ch) = channel(&a.url).await;
+            for i in 0..many {
+                declare(&ch, &format!("q{i}")).await;
+            }
+        });
+        let b = Node::start(&env, "b");
+        client.block_on(known_on(&b, &format!("q{}", many - 1)));
+        meta.answered.lock().clear();
+        let before = b.cluster.owned_count();
+        let began = Instant::now();
+        a.kill();
+        client.block_on(wait_until("b runs them all", Duration::from_secs(40), async || b.cluster.owned_count() == many));
+        let (took, moved, answered) = (began.elapsed(), many - before, meta.answered.lock().len());
+        println!("{moved} queues moved in {took:?}, {answered} answered, silent: {silent}");
+        if silent {
+            assert!(took < Duration::from_secs(12), "{took:?}");
+        } else {
+            assert!(answered >= moved, "{answered} of {moved}");
+        }
+    }
+}
+
+/// The nodes' metadata, of which a node can't read single rows while `gone` is set.
+struct Gappy {
+    all: Arc<dyn MetaStore>,
+    gone: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl MetaStore for Gappy {
+    async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<serde_json::Value>> {
+        anyhow::ensure!(!self.gone.load(Ordering::SeqCst), "connection closed");
+        self.all.get(kind, key).await
+    }
+    async fn put(&self, kind: &str, key: &str, value: &serde_json::Value) -> anyhow::Result<i64> {
+        self.all.put(kind, key, value).await
+    }
+    async fn delete(&self, kind: &str, key: &str) -> anyhow::Result<()> {
+        self.all.delete(kind, key).await
+    }
+    async fn list(&self, kind: &str) -> anyhow::Result<Vec<(String, serde_json::Value)>> {
+        self.all.list(kind).await
+    }
+    async fn cas(&self, kind: &str, key: &str, expected: Option<i64>, value: &serde_json::Value) -> anyhow::Result<Option<i64>> {
+        self.all.cas(kind, key, expected, value).await
+    }
+    async fn get_versioned(&self, kind: &str, key: &str) -> anyhow::Result<Option<(serde_json::Value, i64)>> {
+        self.all.get_versioned(kind, key).await
+    }
+    async fn changes_since(&self, version: i64) -> anyhow::Result<(Vec<mq_core::meta::Change>, i64)> {
+        self.all.changes_since(version).await
+    }
+    fn describe(&self) -> String {
+        "gappy".into()
+    }
+}
+
+/// A node that hears of a queue but can't read what it is learns of it as soon as it can.
+#[test]
+fn a_node_learns_of_a_queue_it_could_not_read_at_first() {
+    let mut env = Env::memory();
+    let a = Node::start(&env, "a");
+    let meta = Arc::new(Gappy { all: env.meta.clone(), gone: AtomicBool::new(false) });
+    env.meta = meta.clone();
+    let b = Node::start(&env, "b");
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        let (_a, cha) = channel(&a.url).await;
+        meta.gone.store(true, Ordering::SeqCst);
+        declare(&cha, "orders").await;
+        wait_until("a failed try", Duration::from_secs(5), async || b.broker.picture.has_missed()).await;
+        meta.gone.store(false, Ordering::SeqCst);
+        known_on(&b, "orders").await;
+        let (_b, chb) = channel(&b.url).await;
+        chb.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        assert_eq!(publish_confirmed(&chb, "orders", 0..5).await, [0, 1, 2, 3, 4]);
+        assert_eq!(consume_ids(&a.url, "orders", 5, Duration::from_secs(10)).await.len(), 5);
+    });
+}
+
+/// A queue in parts is deleted at once, whichever node is asked, and nothing of it stays in storage.
+#[test]
+fn a_queue_in_parts_is_deleted_whole() {
+    let env = Env::memory();
+    let nodes = [Node::start(&env, "a"), Node::start(&env, "b")];
+    Runtime::new().unwrap().block_on(async {
+        let (_a, cha) = channel(&nodes[0].url).await;
+        let (_b, chb) = channel(&nodes[1].url).await;
+        for i in 0..30 {
+            let name = format!("parts{i}");
+            let mut args = FieldTable::default();
+            args.insert("x-partitions".into(), AMQPValue::LongInt(4));
+            cha.queue_declare(name.as_str().into(), QueueDeclareOptions { durable: true, ..Default::default() }, args).await.unwrap();
+            wait_until("it on b", Duration::from_secs(5), async || nodes[1].broker.vhost("/").unwrap().queue(&name).is_some()).await;
+            let ch = if i % 2 == 0 { &cha } else { &chb };
+            let deleted = tokio::time::timeout(Duration::from_secs(5), ch.queue_delete(name.as_str().into(), QueueDeleteOptions::default())).await;
+            deleted.unwrap_or_else(|_| panic!("no answer for {name}")).unwrap();
+        }
+        wait_until("no log left", Duration::from_secs(10), async || {
+            env.objects.list(None).filter(|o| std::future::ready(o.as_ref().is_ok_and(|o| o.location.as_ref().contains("parts")))).count().await == 0
+        })
+        .await;
+    });
+}
+
 /// Dead-letter headers a message is sent with decide nothing about its way, whichever node it's
 /// sent to.
 #[test]

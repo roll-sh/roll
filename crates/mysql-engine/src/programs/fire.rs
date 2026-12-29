@@ -1,27 +1,35 @@
 //! Triggers at work.
 
 use super::run::{Answers, broken};
-use super::steps::{self, Place};
-use super::{Entry, Frame, Program, Scope, TriggerRow, read};
+use super::steps::{self, Place, Steps};
+use super::{Body, Entry, Frame, Scope, TriggerRow};
 use crate::access::privilege::Privileges;
 use crate::catalog::programs::Kind;
-use crate::catalog::{RowEvent, Trigger};
+use crate::catalog::shelf::Compiled;
+use crate::catalog::{Made, RowEvent, Trigger};
 use crate::exec::Cx;
 use crate::family::{Member, name_of};
 use crate::session::Session;
 use futures::future::BoxFuture;
 use mysql_parser::ast::StatementKind;
 use mysql_types::{Error, Result, Row, Value};
-use std::sync::Arc;
 
-impl Trigger {
-    pub fn compiled(&self) -> Result<Arc<Program>> {
-        self.program.get(|| {
-            let source = format!("CREATE TRIGGER t BEFORE INSERT ON t FOR EACH ROW {}", self.body).into_bytes();
-            let StatementKind::CreateTrigger(c) = read(&source, &self.made)?.kind else { return Err(broken()) };
-            let steps = steps::compile(&c.body, Place::Trigger, &[])?;
-            Ok(Program { steps, source })
-        })
+impl Body for Trigger {
+    fn compiled(&self) -> &Compiled {
+        &self.program
+    }
+
+    fn made(&self) -> &Made {
+        &self.made
+    }
+
+    fn source(&self) -> Vec<u8> {
+        format!("CREATE TRIGGER t BEFORE INSERT ON t FOR EACH ROW {}", self.body).into_bytes()
+    }
+
+    fn steps(&self, s: &StatementKind) -> Result<Steps> {
+        let StatementKind::CreateTrigger(c) = s else { return Err(broken()) };
+        steps::compile(&c.body, Place::Trigger, &[])
     }
 }
 
@@ -66,7 +74,7 @@ impl Session {
             let (before, event) = (row.before, row.event);
             for t in table.triggers.iter().filter(|t| t.before == before && t.event == event) {
                 self.warnings = self.fresh_warnings();
-                let program = t.compiled()?;
+                let program = self.called(t).await?;
                 let entry = Entry {
                     name: Kind::Trigger.name(&table.schema, &t.name), procedure: None, made: &t.made, schema: &table.schema, invoker: false,
                     returns: None, held: None,

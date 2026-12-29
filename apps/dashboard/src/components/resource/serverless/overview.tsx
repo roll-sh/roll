@@ -7,6 +7,7 @@ import { as, Chart, type Reading } from "../chart";
 import { useDeployMarks } from "../deploys";
 import type { Heard } from "@/lib/known";
 import { money } from "../spend";
+import { lasted } from "../trace";
 import { BranchMenu } from "./branch-menu";
 import { Connecting, First } from "./connect";
 import { daysAhead, spans, useDays, useInfo, usePage, type Days, type Span } from "./data";
@@ -69,6 +70,7 @@ function Cost({ usage, since }: { usage?: ServerlessUsage; since: number }) {
     ["Stored", usage && formatBytes(usage.storage_bytes), usage?.cost?.storage_usd, p && `${money(p.usd_per_gb_month)} for a GB a month, its history too`],
     ["Rows read", usage && formatCount(usage.rows_read), usage?.cost?.rows_read_usd, p && `${rate(p.usd_per_million_rows_read)} a million`],
     ["Rows written", usage && formatCount(usage.rows_written), usage?.cost?.rows_written_usd, p && `${rate(p.usd_per_million_rows_written)} a million`],
+    ["Working time", usage && worked(usage.work_ms), undefined, p && "Counted, not charged for"],
   ] as const;
   const lived = Math.max(1, Math.ceil((Date.now() - since) / 86_400_000));
   const shown = usage && Math.min(usage.days, lived);
@@ -104,6 +106,9 @@ function stops(has: NonNullable<ServerlessUsage["account"]>) {
   const from = new Date(has.stops_from_ms).toLocaleDateString(undefined, { month: "long", day: "numeric" });
   return `The plan was a larger one before. From ${from} on nothing can be written any more, unless they store less than ${formatBytes(has.stops_at_bytes)} by then`;
 }
+
+/** "840 ms", "12.3 s", "3h 15m". */
+const worked = (ms: number) => (ms < 1000 ? `${ms} ms` : ms < 120_000 ? `${(ms / 1000).toFixed(1)} s` : lasted(ms / 1000));
 
 /** A price for a million of something can be far less than a cent. */
 const rate = (usd: number) => (usd > 0 && usd < 0.1 ? `$${Number(usd.toPrecision(2))}` : money(usd));

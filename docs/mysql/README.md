@@ -310,6 +310,15 @@ in `tests/compat/pending.txt`.
   or changed before stays locked, and what a subquery of the condition locked. **Two deliberate differences**, both
   with fewer locks: MySQL keeps a row that it had to wait for and that then doesn't fit, and the index entry of a row
   that `SKIP LOCKED` passed over, for which the worker that has the row then waits.
+- **A row can be read a moment before it is stored, by a transaction that holds a lock. MySQL doesn't do that by
+  default.** A commit gives up its locks before object storage has it, so that nobody waits for storage in line. Who is
+  given a lock meanwhile sees that commit, in plain reads after it too, and is answered at its own end, `COMMIT` or
+  `ROLLBACK`, once the commit is stored. If the node is lost in those milliseconds, such a row never was: the client gets
+  error 1053 or finds its connection gone, whichever way it ends the transaction. So what a transaction with a lock
+  read is certain once its end is answered; a client that closes the connection instead is told nothing. Everybody else
+  reads only what is stored (but at `READ UNCOMMITTED`, which reads what nobody has committed). A locking read outside a
+  transaction is a transaction by itself: none of its rows is sent before. MySQL has its log on disk before it lets go of
+  the locks (`sync_binlog` and `innodb_flush_log_at_trx_commit` at 1).
 - `ROLLBACK TO` a savepoint gives the snapshot up if the transaction had neither read nor changed anything before the
   savepoint.
 - **A deliberate difference**: after another connection's `ALTER TABLE` MySQL answers 1412 for a table that wasn't read
@@ -400,6 +409,8 @@ one budget holds everything that clients make the node keep in memory:
 | Row locks | before each is given, for the whole database, 64 MB at most (1206) |
 | Temporary tables' definitions, warnings | after each statement |
 | What names stand for: views, those in them, and the columns of every table | while the statement is planned |
+| Definitions that were read (tables, views, routines), and what functions, procedures and triggers were compiled to | as long as they are kept, by what the allocator says they take. They are kept for the next use and go when anybody finds no room: first those not used for longest, never one in use. Before that nobody is refused or waits |
+| Compiling one | as a part of the statement that needs it. One statement compiles it, and the others that need it wait as long as that computes |
 | The words of a row in a `FULLTEXT` index | while they are written: 32 MB at a time, a longer row in several rounds |
 | What `MATCH` looks for and finds | until the statement is over; it can't go to disk |
 | `information_schema`'s rows | as other rows: with 32 MB they go to disk |
@@ -422,19 +433,44 @@ counts for both, down to 32 MB, which any database has.
 
 - The views a statement names expand to 1,000 views at most, those inside of them counted each time: more is error
   1116.
-- A statement that would fit by itself isn't refused because others have the memory (`exec/place.rs`). As long as it has
-  sent nothing and changed nothing that shows, it goes back to its text and gives back all it holds, the parsed text too:
-  who waits with a part keeps from the others what they wait for. It waits in the budget's queue for a larger place, and is
-  parsed and runs again in that: for twice what it had wanted, then for three quarters of the database's memory, then for
-  all there is beside what sessions and transactions keep. It waits up to 30 s each time, or 2 s in a transaction that has
-  locks; `KILL` ends that, and `max_execution_time` for a query that had begun. What the store keeps of its changes and
-  locks is in that place too. What has no text of its own keeps its tree meanwhile: SET, DO, SELECT INTO, and what a
-  procedure runs. One that can't begin again (it has sent rows, given a variable a value, taken a named lock, called a
-  stored function, or fires triggers) waits a third as long where it is. `SHOW PROCESSLIST` says `Waiting for memory`.
-  **Not for statements that each need nearly all of it.** Measured with 96 MB: twenty lists of 150,000 numbers at once were
-  all answered, in 7 s, but of eight with 185,000 (about 89 MB each) two were, and the rest got 1041 after 30 to 60 s. What
-  waits keeps its text (1.2 MB there), so with enough of them the place that the next one needs may never be free: that is
-  the likely reason, and not proven.
+- A statement that would fit by itself isn't refused because others have the memory. The whole rule, and why, is in
+  `crates/budget/src/line.rs`; in short:
+  - **As long as it has sent nothing and changed nothing that shows** it goes back to its text and gives back all it holds,
+    the parsed text too: who waits with a part keeps from the others what they wait for. It waits in the budget's queue
+    for a larger place, and is parsed and runs again in that. What has no text of its own keeps its tree meanwhile: SET,
+    DO, SELECT INTO, and what a procedure runs.
+  - **One that can't begin again** (it has sent rows, given a variable a value, taken a named lock, called a stored
+    function, or fires triggers) waits in the middle of its work, for its rows and for what its triggers bind, and keeps
+    what it has. It comes before the queue, except while it waits for a lock on a name. When those who wait like that hold together what one of them lacks, whoever is
+    refused goes at once, so that the others get on.
+  - **How long:** 10 s for each wait in the middle, not for each statement, and 40 s for all of these together; 30 s for one
+    place in the queue, and 40 s for all places a statement needs, however often it is parsed again. In a transaction that
+    has locks it's 0.7 s, and 2 s for each of the others. `KILL` ends that, and
+    `max_execution_time` for a query that had begun. `SHOW PROCESSLIST` says `Waiting for memory`.
+  - **What isn't seen:** row locks, and what sessions and open transactions keep in other databases. Somebody in the middle
+    keeps their row locks while they wait, so whoever wants such a row waits longer, by up to 10 s each time; and if who has the memory
+    waits for such a row, only the time ends it.
+  - **Who is starved:** when small statements whose triggers need much come again and again, they use up what comes free, and
+    a large one in the queue may never find its place. Measured with 12 connections that insert without a pause, with a
+    trigger of 20,000 numbers, beside 12 that ask with lists of 100,000: about half of the large ones were refused, after 30
+    to 40 s.
+  - **Who waits for the largest:** while a database's largest statements keep waiting in the middle without a pause, its
+    middle-sized ones (100 KB to 1 MB of text) can wait two to three seconds, and a few are refused. Measured beside four
+    connections that insert with a list of 20,000 numbers and a trigger of 80,000: half of the SELECTs with a list of 100 KB
+    took no longer than 94 ms, but one of a hundred 2.2 s, and of the INSERTs of 4,000 rows about 3 of 100 were refused. Its small
+    statements and other databases don't wait for that.
+  - **A crowd on a database that has just woken up:** many connections at one moment, whose trigger has a list of some 60,000 numbers or
+    more that nobody has compiled yet. One compiles it for all; then all of them are in the middle at once and keep the room from each
+    other. Those who find none hear 1041: that the database has too much in progress at once, mostly after 10 to 20 s; or, when
+    others hold much of the node, that the node is busy, and that within half a second. Measured with 40 connections that insert two
+    rows each, four times, on a node that is empty otherwise (29 December 2026): 126 of 160 were answered with 60,000 numbers and 64
+    of 160 with 100,000. When those who were refused asked again, all 34 were answered with 60,000 and 73 of 96 with 100,000. With
+    triggers of up to 20,000 numbers nobody was refused. Functions with such lists that call one another do the same: of 20
+    connections with ten in one another 15 were answered.
+  - **With 96 MB for the database,** in the model that is tested (`crates/budget/tests/waiting.rs`): twenty lists of
+    150,000 numbers at once are all answered, and three of 185,000 (about 89 MB each), but of eight of these about six, as
+    what waits keeps its text (1.2 MB there). With others holding 40 % of the node, 18 of 20 small statements at once are
+    answered whose trigger has a list of 60,000 numbers, and 23 of 40.
 - Error 1041 (1114 for disk) is for what doesn't fit alone, at once, or after such a wait. The connection goes on. A
   command that finds no room while it is still coming in ends its connection after the same error.
 - **How long one expression may be** is a difference from MySQL. With 96 MB a list `n IN (…)` can have about 200,000
@@ -567,9 +603,11 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 - What is made of parameters alone (`? + ?`, `-?`, `COALESCE(?, ?)`) takes its type from what stands around that, up to
   the column it is assigned to. Where nothing does, arithmetic is of doubles and anything else a text.
 - `SET column = ?` stores what was sent, as a literal would be stored.
-- A DECIMAL that goes straight into a text column keeps the digits its value has, written or sent: `v = COALESCE(n, 0)` stores `0` and
-  `1.00`, though the query shows `0.00`. What is made a text on the way (CONCAT), a UNION's column and a derived table's have those of
-  the type.
+- What a statement calculates goes into a column as it is, and not as a query would show it: `INSERT INTO stats SELECT id, hits / total`
+  stores 0.333333333 in a DOUBLE, though the query shows 0.3333. An INTEGER is rounded once.
+- So a DECIMAL that goes straight into a text column keeps the digits its value has, written or sent: `v = COALESCE(n, 0)` stores `0` and
+  `1.00`, though the query shows `0.00`. What is made a text on the way (CONCAT) has those of the type, and so has what is kept
+  in a table on the way (see "The digits of a quotient").
 - A text that is no number is 0 and warning 1292; in a change in strict mode it is an error, but in `COALESCE`, `IFNULL`,
   `IF` and `CASE` only where a row gets to it.
 - Beside a DATE a value that is no date is NULL to a query: `d BETWEEN '' AND '2024-02-29'` finds nothing. Where another value of
@@ -582,6 +620,36 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 **Not the same**: a statement that ran once with a double is one of doubles from then on in MySQL, also for the texts and
 integers of later runs. Here each run is by itself. And a number written as a text in the statement (`b + '1'`) is a double
 in both.
+
+**The digits of a quotient.** `1 / 3` shows 0.3333 and is 0.333333333. What MySQL writes into a table of its own on the way has the
+digits its column shows, and everything else has all of them; so has it here (`digits.rs`; the table of 8.4.13's answers is
+`tests/compat/sql/query/calculated_digits.sql`, and `calculated_digits_by_plan.sql` for larger tables):
+
+- A derived table, a view and a WITH are a part of the query around them and have all digits. They have the shown ones with DISTINCT,
+  GROUP BY, an aggregate, HAVING, LIMIT, UNION, a window function, no FROM, a subquery or `@v :=` in the select list, LATERAL,
+  `ALGORITHM = TEMPTABLE` and `NO_MERGE`; and in a subquery of an INSERT, UPDATE or DELETE. A condition on such a table alone still compares all digits.
+- INSERT … SELECT stores all digits, but the shown ones with DISTINCT, UNION, a window function, or out of the table itself. (One row that is
+  found by a whole key, `WHERE id = 3`, has all of them there too.)
+- GROUP BY adds up and compares the shown digits where no index has the order of the groups. (Without an aggregate, a whole key of the only
+  table and whatever else, `GROUP BY id, name`, is no grouping: all digits.)
+- ORDER BY and window functions sort by the shown digits, also in `DELETE … ORDER BY a / b LIMIT 1`: of 1/3 and 333333/1000000, which both
+  show 0.333333, the next key of the order decides which goes. (A DOUBLE sorts by all its digits.)
+- `c IN (SELECT a / b …)` and EXISTS compare the shown digits; in an UPDATE, a `DELETE … LIMIT` and a `DELETE t FROM …` all of them.
+
+MySQL itself decides the last one by its plan: the same statement finds other rows on a small table than on a large one; ours always does
+what it does on large ones. With `c` 0.3333 in one row and 0.333333333 in another, `DELETE FROM t WHERE c IN (SELECT a / b FROM r)`
+deletes the first of them here, and in MySQL from some hundred rows on or with an index; on ten rows without one MySQL deletes the second.
+A query that joins on a quotient, `t JOIN r ON t.c = r.a / r.b`, depends on MySQL's plan too, and here mostly compares all digits.
+`optimizer_switch` changes none of this here.
+
+**Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
+whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that. CAST of a
+FLOAT past BIGINT's ends to a whole number is -9223372036854775808 there, whatever its sign; here it is the end on its side. And a day before the
+year 1 that DATE_SUB makes of a text is '0000-00-00' there, and here NULL and refused in a change.
+
+**A DOUBLE that is too long for a text column** isn't shortened to fit, as MySQL does it in every mode (1e10 in a VARCHAR(8) is `1e10` there,
+12345.678 is `12345.68`). In strict mode it is refused here, with 1406. Without strict mode it is cut like any other text, with warning 1265,
+and what is left is another number: 1e10 becomes `10000000`.
 
 **A change is refused** (1292, in strict mode) where MySQL refuses it because a value doesn't fit what it's compared with.
 Each rule was taken from a table of 8.4.13's answers, 20,000 changes in all (`tests/compat/sql/{session,types,query,review}`):
@@ -608,8 +676,12 @@ Some more are refused here than there: `id IN (1, LOG(0))`, where a row is found
 reached, and in rows in an IF that isn't asked, `HAVING MAX(i) = MAX(s)`. Where a time or a year is written beside something odd, MySQL finds rows that the condition doesn't
 mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00:00')` with sent values finds it. That isn't copied.
 
-**A zero date is copied** from one table to another in strict mode (`INSERT … SELECT`, `CREATE TABLE … SELECT`, an UPDATE of several
-tables), where MySQL ends that with 1292 for NO_ZERO_DATE. The value stays what it was.
+**A zero date is refused** in strict mode (1292, NO_ZERO_DATE) also when it's copied from another table or comes from a function, as in MySQL. A
+table that has some keeps them, and what mysqldump writes of it loads, as a dump sets a mode of its own (`types/zero_dates_loaded`).
+
+**A new table's column from a choice with a sent value takes no NULL**: `CREATE TABLE … SELECT COALESCE(b, ?)` makes it NOT NULL DEFAULT '0',
+where MySQL lets it be NULL. The rows are the same; a NULL that is inserted later is refused with 1048. Beside a BIGINT UNSIGNED and a whole
+number it is a BIGINT UNSIGNED, and a DECIMAL(20,0) in MySQL: a negative value that is inserted later is refused with 1264.
 
 **What is left of it**: these change rows here, by what the condition says of each, where MySQL answers 1292 or 1690 and
 changes none. All of them compare columns of different types with each other, or mix types in one list. A plain `column

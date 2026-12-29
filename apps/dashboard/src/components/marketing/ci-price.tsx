@@ -1,6 +1,6 @@
 import { useReducedMotion } from "@roll/brand";
 import { useRef, useState } from "react";
-import { CI_MINUTE } from "@/lib/marketing";
+import { CI_MINUTE } from "@/lib/ci-ran";
 import { BOTS } from "./bots";
 import { Peek } from "./crew-sides";
 import { useSeen } from "./in-view";

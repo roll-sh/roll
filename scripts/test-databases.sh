@@ -126,6 +126,13 @@ if [[ $product == mysql ]]; then
   }
   ROLL_STACK=tight RUST_CLIPPY=0 rust_tests mysql-stack --test hostile --test engine --test programs
 fi
+if [[ $product == mysql ]]; then
+  # Each of these counts as passed above, or as no test at all.
+  untested=("the random queries beside MySQL's own server (mysql-engine's random, ROLL_RANDOM_URL)"
+            "what only a release build has: doubling, rv_fourth, rv_node, rv_online and rv_queue of mysql-engine")
+  [[ -n ${ROLL_MYSQL_CLIENT:-} ]] || untested+=("MySQL's own command line client (mysql-server's clients, ROLL_MYSQL_CLIENT)")
+  printf 'mysql: NOT TESTED here: %s\n' "${untested[@]}" >&2
+fi
 if [[ -n ${skipped:-} ]]; then
   # Not a whole green run: the next one tries again.
   echo "$skipped" >&2

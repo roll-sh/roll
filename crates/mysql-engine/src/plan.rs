@@ -284,6 +284,10 @@ pub struct Query {
     /// A common table: it reads no row around it and is the same each time, so that a statement makes it once wherever it
     /// is named. (One inside the next would be made twice for each level otherwise.)
     pub free: bool,
+    /// Named in FROM it is a table of its own there, not a part of the query that names it: [`crate::digits`].
+    pub apart: bool,
+    /// And one that takes in a condition from there.
+    pub takes: bool,
 }
 
 /// More is refused: common tables that each name the one before nest without a high tree.
@@ -298,6 +302,8 @@ pub struct Subquery {
     pub free: bool,
     /// It isn't the same each time, whatever the rows around it are: a user variable, a stored function.
     pub varying: bool,
+    /// What it finds is kept with the digits its columns show.
+    pub shown: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -349,15 +355,16 @@ pub enum Op {
     /// The rows of a document, from the first slot on.
     JsonTable { doc: Expr, table: Arc<crate::json::JsonTable> },
     /// A derived table, view or CTE, filling `slots`.
-    Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool },
+    /// `shown`: its rows are kept with the digits its columns show.
+    Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool, shown: bool },
     Filter { input: Arc<Node>, on: Vec<Expr> },
     /// For each row of `left`, the rows of `right`, which may read the left row's slots (an index
     /// lookup, a lateral table). They are only read when the left row alone meets `first`.
     NestedLoop { left: Arc<Node>, right: Arc<Node>, kind: Join, first: Vec<Expr>, on: Vec<Expr> },
     /// `right` is read whole, into a table by its keys.
     HashJoin { left: Arc<Node>, right: Arc<Node>, kind: Join, keys: Vec<HashKey>, on: Vec<Expr> },
-    /// Out: the keys, then the aggregates.
-    Aggregate { input: Arc<Node>, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool },
+    /// Out: the keys, then the aggregates. `shown`: they take numbers with the digits those show.
+    Aggregate { input: Arc<Node>, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool, shown: bool },
     /// Adds a slot for each function, after the input's.
     Window { input: Arc<Node>, windows: Vec<Window> },
     Project { input: Arc<Node>, exprs: Vec<Expr> },
@@ -391,18 +398,6 @@ impl Late {
 }
 
 impl Query {
-    /// The expressions of its select list, where nothing has to look at their values before they are the answer.
-    pub fn listed_mut(&mut self) -> Option<&mut Vec<Expr>> {
-        let mut at = &mut self.root;
-        loop {
-            match &mut at.op {
-                Op::Project { exprs, .. } => return Some(exprs),
-                Op::Sort { input, .. } | Op::Limit { input, .. } => at = Arc::make_mut(input),
-                _ => return None,
-            }
-        }
-    }
-
     /// The query of an INSERT … SELECT. MySQL evaluates its select list for each row just before that one is written,
     /// after ORDER BY, LIMIT, DISTINCT and the groups, also where the table is its own source: a user variable is what
     /// a trigger made of it, and a function counts the rows written so far. Everything else (conditions, what
@@ -483,6 +478,28 @@ impl Node {
         }
     }
 
+    /// Each table gives one row at most, found by a whole unique key.
+    pub fn is_one_row(&self) -> bool {
+        match &self.op {
+            Op::One | Op::Nothing => true,
+            Op::Scan(s) => matches!(&s.access, Access::Points(keys) if keys.len() == 1),
+            Op::Filter { input, .. } | Op::Project { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => input.is_one_row(),
+            Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => crate::walk::deeper(|| left.is_one_row() && right.is_one_row()),
+            _ => false,
+        }
+    }
+
+    /// A table is among those whose rows are joined here.
+    pub fn reads(&self, table: u32) -> bool {
+        match &self.op {
+            Op::Scan(s) => s.table.id == table,
+            Op::Filter { input, .. } | Op::Project { input, .. } | Op::Aggregate { input, .. } | Op::Window { input, .. }
+            | Op::Distinct { input, .. } | Op::Sort { input, .. } | Op::Limit { input, .. } => input.reads(table),
+            Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => crate::walk::deeper(|| left.reads(table) || right.reads(table)),
+            _ => false,
+        }
+    }
+
     /// The same for EXISTS, which asks whether there is a row and nothing of what is in it: nobody evaluates the select
     /// list, and neither order nor DISTINCT matters. `None`: it stays as it is. (MySQL drops DISTINCT and GROUP BY where
     /// there is an OFFSET too, and then finds rows that aren't there.)
@@ -523,6 +540,8 @@ pub struct HashKey {
     pub by: By,
     /// `<=>`: NULL is a key like any other.
     pub null_safe: bool,
+    /// Two numbers are equal with all their digits, not with those of their type.
+    pub exact: bool,
 }
 
 /// Which rows of a pair a join keeps besides the matches.
@@ -669,7 +688,7 @@ pub enum Edge {
 
 impl Query {
     pub fn new(root: Node, width: usize, columns: Vec<Output>, subqueries: Arc<[Subquery]>) -> Query {
-        let mut q = Query { plain: None, indexed: false, root, width, columns, subqueries, depth: 0, counts: None, free: false };
+        let mut q = Query { plain: None, indexed: false, root, width, columns, subqueries, depth: 0, counts: None, free: false, apart: true, takes: true };
         q.measure();
         q
     }
