@@ -480,6 +480,9 @@ impl Binder<'_> {
         let answers: Vec<&ast::Expr> = whens.iter().map(|(_, b)| b).chain(otherwise).collect();
         self.sits = self.judged(Sits::Among);
         let mut answers = self.open_operands(&answers, wanted, text.clone(), By::Together)?;
+        if std::mem::take(&mut self.looks_up) {
+            params::looked_up(answers.iter_mut(), self.types.env.collation);
+        }
         let last = if otherwise.is_some() { answers.pop() } else { None };
         let (of, asked) = match operand {
             None => (None, whens.iter().map(|(a, _)| self.keeping(false, |s| s.truth(a))).collect::<Bound<Vec<_>>>()?),
@@ -793,13 +796,21 @@ impl Binder<'_> {
             Compare::Eq | Compare::Ne => is_found && itself && !is_union && !row_by_row,
             _ => by_extreme,
         };
+        // (A value of each row beside what is found once.)
+        let b = self.block();
+        let is_looked_up = is_found && !is_union && b.clause == "field list" && !b.tables.is_empty() && b.subqueries[query].free;
         let exact = Type::decimal(65, 30);
         let mut types = columns.iter().map(|c| &c.ty);
         let mut left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
             (Some(e), _) => Ok(e),
             // (Prepared anew it is a DECIMAL beside any number.)
             (None, Some(ty)) if by_column => self.expr_as(w, if ty.is_numeric() && self.is_prepared_anew(w) { &exact } else { ty }),
-            (None, Some(ty)) => self.expr_as_sent(w, ty),
+            (None, Some(ty)) => {
+                self.looks_up = is_looked_up && ty.is_numeric() && is_choice(w);
+                let bound = self.expr_as_sent(w, ty);
+                self.looks_up = false;
+                bound
+            }
             (None, None) => self.expr(w),
         }).collect::<Bound<Vec<_>>>()?;
         if columns.len() != left.len() {
@@ -1044,6 +1055,15 @@ impl Binder<'_> {
             Some(ty) => typing::weighing(Expr { nullable, ..self.types.cast(found, ty)? }, weight),
             None => found,
         })
+    }
+}
+
+fn is_choice(e: &ast::Expr) -> bool {
+    use ast::ExprKind as A;
+    match &e.kind {
+        A::Case { .. } => true,
+        A::Func { name, .. } => name.schema.is_none() && name.name.name.eq_ignore_ascii_case("if"),
+        _ => false,
     }
 }
 

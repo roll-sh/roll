@@ -16,7 +16,7 @@ use code_git::{
     Access, Credentials, FetchPlan, FetchRequest, GitBackend, GitError, GitResult, Object, ObjectId, ReceiveOutcome,
     ReceiveRequest, Ref, RefList, RefStatus, RefUpdate,
 };
-use code_store::{ChangesetId, Expect, Kind, Oid};
+use code_store::{Asker, ChangesetId, Expect, Kind, Oid};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -456,6 +456,15 @@ impl GitAdapter {
         self.code.caller(Some(&c.password)).ok().and_then(|caller| self.code.credit(&caller))
     }
 
+    /// A ref update's outcome. One that finds the ref already where it wants it is done, and what follows it is done too, once.
+    fn set_or_there(&self, r: &RepoRow, u: &RefUpdate, at: Option<(ChangesetId, Option<Oid>)>, result: anyhow::Result<()>) -> Result<(), String> {
+        let Err(e) = result else { return Ok(()) };
+        match self.code.store.ref_is(&r.id, &u.name, at) {
+            Ok(true) => Ok(()),
+            _ => Err(e.to_string()),
+        }
+    }
+
     async fn apply(&self, r: &RepoRow, u: &RefUpdate, pusher: Option<&str>, credit: Option<&Credit>, messages: &mut Vec<String>) -> Result<(), String> {
         self.precheck(r, u)?;
         let default = code_store::full_ref(&r.default_branch);
@@ -469,10 +478,12 @@ impl GitAdapter {
             if target == r.default_branch {
                 self.review_gate(r, &cs, messages).await?;
             }
-            return match self.code.land(r, Some(&target), cs, None).await.map_err(|e| e.to_string())? {
+            // The head the client was told (`refs/land/…` isn't listed, so nothing is known there).
+            let saw = if u.name == default && !u.is_create() { self.changeset_of(r, &u.old)? } else { None };
+            return match self.code.land_for(r, Some(&target), cs, None, Asker::Push { saw }).await.map_err(|e| e.to_string())? {
                 LandOutcome::Landed(l) => {
                     self.code.landed_by(credit, r, &l);
-                    if l.already {
+                    if l.already && l.changeset == cs {
                         messages.push(format!("{} is already on {target}", &u.new.to_hex()[..12]));
                     } else if !l.fast_forward {
                         messages.push(format!(
@@ -480,6 +491,9 @@ impl GitAdapter {
                             if l.count == 1 { "1 commit".to_string() } else { format!("{} commits", l.count) },
                             &l.git_commit.hex()[..12],
                         ));
+                        if l.already {
+                            messages.push("it landed before: to apply it again, make a new commit of it".into());
+                        }
                         if !l.merged_paths.is_empty() {
                             messages.push(format!(
                                 "merged server-side: {}",
@@ -509,19 +523,22 @@ impl GitAdapter {
             }
         };
         if u.name.starts_with("refs/tags/") {
-            let result = if u.is_delete() {
-                store.update_ref(&r.id, &u.name, expect, None).await
-            } else if let Some(cs) = self.changeset_of(r, &u.new)? {
-                store.update_ref(&r.id, &u.name, expect, Some(cs)).await
-            } else {
-                store.update_tag(&r.id, &u.name, expect, to_store(&u.new)).await
+            let at = match self.changeset_of(r, &u.new)? {
+                _ if u.is_delete() => None,
+                Some(cs) => Some((cs, None)),
+                None => Some((store.peel_tag(&r.id, &to_store(&u.new)).map_err(|e| e.to_string())?, Some(to_store(&u.new)))),
             };
-            return result.map_err(|e| e.to_string());
+            let result = match at {
+                Some((_, Some(tag))) => store.update_tag(&r.id, &u.name, expect, tag).await,
+                at => store.update_ref(&r.id, &u.name, expect, at.map(|(cs, _)| cs)).await,
+            };
+            return self.set_or_there(r, u, at, result);
         }
         // Any other branch: update it, then open or revise its change.
         let branch = short_ref(&u.name);
         if u.is_delete() {
-            store.update_ref(&r.id, &u.name, expect, None).await.map_err(|e| e.to_string())?;
+            let result = store.update_ref(&r.id, &u.name, expect, None).await;
+            self.set_or_there(r, u, None, result)?;
             if let Ok(Some(c)) = self.code.db.change_by_branch(&r.id, &branch) {
                 let by = credit.filter(|c| !c.agent).map(|c| c.owner_id.as_str());
                 let _ = self.code.close_change(&c, by);
@@ -529,7 +546,8 @@ impl GitAdapter {
             return Ok(());
         }
         let cs = self.changeset_of(r, &u.new)?.ok_or("missing objects")?;
-        store.update_ref(&r.id, &u.name, expect, Some(cs)).await.map_err(|e| e.to_string())?;
+        let result = store.update_ref(&r.id, &u.name, expect, Some(cs)).await;
+        self.set_or_there(r, u, Some((cs, None)), result)?;
         let head = cs_id(&cs);
         let existing = self.code.db.change_by_branch(&r.id, &branch).map_err(|e| e.to_string())?;
         let change = match existing {

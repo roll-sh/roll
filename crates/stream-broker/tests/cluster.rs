@@ -28,7 +28,7 @@ use common::client::Conn;
 use common::{init_tracing, temp_dir, test_config};
 use futures::future::BoxFuture;
 use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
-use kafka_protocol::messages::{BrokerId, FetchRequest, ProduceRequest, ProduceResponse, ResponseHeader, SaslAuthenticateRequest, SaslHandshakeRequest, TopicName, fetch_request};
+use kafka_protocol::messages::{BrokerId, EndTxnRequest, FetchRequest, ProduceRequest, ProduceResponse, ResponseHeader, SaslAuthenticateRequest, SaslHandshakeRequest, TopicName, TransactionalId, fetch_request};
 use kafka_protocol::protocol::{Decodable, StrBytes};
 use rdkafka::ClientContext;
 use rdkafka::config::ClientConfig;
@@ -640,13 +640,17 @@ async fn the_write_ahead_log_stays_short_under_steady_writes(kind: Kind) {
         }
     });
     tokio::time::sleep(Duration::from_secs(6)).await;
+    let before = logged(owner, &id).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
     let rows = logged(owner, &id).await;
+    let now = stream_broker::ids::now_ms();
     stop.store(true, Ordering::Relaxed);
     let (sent, ok) = blocking(move || writer.join().unwrap()).await;
     assert_eq!(sent, ok);
     let (first, last) = (rows.first().unwrap(), rows.last().unwrap());
     assert!(first.seq > last.seq / 2, "{} to {} are left", first.seq, last.seq);
-    assert!(last.created_at - first.created_at >= 700, "what's younger stays: {} ms are left", last.created_at - first.created_at);
+    let gone: Vec<i64> = before.iter().filter(|r| now - r.created_at < 1000 && r.seq < first.seq).map(|r| now - r.created_at).collect();
+    assert!(gone.is_empty(), "what's younger than a second stays: gone after {gone:?} ms");
 }
 
 /// A new owner reads the write-ahead log from where chunks or a producer's last tries need it, however
@@ -1207,7 +1211,7 @@ async fn a_stream_claimed_elsewhere_is_served_again_whichever_write_notices() {
     let (a, b, stream) = (owner.broker.clone(), other.broker.clone(), id.clone());
     blocking(move || {
         b.store.claim(&stream, "somebody").unwrap();
-        assert!(a.store.commit_offsets(&stream, "g", &[row]).is_err());
+        assert!(a.store.commit_offsets(&stream, a.store.tenure(&stream), "g", &[row]).is_err());
     })
     .await;
     let started = Instant::now();
@@ -1216,4 +1220,309 @@ async fn a_stream_claimed_elsewhere_is_served_again_whichever_write_notices() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(http_read(&other.http, "out").await, ["1"]);
+}
+
+/// Records are deleted up to an offset within a batch that no chunk has yet, and the owner dies. What's
+/// after that offset was confirmed: it's there, whatever follows it, and no offset is given out twice.
+/// (`below`: the owner died before it had deleted a chunk that's wholly below the new start.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn records_after_a_deleted_part_of_a_batch_are_kept() {
+    let cases = [("delete", true, false), ("delete", false, false), ("compact,delete", true, false), ("compact,delete", false, false), ("delete", true, true), ("delete", false, true)];
+    let all = futures::future::join_all(cases.map(|(policy, more, below)| tokio::spawn(deleted_within_a_batch(policy, more, below)))).await;
+    let failed: Vec<_> = cases.iter().zip(all).filter(|(_, r)| r.is_err()).map(|(c, _)| c).collect();
+    assert!(failed.is_empty(), "(policy, batches after it, a chunk below the start): {failed:?}");
+}
+
+async fn deleted_within_a_batch(policy: &str, more: bool, below: bool) {
+    let mut f = Fleet::new(Kind::Memory, &format!("deleted-{policy}-{more}-{below}")).unwrap();
+    let first = [("a", Some("0")), ("b", Some("1")), ("c", Some("2")), ("d", Some("3"))];
+    let mut a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    create_topic(&a, "out", serde_json::json!({ "cleanup.policy": policy })).await;
+    f.lazy_uploads = true;
+    if below {
+        assert_eq!(append(&a, "out", &first).await, 3);
+        uploaded(&a, &id, "out", 3).await;
+        a = replace(&f, a, "a2", &id).await;
+    } else {
+        a = replace(&f, a, "a2", &id).await;
+        assert_eq!(append(&a, "out", &first).await, 3);
+    }
+    assert_eq!(append(&a, "out", &[("e", Some("4")), ("f", Some("5")), ("g", Some("6")), ("h", Some("7"))]).await, 7);
+    let mut want = vec![6, 7];
+    if more {
+        assert_eq!(append(&a, "out", &[("i", Some("8"))]).await, 8);
+        want.push(8);
+    }
+    let s = a.broker.stream(&id).unwrap();
+    let t = s.topic("out").unwrap();
+    if below {
+        a.broker.store.set_log_start(&id, a.broker.store.tenure(&id), &t.id, 0, 6).unwrap();
+    } else {
+        assert_eq!(a.broker.clean_partition(&s, &t, &t.partition(0).unwrap(), Some(6)).await.unwrap(), 6);
+    }
+    assert_eq!(chunks(&a, &id, "out").len(), below as usize);
+    let b = replace(&f, a, "b", &id).await;
+    assert_eq!(consume(&b, "out", want.len()).await, want);
+    let next = 7 + more as i64 + 1;
+    assert_eq!(append(&b, "out", &[("z", Some("9"))]).await, next);
+    want.push(9);
+    // And once more, from chunks.
+    f.lazy_uploads = false;
+    let c = replace(&f, b, "c", &id).await;
+    uploaded(&c, &id, "out", next).await;
+    let d = replace(&f, c, "d", &id).await;
+    assert_eq!(consume(&d, "out", want.len()).await, want);
+}
+
+/// What's left of the chunks of a topic whose write-ahead log goes on some offsets later.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Left {
+    /// One that compaction shortened.
+    Compacted,
+    /// None: retention took it, and moved the start of the log.
+    Start,
+    /// None, and the log starts where it always did: compaction dropped everything.
+    Nothing,
+    /// One nobody compacted.
+    Chunk,
+}
+
+/// The chunks of a compacted topic may end before the write-ahead log goes on. Whoever takes the stream
+/// over serves it, whatever became of the chunks and the topic's policy since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_topic_is_taken_over_whatever_is_left_of_its_chunks() {
+    let cases = [(Left::Compacted, "compact"), (Left::Compacted, "delete"), (Left::Start, "compact"), (Left::Start, "delete"), (Left::Nothing, "compact")];
+    futures::future::join_all(cases.map(|(left, policy)| taken_over_with_a_gap(left, policy, true))).await;
+}
+
+/// With no such reason for a gap something is missing, and the stream isn't served as if nothing were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_stream_with_missing_records_is_not_served() {
+    futures::future::join_all([(Left::Chunk, "compact"), (Left::Chunk, "delete"), (Left::Nothing, "delete")].map(|(left, policy)| taken_over_with_a_gap(left, policy, false))).await;
+}
+
+async fn taken_over_with_a_gap(left: Left, policy: &str, served: bool) {
+    let mut f = Fleet::new(Kind::Memory, &format!("gap-{left:?}-{policy}")).unwrap();
+    f.retain = Duration::from_millis(100);
+    let a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    create_topic(&a, "state", serde_json::json!({ "cleanup.policy": "compact", "min.cleanable.dirty.ratio": "1" })).await;
+    for (i, k) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        assert_eq!(append(&a, "state", &[(k, Some("1"))]).await, i as i64);
+    }
+    uploaded(&a, &id, "state", 3).await;
+    eventually("an empty write-ahead log", T, || a.broker.store.wal(&id).unwrap().is_empty()).await;
+    f.lazy_uploads = true;
+    f.retain = T;
+    let b = replace(&f, a, "b", &id).await;
+    assert_eq!(append(&b, "state", &[("e", Some("5"))]).await, 4);
+    let r = reqwest::Client::new().patch(format!("{}/v1/streams/test/topics/state", b.http)).json(&serde_json::json!({ "configs": { "cleanup.policy": policy } })).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    b.broker.halt().await;
+    let topic = b.broker.store.topics_of(&id).unwrap().remove(0).id;
+    let first = b.broker.objects.get(&chunks(&b, &id, "state")[0].key).await.unwrap().unwrap();
+    let first = first.slice(..batch::headers(&first).next().unwrap().1.size);
+    let (key, len) = (format!("streams/{id}/{}", if left == Left::Chunk { "0-0.t1.kb" } else { "0-0.c1.t1.kb" }), first.len() as i64);
+    b.broker.objects.put(&key, first).await.unwrap();
+    let db = f.db.clone();
+    blocking(move || {
+        db.write(|c| -> code_sql::Result<()> {
+            c.execute("DELETE FROM chunks", code_sql::params![])?;
+            match left {
+                Left::Compacted | Left::Chunk => c.execute(
+                    "INSERT INTO chunks (topic_id, partition, first, last, max_ts, bytes, key, created_at) VALUES (?1, 0, 0, 0, ?4, ?2, ?3, ?4)",
+                    code_sql::params![topic.to_string(), len, key, stream_broker::ids::now_ms()],
+                )?,
+                Left::Start => c.execute(
+                    "INSERT INTO partitions (topic_id, partition, log_start) VALUES (?1, 0, 1) ON CONFLICT (topic_id, partition) DO UPDATE SET log_start = 1",
+                    code_sql::params![topic.to_string()],
+                )?,
+                Left::Nothing => 0,
+            };
+            Ok(())
+        })
+        .unwrap()
+    })
+    .await;
+    f.kill(&b);
+    f.lazy_uploads = false;
+    let c = f.join("c").await;
+    if !served {
+        let until = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < until {
+            assert!(!serving(&c, &id), "served although something is missing");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if left == Left::Nothing {
+            // An operator who knows why says so (README, "When a takeover fails").
+            let db = f.db.clone();
+            blocking(move || db.write(|c| c.execute("INSERT INTO partitions (topic_id, partition, log_start) VALUES (?1, 0, 4)", code_sql::params![topic.to_string()]).map(drop)).unwrap()).await;
+            eventually("a takeover", T, || serving(&c, &id)).await;
+            assert_eq!(consume(&c, "state", 1).await, [5], "what's in the write-ahead log is there");
+        }
+        return;
+    }
+    eventually(&format!("a takeover ({left:?}, {policy})"), T, || serving(&c, &id)).await;
+    assert_eq!(append(&c, "state", &[("f", Some("6"))]).await, 5);
+    let want: &[usize] = if left == Left::Compacted { &[1, 5, 6] } else { &[5, 6] };
+    assert_eq!(consume(&c, "state", want.len()).await, want, "{left:?}, {policy}");
+}
+
+/// A read by an HTTP consumer of group `g`.
+async fn read_as(n: &TestNode, consumer: &str, more: &str) -> reqwest::Response {
+    reqwest::get(format!("{}/v1/streams/test/topics/out/records?group=g&consumer={consumer}{more}", n.http)).await.unwrap()
+}
+
+async fn values(r: reqwest::Response) -> Vec<String> {
+    let status = r.status();
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert!(status.is_success(), "{status}: {v}");
+    v["records"].as_array().unwrap().iter().map(|r| r["value"].as_str().unwrap().to_string()).collect()
+}
+
+/// An HTTP consumer's group went on elsewhere while this node didn't have the stream. When it's back
+/// its consumers go on from what's committed, not from where this node saw them last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn http_consumers_go_on_from_what_is_committed() {
+    let f = Fleet::new(Kind::Memory, "http-group").unwrap();
+    let a = f.nodes(&["a"]).await.remove(0);
+    let (id, b) = (stream_id(&a), a.broker.clone());
+    for i in 0..5 {
+        assert!(http_produce(&a.http, "out", &i.to_string()).await.status().is_success());
+    }
+    assert_eq!(values(read_as(&a, "c", "&limit=2").await).await, ["0", "1"]);
+    next_tenure(&a, &id).await;
+    // (What the owner in between committed.)
+    let row = stream_broker::store::OffsetRow { topic: "out".into(), partition: 0, offset: 4, leader_epoch: -1, metadata: None, committed_at: stream_broker::ids::now() };
+    b.store.commit_offsets(&id, b.store.tenure(&id), "g", &[row]).unwrap();
+    assert_eq!(values(read_as(&a, "c", "").await).await, ["4"]);
+    assert_eq!(b.store.offsets(&id, "g").unwrap()[0].offset, 4);
+    // It's delivered again to whoever comes next if this one never does.
+    next_tenure(&a, &id).await;
+    assert_eq!(values(read_as(&a, "d", "").await).await, ["4"]);
+}
+
+/// The stream moves while a consumer's read waits for records: it hears that it should ask again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn an_http_read_beside_a_move_is_asked_again() {
+    let f = Fleet::new(Kind::Memory, "http-move").unwrap();
+    let a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    assert!(http_produce(&a.http, "out", "0").await.status().is_success());
+    assert_eq!(values(read_as(&a, "c", "").await).await, ["0"]);
+    let (waits, ()) = tokio::join!(read_as(&a, "c", "&wait_ms=8000"), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        next_tenure(&a, &id).await;
+        assert!(http_produce(&a.http, "out", "1").await.status().is_success());
+    });
+    assert_eq!(waits.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(waits.headers()["retry-after"], "1");
+}
+
+/// The last thing the owner before did is recorded while the next one already has the partition's
+/// chunks: a compaction, then retention. Its readers and its own compaction find what's there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn chunks_replaced_at_the_last_moment_are_found() {
+    let mut f = Fleet::new(Kind::Memory, "late-chunks").unwrap();
+    f.clean_interval_ms = 3_600_000;
+    let a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    create_topic(&a, "state", serde_json::json!({ "cleanup.policy": "compact", "min.cleanable.dirty.ratio": "0", "min.compaction.lag.ms": "0" })).await;
+    for i in 0..4 {
+        assert_eq!(append(&a, "state", &[(&format!("k{i}"), Some(&i.to_string()))]).await, i);
+        uploaded(&a, &id, "state", i).await;
+    }
+    let mut n = a;
+    for (next, start) in [("b", 0), ("c", 2), ("d", 2)] {
+        n = replace(&f, n, next, &id).await;
+        let b = n.broker.clone();
+        let s = b.stream(&id).unwrap();
+        let t = s.topic("state").unwrap();
+        let p = t.partition(0).unwrap();
+        let log = b.log(&t, &p).unwrap();
+        let was = chunks(&n, &id, "state");
+        let merged = if next == "c" {
+            b.store.set_log_start(&id, b.store.tenure(&id), &t.id, 0, 2).unwrap();
+            None
+        } else {
+            let (x, y) = (b.objects.get(&was[0].key).await.unwrap().unwrap(), b.objects.get(&was[1].key).await.unwrap().unwrap());
+            let data = Bytes::from([x, y].concat());
+            let c = stream_log::Chunk { first: was[0].first, last: was[1].last, max_timestamp: was[1].max_timestamp, bytes: data.len() as u64, key: format!("streams/{id}/{next}.c1.kb") };
+            b.objects.put(&c.key, data).await.unwrap();
+            Some(c)
+        };
+        let gone = &was[..if merged.is_some() { 2 } else { 1 }];
+        let firsts: Vec<i64> = gone.iter().map(|c| c.first).collect();
+        b.store.replace_chunks(&id, b.store.tenure(&id), &t.id, 0, &firsts, merged.as_slice(), 1).unwrap();
+        for c in gone {
+            b.objects.delete(&c.key).await.unwrap();
+        }
+        if next == "d" {
+            assert!(b.compact_partition(&s, &t, &p, &log).await.unwrap().is_none(), "the next pass");
+            b.compact_partition(&s, &t, &p, &log).await.unwrap().expect("a compaction");
+        }
+        assert_eq!(consume(&n, "state", 4 - start).await, (start..4).collect::<Vec<_>>(), "{next}");
+    }
+}
+
+/// The stream moves while a request can't be answered (a transaction's end whose markers take their
+/// time, here). The connection closes with the tenure: its client asks the next owner instead of
+/// waiting on this one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_connection_closes_with_the_tenure_whatever_is_unanswered() {
+    let mut f = Fleet::new(Kind::Memory, "unanswered").unwrap();
+    f.linger = Duration::from_secs(1);
+    let a = f.nodes(&["a"]).await.remove(0);
+    let (id, b) = (stream_id(&a), a.broker.clone());
+    assert!(http_produce(&a.http, "out", "0").await.status().is_success());
+    let x = b.txns.init(&b, &id, Some("x"), 60_000, -1, -1).await;
+    b.txns.add_partitions(&b, &id, "x", x.producer_id, x.epoch, &[("out".to_string(), 0)]).await.unwrap();
+    // (Something still holds the log, so its markers wait.)
+    let held = b.stream(&id).unwrap().topic("out").unwrap().partition(0).unwrap().loaded().unwrap();
+    let mut c = Conn::connect(&a.kafka).await;
+    let end = EndTxnRequest::default().with_transactional_id(TransactionalId(StrBytes::from_static_str("x"))).with_producer_id(x.producer_id.into()).with_producer_epoch(x.epoch).with_committed(true);
+    c.send(1, &end).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    b.halt().await;
+    next_tenure(&a, &id).await;
+    let closed = tokio::time::timeout(Duration::from_secs(3), async { while c.recv_frame().await.is_some() {} }).await;
+    assert!(closed.is_ok(), "the connection is still open");
+    drop(held);
+}
+
+/// The stream moves while a flush takes long. A producer that isn't idempotent has its answer all the
+/// same: without one it would send its records again, and they'd be there twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_slow_handoff_answers_every_produce() {
+    let mut f = Fleet::new(Kind::Memory, "slow-handoff").unwrap();
+    f.linger = Duration::from_secs(5);
+    f.scale = 4;
+    let nodes = f.nodes(&["a", "b"]).await;
+    let (owner, other) = owner_and_other(&nodes);
+    let id = stream_id(owner);
+    create_topic(owner, "steady", serde_json::json!({})).await;
+    let addr = other.kafka.clone();
+    let p = blocking(move || {
+        let p: ThreadedProducer<Deliveries> = client(&addr).set("linger.ms", "2").create_with_context(Deliveries::default()).unwrap();
+        for i in 0..20 {
+            send(&p, "steady", i);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        p
+    })
+    .await;
+    let drained = tokio::spawn({
+        let c = owner.cluster.clone();
+        async move { c.drain(Duration::from_secs(20)).await }
+    });
+    let answered = blocking(move || {
+        p.flush(T).unwrap();
+        p.context().ok.load(Ordering::Relaxed)
+    })
+    .await;
+    drained.await.unwrap();
+    assert_eq!(answered, 20);
+    eventually("another owner", T, || serving(other, &id)).await;
+    assert_eq!(consume(other, "steady", 20).await, (0..20).collect::<Vec<_>>());
 }

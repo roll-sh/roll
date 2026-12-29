@@ -12,7 +12,7 @@ use code_sql::ValueRef::{self, Blob, Int, Text};
 use std::collections::HashMap;
 
 pub const TABLES: &[&str] =
-    &["changesets", "cs_git", "git_commits", "trees", "git_raw", "blobs", "refs", "path_index", "land_stats", "land_log", "checkout_roots", "repos"];
+    &["changesets", "cs_git", "git_commits", "trees", "git_raw", "blobs", "refs", "path_index", "land_stats", "land_log", "landed_as", "checkout_roots", "repos"];
 
 pub const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS repos (
@@ -104,6 +104,23 @@ pub const SCHEMA: &str = "
     );
     CREATE INDEX IF NOT EXISTS land_log_repo ON land_log (repo);
     CREATE INDEX IF NOT EXISTS land_log_repo_seq ON land_log (repo, seq);
+    -- What a commit that landed rebased became on a ref: a push that is sent again is answered
+    -- with it. Written in the landing's own transaction, for rebased commits only, and kept
+    -- for a day. `previous`: the ref's head before that landing; `count`:
+    -- the commits it landed, up to this one.
+    CREATE TABLE IF NOT EXISTS landed_as (
+        repo TEXT NOT NULL,
+        ref TEXT NOT NULL,
+        original BLOB NOT NULL,
+        copy BLOB NOT NULL,
+        commit_oid BLOB NOT NULL,
+        previous BLOB NOT NULL,
+        count INTEGER NOT NULL,
+        at_ms INTEGER NOT NULL,
+        PRIMARY KEY (repo, ref, original)
+    ) WITHOUT ROWID;
+    -- For deleting old ones without reading the rest.
+    CREATE INDEX IF NOT EXISTS landed_as_at ON landed_as (repo, ref, at_ms);
     CREATE TABLE IF NOT EXISTS checkout_roots (
         repo TEXT PRIMARY KEY,
         lease INTEGER NOT NULL,

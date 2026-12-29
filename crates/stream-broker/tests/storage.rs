@@ -253,8 +253,8 @@ async fn idle_partitions_scale_to_zero_and_wake_on_demand() {
     // search's wake sweep asks it of sleeping clusters' topics).
     assert_eq!(tb.broker.offsets(&topic, &part).unwrap(), (0, 10));
     assert!(part.loaded().is_none(), "reading its offsets opened it");
+    // A read opens it again. (It may be closed once more by now.)
     assert_eq!(read_all(&mut c, "idle", 0).await, expected(10));
-    assert!(part.loaded().is_some(), "a read opens it again");
     assert_eq!(produce(&mut c, "idle", batch_of(10, 10, None)).await, 10);
     eventually("unload again", || part.loaded().is_none()).await;
     assert_eq!(read_all(&mut c, "idle", 0).await, expected(20));

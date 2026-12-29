@@ -618,8 +618,11 @@ in both.
 - **Zeros at the end of a number that goes into a text column**: of two equal numbers `GREATEST(1.5, c)` hands on another one in MySQL, `1.500000000`
   and not `1.5`; `IF(g > 1, ? / ?, w)` beside a text `w` stores a sent quotient's thirty places there and those it has here; and `n + ?` through a
   UNION stores thirty places here and those of `n` there. The number is the same.
+- **MAX over a CASE that hands on a sent text**, `INSERT INTO s (i) SELECT MAX(CASE WHEN t.id > ? THEN ? / ? ELSE ? END) FROM t GROUP BY t.g` with '0.5' for
+  the last and `i` an INT: MySQL refuses it with 1292. Here it stores what the same statement stores with its values written out.
 - **What the last comparison before the switch didn't cover** (`tests/compat/last_round.py`: 5,292 changes with quotients, written and with their
-  constants sent as whole numbers, texts and doubles). A decimal that a driver sends as a DECIMAL was only asked with `EXECUTE … USING`: beside a text
+  constants sent as whole numbers, texts and doubles; a LIMIT
+  not as a double, which MySQL refuses). A decimal that a driver sends as a DECIMAL was only asked with `EXECUTE … USING`: beside a text
   or a whole number in IF or COALESCE, MySQL's answer hangs on how it was sent. Not in it either: tables of a few rows, several such conditions in
   one statement, row values, window functions and HAVING in the subquery, stored programs, and a prepared statement that runs again with values of
   another type.
@@ -638,7 +641,7 @@ digits its column shows, and everything else has all of them; so has it here (`d
 - ORDER BY and window functions sort by the shown digits, also in `DELETE … ORDER BY a / b LIMIT 1`: of 1/3 and 333333/1000000, which both
   show 0.333333, the next key of the order decides which goes. (A DOUBLE sorts by all its digits.)
 - What a subquery finds is such a table too: `x IN (SELECT a / b …)`, `= ANY`, NOT IN, `<> ALL` and EXISTS compare the digits it shows,
-  and those with all the digits of `x` (`tests/compat/sql/query/found_by_subqueries.sql`). Nine things differ from that:
+  and those with all the digits of `x` (`tests/compat/sql/query/found_by_subqueries.sql`). Ten things differ from that:
   - A SELECT with IN or EXISTS as a condition of WHERE by itself compares the shown digits of both: `WHERE a / b IN (SELECT c / d …)` finds
     1/3 among 1/3, and 333333/1000000 too. (Not where the subquery has them from a derived table with a LIMIT, DISTINCT or UNION.)
   - UPDATE and DELETE with an ORDER BY or a LIMIT compare all digits of both, but those of a derived table in the subquery as they show.
@@ -655,6 +658,8 @@ digits its column shows, and everything else has all of them; so has it here (`d
   - A constant with IN or `= ANY` beside a derived table: `1 / 3 IN (SELECT x FROM (SELECT DISTINCT a / b x …) y)` compares all digits, also of one
     with GROUP BY or a UNION of DECIMALs. Not of one with a LIMIT, a window function or an aggregate of groups, and not in an UPDATE or DELETE
     with an ORDER BY or a LIMIT.
+  - `SET z = IF(id > ?, ? / ?, ?) IN (SELECT …)`, sent 1, 3 and '5.5': a quotient that has more digits than it shows is nowhere among numbers, where IF or
+    CASE hands it on beside a text, as a value and over a subquery that doesn't read the row around it. 1/2 is found, and 1/3 isn't.
   - `IF(id > 0, 1 / 3, 5.5) NOT IN (SELECT …)` of an UPDATE or DELETE without ORDER BY and LIMIT: a constant that IF, CASE, COALESCE or GREATEST hands
     on has the digits the choice shows, 0.3333.
 
@@ -667,9 +672,6 @@ in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always
 - A row that shows the same digits as the row just before it gets that row's answer there (NOT IN, OR, the select list, groups in the subquery).
 - A window function in the subquery of an UPDATE or DELETE with an ORDER BY or a LIMIT is refused there (1235). Here it is done.
 - `optimizer_switch` and hints such as `NO_MERGE` in a DELETE with a join change it there, and nothing here.
-- With 1 and 3 sent as whole numbers and '5.5' as a text, `UPDATE t SET z = IF(? = ?, ? / ?, ?) IN (SELECT a / b FROM r WHERE id < ?)` and the same with
-  NOT IN both set 1 in MySQL, and `IF(t.id > ?, …)` finds 0.3333 there or not by whether the subquery has a `?` too. The value it shows and stores
-  is 0.3333, and here it's compared as that (the same with CASE).
 - MySQL contradicts itself, and that isn't copied: `1 / 3 = ALL (SELECT a / b FROM r GROUP BY a / b HAVING COUNT(*) > 0)` and the same with `<> ANY` are
   both false there, and so over `SELECT DISTINCT MAX(a / b) OVER ()`. Of `DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT a / b FROM r)` and the
   same with NOT IN neither deletes a row where 1/3 is in r and `a` and `b` are whole numbers; so it is here too.

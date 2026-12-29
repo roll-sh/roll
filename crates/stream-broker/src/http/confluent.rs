@@ -50,7 +50,9 @@ impl From<crate::error::KafkaError> for V3Error {
 impl IntoResponse for V3Error {
     fn into_response(self) -> Response {
         let status = self.0.status;
-        (status, axum::Json(json!({ "error_code": status.as_u16(), "message": self.0.message }))).into_response()
+        let mut resp = (status, axum::Json(json!({ "error_code": status.as_u16(), "message": self.0.message }))).into_response();
+        super::ask_later(&mut resp);
+        resp
     }
 }
 

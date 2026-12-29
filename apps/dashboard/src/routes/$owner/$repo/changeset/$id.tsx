@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { DiffViewer } from "@/components/code/diff";
 import { Link } from "@/components/link";
+import { Author } from "@/components/repo/author";
 import { CopyLine } from "@/components/repo/clone-box";
 import { KeysTarget } from "@/components/repo/finder";
 import { MessageText } from "@/components/repo/message-text";
@@ -59,12 +60,12 @@ function ChangesetView() {
         </div>
         <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-t border-line bg-panel-2/40 px-6 py-3 text-[12px]">
           <p className="text-muted">
-            <span className="font-medium text-fg">{cs.author.name}</span> authored{" "}
+            <Author by={cs.author} className="font-medium text-fg" /> authored{" "}
             <span title={formatDateTime(cs.author.time)}>{ago(cs.author.time, now)}</span>
             {!sameCommitter && (
               <>
                 {" · "}
-                <span className="text-fg">{cs.committer.name}</span> landed {ago(cs.committer.time, now)}
+                <Author by={cs.committer} className="text-fg" /> landed {ago(cs.committer.time, now)}
               </>
             )}
           </p>

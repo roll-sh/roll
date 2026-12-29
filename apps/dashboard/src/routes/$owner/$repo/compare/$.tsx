@@ -8,7 +8,7 @@ import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { btn, input } from "@/components/ui";
 import { codeApi, type Change } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
-import { firstLine, shortId } from "@/lib/code-names";
+import { authorName, firstLine, shortId } from "@/lib/code-names";
 import { ago } from "@/lib/time";
 
 /**
@@ -170,7 +170,7 @@ function ComparePage() {
                     {firstLine(c.message) || "(no message)"}
                   </Link>
                   <span className="hidden shrink-0 text-[12px] text-subtle sm:inline">
-                    {c.author.name} · {ago(c.author.time, now)}
+                    {authorName(c.author)} · {ago(c.author.time, now)}
                   </span>
                   <Link href={changesetHref(repo, c.id)} className="shrink-0 font-mono text-[11px] text-muted hover:text-fg">
                     {shortId(c.id)}
