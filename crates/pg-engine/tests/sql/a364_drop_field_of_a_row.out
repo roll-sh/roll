@@ -1,0 +1,169 @@
+> CREATE TABLE fa (u int, w text, x int)
+-- CREATE TABLE
+
+> CREATE TABLE fh (id int, arr fa[])
+-- CREATE TABLE
+
+> CREATE TABLE fl (i int)
+-- CREATE TABLE
+
+> CREATE TABLE flg (r text)
+-- CREATE TABLE
+
+> CREATE POLICY fp ON fl USING (EXISTS (SELECT FROM fh, unnest(fh.arr) k WHERE k.x = 2))
+-- CREATE POLICY
+
+> ALTER TABLE fa DROP COLUMN x
+ERROR 2BP01: cannot drop column x of table fa because other objects depend on it
+DETAIL: policy fp on table fl depends on column x of table fa
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> DROP POLICY fp ON fl
+-- DROP POLICY
+
+> CREATE RULE fr AS ON INSERT TO fl DO ALSO INSERT INTO flg SELECT k.x::text FROM fh, unnest(fh.arr) k
+-- CREATE RULE
+
+> ALTER TABLE fa DROP COLUMN x
+ERROR 2BP01: cannot drop column x of table fa because other objects depend on it
+DETAIL: rule fr on table fl depends on column x of table fa
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> DROP RULE fr ON fl
+-- DROP RULE
+
+> CREATE VIEW fv AS SELECT (fh.arr[1]).x FROM fh
+-- CREATE VIEW
+
+> ALTER TABLE fa DROP COLUMN x
+ERROR 2BP01: cannot drop column x of table fa because other objects depend on it
+DETAIL: view fv depends on column x of table fa
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> DROP VIEW fv
+-- DROP VIEW
+
+> CREATE FUNCTION ff() RETURNS SETOF int BEGIN ATOMIC SELECT k.x FROM fh, unnest(fh.arr) k; END
+-- CREATE FUNCTION
+
+> ALTER TABLE fa DROP COLUMN x
+ERROR 2BP01: cannot drop column x of table fa because other objects depend on it
+DETAIL: function ff() depends on column x of table fa
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> DROP FUNCTION ff()
+-- DROP FUNCTION
+
+> CREATE VIEW fw AS SELECT arr FROM fh
+-- CREATE VIEW
+
+> CREATE VIEW fv AS SELECT k.x FROM fw, unnest(fw.arr) k
+-- CREATE VIEW
+
+> ALTER TABLE fa DROP COLUMN x
+ERROR 2BP01: cannot drop column x of table fa because other objects depend on it
+DETAIL: view fv depends on column x of table fa
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> DROP VIEW fv
+-- DROP VIEW
+
+> DROP VIEW fw
+-- DROP VIEW
+
+> CREATE TYPE fc AS (n int, a fa)
+-- CREATE TYPE
+
+> CREATE VIEW fv AS SELECT ((NULL::fc).a).x
+-- CREATE VIEW
+
+> ALTER TABLE fa DROP COLUMN x
+ERROR 2BP01: cannot drop column x of table fa because other objects depend on it
+DETAIL: view fv depends on column x of table fa
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> DROP VIEW fv
+-- DROP VIEW
+
+> CREATE TABLE fh2 (c fc, CONSTRAINT fk CHECK (((c).a).x > 0))
+-- CREATE TABLE
+
+> ALTER TABLE fa DROP COLUMN x
+ERROR 2BP01: cannot drop column x of table fa because other objects depend on it
+DETAIL: constraint fk on table fh2 depends on column x of table fa
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> DROP TABLE fh2
+-- DROP TABLE
+
+> DROP TYPE fc
+-- DROP TYPE
+
+> CREATE DOMAIN fd AS fa
+-- CREATE DOMAIN
+
+> CREATE VIEW fv AS SELECT (NULL::fd).x
+-- CREATE VIEW
+
+> ALTER TABLE fa DROP COLUMN x
+ERROR 2BP01: cannot drop column x of table fa because other objects depend on it
+DETAIL: view fv depends on column x of table fa
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> DROP VIEW fv
+-- DROP VIEW
+
+> DROP DOMAIN fd
+-- DROP DOMAIN
+
+> CREATE INDEX fi ON fh (((arr[1]).x))
+-- CREATE INDEX
+
+> ALTER TABLE fa DROP COLUMN x
+ERROR 2BP01: cannot drop column x of table fa because other objects depend on it
+DETAIL: index fi depends on column x of table fa
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> DROP INDEX fi
+-- DROP INDEX
+
+> ALTER TABLE fh ADD CONSTRAINT fk CHECK ((arr[1]).x > 0), ADD g int GENERATED ALWAYS AS ((arr[1]).x) STORED
+-- ALTER TABLE
+
+> ALTER TABLE fa DROP COLUMN x
+ERROR 2BP01: cannot drop column x of table fa because other objects depend on it
+DETAIL: column g of table fh depends on column x of table fa
+DETAIL: constraint fk on table fh depends on column x of table fa
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> ALTER TABLE fh DROP CONSTRAINT fk, DROP g
+-- ALTER TABLE
+
+> CREATE VIEW fv AS SELECT k.w FROM fh, unnest(fh.arr) k
+-- CREATE VIEW
+
+> CREATE VIEW fv2 AS SELECT k.x FROM fh, unnest(fh.arr) k
+-- CREATE VIEW
+
+> CREATE VIEW fv3 AS SELECT * FROM fv2
+-- CREATE VIEW
+
+> ALTER TABLE fa DROP COLUMN x CASCADE
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to view fv2
+DETAIL: drop cascades to view fv3
+-- ALTER TABLE
+
+> SELECT relname FROM pg_class WHERE relname ~ '^fv' ORDER BY 1
+relname:name
+fv
+-- SELECT 1
+
+> SELECT * FROM fv
+w:text
+-- SELECT 0
+
+> DROP TABLE fa, fh, fl, flg CASCADE
+NOTICE 00000: drop cascades to view fv
+-- DROP TABLE
+
