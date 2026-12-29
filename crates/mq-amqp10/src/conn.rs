@@ -10,6 +10,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use mq_amqp::Stream;
 use mq_core::auth::User;
 use mq_core::broker::{Broker, ConnectionInfo, PRODUCT, RABBITMQ_VERSION};
+use mq_core::transport::send;
 use mq_core::VHost;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -250,12 +251,12 @@ pub async fn serve_connection<S: Stream>(
     // ── SASL ──
     let (user, mechanism) = match header {
         SASL_HEADER => {
-            wr.write_all(&SASL_HEADER).await?;
+            send(&mut wr, &SASL_HEADER).await?;
             let mut mechs = vec!["PLAIN".to_string()];
             if config.anonymous_user.is_some() {
                 mechs.push("ANONYMOUS".into());
             }
-            wr.write_all(&sasl_frame(&Sasl::Mechanisms(mechs))).await?;
+            send(&mut wr, &sasl_frame(&Sasl::Mechanisms(mechs))).await?;
             let f = match tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.next()).await {
                 Ok(Ok(f)) => f,
                 Ok(Err(ReadError::Io(e))) => return Err(e),
@@ -278,11 +279,11 @@ pub async fn serve_connection<S: Stream>(
             };
             match user {
                 Ok(u) => {
-                    wr.write_all(&sasl_frame(&Sasl::Outcome { code: SASL_OK })).await?;
+                    send(&mut wr, &sasl_frame(&Sasl::Outcome { code: SASL_OK })).await?;
                     match tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.header()).await {
                         Ok(Ok(h)) if h == AMQP_HEADER => {}
                         Ok(Ok(h)) => {
-                            wr.write_all(&AMQP_HEADER).await.ok();
+                            send(&mut wr, &AMQP_HEADER).await.ok();
                             bail!("unexpected protocol header {h:?} after SASL");
                         }
                         Ok(Err(ReadError::Io(e))) => return Err(e),
@@ -292,7 +293,7 @@ pub async fn serve_connection<S: Stream>(
                 }
                 Err(text) => {
                     warn!(%peer, mechanism = %mechanism, error = %text, "AMQP 1.0 authentication failed");
-                    wr.write_all(&sasl_frame(&Sasl::Outcome { code: SASL_AUTH })).await.ok();
+                    send(&mut wr, &sasl_frame(&Sasl::Outcome { code: SASL_AUTH })).await.ok();
                     wr.shutdown().await.ok();
                     return Ok(());
                 }
@@ -302,18 +303,18 @@ pub async fn serve_connection<S: Stream>(
             Ok(u) => (u, "ANONYMOUS".to_string()),
             Err(_) => {
                 // SASL is required: tell the client which header we expect.
-                wr.write_all(&SASL_HEADER).await.ok();
+                send(&mut wr, &SASL_HEADER).await.ok();
                 wr.shutdown().await.ok();
                 return Ok(());
             }
         },
         _ => {
-            wr.write_all(&SASL_HEADER).await.ok();
+            send(&mut wr, &SASL_HEADER).await.ok();
             wr.shutdown().await.ok();
             bail!("unsupported AMQP 1.0 protocol header {header:?}");
         }
     };
-    wr.write_all(&AMQP_HEADER).await?;
+    send(&mut wr, &AMQP_HEADER).await?;
 
     // ── open ──
     let f = match tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.next()).await {
@@ -344,7 +345,7 @@ pub async fn serve_connection<S: Stream>(
     let refuse = async |wr: &mut tokio::io::WriteHalf<S>, e: AmqpErr| -> anyhow::Result<()> {
         let mut b = amqp_frame(&our_open);
         b.extend_from_slice(&amqp_frame(&Performative::Close(Some(e))));
-        wr.write_all(&b).await?;
+        send(wr, &b).await?;
         wr.shutdown().await.ok();
         Ok(())
     };
@@ -371,7 +372,7 @@ pub async fn serve_connection<S: Stream>(
     let Some(vhost) = broker.open_vhost(&vhost_name).await else {
         return refuse(&mut wr, AmqpErr::new("amqp:internal-error", format!("AMQP 1.0 connection failed: virtual host '{vhost_name}' is down"))).await;
     };
-    wr.write_all(&amqp_frame(&our_open)).await?;
+    send(&mut wr, &amqp_frame(&our_open)).await?;
 
     let id = broker.next_id();
     let client_props = client_properties(&open.properties);
@@ -436,7 +437,7 @@ async fn writer_loop<W: tokio::io::AsyncWrite + Unpin>(mut wr: W, mut rx: mpsc::
             Ok(Some(m)) => m,
             Ok(None) => break,
             Err(_) => {
-                if every.is_some() && wr.write_all(&HEARTBEAT).await.is_err() {
+                if every.is_some() && send(&mut wr, &HEARTBEAT).await.is_err() {
                     break;
                 }
                 continue;
@@ -464,7 +465,7 @@ async fn writer_loop<W: tokio::io::AsyncWrite + Unpin>(mut wr: W, mut rx: mpsc::
                 }
                 info.send_oct.fetch_add(buf.len() as u64, Ordering::Relaxed);
                 info.send_cnt.fetch_add(n, Ordering::Relaxed);
-                if wr.write_all(&buf).await.is_err() {
+                if send(&mut wr, &buf).await.is_err() {
                     break;
                 }
                 if close {

@@ -566,21 +566,30 @@ impl Code {
     /// The repo a request is for, by id (renames followed); `None` for global routes and for
     /// names and ids that don't exist (they answer 404 wherever they land).
     fn route_key(&self, t: &Target) -> Option<String> {
-        let one = |sql: &str, id: &str| -> Option<String> { self.db.sql().query_row(sql, [id], |r| r.get(0)).optional().ok().flatten() };
+        self.look_up_route_key(t).ok().flatten()
+    }
+
+    /// [`Code::route_key`]; an error: it can't be told just now.
+    fn look_up_route_key(&self, t: &Target) -> Result<Option<String>> {
+        let one = |sql: &str, id: &str| -> Result<Option<String>> { Ok(self.db.sql().query_row(sql, [id], |r| r.get(0)).optional()?) };
+        let repo = |owner: &str, name: &str| match self.find_repo(owner, name) {
+            Ok(r) => Ok(Some(r.id)),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        };
         match t {
-            Target::Repo(owner, name) => match self.find_repo(owner, name) {
-                Ok(r) => Some(r.id),
-                Err(Error::Moved(to)) => {
-                    let (o, n) = to.split_once('/')?;
-                    self.find_repo(o, n).ok().map(|r| r.id)
-                }
-                Err(_) => None,
+            Target::Repo(owner, name) => match repo(owner, name) {
+                Err(Error::Moved(to)) => match to.split_once('/') {
+                    Some((o, n)) => repo(o, n),
+                    None => Ok(None),
+                },
+                r => r,
             },
             Target::Change(id) => one("SELECT repo_id FROM changes WHERE id = ?", id),
             Target::Thread(id) => one("SELECT repo_id FROM review_threads WHERE id = ?", id),
             Target::Work(id) => one("SELECT repo_id FROM work_items WHERE id = ?", id),
-            Target::Agents(owner) => self.db.owner(owner).ok().flatten().map(|o| format!("{AGENTS_KEY}{}", o.id)),
-            Target::RepoId(id) => self.db.repo_by_id(id).ok().flatten().map(|r| r.id),
+            Target::Agents(owner) => Ok(self.db.owner(owner)?.map(|o| format!("{AGENTS_KEY}{}", o.id))),
+            Target::RepoId(id) => Ok(self.db.repo_by_id(id)?.map(|r| r.id)),
             Target::CiJob(id) => one("SELECT repo_id FROM ci_runner_jobs WHERE id = ?", id),
             Target::CiMachine(id) => one("SELECT repo_id FROM ci_machines WHERE id = ?", id),
         }
@@ -588,8 +597,10 @@ impl Code {
 
     /// The repo a request's path names (its id), found as routing finds it: roll code's own MCP
     /// server's flow guard asks whether it's public (`crate::mcp_flow`).
-    pub(crate) fn repo_named_by(&self, path: &str) -> Option<String> {
-        classify(path).and_then(|t| self.route_key(&t)).filter(|k| !k.starts_with(AGENTS_KEY))
+    /// An error: it can't be told just now.
+    pub(crate) fn repo_named_by(&self, path: &str) -> Result<Option<String>> {
+        let key = classify(path).map(|t| self.look_up_route_key(&t)).transpose()?.flatten();
+        Ok(key.filter(|k| !k.starts_with(AGENTS_KEY)))
     }
 
     /// A daemon's link (`GET /v1/code/agents/connect`) runs where its owner's agents are: the

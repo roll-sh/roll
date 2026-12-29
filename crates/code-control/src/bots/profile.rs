@@ -210,7 +210,8 @@ fn entry(code: &Code, person: &str, id: &str) -> Result<Value> {
 /// Whether bots that aren't the person's own read their preferences and notes in their chats
 /// (default on).
 pub(crate) fn other_bots(code: &Code, person: &str) -> bool {
-    code.db.sql().query_row("SELECT other_bots FROM person_profile_settings WHERE person = ?", [person], |r| r.get::<_, i64>(0)).optional().ok().flatten().is_none_or(|v| v != 0)
+    // (Whether they turned it off can't be told: then no.)
+    code.db.sql().query_row("SELECT other_bots FROM person_profile_settings WHERE person = ?", [person], |r| r.get::<_, i64>(0)).optional().is_ok_and(|v| v.is_none_or(|v| v != 0))
 }
 
 fn secrets_project(code: &Code, person: &str) -> Option<String> {

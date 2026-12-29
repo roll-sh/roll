@@ -54,8 +54,8 @@ export function Explore() {
   const now = useNow(60_000);
   const listed = view.tab === "trending";
   // Beside the feed and the people it's the week, every language: the view's own only where it's the page.
-  const trending = useKnown<Trending>(trendingPath(listed ? view.window : "week", listed ? view.language : ""), { person: true });
-  const people = useKnown<TrendingPeople>(view.tab === "people" ? trendingPeoplePath(view.window) : null, { person: true });
+  const trending = useKnown<Trending>(trendingPath(listed ? view.window : "week", listed ? view.language : ""));
+  const people = useKnown<TrendingPeople>(view.tab === "people" ? trendingPeoplePath(view.window) : null);
 
   return (
     <AppShell crumb={<HomeCrumb />} crumbOnPhone>

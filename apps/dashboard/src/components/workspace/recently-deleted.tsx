@@ -1,7 +1,8 @@
 import { useNavigate } from "@tanstack/react-router";
 import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { useSession } from "@/lib/accounts-session";
-import { projectInScope, type Scope } from "@/lib/org-scope";
+import { projectOn, type Desk } from "@/lib/desks";
+import { useOrgs } from "@/lib/org-scope";
 import { useKnown } from "@/lib/known";
 import { noticeFailed, showNotice } from "@/lib/notice";
 import { toDo } from "@/lib/reauth";
@@ -23,20 +24,21 @@ import { few, fewOf, near, some } from "./settings/words";
 
 const EVERY = { every: 60_000 };
 /** Projects that were deleted, and environments and serverless databases of the ones that weren't, for as long as they can come back. Nothing when there are none. */
-export function RecentlyDeleted({ scope }: { scope: Scope }) {
+export function RecentlyDeleted({ desk }: { desk: Desk }) {
+  const orgs = useOrgs();
   const { projects } = useWorkspace();
   const navigate = useNavigate();
   const who = useWho();
   const gone = useDeletedProjects();
   const secrets = useKnown<DeletedProject[]>("/v1/secrets/deleted", { ...EVERY, read: deletedProjects });
-  const mine = (gone.value?.projects ?? []).filter((p) => scope === "personal" || projectInScope(p, scope));
+  const mine = (gone.value?.projects ?? []).filter((p) => projectOn(desk, p, orgs));
   // A server that doesn't know the route says it here, for the projects that had Secrets, and not whose they were.
-  const old = gone.value === null && scope === "personal" ? (secrets.value ?? []).filter((p) => !p.environment) : [];
+  const old = gone.value === null && desk.all.includes("personal") ? (secrets.value ?? []).filter((p) => !p.environment) : [];
   const theirs = (secrets.value ?? []).flatMap((e) => {
     const project = e.environment && projects.find((p) => p.id === e.project);
-    return project && (scope === "personal" || projectInScope(project, scope)) ? [{ ...e, environment: e.environment!, of: project }] : [];
+    return project && projectOn(desk, project, orgs) ? [{ ...e, environment: e.environment!, of: project }] : [];
   });
-  const databases = [...useDeletedDatabases("sqlite", scope), ...useDeletedDatabases("mysql", scope)];
+  const databases = [...useDeletedDatabases("sqlite", desk), ...useDeletedDatabases("mysql", desk)];
   const [every, showEvery] = useState(false);
   if (!mine.length && !old.length && !theirs.length && !databases.length) return null;
   return (
@@ -104,12 +106,13 @@ export function RecentlyDeleted({ scope }: { scope: Scope }) {
 /** Somebody who has a database for each customer may have deleted many. */
 const FIRST = 5;
 /** The deleted ones of one product. A card stays on its canvas, so its project is known; the ones of no project are the person's own. */
-function useDeletedDatabases(kind: ServerlessKind, scope: Scope) {
+function useDeletedDatabases(kind: ServerlessKind, desk: Desk) {
+  const orgs = useOrgs();
   const { projects, kinds } = useWorkspace();
   const { value, again } = useKnown<ServerlessDb[]>(kinds.has(kind) ? `/v1/${kind}/databases?limit=200&deleted=true` : null, EVERY);
   return (value ?? []).flatMap((db) => {
     const of = projects.find((p) => p.resources.some((r) => r.kind === kind && r.ref === db.id));
-    return scope === "personal" || (of && projectInScope(of, scope)) ? [{ kind, db, of: of?.name, again }] : [];
+    return (of ? projectOn(desk, of, orgs) : desk.all.includes("personal")) ? [{ kind, db, of: of?.name, again }] : [];
   });
 }
 

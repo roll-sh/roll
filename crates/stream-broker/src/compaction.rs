@@ -9,7 +9,8 @@
 //!
 //! Per Kafka's rules: records without a key are dropped, tombstones (null values) are kept for
 //! `delete.retention.ms` (measured from the tombstone's timestamp), records of aborted
-//! transactions are dropped, and transaction markers are kept.
+//! transactions are dropped, and transaction markers are kept. If the last record of the prefix goes,
+//! an empty batch keeps the offsets: a log that's opened from its chunks ends where they do.
 
 use crate::broker::{Broker, Partition, Stream, Topic};
 use crate::config;
@@ -233,6 +234,13 @@ impl Broker {
                 pending_bytes += b.len();
                 pending.push((h, b));
             }
+        }
+        // The log goes on from the plan's end, whatever is left of its last batch.
+        let kept = pending.last().map(|(h, _)| h.last_offset()).or(written.last().map(|c| c.last));
+        let gap = kept.map_or(plan.chunks[0].first, |last| last + 1);
+        if gap < plan.end {
+            let b = batch::empty(gap, plan.end - 1);
+            pending.push((batch::parse_header(&b)?, b));
         }
         if !pending.is_empty() {
             written.push(self.put_compacted(stream, topic, p, generation, pending).await?);

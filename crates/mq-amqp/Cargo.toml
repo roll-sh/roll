@@ -16,6 +16,9 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
+socket2.workspace = true
+tokio-rustls.workspace = true
 lapin.workspace = true
 futures.workspace = true
 tempfile.workspace = true
