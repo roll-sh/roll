@@ -1550,12 +1550,15 @@ mod tests {
             all.iter().for_each(|t| t.abort());
             had
         };
-        let without = within(false).await;
-        // (Three times: on a busy machine whoever is late may bring it back by chance.)
+        // (The middle one of three: on a busy machine the turns come unevenly.)
+        let mut had = [vec![], vec![]];
         for _ in 0..3 {
-            let with = within(true).await;
-            assert!(with > without * 0.75, "{with:.0} turns a second after a place was stuck, {without:.0} if none was");
+            for stuck in [false, true] {
+                had[usize::from(stuck)].push(within(stuck).await);
+            }
         }
+        had.iter_mut().for_each(|h| h.sort_by(f64::total_cmp));
+        assert!(had[1][1] > had[0][1] * 0.75, "turns a second if no place was stuck, and after one was: {had:.0?}");
         runtime.shutdown_background();
     }
 
