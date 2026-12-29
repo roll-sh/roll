@@ -129,6 +129,9 @@ pub struct Procs {
     /// catalog change none of its plan's objects saw (PostgreSQL's plan stays valid) takes
     /// them from here instead of running them again (`Binder::proc_memo`).
     pub calls: Option<Arc<ProcCalls>>,
+    /// The plan has the body of an SQL function in it that PostgreSQL doesn't inline: read there when it is called, by the
+    /// search_path and the settings of that moment (`SessionState::bodies_when_called`).
+    pub bodies: bool,
 }
 
 /// The immutable PL/pgSQL calls a binding ran while planning: (function, the SECURITY DEFINER
@@ -1050,6 +1053,9 @@ pub struct Binder<'b, 'a> {
     pub deparse: bool,
     /// A call was given a parameter's default that isn't immutable (`user_call`, of the calls in a body).
     pub mutable_default: bool,
+    /// The most volatile function called in the body being bound (0 immutable, 1 stable, 2 volatile), whatever became of the
+    /// call since: PostgreSQL looks at a body before it puts others in place there.
+    pub(crate) called: u8,
     /// While a WITH query that only reads is bound, the first error PostgreSQL raises only
     /// when it plans the query (a FULL JOIN without mergeable / hashable clauses, a key
     /// without a collation): kept with the CTE (`CteDef::deferred`), the statement's only
@@ -1224,6 +1230,9 @@ pub struct Binder<'b, 'a> {
     pub caller_vars_used: bool,
     /// The next SQL function body bound is inlined in place of its call (`in_sql_fn`).
     pub(crate) inline_body: bool,
+    /// The next SQL function's body is one the planner puts in place, a set-returning one's in FROM too: read as the
+    /// statement is.
+    pub(crate) body_in_place: bool,
     /// The level whose expression is being bound (`bind_expr_unmarked`): a
     /// subexpression of it is checked with it.
     pub(crate) expr_top: usize,
@@ -1483,6 +1492,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             want_sys: false,
             deparse: false,
             mutable_default: false,
+            called: 0,
             defer_plan: Default::default(),
             lock_pending: None,
             perms: perms::Perms::new(over),
@@ -1559,6 +1569,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             fn_args_used: false,
             caller_vars_used: false,
             inline_body: false,
+            body_in_place: false,
             expr_top: usize::MAX,
             inlining: Vec::new(),
             bodies: Vec::new(),
