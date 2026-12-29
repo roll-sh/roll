@@ -231,6 +231,10 @@ impl budget::Spares for Shelf {
 }
 
 impl Shelf {
+    /// What a statement needs that only waits to begin again goes too, and is compiled once more. Kept for those who wait it would
+    /// be room that those who run don't have: with ten functions in one another and four connections in each of five databases about
+    /// 115 of the 256 MB that are open to them. There all twenty are answered as it is, in the same time as when nothing went.
+    ///
     /// (Its locks are held for no longer than it takes to look something up: nobody waits, or asks for room, with one.)
     fn let_go(&self, n: usize) -> usize {
         let n = n.max(AT_ONCE);
