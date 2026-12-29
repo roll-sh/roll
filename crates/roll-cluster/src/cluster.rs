@@ -115,6 +115,8 @@ struct State {
     handoffs: HashSet<String>,
     /// Leases this node no longer holds and hasn't given back yet, with their epochs, and whether they're deleted.
     giving: std::collections::VecDeque<(String, i64, bool)>,
+    /// So many of them wait at a time: about as many as were given back in the last go. A lease that waits has no owner.
+    pace: usize,
     /// No held lease's deadline is before this (a lower bound; `None` when nothing's held).
     earliest: Option<Duration>,
 }
@@ -339,6 +341,8 @@ impl Drop for Guard {
 const SWEEP_PAGES: usize = 16;
 /// Keys the sweeper asks the backend for at once. (It gets to as many as there is time for: [`Confirmed::asked`].)
 const PIECE: usize = 64;
+/// How many leases a node gives back in its first go. (See [`State::pace`].)
+const FIRST_PACE: usize = 8;
 /// How long `route` waits for another lease write of this node before answering Unavailable.
 const ROUTE_OPS_WAIT: Duration = Duration::from_secs(2);
 
@@ -803,6 +807,7 @@ impl Inner {
                 st.giving.clear();
             }
             if st.giving.is_empty() && !st.handoffs.iter().filter_map(|k| st.held.get(k)).any(ready) {
+                st.pace = FIRST_PACE;
                 return (!st.handoffs.is_empty(), false);
             }
         }
@@ -810,7 +815,7 @@ impl Inner {
         let (rows, retired) = {
             let mut st = self.state.lock();
             // (Those that wait keep their owner until it's their turn.)
-            let room = PIECE.saturating_sub(st.giving.len());
+            let room = st.pace.saturating_sub(st.giving.len());
             let next: Vec<(String, i64)> = st.handoffs.iter().filter_map(|k| st.held.get(k).filter(|h| ready(h)).map(|h| (k.clone(), h.epoch))).take(room).collect();
             for (k, epoch) in next {
                 let inflight = st.held.get(&k).map_or(0, |h| h.tenure.inflight.load(Ordering::Acquire));
@@ -826,12 +831,12 @@ impl Inner {
             let of = |retire| st.giving.iter().filter(|g| g.2 == retire).map(|g| (g.0.clone(), g.1)).collect::<Vec<_>>();
             (of(false), of(true))
         };
-        if !rows.is_empty() {
-            self.give_back(&rows, false);
-        } else if !retired.is_empty() {
-            self.give_back(&retired, true);
-        }
-        let st = self.state.lock();
+        let retire = rows.is_empty();
+        let rows = if retire { retired } else { rows };
+        let asked = if rows.is_empty() { 0 } else { self.give_back(&rows, retire).0 };
+        let mut st = self.state.lock();
+        // (All of them in one go: it could have been more.)
+        st.pace = if asked < rows.len() { asked.max(1) } else { (st.pace * 2).min(PIECE) };
         let more = !st.giving.is_empty() || st.handoffs.iter().filter_map(|k| st.held.get(k)).any(ready);
         (more || !st.handoffs.is_empty(), more)
     }
@@ -1137,6 +1142,7 @@ impl Cluster {
                 singleton_backoff: HashMap::new(),
                 handoffs: HashSet::new(),
                 giving: Default::default(),
+                pace: FIRST_PACE,
                 earliest: None,
             }),
             ops: Mutex::new(()),
