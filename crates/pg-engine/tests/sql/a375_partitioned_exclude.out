@@ -429,6 +429,55 @@ ERROR 42P16: multiple primary keys for table "a375px_m2" are not allowed
 > drop table a375px_m, a375px_m2
 -- DROP TABLE
 
+> create table a375px_u (id int not null, d daterange not null) partition by list (id)
+-- CREATE TABLE
+
+> create table a375px_u1 partition of a375px_u for values in (1)
+-- CREATE TABLE
+
+> create table a375px_u2 (id int not null, d daterange not null)
+-- CREATE TABLE
+
+> alter table a375px_u1 add constraint a375px_u1u unique (id, d without overlaps)
+-- ALTER TABLE
+
+> alter table a375px_u2 add constraint a375px_u2u unique (id, d without overlaps)
+-- ALTER TABLE
+
+> alter table a375px_u add constraint a375px_up primary key (id, d without overlaps)
+-- ALTER TABLE
+
+> alter table a375px_u attach partition a375px_u2 for values in (2)
+-- ALTER TABLE
+
+> select * from a375px_show('a375px_u')
+rel:text | con:text | typ:char | under:bool | idx:text | valid:bool
+a375px_u | a375px_up | p | f | CREATE UNIQUE INDEX a375px_up ON ONLY public.a375px_u USING gist (id, d) | t
+a375px_u1 | a375px_u1u | u | t | CREATE UNIQUE INDEX a375px_u1u ON public.a375px_u1 USING gist (id, d) | t
+a375px_u2 | a375px_u2_pkey | p | t | CREATE UNIQUE INDEX a375px_u2_pkey ON public.a375px_u2 USING gist (id, d) | t
+a375px_u2 | a375px_u2u | u | f | CREATE UNIQUE INDEX a375px_u2u ON public.a375px_u2 USING gist (id, d) | t
+-- SELECT 4
+
+> insert into a375px_u values (1, '[2026-01-01,2026-01-10)'), (1, '[2026-01-05,2026-01-08)')
+ERROR 23P01: conflicting key value violates exclusion constraint "a375px_u1u"
+DETAIL: Key (id, d)=(1, [2026-01-05,2026-01-08)) conflicts with existing key (id, d)=(1, [2026-01-01,2026-01-10)).
+OBJECTS: schema=public table=a375px_u1 constraint=a375px_u1u
+
+> alter table a375px_u drop constraint a375px_up
+-- ALTER TABLE
+
+> alter table a375px_u2 add primary key (id, d without overlaps)
+-- ALTER TABLE
+
+> select * from a375px_show('a375px_u')
+rel:text | con:text | typ:char | under:bool | idx:text | valid:bool
+a375px_u2 | a375px_u2_pkey | p | f | CREATE UNIQUE INDEX a375px_u2_pkey ON public.a375px_u2 USING gist (id, d) | t
+a375px_u2 | a375px_u2u | u | f | CREATE UNIQUE INDEX a375px_u2u ON public.a375px_u2 USING gist (id, d) | t
+-- SELECT 2
+
+> drop table a375px_u
+-- DROP TABLE
+
 > drop table a375px_k2
 -- DROP TABLE
 
