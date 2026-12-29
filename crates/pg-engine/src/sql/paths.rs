@@ -8935,7 +8935,7 @@ fn derived_collation(t: &Table, e: &Expr) -> Option<String> {
     }
     let own = |c: &crate::catalog::Column| c.collation.clone().or_else(|| c.ty.default_collation().map(str::to_string));
     let colls: Vec<Option<String>> = t.columns.iter().map(own).collect();
-    Some(result_collation(&colls, e).map_or_else(|| ty.default_collation().unwrap_or("default").to_string(), |c| c.0))
+    Some(result_collation(&colls, e).map_or_else(|| joinpath::unsaid_collation(&colls, e), |c| c.0))
 }
 
 /// The first COLLATE written in the operands (an explicit collation, which wins).
