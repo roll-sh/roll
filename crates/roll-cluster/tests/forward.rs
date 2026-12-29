@@ -554,12 +554,21 @@ async fn nothing_forwarded_waits_for_a_node_that_is_gone() {
     // (Whatever asks for an upgrade is sent on a connection of its own.)
     let mut upgrade = tokio::net::TcpStream::connect(a.addr).await.unwrap();
     upgrade.write_all(format!("POST /r/{key}/waits HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n").as_bytes()).await.unwrap();
+    // One that asks for an upgrade and gets an ordinary answer, which goes on coming.
+    let mut refused = tokio::net::TcpStream::connect(a.addr).await.unwrap();
+    refused.write_all(format!("GET /r/{key}/tail HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n").as_bytes()).await.unwrap();
+    assert!(read_head(&mut refused).await.starts_with("http/1.1 200"));
+    let mut came = vec![];
+    while !came.ends_with(b"first\r\n") {
+        came.push(refused.read_u8().await.unwrap());
+    }
     let [get, post] = [Method::GET, Method::POST].map(|m| tokio::spawn(client().request(m, a.url(&format!("/r/{key}/waits"))).send()));
 
     // While it is there, however long they take, all go on.
     let cfg = a.cluster.config();
     tokio::time::sleep(cfg.lease_ttl * 2 + Duration::from_secs(2)).await;
     assert!(!get.is_finished() && !post.is_finished());
+    assert!(tokio::time::timeout(Duration::from_millis(100), refused.read_u8()).await.is_err());
     ws.write_all(b"y").await.unwrap();
     assert_eq!(ws.read_u8().await.unwrap(), b'y');
 
@@ -568,6 +577,7 @@ async fn nothing_forwarded_waits_for_a_node_that_is_gone() {
     let ends = async {
         assert!(!matches!(ws.read(&mut [0; 9]).await, Ok(n) if n > 0));
         assert!(tail.next().await.is_none_or(|more| more.is_err()));
+        assert!(!matches!(refused.read(&mut [0; 9]).await, Ok(n) if n > 0), "nothing more comes, and no end of the answer");
         let (get, post) = (get.await.unwrap().unwrap(), post.await.unwrap().unwrap());
         assert_eq!((get.status(), post.status()), (StatusCode::OK, StatusCode::BAD_GATEWAY));
         assert!(post.headers().contains_key(roll_cluster::FORWARD_FAILED));

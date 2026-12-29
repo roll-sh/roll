@@ -654,7 +654,7 @@ impl Cluster {
             let mut out = Response::new(Body::empty());
             *out.status_mut() = resp.status();
             copy_headers(resp.headers(), out.headers_mut(), false, false);
-            *out.body_mut() = Body::new(resp.into_body());
+            *out.body_mut() = answer(Body::new(resp.into_body()), self.inner.gone(&to.url));
             return Ok(out);
         }
         let Some(client_side) = parts.extensions.get::<hyper::upgrade::OnUpgrade>().cloned() else {
