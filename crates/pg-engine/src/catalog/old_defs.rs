@@ -61,6 +61,12 @@ impl Shape<'_> {
         matches!(self, Shape::At(Place::Key(_) | Place::Predicate(_) | Place::Generated(..) | Place::Exclude(_)))
     }
 
+    /// Whether something is stored by what it says: an index's entries, a column's values, the partition a row is in, that a CHECK
+    /// holds.
+    fn stores(self) -> bool {
+        self.is_frozen() || matches!(self, Shape::At(Place::Check(_) | Place::Domain(_)))
+    }
+
     /// Its statement or expression as older builds read it (`binder::pin`), or as this one does.
     fn parse(self, sql: &str, old: bool) -> Result<Node> {
         match (self, old && !TYPED.get()) {
@@ -842,6 +848,47 @@ impl Upgrade<'_, '_> {
         out
     }
 
+    /// Whether a cast made after the definition `made`, of what `sql` says at `shape`, can be one of its: between types that were
+    /// there before it, or that its table or its text has. (An extension's come with its type, and are nobody else's.)
+    fn casts_concerned(&self, shape: Shape, sql: &str, made: u32) -> bool {
+        let table = if let Shape::At(p) = shape { p.table() } else { None };
+        let has = |ty: u32| {
+            ty <= made
+                || table.is_some_and(|t| t.columns.iter().any(|c| c.ty.oid() == ty || c.domain == Some(ty) || matches!(&c.ty, DataType::Array(e) if e.oid() == ty)))
+                || self.cat.user_type_name(ty).is_none_or(|n| sql.contains(n.1))
+        };
+        made != 0 && self.cat.casts.values().any(|c| c.oid > made && has(c.source) && has(c.target))
+    }
+
+    /// What a definition that means `uses` can't have been made with, for it is younger: of `made_later`, or a cast made after
+    /// `casts`.
+    fn younger(&self, uses: &Decisions, made_later: &HashSet<u32>, casts: Option<u32>) -> Vec<String> {
+        let mut out: Vec<String> = (uses.users().filter(|(ask, oid)| matches!(ask, Ask::Routine { .. } | Ask::Operator { .. }) && made_later.contains(oid))).map(|(ask, _)| ask.name()).collect();
+        let since = |c: &super::userobj::Cast| casts.is_some_and(|made| c.oid > made);
+        let by = |c: &super::userobj::Cast| uses.casts.iter().any(|x| (x.0, x.1) == (c.source, c.target)) || uses.users().any(|(ask, oid)| matches!(ask, Ask::Cast { .. }) && c.func == oid);
+        if self.cat.casts.values().any(|c| since(c) && by(c)) {
+            out.push("a cast".into());
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// What a definition that means `uses` was calling in the end, `last`, of what was made after it: `made_later`, or by a cast
+    /// made since (of a function that may be older).
+    fn called_since(&self, uses: &Decisions, last: &Decisions, made_later: &HashSet<u32>) -> Vec<String> {
+        let own: HashSet<u32> = uses.users().map(|(_, oid)| oid).collect();
+        let mut out: Vec<String> = (last.users().filter(|(ask, oid)| !own.contains(oid) && (made_later.contains(oid) || matches!(ask, Ask::Cast { .. }))))
+            .map(|(ask, _)| ask.name())
+            .collect();
+        if last.casts.iter().any(|c| !uses.casts.contains(c)) {
+            out.push("a cast".into());
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// Whether `sql` may name one of `hidden`.
     fn others_named(&self, hidden: &HashSet<u32>, sql: &str) -> bool {
         let named = |oid: &u32| self.cat.functions.get(oid).map(|f| f.name.as_str()).or_else(|| self.cat.operators.get(oid).map(|o| o.name.as_str()));
@@ -1026,6 +1073,22 @@ impl Upgrade<'_, '_> {
         }
         // (The builds before found a built-in by the path of whoever wrote a row: what theirs would have done is looked at.)
         self.doubted |= uses.builtins().any(|a| self.shadowed(a));
+        // (And what was made since the definition, the builds before called instead from then on wherever it fits better: what
+        // is stored may be of its making, in an index as well. So it is if that is all there is to mean now: what the
+        // definition was made with was dropped since, or has another name.)
+        let casts = shape.stores() && self.casts_concerned(shape, &d.sql, made);
+        if self.others_named(&made_later, &d.sql) || casts {
+            let since = self.read((owner, &under), shape, &d.sql, read_so.0, (&none, &none)).map_or_else(|_| Vec::new(), |last| self.called_since(&uses, &last, &made_later));
+            if !since.is_empty() {
+                self.doubted = true;
+                self.said.push((what(&self.cat), format!("called {} from when that was made on, which fits better: it is taken to mean what it was made with again, and values stored by the other may be left: make it again if that isn't meant", since.join(", "))));
+            }
+        }
+        let younger = if shape.stores() { self.younger(&uses, &made_later, casts.then_some(made)) } else { Vec::new() };
+        if !younger.is_empty() {
+            self.doubted = true;
+            self.said.push((what(&self.cat), format!("means {}, which was made after it, for what it was made with is gone: values stored by that may be left", younger.join(", "))));
+        }
         // (Before format 1 a bare name could be a user's: it is the built-in's from now on.)
         if self.cat.names_format == 0 {
             // (One that takes just these types: any other would have been weighed against the built-in's.)

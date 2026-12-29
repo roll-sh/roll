@@ -268,6 +268,31 @@ fn definitions_over_tables_that_lost_a_column() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// Older builds called what fits best at each use, also what was made after the definition. Each means what it was made with
+/// again, and what the other computed is not taken for its: indexes and partitions find the rows, a unique index refuses a
+/// duplicate, and a CHECK that a row breaks is NOT VALID.
+#[test]
+fn what_was_called_since_a_definition_was_made_is_looked_at() {
+    let dir = unpack("old_later");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let wrong = differing(&mut s, "old_later_use.out");
+    assert!(wrong.is_empty(), "{wrong}");
+    let valid = "SELECT string_agg(conname || ' ' || convalidated, ', ' ORDER BY conname) FROM pg_constraint WHERE contype = 'c' AND conrelid <> 0";
+    assert_eq!(ask(&mut s, valid), "breaks false, holds true");
+}
+
+/// The same when what a definition was made with is gone, dropped or under another name: it means the newer function, and what
+/// is stored may still be the older one's.
+#[test]
+fn what_was_replaced_since_a_definition_was_made_is_looked_at() {
+    let dir = unpack("old_replaced");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let wrong = differing(&mut s, "old_replaced_use.out");
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// Older builds stored a user's aggregate by its bare name and found it by the path of whoever used the view: citext's `max`,
 /// one on its owner's path, and, in a superuser's view, another role's in `public` (made after it). The first two stay.
 #[test]

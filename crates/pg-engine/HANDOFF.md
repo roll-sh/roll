@@ -50660,3 +50660,9 @@ A database such a build upgraded keeps them closed; none was released. Upgrade d
 ### The word index of views at an upgrade (agent 367, cand/a367-71, 2026-12-29)
 
 A catalog stored before format 7 counts no words of view columns' defaults (`relindex::ViewIx::words`): the upgrade took out what was never in (a debug assertion, nothing else). `ViewIx::recount_words` sets them right before anything is put. Tables need none of it: an old EXCLUDE operator is its symbol alone. Upgrade data `old_dropped` has columns lost between and after the ones in use too.
+
+### What a definition was calling before the upgrade (agent 367, cand/a367-73, 2026-12-29)
+
+Builds before format 7 called, at each use, what fitted a definition's names best by then: also a function, an operator or a cast made after it. The upgrade gives it back what it was made with, and `old_defs::Upgrade::called_since` counts it as in doubt: its index is built again, its CHECK's rows and its partitions are looked at (`Catalog::recollated`), a stored column's values stay and a warning says so. Without it an index was valid with the other's values: no rows found, a duplicate let in.
+An index such a build opened before is mended by REINDEX. A definition that means something younger than itself was made with something else, dropped or renamed since (18.6 refuses that DROP): `younger`, in doubt too.
+Not to be seen: a cast that was called and dropped again before the upgrade (that build refused to drop a function or an operator in use). For the release note: REINDEX an index over a conversion that ever had a cast of its own. Upgrade data `old_later`, `old_replaced`.
