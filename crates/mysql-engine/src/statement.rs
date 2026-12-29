@@ -1,7 +1,7 @@
 //! One statement: what kind it is, the transaction around it, and its answer.
 
 use crate::walk::{Deep, deep, roomy, owning};
-use crate::api::{Change, Column, ColumnFlags, Done, Sink};
+use crate::api::{Change, Column, ColumnFlags, Done, Sink, Sure};
 use crate::bind::change::{Insert, Target};
 use crate::bind::rules::Rules;
 use crate::bind::{Binder, Bound, Fail, Naming, Reader, Relations, Resolved, Settings, PREPARE};
@@ -29,6 +29,9 @@ use mysql_types::{Charset, Collation, Env, Error, Kind, Result, Row, Type, Value
 
 /// Where the numbers of rows without a key are counted, beside the AUTO_INCREMENT counters.
 pub(crate) const HIDDEN: u64 = 1 << 32;
+
+/// So often a statement begins again at most, for memory or for a turn.
+const TRIES: u32 = 3;
 
 type Params = [(Value, Type)];
 
@@ -587,6 +590,11 @@ impl Session {
         if e.any(&mut { waits }) {
             return Ok(None);
         }
+        // (A program's loop may be of nothing but long calls.)
+        let place = self.killer.place();
+        if place.is_long() {
+            place.take_turn(&self.engine.turns, self.engine.work.turns(), &self.killer).await?;
+        }
         let mut scope = Scope { env: &mut env, user_vars: &mut self.user_vars, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), done: &mut Vec::new(), met: 0, shows: false };
         let out = scope.eval(&e, &[]);
         self.keep_env(env);
@@ -765,14 +773,14 @@ impl Session {
     /// [`crate::exec::place::Place::begins_again`], and it hasn't too often.
     fn may_begin_again<T>(&self, out: &Result<T>, tries: u32) -> Option<usize> {
         let short = matches!(out, Err(e) if e.code == 1041);
-        if short && tries < 3 && self.programs.nested.is_none() { self.killer.place().begins_again() } else { None }
+        if short && tries < TRIES && self.programs.nested.is_none() { self.killer.place().begins_again() } else { None }
     }
 
     /// Back to where the statement began, holding nothing, until there is a larger place for it: twice what it
     /// wanted, then most of the memory, and then all there is beside what sessions and transactions hold.
     async fn start_over<T>(&mut self, out: &Result<T>, wanted: usize, tries: u32) -> Result<()> {
         if let Err(why) = out {
-            self.undone_all(why).await?;
+            self.undone_all(why, tries).await?;
         }
         self.place_for(wanted, tries).await
     }
@@ -780,7 +788,7 @@ impl Session {
     /// The same for a statement whose text is at hand: whoever has that goes on ([`crate::session::Anew`]), when nothing is
     /// there of the statement any more, its tree neither. `why` is for nobody then; an error of undoing is one.
     async fn back_to_text(&mut self, why: Error, wanted: usize, tries: u32) -> Error {
-        if let Err(e) = self.undone_all(&why).await {
+        if let Err(e) = self.undone_all(&why, tries).await {
             self.leaves_place();
             return e;
         }
@@ -788,12 +796,13 @@ impl Session {
         why
     }
 
-    /// Nothing of the statement is there any more, but for its tree.
-    async fn undone_all(&mut self, why: &Error) -> Result<()> {
+    /// Nothing of the statement is there any more, but for its tree. It begins again for the `tries`th time.
+    async fn undone_all(&mut self, why: &Error, tries: u32) -> Result<()> {
         // What SET TRANSACTION said of the next transaction holds for this one until it is through.
         let next = self.transaction.tx.as_ref().map(|t| (Some(t.isolation()), Some(self.transaction.read_only)));
         self.statement_ended(&Err::<(), _>(why.clone())).await?;
         self.warnings = self.fresh_warnings();
+        self.killer.place().begins_anew(tries == TRIES);
         self.killer.place().end();
         if let (Some(next), None) = (next, &self.transaction.tx) {
             self.transaction.next = next;
@@ -808,7 +817,7 @@ impl Session {
             self.larger_place(wanted.saturating_sub(self.killer.place().has()).max(1), tries).await?;
         }
         let place = self.killer.place();
-        if place.is_long() && !place.take_turn(&self.engine.turns, self.engine.work.turns(), &self.killer).await? {
+        if place.is_long() && !place.take_turn(&self.engine.turns, self.engine.work.turns(), &self.killer).await? && !place.goes_without() {
             return Err(Error::new(1041, "Out of resources: too many statements are in long function calls at once"));
         }
         Ok(())
@@ -842,8 +851,7 @@ impl Session {
         };
         let statements = || self.engine.held.load(std::sync::atomic::Ordering::Relaxed);
         let line = &self.engine.turns.line;
-        // (Nothing is kept to spare yet that could be in use.)
-        let refused = budget::line::Refused { wanted, text: place.holds(), again: tries > 1, all, in_use: 0 };
+        let refused = budget::line::Refused { wanted, text: place.holds(), again: tries > 1, all, in_use: hold.spare_in_use() };
         let n = line.asks(refused, &hold, statements());
         let began = std::time::Instant::now();
         let until = tokio::time::Instant::now() + place.patience_left();
@@ -891,7 +899,7 @@ impl Session {
         let results = self.vars.results();
         let columns = columns(&plan, results);
         let mut inner = self.inside(env, false);
-        let nested = self.programs.nested.is_some();
+        let (nested, alone) = (self.programs.nested.is_some(), self.ends_itself());
         let tx = self.transaction.tx.as_deref().expect("just opened");
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
@@ -901,7 +909,7 @@ impl Session {
         cx.max_recursion = self.vars.number("cte_max_recursion_depth");
         cx.inner = inner.as_deref_mut();
         let start = begun(tx, nested);
-        let out = deep(send_rows(&mut cx, &plan, &columns, results.map(|c| c.charset()), window, sink)).await;
+        let out = deep(send_rows(&mut cx, &plan, &columns, results.map(|c| c.charset()), window, alone, sink)).await;
         let out = undone(tx, start, out);
         self.outside(inner);
         out
@@ -1245,10 +1253,15 @@ impl Session {
         self.engine.db.counter(id).await.map_err(from_store)
     }
 
+    /// Each statement is a transaction by itself.
+    fn ends_itself(&self) -> bool {
+        !self.transaction.begun && self.vars.on("autocommit")
+    }
+
     /// A statement is over: by itself it's a transaction. A deadlock (1213) and a store that is
     /// gone (1053) ended the one there was.
     pub(crate) async fn statement_ended<T>(&mut self, out: &Result<T>) -> Result<()> {
-        let alone = !self.transaction.begun && self.vars.on("autocommit");
+        let alone = self.ends_itself();
         match out {
             Ok(_) if alone => return self.commit().await,
             Err(e) if alone || matches!(e.code, 1213 | 1053 | 4031) => return self.roll_back().await,
@@ -1463,8 +1476,9 @@ struct Window {
     count_all: bool,
 }
 
-/// Run a query and give the client its rows. FOUND_ROWS() of it: those sent, or all there are.
-async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: Option<Charset>, window: Window, sink: &mut dyn Sink) -> Result<u64> {
+/// Run a query and give the client its rows. FOUND_ROWS() of it: those sent, or all there are. `alone`: its transaction
+/// ends with it.
+async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: Option<Charset>, window: Window, alone: bool, sink: &mut dyn Sink) -> Result<u64> {
     let mut run = Run::new(plan);
     let (mut met, mut sent) = (0, 0);
     let mut begun = false;
@@ -1496,8 +1510,8 @@ async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: O
                 shown(v, &o.ty, results, cx.env);
             }
         }
-        cx.killer.place().rest();
-        cx.killer.guard(std::pin::pin!(sink.rows(&rows))).await??;
+        let sends = if alone { sink.rows_of(&rows, Sure(cx.tx)) } else { sink.rows(&rows) };
+        cx.killer.guard(std::pin::pin!(sends)).await??;
     }
     if !begun {
         cx.killer.place().no_way_back();

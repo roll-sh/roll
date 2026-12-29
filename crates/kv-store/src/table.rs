@@ -83,11 +83,60 @@ pub enum Place {
     File(PathBuf),
 }
 
+/// Large values of a transaction that hasn't committed, sealed one after the other in a file of this machine: its tables
+/// name them as they name those in object storage ([`crate::codec::Large`]), so merging those doesn't touch them. It goes
+/// with the last table that names it.
+pub struct Local {
+    pub name: Arc<str>,
+    path: PathBuf,
+    /// Written so far, and the most that one value takes of it.
+    pub bytes: u64,
+    pub largest: u64,
+    cache: Arc<Cache>,
+}
+
+impl Local {
+    /// `n`: of this process's files, one no other has.
+    pub fn new(cache: &Arc<Cache>, n: u64, path: PathBuf) -> Local {
+        Local { name: Cache::local_name(n).into(), path, bytes: 0, largest: 0, cache: cache.clone() }
+    }
+
+    /// Another value of so many bytes is in it.
+    pub fn grew(&mut self, by: u64) {
+        self.bytes += by;
+        self.largest = self.largest.max(by);
+        self.cache.spilled.fetch_add(by, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl PartialEq for Local {
+    fn eq(&self, o: &Self) -> bool {
+        self.name == o.name
+    }
+}
+
+impl Eq for Local {}
+
+impl std::fmt::Debug for Local {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({} bytes)", self.name, self.bytes)
+    }
+}
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        self.cache.spilled.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub struct Table {
     /// Of this process: what the cache knows it by.
     pub id: u64,
     pub meta: TableRef,
     pub place: Place,
+    /// The files its large values are in, while its transaction hasn't committed.
+    pub local: Vec<Arc<Local>>,
     cache: Arc<Cache>,
 }
 
@@ -111,6 +160,10 @@ pub enum Known {
 
 impl Table {
     pub fn new(cache: &Arc<Cache>, meta: TableRef, file: Option<PathBuf>) -> Arc<Self> {
+        Self::with(cache, meta, file, Vec::new())
+    }
+
+    pub fn with(cache: &Arc<Cache>, meta: TableRef, file: Option<PathBuf>, local: Vec<Arc<Local>>) -> Arc<Self> {
         static IDS: AtomicU64 = AtomicU64::new(1);
         let place = match file {
             Some(p) => {
@@ -120,7 +173,7 @@ impl Table {
             None if meta.object.is_empty() => Place::Inline(meta.inline.clone()),
             None => Place::Object(meta.object.as_str().into(), meta.size),
         };
-        Arc::new(Self { id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), meta, place, cache: cache.clone() })
+        Arc::new(Self { id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), meta, place, local, cache: cache.clone() })
     }
 
     pub fn is_inline(&self) -> bool {
@@ -140,14 +193,14 @@ impl Table {
         self.meta.version.unwrap_or(stored)
     }
 
-    /// A sealed piece, unpacked. A damaged copy on local disk is read again from storage.
+    /// A sealed piece, unpacked, in memory of its own: it may be kept for long. A damaged copy on local disk is read again from storage.
     async fn piece(&self, range: std::ops::Range<u64>, raw: u32) -> Result<Bytes> {
         let stored = self.cache.read(&self.place, range.clone()).await?;
-        match (unseal(&stored, raw as usize), &self.place) {
+        match (unseal_own(&stored, raw as usize), &self.place) {
             (Err(e), Place::Object(key, _)) => {
                 tracing::warn!(error = %e, key = &**key, "a damaged piece of a table, read again");
                 self.cache.distrust(key, range.clone()).await;
-                unseal(&self.cache.read(&self.place, range).await?, raw as usize)
+                unseal_own(&self.cache.read(&self.place, range).await?, raw as usize)
             }
             (r, _) => r,
         }
@@ -214,7 +267,7 @@ impl Table {
         let mut out = Vec::with_capacity(to - from);
         for (i, e) in index.blocks[from..to].iter().enumerate() {
             let s = (e.at - at) as usize;
-            let raw = match unseal(&stored.slice(s..s + e.stored as usize), e.raw as usize) {
+            let raw = match unseal_own(&stored.slice(s..s + e.stored as usize), e.raw as usize) {
                 Ok(raw) => raw,
                 Err(_) => {
                     out.push(self.block(index, from + i).await?);
@@ -579,16 +632,16 @@ impl TableWriter {
         if self.rows == 0 {
             return Ok(());
         }
-        let stored = seal(&self.block)?;
+        let at = self.out.len();
+        let stored = seal_to(&mut self.out, &self.block)?;
         self.index.keys.extend_from_slice(&self.last);
         self.index.blocks.push(Span {
-            at: self.out.len() as u64,
-            stored: stored.len().try_into()?,
+            at: at as u64,
+            stored: stored.try_into()?,
             raw: self.block.len().try_into()?,
             rows: self.rows,
             key_end: self.index.keys.len().try_into()?,
         });
-        self.out.extend_from_slice(&stored);
         self.block.clear();
         self.rows = 0;
         if self.index.blocks.len().is_multiple_of(FILTER_BLOCKS) {
@@ -609,9 +662,9 @@ impl TableWriter {
         self.end_block()?;
         self.end_filter();
         for f in std::mem::take(&mut self.filters) {
-            let stored = seal(&f)?;
-            self.index.filters.push(Span { at: self.out.len() as u64, stored: stored.len().try_into()?, raw: f.len().try_into()?, rows: 0, key_end: 0 });
-            self.out.extend_from_slice(&stored);
+            let at = self.out.len() as u64;
+            let stored = seal_to(&mut self.out, &f)?;
+            self.index.filters.push(Span { at, stored: stored.try_into()?, raw: f.len().try_into()?, rows: 0, key_end: 0 });
         }
         let raw = self.index.encode();
         let index = seal(&raw)?;

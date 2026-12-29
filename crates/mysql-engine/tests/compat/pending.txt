@@ -3524,6 +3524,7 @@ session/function_names 8c877122 answer
 session/function_names a85e7173 answer
 session/function_names f830e26e columns
 session/function_names fdbb5b90 answer
+session/grammars_names_in_quotes d0bcddef answer
 session/into_many 6f30f22f columns
 session/into_many c021d32b columns
 session/locked_programs 5207a2fb columns
@@ -4728,6 +4729,16 @@ types/digits_into_texts fd6148f9 columns
 types/digits_into_texts fe5b4a99 columns
 types/digits_into_texts fe614a8c answer
 types/digits_into_texts ff5b4c2c columns
+types/extremes_of_texts 361242c1 answer
+types/extremes_of_texts 4a75ce05 answer
+types/extremes_of_texts 5edcb21c answer
+types/extremes_of_texts 69bbc53f answer
+types/extremes_of_texts 6bac5974 answer
+types/extremes_of_texts aef77e3c answer
+types/extremes_of_texts bc7956b9 answer
+types/extremes_of_texts d57b8b77 columns
+types/extremes_of_texts dbe3e4b9 answer
+types/extremes_of_texts efad41b2 answer
 types/functions 0c74153b answer
 types/functions 1424d077 columns
 types/functions 6afee2ba columns
