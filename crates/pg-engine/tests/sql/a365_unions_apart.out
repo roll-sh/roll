@@ -1,0 +1,105 @@
+> CREATE SCHEMA a365_ua
+-- CREATE SCHEMA
+
+> SET search_path = a365_ua
+-- SET
+
+> CREATE TABLE b(id int, x text)
+-- CREATE TABLE
+
+> INSERT INTO b VALUES (1,'a'),(2,'b')
+-- INSERT 0 2
+
+> CREATE TABLE s(id int, z int)
+-- CREATE TABLE
+
+> INSERT INTO s VALUES (1,0),(2,1)
+-- INSERT 0 2
+
+> CREATE TABLE l(n int)
+-- CREATE TABLE
+
+> CREATE TABLE r0(id int, x bigint)
+-- CREATE TABLE
+
+> CREATE RULE i AS ON INSERT TO r0 DO INSTEAD INSERT INTO l VALUES (new.id)
+-- CREATE RULE
+
+> SELECT id FROM (SELECT id, 1 / z FROM s UNION ALL SELECT id, 1::bigint FROM s) k
+ERROR 22012: division by zero
+
+> SELECT id FROM (SELECT id, 1 / z FROM s UNION ALL SELECT id, 1 FROM s) k
+id:int4
+1
+1
+2
+2
+-- SELECT 4
+
+> INSERT INTO l SELECT id FROM (SELECT id, 1 / z FROM s UNION ALL SELECT id, 1::bigint FROM s) k
+ERROR 22012: division by zero
+
+> INSERT INTO r0 SELECT id, 1 / z FROM s UNION ALL SELECT 2, 1::bigint
+ERROR 22012: division by zero
+
+> SELECT id FROM b WHERE EXISTS (SELECT 1 FROM (SELECT id, 1 / z FROM s UNION ALL SELECT id, 1::bigint FROM s) k WHERE k.id = b.id)
+ERROR 22012: division by zero
+
+> SELECT b.id FROM b JOIN (SELECT id, 1 / z FROM s UNION ALL SELECT id, 1::bigint FROM s) k USING (id)
+ERROR 22012: division by zero
+
+> CREATE VIEW v AS SELECT id, 1 / z q FROM s UNION ALL SELECT id, 1::bigint FROM s
+-- CREATE VIEW
+
+> SELECT id FROM v
+ERROR 22012: division by zero
+
+> SELECT id FROM (SELECT id, 1 / z FROM s UNION ALL (SELECT id, 1 FROM s UNION SELECT 3, 3)) k
+ERROR 22012: division by zero
+
+> SELECT id FROM (SELECT id, (1 / z)::numeric(4,1) FROM s UNION ALL SELECT id, 1::numeric(5,2) FROM s) k
+id:int4
+1
+1
+2
+2
+-- SELECT 4
+
+> INSERT INTO r0 SELECT id, 1 / z FROM s UNION ALL SELECT 2, 1
+-- INSERT 0 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+2
+-- SELECT 3
+
+> SELECT count(*) FROM (SELECT id, 1 / z FROM s UNION ALL SELECT id, 1::bigint FROM s) k
+ERROR 22012: division by zero
+
+> SELECT id FROM (SELECT id, 1 / z FROM s UNION ALL SELECT id, 1::bigint FROM s) k LIMIT 0
+id:int4
+-- SELECT 0
+
+> SELECT id FROM (SELECT id, 1 / z FROM s UNION ALL SELECT id, 1::bigint FROM s) k WHERE id > 5
+id:int4
+-- SELECT 0
+
+> SELECT id FROM (SELECT id, 1 / z FROM s UNION ALL SELECT id, NULL FROM s) k ORDER BY id
+id:int4
+1
+1
+2
+2
+-- SELECT 4
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT id FROM (SELECT id, z FROM s UNION ALL SELECT id, 1 FROM s) k
+QUERY PLAN:text
+Append
+  ->  Seq Scan on a365_ua.s
+        Output: s.id
+  ->  Seq Scan on a365_ua.s s_1
+        Output: s_1.id
+-- EXPLAIN
+

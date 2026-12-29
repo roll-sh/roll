@@ -73,9 +73,10 @@ impl Planner<'_, '_> {
     }
 
     /// `p` is a UNION ALL of the FROM of a level with row marks: its mark is its whole row (`ROW(..)` in each arm), as a
-    /// subquery's planned apart is.
+    /// subquery's planned apart is. Or one that isn't merged into the query (`union_apart`): a set operation's subquery, of which
+    /// every column is computed whatever is read of it (remove_unused_subquery_outputs leaves it alone).
     pub(super) fn whole_union(&self, p: &Plan) -> bool {
-        self.level_marked.get() && matches!(p, Plan::Append { inh: None, pw: None, alias: Some(_), .. })
+        super::union_apart(p) || self.level_marked.get() && matches!(p, Plan::Append { inh: None, pw: None, alias: Some(_), .. })
     }
 
     /// Whether a relation of the level in `p` has a row mark: its ctid or whole row goes to the level's target list
