@@ -498,7 +498,7 @@ mod tests {
         let cores = budget::cores::Cores::new(4);
         let mut others = vec![];
         for _ in 0..15 {
-            others.push(crate::exec::turns::place(&turns, &node, Duration::from_secs(1)).await.unwrap());
+            others.push(crate::exec::turns::place(&turns, &node, &"a".into(), Duration::from_secs(1)).await.unwrap());
         }
         let statement = |mb: usize| {
             let killer = Killer::default();

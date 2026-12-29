@@ -208,11 +208,9 @@ impl Place {
     #[cold]
     pub async fn take_turn(&self, database: &Turns, node: &Turns, killer: &Killer) -> Result<bool> {
         // (Who has no share of the cores takes none: nothing would tell when to give it back.)
-        if killer.runs().is_none() {
-            return Ok(true);
-        }
+        let Some(runs) = killer.runs() else { return Ok(true) };
         if matches!(*self.turn.lock().unwrap(), Turn::No) {
-            let placed = killer.wait("Waiting for its turn", std::pin::pin!(turns::place(database, node, self.patience()))).await?;
+            let placed = killer.wait("Waiting for its turn", std::pin::pin!(turns::place(database, node, &runs.who().owner, self.patience()))).await?;
             *self.turn.lock().unwrap() = placed.map_or(Turn::InVain, Turn::Has);
         }
         Ok(self.is_placed())
