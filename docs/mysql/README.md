@@ -586,12 +586,13 @@ is paid beside pieces near a second, which large sorts have and functions on man
 0.8 of their share, and beside customers of a smaller plan less, as a piece counts for more there: 0.5 beside pro, 0.3 beside
 free. Up to 150 ms nobody loses anything, with any plan (measured with places held by sleeping, two of them).
 
-**What a node full of long calls gets done depends on the processor.** 24 connections of three customers in long calls of functions
-for 18 s, an ordinary client of a fourth beside them, two processors for the node: on arm64, which the fleet has, 14 to 22% more
-calls than without places, and each is through sooner (99% within 1.7 to 1.9 s instead of 5 s). On x86-64 it was 8% more to 1% fewer on newer
-types, but 13% fewer on a Xeon 8370C and 24 to 27% fewer on an EPYC 7763, where the ordinary client got more done than before. Why isn't known: the
-processors are busy all the time, and one client alone is as quick in these calls as before. To be looked into before a node runs on
-x86-64 (29 December 2026).
+**What a node full of long calls gets done depends on the processor.** 24 connections of three customers in long calls of
+functions for 18 s, an ordinary client of a fourth beside them, two processors for the node: on arm64, which the fleet has, 14
+to 22% more calls than without places, and each is through sooner (99% within 1.7 to 1.9 s instead of 5 s). On x86-64 it was
+between 8% more and 2% fewer on an EPYC 9V74 and 9V45 and a Xeon 6975P, but 13% fewer on a Xeon 8370C and 24 to 27% fewer on an
+EPYC 7763, where the ordinary client got more done than before; without that client 15% fewer on a Xeon 8573C. Why isn't known:
+the processors are busy all the time, and on the EPYC 7763 one client alone is as quick in these calls as before. To be looked
+into before a node runs on x86-64 (29 December 2026).
 
 **Before larger nodes** this is to be measured again. With four places the same join had 0.32 of a processor beside six such
 customers, where 0.57 is fair, and 0.08 beside thirty, where 0.13 is; but there the clients had the same four processors as
