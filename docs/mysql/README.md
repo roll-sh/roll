@@ -815,8 +815,8 @@ rather than hear 1041 for having given it back, in the same place in the line; a
 their database waiting for 30 s, and those of four databases everybody's.) Beside 160 statements of one owner who only compute,
 another owner's with five calls of 60 ms takes 0.4 to 0.9 s on arm64 and 0.5 to 1.2 s on x86-64 (four processors, optimised,
 29 December 2026). One with three such calls beside eight owners with four databases each, 16 statements in every one: at most
-0.18 s on arm64 and 0.34 s on x86-64, where it takes 0.1 s alone (four processors, the clients on them too, optimised, eight runs), and up to 5.4 s in a debug build on four
-slow virtual processors, where it takes 1.2 s alone. A time limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
+0.3 s on arm64 and 0.8 s on x86-64, where it takes 0.1 s alone, and in a debug build 3.9 and 6.3 s, where it takes up to 0.9 and 1 s
+(two processors for the node and its clients, sixteen runs on four machines of each kind; the fair share of nine owners there is four and a half times as long as alone). A time limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
 thread's other work on before it is parsed and bound, which have nowhere to wait.
 
 | | Grows with | |
