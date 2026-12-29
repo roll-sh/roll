@@ -1047,6 +1047,13 @@ impl SessionState {
         cat.schemas.get(&schema).is_some_and(|s| s.name.starts_with("pg_temp_") && s.name != self.temp_schema())
     }
 
+    /// What the session knows of the sequences it used (ResetSequenceCaches).
+    pub fn forget_sequences(&self) {
+        self.currval.borrow_mut().clear();
+        self.lastval.set(None);
+        self.seq_cache.borrow_mut().clear();
+    }
+
     /// Release session-level advisory locks (pg_advisory_unlock_all, disconnect).
     pub fn release_advisory(&self) {
         // The map's keys end in the lock mode (0 exclusive, 1 shared).
