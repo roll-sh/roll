@@ -527,7 +527,7 @@ pub fn fetch(
             format!("portal \"{name}\" cannot be run"),
         ))
     } else {
-        ctx.sess.uses(c.rels.iter().copied());
+        ctx.sess.uses(c.rels.iter().map(|o| (*o, crate::session::state::Use::Reads)));
         let r = c.with_executor(ctx, |c, mut ex, ctx| {
             // A query that writes runs to completion first.
             if let Some(ex) = ex.as_deref_mut().filter(|e| e.fill) {

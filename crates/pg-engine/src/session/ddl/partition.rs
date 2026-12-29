@@ -901,6 +901,13 @@ impl Ddl<'_, '_> {
             &t.name,
         )?;
         self.lock_inheritors(t.oid, super::table::lockmode::ACCESS_EXCLUSIVE)?;
+        // (18.6 doesn't ask, and its executor mostly finds what the table got meanwhile. Here a statement that is changing it goes on
+        // without: its rows weren't in the new indexes, nor asked whether they belong in the partition.)
+        for o in self.cat.inheritors(t.oid) {
+            if let Some(x) = self.cat.table(o) {
+                self.ctx.sess.check_no_use(crate::session::state::Use::goes_on, o, "ALTER TABLE", &x.name)?;
+            }
+        }
         // (Its indexes are attached to the parent's.)
         for i in parent.indexes.iter().chain(&parent.pkey_index) {
             self.note_lock(*i, super::table::lockmode::SHARE_UPDATE_EXCLUSIVE)?;

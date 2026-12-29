@@ -5467,7 +5467,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         };
         c.subxact = self.cx().txn.borrow().subtxn_depth();
         let sess = self.cx().sess;
-        c.rels = sess.in_use.borrow()[sess.in_use_from.get()..].to_vec();
+        c.rels = sess.in_use.borrow()[sess.in_use_from.get()..].iter().map(|u| u.0).collect();
         self.cx().sess.cursors.borrow_mut().insert(name.clone(), c);
         self.vars[slot].value = Value::Text(name.as_str().into());
         Ok(name)
