@@ -266,9 +266,9 @@ async fn who_computes_for_long_keeps_no_turn_either() {
     }
     let (c, looks) = (connect(5).await, connect(5).await);
     for c in &mut all {
-        c.command(&[b"\x03", format!("SELECT COUNT(*) FROM d.s a JOIN d.s b JOIN d.s c JOIN d.s e JOIN d.s f JOIN d.s g WHERE {long}").as_bytes()].concat()).await;
+        c.command(&[b"\x03", format!("SELECT COUNT(*) FROM d.s c JOIN d.s e JOIN d.s f JOIN d.s g JOIN d.s a STRAIGHT_JOIN d.s b ON b.n < 2 AND {long}").as_bytes()].concat()).await;
     }
-    // Each has had its first long call by then, and a turn if it keeps it.
+    // (A row at a time of the last table: each has had a long call by then and asked for a turn, which it has if they keep theirs.)
     tokio::time::sleep(Duration::from_secs(10)).await;
     let (answer, without) = without_a_turn(c, looks, format!("SELECT COUNT(*) FROM d.s a STRAIGHT_JOIN d.s b ON b.n < 2 AND {long} WHERE a.n < 6")).await;
     println!("beside 64 who compute: {answer:?}, without a turn for {without:.1?} at most");
