@@ -132,8 +132,8 @@ async fn what_is_kept_is_what_is_counted() {
         let (beyond, counted) = looks.join().unwrap();
         println!("{:>5} MB beyond {:>4} MB counted, {some} rows: {what}", beyond / MB, counted / MB);
         assert!(some > 0, "{what}");
-        // (Blocks that are being read, and what is written of an UPDATE.)
-        if beyond > 3 * counted + 32 * MB {
+        // (Blocks that are being read, and what is written of an UPDATE: 9 MB at most.)
+        if beyond > 3 * counted + 16 * MB {
             wrong.push(format!("{what}: {} MB beyond {} MB counted", beyond / MB, counted / MB));
         }
     }
