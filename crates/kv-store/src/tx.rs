@@ -691,15 +691,27 @@ impl Tx {
         let mut rows = FuturesOrdered::<BoxFuture<'_, Result<Result<Option<Bytes>, Large>>>>::new();
         let mut keys = keys.iter();
         let mut out = Vec::with_capacity(keys.len());
-        let mut bytes = 0;
+        let (mut bytes, mut done) = (0, VecDeque::new());
         while bytes < most {
-            while rows.len() < 32 {
+            while done.is_empty() && rows.len() < 32 {
                 let Some(k) = keys.next() else { break };
                 rows.push_back(Box::pin(self.find_small(k)));
             }
-            let Some(r) = rows.next().await else { break };
+            let Some(r) = (match done.pop_front() {
+                Some(r) => Some(r),
+                None => rows.next().await,
+            }) else {
+                break;
+            };
             let row = match r? {
-                Err(l) => Some(self.0.large(&l).await?),
+                Err(l) => {
+                    // The reads that have begun come to their end first. This one may wait for memory, and others for a block that
+                    // one of those is fetching: also whoever has the memory.
+                    while let Some(r) = rows.next().await {
+                        done.push_back(r);
+                    }
+                    Some(self.0.large(&l).await?)
+                }
                 Ok(row) => row,
             };
             bytes += row.as_ref().map_or(0, Bytes::len);
