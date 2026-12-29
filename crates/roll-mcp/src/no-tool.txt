@@ -123,6 +123,7 @@ GET /v1/previews/{id}/sessions/{session}/pictures/{n}                          t
 GET /v1/previews/{id}/sessions/{session}/fonts/{n}                             the dashboard's (a session replay's font, for its sandboxed player)
 GET /v1/endpoints/{id}/schema                                                  the dashboard's (its table browser, asleep or not); an agent reads tables and columns with postgres_describe_schema
 GET /v1/endpoints/{id}/schema/{table}                                          the dashboard's (one table's columns, indexes and links); an agent reads them with postgres_describe_schema
+GET /v1/endpoints/{id}/advice                                                  the dashboard's (the facts its Advice is judged from, asleep or not); an agent has postgres_health_checks and postgres_slow_queries
 POST /v1/projects/{id}/branches/{branch}/app-role                              answers or sets a credential
 POST /v1/projects/{id}/branches/{branch}/evict                                 the operator's (health, migrations, process control)
 POST /v1/projects/{id}/decoy-roles                                             a person's call: decoys are planted by a person (#432)

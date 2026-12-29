@@ -16,6 +16,7 @@ import { why } from "../why";
 import { Bar } from "../sql/bar";
 import { Refused } from "../sql/dialect";
 import { tokens } from "../sql/words";
+import { AsOf } from "./as-of";
 import { Asleep } from "./asleep";
 import { BranchMenu } from "./branch-menu";
 import { branchPath, useDb } from "./data";
@@ -33,6 +34,9 @@ const lastHour = { range: "1h" } as const;
 /** A statement that has run for this long (s) is worth reading. Shorter ones are gone before anybody has. */
 const WORTH = 2.5;
 
+/** Whoever is connected to one that sleeps. */
+const nobody: Session[] = [];
+
 /** SQL somebody sent from here is there as `roll usr_…`, or the id of their token. Those say who it is. */
 const SENT = /^roll (\w+)$/;
 function useSessions(all: readonly Session[] | undefined) {
@@ -49,6 +53,7 @@ function useSessions(all: readonly Session[] | undefined) {
 /**
  * What runs on a branch now, and what was slow. Both are asked of its compute, so they're read when
  * somebody opens this or asks again, and over and over only while something runs, which keeps it awake anyway.
+ * While it sleeps nothing runs, and what was slow is known from before.
  * What a slow one says comes by itself for whoever may see it, always without its values. What runs now is
  * an app's work of this minute, so that waits until somebody asks.
  */
@@ -64,36 +69,42 @@ export function Queries() {
   const runSays = useTexts(id, runSaid);
   const slowSays = useTexts(id, slowSaid);
   const path = branchPath(card.ref, branch.id);
-  const now = useAsked<Session[]>("running", async (endpoint) => sessionsOf(await api.activity(endpoint, false)), { every: live ? 3000 : 0 });
-  const slow = useAsked<Slow[] | "uncounted">("slow", async (endpoint) => {
-    try {
-      return slowOf(await api.slowQueries(endpoint, false));
-    } catch (e) {
-      if (uncounted(e)) return "uncounted";
-      throw e;
-    }
-  });
+  const now = useAsked<{ all: Session[]; asOf?: number }>("running", (endpoint) => api.activity(endpoint, false).then((said) => ({ all: sessionsOf(said), asOf: said.as_of ?? undefined })), { every: live ? 3000 : 0 });
+  const slow = useAsked<{ all: Slow[] | "uncounted"; asOf?: number }>(
+    "slow",
+    async (endpoint) => {
+      try {
+        const said = await api.slowQueries(endpoint, false);
+        return { all: slowOf(said), asOf: said.as_of ?? undefined };
+      } catch (e) {
+        if (uncounted(e)) return { all: "uncounted" };
+        throw e;
+      }
+    },
+    { kept: true },
+  );
   // Those the pooled URL lets wait aren't in Postgres yet, so only the numbers know them.
   const numbers = useNumbers(asleep ? null : path, lastHour).value;
   const line = numbers && numbers !== none ? numbers.series.pooled_waiting_max : undefined;
   // The last two minutes: an older one says nothing of now.
   const waiting = Math.max(0, ...(line ?? []).slice(-2).map((n) => n ?? 0));
-  const sessions = useSessions(asleep ? undefined : now.value);
+  const sessions = useSessions(asleep ? nobody : now.value?.all);
   const all = useMemo(() => sessions && busy(sessions), [sessions]);
   const runs = !!all?.some((s) => s.does === "runs");
   useEffect(() => setLive(runs), [runs]);
   const session = all?.find((s) => s.pid === asked.item);
-  const counted = Array.isArray(slow.value) ? slow.value : undefined;
+  const counted = Array.isArray(slow.value?.all) ? slow.value.all : undefined;
   const reads = can.contents && !runSays.hidden && !slowSays.hidden;
   // Once for all of them, and then for what has begun since and goes on, or was opened.
   const runLacks = reads && wanted && !asleep && !!all && (!runSays.texts || all.some((s) => s.ours && (s.ran > WORTH || s === session) && !runSays.texts!.has(runOf(s))));
   useMissing(runSays, runLacks, now.at);
   // Together with their numbers, not after them.
-  const slowLacks = reads && !asleep && (counted ? counted.some((s) => s.id && !slowSays.texts?.has(s.id)) : slow.value === undefined && !slowSays.texts);
+  // One that sleeps says once which of them it can: a text that could hold a value isn't kept.
+  const slowLacks = reads && !(asleep && slowSays.texts) && (counted ? counted.some((s) => s.id && !slowSays.texts?.has(s.id)) : slow.value === undefined && !slowSays.texts);
   useMissing(slowSays, slowLacks, slow.at);
 
   if (!id) return <Say title="Nothing runs here">{`${branch.name} has no compute.`}</Say>;
-  if (asleep && !slow.value)
+  if (slow.needsWake && !slow.value)
     return (
       <div className="pg-place">
         <Bar>
@@ -126,8 +137,8 @@ export function Queries() {
       <>
         Only admins see what it says. <AskAdmins />
       </>
-    ) : asleep ? (
-      "What it says can be read once it's awake."
+    ) : asleep && !lacks ? (
+      "What it says could hold a value, so it's only read while it's awake."
     ) : says.error && !says.asking ? (
       "Couldn't read what it says."
     ) : says.asking || lacks ? (
@@ -153,33 +164,32 @@ export function Queries() {
       {gone && <Lost clear={() => open(null)}>{/^\d{1,9}$/.test(asked.item!) ? "It isn't running any more." : "That query isn't among the slowest any more."}</Lost>}
       <div className="pg-split">
         <div className="pg-queries">
-          {!asleep && (
-            <section aria-label="Running now">
-              <Heard of={now} what="what runs now">
-                {() => (
-                  <Running all={all!} sessions={sessions!} texts={runSays.texts} waiting={waiting} item={asked.item} open={openRun}>
-                    {!reads || !all!.some((s) => s.ours) ? null : !wanted ? (
-                      <button className="rp-place" onClick={() => want(id)}>
-                        <Eye />
-                        Show the text
-                      </button>
-                    ) : (
-                      <Unread of={runSays} />
-                    )}
-                  </Running>
-                )}
-              </Heard>
-            </section>
-          )}
+          <section aria-label="Running now">
+            <Heard of={asleep ? { ...now, value: { all: nobody } } : now} what="what runs now">
+              {() => (
+                <Running all={all!} sessions={sessions!} texts={runSays.texts} waiting={waiting} item={asked.item} open={openRun}>
+                  {!reads || !all!.some((s) => s.ours) ? null : !wanted ? (
+                    <button className="rp-place" onClick={() => want(id)}>
+                      <Eye />
+                      Show the text
+                    </button>
+                  ) : (
+                    <Unread of={runSays} />
+                  )}
+                </Running>
+              )}
+            </Heard>
+          </section>
           <section aria-label="Slowest">
             <Heard of={slow} what="its slow queries">
-              {(value) => (value === "uncounted" ? <Uncounted endpoint={id} done={slow.again} /> : <Slowest all={value} texts={slowSays.texts} coming={slowLacks && !slowSays.error} item={asked.item} open={open} />)}
+              {({ all: value }) => (value === "uncounted" ? <Uncounted endpoint={id} done={slow.again} /> : <Slowest all={value} texts={slowSays.texts} coming={slowLacks && !slowSays.error} item={asked.item} open={open} />)}
             </Heard>
           </section>
         </div>
         {session && <SessionBeside key={session.pid} session={session} all={all!} text={runSays.texts?.get(runOf(session))} instead={wanted || !reads || asleep ? instead(runSays, runLacks) : <Show show={() => want(id)} />} at={now.at} open={openRun} again={now.again} endpoint={id} />}
         {!session && statement && <SlowBeside statement={statement} text={slowSays.texts?.get(statement.id!)} instead={instead(slowSays, slowLacks)} close={() => open(null)} />}
       </div>
+      <AsOf at={counted && (slow.value!.asOf ?? slow.at / 1000)}>This is what was slow</AsOf>
     </div>
   );
 }

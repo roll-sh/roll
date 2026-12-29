@@ -5,25 +5,21 @@ import { usePageAddress } from "../address";
 import { Bar } from "../sql/bar";
 import { Heard, Say } from "../states";
 import { dateAt } from "../trace";
-import { ADVICE, foundIn, judge, type Advice as One, type Found, type Item, type Judged } from "./advice";
+import { judge, type Advice as One, type Found, type Item, type Judged } from "./advice";
+import { AsOf } from "./as-of";
 import { Asleep } from "./asleep";
 import { BranchMenu } from "./branch-menu";
 import { useDb } from "./data";
 import { useAsked, useCompute } from "./read";
 import { ReadAgain } from "./read-again";
-import { look } from "./run";
 import { calledOf } from "./tables";
 import "./advice.css";
 
 /** What would make it faster, smaller or safer. It only reads: what to do about it opens in SQL, and somebody runs it there. */
 export function Advice() {
   const { branch } = useDb();
-  const { id, asleep, person } = useCompute();
-  const heard = useAsked<Found>("advice", async (endpoint) => {
-    // SQL wakes a compute that fell asleep since. This says so first, and doesn't.
-    await api.activity(endpoint, false);
-    return foundIn(await look(endpoint, ADVICE, person, 12));
-  });
+  const { id, asleep } = useCompute();
+  const heard = useAsked<Found & { asOf?: number }>("advice", (endpoint) => api.advice<Found>(endpoint).then(({ as_of, ...found }) => ({ ...found, asOf: as_of ?? undefined })), { kept: true });
   if (!id) return <Say title="Nothing to look at">{`${branch.name} has no compute.`}</Say>;
   return (
     <div className="pg-place">
@@ -35,13 +31,14 @@ export function Advice() {
           </div>
         )}
       </Bar>
-      {asleep && !heard.value ? (
+      {heard.needsWake && !heard.value ? (
         <Asleep>What would make it faster, smaller or safer can be read once it's awake.</Asleep>
       ) : (
         <Heard of={heard} what="what could be better">
           {(found) => <Judgement key={branch.id} of={found} />}
         </Heard>
       )}
+      <AsOf at={heard.value && (heard.value.asOf ?? heard.at / 1000)}>This is its advice</AsOf>
     </div>
   );
 }
