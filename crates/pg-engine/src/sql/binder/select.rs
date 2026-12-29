@@ -3694,7 +3694,8 @@ impl Binder<'_, '_> {
                 // (As `(new).*`: the columns the text knows.)
                 let row = self.lift(lvl, Expr::Outer(1, i, ty));
                 for (name, expr) in self.star_of(row)? {
-                    out.push(Target { name, expr, table: 0, attnum: 0, domain: None });
+                    let domain = self.declared_domain(&expr);
+                    out.push(Target { name, expr, table: 0, attnum: 0, domain });
                 }
                 return Ok(out);
             }

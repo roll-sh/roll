@@ -50650,7 +50650,7 @@ A function's `record` says nothing of its fields' types: each value must be such
 Open: a composite OUT or INOUT parameter that was never set is still a row of NULLs; `FOR v IN` a query without rows, then `RETURN v`, leaves the row alone here and stores NULLs in 18.6 (cand/a374-8 for both). An oidvector or int2vector in a function's `record` is refused, and so may be a CASE of two ROW(..) of different types.
 On purpose: `SELECT NEW.* INTO v; RETURN v` in a session that ran the trigger before the table's columns changed stores the right values; 18.6 goes by the old columns.
 Open: a field READ of a record that was assigned a NULL row (`r := OLD` in an INSERT, then `RETURN ROW(r.a, r.b)`) is NULL here and 55000 there: a row of NULLs is stored.
-For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domain (`expand_star`). For a record that may have lost one, the types are compared without domains and the values are checked, so ROW(7, ..) is stored in a column of a domain where 18.6 wants 7::the_domain. The cure is in the binder and comes on the keystone.
+`NEW.*` and `v.*` in a query say of which domain each field is (`expand_star`), so ROW(7, ..) for a column of a domain is refused, as 7::the_domain isn't.
 
 **EXECUTE on what stored expressions call** (a369-0f, 2026-12-27). A CHECK, a default, a domain, an index, a partition key and a trigger's WHEN run their
 functions with the rights of whoever writes, and EXECUTE on them is asked for. (Generated columns, policies and casts did.)

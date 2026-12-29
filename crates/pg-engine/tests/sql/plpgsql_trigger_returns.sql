@@ -28,7 +28,7 @@ BEGIN
   LOOP
     RAISE NOTICE '%', body;
     EXECUTE format('CREATE FUNCTION trg_f() RETURNS trigger LANGUAGE plpgsql AS %L', body);
-    FOREACH t IN ARRAY ARRAY['trg_plain', 'trg_lost'] LOOP
+    FOREACH t IN ARRAY ARRAY['trg_plain', 'trg_lost', 'trg_domain'] LOOP
       EXECUTE format('CREATE TRIGGER t BEFORE INSERT ON %s FOR EACH ROW EXECUTE FUNCTION trg_f()', t);
       BEGIN
         o := NULL;

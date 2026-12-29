@@ -2051,16 +2051,7 @@ fn run_trigger(
     }
     ctx.sess
         .set_frame(frame, PlAt::Text(None, "during function exit"));
-    let mut ret_ty = it.ret_ty.take();
-    // `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domain. Where one may be, the
-    // types are compared without the domains, and the values are checked.
-    if let (DataType::Row(want), Some(DataType::Row(got))) = (&row_ty, &mut ret_ty)
-        && got.oid == 0
-        && let (Some(w), Some(g)) = (ctx.catalog().row_field_domains(want), &got.domains)
-        && w.iter().zip(g.iter()).any(|(w, g)| w.is_some() && g.is_none())
-    {
-        Arc::make_mut(got).domains = None;
-    }
+    let ret_ty = it.ret_ty.take();
     match it.ret_val.take() {
         // (A statement's trigger returns nothing, whatever it says.)
         _ if t.level != "ROW" => Ok(None),
