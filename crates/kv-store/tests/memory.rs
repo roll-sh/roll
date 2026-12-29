@@ -55,6 +55,41 @@ fn it_takes_what_it_says() {
     rt().block_on(commits_in_memory_are_counted());
     rt().block_on(many_loads_take_turns());
     rt().block_on(a_disk_that_hangs_keeps_nothing_in_memory());
+    rt().block_on(what_is_cached_counts_for_what_it_takes());
+}
+
+/// Blocks and filters that don't pack are read from object storage in larger parts, of which the cache keeps only them.
+async fn what_is_cached_counts_for_what_it_takes() {
+    const ROWS: u32 = 16_000;
+    let dir = tempfile::tempdir().unwrap();
+    let options = StoreOptions { cache_bytes: 8 << 20, disk_cache: Some((dir.path().join("cache"), 2 << 30)), ..Default::default() };
+    let store = store_in(dir.path(), options, LogConfig::default()).await;
+    store.create("mysql/a", Duration::ZERO).await.unwrap();
+    let db = store.open("mysql/a").await.unwrap();
+    let tx = db.begin(TxOptions::default()).unwrap();
+    for i in 0..ROWS {
+        tx.load(key(i), Some(value(i.into(), 2000).slice(..1000))).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    db.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Twice as much is read as the cache may have.
+    let (before, counted) = (NOW.load(Relaxed), store.stats().cache.memory_bytes);
+    for scan in [false, true] {
+        let tx = db.begin(TxOptions::default()).unwrap();
+        if scan {
+            assert_eq!(all(&tx).await.len(), ROWS as usize);
+        } else {
+            for i in (0..ROWS).step_by(11) {
+                assert_eq!(tx.get(&key(i)).await.unwrap().unwrap().len(), 1000);
+            }
+        }
+        drop(tx);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (takes, says) = (NOW.load(Relaxed) - before, store.stats().cache.memory_bytes - counted);
+        println!("{} fill the cache with {} KB, counted {} KB", if scan { "scans" } else { "reads by key" }, takes >> 10, says >> 10);
+        assert!(says > 6 << 20 && takes * 5 < says * 6, "{takes} bytes taken, {says} counted");
+    }
 }
 
 /// Without the bound that is all of the 40 values of 2 MB.

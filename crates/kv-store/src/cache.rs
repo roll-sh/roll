@@ -445,6 +445,8 @@ impl Disk {
                 self.0.behind.fetch_sub(self.1, Relaxed);
             }
         }
+        // (However small they are, they don't take all of the process's threads for this.)
+        let bytes = bytes.max(CHUNK as usize);
         let before = self.behind.fetch_add(bytes, Relaxed);
         let its = Behind(self.clone(), bytes);
         // (One larger than that goes alone.)
