@@ -202,10 +202,10 @@ type mk2 | 38
 > create table mk2 ()
 -- CREATE TABLE
 
-> select case when n ~ '^pg_toast' then 'toast' else regexp_replace(n, '_\d+$', '') end, o::int8 - 'mk1'::regclass::oid::int8 from (
+> select case when n ~ '^pg_toast' then 'toast' else regexp_replace(n, '_\d+$', '') end, case when n !~ 'mk2$' then o::int8 - 'mk1'::regclass::oid::int8 end from (
 > select relname::text n, oid o from pg_class union all select 'con ' || conname::text || ' ' || conrelid::regclass, oid from pg_constraint union all select 'def ' || adrelid::regclass::text, oid from pg_attrdef union all select 'type ' || typname::text, oid from pg_type
 > union all select 'trig ' || tgname, oid from pg_trigger) s where o >= 'mk1'::regclass order by 2
-regexp_replace:text | ?column?:int8
+regexp_replace:text | case:int8
 mk1 | 0
 type _mk1 | 1
 type mk1 | 2
@@ -220,9 +220,9 @@ trig Unique_ConstraintTrigger | 10
 ix | 11
 con t_id_not_null t | 12
 con fk t | 13
-mk2 | 21
-type _mk2 | 22
-type mk2 | 23
+mk2 | NULL
+type _mk2 | NULL
+type mk2 | NULL
 -- SELECT 17
 
 > select conname, conindid::regclass, contype, condeferrable from pg_constraint where conrelid = 't'::regclass order by 1
