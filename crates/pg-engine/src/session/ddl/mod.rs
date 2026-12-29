@@ -1633,11 +1633,17 @@ impl<'c, 'a> Ddl<'c, 'a> {
         self.ctx.notice(e);
     }
 
+    /// Whether the statement was given no values, and so has no parameters: `CREATE VIEW v AS SELECT $1`.
+    fn no_params(&self) -> bool {
+        self.params.is_empty() && self.ctx.params.is_empty()
+    }
+
     /// A binder over the catalog being edited.
     fn binder(&self) -> Binder<'c, 'a> {
         let mut b = Binder::new(self.ctx, self.params.clone());
         b.cat = Arc::new(self.cat.clone());
         b.param_domains = self.param_domains.clone();
+        b.no_params = self.no_params();
         b.path = Some((*self.path).clone());
         b
     }
