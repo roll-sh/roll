@@ -57,6 +57,8 @@ pub struct Store {
     pub work: Work,
     /// Commits that aren't in tables yet, of all databases.
     pub unflushed: Arc<Budget>,
+    /// Who needs somebody's written out.
+    pub short: Mutex<crate::unflushed::Short>,
     reaping: AtomicBool,
     started: Instant,
     spill_files: AtomicU64,
@@ -91,6 +93,7 @@ impl Store {
             all_merges: Semaphore::new(options.merges.max(1) * MERGES_A_TURN),
             work: Work::new(&options),
             unflushed: crate::unflushed::budget(&options),
+            short: Mutex::default(),
             options,
             dbs: Mutex::default(),
             reaping: AtomicBool::new(false),
@@ -202,13 +205,19 @@ impl Store {
         }
     }
 
-    /// Write out the database that holds most, of those that aren't at it already: of all, or of one owner's.
-    pub fn flush_largest(&self, owner: Option<&str>) {
-        let idle = self.open_dbs().into_iter().filter(|d| {
-            !d.flush_running.load(Acquire) && !d.is_gone.load(Acquire) && d.unflushed() > 0 && owner.is_none_or(|o| *d.whose().owner == *o)
-        });
-        if let Some(db) = idle.max_by_key(|d| d.unflushed()) {
-            db.flush_in_background();
+    /// Write out those that hold most, of the databases that aren't at it already: one of each of these owners, and as many as
+    /// have `bytes` together.
+    pub fn flush_largest(&self, owners: &HashSet<Arc<str>>, bytes: usize) {
+        let mut idle: Vec<_> = self.open_dbs().into_iter().map(|d| (d.unflushed(), d)).filter(|(n, d)| *n > 0 && !d.flush_running.load(Acquire) && !d.is_gone.load(Acquire)).collect();
+        idle.sort_unstable_by_key(|(n, _)| std::cmp::Reverse(*n));
+        let (mut served, mut had) = (HashSet::new(), 0);
+        for (n, d) in idle {
+            let owner = d.whose().owner;
+            if had < bytes || owners.contains(&owner) && !served.contains(&owner) {
+                had += n;
+                served.insert(owner);
+                d.flush_in_background();
+            }
         }
     }
 

@@ -15,6 +15,7 @@
 use crate::db::DbInner;
 use crate::*;
 use budget::{Budget, Hold, Share, Who};
+use hashbrown::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -70,22 +71,22 @@ impl DbInner {
     /// A transaction that nobody waits for is about to lock or change something. It goes on when there is room enough, or for
     /// a small commit and this database has nothing itself that could be written out; or after a while: its commit is told.
     pub async fn room_to_begin(self: &Arc<Self>) -> Result<()> {
-        let all = &self.store.unflushed;
-        let fits = |who: &Who| {
-            let left = all.left(who);
-            (left >= all.share().database / 4 || left >= next_to_nothing(all.share()) && self.unflushed() == 0) && self.log_has_room()
+        let (all, who) = (&self.store.unflushed, self.whose());
+        let fits = || {
+            let left = all.left(&who);
+            left >= all.share().database / 4 || left >= next_to_nothing(all.share()) && self.unflushed() == 0
         };
-        let who = self.whose();
-        if fits(&who) {
+        if fits() && self.log_has_room() {
             return Ok(());
         }
         let waits = async {
             for n in 0.. {
-                if n % 10 == 0 {
+                // (If only the log is behind, a flush would be more for storage to take.)
+                if n % 10 == 0 && !fits() {
                     self.make_room(&who);
                 }
                 tokio::time::sleep(LOOKS / 10).await;
-                if fits(&who) {
+                if fits() && self.log_has_room() {
                     break;
                 }
             }
@@ -101,18 +102,64 @@ impl DbInner {
         if self.unflushed() > 0 {
             self.flush_in_background();
         }
-        self.store.flush_largest(Some(&who.owner));
-        self.others_flush();
+        self.store.write_out(Some(&who.owner));
     }
 
     /// Another database is written out when the node has much in memory, or this one's owner has.
-    pub fn others_flush(&self) {
+    pub fn others_flush(self: &Arc<Self>) {
         let (all, who) = (&self.store.unflushed, self.whose());
-        if all.held() > self.store.options.memtables_bytes {
-            self.store.flush_largest(None);
+        let worth = all.share().database / 4;
+        let owner = (all.left(&who) < worth).then_some(&who.owner);
+        if owner.is_some() || all.held() > self.store.options.memtables_bytes {
+            // (One that has much itself needn't be looked for.)
+            if self.unflushed() >= worth {
+                self.flush_in_background();
+            }
+            self.store.write_out(owner);
         }
-        if all.left(&who) < all.share().database / 4 {
-            self.store.flush_largest(Some(&who.owner));
+    }
+}
+
+/// Owners who need another of their databases written out.
+#[derive(Default)]
+pub struct Short {
+    owners: HashSet<Arc<str>>,
+    looked: Option<Instant>,
+    /// Somebody asked since then, and will be served.
+    due: bool,
+}
+
+impl Store {
+    /// Somebody else's memory is to be written out: of `owner`, and of anybody when the node has much. Many may wait and ask
+    /// for it: the databases are looked through once in a while for all of them.
+    fn write_out(self: &Arc<Self>, owner: Option<&Arc<str>>) {
+        {
+            let mut s = self.short.lock();
+            s.owners.extend(owner.cloned());
+            let wait = s.looked.map_or(Duration::ZERO, |t| LOOKS.saturating_sub(t.elapsed()));
+            if !wait.is_zero() {
+                // Whoever asked may not come again: a commit asks once.
+                if !std::mem::replace(&mut s.due, true) {
+                    let store = Arc::downgrade(self);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(wait).await;
+                        if let Some(store) = store.upgrade() {
+                            store.look();
+                        }
+                    });
+                }
+                return;
+            }
         }
+        self.look();
+    }
+
+    fn look(&self) {
+        let owners = {
+            let mut s = self.short.lock();
+            (s.due, s.looked) = (false, Some(Instant::now()));
+            std::mem::take(&mut s.owners)
+        };
+        self.flush_largest(&owners, self.unflushed.held().saturating_sub(self.options.memtables_bytes));
     }
 }

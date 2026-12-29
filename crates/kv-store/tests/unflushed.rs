@@ -135,6 +135,13 @@ async fn an_owner_whose_tables_storage_doesnt_take_holds_up_only_themselves() {
         assert_eq!(began.elapsed(), SECOND);
     }
     drop(tx);
+    // Whoever has a lock doesn't wait before the next one, though the first was one that isn't waited for.
+    let tx = begin(&stuck[0]);
+    let began = Instant::now();
+    assert!(matches!(tx.get_locked(&index(), &key(1100), LockMode::Exclusive, OnLocked::SkipLocked).await, Ok(Some(_))));
+    tx.get_locked(&index(), &key(1101), LockMode::Exclusive, OnLocked::Wait).await.unwrap();
+    assert!(began.elapsed() < SECOND, "{:?}", began.elapsed());
+    drop(tx);
     let began = Instant::now();
     for n in 0..30 {
         commit(&well, 200 + n, 700 * KB).await.unwrap();
@@ -147,6 +154,23 @@ async fn an_owner_whose_tables_storage_doesnt_take_holds_up_only_themselves() {
         commit(db, 100 + f.0, 300 * KB).await.unwrap();
         assert_eq!(begin(db).get(&key(1100 + f.0)).await.unwrap().unwrap().len(), 300 * KB);
     }
+}
+
+/// The last commits for a while leave no more than half of the node's part, though they come at the same moment.
+#[tokio::test(start_paused = true)]
+async fn the_last_commits_are_written_out_too() {
+    let bucket = Bucket::new(1, Faults::default());
+    let (_, store) = node(&bucket, options()).await;
+    let mut all = Vec::new();
+    for n in 0..8 {
+        all.push(open(&store, &format!("mysql/{n}"), &format!("owner {n}")).await);
+    }
+    // (Each is less than a memtable: none is written out for itself.)
+    let said = futures::future::join_all(all.iter().map(|db| commit(db, 100, 900 * KB))).await;
+    assert!(said.iter().all(Result::is_ok), "{said:?}");
+    sleep(SECOND * 2).await;
+    let left = store.stats().unflushed_bytes;
+    assert!(left <= 4 * MB, "{} KB", left / KB);
 }
 
 /// Three owners hang, more than which nobody can fill: small commits of others go on without a wait.

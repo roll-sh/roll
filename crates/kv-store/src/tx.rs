@@ -334,6 +334,8 @@ impl TxInner {
     async fn told(&self, v: Verdict) -> Result<Got> {
         match v {
             Verdict::Granted { new } => {
+                // (Also one that didn't wait for it, as SKIP LOCKED: from here on somebody may wait for this one.)
+                self.writes_began.store(true, Relaxed);
                 self.saw.fetch_max(self.db.committed(), AcqRel);
                 Ok(Got::Lock { new })
             }
