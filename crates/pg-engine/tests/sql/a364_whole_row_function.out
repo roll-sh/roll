@@ -1,0 +1,72 @@
+> CREATE TABLE wf(a int, b int)
+-- CREATE TABLE
+
+> CREATE FUNCTION wfn(wf) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1.a < 9'
+-- CREATE FUNCTION
+
+> ALTER TABLE wf ADD CHECK (wfn(wf))
+-- ALTER TABLE
+
+> INSERT INTO wf VALUES (1, 1)
+-- INSERT 0 1
+
+> ALTER TABLE wf ALTER a TYPE bigint USING 9
+-- ALTER TABLE
+
+> SELECT * FROM wf
+a:int8 | b:int4
+9 | 1
+-- SELECT 1
+
+> INSERT INTO wf VALUES (9, 1)
+ERROR 23514: new row for relation "wf" violates check constraint "wf_check"
+DETAIL: Failing row contains (9, 1).
+OBJECTS: schema=public table=wf constraint=wf_check
+
+> INSERT INTO wf VALUES (3, 1)
+-- INSERT 0 1
+
+> SELECT pg_get_constraintdef(oid), conkey FROM pg_constraint WHERE conrelid = 'wf'::regclass
+pg_get_constraintdef:text | conkey:int2[]
+CHECK (wfn(wf.*)) | {0}
+-- SELECT 1
+
+> CREATE INDEX wfi ON wf (wfn(wf), b) WHERE wf IS NOT NULL
+-- CREATE INDEX
+
+> ALTER TABLE wf ALTER a TYPE numeric, ALTER b TYPE bigint USING b + 1
+-- ALTER TABLE
+
+> SELECT pg_get_indexdef('wfi'::regclass)
+pg_get_indexdef:text
+CREATE INDEX wfi ON public.wf USING btree (wfn(wf.*), b) WHERE (wf.* IS NOT NULL)
+-- SELECT 1
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT a, b FROM wf WHERE wfn(wf) AND wf IS NOT NULL ORDER BY a
+a:numeric | b:int8
+3 | 2
+-- SELECT 1
+
+> RESET enable_seqscan
+-- RESET
+
+> ALTER TABLE wf DROP CONSTRAINT wf_check, ADD CONSTRAINT both_of CHECK (a < 20 AND wfn(wf) IS NOT NULL)
+-- ALTER TABLE
+
+> SELECT pg_get_constraintdef(oid), conkey FROM pg_constraint WHERE conrelid = 'wf'::regclass
+pg_get_constraintdef:text | conkey:int2[]
+CHECK (((a < (20)::numeric) AND (wfn(wf.*) IS NOT NULL))) | {1,0}
+-- SELECT 1
+
+> INSERT INTO wf VALUES (20, 1)
+ERROR 23514: new row for relation "wf" violates check constraint "both_of"
+DETAIL: Failing row contains (20, 1).
+OBJECTS: schema=public table=wf constraint=both_of
+
+> DROP TABLE wf CASCADE
+NOTICE 00000: drop cascades to function wfn(wf)
+-- DROP TABLE
+
