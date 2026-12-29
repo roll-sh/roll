@@ -651,7 +651,7 @@ mod tests {
         first.runs().unwrap().waits(|| ());
         let mut others = vec![];
         for _ in 0..PLACES {
-            others.push(database.places.one(&"a".into()).await);
+            others.push(database.places.one(&Who::new("a", "a")).await);
         }
         database.waiting.are(WAITING);
         let order = Arc::new(Mutex::new(vec![]));
