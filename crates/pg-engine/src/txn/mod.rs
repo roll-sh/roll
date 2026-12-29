@@ -321,8 +321,8 @@ pub struct Database {
     /// SP-GiST quad_point_ops indexes' root leaf pages as PostgreSQL has them, by index and
     /// its filenode (`exec::dml::SpgistRoot`): what rollback doesn't undo.
     pub spgist_roots: Mutex<HashMap<(u32, u32), crate::exec::dml::SpgistRoot>>,
-    /// Catalog views leaving out partitions pending detach (`Catalog::detach_view`) made for
-    /// the current catalog: (its version, what they leave out, routing_full, the view).
+    /// Catalog views leaving out partitions pending detach (`Catalog::detach_view`), the last few made
+    /// while one is: (the catalog's version, what they leave out, routing_full, the view).
     detach_views: Mutex<Vec<DetachViewEntry>>,
     /// The catalog of the last commit appended to the WAL and not published yet, with its
     /// commit timestamp (`Store::commit_grouped`): what the next DDL commit checks against
@@ -630,12 +630,19 @@ impl Database {
 
     /// Catalog `c` of the commit at `ts` published, unless a later commit's is already.
     fn publish_catalog(&self, ts: u64, c: Arc<Catalog>) {
-        {
+        let detached = {
             let mut w = self.catalog.write();
-            if self.published_ts.load(Ordering::Acquire) <= ts {
+            let next = self.published_ts.load(Ordering::Acquire) <= ts;
+            let detached = next && w.has_detach_pending() && !c.has_detach_pending();
+            if next {
                 self.published_ts.store(ts, Ordering::Release);
                 *w = c;
             }
+            detached
+        };
+        // (Each view keeps a whole catalog.)
+        if detached {
+            self.detach_views.lock().clear();
         }
         let mut p = self.pending.lock();
         if p.as_ref().is_some_and(|(t, _)| *t <= ts) {
