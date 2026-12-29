@@ -1,0 +1,393 @@
+> CREATE TYPE a365po_pt AS (x int, y int)
+-- CREATE TYPE
+
+> CREATE TYPE a365po_nt AS (p a365po_pt, q a365po_pt, z int)
+-- CREATE TYPE
+
+> CREATE TYPE a365po_dt AS (n a365po_nt, w int)
+-- CREATE TYPE
+
+> CREATE SEQUENCE a365po_sq
+-- CREATE SEQUENCE
+
+> CREATE TABLE a365po_log(n serial, v text)
+-- CREATE TABLE
+
+> CREATE FUNCTION a365po_f(t text) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN INSERT INTO a365po_log(v) VALUES (t); RETURN nextval('a365po_sq'); END $$
+-- CREATE FUNCTION
+
+> CREATE VIEW a365po_ran AS SELECT string_agg(v, ',' ORDER BY n) FROM a365po_log
+-- CREATE VIEW
+
+> CREATE TABLE a365po_t (id int, n a365po_nt, a int[], ap a365po_pt[], d a365po_dt, j jsonb)
+-- CREATE TABLE
+
+> INSERT INTO a365po_t (id, n.p.x, n.p.y) VALUES (1, a365po_f('x'), a365po_f('y'))
+-- INSERT 0 1
+
+> SELECT * FROM a365po_t
+id:int4 | n:user | a:int4[] | ap:user | d:user | j:jsonb
+1 | ("(1,2)",,) | NULL | NULL | NULL | NULL
+-- SELECT 1
+
+> SELECT * FROM a365po_ran
+string_agg:text
+x,y
+-- SELECT 1
+
+> TRUNCATE a365po_t, a365po_log
+-- TRUNCATE TABLE
+
+> ALTER SEQUENCE a365po_sq RESTART
+-- ALTER SEQUENCE
+
+> INSERT INTO a365po_t (id, d.n.p.x, d.n.p.y, d.n.q.x, d.w) VALUES (1, a365po_f('x'), a365po_f('y'), a365po_f('qx'), a365po_f('w'))
+-- INSERT 0 1
+
+> SELECT * FROM a365po_t
+id:int4 | n:user | a:int4[] | ap:user | d:user | j:jsonb
+1 | NULL | NULL | NULL | ("(""(1,2)"",""(3,)"",)",4) | NULL
+-- SELECT 1
+
+> SELECT * FROM a365po_ran
+string_agg:text
+x,y,qx,w
+-- SELECT 1
+
+> TRUNCATE a365po_t, a365po_log
+-- TRUNCATE TABLE
+
+> ALTER SEQUENCE a365po_sq RESTART
+-- ALTER SEQUENCE
+
+> INSERT INTO a365po_t (id, n.p.x, n.q.y, n.z) VALUES (1, a365po_f('x'), a365po_f('qy'), a365po_f('z'))
+-- INSERT 0 1
+
+> SELECT * FROM a365po_t
+id:int4 | n:user | a:int4[] | ap:user | d:user | j:jsonb
+1 | ("(1,)","(,2)",3) | NULL | NULL | NULL | NULL
+-- SELECT 1
+
+> SELECT * FROM a365po_ran
+string_agg:text
+x,qy,z
+-- SELECT 1
+
+> TRUNCATE a365po_t, a365po_log
+-- TRUNCATE TABLE
+
+> ALTER SEQUENCE a365po_sq RESTART
+-- ALTER SEQUENCE
+
+> INSERT INTO a365po_t (id, ap[1].x, ap[1].y) VALUES (1, a365po_f('x'), a365po_f('y'))
+-- INSERT 0 1
+
+> SELECT * FROM a365po_t
+id:int4 | n:user | a:int4[] | ap:user | d:user | j:jsonb
+1 | NULL | NULL | {"(1,2)"} | NULL | NULL
+-- SELECT 1
+
+> SELECT * FROM a365po_ran
+string_agg:text
+x,y
+-- SELECT 1
+
+> TRUNCATE a365po_t, a365po_log
+-- TRUNCATE TABLE
+
+> ALTER SEQUENCE a365po_sq RESTART
+-- ALTER SEQUENCE
+
+> INSERT INTO a365po_t (id, a[1], a[2], a[3]) VALUES (1, a365po_f('1'), a365po_f('2'), a365po_f('3'))
+-- INSERT 0 1
+
+> SELECT * FROM a365po_t
+id:int4 | n:user | a:int4[] | ap:user | d:user | j:jsonb
+1 | NULL | {1,2,3} | NULL | NULL | NULL
+-- SELECT 1
+
+> SELECT * FROM a365po_ran
+string_agg:text
+1,2,3
+-- SELECT 1
+
+> TRUNCATE a365po_t, a365po_log
+-- TRUNCATE TABLE
+
+> ALTER SEQUENCE a365po_sq RESTART
+-- ALTER SEQUENCE
+
+> INSERT INTO a365po_t (id, n, d, ap) VALUES (1, ROW(ROW(10,11),ROW(12,13),14), ROW(ROW(ROW(1,2),ROW(3,4),5),6), ARRAY[ROW(7,8)::a365po_pt])
+-- INSERT 0 1
+
+> UPDATE a365po_t SET n.p.x = a365po_f('x'), n.p.y = a365po_f('y')
+-- UPDATE 1
+
+> SELECT n FROM a365po_t
+n:user
+("(1,2)","(12,13)",14)
+-- SELECT 1
+
+> SELECT * FROM a365po_ran
+string_agg:text
+x,y
+-- SELECT 1
+
+> TRUNCATE a365po_log
+-- TRUNCATE TABLE
+
+> UPDATE a365po_t SET d.n.p.x = a365po_f('x'), d.n.p.y = a365po_f('y'), d.n.z = a365po_f('z')
+-- UPDATE 1
+
+> SELECT d FROM a365po_t
+d:user
+("(""(3,4)"",""(3,4)"",5)",6)
+-- SELECT 1
+
+> SELECT * FROM a365po_ran
+string_agg:text
+x,y,z
+-- SELECT 1
+
+> TRUNCATE a365po_log
+-- TRUNCATE TABLE
+
+> UPDATE a365po_t SET ap[1].x = a365po_f('x'), ap[1].y = a365po_f('y')
+-- UPDATE 1
+
+> SELECT ap FROM a365po_t
+ap:user
+{"(6,7)"}
+-- SELECT 1
+
+> SELECT * FROM a365po_ran
+string_agg:text
+x,y
+-- SELECT 1
+
+> TRUNCATE a365po_log
+-- TRUNCATE TABLE
+
+> ALTER SEQUENCE a365po_sq RESTART
+-- ALTER SEQUENCE
+
+> UPDATE a365po_t SET a[a365po_f('t')] = 5, ap[a365po_f('s')].x = 1
+-- UPDATE 1
+
+> SELECT ap, a FROM a365po_t
+ap:user | a:int4[]
+{"(6,7)","(1,)"} | {5}
+-- SELECT 1
+
+> SELECT * FROM a365po_ran
+string_agg:text
+t,s
+-- SELECT 1
+
+> TRUNCATE a365po_t, a365po_log
+-- TRUNCATE TABLE
+
+> ALTER SEQUENCE a365po_sq RESTART
+-- ALTER SEQUENCE
+
+> INSERT INTO a365po_t (id, n.p.x, n.p.y) VALUES (1, a365po_f('a'), a365po_f('b')), (2, a365po_f('c'), a365po_f('d'))
+-- INSERT 0 2
+
+> SELECT id, n FROM a365po_t ORDER BY id
+id:int4 | n:user
+1 | ("(1,2)",,)
+2 | ("(3,4)",,)
+-- SELECT 2
+
+> SELECT * FROM a365po_ran
+string_agg:text
+a,b,c,d
+-- SELECT 1
+
+> TRUNCATE a365po_t, a365po_log
+-- TRUNCATE TABLE
+
+> ALTER SEQUENCE a365po_sq RESTART
+-- ALTER SEQUENCE
+
+> INSERT INTO a365po_t (id, n.p.x, n.p.y) SELECT g, a365po_f('a'), a365po_f('b') FROM generate_series(1,2) g
+-- INSERT 0 2
+
+> SELECT id, n FROM a365po_t ORDER BY id
+id:int4 | n:user
+1 | ("(1,2)",,)
+2 | ("(3,4)",,)
+-- SELECT 2
+
+> SELECT * FROM a365po_ran
+string_agg:text
+a,b,a,b
+-- SELECT 1
+
+> TRUNCATE a365po_log
+-- TRUNCATE TABLE
+
+> ALTER SEQUENCE a365po_sq RESTART
+-- ALTER SEQUENCE
+
+> CREATE UNIQUE INDEX ON a365po_t (id)
+-- CREATE INDEX
+
+> INSERT INTO a365po_t VALUES (1) ON CONFLICT (id) DO UPDATE SET n.p.x = a365po_f('x'), n.p.y = a365po_f('y')
+-- INSERT 0 1
+
+> SELECT id, n FROM a365po_t ORDER BY id
+id:int4 | n:user
+1 | ("(1,2)",,)
+2 | ("(3,4)",,)
+-- SELECT 2
+
+> SELECT * FROM a365po_ran
+string_agg:text
+x,y
+-- SELECT 1
+
+> TRUNCATE a365po_log
+-- TRUNCATE TABLE
+
+> ALTER SEQUENCE a365po_sq RESTART
+-- ALTER SEQUENCE
+
+> MERGE INTO a365po_t USING (VALUES (1),(9)) s(i) ON a365po_t.id = s.i WHEN MATCHED THEN UPDATE SET n.p.x = a365po_f('ux'), n.p.y = a365po_f('uy') WHEN NOT MATCHED THEN INSERT (id, n.p.x, n.p.y) VALUES (s.i, a365po_f('ix'), a365po_f('iy'))
+-- MERGE 2
+
+> SELECT id, n FROM a365po_t ORDER BY id
+id:int4 | n:user
+1 | ("(1,2)",,)
+2 | ("(3,4)",,)
+9 | ("(3,4)",,)
+-- SELECT 3
+
+> SELECT * FROM a365po_ran
+string_agg:text
+ux,uy,ix,iy
+-- SELECT 1
+
+> TRUNCATE a365po_log
+-- TRUNCATE TABLE
+
+> ALTER SEQUENCE a365po_sq RESTART
+-- ALTER SEQUENCE
+
+> INSERT INTO a365po_t (id, n.p.x, n.p.y) VALUES (20, 1, (SELECT a365po_f('sub')))
+-- INSERT 0 1
+
+> SELECT id, n FROM a365po_t WHERE id = 20
+id:int4 | n:user
+20 | ("(1,1)",,)
+-- SELECT 1
+
+> SELECT * FROM a365po_ran
+string_agg:text
+sub
+-- SELECT 1
+
+> TRUNCATE a365po_log
+-- TRUNCATE TABLE
+
+> ALTER SEQUENCE a365po_sq RESTART
+-- ALTER SEQUENCE
+
+> UPDATE a365po_t SET j['a'] = to_jsonb(a365po_f('ja')), j['b'] = to_jsonb(a365po_f('jb')), j['c']['d'] = to_jsonb(a365po_f('jd')) WHERE id = 20
+-- UPDATE 1
+
+> SELECT j FROM a365po_t WHERE id = 20
+j:jsonb
+{"a": 1, "b": 2, "c": {"d": 3}}
+-- SELECT 1
+
+> SELECT * FROM a365po_ran
+string_agg:text
+ja,jb,jd
+-- SELECT 1
+
+> CREATE TABLE a365po_u (id int, n a365po_nt)
+-- CREATE TABLE
+
+> CREATE TABLE a365po_v (id int)
+-- CREATE TABLE
+
+> CREATE RULE r AS ON INSERT TO a365po_v DO ALSO INSERT INTO a365po_u (id, n.p.x, n.p.y) VALUES (new.id, a365po_f('rx'), a365po_f('ry'))
+-- CREATE RULE
+
+> INSERT INTO a365po_v VALUES (1)
+-- INSERT 0 1
+
+> SELECT * FROM a365po_u
+id:int4 | n:user
+1 | ("(4,5)",,)
+-- SELECT 1
+
+> SELECT * FROM a365po_ran
+string_agg:text
+ja,jb,jd,rx,ry
+-- SELECT 1
+
+> TRUNCATE a365po_log
+-- TRUNCATE TABLE
+
+> SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'r' AND ev_class = 'a365po_v'::regclass
+pg_get_ruledef:text
+CREATE RULE r AS
+    ON INSERT TO public.a365po_v DO  INSERT INTO a365po_u (id, n.p.x, n.p.y)
+  VALUES (new.id, a365po_f('rx'::text), a365po_f('ry'::text));
+-- SELECT 1
+
+> EXPLAIN (VERBOSE, COSTS OFF) UPDATE a365po_u SET n.p.x = 1, n.p.y = id, n.z = 3
+QUERY PLAN:text
+Update on public.a365po_u
+  ->  Seq Scan on public.a365po_u
+        Output: ROW(1, id, 3), ctid
+-- EXPLAIN
+
+> UPDATE a365po_u SET n = NULL
+-- UPDATE 1
+
+> UPDATE a365po_u SET n.p.y = 5
+-- UPDATE 1
+
+> SELECT n, n IS NULL, (n).p IS NULL FROM a365po_u
+n:user | ?column?:bool | ?column?:bool
+("(,5)",,) | f | f
+-- SELECT 1
+
+> CREATE TABLE a365po_w (a int[], j jsonb)
+-- CREATE TABLE
+
+> INSERT INTO a365po_w VALUES (NULL, NULL)
+-- INSERT 0 1
+
+> UPDATE a365po_w SET a[NULL::int] = a365po_f('never')
+ERROR 22004: array subscript in assignment must not be null
+
+> UPDATE a365po_w SET j[NULL::text] = to_jsonb(a365po_f('never'))
+ERROR 22004: jsonb subscript in assignment must not be null
+
+> SELECT * FROM a365po_ran
+string_agg:text
+NULL
+-- SELECT 1
+
+> DROP TABLE a365po_w, a365po_v, a365po_u, a365po_t
+-- DROP TABLE
+
+> DROP VIEW a365po_ran
+-- DROP VIEW
+
+> DROP FUNCTION a365po_f
+-- DROP FUNCTION
+
+> DROP TABLE a365po_log
+-- DROP TABLE
+
+> DROP SEQUENCE a365po_sq
+-- DROP SEQUENCE
+
+> DROP TYPE a365po_dt, a365po_nt, a365po_pt
+-- DROP TYPE
+

@@ -1967,9 +1967,18 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
             value,
             ty,
         } => {
+            // (The value as it is so far, once; the subscripts; then what is assigned, which for a part of a
+            // part has the part's old value as its CaseTestExpr: ExecInitExprRec's FieldStore and SubscriptingRef.)
             let cur = eval(base, row, ctx)?;
-            let v = eval(value, row, ctx)?;
+            let assigned = |old: &dyn Fn() -> Value| match reads_old(value) {
+                true => ctx.with_case_value(old(), || eval(value, row, ctx)),
+                false => eval(value, row, ctx),
+            };
             if let Some(i) = field {
+                let v = assigned(&|| match &cur {
+                    Value::Record(f) => f.get(*i).cloned().unwrap_or(Value::Null),
+                    _ => Value::Null,
+                })?;
                 let mut fields = match cur {
                     Value::Record(f) => (*f).clone(),
                     _ => vec![
@@ -1985,7 +1994,8 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
                 return Ok(Value::Record(Arc::new(fields)));
             }
             if matches!(ty, DataType::Jsonb) {
-                return jsonb_assign(cur, subs, v, row, ctx);
+                let (path, expect_array) = jsonb_path(subs, row, ctx)?;
+                return jsonb_assign(cur, &path, expect_array, assigned(&|| Value::Null)?);
             }
             let mut bounds = Vec::with_capacity(subs.len());
             for (lo, hi, slice) in subs {
@@ -2005,6 +2015,10 @@ fn eval_here(e: &Expr, row: &[Value], ctx: &ExecCtx) -> Result<Value> {
                 };
                 bounds.push((int(lo)?, int(hi)?, *slice));
             }
+            let v = assigned(&|| match &cur {
+                Value::Array(a) => a.get(&bounds.iter().map(|b| b.0.unwrap_or(1)).collect::<Vec<_>>()),
+                _ => Value::Null,
+            })?;
             if matches!(ty, DataType::Name) {
                 return name_assign(cur, &bounds, v);
             }
@@ -2169,14 +2183,17 @@ pub fn build_array(elem: DataType, vals: Vec<Value>, nested: bool) -> Result<Val
     })))
 }
 
-/// `j[...] = v` on jsonb (jsonb_subscript_assign).
-fn jsonb_assign(
-    cur: Value,
-    subs: &[(Option<Expr>, Option<Expr>, bool)],
-    v: Value,
-    row: &[Value],
-    ctx: &ExecCtx,
-) -> Result<Value> {
+/// Whether what an assignment assigns is one into a part of the part, whose old value it takes (`Expr::CaseTest`).
+fn reads_old(v: &Expr) -> bool {
+    match v {
+        Expr::Assign { base, .. } => matches!(**base, Expr::CaseTest(_)),
+        Expr::Call(_, args, _) => matches!(args.first(), Some(Expr::CaseTest(_))),
+        _ => false,
+    }
+}
+
+/// The subscripts of an assignment into a jsonb value, and whether the first one is an array's.
+fn jsonb_path(subs: &[(Option<Expr>, Option<Expr>, bool)], row: &[Value], ctx: &ExecCtx) -> Result<(Vec<String>, bool)> {
     let mut path = Vec::with_capacity(subs.len());
     let mut expect_array = false;
     for (i, (s, _, _)) in subs.iter().enumerate() {
@@ -2196,6 +2213,11 @@ fn jsonb_assign(
             other => other.as_i64().map(|n| n.to_string()).unwrap_or_default(),
         });
     }
+    Ok((path, expect_array))
+}
+
+/// `j[...] = v` on jsonb (jsonb_subscript_assign).
+fn jsonb_assign(cur: Value, path: &[String], expect_array: bool, v: Value) -> Result<Value> {
     let value = match v {
         Value::Jsonb(j) => (*j).clone(),
         _ => crate::types::json::Jsonb::Null,
@@ -2204,7 +2226,7 @@ fn jsonb_assign(
         Value::Jsonb(j) => Some(&**j),
         _ => None,
     };
-    let out = crate::types::json::set_element(root, &path, value, expect_array)?;
+    let out = crate::types::json::set_element(root, path, value, expect_array)?;
     Ok(Value::Jsonb(Arc::new(out)))
 }
 

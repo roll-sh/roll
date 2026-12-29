@@ -2402,7 +2402,6 @@ impl Binder<'_, '_> {
                     .and_then(|(rel, attnums)| Some((rel, *attnums.get(i)?)));
                 self.note_rowtype_col(col);
             }
-            let inner_base = Expr::Field(Box::new(base.clone()), i, fields[i].1.clone());
             let value = if path.len() == 1 {
                 let fty = fields[i].1.clone();
                 let field = f.sval.clone();
@@ -2431,7 +2430,9 @@ impl Binder<'_, '_> {
                     None => v,
                 }
             } else {
-                self.assign_path(inner_base, &path[1..], value, &f.sval, loc)?
+                // (What the field has now is the CaseTestExpr there: `base` is computed once, with all that was
+                // written into it so far.)
+                self.assign_path(Expr::CaseTest(fields[i].1.clone()), &path[1..], value, &f.sval, loc)?
             };
             return Ok(Expr::Assign {
                 base: Box::new(base),
@@ -2564,8 +2565,7 @@ impl Binder<'_, '_> {
                 )
             })?
         } else {
-            let inner_base = Expr::Subscript(Box::new(base.clone()), subs.clone(), target);
-            self.assign_path(inner_base, rest, value, column, loc)?
+            self.assign_path(Expr::CaseTest(target), rest, value, column, loc)?
         };
         Ok(Expr::Assign {
             base: Box::new(base),

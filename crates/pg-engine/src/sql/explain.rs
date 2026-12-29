@@ -11657,7 +11657,7 @@ impl Builder<'_, '_> {
                     ..
                 } if subs.is_empty() => {
                     let mut v = match &**base {
-                        Expr::Col(..) => Vec::new(),
+                        Expr::Col(..) | Expr::CaseTest(_) => Vec::new(),
                         b => values(b)?,
                     };
                     v.push(value);
@@ -11668,9 +11668,9 @@ impl Builder<'_, '_> {
             }
         }
         match values(e) {
-            Some(v) if v.len() == 1 => self.show(v[0], names, Cx::Output),
+            Some(v) if v.len() == 1 => self.set_value(v[0], names),
             Some(v) => {
-                let parts: Vec<String> = v.iter().map(|x| self.show(x, names, Cx::Output)).collect();
+                let parts: Vec<String> = v.iter().map(|x| self.set_value(x, names)).collect();
                 format!("ROW({})", parts.join(", "))
             }
             None => self.show(e, names, Cx::Output),
