@@ -50734,6 +50734,10 @@ NULLIF and the JSON functions in FROM have a text to be stored as (`deparse::fun
 Goldens `a367_76_unread_bodies`, `a367_76_call_names`, `a367_76_in_from`.
 Open: `FROM treat(x AS int)` names its column `?column?` (18.6: int4); stored definitions say so, the name can't change without them. `FROM CAST(f(1) AS int)` over a set-returning f is refused. A rule's `FROM f(new.a)` prints without LATERAL.
 
+### A default is looked at by who uses it (agent 367, cand/a367-79, 2026-12-29)
+
+COPY, INSERT and UPDATE bound every column's default first, and one that can't be bound failed them all: `COPY d (c, e)` of a dump's restore, whose empty search_path the function in c's default can't do with, left the table without its rows. It is kept as an expression that raises (`TableRules::late`), and fails the statement that uses it as it is planned (`TableRules::needs`), as in 18.6. Golden `a367_79_used_defaults`.
+
 ### Definitions made by one build and used by the next (agent 367, cand/a367-77, 2026-12-29)
 
 A stored definition keeps the answers to what its names asked. A build that asks something else of the same text (VALUE of a domain over a domain is of that domain's type: another question for every operator over it) finds no answer: XX000, or a text that can't be printed. No golden sees it. `tools/across-builds.py` does, in every full suite: the maker is the build of the last sync to main (`full/maker`, `maker.synced`), until there is one the last green head's.

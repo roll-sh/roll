@@ -7164,6 +7164,8 @@ impl Ddl<'_, '_> {
             }
             return Ok(());
         }
+        // (Without a row as well: it is planned.)
+        rules.needs(idx)?;
         let Some(d) = rules.defaults[idx].clone() else {
             if t.columns[idx].not_null && has_rows {
                 return Err(Error::new(
