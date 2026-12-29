@@ -2850,72 +2850,35 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
-    /// One referencing foreign key's check for `fk_ref_detach_check`.
+    /// One referencing foreign key's check for `fk_ref_detach_check` (RI_PartitionRemove_Check): it compares as the key does.
     fn fk_ref_detach_one(&mut self, part: &Table, ft: &Arc<Table>, con: &Constraint) -> Result<()> {
-        {
-            let ConstraintKind::ForeignKey {
-                columns,
-                ref_columns,
-                ..
-            } = &con.kind
-            else {
-                return Ok(());
-            };
-            let referenced: Vec<Vec<Value>> = self
-                .tree_rows(part)?
-                .into_iter()
-                .map(|r| ref_columns.iter().map(|c| r[*c].clone()).collect())
-                .collect();
-            if !referenced.is_empty() {
-                let refs: Vec<Vec<Value>> = self
-                    .tree_rows(ft)?
-                    .into_iter()
-                    .map(|r| columns.iter().map(|c| r[*c].clone()).collect())
-                    .collect();
-                for key in &referenced {
-                    if key.iter().any(Value::is_null) {
-                        continue;
-                    }
-                    if refs.iter().any(|r| {
-                        r.iter()
-                            .zip(key)
-                            .all(|(a, b)| !a.is_null() && a.cmp_total(b) == Ordering::Equal)
-                    }) {
-                        let names: Vec<&str> = ref_columns
-                            .iter()
-                            .map(|c| part.columns[*c].name.as_str())
-                            .collect();
-                        let shown: Vec<String> = key
-                            .iter()
-                            .zip(ref_columns)
-                            .map(|(v, c)| {
-                                crate::types::text::format_value(
-                                    v,
-                                    &part.columns[*c].ty,
-                                    self.ctx.fmt(),
-                                )
-                            })
-                            .collect();
-                        return Err(Error::new(
-                            code::FOREIGN_KEY_VIOLATION,
-                            format!(
-                                "removing partition \"{}\" violates foreign key constraint \"{}\"",
-                                part.name, con.name
-                            ),
-                        )
-                        .detail(format!(
-                            "Key ({})=({}) is still referenced from table \"{}\".",
-                            names.join(", "),
-                            shown.join(", "),
-                            ft.name
-                        ))
-                        .table(self.cat.schema_name(ft.schema), &ft.name)
-                        .constraint(&con.name));
-                    }
+        let ConstraintKind::ForeignKey { columns, .. } = &con.kind else { return Ok(()) };
+        let Some(part) = self.cat.tables.get(&part.oid).cloned() else { return Ok(()) };
+        // The newest committed rows, whatever the transaction's snapshot sees.
+        let refs = self.tree_rows_at(ft, true)?;
+        let mut found = None;
+        if con.is_period() {
+            found = crate::exec::dml::refers_to_period(&part, &self.tree_rows_at(&part, true)?, ft, &refs, con, self.ctx)?;
+        } else {
+            for r in &refs {
+                self.ctx.txn.borrow().check_cancel()?;
+                let vals: Vec<Value> = columns.iter().map(|c| r[*c].clone()).collect();
+                if crate::exec::dml::refers_into(&part, ft, con, &vals, self.ctx)? {
+                    found = Some(vals);
+                    break;
                 }
             }
         }
-        Ok(())
+        let Some(vals) = found else { return Ok(()) };
+        let names: Vec<&str> = columns.iter().map(|c| ft.columns[*c].name.as_str()).collect();
+        let shown: Vec<String> = (vals.iter().zip(columns)).map(|(v, c)| crate::types::text::format_value(v, &ft.columns[*c].ty, self.ctx.fmt())).collect();
+        Err(Error::new(
+            code::FOREIGN_KEY_VIOLATION,
+            format!("removing partition \"{}\" violates foreign key constraint \"{}\"", part.name, con.name),
+        )
+        .detail(format!("Key ({})=({}) is still referenced from table \"{}\".", names.join(", "), shown.join(", "), ft.name))
+        .table(self.cat.schema_name(ft.schema), &ft.name)
+        .constraint(&con.name))
     }
 }
 
