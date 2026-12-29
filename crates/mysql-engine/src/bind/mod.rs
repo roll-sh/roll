@@ -232,6 +232,8 @@ pub struct Binder<'a> {
     valued: bool,
     /// Where the next SELECT's items go.
     goes_into: GoesInto,
+    /// So do those of its derived tables and WITH's, on the way there. (One that is written down has the digits of its type all the same.)
+    through: bool,
     /// The statement changes rows, and how. And so many subqueries of expressions stand around what is bound now.
     changes: Option<Privileges>,
     asked: usize,
@@ -419,7 +421,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env, kept: false }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, as_sent: false, valued: false, goes_into: GoesInto::default(), changes: None, asked: 0, row_by_row: false, stands: Stands::Within, unwritten: false, exists: Stands::Within, described: BTreeMap::new(), timed: false, unfit: false, anew: false, turned: false, first: None, grouped: Default::default(), assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
+        Binder { settings, types: Typing { env: settings.env, kept: false }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, as_sent: false, valued: false, goes_into: GoesInto::default(), through: false, changes: None, asked: 0, row_by_row: false, stands: Stands::Within, unwritten: false, exists: Stands::Within, described: BTreeMap::new(), timed: false, unfit: false, anew: false, turned: false, first: None, grouped: Default::default(), assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {

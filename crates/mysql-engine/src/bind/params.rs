@@ -345,6 +345,16 @@ impl Binder<'_> {
         bound
     }
 
+    /// It compares two parameters, and a number was sent for one: MySQL took both for texts and prepares the statement anew, by what was sent.
+    pub(super) fn is_prepared_anew(&self, e: &ast::Expr) -> bool {
+        use ast::{BinaryOp::*, ExprKind as A};
+        let sent = |e: &ast::Expr| if let A::Param(n) = e.kind { self.params.get(n as usize) } else { None };
+        crate::walk::any(e, &mut |e| match &e.kind {
+            A::Binary { op: Eq | NullSafeEq | Ne | Lt | Le | Gt | Ge, left, right } => matches!((sent(left), sent(right)), (Some(a), Some(b)) if a.1.is_numeric() || b.1.is_numeric()),
+            _ => false,
+        })
+    }
+
     /// A condition.
     pub(super) fn truth(&mut self, e: &ast::Expr) -> Bound<Expr> {
         let e = self.expr_as(e, &whole(false))?;
@@ -357,7 +367,7 @@ impl Binder<'_> {
         if let Some(ty) = wanted {
             let calculates = self.as_sent || ty.is_string() && default.is_numeric();
             return list.iter().map(|e| {
-                let ty = if calculates { self.sent_as(e) } else { None }.unwrap_or_else(|| ty.clone());
+                let ty = if calculates { self.sent_as(e, default.is_numeric()) } else { None }.unwrap_or_else(|| ty.clone());
                 self.settle(e, ty, sits)
             }).collect();
         }
@@ -387,8 +397,9 @@ impl Binder<'_> {
         }).collect()
     }
 
-    /// What a parameter is that is calculated with where a text is wanted: what it was sent as, and a text a double.
-    fn sent_as(&self, e: &ast::Expr) -> Option<Type> {
+    /// What a parameter is where what was sent decides: that, but a text that is calculated with is a double. (What COALESCE or IF hands on stays a
+    /// text, and makes one of the quotient beside it: `COALESCE(1 / 3, '5.5')` is '0.3333'.)
+    fn sent_as(&self, e: &ast::Expr, calculates: bool) -> Option<Type> {
         let ast::ExprKind::Param(n) = e.kind else { return None };
         let (v, ty) = self.params.get(n as usize)?;
         match v {
@@ -396,7 +407,7 @@ impl Binder<'_> {
             Value::UInt(_) => Some(whole(true)),
             Value::Decimal(_) => Some(exact()),
             Value::Real(_) => Some(double()),
-            Value::Bytes(_) if ty.is_string() && !ty.literal_bits => Some(double()),
+            Value::Bytes(_) if ty.is_string() && !ty.literal_bits => Some(if calculates { double() } else { self.text_type() }),
             _ => None,
         }
     }

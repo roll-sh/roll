@@ -463,6 +463,32 @@ async fn answers_are_the_real_servers() {
     assert!(right.is_empty(), "right now, take them out of pending.txt (ROLL_COMPAT=accept): {right:?}");
 }
 
+/// Changes whose constants are sent (`sent_changes.txt`): which rows they take isn't in a script's record.
+#[tokio::test(flavor = "multi_thread")]
+async fn sent_changes_take_the_real_servers_rows() {
+    let read = |name: &str| std::fs::read_to_string(root().join(name)).unwrap();
+    let (tables, changes) = (read("sent_changes.sql"), read("sent_changes.txt"));
+    let changes: Vec<Vec<&str>> = changes.lines().filter(|l| !l.starts_with('#')).map(|l| l.splitn(3, " | ").collect()).collect();
+    let ours = ours::Server::start().await;
+    let made = play(&ours.url, &script::parse(&tables), None).await;
+    assert!(made.iter().all(|r| !r.text.contains("error")), "{}", made.iter().map(|r| r.text.as_str()).collect::<String>());
+    let mut wrong = Vec::new();
+    for (how, numbers) in [("written", None), ("numbers", Some(Numbers::Typed)), ("texts", Some(Numbers::Texts))] {
+        let asked: Vec<_> = changes.iter().filter(|c| c[0] == how).collect();
+        assert!(!asked.is_empty(), "{how}");
+        let sql: String = asked.iter().map(|c| format!("START TRANSACTION;\n{};\nROLLBACK;\n", c[2])).collect();
+        let said = play(&ours.url, &script::parse(&sql), numbers).await;
+        assert_eq!(said.len(), 3 * asked.len());
+        for (c, said) in asked.iter().zip(said.iter().skip(1).step_by(3)) {
+            let its = said.text.lines().next().unwrap_or_default().split("  Warnings").next().unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+            if its != c[1] {
+                wrong.push(format!("{how}: {}\n  MySQL {}\n  here  {its}", c[2], c[1]));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), changes.len(), wrong.join("\n"));
+}
+
 /// The scripts again, prepared and with parameters, on both servers: nothing is recorded, what differs is printed.
 async fn as_parameters(url: &str) {
     let numbers = std::env::var("ROLL_COMPAT_NUMBERS").unwrap_or("typed".into());

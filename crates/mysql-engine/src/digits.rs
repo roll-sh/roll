@@ -59,6 +59,30 @@ pub fn as_shown_beside(e: &mut Expr, other: &Type) {
     }
 }
 
+/// A choice whose constants have the digits that it shows itself; anything else as it is.
+pub fn as_chosen(e: &mut Expr) {
+    if e.ty.kind == Kind::Decimal && e.ty.scale != NOT_FIXED {
+        cut_constants(e, e.ty.scale);
+    }
+}
+
+fn cut_constants(e: &mut Expr, scale: u8) {
+    let of = |e: &mut Expr| match &mut e.kind {
+        ExprKind::Const(Value::Decimal(d)) if d.scale() > scale => *d = d.round(scale).unwrap_or(*d),
+        _ => crate::walk::deeper(|| cut_constants(e, scale)),
+    };
+    match &mut e.kind {
+        ExprKind::Call { function, args } => match function.0.name() {
+            "if" => args.iter_mut().skip(1).for_each(of),
+            "coalesce" | "ifnull" | "greatest" | "least" => args.iter_mut().for_each(of),
+            _ => {}
+        },
+        ExprKind::Case { whens, otherwise } => whens.iter_mut().map(|w| &mut w.1).chain(otherwise.as_deref_mut()).for_each(of),
+        ExprKind::Switch { whens, otherwise, .. } => whens.iter_mut().map(|w| &mut w.2).chain(otherwise.as_deref_mut()).for_each(of),
+        _ => {}
+    }
+}
+
 /// How MySQL finds the rows of IN or EXISTS that is a condition by itself.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Found {

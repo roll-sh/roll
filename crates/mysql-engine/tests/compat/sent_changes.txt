@@ -1,0 +1,137 @@
+# Changes, what 8.4.13 answered, and how their constants were given: written, or each sent over the protocol, numbers as numbers or as texts
+# (a number with a fraction always as a text). Tables: sent_changes.sql, with statistics. `record` keeps only what is written, so these are here.
+written | ok 0 | DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r)
+written | ok 0 | DELETE FROM t WHERE IF(1 = 1, 1 / 3, t.n) NOT IN (SELECT r.n / r.k FROM r)
+numbers | ok 0 | DELETE FROM t WHERE CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END NOT IN (SELECT r.c9 FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 1000 | DELETE FROM t WHERE CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END NOT IN (SELECT r.n / r.k FROM r)
+numbers | ok 0 | DELETE FROM t WHERE COALESCE(1 / 3, 5.5) IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE COALESCE(1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE COALESCE(1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE COALESCE(1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 1000 | DELETE FROM t WHERE COALESCE(1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r)
+numbers | ok 0 | DELETE FROM t WHERE GREATEST(1 / 3, 0.1) IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE GREATEST(1 / 3, 0.1) NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE GREATEST(1 / 3, 0.1) NOT IN (SELECT r.c9 FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE GREATEST(1 / 3, 0.1) NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 1000 | DELETE FROM t WHERE GREATEST(1 / 3, 0.1) NOT IN (SELECT r.n / r.k FROM r)
+numbers | ok 0 | DELETE FROM t WHERE IF(1 = 1, 1 / 3, 5.5) IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE IF(1 = 1, 1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE IF(1 = 1, 1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE IF(1 = 1, 1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 1000 | DELETE FROM t WHERE IF(1 = 1, 1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r)
+numbers | ok 0 | DELETE FROM t WHERE IF(1 = 1, 1 / 3, t.n) NOT IN (SELECT r.n / r.k FROM r)
+numbers | ok 0 | DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 0 | DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 0 | DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT r.n / r.k FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 0 | DELETE FROM t WHERE IFNULL(1 / 3, 5.5) IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE IFNULL(1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE IFNULL(1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r)
+numbers | ok 1000 | DELETE FROM t WHERE IFNULL(1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 1000 | DELETE FROM t WHERE IFNULL(1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r)
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END IN (SELECT r.c9 FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END IN (SELECT r.n / r.k FROM r WHERE r.g = t.g) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END IN (SELECT r.n / r.k FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END NOT IN (SELECT r.c9 FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END NOT IN (SELECT r.n / r.k FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE COALESCE(1 / 3, 5.5) IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE COALESCE(1 / 3, 5.5) IN (SELECT r.c9 FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE COALESCE(1 / 3, 5.5) IN (SELECT r.n / r.k FROM r WHERE r.g = t.g) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE COALESCE(1 / 3, 5.5) IN (SELECT r.n / r.k FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE COALESCE(1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE COALESCE(1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE COALESCE(1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE COALESCE(1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE GREATEST(1 / 3, 0.1) IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE GREATEST(1 / 3, 0.1) IN (SELECT r.c9 FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE GREATEST(1 / 3, 0.1) IN (SELECT r.n / r.k FROM r WHERE r.g = t.g) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE GREATEST(1 / 3, 0.1) IN (SELECT r.n / r.k FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE GREATEST(1 / 3, 0.1) NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE GREATEST(1 / 3, 0.1) NOT IN (SELECT r.c9 FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE GREATEST(1 / 3, 0.1) NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE GREATEST(1 / 3, 0.1) NOT IN (SELECT r.n / r.k FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE IF(1 = 1, 1 / 3, 5.5) IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE IF(1 = 1, 1 / 3, 5.5) IN (SELECT r.c9 FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE IF(1 = 1, 1 / 3, 5.5) IN (SELECT r.n / r.k FROM r WHERE r.g = t.g) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE IF(1 = 1, 1 / 3, 5.5) IN (SELECT r.n / r.k FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE IF(1 = 1, 1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE IF(1 = 1, 1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE IF(1 = 1, 1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE IF(1 = 1, 1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT r.c9 FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT r.n / r.k FROM r WHERE r.g = t.g) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT r.n / r.k FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE IF(t.id > 0, 1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE IF(t.id > 0, 1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE IF(t.id > 0, 1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE IF(t.id > 0, 1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE IFNULL(1 / 3, 5.5) IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE IFNULL(1 / 3, 5.5) IN (SELECT r.c9 FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE IFNULL(1 / 3, 5.5) IN (SELECT r.n / r.k FROM r WHERE r.g = t.g) ORDER BY id
+numbers | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE IFNULL(1 / 3, 5.5) IN (SELECT r.n / r.k FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE IFNULL(1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE IFNULL(1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE IFNULL(1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g) ORDER BY id
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE IFNULL(1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r) ORDER BY id
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END IN (SELECT r.c9 FROM r)
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END NOT IN (SELECT r.c9 FROM r)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = CASE WHEN 1 = 1 THEN 1 / 3 ELSE 2.5 END NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = COALESCE(1 / 3, 5.5) IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = COALESCE(1 / 3, 5.5) IN (SELECT r.c9 FROM r)
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = COALESCE(1 / 3, 5.5) IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = COALESCE(1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = COALESCE(1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = COALESCE(1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = GREATEST(1 / 3, 0.1) IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = GREATEST(1 / 3, 0.1) IN (SELECT r.c9 FROM r)
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = GREATEST(1 / 3, 0.1) IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = GREATEST(1 / 3, 0.1) NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = GREATEST(1 / 3, 0.1) NOT IN (SELECT r.c9 FROM r)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = GREATEST(1 / 3, 0.1) NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = IF(1 = 1, 1 / 3, 5.5) IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = IF(1 = 1, 1 / 3, 5.5) IN (SELECT r.c9 FROM r)
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = IF(1 = 1, 1 / 3, 5.5) IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = IF(1 = 1, 1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = IF(1 = 1, 1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = IF(1 = 1, 1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = IF(t.id > 0, 1 / 3, 5.5) IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = IF(t.id > 0, 1 / 3, 5.5) IN (SELECT r.c9 FROM r)
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = IF(t.id > 0, 1 / 3, 5.5) IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = IF(t.id > 0, 1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = IF(t.id > 0, 1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = IF(t.id > 0, 1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = IFNULL(1 / 3, 5.5) IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = IFNULL(1 / 3, 5.5) IN (SELECT r.c9 FROM r)
+numbers | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = IFNULL(1 / 3, 5.5) IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = IFNULL(1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r UNION SELECT r.c6 FROM r)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = IFNULL(1 / 3, 5.5) NOT IN (SELECT r.c9 FROM r)
+numbers | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = IFNULL(1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+texts | ok 100 Rows matched: 100 Changed: 100 | UPDATE t JOIN r x ON x.id = t.id AND 1 / 3 <= ALL (SELECT r.n / r.k FROM r WHERE r.g = t.g) SET t.z = 1
+texts | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE (1 / 3 <= ALL (SELECT r.c9 FROM r WHERE r.id < 2)) IS TRUE
+texts | ok 501 Rows matched: 501 Changed: 501 | UPDATE t SET z = 1 WHERE 1 / 3 <= ALL (SELECT r.n / r.k FROM r WHERE r.g = t.g) OR id = 1
+texts | ok 500 Records: 500 Duplicates: 0 | INSERT INTO took SELECT id, 1 FROM t WHERE 1 / 3 <= ALL (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+texts | ok 249 Rows matched: 249 Changed: 249 | UPDATE t SET z = 1 WHERE 1 / 3 <= ALL (SELECT r.n / r.k FROM r WHERE r.g = t.g) AND id < 500
+texts | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE (1 / 3 > ALL (SELECT r.n / r.k FROM r WHERE r.id = 1)) IS TRUE
+texts | ok 500 | DELETE FROM t WHERE 1 / 3 <= ALL (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+texts | ok 500 | DELETE FROM t WHERE NOT (1 / 3 <= ALL (SELECT r.n / r.k FROM r WHERE r.g = t.g))
+texts | ok 0 Rows matched: 0 Changed: 0 | UPDATE t SET z = 1 WHERE (1 / 3 <= ALL (SELECT r.n / r.k FROM r WHERE r.id = 1)) IS TRUE
+texts | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = 1 WHERE (1 / 3 > ALL (SELECT r.c9 FROM r WHERE r.id < 2)) IS TRUE
+texts | ok 500 Rows matched: 500 Changed: 500 | UPDATE t SET z = 1 WHERE 1 / 3 <= ALL (SELECT r.n / r.k FROM r WHERE r.g = t.g) ORDER BY id
+texts | ok 500 Rows matched: 500 Changed: 500 | UPDATE t SET z = 1 WHERE (1 / 3 <= ALL (SELECT r.n / r.k FROM r WHERE r.g = t.g)) IS TRUE
+texts | ok 0 | DELETE FROM t WHERE IF(1 = 1, 1 / 3, t.n) NOT IN (SELECT r.n / r.k FROM r)
+texts | ok 0 | DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT r.n / r.k FROM r WHERE r.g = t.g)
+texts | ok 0 | DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT r.n / r.k FROM r)
+texts | ok 1000 Rows matched: 1000 Changed: 1000 | UPDATE t SET z = IF(1 = 1, 1 / 3, t.n) IN (SELECT r.n / r.k FROM r)
+texts | ok 0 Rows matched: 1000 Changed: 0 | UPDATE t SET z = IF(1 = 1, 1 / 3, t.n) NOT IN (SELECT r.n / r.k FROM r)

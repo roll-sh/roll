@@ -760,10 +760,11 @@ impl Binder<'_> {
         // (A table of its own is made of one.)
         let is_union = !matches!(query.body, ast::QueryBody::Select(_));
         // Of `= ANY` and `<> ALL`: see `digits`.
-        // (What reads no row MySQL takes into the subquery, but not in the select list of a table. A parameter that has no type yet is one
-        // of these.)
+        // (What reads no row MySQL takes into the subquery, but not in the select list of a table.)
         let b = self.block();
-        let is_fixed = (b.clause != "field list" || b.tables.is_empty()) && left.iter().flatten().all(|e| e.slots().is_empty() && !e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..))));
+        let reads = |e: &ast::Expr| walk::any(e, &mut |e| matches!(e.kind, ast::ExprKind::Column(_)));
+        let is_open_and_reads = left.iter().zip(&written).any(|(e, w)| e.is_none() && reads(w));
+        let is_fixed = (b.clause != "field list" || b.tables.is_empty()) && !is_open_and_reads && left.iter().flatten().all(|e| e.slots().is_empty() && !e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..))));
         let (is_found, anew) = (op == Compare::Eq && !all, is_union || is_fixed || self.asks_anew());
         self.unwritten = is_found && anew;
         let valued = self.valued;
@@ -793,14 +794,18 @@ impl Binder<'_> {
             _ => by_extreme,
         };
         let mut types = columns.iter().map(|c| &c.ty);
-        let left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
+        let mut left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
             (Some(e), _) => Ok(e),
-            (None, Some(ty)) if by_column => self.expr_as(w, ty),
+            (None, Some(ty)) if by_column && !self.is_prepared_anew(w) => self.expr_as(w, ty),
             (None, Some(ty)) => self.expr_as_sent(w, ty),
             (None, None) => self.expr(w),
         }).collect::<Bound<Vec<_>>>()?;
         if columns.len() != left.len() {
             return Err(Error::new(1241, format!("Operand should contain {} column(s)", left.len())).into());
+        }
+        // `IF(id > 0, 1 / 3, 5.5) NOT IN (SELECT …)` of a change: what a choice hands on of constants has the digits the choice shows.
+        if stands == Stands::Not && is_found && !is_fixed && !anew && !reads_only && self.block().subqueries[query].free && let [e] = &mut left[..] {
+            crate::digits::as_chosen(e);
         }
         // (An ENUM is the number of its member beside what is kept.)
         let is_member = as_text && matches!((&left[..], &columns[..]), ([e], [c]) if matches!(e.ty.kind, Kind::Enum | Kind::Set) && c.ty.is_numeric());
@@ -868,7 +873,9 @@ impl Binder<'_> {
     fn subquery(&mut self, q: &ast::Query) -> Bound<(usize, Vec<plan::Output>)> {
         let before = self.varying;
         self.asked += 1;
+        let through = std::mem::take(&mut self.through);
         let made = self.nested(q);
+        self.through = through;
         self.asked -= 1;
         let (query, reads) = made?;
         let columns = query.columns.clone();
