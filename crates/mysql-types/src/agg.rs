@@ -314,13 +314,15 @@ impl State {
         Ok(())
     }
 
+    /// Of the widest DECIMAL it has the digits of its values, for a quotient made of it: who shows it pads it ([`Type::is_widest`]).
     pub fn finish(&self, f: &Aggregate, env: &mut Env) -> Result<Value> {
+        let padded = |d: Decimal| if f.ty.is_widest() { d } else { d.padded(f.ty.scale) };
         Ok(match self {
-            State::One(Value::Decimal(d)) => Value::Decimal(d.padded(f.ty.scale)),
+            State::One(Value::Decimal(d)) => Value::Decimal(padded(*d)),
             State::Count(n) => Value::Int(*n as i64),
             State::Exact { n: 0, .. } | State::Real { n: 0, .. } | State::Spread { n: 0, .. } => Value::Null,
-            State::Exact { sum, .. } if f.kind == Kinds::Sum => Value::Decimal(sum.padded(f.ty.scale)),
-            State::Exact { sum, n } => match sum.div(&(*n).into(), crate::func::op::digits_of_quotient(sum, &(*n).into(), f.ty.scale, env)) {
+            State::Exact { sum, .. } if f.kind == Kinds::Sum => Value::Decimal(padded(*sum)),
+            State::Exact { sum, n } => match sum.div(&(*n).into(), crate::func::op::digits_of_quotient(sum, &(*n).into(), env)) {
                 Some(Ok(d)) => Value::Decimal(d),
                 _ => return Err(sum_overflow()),
             },
