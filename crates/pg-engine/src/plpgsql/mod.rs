@@ -797,7 +797,7 @@ fn call_function_in(
         }
         // LANGUAGE internal: prosrc names the built-in function to run.
         if f.language == "internal" {
-            return call_internal(ctx, f, args);
+            return call_internal(ctx, f, args, coll);
         }
         mark_loaded(ctx);
         call_routine(ctx, f, args, true, coll)
@@ -805,7 +805,7 @@ fn call_function_in(
 }
 
 /// Run the built-in LANGUAGE internal function `f` names (prosrc) over `args`.
-fn call_internal(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
+fn call_internal(ctx: &ExecCtx, f: &Function, args: Vec<Value>, coll: Option<&str>) -> Result<Vec<Row>> {
     let _d = DefinerGuard::enter(ctx, f);
     let caller = ctx;
     let resynced = ctx.path_stale().then(|| ctx.resynced());
@@ -825,7 +825,7 @@ fn call_internal(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Ro
         ),
         ..f.clone()
     };
-    let consts: Vec<Expr> = args.iter().zip(&f.args).map(|(v, (_, t))| Expr::Const(v.clone(), t.clone())).collect();
+    let consts = crate::sql::binder::argument_values(&args, f.args.iter().map(|a| &a.1), coll);
     let mut b = Binder::new(ctx, Vec::new());
     b.sql_fn_statement = true;
     let (plan, cols) = crate::sql::scs::quietly(|| b.bind_user_body(&one, &consts))?;

@@ -51072,3 +51072,6 @@ Open: an index by oid_ops on an integer column (18.6 takes it: int4 is binary co
 An inlined SQL function whose parameters are partly constants has its constant parts evaluated and its CASE arms left out (`fold_inlined`). REFRESH .. CONCURRENTLY asks SELECT of the view's owner. Goldens `a370_relabeled_keys`, `a370_inlined_constants`.
 JSON and XML walk an array by `ArrayValue::elem_as` as well (json.rs had a copy of the rule for composites only): `a370_range_json`. A written `v::text` of a varchar column is the column to an index condition too (`key_operand`).
 Open, plan text only: an index condition on another table's varchar column prints `d = b.d`, 18.6 `(d)::text = (b.d)::text`.
+
+
+**A LANGUAGE internal function runs under the call's collation too** (a370-32, 2026-12-27; `call_internal`): SQL functions' parameters are agent 371's (`param_collations`). Golden `a370_function_collations`.
