@@ -1278,6 +1278,10 @@ impl Binder<'_, '_> {
                     e
                 })?;
                 target = merged;
+                let plan = match self.rule_target {
+                    Some(_) => self.query_of_rows(sel, plan, &cols),
+                    None => plan,
+                };
                 super::optimize::project(plan, exprs)
             }
         };
@@ -1383,6 +1387,33 @@ impl Binder<'_, '_> {
             },
         };
         Ok((Plan::Insert(Box::new(plan)), cols))
+    }
+
+    /// The query `sel` of an INSERT, bound to `plan`, as its rules' actions join it: one of their relations, "*SELECT*". Where
+    /// it isn't pulled up it is a level of its own, whose whole row an action that updates or deletes carries along: each of
+    /// its columns is computed.
+    fn query_of_rows(&mut self, sel: &pb::SelectStmt, plan: Plan, cols: &[OutCol]) -> Plan {
+        let apart = !self.unplanned
+            && !self.deparse
+            && self.deps.is_none()
+            && self.refs.is_none()
+            && (super::optimize::window_unsafe(&plan).is_some()
+                || super::select::grouping_sets_subquery(&plan)
+                || super::optimize::unsafe_outputs(&plan).iter().any(|u| *u)
+                || super::select::own_query_level_stmt(sel, &plan));
+        if !apart {
+            return plan;
+        }
+        Plan::Barrier {
+            input: Arc::new(plan),
+            alias: super::rules::ROWS_QUERY.to_string(),
+            cols: cols.iter().map(|c| c.name.clone()).collect(),
+            secure: false,
+            path: None,
+            sorted: (!sel.sort_clause.is_empty()).then_some(sel.sort_clause.len()),
+            rti: self.next_rti(),
+            copies: Vec::new(),
+        }
     }
 
     /// The defaults of the views an INSERT goes through, in place of the table's (rewriteTargetListIU at each of
