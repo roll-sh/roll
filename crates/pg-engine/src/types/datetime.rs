@@ -1310,6 +1310,7 @@ pub struct DtCtx<'a> {
 
 /// The session's fields at now() (GetCurrentTimeUsec): (tm, fsec, tz west).
 fn current_time_usec(cx: &DtCtx) -> (Tm, i32, i32) {
+    crate::sql::literals::note_clock();
     match timestamp2tm(cx.now, Some(cx.tz)) {
         Some((tm, fsec)) => {
             let tz = -tm.gmtoff as i32;

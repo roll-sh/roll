@@ -1204,3 +1204,36 @@ fn a_sub_select_asks_its_plan_once() {
     }
     assert!(per_row.is_empty(), "{}", per_row.join("\n"));
 }
+
+/// 'now' and its like say the time of the statement they are written in: a plan with one isn't given to the next statement
+/// of the same text or template. (Every INSERT after the second stored the first one's time.)
+#[test]
+fn a_literal_that_reads_the_clock_is_read_by_each_statement() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = engine_session(open_store(dir.path()), "clock");
+    s.query("CREATE TABLE l (t timestamptz, n int, kind int)").unwrap();
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(3));
+    for i in 0..6 {
+        s.query(&format!("INSERT INTO l VALUES ('now', {i}, 1)")).unwrap();
+        wait();
+        s.query("INSERT INTO l SELECT 'now'::timestamptz, 1, 2").unwrap();
+        wait();
+        ext(&mut s, "", "INSERT INTO l VALUES ('now', 1, 3)", &[]).unwrap();
+        wait();
+        ext(&mut s, "", "INSERT INTO l VALUES ('now', $1, 4)", &[Some(&i.to_string())]).unwrap();
+        wait();
+        ext(&mut s, "", "INSERT INTO l SELECT ('{now}'::timestamptz[])[1], $1::int, 5", &[Some("1")]).unwrap();
+        wait();
+    }
+    for kind in 1..=5 {
+        assert_eq!(one(&mut s, &format!("SELECT count(DISTINCT t)::int FROM l WHERE kind = {kind}")), Some(Value::Int4(6)), "form {kind}");
+    }
+    // (One that reads no clock is kept as before.)
+    let used = s.kept_plan_uses() + s.generic_custom_uses();
+    for i in 0..6 {
+        s.query(&format!("INSERT INTO l VALUES ('2020-01-01', {i}, 6)")).unwrap();
+        ext(&mut s, "", "INSERT INTO l VALUES ('2020-01-01', $1, 6)", &[Some(&i.to_string())]).unwrap();
+    }
+    let now = s.kept_plan_uses() + s.generic_custom_uses();
+    assert!(now >= used + 3, "kept plans used for a literal that reads no clock: {}", now - used);
+}

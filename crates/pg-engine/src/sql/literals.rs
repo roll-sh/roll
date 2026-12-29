@@ -600,7 +600,7 @@ pub enum SizeRead {
     BtreeLevel(u32, u32, u64, u32, u32),
     /// A column's current least or greatest value, read from its index (`EndRead`).
     End(Box<EndRead>),
-    /// Rows, read in a way that isn't read again to compare.
+    /// Rows, read in a way that isn't read again to compare; or the clock, by a literal such as 'now' (`note_clock`).
     Data,
 }
 
@@ -650,6 +650,12 @@ pub fn note_read(r: impl FnOnce() -> SizeRead) {
             v.push(r());
         }
     });
+}
+
+/// A literal took the time of its statement ('now', 'today', a time with a zone whose offset is today's): the constant is
+/// this statement's alone, and so is a plan with it.
+pub fn note_clock() {
+    note_read(|| SizeRead::Data);
 }
 
 /// `f`, and what it read (`note_read`).
