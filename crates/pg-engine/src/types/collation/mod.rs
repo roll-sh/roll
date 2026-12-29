@@ -409,6 +409,11 @@ impl Collation {
         }
     }
 
+    /// Whether `index_key`'s parts stand for the strings in a sort: an ICU collation's, which hold no 0 but in the string itself.
+    pub fn sorts_by_key(&self) -> bool {
+        self.icu.is_some() && self.fields.is_none() && self.labels.is_none() && crate::catalog::partition::comparator_fn(self).is_none()
+    }
+
     /// Append the parts of an index key a string has under this collation (each ended by
     /// `put`): they compare as the strings do and are the same for equal ones.
     pub fn index_key(&self, s: &str, put: &mut dyn FnMut(&[u8])) {
