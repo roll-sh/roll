@@ -127,7 +127,7 @@ pub fn render_transport(out: &mut String) {
 pub async fn render(dir: &Arc<dyn Directory>, alternator: Option<&AlternatorOptions>) -> String {
     let mut out = String::new();
     render_transport(&mut out);
-    if let Some(spec) = dir.route_sni(None).await
+    if let Ok(Some(spec)) = dir.route_sni(None).await
         && let Ok(l) = dir.open(&spec).await
     {
         l.db.guardrail_metrics().render(&mut out);

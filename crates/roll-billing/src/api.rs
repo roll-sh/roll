@@ -33,7 +33,7 @@ impl IntoResponse for Error {
             Error::Db(e) => {
                 tracing::warn!(error = %e, "billing: database");
                 return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    if e.is_unavailable() { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::INTERNAL_SERVER_ERROR },
                     Json(json!({ "error": "billing's database failed; try again" })),
                 )
                     .into_response();

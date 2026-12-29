@@ -27,11 +27,12 @@
 //!
 //! [`Store::claim`]: crate::store::Store::claim
 
-use crate::broker::{Broker, Partition, Stream};
-use crate::store::{WalRow, is_fenced};
+use crate::broker::{Broker, Partition, Stream, Topic};
+use crate::store::{Store, TopicRow, WalRow, is_fenced};
 use crate::wal;
 use bytes::Bytes;
 use futures::future::BoxFuture;
+use futures::{StreamExt, TryStreamExt};
 use roll_cluster::{Cluster, Guard, Node, Ownership, Route};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -39,8 +40,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Notify, mpsc, watch};
-use tracing::{debug, info, warn};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use tracing::{debug, error, info, warn};
 
 const KEY_PREFIX: &str = "stream:cluster:";
 /// How long a connection or request waits for its stream to get an owner that serves it.
@@ -48,7 +49,16 @@ pub const RIDE_OUT: Duration = Duration::from_secs(15);
 /// Write-ahead log objects are kept this long after chunks cover them: a producer retrying a
 /// batch whose acknowledgement a move cut off is still recognised as a duplicate by the next
 /// owner, which rebuilds producer state from them.
-const WAL_RETAIN_MS: i64 = 60_000;
+const WAL_RETAIN: Duration = Duration::from_secs(60);
+/// Rows looked at in one go when they're deleted, and how often in a row for a stream.
+const GC_ROWS: usize = 500;
+const GC_TURNS: usize = 10;
+const GC_DELETES: usize = 16;
+/// Write-ahead log objects read at a time in a takeover, and how many megabytes of them.
+const READS: usize = 32;
+const READ_MB: usize = 64;
+/// Rows of the catalog read at a time then.
+const READ_ROWS: usize = 1000;
 /// Unacknowledged bytes a stream may hold before produce is refused (object storage is down).
 const MAX_PENDING: usize = 256 << 20;
 
@@ -93,13 +103,15 @@ pub struct Fleet {
     /// How long the write-ahead log gathers appends before writing an object: `acks=all`
     /// latency against object-storage requests (one PUT per busy stream per round).
     pub linger: Duration,
+    /// How long write-ahead log objects are kept once chunks cover them.
+    pub retain: Duration,
     /// Ownership changes, in order, per stream.
     workers: Mutex<HashMap<String, mpsc::UnboundedSender<Ownership>>>,
 }
 
 impl Fleet {
     pub fn new(cluster: Arc<Cluster>, splicer: Arc<dyn Splicer>) -> Self {
-        Self { cluster, splicer, linger: Duration::from_millis(50), workers: Mutex::default() }
+        Self { cluster, splicer, linger: Duration::from_millis(50), retain: WAL_RETAIN, workers: Mutex::default() }
     }
 }
 
@@ -349,10 +361,13 @@ impl Broker {
         let k = key(id);
         let (me, sid) = (self.clone(), id.to_string());
         let (row, topics, generation, rows, remote) = blocking(move || {
-            let Some(row) = me.store.stream(&sid)? else { return Ok((None, vec![], 0, vec![], vec![])) };
-            let topics = me.store.topics_of(&row.id)?;
+            let gone = || Ok((None, vec![], 0, vec![], vec![]));
+            let Some(row) = me.store.stream(&sid)? else { return gone() };
             let generation = me.store.claim(&row.id, me.fleet().cluster.node_id())?;
-            let rows = me.store.wal(&row.id)?;
+            // From here on nobody else changes what's read.
+            let Some(row) = me.store.stream(&row.id)? else { return gone() };
+            let topics = me.store.topics_of(&row.id)?;
+            let rows = needed_wal(&me.store, &row.id, &topics, me.fleet().retain)?;
             let remote = me.store.partitions_with_chunks(&row.id)?;
             Ok((Some(row), topics, generation, rows, remote))
         })
@@ -368,12 +383,24 @@ impl Broker {
         self.wipe_local(&s).await;
         // What the previous owner acknowledged after its last chunks.
         let mut replayed = 0usize;
-        for r in &rows {
-            let data = self.objects.get(&r.key).await?.ok_or_else(|| anyhow::anyhow!("write-ahead log object {} is missing", r.key))?;
+        let (objects, next) = (rows.len(), rows.last().map_or(1, |r| r.seq + 1));
+        let room = Arc::new(Semaphore::new(READ_MB));
+        let reads = futures::stream::iter(rows).map(|r| {
+            let (b, room) = (self.clone(), room.clone());
+            async move {
+                // Given back once it's replayed. (Whoever is first in order is first here.)
+                let held = room.acquire_many_owned(((r.bytes >> 20) + 1).clamp(1, READ_MB as i64) as u32).await?;
+                let data = b.objects.get(&r.key).await?.ok_or_else(|| anyhow::anyhow!("write-ahead log object {} is missing", r.key))?;
+                anyhow::Ok((data, held))
+            }
+        });
+        let mut reads = std::pin::pin!(reads.buffered(READS));
+        while let Some((data, _held)) = reads.try_next().await? {
             for (topic, index, batch) in wal::decode(&data)? {
                 let Some(t) = s.topic_by_id(&topic) else { continue };
                 let Some(p) = t.partition(index) else { continue };
                 let log = self.log(&t, &p).map_err(|e| anyhow::anyhow!(e.message()))?;
+                self.bridge(&t, &p, &log, &batch).await?;
                 if log.replay(batch, crate::ids::now_ms())? {
                     replayed += 1;
                 }
@@ -386,12 +413,12 @@ impl Broker {
         }
         let (me, sid) = (self.clone(), s.id.clone());
         let unfinished = blocking(move || me.txns.recover_stream(&me, &sid)).await?;
-        *s.tenure.seq.lock().await = rows.last().map_or(1, |r| r.seq + 1);
+        *s.tenure.seq.lock().await = next;
         if self.fleet().cluster.epoch(&k) != Some(lease) {
             anyhow::bail!("the lease moved during the takeover");
         }
         s.tenure.set(Serving::Yes { lease, generation });
-        debug!(stream = %s.id, objects = rows.len(), batches = replayed, "replayed the write-ahead log");
+        debug!(stream = %s.id, objects, batches = replayed, "replayed the write-ahead log");
         Ok(Some((s, generation, unfinished)))
     }
 
@@ -554,28 +581,67 @@ impl Broker {
         drop(guard);
     }
 
-    /// Delete write-ahead log objects whose records are all in chunks (after
-    /// [`WAL_RETAIN_MS`], and never one an open transaction still needs), oldest first.
+    /// Compacted chunks may end before the first batch replayed, or within it: what came after them is
+    /// gone, and an empty batch has its offsets. Any other gap means that something is missing, and is
+    /// an error.
+    async fn bridge(self: &Arc<Self>, t: &Topic, p: &Partition, log: &stream_log::Log, batch: &Bytes) -> anyhow::Result<()> {
+        let (from, h) = (log.log_end(), stream_log::batch::parse_header(batch)?);
+        let to = if h.base_offset < from { h.next_offset() } else { h.base_offset };
+        if to <= from || from != log.uploaded_end() {
+            return Ok(());
+        }
+        let (b, id, index) = (self.clone(), t.id, p.index);
+        let compacted = match blocking(move || b.store.chunks(&id, index)).await?.last() {
+            Some(c) => crate::config::is_compacted_key(&c.key),
+            // Retention took them since.
+            None => from > 0 && t.effective().compact,
+        };
+        if compacted {
+            error!(topic = %t.name, partition = p.index, from, to, "compacted chunks end before the write-ahead log goes on; an empty batch fills the gap");
+            log.fill(to, crate::ids::now_ms())?;
+        }
+        Ok(())
+    }
+
+    /// Delete write-ahead log objects whose records are all in chunks, or before their log's start
+    /// (after [`Fleet::retain`], and never one an open transaction still needs), oldest first.
     pub(crate) async fn gc_wal(self: &Arc<Self>, s: &Arc<Stream>) -> anyhow::Result<usize> {
+        let mut all = 0;
+        for _ in 0..GC_TURNS {
+            let n = self.gc_wal_turn(s).await?;
+            all += n;
+            if n < GC_ROWS {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    async fn gc_wal_turn(self: &Arc<Self>, s: &Arc<Stream>) -> anyhow::Result<usize> {
         let (b, id) = (self.clone(), s.id.clone());
-        let rows = blocking(move || b.store.wal(&id)).await?;
+        let rows = blocking(move || b.store.wal_after(&id, -1, GC_ROWS)).await?;
         let now = crate::ids::now_ms();
         let mut done = vec![];
+        // As the catalog has it, read when it's needed. (The next owner starts from that.)
+        let mut ends = None;
         for r in rows {
-            if now - r.created_at < WAL_RETAIN_MS {
+            if now - r.created_at < self.fleet().retain.as_millis() as i64 {
                 break;
             }
             let mut covered = true;
             for (topic, index, _, end) in &r.ends {
                 let Some(p) = s.topic_by_id(topic).and_then(|t| t.partition(*index)) else { continue };
-                covered &= match p.loaded() {
-                    Some(log) => log.stats().pending_upload_bytes == 0 && log.uploaded_end() >= *end && log.open_txns().iter().all(|(_, first)| first >= end),
+                let (stored, open) = match p.loaded() {
+                    Some(log) => (log.uploaded_end() >= *end, log.open_txns().iter().any(|(_, first)| first < end)),
                     // Closed partitions are fully uploaded and have no open transactions.
-                    None => {
-                        let (b, t, i) = (self.clone(), *topic, *index);
-                        blocking(move || b.store.uploaded_end(&t, i)).await?.unwrap_or(0) >= *end
-                    }
+                    None => (false, false),
                 };
+                if !stored && !open && ends.is_none() {
+                    let (b, id) = (self.clone(), s.id.clone());
+                    ends = Some(blocking(move || b.store.stored_ends(&id)).await?);
+                }
+                let recorded = || ends.as_ref().and_then(|e| e.get(&(*topic, *index))).is_some_and(|e| e >= end);
+                covered = !open && (stored || recorded());
                 if !covered {
                     break;
                 }
@@ -588,14 +654,38 @@ impl Broker {
         if done.is_empty() {
             return Ok(0);
         }
-        let (b, id, seqs) = (self.clone(), s.id.clone(), done.iter().map(|r| r.seq).collect::<Vec<_>>());
-        blocking(move || b.store.delete_wal(&id, &seqs)).await?;
-        for r in &done {
-            if let Err(e) = self.objects.delete(&r.key).await {
-                debug!(key = %r.key, error = %e, "deleting a write-ahead log object");
+        let (b, id, last) = (self.clone(), s.id.clone(), done[done.len() - 1].seq);
+        blocking(move || b.store.delete_wal(&id, last)).await?;
+        let n = done.len();
+        let deletes = futures::stream::iter(done).map(|r| {
+            let b = self.clone();
+            async move {
+                if let Err(e) = b.objects.delete(&r.key).await {
+                    debug!(key = %r.key, error = %e, "deleting a write-ahead log object");
+                }
             }
-        }
-        Ok(done.len())
+        });
+        deletes.buffer_unordered(GC_DELETES).collect::<()>().await;
+        Ok(n)
+    }
+}
+
+/// The write-ahead log a new owner has to read: all of it from the first object on that
+/// [`Broker::gc_wal`] would have left. The time counts back from the newest one, however long ago
+/// that was: whoever got no answer then sends its batch again now.
+fn needed_wal(store: &Store, stream: &str, topics: &[TopicRow], retain: Duration) -> anyhow::Result<Vec<WalRow>> {
+    let Some(newest) = store.newest_wal(stream)? else { return Ok(vec![]) };
+    let open = store.txns_of(stream)?.into_iter().filter(|t| crate::txn::is_open(&t.state)).map(|t| t.started_at).min();
+    let before = open.unwrap_or(i64::MAX).min(newest).saturating_sub(retain.as_millis() as i64);
+    let ends = store.stored_ends(stream)?;
+    let (mut rows, mut seq) = (vec![], -1);
+    loop {
+        let page = store.wal_after(stream, seq, READ_ROWS)?;
+        let Some(last) = page.last() else { return Ok(rows) };
+        seq = last.seq;
+        let stored = |r: &WalRow| r.created_at < before && r.ends.iter().all(|(t, p, _, end)| ends.get(&(*t, *p)).is_some_and(|e| e >= end) || topics.iter().all(|x| x.id != *t));
+        let skip = if rows.is_empty() { page.iter().take_while(|r| stored(r)).count() } else { 0 };
+        rows.extend(page.into_iter().skip(skip));
     }
 }
 

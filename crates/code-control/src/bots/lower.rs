@@ -506,6 +506,8 @@ pub(crate) async fn before_serving(axum::extract::State(code): axum::extract::St
         Ok(None) => return next.run(req).await,
         Ok(Some(t)) => t,
         Err(_) if !active(&code) => return next.run(req).await,
+        // Whose it is can't be told just now: it isn't served either, and is to be tried again.
+        Err(e) if e.is_unavailable() => return axum::response::IntoResponse::into_response(crate::Error::from(e)),
         Err(_) => return held(),
     };
     // Nothing to lower anywhere (full access off, no turn that may run in it): served as it always

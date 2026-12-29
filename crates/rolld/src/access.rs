@@ -134,7 +134,7 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         });
     }
     if let Some(broker) = p.streams {
-        r.by_fn("stream", move |id: &str| broker.find_stream(id).map(|s| s.id.clone()));
+        r.look_fn("stream", move |id: &str| Ok(broker.look_up_stream(id).map_err(|e| e.to_string())?.map(|s| s.id.clone())));
     }
     if let Some(search) = p.search {
         // A cluster by its id, also when a path names it.
@@ -154,7 +154,7 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     if let Some(code) = p.code {
         r.repos(RepoNames(code.clone()));
         let c = code.clone();
-        r.by_fn("default-branch", move |repo: &str| c.default_branch_of(repo));
+        r.look_fn("default-branch", move |repo: &str| c.default_branch_of(repo).map_err(|e| e.to_string()));
         // The flow guard's (roll_access::flow): a write to a public repo sends data out, and so
         // does one to a private repo whose writes leave roll (a mirror, a public deploy). It
         // answers the place in words.
@@ -231,7 +231,7 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     // A package by its full name (`{owner}` and the decoded `{name}`), lowercase; an unknown one
     // is no resource (404).
     let pk = p.packages.0;
-    r.by_fn("package", move |name: &str| pk.get()?.full_name_of(name));
+    r.look_fn("package", move |name: &str| pk.get().map_or(Ok(None), |p| p.full_name_of(name).map_err(|e| format!("{e:#}"))));
     if let Some(previews) = p.previews {
         // A preview is in its project (it's on no canvas): a member's role there reaches it.
         let pv = previews.clone();
@@ -244,7 +244,11 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // reaches it.
         r.protected_fn("previews", |_, _| Some(false));
         // The flow guard's: a preview's change's repo (its Ask a bot comment, a note's work item).
-        r.by_fn("preview-repo", move |id: &str| previews.store.row(id).ok().map(|r| r.repo));
+        r.look_fn("preview-repo", move |id: &str| match previews.store.row(id) {
+            Ok(r) => Ok(Some(r.repo)),
+            Err(roll_previews::Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        });
     }
     if let Some(apps) = p.apps {
         // A preview's own (ephemeral) environment is what rules call `preview`, so the "previews

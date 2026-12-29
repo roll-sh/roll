@@ -2371,10 +2371,7 @@ async fn answer(m: &Mcp, headers: &HeaderMap, name: &str, args: &Value, conn: &c
                 }
             }
         };
-        let release = if outside { tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, work).await.unwrap_or(false) } else {
-            work.await;
-            true
-        };
+        let release = if outside { tokio::time::timeout(roll_auth::lockdown::HELD_WAIT, work).await.unwrap_or(false) } else { work.await };
         if !release {
             let text = roll_auth::lockdown::HELD;
             result = json!({ "content": [{ "type": "text", "text": text }], "structuredContent": { "held": true, "error": text }, "isError": true });

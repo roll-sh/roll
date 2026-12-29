@@ -2578,7 +2578,8 @@ that the person asks for it themselves (403 `reveal_approval_required`).
   Instances, when more than one answered.
 - **Metering**: usage per service and environment per hour: CPU-seconds used, GB-seconds of
   memory resident while running, requests, egress bytes, build minutes. Suspended and stopped
-  instances meter nothing.
+  instances meter nothing. A finished minute is written once: while the database can't be reached
+  it isn't kept for later (`Apps::flush_meters`), unlike the other products' usage.
 - **Prices** (roll cloud, per second of real use; the dashboard shows them and the month so
   far):
 

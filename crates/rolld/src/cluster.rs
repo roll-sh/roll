@@ -69,6 +69,39 @@ pub struct ClusterArgs {
     /// `max_connections`.
     #[arg(long = "system-db-connections", env = "ROLL_SYSTEM_DB_CONNECTIONS")]
     pub system_db_connections: Option<usize>,
+    #[command(flatten)]
+    pub patience: PatienceArgs,
+}
+
+/// How long this node waits for a system database that says nothing (docs/cloud/README.md, "Shared state").
+#[derive(clap::Args, Clone, Debug)]
+pub struct PatienceArgs {
+    /// Milliseconds a call waits, with no answer to any other either, before one asks whether the database is there.
+    #[arg(long, env = "ROLL_SYSTEM_DB_SUSPECT_MS", default_value_t = ms(code_sql::Patience::DEFAULT.suspect))]
+    pub system_db_suspect_ms: u64,
+    /// Milliseconds it has then to log in and answer. After two in a row without an answer nobody waits for it.
+    #[arg(long, env = "ROLL_SYSTEM_DB_CHECK_MS", default_value_t = ms(code_sql::Patience::DEFAULT.check))]
+    pub system_db_check_ms: u64,
+    /// Milliseconds between two questions from then on, until it answers.
+    #[arg(long, env = "ROLL_SYSTEM_DB_AGAIN_MS", default_value_t = ms(code_sql::Patience::DEFAULT.again))]
+    pub system_db_again_ms: u64,
+    /// Calls that may wait for it at a time once it's asked whether it's there. One more is refused.
+    #[arg(long, env = "ROLL_SYSTEM_DB_WAITING", default_value_t = code_sql::Patience::DEFAULT.waiting)]
+    pub system_db_waiting: usize,
+    /// Milliseconds a statement is waited for beyond what it may take there (a minute).
+    #[arg(long, env = "ROLL_SYSTEM_DB_BEYOND_MS", default_value_t = ms(code_sql::Patience::DEFAULT.beyond))]
+    pub system_db_beyond_ms: u64,
+}
+
+fn ms(d: Duration) -> u64 {
+    d.as_millis() as u64
+}
+
+impl PatienceArgs {
+    fn patience(&self) -> code_sql::Patience {
+        let ms = |n: u64| Duration::from_millis(n.max(1));
+        code_sql::Patience { suspect: ms(self.system_db_suspect_ms), check: ms(self.system_db_check_ms), again: ms(self.system_db_again_ms), waiting: self.system_db_waiting.max(1), beyond: ms(self.system_db_beyond_ms) }
+    }
 }
 
 /// A child starts with the smaller share. Once the other process exits it
@@ -142,9 +175,10 @@ impl SwapBudget {
 }
 
 /// Queues has its own persistent session. The rest, including the shared
-/// LISTEN session, is capped inside code-sql.
+/// LISTEN session, is capped inside code-sql. And how long each waits is said there.
 pub fn cap_system_db(code: &crate::code::CodeArgs, on: crate::products::Products) -> anyhow::Result<()> {
     let args = &code.cluster;
+    code_sql::set_patience(args.patience.patience());
     let (Some(total), Some(url)) = (args.system_db_connections, args.system_database.as_deref().filter(|u| !u.is_empty())) else { return Ok(()) };
     let queues = usize::from(on.on(crate::products::Product::Queues));
     if !crate::listen::supervised() {

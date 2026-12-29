@@ -488,35 +488,39 @@ pub(crate) type Pair = Option<(i64, String)>;
 
 /// A turn token's live marks, by the token.
 pub(crate) fn token_marks(code: &Code, token: &str) -> (Pair, Pair) {
-    marks_of_hash(code, &crate::hash_token(token))
+    // (One whose marks can't be read counts as marked.)
+    code.db.sql().read(|c| marks_in(c, &crate::hash_token(token))).unwrap_or_else(|_| {
+        let unread = Some((crate::db::now_ms(), UNREAD_MARKS.to_string()));
+        (unread.clone(), unread)
+    })
 }
 
+/// What set a mark that is there because nobody could read whether there is one.
+pub const UNREAD_MARKS: &str = "marks roll couldn't read just now";
+
 /// A token's live marks, by its hash.
-pub(crate) fn marks_of_hash(code: &Code, hash: &str) -> (Pair, Pair) {
-    let m = code.db.sql().read(|c| Marks::read(c, Table::Token, hash)).unwrap_or_default().live(crate::db::now_ms());
-    (m.untrusted, m.private)
+pub(crate) fn marks_in(c: &Conn<'_>, hash: &str) -> code_sql::Result<(Pair, Pair)> {
+    let m = Marks::read(c, Table::Token, hash)?.live(crate::db::now_ms());
+    Ok((m.untrusted, m.private))
 }
 
 /// Set marks on a turn's roll code tokens (its grant on roll's platform was marked: one set of marks
 /// across both credentials, docs/code/bots.md §5.14).
-pub(crate) fn mark_turn(code: &Code, turn: &str, untrusted: Option<&str>, private: Option<&str>) {
+pub(crate) fn mark_turn(code: &Code, turn: &str, untrusted: Option<&str>, private: Option<&str>) -> crate::Result<()> {
     let now = crate::db::now_ms();
     let m = Marks { untrusted: untrusted.map(|w| (now, w.to_string())), private: private.map(|w| (now, w.to_string())) };
-    let r = code.db.sql().write(|c| {
+    code.db.sql().write(|c| {
         for hash in c.query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [turn], |r| r.get::<_, String>(0))? {
             m.add_to(c, Table::Token, &hash)?;
         }
         Ok::<_, crate::Error>(())
-    });
-    if let Err(e) = r {
-        tracing::warn!(error = %e, turn, "marking a turn's token from its platform grant");
-    }
+    })
 }
 
 /// The live marks of the platform grant of the turn `token_hash` is a token of, when it has one:
 /// what the turn's platform calls read counts for its roll code calls too.
-fn grant_marks(code: &Code, token_hash: &str) -> Marks {
-    let Some(p) = code.platform.get() else { return Marks::default() };
+fn grant_marks(code: &Code, token_hash: &str) -> crate::Result<Marks> {
+    let Some(p) = code.platform.get() else { return Ok(Marks::default()) };
     let grant: Option<String> = code
         .db
         .sql()
@@ -525,12 +529,10 @@ fn grant_marks(code: &Code, token_hash: &str) -> Marks {
             [token_hash],
             |r| r.get(0),
         )
-        .optional()
-        .ok()
-        .flatten();
-    let Some(grant) = grant else { return Marks::default() };
-    let (untrusted, private) = p.marks(&grant);
-    Marks { untrusted, private }
+        .optional()?;
+    let Some(grant) = grant else { return Ok(Marks::default()) };
+    let (untrusted, private) = p.marks(&grant).map_err(crate::Error::Unavailable)?;
+    Ok(Marks { untrusted, private })
 }
 
 /// The marks a routine, automation or turn keeps for good (`mcp_flow_kept`): what set each.
@@ -770,7 +772,7 @@ impl Reads {
         }
         let seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
         // A call's requests mostly name one repo: each is read once.
-        let mut ids: Vec<Option<String>> = seen.iter().map(|p| code.repo_named_by(p)).collect();
+        let mut ids: Vec<Option<String>> = seen.iter().map(|p| code.repo_named_by(p).ok().flatten()).collect();
         ids.sort();
         ids.dedup();
         ids.is_empty() || ids.into_iter().any(|id| !public(id.and_then(|id| code.db.repo_by_id(&id).ok().flatten())))
@@ -919,8 +921,8 @@ fn publishes(method: &Method, path: &str, body: Option<&Value>) -> Option<&'stat
 }
 
 /// The repo a request's path names, found as cluster routing finds it.
-fn repo_of(code: &Code, path: &str) -> Option<crate::model::RepoRow> {
-    code.repo_named_by(path).and_then(|id| code.db.repo_by_id(&id).ok().flatten())
+fn repo_of(code: &Code, path: &str) -> crate::Result<Option<crate::model::RepoRow>> {
+    Ok(code.repo_named_by(path)?.map(|id| code.db.repo_by_id(&id)).transpose()?.flatten())
 }
 
 impl Guard {
@@ -929,7 +931,7 @@ impl Guard {
         let token = crate::hash_token(bearer);
         let mut marks = code.db.sql().read(|c| Marks::read(c, Table::Token, &token))?;
         // A bot's turn: what its platform calls read too.
-        marks.merge(&grant_marks(code, &token));
+        marks.merge(&grant_marks(code, &token)?);
         let a = definition.map(|d| &d["annotations"]);
         let egress = a.is_some_and(|a| a["openWorldHint"] == true && a["readOnlyHint"] != true);
         let read_only = a.is_some_and(|a| a["readOnlyHint"] == true);
@@ -965,7 +967,8 @@ impl Guard {
             } else if let Some(place) = self.lands(method, path, body) {
                 Some(roll_auth::mcp::lands_public_call(&self.tool, &place))
             } else if actions.iter().any(|a| matches!(a, Action::Write | Action::Deploy | Action::Admin)) {
-                repo().and_then(|r| self.code.sends_out(&r)).map(|p| format!("{}, a write to {p}", self.tool))
+                // (One that can't be looked up counts.)
+                repo().map_or_else(|_| Some(crate::service::UNREAD_REPO.to_string()), |r| r.and_then(|r| self.code.sends_out(&r))).map(|p| format!("{}, a write to {p}", self.tool))
             } else {
                 None
             };
@@ -977,7 +980,7 @@ impl Guard {
             return Some((why_held(untrusted, &format!("{what} ({})", self.tool)), untrusted_until));
         }
         let action = actions.into_iter().find(|a| policy.holds(*a))?;
-        let on = repo().map(|r| format!(" on {}", r.full_name())).unwrap_or_default();
+        let on = repo().ok().flatten().map(|r| format!(" on {}", r.full_name())).unwrap_or_default();
         Some((why_acts(untrusted, &format!("needs {action} ({}{on})", self.tool)), untrusted_until))
     }
 
@@ -999,11 +1002,13 @@ impl Guard {
         let (place, params) = LANDS.iter().find_map(|(m, route, place)| matched(m, route, method, path).map(|p| (*place, p)))?;
         let param = |k: &str| params.iter().find(|(n, _)| *n == k).map(|(_, v)| *v).unwrap_or_default();
         let code = &self.code;
+        // (One that can't be looked up counts.)
+        let unread = || Some(crate::service::UNREAD_REPO.to_string());
         let public_repo = |repo: Option<String>| repo.and_then(|r| code.repo_sends_out(&r)).map(|p| format!("a bot session on {p}"));
         match place {
             Place::Subject => {
                 let (kind, id) = (body["subject"]["kind"].as_str().unwrap_or_default(), body["subject"]["id"].as_str().unwrap_or_default());
-                public_repo(matches!(kind, "change" | "work").then(|| code.repo_of(kind, id)).flatten())
+                public_repo(if matches!(kind, "change" | "work") { code.look_up_repo_of(kind, id).unwrap_or_else(|_| unread()) } else { None })
             }
             Place::Session => public_repo(code.bot_session_repo(param("id"))),
             Place::BotProfile => {
@@ -1013,10 +1018,16 @@ impl Guard {
             }
             Place::Steps => roll_auth::mcp::automation_sends_out(body),
             Place::Turn => {
-                let caller = code.caller(Some(&self.bearer)).ok()?;
+                let caller = match code.caller(Some(&self.bearer)) {
+                    Ok(caller) => caller,
+                    Err(crate::Error::Unavailable(_) | crate::Error::Internal(_)) => return public_repo(unread()),
+                    Err(_) => return None,
+                };
                 let turn = caller.bot()?.turn.as_deref()?;
-                let session = crate::bots::turn::turn_by_id(code.db.sql(), turn).ok()??.session;
-                public_repo(code.bot_session_repo(&session))
+                match crate::bots::turn::turn_by_id(code.db.sql(), turn) {
+                    Ok(turn) => public_repo(code.bot_session_repo(&turn?.session)),
+                    Err(_) => public_repo(unread()),
+                }
             }
         }
     }
@@ -1057,17 +1068,23 @@ impl Guard {
         if !(untrusted || private) {
             return Ok(false);
         }
-        // A caller that can't be read is an error, never "nothing to mark": the answer is held
-        // (with roll lowering bots' turns; off, as it always was: nothing to mark).
+        // A caller that can't be read is an error, never "nothing to mark".
         let caller = match self.code.caller(Some(bearer)) {
             Ok(c) => c,
-            Err(e) if crate::bots::lower::active(&self.code) => return Err(e),
+            Err(e) if crate::bots::lower::active(&self.code) || matches!(e, crate::Error::Unavailable(_) | crate::Error::Internal(_)) => return Err(e),
             Err(_) => return Ok(false),
         };
         if !matches!(caller, Caller::Owner { .. } | Caller::App { .. }) {
             return Ok(false);
         }
         let sql = self.code.db.sql();
+        // A bot's turn: its grant on roll's platform is marked the same (docs/code/bots.md §5.14).
+        // First, and the token's own mark last: that one says that all of it is done.
+        let turn: Option<String> = sql.query_row("SELECT turn_id FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [self.token.as_str()], |r| r.get(0)).optional()?;
+        if let Some(turn) = turn {
+            let what = if TRANSCRIPTS.contains(&self.tool.as_str()) { format!("{}, data from the user's systems", self.tool) } else { format!("{}, text by someone outside", self.tool) };
+            crate::bots::platform::token_marked(&self.code, &turn, untrusted.then_some(what.as_str()), private.then_some(self.tool.as_str()))?;
+        }
         if untrusted {
             let what = if data { format!("{}, data from the user's systems", self.tool) } else { format!("{}, text by someone outside", self.tool) };
             sql.execute(
@@ -1082,12 +1099,6 @@ impl Guard {
                  ON CONFLICT (token_hash) DO UPDATE SET private_at = excluded.private_at, private_what = excluded.private_what",
                 params![self.token, now, private_what],
             )?;
-        }
-        // A bot's turn: its grant on roll's platform is marked the same (docs/code/bots.md §5.14).
-        let turn: Option<String> = sql.query_row("SELECT turn_id FROM owner_tokens WHERE hash = ? AND turn_id IS NOT NULL", [self.token.as_str()], |r| r.get(0)).optional()?;
-        if let Some(turn) = turn {
-            let what = if TRANSCRIPTS.contains(&self.tool.as_str()) { format!("{}, data from the user's systems", self.tool) } else { format!("{}, text by someone outside", self.tool) };
-            crate::bots::platform::token_marked(&self.code, &turn, untrusted.then_some(what.as_str()), private.then_some(self.tool.as_str()));
         }
         Ok(true)
     }

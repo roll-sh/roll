@@ -554,7 +554,7 @@ impl Secrets {
     /// The directory (RFC 8555 §7.1.1). External Account Binding is required unless the CA takes
     /// devices' accounts without one.
     pub(crate) fn acme_directory(&self, ca: &str) -> Acme<Json> {
-        self.ca_of(None, ca).map_err(|_| Problem::not_found("CA"))?;
+        self.ca_of(None, ca).map_err(|e| if e.unread() { e.into() } else { Problem::not_found("CA") })?;
         let b = self.acme_base(ca)?;
         let required = !self.ca_device_attest(ca)?.without_binding();
         Ok(json!({
@@ -655,7 +655,7 @@ impl Secrets {
     /// A POST to an ACME resource: the JWS checked (its key, signature, `url` and nonce), then the
     /// resource's own work.
     pub(crate) fn acme_post(&self, ca: &str, ep: Ep, path: &str, content_type: Option<&str>, ip: Option<String>, body: &[u8]) -> Acme<Answer> {
-        self.ca_of(None, ca).map_err(|_| Problem::not_found("CA"))?;
+        self.ca_of(None, ca).map_err(|e| if e.unread() { e.into() } else { Problem::not_found("CA") })?;
         let base = self.acme_base(ca)?;
         if content_type.map(|t| t.split(';').next().unwrap_or_default().trim()) != Some("application/jose+json") {
             return Err(Problem::new("malformed", 415, "ACME requests are application/jose+json"));
