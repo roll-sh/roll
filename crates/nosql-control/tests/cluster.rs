@@ -507,7 +507,7 @@ async fn a_drain_hands_databases_over_with_nothing_lost() {
     // ship interval is 100 ms): the drain must keep them.
     owner
         .drain
-        .stop(Duration::from_millis(300), async {
+        .stop(Duration::from_millis(300), Duration::ZERO, async {
             assert!(tokio::net::TcpStream::connect(owner.edge).await.is_err(), "the edge still accepts during the products' drain");
             assert!(alive(&at_edge).await, "the edge closed a connection before its product drained");
             owner.cluster.drain(Duration::from_secs(30)).await;
