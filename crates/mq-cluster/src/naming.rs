@@ -112,6 +112,7 @@ impl Cluster {
     pub(crate) async fn keep_log(&self, row: &str) {
         let parts = meta::split_key(row);
         let [vhost, name] = parts[..] else { return };
+        // Of a queue in parts only the first one's node: two that disagree would write it over in turn.
         let Some(served) = self.owned.read().get(&queue_key(vhost, name, 0)).map(|o| o.generation.clone()) else { return };
         let kept = async {
             let history = self.meta.history(kind::QUEUE, row).await?;

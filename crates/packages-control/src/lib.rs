@@ -137,12 +137,11 @@ impl Packages {
 
     /// A package's full name as rules name it (`acme/shop/web`, lowercase), when it exists (in the
     /// trash too): roll-access's resolver for kind `package`. `None`: no such package (404).
-    pub fn full_name_of(&self, name: &str) -> Option<String> {
+    pub fn full_name_of(&self, name: &str) -> anyhow::Result<Option<String>> {
         let name = name.to_ascii_lowercase();
-        let (owner, rest) = name.split_once('/')?;
-        let o = self.owners.owner(owner).ok()??;
-        let p = self.db.read(|c| store::package(c, &o.id, rest)).ok()??;
-        Some(format!("{}/{}", o.name, p.name))
+        let Some((owner, rest)) = name.split_once('/') else { return Ok(None) };
+        let Some(o) = self.owners.owner(owner).map_err(|e| anyhow::anyhow!("{e}"))? else { return Ok(None) };
+        Ok(self.db.read(|c| store::package(c, &o.id, rest))?.map(|p| format!("{}/{}", o.name, p.name)))
     }
 
     /// How many packages an owner holds, the trash's included (an org holding any can't be

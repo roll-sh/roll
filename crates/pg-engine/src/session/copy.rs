@@ -1064,6 +1064,7 @@ impl Session {
                         if let Some(t) = lines.trailer() {
                             dest.put(t)?;
                         }
+                        ctx.check_now()?;
                         dest.end()?;
                         mark = ctx.notices.borrow().len();
                         Ok(())

@@ -21,12 +21,14 @@ mod pgss;
 pub(crate) mod litplan;
 mod plandeps;
 mod prepared;
+mod temp;
 pub mod sink;
 mod utility;
 pub(crate) use utility::{LIST_QUOTE, split_guc_list};
 pub(crate) use utility::set_value;
 pub(crate) use utility::routine_set;
 
+use ddl::temp::TempDrop;
 use crate::error::{Error, Result, code};
 use crate::exec::{ExecCtx, Row, collect};
 use crate::sql::binder::ast::inner;
@@ -517,10 +519,11 @@ pub struct Session {
     /// The server's loop clears `cancel` when it waits for the client (else a transaction's
     /// start does: an embedded caller's cancel ends with the statement it meant).
     pub reads_clear_cancel: bool,
-    /// The running statement's waits are armed (`exec::arm_statement_waits`): its
-    /// statement_timeout runs from when it started, across everything it does. Each
-    /// statement of a query string and each extended-protocol message starts it afresh.
+    /// The running statement's timeout is armed (`exec::arm_statement_timeout`): it runs from when
+    /// it started, across everything it does. Each statement of a query string and each extended-protocol message starts it afresh.
     waits_armed: bool,
+    /// The catalog version in which the session's temporary schema was found empty as it began (`own_schema_is_empty`).
+    temp_empty_at: Option<u64>,
     /// Its notification listener (`listener`).
     listener: std::cell::OnceCell<crate::notify::ListenerHandle>,
     /// NOTICE / WARNING messages for the client.
@@ -731,6 +734,7 @@ impl Session {
             cancel: Arc::new(AtomicBool::new(false)),
             reads_clear_cancel: false,
             waits_armed: false,
+            temp_empty_at: None,
             listener: std::cell::OnceCell::new(),
             notices: Vec::new(),
             infer_params: false,
@@ -841,18 +845,7 @@ impl Session {
             );
             (after(v), e.fatal())
         });
-        // (transaction_timeout SET in the block and not yet armed by a statement runs from
-        // now.)
-        let tt = st.hot().transaction_timeout;
-        let txn = self.txn.as_ref().and_then(|t| {
-            let mut t = t.borrow_mut();
-            if tt <= 0 {
-                t.txn_deadline = None;
-            } else if t.txn_deadline.is_none() {
-                t.txn_deadline = Some(after(tt));
-            }
-            t.txn_deadline
-        });
+        let txn = st.limits().deadline();
         match (idle, txn) {
             (Some((i, e)), Some(d)) if i <= d => Some((i, e)),
             (_, Some(d)) => Some((d, crate::txn::locks::transaction_timeout())),
@@ -1034,16 +1027,9 @@ impl Session {
         txn.backend_proc = Some(self.state.proc.clone());
         self.state.proc.set_owner(txn.id);
         self.state.temp_used.set(false);
-        let lt = self.state.settings.borrow().lock_timeout();
-        if lt > 0 {
-            txn.lock_timeout = Some(std::time::Duration::from_millis(lt as u64));
-        }
-        // StartTransaction: transaction_timeout runs from here.
-        let tt = self.state.settings.borrow().hot().transaction_timeout;
-        if tt > 0 {
-            txn.txn_deadline =
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(tt as u64));
-        }
+        // (A block's run since its BEGIN, before anything needed its transaction.)
+        let block = self.status != TxnStatus::Idle;
+        txn.limits = if block { self.state.settings.borrow().limits() } else { self.state.settings.borrow_mut().start_limits() };
         txn_settings(&self.state, iso, ro);
         if self.status == TxnStatus::Idle {
             default_deferrable(&self.state);
@@ -1082,15 +1068,6 @@ impl Session {
             let _ = self.finish_txn(false);
             return Err(e);
         }
-        // ON COMMIT DELETE ROWS / DROP of temporary tables (PreCommit_on_commit_actions).
-        if commit
-            && self.txn.is_some()
-            && !self.state.on_commit.borrow().is_empty()
-            && let Err(e) = self.run_on_commit_actions()
-        {
-            let _ = self.finish_txn(false);
-            return Err(e);
-        }
         // Holdable cursors run into a store before the transaction commits (failing, it
         // rolls back).
         if commit
@@ -1116,6 +1093,24 @@ impl Session {
         })() {
             let _ = self.finish_txn(false);
             return Err(e);
+        }
+        // ON COMMIT DELETE ROWS / DROP of temporary tables (PreCommit_on_commit_actions), after the
+        // cursors that read them are held or closed (PreCommit_Portals): the COMMIT failed beside one that was open.
+        if commit
+            && self.txn.is_some()
+            && !self.state.on_commit.borrow().is_empty()
+            && let Err(e) = self.run_on_commit_actions()
+        {
+            let _ = self.finish_txn(false);
+            return Err(e);
+        }
+        // (What it raised couldn't be sent, and nothing looked since: the interrupt PostgreSQL takes at the send.)
+        if commit
+            && self.txn.is_some()
+            && let Some(end) = crate::exec::client_end().filter(|e| e.unsent)
+        {
+            let _ = self.finish_txn(false);
+            return Err(end.error);
         }
         // XACT_EVENT_PRE_COMMIT: postgres_fdw's remote transactions commit first (a failure
         // aborts the local one).
@@ -1218,25 +1213,14 @@ impl Session {
             .filter(|t| t.partkey.is_none())
             .map(|t| format!("ONLY {}", name(t)))
             .collect();
-        let drop: Vec<String> = live
-            .iter()
-            .filter(|(_, drop)| *drop)
-            .filter_map(|(oid, _)| cat.tables.get(oid).map(|t| name(t)))
-            .collect();
+        let drop: Vec<u32> = live.iter().filter(|(_, drop)| *drop).map(|(oid, _)| *oid).collect();
         *self.state.on_commit.borrow_mut() = live.into_iter().filter(|(_, d)| !d).collect();
-        let mut stmts = Vec::new();
         if !truncate.is_empty() {
-            stmts.push(format!("TRUNCATE TABLE {}", truncate.join(", ")));
-        }
-        if !drop.is_empty() {
-            stmts.push(format!("DROP TABLE IF EXISTS {} CASCADE", drop.join(", ")));
-        }
-        for sql in stmts {
+            let sql = format!("TRUNCATE TABLE {}", truncate.join(", "));
             let parsed = crate::sql::parse::parse(&sql)?;
-            let Some(node) = parsed.first().and_then(|s| s.stmt.as_deref()).and_then(inner) else {
-                continue;
+            let Some(node) = parsed.first().and_then(|s| s.stmt.as_deref()).and_then(inner).cloned() else {
+                return Err(crate::error::internal("ON COMMIT DELETE ROWS"));
             };
-            let node = node.clone();
             // The server does this, whoever the current user is, without notices.
             self.state
                 .definer
@@ -1245,7 +1229,11 @@ impl Session {
             let before = self.notices.len();
             self.state.on_commit_truncating.set(true);
             let held = self.state.notice_hold.replace(self.state.notice_hold.get() + 1);
-            let r = self.with_ctx(&[], |ctx| ddl::execute(ctx, &node, "").map(|_| ()));
+            // (Also at the end of a read-only transaction: it failed at its COMMIT.)
+            let r = self.with_ctx(&[], |ctx| {
+                let _writable = ddl::temp::Writable::new(ctx);
+                ddl::execute(ctx, &node, "").map(|_| ())
+            });
             self.state.notice_hold.set(held);
             self.state.on_commit_truncating.set(false);
             self.notices.truncate(before);
@@ -1268,6 +1256,9 @@ impl Session {
                     e
                 }
             })?;
+        }
+        if !drop.is_empty() {
+            self.drop_temporary(&TempDrop::OnCommit(drop))?;
         }
         Ok(())
     }
@@ -1296,6 +1287,7 @@ impl Session {
             // now, not at the ROLLBACK (their ParameterStatus goes with the error).
             if self.status == TxnStatus::InBlock {
                 self.state.settings.borrow_mut().abort_level();
+                self.state.settings.borrow().limits().stop();
                 self.top_aborted = !self.txn.as_ref().is_some_and(|t| t.borrow().in_savepoint());
             }
             let first = self.status == TxnStatus::InBlock;
@@ -1382,6 +1374,7 @@ impl Session {
         self.implicit = false;
         self.txn_time = Self::now();
         self.txn_opts = Some(opts);
+        self.state.settings.borrow_mut().start_limits();
         self.chain_base = None;
         self.status = TxnStatus::InBlock;
     }
@@ -1413,7 +1406,7 @@ impl Session {
                 t.deferrable = self.state.settings.borrow().bool("transaction_deferrable");
             }
             if !std::mem::replace(&mut self.waits_armed, true) {
-                crate::exec::arm_statement_waits(&mut t, &self.state.settings.borrow());
+                crate::exec::arm_statement_timeout(&mut t, &self.state.settings.borrow());
             }
             t.begin_statement(!self.state.no_snapshot.get())?;
             if let Some(s) = &self.utility_snapshot {
@@ -2832,6 +2825,10 @@ impl Session {
                     drop(put);
                     made = collect(&bq.plan, ctx, None)?;
                 }
+                // (A cancel while the last row went out.)
+                if sent.is_some() {
+                    ctx.txn.borrow().check_cancel()?;
+                }
                 if let (Some(a), Some(ae_start)) = (&ae, ae_start) {
                     let secs = ae_start.elapsed().as_secs_f64();
                     if ae_instr.is_some() {
@@ -4071,6 +4068,7 @@ impl Session {
                     set_deferrable(&self.state, &t.options);
                     self.txn_time = self.txn_start_time();
                     self.txn_opts = Some((iso, ro));
+                    self.state.settings.borrow_mut().start_limits();
                 }
                 self.chain_base = None;
                 self.status = TxnStatus::InBlock;
@@ -4231,6 +4229,7 @@ impl Session {
         self.finish_txn(commit && !failed)?;
         self.status = TxnStatus::InBlock;
         self.txn_opts = opts;
+        self.state.settings.borrow_mut().start_limits();
         match deferrable {
             Some(d) => {
                 let mut st = self.state.settings.borrow_mut();
@@ -4520,7 +4519,7 @@ impl Session {
                 // The owner is locked until the database is there (shdepLockAndCheckObject).
                 let mut txn = self.state.db.begin(Isolation::ReadCommitted, false, self.cancel.clone());
                 txn.lock_peer = Some(self.state.lock_owner);
-                txn.lock_timeout = Some(self.state.settings.borrow().lock_timeout()).filter(|t| *t > 0).map(|t| std::time::Duration::from_millis(t as u64));
+                txn.limits = self.state.settings.borrow_mut().start_limits();
                 if let Some(oid) = Some(owner_oid).filter(|o| *o >= crate::catalog::FIRST_USER_OID) {
                     let key = crate::txn::locks::object_key(0, crate::session::ddl::ROLE_CLASS, oid, 0);
                     cluster.lock_shared(&mut txn, &key, crate::txn::locks::LockMode::AccessShare)?;
@@ -4600,72 +4599,9 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.finish_txn(false);
-        // RemoveTempRelationsCallback: the session's temporary objects go with it (done by
-        // the server, whoever the current user is), quietly, before the session is gone:
-        // another session looking at the schema afterwards finds it empty. (Concurrent DDL
-        // of other sessions merges with the drop at commit.)
-        let own_temp = |me: &Self| {
-            let cat = me.state.db.catalog();
-            let own = me.state.temp_schema();
-            cat.schemas.values().filter(|s| s.name == own).any(|s| {
-                cat.tables.values().any(|t| t.schema == s.oid)
-                    || cat.views.values().any(|v| v.schema == s.oid)
-                    || cat.sequences.values().any(|q| q.schema == s.oid)
-                    || cat.functions.values().any(|f| f.schema == s.oid)
-            })
-        };
-        if own_temp(self) {
-            self.state
-                .definer
-                .borrow_mut()
-                .push(crate::catalog::BOOTSTRAP_SUPERUSER_OID);
-            for _ in 0..20 {
-                let ok = self.drop_temp_objects(false).is_ok();
-                let _ = self.finish_txn(false);
-                if ok || !own_temp(self) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            self.state.definer.borrow_mut().pop();
-            // Still there: the next session in this proc slot (its pg_temp_N) drops them before
-            // it uses the schema, as InitTempTableNamespace's RemoveTempRelations does, and
-            // doesn't find them as its own (`Engine::connect`).
-            if own_temp(self) {
-                self.state.db.temp_leftovers.store(true, Ordering::Relaxed);
-            }
-        }
-        // Leftovers of sessions that couldn't clean up go with the database's last session.
-        let has_temp = |me: &Self| {
-            let cat = me.state.db.catalog();
-            cat.schemas
-                .values()
-                .filter(|s| s.name.starts_with("pg_temp_"))
-                .any(|s| {
-                    cat.tables.values().any(|t| t.schema == s.oid)
-                        || cat.views.values().any(|v| v.schema == s.oid)
-                        || cat.sequences.values().any(|q| q.schema == s.oid)
-                })
-        };
-        if has_temp(self) {
-            self.state.db.temp_cleanups.fetch_add(1, Ordering::SeqCst);
-            if self.state.db.sessions.load(Ordering::SeqCst) == 1 {
-                self.state
-                    .definer
-                    .borrow_mut()
-                    .push(crate::catalog::BOOTSTRAP_SUPERUSER_OID);
-                for _ in 0..20 {
-                    let ok = self.drop_temp_objects(true).is_ok();
-                    let _ = self.finish_txn(false);
-                    if ok || !has_temp(self) {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                self.state.definer.borrow_mut().pop();
-            }
-            self.state.db.temp_cleanups.fetch_sub(1, Ordering::SeqCst);
-        }
+        // RemoveTempRelationsCallback: the session's temporary objects go with it, before the session is gone:
+        // another session looking at the schema afterwards finds it empty.
+        self.end_temp();
         self.state.db.notify.detach(self.state.pid);
         self.state.db.sessions.fetch_sub(1, Ordering::Relaxed);
         self.state.db.touch();
@@ -4826,16 +4762,9 @@ pub(crate) fn end_txn_midway(ctx: &ExecCtx, commit: bool, chain: bool) -> Result
         next.vxid = ctx.sess.proc.begin();
         next.backend_proc = Some(ctx.sess.proc.clone());
         ctx.sess.proc.set_owner(next.id);
-        next.lock_timeout = t.lock_timeout;
         // (statement_timeout is the statement's, across its transactions: a CONCURRENTLY
-        // command's waits in its later ones time out as 18.6's do. transaction_timeout runs
-        // from each StartTransaction.)
+        // command's waits in its later ones time out as 18.6's do.)
         next.deadline = t.deadline;
-        next.deadlock_timeout = t.deadlock_timeout;
-        let tt = ctx.sess.settings.borrow().hot().transaction_timeout;
-        if tt > 0 {
-            next.txn_deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(tt as u64));
-        }
         next.seq_last = t.seq_last.clone();
         next
     };
@@ -4857,6 +4786,8 @@ pub(crate) fn end_txn_midway(ctx: &ExecCtx, commit: bool, chain: bool) -> Result
         .settings
         .borrow_mut()
         .end_transaction(commit && r.is_ok());
+    // (Only now: until its end, what the old transaction sets is for its own waits.)
+    ctx.txn.borrow_mut().limits = ctx.sess.settings.borrow_mut().start_limits();
     crate::exec::pgstat::clear_snapshot(ctx.sess);
     txn_settings(ctx.sess, iso, ro);
     // Cursors end with the transaction, except holdable ones and those a loop is reading.

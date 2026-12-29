@@ -537,7 +537,7 @@ fn may_answer(code: &Code, caller: &Caller, r: &RequestRow) -> Result<bool> {
             if kind == "chat" {
                 return Ok(me.as_deref() == Some(subject.as_str()));
             }
-            Ok(match repo.and_then(|id| code.db.repo_by_id(&id).ok().flatten()) {
+            Ok(match repo.map(|id| code.db.repo_by_id(&id)).transpose()?.flatten() {
                 Some(repo) => Code::team_writes(caller, &repo),
                 None => false,
             })

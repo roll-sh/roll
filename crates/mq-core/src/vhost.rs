@@ -1,6 +1,6 @@
 //! A virtual host: its exchanges, queues and bindings, routing and publishing.
 
-use crate::broker::Broker;
+use crate::broker::{Bindings, Broker};
 use crate::deadletter;
 use crate::delayed::Delayed;
 use crate::error::{ACCESS_REFUSED, AmqpError, NOT_FOUND, PRECONDITION_FAILED, Result};
@@ -345,6 +345,11 @@ pub(crate) fn meta_of(vhost: &str, row: &Value) -> QueueMeta {
     }
 }
 
+/// How long deleting a queue's row is tried.
+const ROW_TRIED_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long whoever deletes a queue waits for that.
+const ROW_GONE_WITHIN: std::time::Duration = std::time::Duration::from_secs(45);
+
 impl VHost {
     pub(crate) fn new(broker: Weak<Broker>, info: VHostInfo) -> Arc<Self> {
         let own = broker.upgrade().map(|b| b.config.vhost_own).unwrap_or_default();
@@ -653,30 +658,13 @@ impl VHost {
             return Err(AmqpError::access_refused("operation not permitted on the default exchange"));
         }
         let kind = ExchangeKind::parse(kind_name, &args)?;
+        // One that's there needs neither the lock nor the metadata.
+        if let Some(ex) = self.exchange(name) {
+            return self.same_exchange(ex, &kind, durable, auto_delete, internal, &args);
+        }
         let _g = self.topo.lock().await;
         if let Some(ex) = self.exchange(name) {
-            let (vh, what) = (&self.name, "exchange");
-            if ex.kind.name() != kind.name() {
-                return Err(inequivalent("type", what, name, vh, kind.name(), ex.kind.name()));
-            }
-            if ex.durable != durable {
-                return Err(inequivalent("durable", what, name, vh, durable, ex.durable));
-            }
-            if ex.auto_delete != auto_delete {
-                return Err(inequivalent("auto_delete", what, name, vh, auto_delete, ex.auto_delete));
-            }
-            if ex.internal != internal {
-                return Err(inequivalent("internal", what, name, vh, internal, ex.internal));
-            }
-            let (a, b) = (args.get("alternate-exchange"), ex.args.get("alternate-exchange"));
-            if a.map(|v| v.as_str()) != b.map(|v| v.as_str()) {
-                return Err(AmqpError::precondition(format!(
-                    "inequivalent arg 'alternate-exchange' for exchange '{name}' in vhost '{vh}': received {} but current is {}",
-                    describe_arg(a),
-                    describe_arg(b)
-                )));
-            }
-            return Ok(ex);
+            return self.same_exchange(ex, &kind, durable, auto_delete, internal, &args);
         }
         if name.starts_with("amq.") {
             return Err(AmqpError::access_refused(format!("exchange name '{name}' contains reserved prefix 'amq.*'")));
@@ -694,6 +682,32 @@ impl VHost {
             self.broker().meta.put(kind::EXCHANGE, &meta::key(&[&self.name, name]), &v).await?;
         }
         self.exchanges.write().insert(name.to_string(), ex.clone());
+        Ok(ex)
+    }
+
+    /// `ex` declared again: it must be what's wanted.
+    fn same_exchange(&self, ex: ExchangeRef, kind: &ExchangeKind, durable: bool, auto_delete: bool, internal: bool, args: &FieldTable) -> Result<ExchangeRef> {
+        let (vh, what, name) = (&self.name, "exchange", ex.name.as_str());
+        if ex.kind.name() != kind.name() {
+            return Err(inequivalent("type", what, name, vh, kind.name(), ex.kind.name()));
+        }
+        if ex.durable != durable {
+            return Err(inequivalent("durable", what, name, vh, durable, ex.durable));
+        }
+        if ex.auto_delete != auto_delete {
+            return Err(inequivalent("auto_delete", what, name, vh, auto_delete, ex.auto_delete));
+        }
+        if ex.internal != internal {
+            return Err(inequivalent("internal", what, name, vh, internal, ex.internal));
+        }
+        let (a, b) = (args.get("alternate-exchange"), ex.args.get("alternate-exchange"));
+        if a.map(|v| v.as_str()) != b.map(|v| v.as_str()) {
+            return Err(AmqpError::precondition(format!(
+                "inequivalent arg 'alternate-exchange' for exchange '{name}' in vhost '{vh}': received {} but current is {}",
+                describe_arg(a),
+                describe_arg(b)
+            )));
+        }
         Ok(ex)
     }
 
@@ -715,6 +729,10 @@ impl VHost {
         if if_unused && (ex.binding_count() > 0 || has_dest_bindings) {
             return Err(AmqpError::precondition(format!("exchange '{name}' in vhost '{}' in use", self.name)));
         }
+        // The metadata first: if that fails, nothing has changed.
+        if ex.durable {
+            self.broker().meta.delete(kind::EXCHANGE, &meta::key(&[&self.name, name])).await?;
+        }
         self.exchanges.write().remove(name);
         // Bindings from this exchange.
         for b in ex.bindings() {
@@ -735,9 +753,6 @@ impl VHost {
             d.destroy();
         }
         self.dedup.lock().remove(name);
-        if ex.durable {
-            self.broker().meta.delete(kind::EXCHANGE, &meta::key(&[&self.name, name])).await?;
-        }
         Ok(())
     }
 
@@ -790,7 +805,7 @@ impl VHost {
             let row = self.claim_queue(&name, &v).await?;
             // One that's new here has none yet.
             let mine = meta::generation_of(&row) == meta.generation;
-            let bindings = if mine { Vec::new() } else { self.broker().bindings_to(self, &name).await? };
+            let bindings = if mine { Vec::new() } else { Bindings::default().of(&self.broker(), self, |b| b.dest == Dest::queue(&name)).await? };
             unopened::open(&self.me(), meta_of(&self.name, &row), unopened::OPENS_WITHIN).await;
             bindings.into_iter().for_each(|b| self.restore_binding(b));
             let q = self.queue(&name).ok_or_else(|| AmqpError::internal(format!("queue '{name}' is gone")))?;
@@ -899,7 +914,7 @@ impl VHost {
             s.log_key = format!("{}/p{i}", start.log_key);
             parts.push(place(s).await?);
         }
-        Ok(crate::queue::partitioned::spawn(start.meta, kind, parts))
+        Ok(crate::queue::partitioned::spawn(start.meta, kind, parts, start.host))
     }
 
     pub(crate) fn queue_config(&self, kind: QueueType, args: &FieldTable, name: &str) -> Result<QueueConfig> {
@@ -968,29 +983,64 @@ impl VHost {
         let (reply, rx) = oneshot::channel();
         q.send(QueueCmd::Delete { if_unused, if_empty, reply }).await?;
         let n = rx.await.map_err(|_| AmqpError::not_found(format!("queue '{name}' in vhost '{}'", self.name)))??;
+        self.row_gone(&q).await?;
         Ok(n)
     }
 
-    /// Cleanup after a queue is gone: bindings, metadata, auto-delete exchanges.
+    /// A queue was deleted here: wait until its row is, too.
+    pub async fn row_gone(&self, q: &QueueRef) -> Result<()> {
+        if !q.meta.durable || q.meta.exclusive() {
+            return Ok(());
+        }
+        let mut gone = q.shared.row_gone.subscribe();
+        match tokio::time::timeout(ROW_GONE_WITHIN, gone.wait_for(|g| g.is_some())).await {
+            Ok(Ok(g)) if *g == Some(true) => Ok(()),
+            Ok(_) => Err(AmqpError::internal(format!("queue '{}' in vhost '{}' is empty now, but still there: the metadata can't be written", q.meta.name, self.name))),
+            Err(_) => Err(AmqpError::internal(format!("queue '{}' in vhost '{}' is empty now, and may still be there: the metadata doesn't answer", q.meta.name, self.name))),
+        }
+    }
+
+    /// Cleanup after a queue is gone: metadata, bindings, auto-delete exchanges.
     async fn after_queue_removed(&self, q: &QueueRef) {
         let _g = self.topo.lock().await;
+        let broker = self.broker();
+        let durable = q.meta.durable && !q.meta.exclusive();
+        // While the row is there so is the queue, for every other node: then it is here again, too,
+        // with its bindings. Deleting the row much later could take a queue that's in use again.
+        // (Its owner on another node has seen to it already.)
+        let gone = !durable || *q.shared.row_gone.borrow() == Some(true) || self.try_delete_row(&q.meta).await;
+        if !gone {
+            broker.learn_again(kind::QUEUE, meta::key(&[&self.name, &q.meta.name]));
+        }
         let dest = Dest::queue(&q.meta.name);
         let sources = self.reverse.lock().remove(&dest).unwrap_or_default();
         for s in sources {
             if let Some(src) = self.exchange(&s) {
-                for b in src.bindings().into_iter().filter(|b| b.dest == dest) {
-                    src.unbind(&b.dest, &b.routing_key, &b.args);
-                    self.delete_binding_meta(&b).await;
+                // (Their rows went with the queue's.)
+                src.unbind_dest(&dest);
+                if gone {
+                    self.maybe_auto_delete_exchange(&src).await;
                 }
-                self.maybe_auto_delete_exchange(&src).await;
             }
         }
-        if q.meta.durable && q.meta.exclusive_owner.is_none() {
-            let broker = self.broker();
-            if let Err(e) = self.delete_row(&q.meta).await {
-                warn!(queue = %q.meta.name, error = %e, "failed to delete queue metadata");
-            }
+        if durable && gone {
             broker.on_queue_deleted(&self.name, &q.meta.name).await;
+        }
+        q.shared.row_gone.send_replace(Some(gone));
+    }
+
+    /// Whether a queue's row is gone, after a few tries.
+    async fn try_delete_row(&self, q: &QueueMeta) -> bool {
+        let began = tokio::time::Instant::now();
+        loop {
+            match self.delete_row(q).await {
+                Ok(()) => return true,
+                Err(e) if began.elapsed() >= ROW_TRIED_FOR => {
+                    warn!(vhost = %self.name, queue = %q.name, error = %format!("{e:#}"), "a queue was emptied, but can't be deleted: its metadata can't be written");
+                    return false;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+            }
         }
     }
 
@@ -1001,7 +1051,7 @@ impl VHost {
             if meta::generation_of(&row) != q.generation && !meta::same_queue(&meta.history(kind::QUEUE, &key).await?, &q.generation) {
                 break;
             }
-            if meta.delete_at(kind::QUEUE, &key, version).await? {
+            if meta.delete_queue(&self.name, &q.name, version).await? {
                 break;
             }
         }
@@ -1037,7 +1087,9 @@ impl VHost {
         if source.is_empty() || (dest.kind == DestKind::Exchange && dest.name.is_empty()) {
             return Err(AmqpError::access_refused("operation not permitted on the default exchange"));
         }
-        let _g = self.topo.lock().await;
+        // One that's there needs neither the lock nor the metadata.
+        let bound = self.exchange(source).is_some_and(|src| src.has_binding(&dest, routing_key, &args));
+        let _g = if bound { None } else { Some(self.topo.lock().await) };
         let src = self.exchange_or_404(source)?;
         match dest.kind {
             DestKind::Queue => {
@@ -1055,18 +1107,20 @@ impl VHost {
                 return Err(AmqpError::precondition(format!("Invalid x-match field value {}; expected all, any, all-with-x, or any-with-x", m.to_json())));
             }
         }
-        if src.bind(dest.clone(), routing_key, args.clone()) {
-            self.reverse.lock().entry(dest.clone()).or_default().insert(source.to_string());
-            if src.durable && self.dest_durable(&dest) {
-                let b = Binding { source: source.into(), dest: dest.clone(), routing_key: routing_key.into(), args: args.clone() };
-                let v = json!({
-                    "source": source, "vhost": self.name, "destination": dest.name,
-                    "destination_type": match dest.kind { DestKind::Queue => "queue", DestKind::Exchange => "exchange" },
-                    "routing_key": routing_key, "arguments": args.to_json(),
-                });
-                self.broker().meta.put(kind::BINDING, &Self::binding_key(&b, &self.name), &v).await?;
-            }
+        if src.has_binding(&dest, routing_key, &args) {
+            return Ok(());
         }
+        // The metadata first: what's bound here is bound everywhere, or soon will be.
+        if src.durable && self.dest_durable(&dest) {
+            let b = Binding { source: source.into(), dest: dest.clone(), routing_key: routing_key.into(), args: args.clone() };
+            let v = json!({
+                "source": source, "vhost": self.name, "destination": dest.name,
+                "destination_type": match dest.kind { DestKind::Queue => "queue", DestKind::Exchange => "exchange" },
+                "routing_key": routing_key, "arguments": args.to_json(),
+            });
+            self.broker().meta.put(kind::BINDING, &Self::binding_key(&b, &self.name), &v).await?;
+        }
+        self.restore_binding(Binding { source: source.into(), dest, routing_key: routing_key.into(), args });
         Ok(())
     }
 
@@ -1081,8 +1135,12 @@ impl VHost {
         } else {
             self.exchange_or_404(&dest.name)?;
         }
-        if src.unbind(&dest, routing_key, &args) {
+        if src.has_binding(&dest, routing_key, &args) {
             let b = Binding { source: source.into(), dest: dest.clone(), routing_key: routing_key.into(), args };
+            if src.durable && self.dest_durable(&b.dest) {
+                self.broker().meta.delete(kind::BINDING, &Self::binding_key(&b, &self.name)).await?;
+            }
+            src.unbind(&b.dest, &b.routing_key, &b.args);
             self.after_unbind(&src, &b).await;
         }
         // Unbinding something that doesn't exist is fine (like RabbitMQ).
@@ -1095,7 +1153,6 @@ impl VHost {
         {
             set.remove(&src.name);
         }
-        self.delete_binding_meta(b).await;
         self.maybe_auto_delete_exchange(src).await;
     }
 
@@ -1107,7 +1164,9 @@ impl VHost {
     }
 
     async fn delete_binding_meta(&self, b: &Binding) {
-        let _ = self.broker().meta.delete(kind::BINDING, &Self::binding_key(b, &self.name)).await;
+        if let Err(e) = self.broker().meta.delete(kind::BINDING, &Self::binding_key(b, &self.name)).await {
+            warn!(vhost = %self.name, exchange = %b.source, to = %b.dest.name, error = %format!("{e:#}"), "a binding's row can't be deleted; it's bound again if both are declared anew");
+        }
     }
 
     /// Restore a binding at startup without touching the metadata store.
@@ -1127,6 +1186,10 @@ impl VHost {
         let d = Delayed::start(self.me.clone(), name, true).await?;
         self.delayed.lock().insert(name.to_string(), d);
         Ok(())
+    }
+
+    pub(crate) fn has_delayed(&self, name: &str) -> bool {
+        self.delayed.lock().contains_key(name)
     }
 
     pub(crate) fn restore_queue(&self, q: QueueRef) {
@@ -1230,10 +1293,12 @@ impl VHost {
             && delay > 0
         {
             let d = self.delayed.lock().get(exchange).cloned();
+            // Without its log, which couldn't be opened yet, it can't keep the message: letting go of
+            // the ticket says no.
             if let Some(d) = d {
                 d.schedule(msg, delay as u64, confirm).await;
-                return Ok(PublishOutcome { routed: 1, confirm: None });
             }
+            return Ok(PublishOutcome { routed: 1, confirm: None });
         }
         if ex.kind == ExchangeKind::Dedup && self.exchange_duplicate(&ex, &msg, &mut confirm) {
             return Ok(PublishOutcome { routed: 1, confirm });
@@ -1606,6 +1671,7 @@ impl VHost {
     /// Drop a queue another node deleted; returns the local handle (a cluster router).
     pub(crate) fn forget_queue(&self, name: &str) -> Option<QueueRef> {
         let q = self.queues.write().remove(name)?;
+        q.shared.row_gone.send_replace(Some(true));
         let dest = Dest::queue(name);
         let sources = self.reverse.lock().remove(&dest).unwrap_or_default();
         for s in sources {
