@@ -351,7 +351,7 @@ impl Front {
                 let arriving = async {
                     let (from, resume) = m.seal.receive(&m.cluster.config().advertise_url, &hop.tenant, &mut io).await?;
                     // What this node remembers of the owner is older than what brought it here.
-                    m.cluster.forget(&key(&hop.tenant));
+                    m.cluster.forget_now(&key(&hop.tenant));
                     let mine = matches!(m.cluster.route_async(&key(&hop.tenant)).await, Ok(Route::Local(_)));
                     Ok::<_, std::io::Error>(take(&mut io, mine).await?.then_some((from, resume)))
                 };
