@@ -234,7 +234,8 @@ async fn a2_a_sort_copies_no_table() {
     all(&mut c, "SET cte_max_recursion_depth = 100000; CREATE TABLE short (id INT PRIMARY KEY, b TEXT, n INT);
         INSERT INTO short WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 12000) SELECT n, REPEAT(CHAR(97 + n % 26), 2000), n FROM q").await;
     // (Each row is before all that came, so none is dropped before it is taken in.)
-    for (table, most) in [("short", 1.25), ("b", 1.95)] {
+    // (With the copy it was 1.5 to 2.1 times for the short ones, without it 0.9 to 1.2, and 1.7 to 2.0 for the long.)
+    for (table, most) in [("short", 1.35), ("b", 2.2)] {
         let (sort, reads) = (format!("SELECT id, b FROM {table} ORDER BY n DESC LIMIT 200"), format!("SELECT MAX(LENGTH(b)), COUNT(*) FROM {table}"));
         let mut seen = Vec::new();
         for _ in 0..5 {
