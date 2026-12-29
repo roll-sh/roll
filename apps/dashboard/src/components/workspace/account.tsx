@@ -1,8 +1,6 @@
-import { Cable, ChartNoAxesColumn, Check, ChevronsUpDown, CircleUserRound, KeyRound, LogOut, Plus, Settings, UserRound, Users } from "lucide-react";
+import { Cable, ChartNoAxesColumn, ChevronsUpDown, CircleUserRound, KeyRound, LogOut, Plus, Settings, UserRound, Users } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import type { Owner } from "@/lib/code-api";
-import { codeShell } from "@/lib/code-shell";
+import { useCallback, useRef, useState, type KeyboardEvent } from "react";
 import { useSession } from "@/lib/accounts-session";
 import { useOperatorToken } from "@/lib/code-token";
 import { Link } from "@/components/link";
@@ -13,7 +11,7 @@ import { useSigninHref } from "@/lib/signin-href";
 import { seedColor } from "@/lib/agents-identity";
 import { showAgents } from "@/lib/agents-surface";
 import { tint } from "../agents/identity";
-import { chooseOwner, useShownOwner } from "../agents/use-connection";
+import { useShownOwner } from "../agents/use-connection";
 import { openGatewayMe } from "../agents/gateway/popup-state";
 import { useDismiss, walkArrows } from "@/components/menu-keys";
 import { signOutHere } from "../sign-out-here";
@@ -37,8 +35,9 @@ export function PersonAvatar({ name, size = 22 }: { name: string; size?: number 
 
 /**
  * Who's signed in, at the foot of the sidebar (Linear's account row): a menu that opens upward
- * with the owner to work as (admins can be any), Connections (tokens, approvals, the audit log;
- * Home's "Connect an agent" makes a new one), the agents' settings and signing out.
+ * with their profile and organisations, Connections (tokens, approvals, the audit log; Home's
+ * "Connect an agent" makes a new one), the agents' settings and signing out. Whose things show is the
+ * space's (docs/desks.md), never picked here.
  */
 export function AccountMenu() {
   const shown = useShownOwner();
@@ -48,8 +47,6 @@ export function AccountMenu() {
   const billing = useContextBilling();
   const { orgs } = useOrgs();
   const [open, setOpen] = useState(false);
-  const [owners, setOwners] = useState<readonly Owner[] | null>(null);
-  const [q, setQ] = useState("");
   const ref = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const signin = useSigninHref();
@@ -66,11 +63,6 @@ export function AccountMenu() {
     walkArrows(e);
   };
 
-  useEffect(() => {
-    if (!open || !(shown?.admin || (session.status === "signed_in" && session.user.admin)) || owners) return;
-    codeShell.owners().then(setOwners, () => setOwners([]));
-  }, [open, shown?.admin, session, owners]);
-
   if (shown === undefined && !user) return <div className="h-9" />;
   if (!shown?.owner && !user)
     return (
@@ -82,7 +74,6 @@ export function AccountMenu() {
 
   const owner = shown?.owner ?? user?.handle ?? "";
   const admin = Boolean(user?.admin || shown?.admin);
-  const list = (owners ?? []).filter((o) => o.name.includes(q.trim().toLowerCase()));
   return (
     <div ref={ref} className="relative mt-1" onKeyDown={keys}>
       <button
@@ -105,39 +96,6 @@ export function AccountMenu() {
         className={`absolute bottom-[calc(100%+6px)] left-0 z-30 w-full origin-bottom-left rounded-[13px] bg-popover [--pop-from:8px] p-1 shadow-pop inset-shadow-highlight pop-fold`}
         inert={!open}
       >
-        {admin && (
-          <>
-            <div className="flex items-center gap-1.5 px-2 pt-1.5 pb-1 text-[10.5px] font-medium text-subtle">
-              <Users className="size-3.5" /> Work as
-            </div>
-            {owners && owners.length > 6 && (
-              <input
-                value={q}
-                onChange={(e) => setQ(e.target.value)}
-                placeholder="Find an owner…"
-                className="mx-1 mb-1 h-7 w-[calc(100%-0.5rem)] rounded-md border border-line-2 bg-canvas px-2 text-[12px] outline-none focus:border-accent/60"
-              />
-            )}
-            <div className="max-h-56 overflow-y-auto [scrollbar-width:none]">
-              {(owners ? list : [{ name: owner } as Owner]).map((o) => (
-                <button
-                  key={o.name}
-                  onClick={() => {
-                    if (o.name !== owner) chooseOwner(o.name);
-                    setOpen(false);
-                  }}
-                  className={item}
-                >
-                  <PersonAvatar name={o.name} size={18} />
-                  <span title={o.name} className="min-w-0 flex-1 truncate">{o.name}</span>
-                  {o.kind === "org" && <span className="text-[10.5px] text-subtle">team</span>}
-                  {o.name === owner && <Check className="size-3.5 text-accent" />}
-                </button>
-              ))}
-            </div>
-            <div className="my-1 h-px bg-line" />
-          </>
-        )}
         {home && (
           <Link href={home} onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
             <CircleUserRound className="size-3.5" /> Your profile
