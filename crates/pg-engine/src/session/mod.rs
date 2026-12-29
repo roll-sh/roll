@@ -2918,7 +2918,11 @@ impl Session {
         // a portal's Bind made.)
         let mut bind_took = None;
         // (None: as they were at its Bind.)
-        let under = self.portal_settings.take().filter(|s| s.generation() != self.state.settings.borrow().generation());
+        // (Set and set back, by a CREATE FUNCTION .. SET say, they are the same.)
+        let under = self.portal_settings.take().filter(|s| {
+            let now = self.state.settings.borrow();
+            s.generation() != now.generation() && s.values_key() != now.values_key()
+        });
         let bound_over = self.portal_catalog.take();
         let (mut bq, mut lit_vals) = if let Some((bind, took)) = self.portal_plan.take() {
             bind_took = Some(took);
@@ -3025,12 +3029,20 @@ impl Session {
                     let read_otherwise = bq.procs.bodies && under.is_some();
                     let own = bind_took.is_some() && bq.perms.own_since(ctx);
                     let moved = own || bind_took.is_some() && !bq.perms.over_this(ctx);
-                    let stays = moved && !read_otherwise && bound_over.as_deref().is_some_and(|was| ctx.with_catalog(|now| plandeps::runs_as_bound(was, now, &bq, own)));
+                    let stays = moved && !read_otherwise && bound_over.as_deref().is_some_and(|was| ctx.with_catalog(|now| {
+                        let others = own.then(|| ctx.txn.borrow().catalog_base()).flatten();
+                        plandeps::runs_as_bound(was, now, &bq, others.as_deref().or(own.then_some(now)))
+                    }));
                     if bind_took.is_some() && read_otherwise || moved && !stays && (own || bq.plan.writes()) {
                         return Ok(None);
                     }
                     ctx.sess.bodies_anew.set(bound_over.as_ref().filter(|_| moved).map(|c| c.version));
                     ctx.sess.anew_writes.set(moved && bq.plan.writes());
+                    // (An INSERT locks nothing between its Bind and the calls of its functions: 18.6 finds them as they were. The others open
+                    // their relations first, and have heard of what others have done by then.)
+                    if stays && bq.plan.writes() && bq.perms.command != Some("INSERT") {
+                        ctx.txn.borrow_mut().hears();
+                    }
                     let started = bound_over.as_ref().filter(|_| ctx.sess.anew_writes.get()).and_then(|c| ctx.txn.borrow().heard_since(c.version).cloned());
                     ctx.sess.started.replace(started);
                     // (Over this catalog now: its own, for the plan may be a prepared statement's too, which looks its names up again.)

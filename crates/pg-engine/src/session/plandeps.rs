@@ -165,22 +165,39 @@ impl Read {
 
 /// Whether portal's plan `b`, bound over `was`, runs as it is over `now`: nothing it reads or writes has changed. (18.6 runs the
 /// plan of the Bind whatever happened since, and looks again only for what the executor starts with: a written table's
-/// partitions, indexes, triggers and domains. A name that would find something else now is no matter.) `own`: the
-/// transaction changed the catalog itself; it holds no lock against that.
-pub(super) fn runs_as_bound(was: &Catalog, now: &Catalog, b: &BoundQuery, own: bool) -> bool {
-    fn all_same<T>(a: &BTreeMap<u32, Arc<T>>, b: &BTreeMap<u32, Arc<T>>) -> bool {
-        a.len() == b.len() && a.iter().zip(b).all(|((i, a), (j, b))| i == j && Arc::ptr_eq(a, b))
+/// partitions, indexes, triggers and domains. A name that would find something else now is no matter, nor a function replaced or
+/// dropped: what was inlined or folded of it stays, and what is called is found then, `ExecCtx::heard_function`.) `own`: the
+/// transaction changed the catalog itself (it holds no lock against that), and this is what the others have.
+pub(super) fn runs_as_bound(was: &Catalog, now: &Catalog, b: &BoundQuery, own: Option<&Catalog>) -> bool {
+    // Whether those there were are the same now, or as `others` have them. (Of new ones the plan has none.)
+    fn all_same<T>(was: &BTreeMap<u32, Arc<T>>, now: &BTreeMap<u32, Arc<T>>, others: Option<&BTreeMap<u32, Arc<T>>>) -> bool {
+        let as_is = |i: &u32, a: &Arc<T>| now.get(i).is_some_and(|n| Arc::ptr_eq(a, n));
+        let as_theirs = |i: &u32| others.is_some_and(|o| same(&o.get(i).cloned(), &now.get(i).cloned()));
+        was.iter().all(|(i, a)| as_is(i, a) || as_theirs(i))
     }
     let p = &b.perms;
     if !p.locks.iter().map(|l| l.0).chain(p.rels.iter().map(|r| r.oid)).all(|o| Read::of(was, o).kind == Read::of(now, o).kind) {
         return false;
     }
     let written: Vec<u32> = p.locks.iter().filter(|l| l.1 >= LockMode::RowExclusive && now.tables.contains_key(&l.0)).map(|l| l.0).collect();
-    // (An INSERT locks nothing between its Bind and the calls of its functions: 18.6 finds them as they were. The others open
-    // their relations first, and see what others have done by then.)
-    if own || !written.is_empty() && p.command != Some("INSERT") {
-        let funcs = p.funcs.iter().all(|f| same(&was.functions.get(f).cloned(), &now.functions.get(f).cloned()));
-        if !funcs || own && !(all_same(&was.composites, &now.composites) && all_same(&was.enums, &now.enums) && all_same(&was.base_types, &now.base_types) && all_same(&was.domains, &now.domains)) {
+    if let Some(o) = own
+        && !(all_same(&was.composites, &now.composites, Some(&o.composites))
+            && all_same(&was.enums, &now.enums, Some(&o.enums))
+            && all_same(&was.base_types, &now.base_types, Some(&o.base_types))
+            && all_same(&was.domains, &now.domains, Some(&o.domains)))
+    {
+        return false;
+    }
+    // (What an aggregate runs is in our plan, inlined too; 18.6 calls its functions, and looks the aggregate up as the executor starts.)
+    if own.is_some() || !written.is_empty() && p.command != Some("INSERT") {
+        let kept = |f: &u32| same(&was.functions.get(f).cloned(), &now.functions.get(f).cloned());
+        let runs = |f: &u32| {
+            was.functions.get(f).and_then(|a| a.agg.as_deref()).is_none_or(|a| {
+                (written.is_empty() || kept(f))
+                    && [a.transfn, a.finalfn, a.combinefn, a.serialfn, a.deserialfn, a.mtransfn, a.minvtransfn, a.mfinalfn].iter().all(kept)
+            })
+        };
+        if !p.funcs.iter().all(runs) {
             return false;
         }
     }
@@ -192,7 +209,7 @@ pub(super) fn runs_as_bound(was: &Catalog, now: &Catalog, b: &BoundQuery, own: b
             && trigs.iter().all(|t| same(&was.functions.get(&t.function).cloned(), &now.functions.get(&t.function).cloned()))
             && was.referencing_fks(o).iter().map(|(t, c)| (t.oid, c.oid)).eq(now.referencing_fks(o).iter().map(|(t, c)| (t.oid, c.oid)))
     };
-    written.is_empty() || all_same(&was.domains, &now.domains) && (!b.procs.rules_call || was.functions.ptr_eq(&now.functions)) && written.iter().all(|o| starts_with(*o))
+    written.is_empty() || all_same(&was.domains, &now.domains, None) && (!b.procs.rules_call || was.functions.ptr_eq(&now.functions)) && written.iter().all(|o| starts_with(*o))
 }
 
 impl Reads {

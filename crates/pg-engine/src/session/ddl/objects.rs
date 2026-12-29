@@ -392,9 +392,6 @@ impl Ddl<'_, '_> {
         }
         let t = self.cat.tables.get(&t.oid).cloned().unwrap_or(t);
         self.not_in_use(t.oid, "CREATE INDEX", &t.name)?;
-        if rv.inh && t.partkey.is_some() {
-            self.members_not_in_use(t.oid, "CREATE INDEX")?;
-        }
         // ProcessUtilitySlow checks the whole partition tree first.
         if rv.inh && t.partkey.is_some() && (s.unique || s.primary) {
             let foreign = self
