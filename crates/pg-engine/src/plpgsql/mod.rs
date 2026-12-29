@@ -1078,6 +1078,7 @@ fn body_locked(ctx: &ExecCtx, bind: impl Fn(&mut Binder) -> Result<(Plan, Vec<Ou
     let made = |ctx: &ExecCtx| {
         let mut b = Binder::new(ctx, Vec::new());
         let (plan, cols) = ctx.planning(|| bind(&mut b))?;
+        crate::sql::vet::vet(&plan, ctx)?;
         b.perms.add_plan_locks(&plan, &b.cat, b.expanded);
         Ok((Arc::new(plan), cols, b.perms))
     };

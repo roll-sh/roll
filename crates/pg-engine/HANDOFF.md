@@ -50749,3 +50749,13 @@ sub-select, a UNION or a WITH, whose levels are planned as they are bound (`Step
 - Tests: `sql/paths/wrong_plan_tests.rs` calls a level wrong by its table's name, as no statement known makes one.
 - The functions' errors stay dropped there: the levels include some 18.6 never plans (golden `a368_planned_unread`; taking them all failed 7 of its statements and CREATE VIEW). **Open**: `SELECT count(*) FROM t WHERE id < 0 AND x > boom() AND EXISTS (..)`, boom() STABLE and raising, answers 0 where 18.6 raises.
 - **Open, older**: `CREATE VIEW v AS SELECT count(*) FROM t WHERE x > boom()` raises here (a view's query without a sub-select is planned when it is made); 18.6 creates it.
+
+## A plan that would let a condition see a row before its policy fails its statement, in every build (agent 368, cand/a368-48, 2026-12-29)
+
+`check_security_order` ran in builds with assertions only, and only of the scans a run opened. What it guards against, a hidden row that shows by an error or by what a function does with it, leaves no sign in a plain build. `sql/vet.rs` asks it of the finished plan before any of it runs: of its WITH queries, its sub-selects wherever they are, what a DML
+statement reads and checks, and the other trees of its joins (`JoinMeta::{fdw_alt, par_alt, ord_alt, ord_alt_start}`), one of which a run may take. Asked where a plan is finished: `Analyzed::planned`, a SQL function's statement (its DML isn't planned by levels), `body_locked`, and a kept plan whose scan is chosen again for other values (`Analyzed::rechosen`: planned the usual way then).
+- **A policy's condition with a sub-select has to be there too.** It was let pass when it wasn't found as it was given; `same_clause` knows it by what it asks.
+- **It is never a hash key** (`exists_hashed_from`): what is left in the scan's filter would be asked first.
+- The error names the table alone; the condition only with debug assertions: what a policy asks isn't told to who is held by it.
+- Not looked at: a security_barrier view that is read: its conditions are below a `Barrier` and the statement's own stay above it (those of one written through are in the scan's levels, and are looked at); the order inside a `Filter` above a join.
+- Tests: `sql/vet_tests.rs` gives the check scans as a fault of the planner would leave them.

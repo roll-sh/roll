@@ -14,6 +14,7 @@ pub mod nodewalk;
 pub mod parse;
 pub mod plan;
 pub(crate) mod nodeexprs;
+pub(crate) mod vet;
 pub mod nodetree;
 pub mod ruleutils;
 pub mod scs;

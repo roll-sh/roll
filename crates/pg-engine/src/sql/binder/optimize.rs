@@ -3842,9 +3842,8 @@ fn first_out_of_level<'e>(cat: &Catalog, levels: &[usize], quals: &'e [Expr]) ->
 
 /// Whether scan `s` lets no condition see a row before the quals of the lower security levels passed it:
 /// it has every level's quals, they ascend but for leakproof ones, and what finds its rows (an index's
-/// conditions, a bitmap's) is of the lowest level or leakproof. Checked of every scan opened in a
-/// build with debug assertions.
-#[cfg(debug_assertions)]
+/// conditions, a bitmap's) is of the lowest level or leakproof. Checked of every scan of a finished plan
+/// (`vet`), and as it is opened in a build with debug assertions, where the error shows the condition.
 pub(crate) fn check_security_order(cat: &Catalog, s: &ScanPlan) -> crate::error::Result<()> {
     use crate::sql::plan::{Access, BitmapQual, IndexQual};
     let Some(secured) = &s.secured else { return Ok(()) };
@@ -3852,20 +3851,17 @@ pub(crate) fn check_security_order(cat: &Catalog, s: &ScanPlan) -> crate::error:
     if let Some(f) = &s.filter {
         conjuncts(f.clone(), &mut quals);
     }
-    let fail = |q: &Expr| Err(crate::error::Error::new("XX000", format!("a condition of {} comes before its row security: {q:?}", s.table.name)));
+    // (What a policy asks isn't told to who is held by it.)
+    let shown = |q: &Expr| if cfg!(debug_assertions) { format!(": {q:?}") } else { String::new() };
+    let fail = |q: &Expr| Err(crate::error::internal(format!("a condition of {} comes before its row security{}", s.table.name, shown(q))));
     let (levels, missing) = levels_of(secured, &quals);
     if let Some(q) = first_out_of_level(cat, &levels, &quals) {
         return fail(q);
     }
-    // (A policy's qual that isn't asked as it was given: what stands for it isn't known here, nor its place.)
-    // (One with a sub-select may have been planned in the filter alone since.)
-    let subs = |q: &Expr| {
-        let mut any = false;
-        q.walk(&mut |x| any |= matches!(x, Expr::Subquery(_)));
-        any
-    };
-    if let Some((_, q)) = missing.iter().find(|(_, q)| !subs(q)) {
-        return Err(crate::error::Error::new("XX000", format!("a row security condition of {} isn't in its scan's filter: {q:?}", s.table.name)));
+    // (A policy's qual that isn't asked as it was given: what stands for it isn't known here, nor its place. One with a
+    // sub-select, planned in the filter since, is known by what it asks, `same_clause`.)
+    if let Some((_, q)) = missing.first() {
+        return Err(crate::error::internal(format!("a row security condition of {} isn't in its scan's filter{}", s.table.name, shown(q))));
     }
     if secured.is_empty() && let Some(q) = quals.iter().find(|q| leaks(cat, q)) {
         return fail(q);

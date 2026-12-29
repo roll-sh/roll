@@ -374,6 +374,7 @@ impl Analyzed {
         {
             return Err(e);
         }
+        crate::sql::vet::vet(&plan, ctx)?;
         Ok((plan, hidden_rtes))
     }
 }
@@ -1766,6 +1767,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         {
             return Err(e);
         }
+        crate::sql::vet::vet(&plan, self.ctx)?;
         Ok((plan, cols))
     }
 
