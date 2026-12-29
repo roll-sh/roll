@@ -411,8 +411,8 @@ async fn a_long_locking_read_waits_for_what_it_read() {
     let node = &all[owner(&all, &id).await];
     let values: Vec<String> = (0..150).map(|n| format!("({}, REPEAT('x', 10000))", n + 100)).collect();
     let fill = format!("REPLACE INTO l VALUES {}", values.join(", "));
-    let procedure = "CREATE PROCEDURE reads() SELECT a, b FROM l FOR SHARE";
-    set_up(node, &url, &["CREATE TABLE IF NOT EXISTS l (a INT PRIMARY KEY, b TEXT)", &fill, "DROP PROCEDURE IF EXISTS reads", procedure]).await;
+    let procedure = "CREATE PROCEDURE all_of_l() SELECT a, b FROM l FOR SHARE";
+    set_up(node, &url, &["CREATE TABLE IF NOT EXISTS l (a INT PRIMARY KEY, b TEXT)", &fill, "DROP PROCEDURE IF EXISTS all_of_l", procedure]).await;
     let connect = async || node.node.connect(&url).await.unwrap();
     let (mut writes, mut locks, mut plain) = (connect().await, connect().await, connect().await);
     let reads = [connect().await, connect().await, connect().await, connect().await];
@@ -427,7 +427,7 @@ async fn a_long_locking_read_waits_for_what_it_read() {
             let answer = match n {
                 0 => c.query_iter("SELECT a, b FROM l FOR SHARE").await.unwrap().map(|r| told.send((n, r.len())).unwrap()).await.unwrap().len(),
                 1 => c.exec_iter("SELECT a, b FROM l WHERE a >= ? FOR SHARE", (0,)).await.unwrap().map(|r| told.send((n, r.len())).unwrap()).await.unwrap().len(),
-                2 => c.query_iter("CALL reads()").await.unwrap().map(|r| told.send((n, r.len())).unwrap()).await.unwrap().len(),
+                2 => c.query_iter("CALL all_of_l()").await.unwrap().map(|r| told.send((n, r.len())).unwrap()).await.unwrap().len(),
                 // The same rows by way of a transaction may go: it hears how it ends.
                 _ => {
                     c.query_drop("BEGIN").await.unwrap();
