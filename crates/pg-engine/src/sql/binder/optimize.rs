@@ -3876,13 +3876,7 @@ fn qual_cost(e: &Expr) -> f64 {
         // (One item: an `=`, as the parser makes it.)
         Expr::InList(_, items, _) if items.len() == 1 => cost += 1.0,
         Expr::InList(_, items, _) => cost += 0.5 * items.len() as f64,
-        // (Between text types it is a relabeling.)
-        Expr::Cast(_, from, to, _)
-            if from.without_typmod() != to.without_typmod()
-                && !(from.is_string() && to.is_string()) =>
-        {
-            cost += 1.0
-        }
+        Expr::Cast(x, from, to, _) => cost += crate::sql::costs::cast_calls(x, from, to),
         // (An uncorrelated `= ANY` over hashable values is a hashed SubPlan: per row, its
         // comparisons (cost_subplan with useHashTable; the table is built once).)
         Expr::Subquery(s)

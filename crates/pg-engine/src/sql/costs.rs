@@ -2600,6 +2600,18 @@ pub fn qual_startup(e: &Expr) -> f64 {
     n * CPU_OPERATOR_COST
 }
 
+/// The functions a cast of `x` runs: its own (an I/O conversion, without one in pg_cast, an output and an input function), and
+/// the length coercion.
+pub(crate) fn cast_calls(x: &Expr, from: &DataType, to: &DataType) -> f64 {
+    let own = match () {
+        _ if row_cast(x, from, to) => return 0.0,
+        _ if io_cast(from, to) => 2.0,
+        _ if binary_coercible(from, to) => return 0.0,
+        _ => !relabels(from, to) as u8 as f64,
+    };
+    own + length_coercion(from, to) as u8 as f64
+}
+
 /// cost_qual_eval's operator count with `x op ANY (array)` charged for half the array (a
 /// hashed one: a hash and a comparison).
 pub fn qual_cost(e: &Expr) -> f64 {
@@ -2639,12 +2651,7 @@ pub fn qual_cost(e: &Expr) -> f64 {
         Expr::Subquery(s) if s.call.as_ref().is_some_and(|c| !c.inline) => {
             n += s.call.as_ref().map_or(0.0, |c| c.cost)
         }
-        Expr::Cast(x, from, to, _) if row_cast(x, from, to) => {}
-        // An I/O conversion (no pg_cast function) runs an output and an input function.
-        Expr::Cast(_, from, to, _) if io_cast(from, to) => n += 2.0 + length_coercion(from, to) as u8 as f64,
-        Expr::Cast(_, from, to, _) if !binary_coercible(from, to) => {
-            n += !relabels(from, to) as u8 as f64 + length_coercion(from, to) as u8 as f64
-        }
+        Expr::Cast(x, from, to, _) => n += cast_calls(x, from, to),
         // (A ScalarArrayOpExpr over an ArrayExpr of the values: half its operator a value,
         // cost_qual_eval_walker's estimate_array_length * 0.5; one value alone is the operator.)
         Expr::InList(_, list, _) => n += (list.len() as f64 * 0.5).max(1.0),
