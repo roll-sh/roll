@@ -790,3 +790,27 @@ fn a_search_structure_keeps_to_its_limit() {
         assert!(held.is_empty(), "{held:?}");
     });
 }
+
+/// ALTER TABLE parent ADD UNIQUE, PRIMARY KEY or EXCLUDE, by a function that a statement writing a partition calls, is refused (18.6
+/// takes the first and the last): that statement goes on without the new index, which had the first row of five, and duplicates came in.
+#[test]
+fn a_constraint_with_an_index_isnt_added_under_a_writer() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("CREATE FUNCTION f(q text, v int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF v = 2 THEN EXECUTE q; END IF; RETURN v; END $$").unwrap();
+        for con in ["UNIQUE (k)", "PRIMARY KEY (k)", "EXCLUDE USING btree (k WITH =)"] {
+            for into in ["p1", "p"] {
+                s.query("DROP TABLE IF EXISTS p; CREATE TABLE p (k int NOT NULL) PARTITION BY RANGE (k); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (9)").unwrap();
+                let sql = format!("INSERT INTO {into} SELECT f('ALTER TABLE p ADD CONSTRAINT u {con}', g) FROM generate_series(1, 5) g");
+                assert_eq!(s.query(&sql).unwrap_err().code, "55006", "{con}, into {into}");
+                // (Nobody writes it now.)
+                s.query(&format!("INSERT INTO p SELECT generate_series(1, 5); ALTER TABLE p ADD CONSTRAINT u {con}")).unwrap();
+                assert!(s.query("INSERT INTO p1 VALUES (5)").is_err(), "{con}, into {into}: 5 again");
+            }
+        }
+        drop(s);
+        e.shutdown();
+    });
+}
