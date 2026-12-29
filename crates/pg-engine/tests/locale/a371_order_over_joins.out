@@ -508,6 +508,94 @@ Merge Join
         ->  Seq Scan on v y
 -- EXPLAIN
 
+> reset all
+-- RESET
+
+> set enable_hashagg = off
+-- SET
+
+> select d::name k from r except select k from (select k, rank() over (order by k) from (select d::name k from r) q) m
+k:name
+-- SELECT 0
+
+> select count(*) from (select k from (select k, row_number() over (order by k) from (select d::name k from r) q) m intersect all select d::name k from r) z
+count:int8
+4
+-- SELECT 1
+
+> select distinct k from (select d::name k from r offset 0) l
+k:name
+A
+B
+a
+b
+-- SELECT 4
+
+> select d::name k from r group by 1
+k:name
+A
+B
+a
+b
+-- SELECT 4
+
+> select k from (select d::name k from r) l order by k
+k:name
+a
+A
+b
+B
+-- SELECT 4
+
+> create table nn as select d::name nm from r
+-- SELECT 4
+
+> vacuum analyze nn
+-- VACUUM
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_nestloop = off
+-- SET
+
+> select l.k from (select d::name k from r) l join (select d::name k from r) m on l.k = m.k
+k:name
+A
+B
+a
+b
+-- SELECT 4
+
+> select l.k from (select d::name k from r) l join nn m on l.k = m.nm
+k:name
+A
+B
+a
+b
+-- SELECT 4
+
+> select l.k from (select d::name k from r) l join nn m on l.k = m.nm order by l.k
+k:name
+a
+A
+b
+B
+-- SELECT 4
+
+> select l.k from (select d::name k from r) l join (select d::name k from r) m on l.k = m.k order by l.k
+k:name
+a
+A
+b
+B
+-- SELECT 4
+
+> select l.k from (select d::name k from r) l where l.k = 'a'::name
+k:name
+a
+-- SELECT 1
+
 > \c postgres
 
 > DROP DATABASE locale_oj
