@@ -393,6 +393,7 @@ one budget holds everything that clients make the node keep in memory:
 | A command | from its first byte until its statement is over. One over 64 KB waits for its turn before it's read on: those of a database together have a quarter of its part, a larger one goes alone, and after 10 s it's read without a turn if there is room. Only what has arrived counts, a client that is slow keeps no place for the rest, and one that sends nothing for 2 s keeps none |
 | The statement's tree and plan | while it is parsed, by what each token becomes: it is refused before it is there. Two thirds of that are for the plan; if binding holds more, that is counted when it is there (`bounds.rs`) |
 | What it sorts, groups, joins and keeps | in steps of 256 KB; with 32 MB, or when a quarter of the database's part is left, it goes to disk |
+| A large value (from 256 KB) that is read | before it is read, until its row is counted |
 | Rows on their way to a client that reads slowly, cursors' buffers | until they are sent |
 | Variables, prepared statements, names of locks, savepoints | before they are kept |
 | A transaction's changes in memory | with each row, in steps of 64 KB, until they are committed and stored; with 8 MB they go to disk; with 256 KB when a quarter of the database's part is left, and with 64 KB when nothing is |
@@ -402,6 +403,10 @@ one budget holds everything that clients make the node keep in memory:
 | The words of a row in a `FULLTEXT` index | while they are written: 32 MB at a time, a longer row in several rounds |
 | What `MATCH` looks for and finds | until the statement is over; it can't go to disk |
 | `information_schema`'s rows | as other rows: with 32 MB they go to disk |
+
+Not counted, but bounded: the rows of one step of a scan, 256 at most. Read through a secondary index each may lie in a
+block of its own, which is 8 MB. Whoever keeps rows for longer copies their short texts out of the blocks first
+(`Charge::keep`): `mysql-engine/tests/kept.rs` compares what is kept with what is counted, for every way to keep a row.
 
 | Budget | Node | Owner | Database | Where |
 | --- | ---: | ---: | ---: | --- |
@@ -686,6 +691,7 @@ The engine's are in `mysql-engine/tests/`:
   writes (`ROLL_SEEDS=1..500` for more of them than the twelve a run has).
 - `answers.rs`: an answer is the same by an index and without, in one snapshot, and while others write and alter.
 - `online.rs`: ALTER TABLE beside writers, what its clauses may ask for, and an ALTER that never ended.
+- `kept.rs`: every way to keep rows, and that what is there of them is what is counted.
 - `node.rs`: what one statement takes of the node's memory and threads. In a release build, one test at a time.
 - `large_rows.rs`: rows of many megabytes, by every way a statement writes them, and what they take beside themselves.
 - `deep.rs`: everything that nests, as deep as it goes and beyond, in every statement that computes, keeps or explains it.

@@ -154,8 +154,8 @@ impl<'a> Cx<'a> {
             let (mut out, mut charge) = (Vec::new(), self.charge());
             while out.len() < most {
                 let Some(batch) = run.next(self).await? else { break };
-                for r in batch.into_iter().take(most - out.len()) {
-                    charge.row(&r)?;
+                for mut r in batch.into_iter().take(most - out.len()) {
+                    charge.keep(&mut r)?;
                     out.push(r);
                 }
             }
@@ -169,10 +169,10 @@ impl<'a> Cx<'a> {
             let mut run = Run::new(q);
             let (mut out, mut charge, mut met) = (Vec::new(), self.charge(), 0);
             while let Some(batch) = run.next(self).await? {
-                for r in batch {
+                for mut r in batch {
                     met += 1;
                     if met > skip && (out.len() as u64) < limit {
-                        charge.row(&r)?;
+                        charge.keep(&mut r)?;
                         out.push(r);
                     }
                 }

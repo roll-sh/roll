@@ -308,8 +308,8 @@ impl List {
         List { rows: Vec::new(), count: 0, charge: Charge::new(budget), file: None }
     }
 
-    pub async fn push(&mut self, row: Row) -> Result<()> {
-        self.charge.row(&row)?;
+    pub async fn push(&mut self, mut row: Row) -> Result<()> {
+        self.charge.keep(&mut row)?;
         self.rows.push(row);
         self.count += 1;
         if self.charge.is_full() {

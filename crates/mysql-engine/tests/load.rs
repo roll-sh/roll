@@ -86,7 +86,8 @@ async fn a_clients_file_becomes_rows() {
 /// Rows larger than a transaction keeps in memory, between small ones, and once more in place of those that are there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_of_large_rows() {
-    let server = ours::Server::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = ours::Server::on([("root", "root", false)], kv_store::StoreOptions { spill_dir: Some(dir.path().into()), ..Default::default() }).await;
     let mut c = Conn::new(Opts::from_url(&server.url).unwrap()).await.unwrap();
     c.query_drop("USE test").await.unwrap();
     c.query_drop("CREATE TABLE big (id INT PRIMARY KEY, n INT, b LONGTEXT, KEY n (n))").await.unwrap();
