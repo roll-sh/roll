@@ -1445,6 +1445,21 @@ fn an_index_that_asks_for_a_functions_collation_is_built_again() {
         drop(s);
         engine.set_index_key_format_for_test(db, 6).unwrap();
     }
+    // Where nobody wrote a collation down: a name has "C", another one than this database. And one only a view has.
+    engine.connect(1, "postgres", "postgres", "t").unwrap().query("CREATE DATABASE unsaid LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C' TEMPLATE template0").unwrap();
+    engine.connect(1, "postgres", "postgres", "t").unwrap().query("CREATE DATABASE viewed").unwrap();
+    let less = |by: &str| format!("CREATE OR REPLACE FUNCTION less(name) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT x < 'b'{by} FROM (SELECT string_to_table($1::text, ',') x OFFSET 0) z $$");
+    for (db, view) in [("unsaid", ""), ("viewed", "CREATE VIEW v AS SELECT 'a' COLLATE \"en-US-x-icu\" k")] {
+        let mut s = engine.connect(1, db, "postgres", "t").unwrap();
+        s.query(&less(" COLLATE \"en-US-x-icu\"")).unwrap();
+        s.query("CREATE TABLE t (i int, n name); INSERT INTO t SELECT x, (ARRAY['a', 'B', 'c'])[1 + x % 3] FROM generate_series(1, 6) x; CREATE INDEX t_f ON t (less(n)); CREATE INDEX t_p ON t (i) WHERE less(n); CREATE INDEX t_n ON t (n)").unwrap();
+        s.query(&less("")).unwrap();
+        if !view.is_empty() {
+            s.query(view).unwrap();
+        }
+        drop(s);
+        engine.set_index_key_format_for_test(db, 6).unwrap();
+    }
     engine.shutdown();
     drop(engine);
     let engine = open(dir.path());
@@ -1452,6 +1467,16 @@ fn an_index_that_asks_for_a_functions_collation_is_built_again() {
     names.sort();
     assert_eq!(names, ["public.t_direct", "public.t_f", "public.t_p"]);
     assert_eq!(engine.reencoded_indexes_for_test("plain", 6).unwrap(), [""; 0]);
+    for db in ["unsaid", "viewed"] {
+        let mut names = engine.reencoded_indexes_for_test(db, 6).unwrap();
+        names.sort();
+        assert_eq!(names, ["public.t_f", "public.t_p"], "{db}");
+        let mut s = engine.connect(2, db, "postgres", "t").unwrap();
+        s.query("SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
+        for q in ["less(n) AND i > 0", "less(n) = true"] {
+            assert_eq!(rows(&mut s, &format!("SELECT string_agg(i::text, ' ' ORDER BY i) FROM t WHERE {q}")), [r#"Text("1 3 4 6")"#], "{db}: {q}");
+        }
+    }
     let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
     assert_eq!(engine.index_key_format_for_test("postgres").unwrap(), pg_engine::storage::keys::INDEX_KEY_FORMAT);
     assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), pg_engine::catalog::persist::CATALOG_FORMAT);
