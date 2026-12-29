@@ -80,6 +80,16 @@ pub(crate) const ROLE_CLASS: u32 = 1260;
 /// pg_auth_members (role memberships, shared).
 pub(super) const AUTH_MEMBERS_CLASS: u32 = 1261;
 
+/// What `lock_references` locks of an object (`class`, `oid`) that others may refer to, a type by the one that is dropped for it; None: of
+/// a kind nothing refers to, or initdb's.
+fn locked_as(c: &Catalog, class: u32, oid: u32) -> Option<(u32, u32)> {
+    match class {
+        TYPE_CLASS => type_behind(c, oid).map(|t| (class, t)),
+        NAMESPACE_CLASS | PROC_CLASS | FDW_CLASS => Some((class, oid)).filter(|_| oid >= crate::catalog::FIRST_USER_OID),
+        _ => lockable(c, class, oid).filter(|there| *there).map(|_| (class, oid)),
+    }
+}
+
 /// The kinds of objects `expression_references` locks beside functions and types, and what they are called.
 const LOCKABLE: [(u32, &str); 9] = [
     (crate::catalog::depend::OPERATOR, "operator"),
@@ -1250,21 +1260,25 @@ impl<'c, 'a> Ddl<'c, 'a> {
         scope.rules.extend(changed(&before.rules, &self.cat.rules));
         scope.policies.extend(changed(&before.policies, &self.cat.policies));
         scope.statistics.extend(changed(&before.statistics, &self.cat.statistics));
-        let made = |class: u32, oid: u32| match class {
-            TYPE_CLASS => self.cat.ranges.contains_key(&oid) && !before.ranges.contains_key(&oid),
-            depend::CAST => self.cat.casts.contains_key(&oid) && !before.casts.contains_key(&oid),
-            depend::CONVERSION => self.cat.conversions.contains_key(&oid) && !before.conversions.contains_key(&oid),
-            _ => lockable(&self.cat, class, oid) == Some(true) && lockable(before, class, oid) == Some(false),
-        };
-        let others = |c: &Catalog| lockables(c) + c.casts.len() + c.conversions.len() + c.ranges.len();
+        // (Objects of the other kinds, made or changed: a dictionary in a configuration's mapping, a member of an operator family.)
+        let mut objects = std::collections::HashSet::new();
+        macro_rules! note {
+            ($($class:expr => $map:ident),* $(,)?) => { $( objects.extend(changed(&before.$map, &self.cat.$map).map(|o| ($class, o))); )* };
+        }
+        note! {
+            TYPE_CLASS => ranges, TYPE_CLASS => base_types, depend::CAST => casts, depend::CONVERSION => conversions, depend::OPERATOR => operators,
+            depend::OPCLASS => opclasses, depend::OPFAMILY => opfamilies, depend::AMPROC => opmembers, depend::AMOP => opmembers, depend::TSCONFIG => ts_configs,
+            depend::TSDICT => ts_dicts, depend::SERVER => servers, depend::LANGUAGE => languages, depend::AM => access_methods, depend::EVENT_TRIGGER => event_triggers,
+        }
         let empty = scope.tables.len() + scope.indexes.len() + scope.views.len() + scope.functions.len() + scope.domains.len() + scope.triggers.len() + scope.rules.len() + scope.policies.len() + scope.statistics.len() == 0;
-        if empty && others(before) == others(&self.cat) {
+        if empty && objects.is_empty() {
             return Vec::new();
         }
+        let made = |class: u32, oid: u32| objects.contains(&(class, oid));
         let mut refs = depend::references(self.ctx, &Arc::new(self.cat.clone()), &scope, made);
         refs.retain(|r| r.0 == PROC_CLASS || r.0 == TYPE_CLASS || LOCKABLE.iter().any(|k| k.0 == r.0));
         if !refs.is_empty() {
-            for r in depend::references(self.ctx, before, &scope, |_, _| false) {
+            for r in depend::references(self.ctx, before, &scope, made) {
                 refs.remove(&r);
             }
         }
