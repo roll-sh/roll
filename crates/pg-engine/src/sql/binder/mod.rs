@@ -9,7 +9,7 @@ pub mod ast;
 pub(crate) mod custom;
 mod dml;
 mod expr;
-pub(crate) use expr::{domain_tag, numeric_const};
+pub(crate) use expr::{substitute_case_test, domain_tag, numeric_const};
 pub(crate) mod fold;
 pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, indeterminate_eq, is_indeterminate};
 pub(crate) use expr::{check_sql_retval, sql_fn_frame};
