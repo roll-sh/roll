@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { ADVICE, covers, foundIn, judge, type Counter, type Facts, type Found, type Index } from "./advice";
+import { covers, judge, type Counter, type Facts, type Found, type Index } from "./advice";
 
 const DAY = 86_400;
 const NOW = 1_798_400_000;
@@ -77,9 +77,4 @@ it("puts numbers that nearly run out first, by the column's own end", () => {
   expect(kinds([table({ links })], { counters: [counter(2_000_000_000)] })).toEqual(["ends", "link"]);
   expect(kinds([table({ links })], { counters: [counter(1_400_000_000)] })).toEqual(["link", "ends"]);
   expect(kinds([table()], { counters: [counter(1_000_000_000), { ...counter(0), last: null, unread: true }] })).toEqual([]);
-});
-
-it("reads what Postgres answers, and asks for it in one statement that only reads", () => {
-  expect(foundIn([["about", '{"now":2,"since":null,"total":1}'], ["table", '{"name":"a"}'], ["counter", null]])).toEqual({ now: 2, since: null, total: 1, tables: [{ name: "a" }], counters: [] });
-  expect(ADVICE).not.toContain(";");
 });

@@ -257,6 +257,7 @@ async fn aws(State(f): State<Fake>, method: Method, uri: axum::http::Uri, header
             Some(r) => ok(json!({ "repository": r })),
             None => err("RepositoryNotFoundException", "none"),
         },
+        "PutLifecyclePolicy" => ok(json!({ "repositoryName": s("repositoryName"), "lifecyclePolicyText": s("lifecyclePolicyText") })),
         "BatchDeleteImage" => ok(json!({ "imageIds": req["imageIds"], "failures": [] })),
         // Secrets Manager
         "CreateSecret" => {
@@ -554,6 +555,7 @@ async fn world() -> World {
         log_group: "/roll-cloud/apps".into(),
         arch: "ARM64".into(),
         codebuild_project: "roll-cloud-apps".into(),
+        push_role: "arn:aws:iam::1:role/apps-push".into(),
         ecr_repo: "apps".into(),
         bucket: BUCKET.into(),
         prefix: "apps/".into(),
@@ -683,7 +685,7 @@ async fn a_web_service_builds_in_codebuild_runs_as_tasks_wakes_and_sleeps() {
     let guard = &def["containerDefinitions"][1];
     assert_eq!(guard["name"], "guard", "{def}");
     let cmd: Vec<&str> = guard["command"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-    assert_eq!(&cmd[..5], ["proxy", "--listen", "9970", "--to", "8080"], "{def}");
+    assert_eq!(&cmd[..6], ["roll-fetch", "proxy", "--listen", "9970", "--to", "8080"], "{def}");
     assert!(def["containerDefinitions"][0].get("portMappings").is_none_or(|p| p.as_array().is_some_and(Vec::is_empty)), "the app's own port isn't exposed: {def}");
     let base = format!("/v1/apps/services/{id}/environments/production");
     let (_, env) = call(&w.api, "GET", &base, None).await;
@@ -741,6 +743,21 @@ async fn a_web_service_builds_in_codebuild_runs_as_tasks_wakes_and_sleeps() {
     assert_eq!((w.fake.calls("RunTask").len(), w.fake.calls("RegisterTaskDefinition").len()), (runs, defs));
     assert!(w.fake.aws.lock().secrets.is_empty());
     assert_eq!(w.fake.keys("apps/"), kept);
+}
+
+/// The registry roll keeps every service's images in is never a tenant's to name, by a tag or by
+/// a digest (which nothing has to look up): the task's role would pull another tenant's image.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_image_in_rolls_own_registry_is_refused() {
+    let w = world().await;
+    for (name, image) in [("tag", format!("{ECR}/apps/other:1")), ("digest", format!("{ECR}/apps/other@{DIGEST}")), ("alias", format!("1.dkr-ecr.us-east-1.on.aws/apps/other@{DIGEST}"))] {
+        let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": name, "source": {"kind": "image", "image": image}, "run": {"port": 8080} }))).await;
+        assert_eq!(st, StatusCode::CREATED, "{svc}");
+        let d = settled(&w, svc["id"].as_str().unwrap(), svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+        assert_eq!(d["status"], "failed", "{d}");
+        assert!(d["error"].as_str().unwrap_or_default().contains("isn't a registry roll pulls from"), "{d}");
+    }
+    assert!(w.fake.calls("RegisterTaskDefinition").is_empty() && w.fake.calls("RunTask").is_empty());
 }
 
 /// An image from a private registry: its digest read with the login, and the task pulling with

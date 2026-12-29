@@ -1,91 +1,13 @@
 import { formatCount } from "@/lib/format-count";
 import { formatBytes } from "@/lib/roll-api";
-import type { GridRow } from "../grid";
 import { dateAt } from "../trace";
 import { calledOf, word } from "./tables";
 
 /**
  * What would make a database faster, smaller or safer, from Postgres' catalogs and what it counted. No React.
- * The SQL brings facts and this file judges them. Nothing a table's author wrote comes along: an index's
- * condition can hold a value, so two of them are only told apart by a number.
+ * roll brings the facts (`crates/pg-control/src/insights.rs`) and this file judges them. Nothing a table's author
+ * wrote comes along: an index's condition can hold a value, so two of them are only told apart by a number.
  */
-
-/** Tables that are looked at, the largest first. */
-export const MOST = 1000;
-/**
- * One statement that only reads, on Postgres 14 to 18. Sizes and conditions wait for whoever changes a table, so
- * one that's held right now isn't asked for them. What this role may not read is null.
- */
-export const ADVICE = `with held as materialized (
-  select l.relation from pg_catalog.pg_locks l
-  where l.locktype = 'relation' and l.mode = 'AccessExclusiveLock'
-    and l.database = (select d.oid from pg_catalog.pg_database d where d.datname = pg_catalog.current_database())
-), every as materialized (
-  select c.oid, n.nspname, c.relname, c.relkind, c.relispartition, c.relpages, c.reltuples, c.reloptions
-  from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
-  where c.relkind in ('r', 'm') and c.relpersistence <> 't' and n.nspname <> 'information_schema' and n.nspname !~ '^pg_'
-    and not exists (select from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass and d.objid = c.oid and d.deptype = 'e')
-), mine as materialized (
-  select e.*, exists (select from held h where h.relation = e.oid) as held from every e order by e.relpages desc, e.oid limit ${MOST}
-), idx as materialized (
-  select i.*, c.relname, c.relam, c.relispartition,
-    m.held or exists (select from held h where h.relation = c.oid) as held,
-    case when i.indpred is null then 0 else pg_catalog.dense_rank() over (partition by i.indrelid order by case when m.held then i.indpred::pg_catalog.text else pg_catalog.pg_get_expr(i.indpred, i.indrelid) end) end as part,
-    case when i.indexprs is null then 0 else pg_catalog.dense_rank() over (partition by i.indrelid order by case when m.held then i.indexprs::pg_catalog.text else pg_catalog.pg_get_expr(i.indexprs, i.indrelid) end) end as worked,
-    m.held or pg_catalog.pg_get_expr(i.indpred, i.indrelid) = (select '(' || pg_catalog.quote_ident(a.attname) || ' IS NOT NULL)' from pg_catalog.pg_attribute a where a.attrelid = i.indrelid and a.attnum = i.indkey[0]) as filled
-  from mine m join pg_catalog.pg_index i on i.indrelid = m.oid join pg_catalog.pg_class c on c.oid = i.indexrelid
-), counters as materialized (
-  select d.objid as counter, d.refobjid as tab, d.refobjsubid as num from pg_catalog.pg_depend d
-  where d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass and d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass and d.deptype in ('a', 'i') and d.refobjsubid > 0
-  union
-  select d.refobjid, a.adrelid, a.adnum from pg_catalog.pg_depend d join pg_catalog.pg_attrdef a on a.oid = d.objid
-  where d.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass and d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass
-)
-select 'about' as kind, pg_catalog.json_build_object(
-  'now', extract(epoch from pg_catalog.now()),
-  'since', (select extract(epoch from greatest(d.stats_reset, (select b.stats_reset from pg_catalog.pg_stat_bgwriter b))) from pg_catalog.pg_stat_database d where d.datname = pg_catalog.current_database()),
-  'total', (select pg_catalog.count(*) from every)
-)::pg_catalog.text as fact
-union all
-select 'table', pg_catalog.json_build_object(
-  'schema', m.nspname, 'name', m.relname, 'view', m.relkind = 'm', 'partition', m.relispartition,
-  'rows', case when m.reltuples >= 0 then m.reltuples::pg_catalog.int8 else pg_catalog.pg_stat_get_live_tuples(m.oid) end,
-  'bytes', case when not m.held then pg_catalog.pg_table_size(m.oid) end,
-  'live', pg_catalog.pg_stat_get_live_tuples(m.oid), 'dead', pg_catalog.pg_stat_get_dead_tuples(m.oid),
-  'uses', pg_catalog.pg_stat_get_numscans(m.oid) + pg_catalog.pg_stat_get_tuples_inserted(m.oid) + pg_catalog.pg_stat_get_tuples_updated(m.oid) + pg_catalog.pg_stat_get_tuples_deleted(m.oid),
-  'cleaned', extract(epoch from greatest(pg_catalog.pg_stat_get_last_vacuum_time(m.oid), pg_catalog.pg_stat_get_last_autovacuum_time(m.oid))),
-  'off', exists (select from pg_catalog.pg_options_to_table(m.reloptions) o where o.option_name = 'autovacuum_enabled' and not o.option_value::pg_catalog.bool),
-  'key', exists (select from pg_catalog.pg_index i where i.indrelid = m.oid and i.indisprimary),
-  'id', exists (select from pg_catalog.pg_attribute a where a.attrelid = m.oid and a.attname = 'id' and a.attnum > 0 and not a.attisdropped),
-  'indexes', coalesce((select pg_catalog.json_agg(pg_catalog.json_build_object(
-      'name', i.relname, 'method', (select a.amname from pg_catalog.pg_am a where a.oid = i.relam),
-      'bytes', case when not i.held then pg_catalog.pg_relation_size(i.indexrelid) end, 'reads', pg_catalog.pg_stat_get_numscans(i.indexrelid),
-      'unique', i.indisunique, 'ready', i.indisvalid and i.indisready and i.indislive, 'partition', i.relispartition,
-      'pinned', i.indisprimary or i.indisexclusion or i.indisreplident or i.indisclustered or exists (select from pg_catalog.pg_constraint k where k.conindid = i.indexrelid),
-      'part', i.part, 'filled', coalesce(i.filled, false), 'worked', i.worked,
-      'keys', (select pg_catalog.json_agg(pg_catalog.json_build_array(a.attname, i.indclass[n - 1]::pg_catalog.text, i.indcollation[n - 1]::pg_catalog.text, i.indoption[n - 1], coalesce(a.attnotnull, false)) order by n)
-        from pg_catalog.generate_series(1, i.indnkeyatts::pg_catalog.int4) n left join pg_catalog.pg_attribute a on a.attrelid = m.oid and a.attnum = i.indkey[n - 1] and a.attnum <> 0),
-      'also', coalesce((select pg_catalog.json_agg(a.attname) from pg_catalog.generate_series(i.indnkeyatts::pg_catalog.int4 + 1, i.indnatts::pg_catalog.int4) n join pg_catalog.pg_attribute a on a.attrelid = m.oid and a.attnum = i.indkey[n - 1]), '[]'::pg_catalog.json)
-    ) order by i.indexrelid) from idx i where i.indrelid = m.oid), '[]'::pg_catalog.json),
-  'links', coalesce((select pg_catalog.json_agg(pg_catalog.json_build_object(
-      'schema', n.nspname, 'name', t.relname,
-      'columns', (select pg_catalog.json_agg(a.attname order by k.n) from pg_catalog.unnest(f.conkey) with ordinality k(num, n) join pg_catalog.pg_attribute a on a.attrelid = m.oid and a.attnum = k.num)
-    ) order by f.oid) from pg_catalog.pg_constraint f join pg_catalog.pg_class t on t.oid = f.confrelid join pg_catalog.pg_namespace n on n.oid = t.relnamespace
-      where f.conrelid = m.oid and f.contype = 'f' and f.conparentid = 0), '[]'::pg_catalog.json)
-)::pg_catalog.text from mine m
-union all
-(select 'counter', pg_catalog.json_build_object(
-  'schema', m.nspname, 'name', m.relname, 'column', a.attname, 'type', y.typname,
-  'counter', pg_catalog.json_build_object('schema', n.nspname, 'name', s.relname, 'type', w.typname),
-  'most', q.seqmax::pg_catalog.text,
-  'last', case when pg_catalog.has_sequence_privilege(q.seqrelid, 'SELECT, USAGE') then pg_catalog.pg_sequence_last_value(q.seqrelid)::pg_catalog.text end,
-  'unread', not pg_catalog.has_sequence_privilege(q.seqrelid, 'SELECT, USAGE')
-)::pg_catalog.text
-from counters c join mine m on m.oid = c.tab join pg_catalog.pg_sequence q on q.seqrelid = c.counter
-  join pg_catalog.pg_class s on s.oid = q.seqrelid join pg_catalog.pg_namespace n on n.oid = s.relnamespace
-  join pg_catalog.pg_attribute a on a.attrelid = c.tab and a.attnum = c.num join pg_catalog.pg_type y on y.oid = a.atttypid join pg_catalog.pg_type w on w.oid = q.seqtypid
-where q.seqincrement > 0 and not q.seqcycle
-order by m.relpages desc, m.oid limit 900)`;
 
 type Name = { schema: string; name: string };
 /** One of an index's columns: its name (null for what's worked out), how it compares and sorts, and whether it's never null. */
@@ -135,14 +57,7 @@ export type Facts = Name & {
 };
 /** What gives a column its numbers. */
 export type Counter = Name & { column: string; type: string; counter: Name & { type: string }; most: string; last: string | null; unread: boolean };
-export type Found = { now: number; /** Since when Postgres counts what's used (unix seconds). */ since: number | null; total: number; tables: readonly Facts[]; counters: readonly Counter[] };
-
-export function foundIn(rows: readonly GridRow[]): Found {
-  const of = <T>(kind: string) => rows.flatMap(([k, fact]) => (k === kind && fact ? [JSON.parse(fact) as T] : []));
-  const [about] = of<Pick<Found, "now" | "since" | "total">>("about");
-  if (!about) throw new Error("The database didn't say what's in it.");
-  return { ...about, tables: of("table"), counters: of("counter") };
-}
+export type Found = { now: number; /** Since when Postgres counts what's used (unix seconds). */ since: number | null; total: number; /** The largest of them. */ tables: readonly Facts[]; counters: readonly Counter[] };
 
 /** In the order they matter, but for what comes first when it's nearly too late. */
 const KINDS = ["ends", "link", "dead", "off", "same", "unread", "key"] as const;

@@ -833,6 +833,7 @@ async fn blame(
     // A fork's lines and its changesets' messages are its author's (MCP's lockdown).
     let cs = v["changeset"].as_str().map(str::to_string);
     code.mark_at(&r, cs.as_deref(), &mut v, &[], Some(("ranges", "changeset")));
+    code.name_authors(&r, &mut v).await;
     Ok(Json(v))
 }
 
@@ -975,10 +976,15 @@ struct LogQuery {
 async fn log(State(code): S, caller: Caller, Path((owner, repo)): Path<(String, String)>, Q(q): Q<LogQuery>) -> Result<Json<Value>> {
     let r = code.readable(&caller, &owner, &repo)?;
     let follow = matches!(q.follow.as_deref(), Some("1" | "true"));
-    let filter = code_store::LogQuery { author: q.author.clone(), text: q.q.clone(), since: q.since, until: q.until, follow, ..Default::default() };
+    let author_emails = match q.author.as_deref() {
+        Some(a) => code.addresses_in(&r, a).await,
+        None => Vec::new(),
+    };
+    let filter = code_store::LogQuery { author: q.author.clone(), author_emails, text: q.q.clone(), since: q.since, until: q.until, follow, ..Default::default() };
     let mut v = code.log_view(&r, q.rev.as_deref(), q.path.as_deref(), q.limit.unwrap_or(0), q.cursor.as_deref(), filter).await?;
     // A fork's own changesets' messages are its author's (MCP's lockdown); landed ones aren't.
     code.mark_at(&r, q.rev.as_deref(), &mut v, &[], Some(("items", "id")));
+    code.name_authors(&r, &mut v).await;
     Ok(Json(v))
 }
 
@@ -988,6 +994,7 @@ async fn changeset(State(code): S, caller: Caller, Path((owner, repo, id)): Path
     // A fork's changeset: its message and its patches are its author's (MCP's lockdown).
     let cs = v["id"].as_str().map(str::to_string);
     code.mark_at(&r, cs.as_deref(), &mut v, &["files"], None);
+    code.name_authors(&r, &mut v).await;
     Ok(Json(v))
 }
 
@@ -1015,7 +1022,10 @@ async fn compare(
     let (to, from) = (v["head"].as_str().map(str::to_string), v["base"].as_str().map(str::to_string));
     let outside = code.mark_at(&r, to.as_deref(), &mut v, &["files"], Some(("changesets", "id"))) || code.mark_at(&r, from.as_deref(), &mut v, &["files"], Some(("changesets", "id")));
     match q.format.as_deref() {
-        None | Some("json") => Ok(Json(v).into_response()),
+        None | Some("json") => {
+            code.name_authors(&r, &mut v).await;
+            Ok(Json(v).into_response())
+        }
         Some("diff" | "patch") => {
             let mut out = String::new();
             for f in v["files"].as_array().into_iter().flatten() {

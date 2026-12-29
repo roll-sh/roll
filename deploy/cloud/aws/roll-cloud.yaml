@@ -13,7 +13,7 @@ Metadata:
       - Label: { default: Fleet }
         Parameters: [Nodes, MaxNodes, InstanceType, InstanceType2, InstanceType3, OnDemandInstances, OnDemandAbovePercent, MinInstances, MaxInstances, DesiredInstances, NodeCpu, NodeMemory, DiskGiB]
       - Label: { default: Products }
-        Parameters: [Sqlite, SqliteTrial]
+        Parameters: [Sqlite, SqliteTrial, Apps, AppsTrial, AppsAccountUsd, AppsServiceVcpus]
       - Label: { default: Edge }
         Parameters: [Domain, SiteDomain, AcmeEmail, UseElasticIps]
       - Label: { default: Alarms and scaling }
@@ -101,6 +101,34 @@ Parameters:
     Description: >-
       With Sqlite: only roll's admins have roll sqlite, and to everybody else it's a product that's
       off. "false" opens it to everybody.
+  Apps:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      roll apps on every node (docs/apps/README.md, "On the fleet"): instances as Fargate tasks in
+      the isolated subnets, builds in CodeBuild. Its tasks count towards the account's Fargate
+      vCPU quota, which checks and previews share.
+  AppsTrial:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      With Apps: only roll's admins have roll apps, and to everybody else it's a product that's
+      off. "false" opens it to everybody.
+  AppsAccountUsd:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    Description: >-
+      With Apps: what one account's services may use in a calendar month, in USD at roll's
+      prices, over all its projects. Past it they're paused until the next month. roll's own
+      accounts have no allowance.
+  AppsServiceVcpus:
+    Type: Number
+    Default: 4
+    MinValue: 0.25
+    Description: "With Apps: the most vCPUs one service's instances may take together (cpu x max_instances)."
   DiskGiB:
     Type: Number
     Default: 30
@@ -317,6 +345,8 @@ Rules:
 Conditions:
   HasSqlite: !Equals [!Ref Sqlite, "true"]
   TriesSqlite: !And [!Condition HasSqlite, !Equals [!Ref SqliteTrial, "true"]]
+  HasApps: !Equals [!Ref Apps, "true"]
+  TriesApps: !And [!Condition HasApps, !Equals [!Ref AppsTrial, "true"]]
   Bootstrapped: !Not [!Equals [!Ref ImageTag, none]]
   HasType2: !Not [!Equals [!Ref InstanceType2, ""]]
   HasType3: !Not [!Equals [!Ref InstanceType3, ""]]
@@ -1016,6 +1046,19 @@ Resources:
             Prefix: code/runs/
             ExpirationInDays: 1
             NoncurrentVersionExpiration: { NoncurrentDays: 1 }
+          # roll apps on the fleet: an instance's environment file and a build's source, each
+          # deleted once read; nothing of them is kept a day later, deleted or not.
+          - Id: apps-env-1-day
+            Status: Enabled
+            Prefix: apps/env/
+            ExpirationInDays: 1
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 }
+          - Id: apps-builds-1-day
+            Status: Enabled
+            Prefix: apps/builds/
+            ExpirationInDays: 1
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 }
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
           # Previews' kept builds and repos' package caches beside them (docs/previews.md, "On
           # the fleet"): roll deletes them with their pushes and repos and past its cap, and a
           # key is never written twice, so a deleted one's gigabytes don't wait 35 days.
@@ -1603,6 +1646,210 @@ Resources:
                 Action: ses:SendEmail
                 Resource: !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/${Domain}"
 
+  # ── roll apps: instances as Fargate tasks, builds in CodeBuild (docs/apps/README.md, "On the
+  # fleet") ──
+  # What a node may do for it: only task definitions named roll-apps-…, only with the role below
+  # (an app's task has no role of its own: no AWS credentials in it), and only repositories and
+  # secrets of roll apps' own.
+  AppsNodePolicy:
+    Condition: HasApps
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: !Ref TaskRole
+      PolicyName: apps
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Run
+            Effect: Allow
+            Action: ecs:RunTask
+            Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/roll-apps-*"
+            Condition: { ArnEquals: { ecs:cluster: !GetAtt Cluster.Arn } }
+          # A task and a definition carry their service's id (sh.roll.apps).
+          - Sid: Tag
+            Effect: Allow
+            Action: ecs:TagResource
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${Cluster}/*"
+              - !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/roll-apps-*"
+            Condition: { StringEquals: { ecs:CreateAction: [RunTask, RegisterTaskDefinition] } }
+          # These take no resource. rolld names only roll-apps-… families in them.
+          - Sid: Definitions
+            Effect: Allow
+            Action: [ecs:ListTaskDefinitionFamilies, ecs:ListTaskDefinitions, ecs:DeregisterTaskDefinition]
+            Resource: "*"
+          - Sid: DeleteDefinitions
+            Effect: Allow
+            Action: ecs:DeleteTaskDefinitions
+            Resource: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/roll-apps-*"
+          - Sid: PassRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt AppsExecutionRole.Arn
+            Condition: { StringEquals: { iam:PassedToService: ecs-tasks.amazonaws.com } }
+          - Sid: Logs
+            Effect: Allow
+            Action: logs:GetLogEvents
+            Resource: [!Sub "${AppsLogs.Arn}:*", !Sub "${AppsBuildLogs.Arn}:*"]
+          - Sid: Builds
+            Effect: Allow
+            Action: [codebuild:StartBuild, codebuild:StopBuild, codebuild:BatchGetBuilds]
+            Resource: !GetAtt AppsBuildProject.Arn
+          - Sid: Repositories
+            Effect: Allow
+            Action: [ecr:CreateRepository, ecr:TagResource, ecr:PutLifecyclePolicy, ecr:DescribeRepositories, ecr:DescribeImages, ecr:BatchDeleteImage, ecr:DeleteRepository]
+            Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/apps/*"
+          - Sid: Secrets
+            Effect: Allow
+            Action: [secretsmanager:CreateSecret, secretsmanager:TagResource, secretsmanager:GetSecretValue, secretsmanager:PutSecretValue, secretsmanager:DeleteSecret]
+            Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:roll-apps/*"
+          - Sid: ListSecrets
+            Effect: Allow
+            Action: secretsmanager:ListSecrets
+            Resource: "*"
+  # Pulls a service's image and roll's guard, reads the instance's environment file, its
+  # multi-line variables and its registry login, and writes its log; never in the task's reach.
+  AppsExecutionRole:
+    Condition: HasApps
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { aws:SourceAccount: !Ref AWS::AccountId } }
+      Policies:
+        - PolicyName: apps
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:GetDownloadUrlForLayer, ecr:BatchGetImage]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/apps/*"
+                  - !GetAtt Repository.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${AppsLogs.Arn}:*"
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${DataBucket.Arn}/apps/env/*"
+              - Effect: Allow
+                Action: s3:GetBucketLocation
+                Resource: !GetAtt DataBucket.Arn
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: !GetAtt Key.Arn
+                Condition: { StringEquals: { kms:ViaService: !Sub "s3.${AWS::Region}.amazonaws.com" } }
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:roll-apps/vars/*"
+                  - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:roll-apps/registry/*"
+  AppsLogs:
+    Condition: HasApps
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /${AWS::StackName}/apps
+      RetentionInDays: 7
+  AppsBuildLogs:
+    Condition: HasApps
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /${AWS::StackName}/apps-builds
+      RetentionInDays: 7
+  # A build's machine: reads its source and its variables, and writes its log. It can't pull or
+  # push an image itself: it assumes AppsPushRole for its own service's repository.
+  AppsBuildRole:
+    Condition: HasApps
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: codebuild.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { aws:SourceAccount: !Ref AWS::AccountId } }
+      Policies:
+        - PolicyName: build
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${AppsBuildLogs.Arn}:*"
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub "${DataBucket.Arn}/apps/builds/*"
+              - Effect: Allow
+                Action: s3:GetBucketLocation
+                Resource: !GetAtt DataBucket.Arn
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: !GetAtt Key.Arn
+                Condition: { StringEquals: { kms:ViaService: !Sub "s3.${AWS::Region}.amazonaws.com" } }
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:roll-apps/builds/*"
+  # What a build pushes with. The session a build gets of it names one repository
+  # (crates/apps-control/src/runtime/codebuild.rs), since BuildKit uses the login for any image a
+  # Dockerfile names in this registry.
+  AppsPushRole:
+    Condition: HasApps
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { AWS: !GetAtt AppsBuildRole.Arn }, Action: sts:AssumeRole }]
+      Policies:
+        - PolicyName: push
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:InitiateLayerUpload, ecr:UploadLayerPart, ecr:CompleteLayerUpload, ecr:PutImage]
+                Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/apps/*"
+  # rolld names each build's source, buildspec, variables and size (StartBuild). No VPC: a build
+  # reaches the internet and nothing of the fleet's.
+  AppsBuildProject:
+    Condition: HasApps
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub ${AWS::StackName}-apps
+      ServiceRole: !GetAtt AppsBuildRole.Arn
+      Artifacts: { Type: NO_ARTIFACTS }
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          phases:
+            build:
+              commands:
+                - echo "rolld starts builds with a source and a buildspec of their own" && exit 1
+      Environment:
+        Type: ARM_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-aarch64-standard:3.0
+        # Docker, for BuildKit.
+        PrivilegedMode: true
+      TimeoutInMinutes: 60
+      QueuedTimeoutInMinutes: 30
+      LogsConfig:
+        CloudWatchLogs: { Status: ENABLED, GroupName: !Ref AppsBuildLogs }
+
   # ── isolated work: Fargate tasks for customer code (docs/cloud/README.md, "Isolated work") ──
   # Pulls the images and writes the logs; never in the task's reach.
   RunnerExecutionRole:
@@ -1931,11 +2178,27 @@ Resources:
             # project's): past it the project holding the most loses its oldest first.
             - { Name: ROLL_PREVIEWS_IMAGES_MAX_GB, Value: "200" }
             - Name: ROLL_PRODUCTS
-              Value: !If
-                - HasSqlite
-                - postgres,redis,streams,tasks,storage,nosql,queues,code,search,sqlite
-                - postgres,redis,streams,tasks,storage,nosql,queues,code,search
+              Value: !Join
+                - ","
+                - - postgres,redis,streams,tasks,storage,nosql,queues,code,search
+                  - !If [HasSqlite, sqlite, !Ref AWS::NoValue]
+                  - !If [HasApps, apps, !Ref AWS::NoValue]
             - !If [TriesSqlite, { Name: ROLL_SQLITE_TRIAL, Value: "1" }, !Ref AWS::NoValue]
+            # roll apps (docs/apps/README.md, "On the fleet"): its settings are read only with it on.
+            - !If [TriesApps, { Name: ROLL_APPS_TRIAL, Value: "1" }, !Ref AWS::NoValue]
+            - !If [HasApps, { Name: ROLL_APPS_RUNTIME, Value: fargate }, !Ref AWS::NoValue]
+            - !If [HasApps, { Name: ROLL_APPS_FARGATE_CLUSTER, Value: !Ref Cluster }, !Ref AWS::NoValue]
+            - !If [HasApps, { Name: ROLL_APPS_FARGATE_SUBNETS, Value: !Join [",", [!Ref IsolatedSubnet1, !Ref IsolatedSubnet2, !Ref IsolatedSubnet3]] }, !Ref AWS::NoValue]
+            - !If [HasApps, { Name: ROLL_APPS_FARGATE_SECURITY_GROUP, Value: !Ref IsolatedSecurityGroup }, !Ref AWS::NoValue]
+            - !If [HasApps, { Name: ROLL_APPS_FARGATE_PORT, Value: !Ref PreviewPort }, !Ref AWS::NoValue]
+            - !If [HasApps, { Name: ROLL_APPS_FARGATE_PUBLIC_IP, Value: "1" }, !Ref AWS::NoValue]
+            - !If [HasApps, { Name: ROLL_APPS_FARGATE_GUARD_IMAGE, Value: !Sub "${Repository.RepositoryUri}:fetch-${ImageTag}" }, !Ref AWS::NoValue]
+            - !If [HasApps, { Name: ROLL_APPS_FARGATE_EXECUTION_ROLE, Value: !GetAtt AppsExecutionRole.Arn }, !Ref AWS::NoValue]
+            - !If [HasApps, { Name: ROLL_APPS_FARGATE_LOG_GROUP, Value: !Ref AppsLogs }, !Ref AWS::NoValue]
+            - !If [HasApps, { Name: ROLL_APPS_CODEBUILD_PROJECT, Value: !Ref AppsBuildProject }, !Ref AWS::NoValue]
+            - !If [HasApps, { Name: ROLL_APPS_CODEBUILD_PUSH_ROLE, Value: !GetAtt AppsPushRole.Arn }, !Ref AWS::NoValue]
+            - !If [HasApps, { Name: ROLL_APPS_ACCOUNT_USD, Value: !Ref AppsAccountUsd }, !Ref AWS::NoValue]
+            - !If [HasApps, { Name: ROLL_APPS_SERVICE_VCPUS, Value: !Ref AppsServiceVcpus }, !Ref AWS::NoValue]
             # Postgres runs on roll's own engine, the build crates/rolld/src/pg-engine.json names
             # (docs/cloud/README.md, "Postgres on the fleet"), at most 512 MB a database (2 CU).
             # For roll's admins alone until the engine is ready for customers.

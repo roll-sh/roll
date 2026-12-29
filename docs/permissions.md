@@ -627,7 +627,15 @@ first, so they can't hide what runs, and anything that makes or changes credenti
       connects from and its application name aren't shown either. Those statements are shown
       as written, so a `read` caller sees the literals in the database's own sessions'
       statements, values from rows its row security hides included: that text is what makes
-      the view useful, and it's the database's own roles' alone.
+      the view useful, and it's the database's own roles' alone. `text=false` leaves it out.
+    - **What Postgres counted, while it sleeps.** With `wake=false` those two routes and
+      `GET /v1/endpoints/{id}/advice` (`read`: tables', indexes' and id counters' names, sizes and
+      counts, which the dashboard's Advice is judged from) don't wake a compute that sleeps: they
+      answer what roll kept as it fell asleep (`branch_insights`, `as_of`), as the schema below. No
+      value is kept. `pg_stat_statements` has a utility statement as it was written, and a query
+      whose entry it dropped while it ran, so a slow statement's text is kept only when nothing in
+      it can be a value (a query whose constants are all `$1`; `insights.rs`, `valueless`), and is
+      null otherwise. What a session ran, its address and its application name are never kept.
     - **A database's schema** is `GET /v1/endpoints/{id}/schema` (its tables, their columns and
       sizes; `name=` finds some) and `…/schema/{table}` (one table's columns, indexes and links):
       `read`, roll's own SQL, never a row. With `wake=false` a compute that sleeps isn't woken:
@@ -647,7 +655,8 @@ first, so they can't hide what runs, and anything that makes or changes credenti
     statement in `pg_stat_activity`, directly, through an owner's shadowing function and through
     an owner that holds `pg_read_all_data`; no predefined role in either query role; a read that
     can't end the app's session, isn't held up by its lock, and is filtered by row-level security.
-    `slow_queries_and_activity_are_the_databases_own_roles` checks the two routes.
+    `slow_queries_and_activity_are_the_databases_own_roles` checks the two routes, and
+    `what_postgres_counted_is_read_while_its_compute_sleeps` what's kept of them.
   - **A grant that may only read is told how to read** (decided 2026-12-05, gap review 8): SQL sent
     without `read_only` from a grant that may `read` the endpoint but not `write` it is refused
     with what would pass instead: the message names `roll db sql --read-only`, the

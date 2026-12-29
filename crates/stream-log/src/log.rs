@@ -952,7 +952,7 @@ impl Log {
     pub fn replay(&self, data: Bytes, now_ms: i64) -> Result<bool, AppendError> {
         let mut h = batch::validate(&data)?;
         let mut g = self.lock();
-        if h.base_offset < g.leo {
+        if h.base_offset < g.leo && !(h.last_offset() >= g.leo && g.begin_at(&self.dir, h.base_offset, now_ms)?) {
             if h.last_offset() >= g.leo {
                 warn!(dir = %self.dir.display(), base = h.base_offset, leo = g.leo, "a replayed batch straddles the log end; keeping only its producer state");
             }
@@ -1403,9 +1403,22 @@ impl Log {
         self.lock().tail_bytes
     }
 
-    /// Whether a chunk is still part of the log (a read may race with compaction).
-    pub fn has_chunk(&self, key: &str) -> bool {
-        self.lock().chunks.iter().any(|c| c.key == key)
+    pub fn chunks(&self) -> Vec<Chunk> {
+        self.lock().chunks.clone()
+    }
+
+    /// The catalog has other chunks for what's uploaded than this log, which had `was` when it was
+    /// asked: they and `log_start` are what counts. (Nothing happens if this log has changed since.)
+    pub fn reread(&self, was: &[Chunk], mut chunks: Vec<Chunk>, log_start: i64) {
+        let mut g = self.lock();
+        if g.chunks != was {
+            return;
+        }
+        g.log_start = g.log_start.max(log_start);
+        // (One of its own that is being recorded comes later.)
+        chunks.retain(|c| c.first < g.uploaded_end && c.last >= g.log_start);
+        chunks.sort_by_key(|c| c.first);
+        g.chunks = chunks;
     }
 
     /// Note that offsets below `offset` are already compacted (known from the catalog on open).
@@ -1539,6 +1552,22 @@ impl Inner {
 
     fn last_stable(&self) -> i64 {
         self.producers.first_unstable_offset().map(|o| o.min(self.high_watermark)).unwrap_or(self.high_watermark)
+    }
+
+    /// The log's start is within the batch at `base`, the first there is (`DeleteRecords` goes to any
+    /// offset): what's stored begins with the whole batch. False if that isn't why it's below the end:
+    /// a chunk has a part of it, or there's local data.
+    fn begin_at(&mut self, dir: &Path, base: i64, now_ms: i64) -> io::Result<bool> {
+        let chunked = self.chunks.iter().any(|c| c.last >= self.log_start.max(base));
+        if chunked || self.leo != self.log_start || self.segments.iter().any(|s| s.size > 0) {
+            return Ok(false);
+        }
+        let first = Segment::create(dir, base, now_ms)?;
+        for s in std::mem::replace(&mut self.segments, vec![first]) {
+            let _ = std::fs::remove_file(&s.path);
+        }
+        (self.leo, self.high_watermark, self.uploaded_end, self.wal_first) = (base, base, base, base);
+        Ok(true)
     }
 
     fn write(&mut self, dir: &Path, h: &mut Header, data: Bytes, now_ms: i64) -> io::Result<()> {

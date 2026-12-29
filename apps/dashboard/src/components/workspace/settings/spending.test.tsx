@@ -32,9 +32,9 @@ const type = async (name: string, value: string) => {
 beforeEach(() => {
   forgetKnown();
   vi.clearAllMocks();
-  answers.limits = { alert_usd: 5, hard_usd: 50, month_usd: 11.82, capped: false } satisfies SpendLimits;
+  answers.limits = { alert_usd: 5, hard_usd: 50, month_usd: 11.82, capped: false, account: null } satisfies SpendLimits;
   answers.ends = null;
-  vi.mocked(appsApi.setLimits).mockImplementation(async (_, to) => ({ ...to, month_usd: 11.82, capped: false }));
+  vi.mocked(appsApi.setLimits).mockImplementation(async (_, to) => ({ ...to, month_usd: 11.82, capped: false, account: null }));
 });
 
 it("adds up what each app cost, the most costly first", () => {
@@ -70,7 +70,7 @@ it("saves an amount at once with the other as it is, and not one that's never re
   expect(await screen.findByText("That's more than the $50 it stops at.")).toBeTruthy();
   expect(appsApi.setLimits).not.toHaveBeenCalled();
   // Somebody else changed the other one since it was read here.
-  answers.limits = { alert_usd: 5, hard_usd: 70, month_usd: 11.82, capped: false } satisfies SpendLimits;
+  answers.limits = { alert_usd: 5, hard_usd: 70, month_usd: 11.82, capped: false, account: null } satisfies SpendLimits;
   await type("Tell people at", "");
   await waitFor(() => expect(appsApi.setLimits).toHaveBeenCalledWith("prj", { alert_usd: null, hard_usd: 70 }));
 });
@@ -81,7 +81,7 @@ it("says where the month ends only while its apps run", async () => {
   expect(await screen.findByText("About $15.27 by the end of the month.")).toBeTruthy();
   unmount();
   forgetKnown();
-  answers.limits = { alert_usd: 5, hard_usd: 11, month_usd: 11.82, capped: true } satisfies SpendLimits;
+  answers.limits = { alert_usd: 5, hard_usd: 11, month_usd: 11.82, capped: true, account: null } satisfies SpendLimits;
   render(<Section />);
   await screen.findByText(/^Its apps are stopped/);
   expect(await screen.findByText("$11.82")).toBeTruthy();
@@ -102,4 +102,16 @@ it("shows whoever may only look what's set, without a field", async () => {
   render(<Section may={false} />);
   expect(await screen.findByText("$50")).toBeTruthy();
   expect(screen.queryByRole("textbox")).toBeNull();
+});
+
+it("says what the account's apps have together, and that it's used up", async () => {
+  answers.limits = { alert_usd: null, hard_usd: null, month_usd: 11.82, capped: false, account: { limit_usd: 20, month_usd: 14.5, capped: false } } satisfies SpendLimits;
+  const { unmount } = render(<Section />);
+  expect(await screen.findByText(/^This account's apps have \$20 a month together/)).toBeTruthy();
+  expect(screen.getByText("$14.50")).toBeTruthy();
+  unmount();
+  forgetKnown();
+  answers.limits = { alert_usd: null, hard_usd: null, month_usd: 11.82, capped: false, account: { limit_usd: 20, month_usd: 20.01, capped: true } } satisfies SpendLimits;
+  render(<Section />);
+  expect(await screen.findByText(/^Its apps are stopped: this account's projects used all of the \$20/)).toBeTruthy();
 });

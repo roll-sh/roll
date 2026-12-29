@@ -20,7 +20,8 @@
     builds and caches; the sandbox task's two users (#3113), if there is a `SandboxImage`; and the
     deploy role's right to read the builder's push key;
   - **off until its parameter says so:** closed previews (`PreviewsClosedEgress`, below), the browser
-    task (`PreviewsBrowser`), watched checks (`ChecksWatched`) and roll sqlite (`Sqlite`).
+    task (`PreviewsBrowser`), watched checks (`ChecksWatched`), roll sqlite (`Sqlite`) and roll
+    apps (`Apps`, docs/apps/README.md "On the fleet's AWS").
 
   Nothing that is live is missing from main's. Previews' part is to go live in an update of its own, on a
   day of its own (decided 2026-12-28). roll sqlite's trial leaves it out

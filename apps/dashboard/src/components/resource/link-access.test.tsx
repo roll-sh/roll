@@ -35,7 +35,7 @@ test("a server from before offers no choice and promises no key that only reads"
 });
 
 test("a project without an app asks the server itself", async () => {
-  vi.mocked(appsApi.regions).mockResolvedValue([{ id: "local", name: "This server", default: true, available: true, link_access: ["bucket"] }]);
+  vi.mocked(appsApi.regions).mockResolvedValue([{ id: "local", name: "This server", default: true, available: true, disks: true, link_access: ["bucket"] }]);
   const { result, rerender } = renderHook(({ apps }: { apps: Service[] | null }) => useAccessKnown(apps), { initialProps: { apps: null } as { apps: Service[] | null } });
   expect([result.current, vi.mocked(appsApi.regions).mock.calls.length]).toEqual([false, 0]);
   rerender({ apps: [] });

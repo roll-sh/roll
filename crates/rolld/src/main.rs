@@ -173,6 +173,9 @@ struct Args {
     /// roll mysql is being tried out: the same.
     #[arg(long, env = "ROLL_MYSQL_TRIAL", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true", default_value = "false")]
     mysql_trial: bool,
+    /// roll apps is being tried out: the same. What an admin's service serves is everybody's to visit.
+    #[arg(long, env = "ROLL_APPS_TRIAL", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true", default_value = "false")]
+    apps_trial: bool,
     /// This node's name in object storage (unique per host).
     #[arg(long, env = "ROLL_NODE", default_value = "local")]
     node: String,
@@ -489,7 +492,7 @@ impl Args {
 
     /// The products that only roll's admins have yet (`roll_access::Config::trial`).
     fn trial(&self) -> Products {
-        [(self.sqlite_trial, Product::Sqlite), (self.mysql_trial, Product::Mysql)].into_iter().filter(|(on, _)| *on).map(|(_, p)| p).collect()
+        [(self.sqlite_trial, Product::Sqlite), (self.mysql_trial, Product::Mysql), (self.apps_trial, Product::Apps)].into_iter().filter(|(on, _)| *on).map(|(_, p)| p).collect()
     }
 }
 
@@ -871,12 +874,17 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     auth.sessions(sessions.clone(), &accounts.config().api_url);
     // Billing asks whether an account is an admin's (roll's own, billed nothing).
     billing_orgs.set_accounts(accounts.clone());
+    // (Once it's known who is roll's own.)
+    if let Some(a) = &apps {
+        a.apps.set_payers(std::sync::Arc::new(apps::Payers { workspace: workspace.clone(), orgs: billing_orgs.clone() }));
+    }
     if let Some(d) = &databases {
         d.mailed_by(&workspace, &accounts, &args.web_url);
     }
     // roll code emails people what their inbox says (their settings choose), through their account.
     if let Some(c) = &code {
         c.code.set_mailbox(std::sync::Arc::new(code::AccountsMail(accounts.clone())));
+        c.code.set_addresses(std::sync::Arc::new(code::AccountsAddresses(accounts.clone())));
     }
     // roll apps emails a project's owner what needs them, through their account.
     // The workspace's live feed (docs/workspace.md, "The live feed"): its streams ask roll accounts

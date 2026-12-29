@@ -588,6 +588,13 @@ async fn fetch_long_poll_and_errors() {
     let r = c.call(12, &fetch_req("f", id, 0, 2, 0).with_max_wait_ms(10_000).with_min_bytes(1)).await;
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(records_of(&r.responses[0].partitions[0]), vec!["late-0"]);
+    // It holds up no answer that's ready before it.
+    let started = Instant::now();
+    c.send(9, &produce_req("f", 0, plain("more", 1), -1, None)).await;
+    c.send(12, &fetch_req("f", id, 0, 4, 0).with_max_wait_ms(3_000)).await;
+    c.recv::<ProduceRequest>(9).await;
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    c.recv::<FetchRequest>(12).await;
     // min_bytes larger than what's there waits for max_wait.
     let started = Instant::now();
     c.call(12, &fetch_req("f", id, 0, 0, 0).with_max_wait_ms(300).with_min_bytes(1 << 20)).await;
