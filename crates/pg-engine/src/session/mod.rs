@@ -353,6 +353,9 @@ pub struct Portal {
     lazy: Option<Box<cursor::Lazy>>,
     /// The plan the Bind made (GetCachedPlan), when it planned: the Execute runs it.
     planned: Option<BindPlan>,
+    /// The settings it was bound under, kept once another statement runs before its Execute, which may change them.
+    /// (`Session::hold_settings`)
+    settings: Option<Arc<settings::Settings>>,
     /// A SELECT not run yet, READ COMMITTED: the snapshot it reads by, its Bind's (`TxnState::bind_snapshot`).
     snapshot: Option<(u64, u64)>,
     /// A SELECT, whether it has run or not (`SessionState::portal_reads`).
@@ -424,6 +427,12 @@ impl Portals {
     /// Whether a SELECT is bound and waits for its Execute (`Portal::snapshot`).
     fn waits(&self) -> bool {
         self.unnamed.as_ref().is_some_and(|p| p.snapshot.is_some()) || !self.named.is_empty() && self.named.values().any(|p| p.snapshot.is_some())
+    }
+
+    /// Whether one has a plan and waits for its Execute without the settings it was bound under (`Portal::settings`).
+    fn unsettled(&self) -> bool {
+        let due = |p: &Portal| p.planned.is_some() && p.settings.is_none();
+        self.unnamed.as_ref().is_some_and(due) || !self.named.is_empty() && self.named.values().any(due)
     }
 
     /// Whether one is a SELECT (`Portal::reads`).
@@ -583,6 +592,8 @@ pub struct Session {
     passed_over: u64,
     /// The plan a portal's Bind made, for the `run_query` of its Execute.
     portal_plan: Option<BindPlan>,
+    /// `Portal::settings` of the portal that runs.
+    portal_settings: Option<Arc<settings::Settings>>,
     /// Its `Portal::snapshot`.
     portal_snapshot: Option<(u64, u64)>,
     /// What a chain gave the block's transaction (isolation, read-only, deferrable), set
@@ -783,6 +794,7 @@ impl Session {
             generic_failed: false,
             passed_over: 0,
             portal_plan: None,
+            portal_settings: None,
             portal_snapshot: None,
             chain_base: None,
             top_aborted: false,
@@ -1811,6 +1823,7 @@ impl Session {
         if counted {
             self.state.pgss.borrow_mut().level += 1;
         }
+        self.hold_settings();
         // (The portal that runs isn't in `portals`.)
         let others = self.portals.some_read().then(|| {
             let reads = self.portals.values().filter_map(|p| p.reads.clone()).collect();
@@ -2654,6 +2667,32 @@ impl Session {
         Ok(self.planned(p, stmt, params)?.0)
     }
 
+    /// A statement is about to run, which may change the settings: the portals that were bound and wait for their Execute keep
+    /// those of their Bind. A plan that has to be made again at the Execute is made under them (18.6 runs the one it has):
+    /// another search_path would find other tables, another DateStyle read a literal as another day.
+    pub(crate) fn hold_settings(&mut self) {
+        if !self.portals.unsettled() {
+            return;
+        }
+        let now = Arc::new(self.state.settings.borrow().clone());
+        for p in self.portals.unnamed.iter_mut().chain(self.portals.named.values_mut()) {
+            if p.planned.is_some() && p.settings.is_none() {
+                p.settings = Some(now.clone());
+            }
+        }
+    }
+
+    /// `planned_again` of a portal's plan: under the settings of its Bind (`under`), where another statement ran since.
+    fn planned_as_bound(&mut self, p: &Prepared, stmt: &Node, params: &[Value], rounds: &mut Rounds, under: Option<&settings::Settings>) -> Result<Arc<BoundQuery>> {
+        let Some(under) = under.filter(|s| s.generation() != self.state.settings.borrow().generation()) else {
+            return self.planned_again(p, stmt, params, rounds);
+        };
+        let now = self.state.settings.replace(under.clone());
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.planned_again(p, stmt, params, rounds)));
+        self.state.settings.replace(now);
+        r.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
     /// Statement `p` is bound once more, the same execution's: from its text, if what is kept for it didn't fit this
     /// catalog before.
     pub(super) fn bound_round(&mut self, p: &Prepared, params: &[Value], rounds: &mut Rounds) -> Result<()> {
@@ -2835,6 +2874,7 @@ impl Session {
         // (A simple query's template's kept plan, run with its literals' values; or the plan
         // a portal's Bind made.)
         let mut bind_took = None;
+        let under = self.portal_settings.take();
         let (mut bq, mut lit_vals) = if let Some((bind, took)) = self.portal_plan.take() {
             bind_took = Some(took);
             (bind, Vec::new())
@@ -2895,7 +2935,7 @@ impl Session {
         let (r, streams, sink, suspended, made, sent, parallel, workers, ae, ae_plan, ran, keyed) = loop {
             if !fused {
                 while !self.with_ctx(given, |ctx| crate::sql::binder::perms::lock(&bq.perms, ctx))? {
-                    bq = self.planned_again(p, own(p)?, given, &mut rounds)?;
+                    bq = self.planned_as_bound(p, own(p)?, given, &mut rounds, under.as_deref())?;
                     lit_vals.clear();
                 }
                 if timed {
@@ -3045,7 +3085,7 @@ impl Session {
                 if streams {
                     self.row_sink = sink;
                 }
-                bq = self.planned_again(p, own(p)?, given, &mut rounds)?;
+                bq = self.planned_as_bound(p, own(p)?, given, &mut rounds, under.as_deref())?;
                 lit_vals.clear();
                 fused = false;
                 continue;
@@ -3917,6 +3957,7 @@ impl Session {
                 cols,
                 lazy: None,
                 planned,
+                settings: None,
                 snapshot,
                 reads,
                 subxact: self.txn.as_ref().map_or(0, |t| t.borrow().subtxn_depth()),
@@ -4003,6 +4044,7 @@ impl Session {
             self.fetch_limit = max_rows;
         }
         self.portal_plan = pt.planned.take();
+        self.portal_settings = pt.settings.take();
         self.portal_snapshot = pt.snapshot.take();
         let ends = self.state.txn_ends.get();
         let out = self.execute_with(&stmt, &params, max_rows);
@@ -4026,6 +4068,7 @@ impl Session {
         };
         pt.params = params;
         self.portal_plan = None;
+        self.portal_settings = None;
         if self.portal_snapshot.take().is_some() {
             self.bound_gone();
         }
