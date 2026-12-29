@@ -97,7 +97,7 @@ impl Ddl<'_, '_> {
     /// `domain`: COLLATE's, else the domain's (None: the type's own).
     pub(super) fn column_collation(&self, cd: &pb::ColumnDef, ty: &DataType, domain: Option<u32>) -> Result<Option<String>> {
         let Some(cc) = &cd.coll_clause else {
-            return Ok(domain.and_then(|d| self.cat.domains.get(&d)).and_then(|d| d.collation.clone()));
+            return Ok(domain.and_then(|d| self.cat.domain_type(d)).and_then(|(d, _)| d.collation.clone()));
         };
         let at = |e| with_pos(e, cc.location);
         let cn = names(&cc.collname);

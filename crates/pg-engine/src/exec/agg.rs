@@ -183,6 +183,7 @@ impl Builder {
             arg_names: Vec::new(),
             defaults: vec![],
             coll: None,
+            ret_coll: None,
         });
         self.out.entry(name).or_default().push(Arc::new(AggDef {
             sig,

@@ -5752,7 +5752,7 @@ impl Binder<'_, '_> {
                     }
                     continue;
                 }
-                let (call, mut fcols) = b.in_clause(Clause::FromFunction, |b| {
+                let (mut call, mut fcols) = b.in_clause(Clause::FromFunction, |b| {
                     b.bind_from_function(fnode, &coldefs, rf.functions.len() == 1 && !rf.ordinality)
                 })?;
                 // A scalar result's collation is what the arguments derive.
@@ -5788,6 +5788,20 @@ impl Binder<'_, '_> {
                             c.domain = d;
                             c.domain_array = b.domain_array(d);
                         }
+                    }
+                }
+                b.function_cols_collation(&call.ty, &mut fcols);
+                // (Its scan's plan says the lone column's too: `FuncDef::ret_coll`.)
+                if let [c] = fcols.as_slice()
+                    && call.ncols == 1
+                    && c.ty.collatable()
+                {
+                    let named = c.collation.as_ref().and_then(|c| match c {
+                        super::Coll::Implicit(n) | super::Coll::Explicit(n, _) => Some(Arc::from(n.as_str())),
+                        _ => None,
+                    });
+                    if call.func.ret_coll != named {
+                        call.func = Arc::new(FuncDef { ret_coll: named, ..(*call.func).clone() });
                     }
                 }
                 b.name_known(&call.ty, &mut fcols)?;
@@ -6163,7 +6177,7 @@ impl Binder<'_, '_> {
             };
             let from_call = (fdef.language != "sql" || sql_kept).then(|| {
                 Arc::new(crate::sql::plan::FromCall {
-                    def: crate::sql::func::display_def(&fdef),
+                    def: crate::sql::func::display_def(&b.cat, &fdef),
                     call,
                     schema: b.cat.schema_name(fdef.schema).to_string(),
                     alias: String::new(),
@@ -6174,13 +6188,24 @@ impl Binder<'_, '_> {
                 })
             });
             // (A call's result has the collation its arguments derive: exprCollation of the FuncExpr.)
-            if from_call.is_some()
-                && let [c] = cols.as_mut_slice()
+            // (Its type's own only where nothing collatable goes in.)
+            if let [c] = cols.as_mut_slice()
                 && c.ty.collatable()
                 && (fdef.out_cols.len() == 1 || !matches!(fdef.ret, DataType::Row(_) | DataType::Record))
+                && args.iter().any(|a| a.ty().collatable())
             {
-                c.collation = b.call_collation(&args)?.map(super::Coll::Implicit).or(c.collation.take());
+                c.collation = Some(super::Coll::Implicit(b.call_collation(&args)?.unwrap_or_else(|| "default".into())));
             }
+            // (Inlined and pulled up, its column is the body's expression by the time it is sorted: that one's, where the body says it.)
+            if from_call.is_none()
+                && pulled_up(&body)
+                && let [c] = cols.as_mut_slice()
+                && c.ty.collatable()
+                && let Some(own) = crate::sql::paths::colls::plan_col_collation(&body, 0)
+            {
+                c.collation = Some(super::Coll::Implicit(own));
+            }
+            b.function_cols_collation(&fdef.ret, &mut cols);
             // Inlined over arguments put in its body: nothing to pass it.
             let args = if fdef.language == "sql"
                 && fdef.returns_set
@@ -6313,6 +6338,20 @@ impl Binder<'_, '_> {
         Ok(Some((plan, Scope { rels: vec![rel] }, params)))
     }
 
+    /// A column of a function's column definition list, with the domain it is declared as: its collation is the COLLATE's written
+    /// there, else its domain's (GetColumnDefCollation).
+    fn coldef(&mut self, c: &pb::ColumnDef) -> Result<(OutCol, Option<u32>)> {
+        let (t, d) = self.named_type(c.type_name.as_ref().ok_or_else(|| crate::error::internal("a column definition without a type"))?)?;
+        self.depend_on_type(&t, d);
+        let mut col = OutCol::new(c.colname.clone(), t);
+        col.collation = match &c.coll_clause {
+            Some(cc) => Some(self.written_collation(cc, &col.ty)?),
+            None => d.and_then(|d| self.cat.typcollation(d)),
+        }
+        .map(super::Coll::Implicit);
+        Ok((col, d))
+    }
+
     /// A function in FROM: its call and output columns. `alone`: it is the only one, without
     /// ORDINALITY (so the planner may inline it).
     pub(crate) fn bind_from_function(
@@ -6426,9 +6465,8 @@ impl Binder<'_, '_> {
                 let Some(NodeEnum::ColumnDef(c)) = inner(cd) else {
                     continue;
                 };
-                let (t, d) = self.named_type(c.type_name.as_ref().unwrap())?;
-                self.depend_on_type(&t, d);
-                cols.push(OutCol::new(c.colname.clone(), t));
+                let (col, d) = self.coldef(c)?;
+                cols.push(col);
                 coldef_domains.push(d);
             }
         } else if let DataType::Row(fields) = &ret {
@@ -6566,9 +6604,7 @@ impl Binder<'_, '_> {
             let Some(NodeEnum::ColumnDef(c)) = inner(cd) else {
                 continue;
             };
-            let (t, d) = self.named_type(c.type_name.as_ref().unwrap())?;
-            self.depend_on_type(&t, d);
-            cols.push(OutCol::new(c.colname.clone(), t));
+            cols.push(self.coldef(c)?.0);
         }
         let mismatch = self.record_mismatch(&ty, &cols);
         let row_ty = DataType::row(
@@ -6639,9 +6675,7 @@ impl Binder<'_, '_> {
                 let Some(NodeEnum::ColumnDef(c)) = inner(cd) else {
                     continue;
                 };
-                let (t, d) = self.named_type(c.type_name.as_ref().unwrap())?;
-                self.depend_on_type(&t, d);
-                let mut col = OutCol::new(c.colname.clone(), t);
+                let (mut col, d) = self.coldef(c)?;
                 if fdef.language == "plpgsql" {
                     col.domain = d;
                     col.domain_array = self.domain_array(d);
@@ -6760,7 +6794,7 @@ impl Binder<'_, '_> {
         };
         Ok((
             SrfCall {
-                func: crate::sql::func::display_def(fdef),
+                func: crate::sql::func::display_def(&self.cat, fdef),
                 args,
                 ty,
                 ncols: n,
@@ -7844,6 +7878,7 @@ pub(crate) fn const_srf(e: Expr) -> SrfCall {
         arg_names: Vec::new(),
         defaults: vec![],
         coll: None,
+        ret_coll: None,
     });
     SrfCall {
         func: def,
@@ -7874,6 +7909,7 @@ fn record_check_def(from: DataType, to: DataType) -> Arc<FuncDef> {
         arg_names: Vec::new(),
         defaults: vec![],
         coll: None,
+        ret_coll: None,
     })
 }
 
@@ -8296,6 +8332,7 @@ fn grouping_expr(mask_col: usize, ng: usize, pos: &[usize]) -> Expr {
         arg_names: Vec::new(),
         defaults: vec![],
         coll: None,
+        ret_coll: None,
     });
     Expr::Call(def, args, DataType::Int4)
 }
@@ -8321,6 +8358,7 @@ fn grouping_of_keys(groups: &[Expr], pos: &[usize]) -> Expr {
         arg_names: Vec::new(),
         defaults: vec![],
         coll: None,
+        ret_coll: None,
     });
     Expr::Call(def, args, DataType::Int4)
 }
@@ -9672,5 +9710,17 @@ impl Binder<'_, '_> {
             },
             cols,
         ))
+    }
+}
+
+/// Whether an inlined function's query is one with the query around it (is_simple_subquery): no set operation, sort, LIMIT, grouping,
+/// DISTINCT, window, WITH or set-returning select list of its own.
+fn pulled_up(body: &Plan) -> bool {
+    match body {
+        Plan::Project { input, .. } | Plan::Filter { input, .. } | Plan::Context { input, .. } => pulled_up(input),
+        // (A subquery in its FROM may be anything. A partitioned table's scans are one relation's.)
+        Plan::One | Plan::Scan(_) | Plan::SysScan { .. } | Plan::FunctionScan { .. } | Plan::Values { .. } | Plan::Join { .. } | Plan::Barrier { .. } | Plan::CteScan { .. } => true,
+        Plan::Append { inh, .. } => inh.is_some(),
+        _ => false,
     }
 }

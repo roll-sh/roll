@@ -32,7 +32,7 @@ pub(crate) mod deepen;
 pub use pathkeys::{column_classes, constant_columns};
 mod joinpath;
 pub(crate) mod colls;
-pub(crate) use joinpath::result_collation;
+pub(crate) use joinpath::{has_call_collation, result_collation, unnamed_key_collation};
 pub mod parallel;
 mod unused;
 /// contain_volatile_functions over a plan (a sub-select counting by what it runs).
@@ -313,6 +313,9 @@ struct IndexInfo {
     /// Per key column: the collation its expression derives (exprCollation, by name; None:
     /// not collatable), the index's collation when it has no COLLATE.
     key_colls: Vec<Option<String>>,
+    /// Of a key that is a call with a collation of its own, the one the index is under if it names none
+    /// (`unnamed_key_collation`).
+    unnamed: Vec<Option<String>>,
     /// A GIN index's metapage statistics (ginGetStats; None: all zero, as a hypothetical
     /// index's).
     gin: Option<crate::catalog::ginsim::GinStats>,
@@ -758,6 +761,7 @@ fn index_infos(ctx: &ExecCtx, t: &Arc<Table>, rel_tuples: f64) -> Vec<IndexInfo>
             colls,
             kcolls: b.colls.clone(),
             key_colls: b.keys.iter().map(|k| derived_collation(t, k)).collect(),
+            unnamed: b.keys.iter().map(|k| joinpath::has_call_collation(k).then(|| crate::sql::binder::dml::expr_collation(t, k).unwrap_or_else(|| "default".into()))).collect(),
             gin: if am == Am::Gin { crate::exec::sizing::gin_stats(t, b, &bound, ctx) } else { None },
         });
     }
@@ -8969,7 +8973,8 @@ fn collation_matches(ii: &IndexInfo, col: usize, ops: &[&Expr]) -> bool {
 /// None when the key isn't collatable (or no collations were recorded: a catalog's).
 fn index_collation(ii: &IndexInfo, col: usize) -> Option<&str> {
     let derived = ii.key_colls.get(col)?.as_deref()?;
-    Some(ii.ix.columns.get(col).and_then(|c| c.collation.as_deref()).unwrap_or(derived))
+    let unnamed = || ii.unnamed.get(col).and_then(Option::as_deref).unwrap_or(derived);
+    Some(ii.ix.columns.get(col).and_then(|c| c.collation.as_deref()).unwrap_or_else(unnamed))
 }
 
 /// Whether a bpchar value bounds a range of a bpchar key: when the key is keyed without its

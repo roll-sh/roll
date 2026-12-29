@@ -7,7 +7,7 @@
 
 pub mod ast;
 pub(crate) mod custom;
-mod dml;
+pub(crate) mod dml;
 mod expr;
 pub(crate) use expr::{argument_values, domain_tag, numeric_const};
 pub(crate) mod fold;
@@ -3774,14 +3774,15 @@ impl<'b, 'a> Binder<'b, 'a> {
                 }
                 None
             }
-            // An aggregate's / window function's result: what its arguments derive.
-            Expr::Agg(i, ty) | Expr::Window(i, ty) if ty.collatable() => {
+            // An aggregate's, a window function's or a set-returning function's result: what its arguments derive.
+            Expr::Agg(i, ty) | Expr::Window(i, ty) | Expr::Srf(i, ty) if ty.collatable() => {
                 let st = depth
                     .checked_sub(1)
                     .and_then(|l| self.levels.get(l))
                     .map(|l| &l.st);
                 let args = match e {
                     Expr::Agg(..) => st.and_then(|st| st.aggs.get(*i)).map(|a| a.args.clone()),
+                    Expr::Srf(..) => st.and_then(|st| st.srfs.get(*i)).map(|s| s.args.clone()),
                     _ => st.and_then(|st| st.windows.get(*i)).map(|w| w.args.clone()),
                 };
                 let mut merged = Coll::None;
@@ -3789,7 +3790,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                     merged = merged.merge(self.collation_at(&a, depth)?)?;
                 }
                 return Ok(match merged {
-                    Coll::None => Coll::Implicit(ty.default_collation().unwrap_or_default().to_string()),
+                    Coll::None => self.type_coll(ty, self.declared_domain_at(e, depth)),
                     m => m,
                 });
             }
@@ -3907,9 +3908,28 @@ impl<'b, 'a> Binder<'b, 'a> {
             return Ok(Coll::None);
         }
         Ok(match merged {
-            Coll::None => Coll::Implicit(ty.default_collation().unwrap_or_default().to_string()),
+            Coll::None => self.type_coll(&ty, self.declared_domain_at(e, depth)),
             m => m,
         })
+    }
+
+    /// The collation a value of type `ty`, declared as `domain`, has when nothing collatable went into it: its type's (typcollation).
+    fn type_coll(&self, ty: &DataType, domain: Option<u32>) -> Coll {
+        let own = || ty.default_collation().unwrap_or_default().to_string();
+        Coll::Implicit(domain.and_then(|d| self.cat.typcollation(d)).unwrap_or_else(own))
+    }
+
+    /// The collations a function in FROM gives `cols`, where none is known yet: those its composite type's fields are declared
+    /// with, else their domains' (its tuple descriptor's attcollation).
+    pub(crate) fn function_cols_collation(&self, ret: &DataType, cols: &mut [OutCol]) {
+        let row = match ret {
+            DataType::Row(r) if r.oid != 0 && r.fields.len() == cols.len() => Some(r),
+            _ => None,
+        };
+        for (i, c) in cols.iter_mut().enumerate().filter(|(_, c)| c.collation.is_none() && c.ty.collatable()) {
+            let field = row.and_then(|r| crate::types::collation::field_collation(&self.cat, r, i));
+            c.collation = field.or_else(|| self.cat.typcollation(c.domain?)).map(Coll::Implicit);
+        }
     }
 
     /// Whether `e` is a FULL JOIN USING column of a level within `depth`.
@@ -4293,6 +4313,7 @@ fn binary_coercion_call(e: Expr, to: &DataType) -> Expr {
         arg_names: Vec::new(),
         defaults: Vec::new(),
         coll: None,
+        ret_coll: None,
     };
     Expr::Call(Arc::new(def), vec![e], to.clone())
 }

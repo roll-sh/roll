@@ -1,0 +1,873 @@
+> CREATE DATABASE locale_fc LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_fc
+
+> CREATE DOMAIN dc AS text COLLATE "C"
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dcc AS dc CHECK (value <> 'zz')
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dcd AS dc COLLATE "de-x-icu"
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dn AS name
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dv AS varchar(5) COLLATE "C"
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dac AS text[] COLLATE "C"
+-- CREATE DOMAIN
+
+> CREATE TYPE ct AS (f text COLLATE "C", g text, h dc)
+-- CREATE TYPE
+
+> CREATE FUNCTION w(int) RETURNS text LANGUAGE sql IMMUTABLE AS $$SELECT (ARRAY['a','A','b','B','_x','e'])[1+$1%6]$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wt(int) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN w($1); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wp(int) RETURNS dc LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN w($1); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wps(int) RETURNS dc LANGUAGE plpgsql STRICT STABLE AS $$BEGIN RETURN w($1); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wpc(int) RETURNS dcc LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN w($1); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wpd(int) RETURNS dcd LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN w($1); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wpn(int) RETURNS dn LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN w($1); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wpv(int) RETURNS dv LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN w($1); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wpa(int) RETURNS dc[] LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN ARRAY[w($1)]; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wda(int) RETURNS dac LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN ARRAY[w($1)]; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wx(text) RETURNS dc LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN $1; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION ws(int) RETURNS dc LANGUAGE sql IMMUTABLE AS $$SELECT w($1)::dc$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wst(int) RETURNS dc LANGUAGE sql STABLE SECURITY DEFINER AS $$SELECT w($1)::dc$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wss(int) RETURNS text LANGUAGE sql STABLE SECURITY DEFINER AS $$SELECT w($1) COLLATE "C"$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wo(int, OUT k dc) LANGUAGE plpgsql IMMUTABLE AS $$BEGIN k := w($1); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sp(int) RETURNS SETOF dc LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN NEXT w($1); RETURN NEXT w($1 + 3); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION ss(int) RETURNS SETOF dc LANGUAGE sql STABLE AS $$SELECT w(x)::dc FROM generate_series($1, $1 + 3) x$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION st(int) RETURNS TABLE (k dc, n int) LANGUAGE plpgsql IMMUTABLE AS $$BEGIN k := w($1); n := $1; RETURN NEXT; k := w($1 + 3); RETURN NEXT; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION s1(int) RETURNS TABLE (k dc) LANGUAGE plpgsql IMMUTABLE AS $$BEGIN k := w($1); RETURN NEXT; k := w($1 + 3); RETURN NEXT; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION stq(int) RETURNS TABLE (k dc, n int) LANGUAGE sql STABLE AS $$SELECT w(x)::dc, x FROM generate_series($1, $1 + 3) x$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sc(int) RETURNS SETOF ct LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN NEXT ROW(w($1), w($1), w($1))::ct; RETURN NEXT ROW(w($1+3), w($1+3), w($1+3))::ct; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION scx(text) RETURNS SETOF ct LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN NEXT ROW($1, $1, $1)::ct; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION stx(text) RETURNS TABLE (k text, h dc) LANGUAGE plpgsql IMMUTABLE AS $$BEGIN k := $1; h := $1; RETURN NEXT; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION ids(text) RETURNS SETOF text LANGUAGE sql IMMUTABLE AS $$SELECT $1$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION idp(text) RETURNS SETOF text LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN NEXT $1; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION idd(text) RETURNS SETOF dc LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN NEXT $1; END$$
+-- CREATE FUNCTION
+
+> CREATE TABLE r (d text, c text COLLATE "C", e text COLLATE "de-x-icu", ad text[], ac text[] COLLATE "C", adc dc[], cc ct, id int)
+-- CREATE TABLE
+
+> INSERT INTO r SELECT w(x), w(x), w(x), ARRAY[w(x), w(x + 1)], ARRAY[w(x), w(x + 1)], ARRAY[w(x), w(x + 1)], ROW(w(x), w(x), w(x))::ct, x FROM generate_series(1, 12) x
+-- INSERT 0 12
+
+> VACUUM ANALYZE r
+-- VACUUM
+
+> SELECT 'plain' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT wt(id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT wt(id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT wt(id) k FROM r) a JOIN (SELECT wt(id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+plain | "default" | _x a A b B e | 60
+-- SELECT 1
+
+> SELECT 'dom' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT wp(id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT wp(id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT wp(id) k FROM r) a JOIN (SELECT wp(id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+dom | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'strict' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT wps(id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT wps(id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT wps(id) k FROM r) a JOIN (SELECT wps(id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+strict | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'over dom' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT wpc(id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT wpc(id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT wpc(id) k FROM r) a JOIN (SELECT wpc(id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+over dom | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'over dom de' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT wpd(id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT wpd(id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT wpd(id) k FROM r) a JOIN (SELECT wpd(id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+over dom de | "de-x-icu" | _x a A b B e | 60
+-- SELECT 1
+
+> SELECT 'name' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT wpn(id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT wpn(id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT wpn(id) k FROM r) a JOIN (SELECT wpn(id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+name | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'varchar' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT wpv(id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT wpv(id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT wpv(id) k FROM r) a JOIN (SELECT wpv(id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+varchar | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'dom[]' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT wpa(id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT wpa(id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT wpa(id) k FROM r) a JOIN (SELECT wpa(id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+dom[] | "C" | {A} {B} {_x} {a} {b} {e} | 60
+-- SELECT 1
+
+> SELECT 'dom over []' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT wda(id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT wda(id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT wda(id) k FROM r) a JOIN (SELECT wda(id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+dom over [] | "C" | {A} {B} {_x} {a} {b} {e} | 60
+-- SELECT 1
+
+> SELECT 'elem dom[]' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT (wpa(id))[1] k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT (wpa(id))[1] k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT (wpa(id))[1] k FROM r) a JOIN (SELECT (wpa(id))[1] k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+elem dom[] | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'elem dom over []' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT (wda(id))[1] k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT (wda(id))[1] k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT (wda(id))[1] k FROM r) a JOIN (SELECT (wda(id))[1] k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+elem dom over [] | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'given d' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT wx(d) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT wx(d) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT wx(d) k FROM r) a JOIN (SELECT wx(d) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+given d | "default" | _x a A b B e | 60
+-- SELECT 1
+
+> SELECT 'given e' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT wx(e) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT wx(e) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT wx(e) k FROM r) a JOIN (SELECT wx(e) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+given e | "de-x-icu" | _x a A b B e | 60
+-- SELECT 1
+
+> SELECT 'sql' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT ws(id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT ws(id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT ws(id) k FROM r) a JOIN (SELECT ws(id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+sql | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'sql definer' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT wst(id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT wst(id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT wst(id) k FROM r) a JOIN (SELECT wst(id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+sql definer | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'sql text C inside' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT wss(id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT wss(id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT wss(id) k FROM r) a JOIN (SELECT wss(id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+sql text C inside | "default" | _x a A b B e | 60
+-- SELECT 1
+
+> SELECT 'out' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT wo(id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT wo(id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT wo(id) k FROM r) a JOIN (SELECT wo(id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+out | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'cast text' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT wp(id)::text k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT wp(id)::text k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT wp(id)::text k FROM r) a JOIN (SELECT wp(id)::text k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+cast text | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'upper' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT upper(wp(id)) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT upper(wp(id)) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT upper(wp(id)) k FROM r) a JOIN (SELECT upper(wp(id)) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+upper | "C" | A B E _X | 52
+-- SELECT 1
+
+> SELECT 'concat d' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT wp(id) || d k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT wp(id) || d k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT wp(id) || d k FROM r) a JOIN (SELECT wp(id) || d k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+concat d | "C" | AA BB _x_x aa bb ee | 60
+-- SELECT 1
+
+> SELECT 'coalesce' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT coalesce(wp(id), 'x') k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT coalesce(wp(id), 'x') k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT coalesce(wp(id), 'x') k FROM r) a JOIN (SELECT coalesce(wp(id), 'x') k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+coalesce | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'case' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT CASE WHEN id > 3 THEN wp(id) ELSE 'x' END k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT CASE WHEN id > 3 THEN wp(id) ELSE 'x' END k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT CASE WHEN id > 3 THEN wp(id) ELSE 'x' END k FROM r) a JOIN (SELECT CASE WHEN id > 3 THEN wp(id) ELSE 'x' END k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+case | "C" | A B _x a b e x | 60
+-- SELECT 1
+
+> SELECT 'agg' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT max(wp(id)) k FROM r GROUP BY id) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT max(wp(id)) k FROM r GROUP BY id) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT max(wp(id)) k FROM r GROUP BY id) a JOIN (SELECT max(wp(id)) k FROM r GROUP BY id) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+agg | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'window' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT lag(wp(id)) OVER (ORDER BY id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT lag(wp(id)) OVER (ORDER BY id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT lag(wp(id)) OVER (ORDER BY id) k FROM r) a JOIN (SELECT lag(wp(id)) OVER (ORDER BY id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+window | "C" | A B _x a b e | 50
+-- SELECT 1
+
+> SELECT 'subselect' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT (SELECT wp(q.id) FROM r q WHERE q.id = r.id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT (SELECT wp(q.id) FROM r q WHERE q.id = r.id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT (SELECT wp(q.id) FROM r q WHERE q.id = r.id) k FROM r) a JOIN (SELECT (SELECT wp(q.id) FROM r q WHERE q.id = r.id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+subselect | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'lateral' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT l.k FROM r, LATERAL (SELECT wp(r.id) k OFFSET 0) l) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT l.k FROM r, LATERAL (SELECT wp(r.id) k OFFSET 0) l) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT l.k FROM r, LATERAL (SELECT wp(r.id) k OFFSET 0) l) a JOIN (SELECT l.k FROM r, LATERAL (SELECT wp(r.id) k OFFSET 0) l) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+lateral | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'cte' AS source, (SELECT min(pg_collation_for(k)) FROM (WITH c AS MATERIALIZED (SELECT wp(id) k FROM r) SELECT k FROM c) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (WITH c AS MATERIALIZED (SELECT wp(id) k FROM r) SELECT k FROM c) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (WITH c AS MATERIALIZED (SELECT wp(id) k FROM r) SELECT k FROM c) a JOIN (WITH c AS MATERIALIZED (SELECT wp(id) k FROM r) SELECT k FROM c) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+cte | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'union' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT wp(id) k FROM r UNION ALL SELECT d FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT wp(id) k FROM r UNION ALL SELECT d FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT wp(id) k FROM r UNION ALL SELECT d FROM r) a JOIN (SELECT wp(id) k FROM r UNION ALL SELECT d FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+union | "C" | A B _x a b e | 240
+-- SELECT 1
+
+> SELECT 'values' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT k FROM (VALUES (wp(1)),(wp(2)),(wp(3)),(wp(4)),(wp(5))) v(k)) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT k FROM (VALUES (wp(1)),(wp(2)),(wp(3)),(wp(4)),(wp(5))) v(k)) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT k FROM (VALUES (wp(1)),(wp(2)),(wp(3)),(wp(4)),(wp(5))) v(k)) a JOIN (SELECT k FROM (VALUES (wp(1)),(wp(2)),(wp(3)),(wp(4)),(wp(5))) v(k)) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+values | "C" | A B _x b e | 10
+-- SELECT 1
+
+> SELECT 'list sp' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT sp(id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT sp(id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT sp(id) k FROM r) a JOIN (SELECT sp(id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+list sp | "C" | A B _x a b e | 240
+-- SELECT 1
+
+> SELECT 'list ss' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT ss(id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT ss(id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT ss(id) k FROM r) a JOIN (SELECT ss(id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+list ss | "C" | A B _x a b e | 960
+-- SELECT 1
+
+> SELECT 'list ids c' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT ids(c) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT ids(c) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT ids(c) k FROM r) a JOIN (SELECT ids(c) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+list ids c | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'list ids d' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT ids(d) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT ids(d) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT ids(d) k FROM r) a JOIN (SELECT ids(d) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+list ids d | "default" | _x a A b B e | 60
+-- SELECT 1
+
+> SELECT 'list idp c' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT idp(c) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT idp(c) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT idp(c) k FROM r) a JOIN (SELECT idp(c) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+list idp c | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'list idd d' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT idd(d) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT idd(d) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT idd(d) k FROM r) a JOIN (SELECT idd(d) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+list idd d | "default" | _x a A b B e | 60
+-- SELECT 1
+
+> SELECT 'list unnest ac' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT unnest(ac) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT unnest(ac) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT unnest(ac) k FROM r) a JOIN (SELECT unnest(ac) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+list unnest ac | "C" | A B _x a b e | 240
+-- SELECT 1
+
+> SELECT 'list unnest ad' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT unnest(ad) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT unnest(ad) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT unnest(ad) k FROM r) a JOIN (SELECT unnest(ad) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+list unnest ad | "default" | _x a A b B e | 240
+-- SELECT 1
+
+> SELECT 'list unnest adc' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT unnest(adc) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT unnest(adc) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT unnest(adc) k FROM r) a JOIN (SELECT unnest(adc) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+list unnest adc | "C" | A B _x a b e | 240
+-- SELECT 1
+
+> SELECT 'list split' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT regexp_split_to_table(c || ',b', ',') k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT regexp_split_to_table(c || ',b', ',') k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT regexp_split_to_table(c || ',b', ',') k FROM r) a JOIN (SELECT regexp_split_to_table(c || ',b', ',') k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+list split | "C" | A B _x a b e | 180
+-- SELECT 1
+
+> SELECT 'list srf in expr' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT upper(sp(id)) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT upper(sp(id)) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT upper(sp(id)) k FROM r) a JOIN (SELECT upper(sp(id)) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+list srf in expr | "C" | A B E _X | 208
+-- SELECT 1
+
+> SELECT 'list s1' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT s1(id) k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT s1(id) k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT s1(id) k FROM r) a JOIN (SELECT s1(id) k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+list s1 | "C" | A B _x a b e | 240
+-- SELECT 1
+
+> SELECT 'from sp' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f k FROM r, sp(id) f) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f k FROM r, sp(id) f) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f k FROM r, sp(id) f) a JOIN (SELECT f k FROM r, sp(id) f) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from sp | "C" | A B _x a b e | 240
+-- SELECT 1
+
+> SELECT 'from ss' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f k FROM r, ss(id) f) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f k FROM r, ss(id) f) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f k FROM r, ss(id) f) a JOIN (SELECT f k FROM r, ss(id) f) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from ss | "C" | A B _x a b e | 960
+-- SELECT 1
+
+> SELECT 'from ids c' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f k FROM r, ids(c) f) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f k FROM r, ids(c) f) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f k FROM r, ids(c) f) a JOIN (SELECT f k FROM r, ids(c) f) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from ids c | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'from idp c' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f k FROM r, idp(c) f) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f k FROM r, idp(c) f) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f k FROM r, idp(c) f) a JOIN (SELECT f k FROM r, idp(c) f) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from idp c | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'from idd d' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f k FROM r, idd(d) f) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f k FROM r, idd(d) f) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f k FROM r, idd(d) f) a JOIN (SELECT f k FROM r, idd(d) f) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from idd d | "default" | _x a A b B e | 60
+-- SELECT 1
+
+> SELECT 'from st' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f.k FROM r, st(id) f) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f.k FROM r, st(id) f) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f.k FROM r, st(id) f) a JOIN (SELECT f.k FROM r, st(id) f) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from st | "C" | A B _x a b e | 240
+-- SELECT 1
+
+> SELECT 'from s1' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f.k FROM r, s1(id) f) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f.k FROM r, s1(id) f) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f.k FROM r, s1(id) f) a JOIN (SELECT f.k FROM r, s1(id) f) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from s1 | "C" | A B _x a b e | 240
+-- SELECT 1
+
+> SELECT 'from stq' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f.k FROM r, stq(id) f) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f.k FROM r, stq(id) f) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f.k FROM r, stq(id) f) a JOIN (SELECT f.k FROM r, stq(id) f) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from stq | "C" | A B _x a b e | 960
+-- SELECT 1
+
+> SELECT 'from sc f' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f.f k FROM r, sc(id) f) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f.f k FROM r, sc(id) f) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f.f k FROM r, sc(id) f) a JOIN (SELECT f.f k FROM r, sc(id) f) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from sc f | "C" | A B _x a b e | 240
+-- SELECT 1
+
+> SELECT 'from sc g' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f.g k FROM r, sc(id) f) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f.g k FROM r, sc(id) f) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f.g k FROM r, sc(id) f) a JOIN (SELECT f.g k FROM r, sc(id) f) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from sc g | "default" | _x a A b B e | 240
+-- SELECT 1
+
+> SELECT 'from sc h' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f.h k FROM r, sc(id) f) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f.h k FROM r, sc(id) f) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f.h k FROM r, sc(id) f) a JOIN (SELECT f.h k FROM r, sc(id) f) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from sc h | "C" | A B _x a b e | 240
+-- SELECT 1
+
+> SELECT 'from scx g' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f.g k FROM r, scx(c) f) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f.g k FROM r, scx(c) f) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f.g k FROM r, scx(c) f) a JOIN (SELECT f.g k FROM r, scx(c) f) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from scx g | "default" | _x a A b B e | 60
+-- SELECT 1
+
+> SELECT 'from stx k' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f.k FROM r, stx(c) f) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f.k FROM r, stx(c) f) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f.k FROM r, stx(c) f) a JOIN (SELECT f.k FROM r, stx(c) f) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from stx k | "default" | _x a A b B e | 60
+-- SELECT 1
+
+> SELECT 'from stx h' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f.h k FROM r, stx(d) f) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f.h k FROM r, stx(d) f) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f.h k FROM r, stx(d) f) a JOIN (SELECT f.h k FROM r, stx(d) f) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from stx h | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'from wp' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f k FROM r, wp(id) f) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f k FROM r, wp(id) f) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f k FROM r, wp(id) f) a JOIN (SELECT f k FROM r, wp(id) f) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from wp | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'from wo' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f.k FROM r, wo(id) f) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f.k FROM r, wo(id) f) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f.k FROM r, wo(id) f) a JOIN (SELECT f.k FROM r, wo(id) f) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from wo | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'from unnest adc' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT u k FROM r, unnest(adc) u) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT u k FROM r, unnest(adc) u) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT u k FROM r, unnest(adc) u) a JOIN (SELECT u k FROM r, unnest(adc) u) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from unnest adc | "C" | A B _x a b e | 240
+-- SELECT 1
+
+> SELECT 'from unnest wpa' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT u k FROM r, unnest(wpa(id)) u) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT u k FROM r, unnest(wpa(id)) u) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT u k FROM r, unnest(wpa(id)) u) a JOIN (SELECT u k FROM r, unnest(wpa(id)) u) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+from unnest wpa | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'ord' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f.k FROM r, sp(id) WITH ORDINALITY f(k, o)) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f.k FROM r, sp(id) WITH ORDINALITY f(k, o)) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f.k FROM r, sp(id) WITH ORDINALITY f(k, o)) a JOIN (SELECT f.k FROM r, sp(id) WITH ORDINALITY f(k, o)) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+ord | "C" | A B _x a b e | 240
+-- SELECT 1
+
+> SELECT 'rows from' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f.k FROM r, ROWS FROM (sp(id), ids(c)) f(k, l)) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f.k FROM r, ROWS FROM (sp(id), ids(c)) f(k, l)) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f.k FROM r, ROWS FROM (sp(id), ids(c)) f(k, l)) a JOIN (SELECT f.k FROM r, ROWS FROM (sp(id), ids(c)) f(k, l)) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+rows from | "C" | A B _x a b e | 240
+-- SELECT 1
+
+> SELECT 'rows from 2' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f.l k FROM r, ROWS FROM (sp(id), ids(c)) f(k, l)) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f.l k FROM r, ROWS FROM (sp(id), ids(c)) f(k, l)) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f.l k FROM r, ROWS FROM (sp(id), ids(c)) f(k, l)) a JOIN (SELECT f.l k FROM r, ROWS FROM (sp(id), ids(c)) f(k, l)) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+rows from 2 | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'rows from st' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT f.k FROM r, ROWS FROM (st(id), ids(c)) f(k, n, l)) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT f.k FROM r, ROWS FROM (st(id), ids(c)) f(k, n, l)) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT f.k FROM r, ROWS FROM (st(id), ids(c)) f(k, n, l)) a JOIN (SELECT f.k FROM r, ROWS FROM (st(id), ids(c)) f(k, n, l)) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+rows from st | "C" | A B _x a b e | 240
+-- SELECT 1
+
+> SELECT 'field' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT (sc(id)).f k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT (sc(id)).f k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT (sc(id)).f k FROM r) a JOIN (SELECT (sc(id)).f k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+field | "C" | A B _x a b e | 240
+-- SELECT 1
+
+> SELECT 'col dc[]' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT adc k FROM r) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT adc k FROM r) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT adc k FROM r) a JOIN (SELECT adc k FROM r) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+col dc[] | "C" | {A,b} {B,_x} {_x,e} {a,A} {b,B} {e,a} | 60
+-- SELECT 1
+
+> SELECT 'json' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT x.h k FROM r, json_populate_record(NULL::ct, json_build_object('h', d)) x) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT x.h k FROM r, json_populate_record(NULL::ct, json_build_object('h', d)) x) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT x.h k FROM r, json_populate_record(NULL::ct, json_build_object('h', d)) x) a JOIN (SELECT x.h k FROM r, json_populate_record(NULL::ct, json_build_object('h', d)) x) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+json | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'coldef' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT x.h k FROM r, json_to_record(json_build_object('h', d)) x(h dc)) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT x.h k FROM r, json_to_record(json_build_object('h', d)) x(h dc)) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT x.h k FROM r, json_to_record(json_build_object('h', d)) x(h dc)) a JOIN (SELECT x.h k FROM r, json_to_record(json_build_object('h', d)) x(h dc)) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+coldef | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT 'coldef text' AS source, (SELECT min(pg_collation_for(k)) FROM (SELECT x.h k FROM r, json_to_record(json_build_object('h', d)) x(h text COLLATE "C")) q) AS collation, (SELECT string_agg(k::text, ' ') FROM (SELECT DISTINCT k FROM (SELECT x.h k FROM r, json_to_record(json_build_object('h', d)) x(h text COLLATE "C")) q ORDER BY k) z) AS sorted, (SELECT count(*) FROM (SELECT x.h k FROM r, json_to_record(json_build_object('h', d)) x(h text COLLATE "C")) a JOIN (SELECT x.h k FROM r, json_to_record(json_build_object('h', d)) x(h text COLLATE "C")) b ON a.k < b.k) AS less
+source:text | collation:text | sorted:text | less:int8
+coldef text | "C" | A B _x a b e | 60
+-- SELECT 1
+
+> SELECT pg_collation_for(k) FROM (SELECT wp(id) || e k FROM r) q LIMIT 1
+pg_collation_for:text
+NULL
+-- SELECT 1
+
+> SELECT wp(id) || e k FROM r ORDER BY 1
+ERROR 42P21: collation mismatch between implicit collations "C" and "de-x-icu" (at 18)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> CREATE FUNCTION fr() RETURNS SETOF record LANGUAGE sql AS $$SELECT 'a'::text, 1 UNION ALL SELECT 'B', 2$$
+-- CREATE FUNCTION
+
+> SELECT pg_collation_for(a) FROM fr() x(a text COLLATE "C", b int) LIMIT 1
+pg_collation_for:text
+"C"
+-- SELECT 1
+
+> SELECT a FROM fr() x(a text COLLATE "C", b int) ORDER BY a
+a:text
+B
+a
+-- SELECT 2
+
+> SELECT a FROM fr() x(a text, b int) ORDER BY a
+a:text
+a
+B
+-- SELECT 2
+
+> SELECT a FROM fr() x(a text COLLATE "nope", b int) ORDER BY a
+ERROR 42704: collation "nope" for encoding "UTF8" does not exist (at 29)
+
+> SELECT a FROM fr() x(a text, b int COLLATE "C") ORDER BY a
+ERROR 42804: collations are not supported by type integer (at 36)
+
+> SELECT a FROM json_to_recordset('[{"a":"a"},{"a":"B"}]') x(a text COLLATE "C") ORDER BY a
+a:text
+B
+a
+-- SELECT 2
+
+> SELECT a FROM ROWS FROM (json_to_recordset('[{"a":"a"},{"a":"B"}]') AS (a text COLLATE "C")) x ORDER BY a
+a:text
+B
+a
+-- SELECT 2
+
+> SELECT a FROM json_to_recordset('[{"a":"a"},{"a":"B"}]') x(a text COLLATE "nope") ORDER BY a
+ERROR 42704: collation "nope" for encoding "UTF8" does not exist (at 67)
+
+> CREATE VIEW vfr AS SELECT * FROM fr() x(a text COLLATE "C", b int)
+-- CREATE VIEW
+
+> SELECT pg_get_viewdef('vfr'::regclass)
+pg_get_viewdef:text
+ SELECT a,
+    b
+   FROM fr() x(a text COLLATE "C", b integer);
+-- SELECT 1
+
+> SELECT a FROM vfr ORDER BY a
+a:text
+B
+a
+-- SELECT 2
+
+> SELECT attname, attcollation::regcollation FROM pg_attribute WHERE attrelid = 'vfr'::regclass AND attnum > 0
+attname:name | attcollation:4191
+a | "C"
+b | -
+-- SELECT 2
+
+> CREATE VIEW vj AS SELECT * FROM json_to_recordset('[{"a":"a"},{"a":"B"}]') x(a text COLLATE "C")
+-- CREATE VIEW
+
+> SELECT pg_get_viewdef('vj'::regclass)
+pg_get_viewdef:text
+ SELECT a
+   FROM json_to_recordset('[{"a":"a"},{"a":"B"}]'::json) x(a text COLLATE "C");
+-- SELECT 1
+
+> SELECT DISTINCT pg_collation_for(a) FROM vj
+pg_collation_for:text
+"C"
+-- SELECT 1
+
+> CREATE TYPE cc AS (a text COLLATE "C", b text)
+-- CREATE TYPE
+
+> SELECT DISTINCT pg_collation_for(a), pg_collation_for(b) FROM jsonb_populate_recordset(NULL::cc, '[{"a":"a","b":"x"}]') z
+pg_collation_for:text | pg_collation_for:text
+"C" | "default"
+-- SELECT 1
+
+> CREATE VIEW vf AS SELECT wp(id) k, ids(c) l FROM r
+-- CREATE VIEW
+
+> SELECT attname, attcollation::regcollation FROM pg_attribute WHERE attrelid = 'vf'::regclass AND attnum > 0 ORDER BY attnum
+attname:name | attcollation:4191
+k | "C"
+l | "C"
+-- SELECT 2
+
+> CREATE TABLE tf AS SELECT wp(id) k, sp(id) l, upper(wp(id)) m FROM r
+-- SELECT 24
+
+> SELECT attname, attcollation::regcollation FROM pg_attribute WHERE attrelid = 'tf'::regclass AND attnum > 0 ORDER BY attnum
+attname:name | attcollation:4191
+k | "C"
+l | "C"
+m | "C"
+-- SELECT 3
+
+> CREATE TABLE big AS SELECT x id FROM generate_series(1, 3000) x
+-- SELECT 3000
+
+> CREATE INDEX big_wp ON big (wp(id))
+ERROR 42883: function w(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: w($1) (at 1)
+CONTEXT: PL/pgSQL function wp(integer) line 1 at RETURN
+
+> CREATE INDEX big_up ON big (upper(wp(id)))
+ERROR 42883: function w(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: w($1) (at 1)
+CONTEXT: PL/pgSQL function wp(integer) line 1 at RETURN
+
+> CREATE INDEX big_text ON big (wt(id))
+ERROR 42883: function w(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: w($1) (at 1)
+CONTEXT: PL/pgSQL function wt(integer) line 1 at RETURN
+
+> CREATE INDEX big_de ON big ((wp(id) || 'x') COLLATE "de-x-icu")
+ERROR 42883: function w(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: w($1) (at 1)
+CONTEXT: PL/pgSQL function wp(integer) line 1 at RETURN
+
+> CREATE INDEX big_part ON big (id) WHERE wp(id) > 'a'
+ERROR 42883: function w(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: w($1) (at 1)
+CONTEXT: PL/pgSQL function wp(integer) line 1 at RETURN
+
+> ANALYZE big
+-- ANALYZE
+
+> SELECT c.relname, i.indcollation[0]::regcollation, pg_get_indexdef(i.indexrelid) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'big'::regclass ORDER BY 1
+relname:name | indcollation:4191 | pg_get_indexdef:text
+-- SELECT 0
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT count(*) FROM big WHERE wp(id) = 'b'
+count:int8
+500
+-- SELECT 1
+
+> SELECT count(*) FROM big WHERE wp(id) > 'a'
+count:int8
+1000
+-- SELECT 1
+
+> SELECT count(*) FROM big WHERE wp(id) BETWEEN 'A' AND 'a'
+count:int8
+2000
+-- SELECT 1
+
+> SELECT string_agg(k, ' ') FROM (SELECT DISTINCT wp(id) k FROM big ORDER BY k) z
+string_agg:text
+A B _x a b e
+-- SELECT 1
+
+> SELECT string_agg(k, ' ') FROM (SELECT DISTINCT upper(wp(id)) k FROM big ORDER BY k) z
+string_agg:text
+A B E _X
+-- SELECT 1
+
+> SELECT string_agg(k, ' ') FROM (SELECT DISTINCT wt(id) k FROM big ORDER BY k) z
+string_agg:text
+_x a A b B e
+-- SELECT 1
+
+> SELECT count(*) FROM big WHERE id > 0 AND wp(id) > 'a'
+count:int8
+1000
+-- SELECT 1
+
+> SELECT count(*) FROM big WHERE wp(id) < 'B'
+count:int8
+500
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT wp(id) FROM big ORDER BY wp(id) LIMIT 3
+QUERY PLAN:text
+Limit
+  ->  Sort
+        Sort Key: (wp(id))
+        ->  Seq Scan on big
+              Disabled: true
+-- EXPLAIN
+
+> CREATE TABLE pk (id int) PARTITION BY RANGE (wp(id))
+-- CREATE TABLE
+
+> CREATE TABLE pk1 PARTITION OF pk FOR VALUES FROM (MINVALUE) TO ('_')
+-- CREATE TABLE
+
+> CREATE TABLE pk2 PARTITION OF pk FOR VALUES FROM ('_') TO (MAXVALUE)
+-- CREATE TABLE
+
+> INSERT INTO pk SELECT x FROM generate_series(1, 12) x
+-- INSERT 0 12
+
+> SELECT tableoid::regclass, string_agg(wp(id), ' ' ORDER BY id) FROM pk GROUP BY 1 ORDER BY 1
+tableoid:regclass | string_agg:text
+pk1 | A B A B
+pk2 | b _x e a b _x e a
+-- SELECT 2
+
+> SELECT pg_get_partkeydef('pk'::regclass), partcollation::text FROM pg_partitioned_table WHERE partrelid = 'pk'::regclass
+pg_get_partkeydef:text | partcollation:text
+RANGE (wp(id)) | 950
+-- SELECT 1
+
+> CREATE FUNCTION pl() RETURNS text LANGUAGE plpgsql AS $$DECLARE v dc := 'x'; r text; BEGIN SELECT string_agg(k, ' ' ORDER BY k) INTO r FROM (SELECT wp(id) k FROM r) q; RETURN r || (wp(1) < 'a')::text; END$$
+-- CREATE FUNCTION
+
+> SELECT pl()
+pl:text
+A A B B _x _x a a b b e etrue
+-- SELECT 1
+
+> PREPARE p(int) AS SELECT wp(id) k FROM r WHERE id > $1 ORDER BY 1 LIMIT 4
+-- PREPARE
+
+> EXECUTE p(0)
+k:text
+A
+A
+B
+B
+-- SELECT 4
+
+> SELECT id, rank() OVER (ORDER BY wp(id)) FROM r ORDER BY id
+id:int4 | rank:int8
+1 | 1
+2 | 9
+3 | 3
+4 | 5
+5 | 11
+6 | 7
+7 | 1
+8 | 9
+9 | 3
+10 | 5
+11 | 11
+12 | 7
+-- SELECT 12
+
+> SELECT wp(id), count(*) FROM r GROUP BY ROLLUP (wp(id)) ORDER BY 1
+wp:text | count:int8
+A | 2
+B | 2
+_x | 2
+a | 2
+b | 2
+e | 2
+NULL | 12
+-- SELECT 7
+
+> SELECT greatest(wp(1), 'a'), least(wp(1), 'a'), wp(1) < 'a', wp(1) = 'A'
+greatest:text | least:text | ?column?:bool | ?column?:bool
+a | A | t | t
+-- SELECT 1
+
+> DROP COLLATION IF EXISTS ci
+NOTICE 00000: collation "ci" does not exist, skipping
+-- DROP COLLATION
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE VIEW vci AS SELECT * FROM fr() x(a text COLLATE ci, b int)
+-- CREATE VIEW
+
+> SELECT pg_get_viewdef('vci'::regclass)
+pg_get_viewdef:text
+ SELECT a,
+    b
+   FROM fr() x(a text COLLATE ci, b integer);
+-- SELECT 1
+
+> DROP COLLATION ci
+ERROR 2BP01: cannot drop collation ci because other objects depend on it
+DETAIL: view vci depends on collation ci
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> SELECT a = 'A' FROM vci
+?column?:bool
+f
+t
+-- SELECT 2
+
+> CREATE COLLATION ci2 (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE inl (z text COLLATE ci2)
+-- CREATE TABLE
+
+> INSERT INTO inl VALUES ('q')
+-- INSERT 0 1
+
+> CREATE FUNCTION inl_u1(text) returns setof text language sql stable as $$select $1 collate "C" union all select 'x'$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION inl_u2(text) returns setof text language sql stable as $$select v from unnest(array['b','B','a','A']) v union select 'x'$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION inl_o1(text) returns setof text language sql stable as $$select v from unnest(array['b','B','a','A']) v order by v collate "C"$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION inl_l1(text) returns setof text language sql stable as $$select v from unnest(array['b','B','a','A']) v limit 4$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION inl_d1(text) returns setof text language sql stable as $$select distinct v from unnest(array['b','B','a','A']) v$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION inl_g1(text) returns setof text language sql stable as $$select v from unnest(array['b','B','a','A']) v group by v$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION inl_w1(text) returns setof text language sql stable as $$with q as materialized (select v from unnest(array['b','B','a','A']) v) select v from q$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION inl_w2(text) returns setof text language sql stable as $$select max(v) over (partition by v) from unnest(array['b','B','a','A']) v$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION inl_s1(text) returns setof text language sql stable as $$select unnest(array['b','B','a','A'])$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION inl_j1(text) returns setof text language sql stable as $$select a.v from unnest(array['b','B','a','A']) a(v) join unnest(array['b','B','a','A']) b(v) on a.v = b.v$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION inl_q1(text) returns setof text language sql stable as $$select v from (select v from unnest(array['b','B','a','A']) v offset 0) q$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION inl_va(text) returns setof text language sql stable as $$values ('b'),('B'),('a'),('A')$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION inl_vo(text) returns setof text language sql volatile as $$select v from unnest(array['b','B','a','A']) v$$
+-- CREATE FUNCTION
+
+> SELECT 'u1' AS body, (SELECT string_agg(v, ' ') FROM (SELECT v FROM inl, inl_u1(z) v ORDER BY v, v COLLATE "C" DESC) q) AS sorted, (SELECT count(*) FROM (SELECT DISTINCT v FROM inl, inl_u1(z) v) q) AS apart
+body:text | sorted:text | apart:int8
+u1 | q x | 2
+-- SELECT 1
+
+> SELECT 'u2' AS body, (SELECT string_agg(v, ' ') FROM (SELECT v FROM inl, inl_u2(z) v ORDER BY v, v COLLATE "C" DESC) q) AS sorted, (SELECT count(*) FROM (SELECT DISTINCT v FROM inl, inl_u2(z) v) q) AS apart
+body:text | sorted:text | apart:int8
+u2 | a A b B x | 3
+-- SELECT 1
+
+> SELECT 'o1' AS body, (SELECT string_agg(v, ' ') FROM (SELECT v FROM inl, inl_o1(z) v ORDER BY v, v COLLATE "C" DESC) q) AS sorted, (SELECT count(*) FROM (SELECT DISTINCT v FROM inl, inl_o1(z) v) q) AS apart
+body:text | sorted:text | apart:int8
+o1 | a A b B | 2
+-- SELECT 1
+
+> SELECT 'l1' AS body, (SELECT string_agg(v, ' ') FROM (SELECT v FROM inl, inl_l1(z) v ORDER BY v, v COLLATE "C" DESC) q) AS sorted, (SELECT count(*) FROM (SELECT DISTINCT v FROM inl, inl_l1(z) v) q) AS apart
+body:text | sorted:text | apart:int8
+l1 | a A b B | 2
+-- SELECT 1
+
+> SELECT 'd1' AS body, (SELECT string_agg(v, ' ') FROM (SELECT v FROM inl, inl_d1(z) v ORDER BY v, v COLLATE "C" DESC) q) AS sorted, (SELECT count(*) FROM (SELECT DISTINCT v FROM inl, inl_d1(z) v) q) AS apart
+body:text | sorted:text | apart:int8
+d1 | a A b B | 2
+-- SELECT 1
+
+> SELECT 'g1' AS body, (SELECT string_agg(v, ' ') FROM (SELECT v FROM inl, inl_g1(z) v ORDER BY v, v COLLATE "C" DESC) q) AS sorted, (SELECT count(*) FROM (SELECT DISTINCT v FROM inl, inl_g1(z) v) q) AS apart
+body:text | sorted:text | apart:int8
+g1 | a A b B | 2
+-- SELECT 1
+
+> SELECT 'w1' AS body, (SELECT string_agg(v, ' ') FROM (SELECT v FROM inl, inl_w1(z) v ORDER BY v, v COLLATE "C" DESC) q) AS sorted, (SELECT count(*) FROM (SELECT DISTINCT v FROM inl, inl_w1(z) v) q) AS apart
+body:text | sorted:text | apart:int8
+w1 | a A b B | 2
+-- SELECT 1
+
+> SELECT 'w2' AS body, (SELECT string_agg(v, ' ') FROM (SELECT v FROM inl, inl_w2(z) v ORDER BY v, v COLLATE "C" DESC) q) AS sorted, (SELECT count(*) FROM (SELECT DISTINCT v FROM inl, inl_w2(z) v) q) AS apart
+body:text | sorted:text | apart:int8
+w2 | a A b B | 2
+-- SELECT 1
+
+> SELECT 's1' AS body, (SELECT string_agg(v, ' ') FROM (SELECT v FROM inl, inl_s1(z) v ORDER BY v, v COLLATE "C" DESC) q) AS sorted, (SELECT count(*) FROM (SELECT DISTINCT v FROM inl, inl_s1(z) v) q) AS apart
+body:text | sorted:text | apart:int8
+s1 | a A b B | 2
+-- SELECT 1
+
+> SELECT 'j1' AS body, (SELECT string_agg(v, ' ') FROM (SELECT v FROM inl, inl_j1(z) v ORDER BY v, v COLLATE "C" DESC) q) AS sorted, (SELECT count(*) FROM (SELECT DISTINCT v FROM inl, inl_j1(z) v) q) AS apart
+body:text | sorted:text | apart:int8
+j1 | a A b B | 4
+-- SELECT 1
+
+> SELECT 'q1' AS body, (SELECT string_agg(v, ' ') FROM (SELECT v FROM inl, inl_q1(z) v ORDER BY v, v COLLATE "C" DESC) q) AS sorted, (SELECT count(*) FROM (SELECT DISTINCT v FROM inl, inl_q1(z) v) q) AS apart
+body:text | sorted:text | apart:int8
+q1 | a A b B | 4
+-- SELECT 1
+
+> SELECT 'va' AS body, (SELECT string_agg(v, ' ') FROM (SELECT v FROM inl, inl_va(z) v ORDER BY v, v COLLATE "C" DESC) q) AS sorted, (SELECT count(*) FROM (SELECT DISTINCT v FROM inl, inl_va(z) v) q) AS apart
+body:text | sorted:text | apart:int8
+va | a A b B | 4
+-- SELECT 1
+
+> SELECT 'vo' AS body, (SELECT string_agg(v, ' ') FROM (SELECT v FROM inl, inl_vo(z) v ORDER BY v, v COLLATE "C" DESC) q) AS sorted, (SELECT count(*) FROM (SELECT DISTINCT v FROM inl, inl_vo(z) v) q) AS apart
+body:text | sorted:text | apart:int8
+vo | a A b B | 2
+-- SELECT 1
+

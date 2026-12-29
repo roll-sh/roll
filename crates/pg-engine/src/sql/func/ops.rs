@@ -1441,6 +1441,7 @@ pub fn tz_bound(key: &T, v: &crate::sql::expr::Expr, upper: bool) -> Option<crat
             arg_names: Vec::new(),
             defaults: Vec::new(),
             coll: None,
+            ret_coll: None,
         })
     }
     static INSTANT: Def = LazyLock::new(|| def(tz_probe, T::Any, T::Timestamptz(-1)));

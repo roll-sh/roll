@@ -386,45 +386,9 @@ impl Binder<'_, '_> {
             }
             NodeEnum::AIndirection(ind) => self.bind_indirection(ind, origin),
             NodeEnum::CollateClause(c) => {
-                let coll = names(&c.collname);
                 let arg = self.bind_expr(c.arg.as_deref().unwrap())?;
-                let ty = arg.ty();
-                if !ty.collatable() && ty != DataType::Unknown {
-                    return Err(with_pos(
-                        Error::new(
-                            code::DATATYPE_MISMATCH,
-                            format!("collations are not supported by type {}", ty.display()),
-                        ),
-                        c.location,
-                    ));
-                }
-                let Some(def) = self.named_collation(&coll).map_err(|e| with_pos(e, c.location))? else {
-                    return Err(with_pos(
-                        Error::new(
-                            code::UNDEFINED_OBJECT,
-                            format!(
-                                "collation \"{}\" for encoding \"UTF8\" does not exist",
-                                coll.join(".")
-                            ),
-                        ),
-                        c.location,
-                    ));
-                };
-                if self.cat.collations.contains_key(&def.oid) && coll.len() == 1 {
-                    self.note_coll_ref(c.location, def.oid);
-                }
-                // find_expr_references: a CollateExpr depends on its collation.
-                if let Some(d) = self.deps.as_mut()
-                    && self.cat.collations.contains_key(&def.oid)
-                    && !d.contains(&(crate::catalog::depend::COLLATION, def.oid))
-                {
-                    d.push((crate::catalog::depend::COLLATION, def.oid));
-                }
-                Ok(Expr::Collate(
-                    Box::new(arg),
-                    crate::types::collation::identity(&def),
-                    c.location,
-                ))
+                let name = self.written_collation(c, &arg.ty())?;
+                Ok(Expr::Collate(Box::new(arg), name, c.location))
             }
             NodeEnum::FuncCall(f) => {
                 let e = self.bind_func_call(f)?;
@@ -2915,7 +2879,7 @@ impl Binder<'_, '_> {
                 return Ok(Expr::Call(
                     Arc::new(FuncDef {
                         name: display,
-                        ..(*func::display_def(&f)).clone()
+                        ..(*func::display_def(&self.cat, &f)).clone()
                     }),
                     args,
                     ret,
@@ -8669,6 +8633,7 @@ impl Binder<'_, '_> {
                         arg_names: Vec::new(),
                         defaults: vec![],
                         coll: None,
+                        ret_coll: None,
                     })
                 })
                 .collect();
@@ -9294,7 +9259,7 @@ impl Binder<'_, '_> {
             DataType::Record => record_of(&cols[0].ty),
             _ => cols[0].ty.clone(),
         };
-        let def = func::display_def(fdef);
+        let def = func::display_def(&self.cat, fdef);
         let i = self.push_srf(SrfCall {
             func: def,
             args,
@@ -9366,7 +9331,7 @@ impl Binder<'_, '_> {
                 args.push(e.clone());
                 arg_names.push(func::intern(n));
             }
-            let mut def = (*func::display_def(&fdef)).clone();
+            let mut def = (*func::display_def(&self.cat, &fdef)).clone();
             def.arg_names = arg_names;
             return Ok(Some(Expr::Call(Arc::new(def), args, stored_result(&fdef))));
         }
@@ -9405,6 +9370,7 @@ impl Binder<'_, '_> {
             arg_names: vec![],
             defaults: vec![],
             coll: None,
+            ret_coll: None,
         })
     }
 
@@ -9417,6 +9383,31 @@ impl Binder<'_, '_> {
                 self.ctx.notice(e);
             }
         }
+    }
+
+    /// The collation, by name, COLLATE `c` over a value of type `ty` names; the text being bound depends on it.
+    pub(crate) fn written_collation(&mut self, c: &pb::CollateClause, ty: &DataType) -> Result<String> {
+        let coll = names(&c.collname);
+        if !ty.collatable() && *ty != DataType::Unknown {
+            let msg = format!("collations are not supported by type {}", ty.display());
+            return Err(with_pos(Error::new(code::DATATYPE_MISMATCH, msg), c.location));
+        }
+        let Some(def) = self.named_collation(&coll).map_err(|e| with_pos(e, c.location))? else {
+            let msg = format!("collation \"{}\" for encoding \"UTF8\" does not exist", coll.join("."));
+            return Err(with_pos(Error::new(code::UNDEFINED_OBJECT, msg), c.location));
+        };
+        if self.cat.collations.contains_key(&def.oid) {
+            if coll.len() == 1 {
+                self.note_coll_ref(c.location, def.oid);
+            }
+            // find_expr_references: a CollateExpr depends on its collation, a function in FROM on its columns'.
+            if let Some(d) = self.deps.as_mut()
+                && !d.contains(&(crate::catalog::depend::COLLATION, def.oid))
+            {
+                d.push((crate::catalog::depend::COLLATION, def.oid));
+            }
+        }
+        Ok(crate::types::collation::identity(&def))
     }
 
     /// A call of a C function: its native code (a set-returning one as the select list's
@@ -9434,6 +9425,7 @@ impl Binder<'_, '_> {
                 loc,
             ));
         };
+        let def = FuncDef { ret_coll: func::result_collation(&self.cat, fdef), ..def };
         let mut def = self.input_collation_def(Arc::new(def), &coerced);
         // (fcinfo's collation: any C function may compare by it.)
         if def.coll.is_none()
@@ -9515,7 +9507,7 @@ impl Binder<'_, '_> {
                     fn to_text(a: &[Value], c: &func::FnCtx) -> Result<Value> {
                         crate::types::cast::cast_value(a[0].clone(), &c.arg_type(0), &DataType::Text, c.exec.fmt(), true)
                     }
-                    let mut d = (*func::display_def(fdef)).clone();
+                    let mut d = (*func::display_def(&self.cat, fdef)).clone();
                     d.name = "text";
                     d.imp = to_text;
                     def = Some(Arc::new(d));
@@ -9611,7 +9603,7 @@ impl Binder<'_, '_> {
         }
         if self.deparse {
             let ret = stored_result(&fdef);
-            return Ok(Expr::Call(func::display_def(&fdef), coerced, ret));
+            return Ok(Expr::Call(func::display_def(&self.cat, &fdef), coerced, ret));
         }
         if fdef.returns_set {
             return self.user_srf_call(&fdef, coerced, loc);
@@ -9649,7 +9641,7 @@ impl Binder<'_, '_> {
             // ... WITH NO DATA): a body that doesn't bind here (it names a table not on this
             // search_path, as in a pg_dump restore) leaves the call as it is.
             Err(_) if self.unplanned && fdef.language == "sql" => {
-                return Ok(Expr::Call(func::display_def(&fdef), coerced, ret));
+                return Ok(Expr::Call(func::display_def(&self.cat, &fdef), coerced, ret));
             }
             Err(e) => return Err(e),
         };
@@ -9725,7 +9717,7 @@ impl Binder<'_, '_> {
                 est: Default::default(),
                 oper: None,
                 gates: Default::default(),
-                def: func::display_def(&fdef),
+                def: func::display_def(&self.cat, &fdef),
                 nargs,
                 cost: fdef.procost() as f64,
                 pgss: (fdef.language == "sql" && self.ctx.sess.cluster.statements().is_some()).then(|| {
@@ -11628,6 +11620,7 @@ pub(crate) fn native_subscript_def(imp: func::FnImpl, args: Vec<DataType>, stric
         arg_names: vec![],
         defaults: vec![],
         coll: None,
+        ret_coll: None,
     })
 }
 

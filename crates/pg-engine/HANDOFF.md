@@ -51185,3 +51185,13 @@ over the whole table with default settings, 98 ms for 1.4, and the LIMIT took ot
 
 A sort of strings under an ICU collation compared them anew each time; since a371-81 more sorts run under one. `fastsort` takes such a key now as the bytes an index has for it (`Collation::index_key`: ICU's sort key, then the string), so a sort
 of rows in memory, or of one run, compares bytes. From 8 rows on, up to 50 bytes a string on average (comparing stops where two strings differ, a key is made of all of one: at 1 kB it took four times as long, and the memory) and up to 64 MB of keys; past that, for enums and for made operator classes, as before. A cancel or a timeout is seen while the keys are made. Test locale a371_icu_sort. Merging spilled runs still compares strings.
+
+### A function's result has the collation its type is declared with (a371-88)
+
+What a call gives has the collation of what went in, and where nothing collatable did, its type's: of a function declared to return a domain with a COLLATE that is the domain's (`Binder::type_coll`, `Catalog::typcollation`; an array of the domain too).
+We had the database's there, so ORDER BY, GROUP BY, comparisons and max() over such a call differed from 18.6 in every database whose default isn't "C". Also: a set-returning function in the select list derives from its arguments (it had the default always), the columns
+of a function in FROM have those their domains or their composite type's fields are declared with (`function_cols_collation`), and a column definition list takes COLLATE (`coldef`: it was ignored, printed back without it, and an unknown collation wasn't an error).
+The planner knows it by `FuncDef::ret_coll`, which counts only where no argument is collatable; for the lone column of a function's scan the binder sets it to what it derived.
+**Indexes made before** over such a call name no collation and are ordered by the one they were built under: `unnamed_key_collation` finds that one, never the new one (`IndexInfo::unnamed`), so they serve what compares under it and nothing else. A new index names the
+call's collation in its definition's place in the catalog. Partial indexes and expressions that compare inside are rebuilt by index key format 6: **this has to go out in the same release as that**, else it needs a format of its own.
+Test locale a371_function_collation (63 sources, an index, partitions, views). An inlined SQL function in FROM is sorted by its body's collation where 18.6 pulls the body up (`pulled_up`), by the call's where it stays a query of its own (golden a371_body_domains, locale test a371_function_collation); **open**: 18.6 compares such a column (`v = 'a'`) under the call's, which it was parsed with. Only shown: EXPLAIN's `(f(x))::text` over a domain.
