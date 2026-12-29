@@ -164,6 +164,10 @@ impl Order {
         Order { keys, types: types.to_vec() }
     }
 
+    pub(super) fn keys(&self) -> Vec<SortKey> {
+        self.keys.iter().map(|k| k.1.clone()).collect()
+    }
+
     fn cmp(&self, a: &Row, b: &Row, ctx: &ExecCtx) -> Result<Ordering> {
         for (c, key) in &self.keys {
             // (Two integers or two dates under the type's own order: compared here, not

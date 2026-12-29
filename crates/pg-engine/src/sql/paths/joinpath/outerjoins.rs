@@ -167,12 +167,16 @@ fn walk(
             // PlaceHolderVar is evaluated where the join is, its varnullingrels.)
             let mut force = 0u32;
             for g in e.columns() {
-                let Some(l) = leaves.iter().position(|(lp, o)| g >= *o && g < o + crate::sql::binder::plan_width(lp)) else {
-                    continue;
+                // (Another PlaceHolderVar's column: nulled by a join over the items that one is evaluated at.)
+                let at = match leaves.iter().position(|(lp, o)| g >= *o && g < o + crate::sql::binder::plan_width(lp)) {
+                    Some(l) => 1u32 << l.min(31),
+                    None => match phvs.iter().any(|(c, ..)| *c == g) {
+                        true => phv_eval_at(phvs, &leaves_of(leaves)).iter().find(|(c, _)| *c == g).map_or(0, |x| x.1),
+                        false => 0,
+                    },
                 };
-                let bit = 1u32 << l.min(31);
                 for j in &joins[j0..] {
-                    if j.kind != JoinKind::Inner && j.r & bit != 0 {
+                    if j.kind != JoinKind::Inner && j.r & at != 0 {
                         force |= j.l | j.r;
                     }
                 }
@@ -803,6 +807,19 @@ pub(super) fn gather_group(p: &Plan, extra: &[Expr], limit: Limits) -> Option<Gr
         flat,
         joinlist,
     })
+}
+
+/// By column of the group's row, the item it is of (`usize::MAX`: none's).
+fn leaves_of(leaves: &[(Plan, usize)]) -> Vec<usize> {
+    let mut of = Vec::new();
+    for (l, (p, off)) in leaves.iter().enumerate() {
+        let end = off + crate::sql::binder::plan_width(p);
+        if of.len() < end {
+            of.resize(end, usize::MAX);
+        }
+        of[*off..end].fill(l);
+    }
+    of
 }
 
 /// Each PlaceHolderVar's column and the items it is evaluated at (ph_eval_at): those its
