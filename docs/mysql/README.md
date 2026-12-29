@@ -604,9 +604,15 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 
 - Beside an integer a text of digits is an integer, and any other number a `DECIMAL(65,30)`; beside a `DECIMAL` every
   number is one. So amounts and large ids are calculated with exactly. A double that was sent as one stays one.
-- What is made of parameters alone (`? + ?`, `-?`, `COALESCE(?, ?)`) takes its type from what stands around that, up to
-  the column it is assigned to. Where nothing does, arithmetic is of doubles and anything else a text.
+- What is made of parameters alone (`? + ?`, `-?`, `ABS(?)`, `FLOOR(?)`, `COALESCE(?, ?)`) takes its type from what stands around that, up to
+  the column it is assigned to, in `INSERT … SELECT` too. Where nothing does, arithmetic is of doubles and anything else a text. In a text (`CONCAT(? / ?)`) it is
+  calculated with what was sent: a decimal is a DECIMAL(65,30) and shows its thirty places, a text is a double.
 - `SET column = ?` stores what was sent, as a literal would be stored.
+- A quotient has the digits that the sent values give it, as with literals: `c = ? / ?` with 1 and 3 is `c = 0.333333333` beside a DECIMAL.
+  By themselves two sent values are doubles: `SET d = ? / ?` stores 0.3333333333333333 in a DOUBLE.
+- Beside a subquery it depends on what is done with it, as in MySQL. `? / ? IN (SELECT …)` as a condition is a join and goes by the column; `NOT IN`,
+  a UNION in the subquery, an UPDATE or DELETE with ORDER BY or LIMIT and a select list calculate with what was sent. Two texts are doubles
+  then, and 0.3333333333333333 isn't among 0.333333333: a driver that sends numbers as texts deletes other rows there.
 - What a statement calculates goes into a column as it is, and not as a query would show it: `INSERT INTO stats SELECT id, hits / total`
   stores 0.333333333 in a DOUBLE, though the query shows 0.3333. An INTEGER is rounded once.
 - So a DECIMAL that goes straight into a text column keeps the digits its value has, written or sent: `v = COALESCE(n, 0)` stores `0` and
@@ -625,6 +631,15 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 integers of later runs. Here each run is by itself. And a number written as a text in the statement (`b + '1'`) is a double
 in both.
 
+- **A sent quotient times a whole number**, `? / ? * 3`: MySQL cuts the quotient to a whole number where whole numbers were sent, 1 and 3 give 0 and 5
+  and 2 give 6. Written in the statement it stores 0.999999999 and 7.5. Here it is always the latter. (The same with `? / ? + 0`,
+  `COALESCE(? / ?, 0)`, `IF(…, ? / ?, 0)` and GREATEST. `tests/compat/sql/query/sent_quotients.sql` has it as a difference that is meant.)
+- **A number that is sent to a text column**, `SET v = ?, d = ? / ?`, makes MySQL prepare the statement anew by what was sent, and `d` is then
+  calculated exactly, 0.333333333. Here it is the double that it is without `v`.
+- **Zeros at the end of a number that goes into a text column**: of two equal numbers `GREATEST(1.5, c)` hands on another one in MySQL, `1.500000000`
+  and not `1.5`; `IF(g > 1, ? / ?, w)` beside a text `w` stores a sent quotient's thirty places there and those it has here; and `n + ?` through a
+  UNION stores thirty places here and those of `n` there. The number is the same.
+
 **The digits of a quotient.** `1 / 3` shows 0.3333 and is 0.333333333. What MySQL writes into a table of its own on the way has the
 digits its column shows, and everything else has all of them; so has it here (`digits.rs`; the table of 8.4.13's answers is
 `tests/compat/sql/query/calculated_digits.sql`, and `calculated_digits_by_plan.sql` for larger tables):
@@ -638,13 +653,67 @@ digits its column shows, and everything else has all of them; so has it here (`d
   table and whatever else, `GROUP BY id, name`, is no grouping: all digits.)
 - ORDER BY and window functions sort by the shown digits, also in `DELETE … ORDER BY a / b LIMIT 1`: of 1/3 and 333333/1000000, which both
   show 0.333333, the next key of the order decides which goes. (A DOUBLE sorts by all its digits.)
-- `c IN (SELECT a / b …)` and EXISTS compare the shown digits; in an UPDATE, a `DELETE … LIMIT` and a `DELETE t FROM …` all of them.
+- What a subquery finds is such a table too: `x IN (SELECT a / b …)`, `= ANY`, NOT IN, `<> ALL` and EXISTS compare the digits it shows,
+  and those with all the digits of `x` (`tests/compat/sql/query/found_by_subqueries.sql`). Six things differ from that:
+  - A SELECT with IN or EXISTS as a condition of WHERE by itself compares the shown digits of both: `WHERE a / b IN (SELECT c / d …)` finds
+    1/3 among 1/3, and 333333/1000000 too. (Not where the subquery has them from a derived table with a LIMIT, DISTINCT or UNION.)
+  - UPDATE and DELETE with an ORDER BY or a LIMIT compare all digits of both, but those of a derived table in the subquery as they show.
+  - So does every statement where the subquery is a UNION (one inside a derived table counts as it shows), and where it reads the row
+    around it and stands in NOT IN, beside OR or in the select list.
+  - Where the subquery reads the row around it by something else than `its = around` or a condition on that row alone (`r.g <> t.id`, BETWEEN, OR), an UPDATE or DELETE
+    compares all digits of both, and a SELECT as many as the wider of the two shows. (IN, EXISTS and NOT EXISTS by themselves in WHERE.)
+  - A value that reads no row, written, sent or `@v`: `DELETE … WHERE ? IN (SELECT a / b …)` compares all digits of both. So 0.3333 isn't
+    found where 1/3 is, and 0.333333333 is. (In the select list, and out of a derived table with a LIMIT, the subquery's are as they show.)
+  - Where the subquery's WHERE gives a whole unique key of a table in it, by constants or the row around it, it is joined: `WHERE a / b IN
+    (SELECT c / d FROM r WHERE r.id = t.r)` compares all digits of both, in every statement. (Not with NOT IN and NOT EXISTS.)
 
-MySQL itself decides the last one by its plan: the same statement finds other rows on a small table than on a large one; ours always does
-what it does on large ones. With `c` 0.3333 in one row and 0.333333333 in another, `DELETE FROM t WHERE c IN (SELECT a / b FROM r)`
-deletes the first of them here, and in MySQL from some hundred rows on or with an index; on ten rows without one MySQL deletes the second.
-A query that joins on a quotient, `t JOIN r ON t.c = r.a / r.b`, depends on MySQL's plan too, and here mostly compares all digits.
-`optimizer_switch` changes none of this here.
+**Two quotients that show the same digits but aren't equal**, 1/3 and 333333/1000000: which one matches can differ from MySQL, in a SELECT and
+in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always does the above:
+
+- On very small tables, of fewer than about 20 rows, MySQL compares all digits of both: `DELETE FROM t WHERE c IN (SELECT a / b FROM r)` with
+  0.3333 and 0.333333333 in `c` deletes the second there, and the first here and in larger tables.
+- In a SELECT it compares all digits of the left side once the subquery has as many rows as the table, and then finds fewer.
+- A row that shows the same digits as the row just before it gets that row's answer there (NOT IN, OR, the select list, groups in the subquery).
+- A window function in the subquery of an UPDATE or DELETE with an ORDER BY or a LIMIT is refused there (1235). Here it is done.
+- `optimizer_switch` and hints such as `NO_MERGE` in a DELETE with a join change it there, and nothing here.
+
+**An ENUM or a SET beside the numbers of a subquery**, `e IN (SELECT i …)`, is the number of its member, as in `e + 0`. Where the list above has
+all digits of both, it is the number that its text says ('7' is 7, 'x' is 0), and in EXISTS and beside what is found by a whole key always the member's. (With an index on a DECIMAL
+column of the subquery MySQL refuses a change of the second kind, with 1366. Here it's done.)
+
+**A DATE beside the whole numbers of another table**, `d IN (SELECT i FROM p)` with 20240102 in `i`: here the day is the number it is written as, in
+every statement. MySQL gives no answer one can count on: from some 30 rows on `IN` mostly finds nothing, or is refused where `d` has an index, and
+`DELETE FROM c WHERE d NOT IN (SELECT i FROM p)` deletes every row, those too that are in the list. Here it deletes those that aren't.
+
+**Where a change does something else than in MySQL.** Of 3,866 UPDATEs and DELETEs that were written to find such places
+(`tests/compat/sql/{query,types}`), these are not copied, because MySQL itself does what is done here once the tables have more rows, or with its
+own settings. They compare quotients, texts with numbers, and dates with numbers:
+
+| Statement | MySQL | Here | Why |
+|---|---|---|---|
+| `DELETE FROM c WHERE v IN (SELECT i / 3 FROM k)`, `… (SELECT n / 3 FROM k)`, `v` a DECIMAL, DOUBLE or VARCHAR, some with an index (10) | takes 0.333333333 | takes 0.3333 | 4 and 3 rows. From about 20 rows on MySQL takes 0.3333 |
+| `DELETE FROM c WHERE v IN (SELECT s.x FROM view s)`, the view's `x` is `i / 3` (1) | the same | the same | 5 and 4 rows |
+| The same with `optimizer_switch = 'materialization=off'` and `'derived_condition_pushdown=off'` (2) | the same | the same | A switch, which isn't followed here |
+| `DELETE FROM c WHERE id IN (SELECT s.id FROM (SELECT id, i / 3 x FROM k) s WHERE s.x = 0.3333)`, also with DISTINCT, GROUP BY, HAVING or UNION ALL in it (5) | deletes a row | deletes none | `derived_condition_pushdown=off`. Without it MySQL deletes none |
+| `DELETE /*+ NO_MERGE(s) */ c FROM c JOIN (SELECT id, i / 3 x FROM k) s ON c.v = s.x` (1) | takes 0.3333 | takes 0.333333333 | A hint, on 5 and 4 rows |
+| `DELETE FROM c WHERE v IN (SELECT k FROM p)` and `EXISTS`, `v` a VARCHAR with a word in some row, `k` a number with an index (4) | refused, 1292 | done | 2 rows in `p`. With 30 MySQL does it |
+| `UPDATE c LEFT JOIN p ON p.k = c.v AND p.x > 0 SET …`, the same columns (2) | refused, 1292 | done | The same |
+| `UPDATE o JOIN c ON o.i = c.d SET …`, `i` a whole number that is no date, `d` a DATE with an index (26) | changes nothing | refused, 1292 | 2 rows each. With 30 MySQL refuses it |
+| `UPDATE a SET … WHERE d IN (SELECT i FROM b)`, `… IN (SELECT MAX(i) FROM b …)`, `d` a DATE (3) | changes nothing | changes the days that are in it | See above |
+| `DELETE FROM t WHERE i BETWEEN t.i AND (? + ?)`, sent a DATE and a TIME (1) | finds no row | refused, 1292 | Two values that aren't numbers |
+| `INSERT INTO w WITH z AS (SELECT 0.0 * 5 x FROM a) SELECT COALESCE(x, 0) FROM z`, into a text column (1) | stores `0` | stores `0.0` | The number is the same |
+
+A query that joins on a quotient, `t JOIN r ON t.c = r.a / r.b`, depends on MySQL's plan too, and here mostly compares all digits. So does
+`SELECT id FROM m WHERE n / k IN (SELECT n / k FROM a)`, plain, with GROUP BY or out of a derived table: over tables of a few rows MySQL compares all
+digits, and here the digits that show are compared, as MySQL does it once the tables have more rows (51 queries found so far).
+
+**Still to be repaired before roll mysql is switched on**: these changes take other rows here than in MySQL.
+
+- **A constant or sent quotient inside IF, CASE, COALESCE, IFNULL or GREATEST beside a subquery**: `DELETE FROM t WHERE COALESCE(? / ?, ?) NOT IN
+  (SELECT c FROM r)`, sent 1, 3 and '5.5' (as many drivers send a decimal), deletes every row in MySQL and none here.
+- **Numbers sent as texts with `<= ALL`, `> ALL` and the like**, over a subquery that reads the outer row or under IS TRUE: `DELETE FROM t WHERE
+  ? / ? <= ALL (SELECT a / b FROM r WHERE r.g = t.g)`, sent '1' and '3', takes 500 of 1,000 rows in MySQL and 667 here.
+- **`= ALL`, `<> ANY`, `<= ALL` and the like over `SELECT DISTINCT a / b`**: MySQL compares all digits, and here those that show are compared.
 
 **Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
 whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that. CAST of a
@@ -712,6 +781,10 @@ number is asked for: `LEAST(da, 'x') + 0` is 0 there. Compare columns of one typ
 **An UPDATE that reads its own table in a derived table's sub-select** is done here, with the values the table had before it:
 `UPDATE k JOIN (SELECT id j, (SELECT AVG(n) FROM k o) x FROM k) s ON s.j = k.id SET k.v = s.x`. MySQL answers 1093, as it can't open
 the table a second time there. Without the inner sub-select both do it.
+
+**A change that looks for a DECIMAL among texts** (`UPDATE k ... WHERE EXISTS (SELECT 1 FROM r WHERE r.n = k.x)`, `k.x` a TEXT that holds
+a word in some row) is done here. MySQL's answer depends on its plan: it refuses with 1366 where it keeps the sub-select in a temporary
+table, and changes the same rows as here where it doesn't.
 
 ### What a function may take
 

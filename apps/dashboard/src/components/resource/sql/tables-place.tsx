@@ -8,6 +8,7 @@ import { Grid, type GridColumn, type GridItem } from "../grid";
 import { useOpenCard } from "../open";
 import { beside, orderIn, orderOf } from "../order";
 import { Button, Heard, Lost, Say } from "../states";
+import { momentAt } from "../trace";
 import { Bar } from "./bar";
 import { useSql, type Link, type Tables as All } from "./host";
 import { useDefinitions, useDetail, useNamed, useRows, useTables, type Definitions } from "./read";
@@ -33,7 +34,7 @@ export function Tables() {
   // Past where the list ends, one is asked for by its name.
   const past = all && !listed && all.total > all.tables.length ? asked.table : undefined;
   const others = useNamed(past ?? null);
-  if (asleep && Asleep && (!all || (past && !others.value)))
+  if (Asleep && (all ? past && !others.value && others.needsWake : tables.needsWake))
     return (
       <Shell>
         <Asleep>{all ? `${past} can be read once it's awake.` : "Its tables can be read once it's awake."}</Asleep>
@@ -41,7 +42,8 @@ export function Tables() {
     );
   const open = (called: string, of?: Looked) => {
     if (can.contents) look((was) => ({ ...was, [called]: of ?? was[called] ?? everything }));
-    go({ table: called, sort: null, view: null });
+    // Its columns are known while it sleeps. Its rows wake it, once somebody asks for those.
+    go({ table: called, sort: null, view: asleep && !of ? "columns" : null });
   };
   if (!all || (past && !others.value))
     return (
@@ -60,7 +62,10 @@ export function Tables() {
     <Shell>
       {asked.table && <Lost clear={() => go({ table: null, sort: null, view: null }, true)}>{`${at.name} has no such table.${all.total > all.tables.length ? "" : " These are the ones it has."}`}</Lost>}
       {all.total ? (
-        <TableList of={all} pick={(t) => open(calledOf(dialect, t))} />
+        <>
+          <TableList of={all} pick={(t) => open(calledOf(dialect, t))} />
+          {asleep && all.asOf !== undefined && <p className="pg-asof">{`${at.name} is asleep. These are its tables as of ${momentAt(all.asOf)}.`}</p>}
+        </>
       ) : (
         <Say title="No tables yet" action={can.contents && <Button data-main onClick={() => write(dialect.first)}>Create one in SQL</Button>}>
           {`They show up here once your code or a migration makes them in ${at.name}.`}

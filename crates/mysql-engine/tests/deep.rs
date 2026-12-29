@@ -155,7 +155,8 @@ async fn queries_and_programs() {
         }
     }
     // Joins that hold each other, and in a row.
-    for n in [2, 30, 60, 61, 62, 250, 2_000] {
+    // (A document may have 100 levels.)
+    for n in [2, 30, 60, 61, 62, 100, 250, 2_000] {
         let right = (0..n).rev().fold("t z".to_string(), |q, i| format!("t a{i} LEFT JOIN ({q}) ON a{i}.id = 1"));
         let left = (0..n).fold("t z".to_string(), |q, i| format!("{q} LEFT JOIN t a{i} ON a{i}.id = z.id"));
         for (way, from) in [("right", right), ("left", left)] {

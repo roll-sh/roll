@@ -228,6 +228,13 @@
   padding: 0;
   color: var(--accent);
 }
+.pg-asof {
+  flex: none;
+  padding: 12px var(--pad);
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+}
 .pg-why {
   margin-bottom: 12px;
   color: var(--muted);

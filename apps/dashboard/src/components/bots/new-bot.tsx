@@ -14,7 +14,9 @@ import { addTeamBot, useTeam } from "@/lib/bots-team";
 import { madeHere, scopeOfName } from "@/lib/desks";
 import { useOrgs } from "@/lib/org-scope";
 import { useViewer } from "@/lib/viewer";
+import { forgetDrafts, useDraft } from "@/lib/drafts";
 import { errorText } from "@/lib/error-text";
+import { field } from "./app-ui";
 import { BotAvatar } from "./bot-avatar";
 import { ColorRow, faceChoices, FaceRow } from "./look";
 import { setNewBotOpen, useNewBotOpen } from "./new-bot-open";
@@ -24,7 +26,7 @@ import { setNewBotOpen, useNewBotOpen } from "./new-bot-open";
  * alive, changing as the person chooses; a name (the handle follows it, made unique, shown small
  * and editable on a click); a face from a row with a shuffle for more; a colour; and its role, one
  * row of small cards (an engineer unless they pick another; a manager can also lead other
- * bots). Create makes it with everything else defaulted (`newBotDraft`), closes into the sidebar
+ * bots); and, if they want, its job description, exactly what it has to do in their words. Create makes it with everything else defaulted (`newBotDraft`), closes into the sidebar
  * and opens the new bot's chat, where it says hello. It's made where the viewer is: the org of the
  * page they're on, else the sidebar's.
  */
@@ -60,6 +62,8 @@ export function NewBotDialog() {
   );
 }
 
+const JOB_DRAFT = "new-bot-job";
+
 interface Place {
   owner: string;
   org: boolean;
@@ -92,6 +96,8 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
   const [picked, setPicked] = useState<BotColor | null>(null);
   const color = picked ?? freeColor(taken, seed ?? "new");
   const [template, setTemplate] = useState<BotTemplate["id"]>("engineer");
+  // Long enough to be worth keeping when the popup closes by accident.
+  const [job, setJob] = useDraft(JOB_DRAFT, () => "");
   const [fullAccess, setFullAccess] = useState(true);
   // Who it reports to, offered only when the owner has a manager and this one won't be one.
   const managers = team.bots.filter((b) => b.owner.toLowerCase() === owner.toLowerCase() && b.can_lead);
@@ -120,7 +126,8 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
       // A person's own bot (in their own account, or theirs in an org) is theirs alone (`members`):
       // in an org it shows as "@ana's bot" (docs/code/bots.md §4.7). Only an org's bot is public.
       const personal = !place.org || !options.manage;
-      const bot = await viewerBots.create(place.owner, { ...newBotDraft({ name, handle: h, seed, color, role: "", template, fullAccess }, options, personal), ...(reportsTo ? { reports_to: reportsTo } : {}) });
+      const bot = await viewerBots.create(place.owner, { ...newBotDraft({ name, handle: h, seed, color, role: "", template, fullAccess, job }, options, personal), ...(reportsTo ? { reports_to: reportsTo } : {}) });
+      forgetDrafts(JOB_DRAFT);
       addTeamBot(bot);
       onClose();
       madeHere("bots", bot.id, scopeOfName(bot.owner, orgs));
@@ -228,6 +235,25 @@ function Form({ owner: askedOwner, onClose, onMade }: { owner?: string; onClose:
             })}
           </div>
         </Field>
+        <div>
+          <label htmlFor="new-bot-job" className="mb-1.5 block text-[11.5px] font-medium text-subtle">
+            Job description
+          </label>
+          <textarea
+            id="new-bot-job"
+            value={job}
+            rows={3}
+            onChange={(e) => setJob(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault();
+                void create();
+              }
+            }}
+            placeholder="Exactly what it has to do. It reads this before everything you ask it."
+            className={`${field} block max-h-56 min-h-[4.75rem] resize-none leading-relaxed [field-sizing:content]`}
+          />
+        </div>
         {template !== "manager" && managers.length > 0 && (
           <Field label="Reports to">
             <div role="radiogroup" aria-label="Reports to" onKeyDown={(e) => radioArrows(e, [null, ...managers.map((m) => m.handle)], reportsTo, setLead)} className="flex flex-wrap gap-1.5">

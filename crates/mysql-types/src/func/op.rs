@@ -193,8 +193,7 @@ fn div(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
         return if y == 0.0 { by_zero(env) } else { real(c, x / y) };
     }
     let (x, y) = (cast::to_decimal(&a[0], c.arg(0), env)?, cast::to_decimal(&a[1], c.arg(1), env)?);
-    // (One that goes straight into a text column has no more digits than its operands give it.)
-    match x.div(&y, digits_of_quotient(&x, &y, if c.kept { 0 } else { c.ty.scale }, env)) {
+    match x.div(&y, digits_of_quotient(&x, &y, env)) {
         None => by_zero(env),
         Some(r) => r.map(Value::Decimal).map_err(|_| c.out_of_range("DECIMAL")),
     }
@@ -202,13 +201,14 @@ fn div(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 
 /// Digits past the type's are kept for what is computed with it: 1/3*3 is 1.0000. The server
 /// keeps them in groups of nine, and what is free in the operands' last groups counts for the
-/// increment. (Measured: 2,400 pairs of scales and increments.)
-pub(crate) fn digits_of_quotient(x: &Decimal, y: &Decimal, least: u8, env: &Env) -> u8 {
+/// increment. (Measured: 2,400 pairs of scales and increments.) The digits that count are those the values have: one that was sent, or that
+/// COALESCE chose, may have fewer than its type says, and the quotient then too.
+pub(crate) fn digits_of_quotient(x: &Decimal, y: &Decimal, env: &Env) -> u8 {
     let groups = |s: u32| s.div_ceil(9) * 9;
     let (a, b) = (x.scale() as u32, y.scale() as u32);
     let whole = groups(a) + groups(b);
     let more = (env.div_precision_increment as u32).saturating_sub(whole - a - b);
-    (whole + groups(more)).clamp(least as u32, MAX_SCALE as u32) as u8
+    (whole + groups(more)).min(MAX_SCALE as u32) as u8
 }
 
 fn int_div_type(c: &mut Call, _: &Env) -> Result<()> {

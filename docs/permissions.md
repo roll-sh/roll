@@ -628,6 +628,15 @@ first, so they can't hide what runs, and anything that makes or changes credenti
       as written, so a `read` caller sees the literals in the database's own sessions'
       statements, values from rows its row security hides included: that text is what makes
       the view useful, and it's the database's own roles' alone.
+    - **A database's schema** is `GET /v1/endpoints/{id}/schema` (its tables, their columns and
+      sizes; `name=` finds some) and `…/schema/{table}` (one table's columns, indexes and links):
+      `read`, roll's own SQL, never a row. With `wake=false` a compute that sleeps isn't woken:
+      the answer is what roll kept as it fell asleep (`branch_schemas` in roll Postgres' catalog,
+      `as_of` in unix seconds; null in a live one), or a 409 with `code: "asleep"` when nothing
+      was kept. A new branch starts with its parent's; a restore or a reset forgets it. Defaults,
+      enum words, comments and index definitions can hold a value, so `definitions=true` answers
+      them only live and only to a caller who may `reveal` (`definitions_hidden` otherwise), and
+      they're never kept.
     - **Row security filters direct reads.** A view runs its query as its owner unless it's
       `security_invoker`, so a view an owner made shows `roll_reader` the rows the owner sees
       (all of them, unless the table forces row security): row security filters what read-only

@@ -223,7 +223,7 @@ export function AgentsSurface({
   onClose?: () => void;
   /** A canvas node to show first (`m:…`, `x:…`). */
   focus?: string;
-  /** Signed in as admin: the header switches between owners (the dashboard's sidebar does too). */
+  /** Signed in as admin: the header switches between owners. */
   admin?: boolean;
 }) {
   useHold(client);
