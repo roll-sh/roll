@@ -611,6 +611,11 @@ impl Locks {
         self.wake(tx);
     }
 
+    /// Whether anybody waits for `tx` to let go of something now. (Who waits behind another one is that one's.)
+    pub fn is_wanted(&self, tx: TxId) -> bool {
+        self.blocked_on.get(&tx).is_some_and(|seqs| seqs.iter().any(|s| self.waits.contains_key(s)))
+    }
+
     /// Stop waiting (a timeout, or nobody is interested any more).
     pub fn cancel(&mut self, tx: TxId) {
         if self.unwait(tx).is_some() {
