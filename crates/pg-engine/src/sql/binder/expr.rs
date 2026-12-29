@@ -4574,7 +4574,8 @@ impl Binder<'_, '_> {
         let mut results = Vec::new();
         // (The operand's own, assigned before the comparisons: transformCaseExpr. It counts as implicit in them.)
         let test_coll = match operand {
-            Some(op) if op.ty().collatable() => Some(self.collation_of(op)?.implicit()),
+            // (`CASE 'a' COLLATE c`: a literal, text by then.)
+            Some(op) if op.ty().collatable() || op.ty() == DataType::Unknown => Some(self.collation_of(op)?.implicit()),
             _ => None,
         };
         for w in &c.args {
