@@ -417,7 +417,7 @@ one budget holds everything that clients make the node keep in memory:
 
 Not counted, but bounded: the rows of one step of a scan, 256 at most. Read through a secondary index each may lie in a
 block of its own, which is 8 MB. Whoever keeps rows for longer copies their short texts out of the blocks first
-(`Charge::keep`): `mysql-engine/tests/kept.rs` compares what is kept with what is counted, for every way to keep a row.
+(`Charge::keep`), a sort only where it keeps few rows of a block (`exec/near.rs`): `mysql-engine/tests/kept.rs` compares what is kept with what is counted, for every way to keep a row.
 
 | Budget | Node | Owner | Database | Where |
 | --- | ---: | ---: | ---: | --- |
