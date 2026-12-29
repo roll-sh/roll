@@ -9705,8 +9705,17 @@ impl Binder<'_, '_> {
         {
             return Ok(Expr::Const(Value::Null, ret));
         }
-        let at = self.sql_fn_at(&fdef, &coerced, FnPlace::Scalar);
+        let mut at = self.sql_fn_at(&fdef, &coerced, FnPlace::Scalar);
         let hidden_rtes = self.hidden_rtes;
+        // (What is planned as the statement runs: a body written as a string, in place or folded, is read then.)
+        let as_run = self.planned_as_run && (fdef.language != "sql" || fdef.sql_body.is_none());
+        let when_called = as_run && self.ctx.sess.bodies_when_called.get();
+        if as_run && fdef.language == "sql" {
+            self.procs.bodies = true;
+        }
+        if when_called {
+            at = at.map(|c| SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..c });
+        }
         // (A body the planner runs (evaluate_function) is planned when it runs: the
         // PL/pgSQL calls in it run then, not as it is bound here.)
         let evaluated = at.is_some_and(|c| c.fold && matches!(c.at, SqlFnAt::Statement(_)));
@@ -9870,7 +9879,9 @@ impl Binder<'_, '_> {
             && !matches!(self.clause(), Clause::IndexExpr | Clause::IndexPredicate)
             && let Expr::Subquery(s) = &sub
             && super::fold::proc_call(s).is_some()
+            && !when_called
         {
+            self.procs.bodies |= as_run;
             if self.defer_procs {
                 self.procs.deferred = true;
             } else {

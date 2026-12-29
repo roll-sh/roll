@@ -149,7 +149,8 @@ impl Planner<'_, '_> {
                 .unwrap();
             let mut plain = q.columns().is_empty() && !q.is_volatile() && !q.has_outer_refs();
             q.walk(&mut |x| plain &= !matches!(x, Expr::Subquery(_) | Expr::Param(..)));
-            if plain && let Ok(v) = crate::sql::expr::eval_now(&q, &[], self.ctx) {
+            // (A stable call isn't folded, here nor below: it gives what holds as the plan runs, under a portal's later settings.)
+            if plain && q.is_immutable() && let Ok(v) = crate::sql::expr::eval_now(&q, &[], self.ctx) {
                 *p = if matches!(v, Value::Bool(true)) {
                     (**input).clone()
                 } else {
@@ -201,7 +202,7 @@ impl Planner<'_, '_> {
                     if !plain {
                         return (!opaque && e.columns().is_empty() && !e.has_outer_refs()).then_some(e);
                     }
-                    if matches!(e, Expr::Const(..)) {
+                    if matches!(e, Expr::Const(..)) || !e.is_immutable() {
                         return Some(e);
                     }
                     let ty = e.ty();
@@ -250,7 +251,7 @@ impl Planner<'_, '_> {
                         })
                     })
                     .unwrap();
-                let mut plain = !matches!(e, Expr::Const(..)) && !super::expr_volatile_deep(&e) && !e.has_outer_refs();
+                let mut plain = !matches!(e, Expr::Const(..)) && e.is_immutable() && !super::expr_volatile_deep(&e) && !e.has_outer_refs();
                 e.walk(&mut |x| plain &= !matches!(x, Expr::Col(..) | Expr::Subquery(_) | Expr::Param(..) | Expr::Agg(..) | Expr::Window(..) | Expr::Srf(..)));
                 if !plain {
                     return e;
