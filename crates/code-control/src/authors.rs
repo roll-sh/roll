@@ -124,7 +124,8 @@ impl Code {
             let sql = format!("SELECT DISTINCT owner_id FROM contributions WHERE repo_id = ? AND owner_id IN ({})", marks(some.len()));
             let did: HashSet<String> = self.db.sql().query(&sql, args, |r| r.get(0))?.into_iter().collect();
             for id in some {
-                let Some(person) = self.person_caller(id)? else { continue };
+                // roll's admin works in roll's own orgs without being a member of them.
+                let Some(person) = self.bot_person(id)? else { continue };
                 if (did.contains(*id) || Self::permission_on(&person, r).is_some())
                     && let Some(name) = person.identity()
                 {

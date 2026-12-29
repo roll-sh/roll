@@ -216,13 +216,17 @@ fn zip_dir(dir: &Path, out: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Why a finished build failed, from its phases.
+/// Why a finished build failed, from its phases. A command that failed is said as that alone:
+/// CodeBuild quotes the whole command, which is roll's own, and its output is in the build's log.
 fn failure(b: &Build) -> String {
     let status = b.build_status().map(|s| s.as_str()).unwrap_or("FAILED");
     let phase = b.phases().iter().rev().find(|p| p.phase_status().is_some_and(|s| *s != StatusType::Succeeded));
     match phase {
         Some(p) => {
-            let msg: Vec<&str> = p.contexts().iter().filter_map(|c| c.message()).filter(|m| !m.is_empty()).collect();
+            let msg: Vec<&str> = p.contexts().iter().filter_map(|c| c.message()).filter(|m| !m.is_empty())
+                .map(|m| if m.starts_with("Error while executing command:") { m.rsplit_once("Reason: ").map_or("", |(_, why)| why) } else { m })
+                .filter(|m| !m.is_empty())
+                .collect();
             format!("{status} in {}{}", p.phase_type().map(|t| t.as_str()).unwrap_or("?"), if msg.is_empty() { String::new() } else { format!(": {}", msg.join("; ")) })
         }
         None => status.to_string(),
