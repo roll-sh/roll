@@ -1796,17 +1796,9 @@ impl Ddl<'_, '_> {
         let rows: Vec<crate::exec::Row> = if s.skip_data {
             Vec::new()
         } else {
-            let mut bq = self.binder().bind_def(&v.query)?;
-            // (AcquireRewriteLocks: the query's relations. It still reads the snapshot from
-            // before the wait, over the tables as they are now.)
             let kept = self.ctx.txn.borrow().keep_snapshot();
-            let (v, query) = (v.oid, v.query.clone());
-            bq = self.locked_query(bq, |me| {
-                // (Its text too: a column or table it reads may have another name by now.)
-                let now = me.cat.views.get(&v).map_or_else(|| query.clone(), |v| v.query.clone());
-                me.binder().bind_def(&now)
-            })?;
-            // (reindex_relation builds the indexes again; CONCURRENTLY writes to them.)
+            // (reindex_relation builds the indexes again; CONCURRENTLY writes to them. Before the query's
+            // relations: a lock takes in what others' DDL changed meanwhile, and a query bound before isn't current.)
             let index_mode = match s.concurrent {
                 true => super::table::lockmode::ROW_EXCLUSIVE,
                 false => super::table::lockmode::ACCESS_EXCLUSIVE,
@@ -1814,6 +1806,15 @@ impl Ddl<'_, '_> {
             for b in bixs {
                 self.note_lock(b.index.oid, index_mode)?;
             }
+            let mut bq = self.binder().bind_def(&v.query)?;
+            // (AcquireRewriteLocks: the query's relations. It still reads the snapshot from
+            // before the wait, over the tables as they are now.)
+            let (v, query) = (v.oid, v.query.clone());
+            bq = self.locked_query(bq, |me| {
+                // (Its text too: a column or table it reads may have another name by now.)
+                let now = me.cat.views.get(&v).map_or_else(|| query.clone(), |v| v.query.clone());
+                me.binder().bind_def(&now)
+            })?;
             self.ctx.txn.borrow_mut().restore_snapshot(kept);
             // (As the view's owner: the rights on what it reads are theirs.)
             crate::sql::binder::perms::check(&bq.perms, self.ctx)?;
