@@ -866,7 +866,17 @@ impl Session {
                             return Err(budget::Full::Database);
                         }
                         // Now or not at all: whose room is lacking is said there.
-                        if waits.stands(began, now) && self.is_wanted() {
+                        static RULE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                        let since = |ms: u64| now.saturating_duration_since(began) > std::time::Duration::from_millis(ms);
+                        let in_all = |ms: u64| now.saturating_duration_since(began) + place.waited_so_far() > std::time::Duration::from_millis(ms);
+                        let stands = place.has_locks() && match RULE.get_or_init(|| std::env::var("RV_RULE").unwrap_or_default()).as_str() {
+                            "l2" => since(2000),
+                            "l1" => since(1000),
+                            "l05" => since(500),
+                            "all1" => in_all(1000),
+                            r => panic!("{r}"),
+                        };
+                        if stands && self.is_wanted() {
                             return hold.wait_for_place(n, tokio::time::Instant::now()).await;
                         }
                     }

@@ -207,6 +207,10 @@ impl Place {
         all.saturating_sub(Duration::from_millis(waited.load(Relaxed))).min(one)
     }
 
+    pub fn waited_so_far(&self) -> Duration {
+        Duration::from_millis(self.waited.load(Relaxed))
+    }
+
     /// Its transaction has some from before this statement ([`Place::is_brief`]).
     pub fn has_locks(&self) -> bool {
         self.brief.load(Relaxed)

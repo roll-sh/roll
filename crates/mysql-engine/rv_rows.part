@@ -1,0 +1,154 @@
+
+// ---- review rv-engine: a crowd with row locks beside large statements. RV_ROWS="<case> <seconds>"
+
+#[derive(Default, Clone)]
+struct Seen {
+    took: Vec<Duration>,
+    memory: Vec<Duration>,
+    why: std::collections::BTreeMap<String, usize>,
+    other: Vec<(String, Duration)>,
+}
+
+impl Seen {
+    fn note(&mut self, said: &str, took: Duration) {
+        match said.lines().find(|l| l.get(..5).is_some_and(|c| c[..4].bytes().all(|b| b.is_ascii_digit()) && c.ends_with(' '))) {
+            None => self.took.push(took),
+            Some(l) if l.starts_with("1041 ") => { self.memory.push(took); *self.why.entry(l.chars().skip(20).take(40).collect()).or_default() += 1; }
+            Some(l) => self.other.push((l.chars().take(60).collect(), took)),
+        }
+    }
+    fn join(&mut self, o: Seen) {
+        self.took.extend(o.took);
+        self.memory.extend(o.memory);
+        o.why.into_iter().for_each(|(w, n)| *self.why.entry(w).or_default() += n);
+        self.other.extend(o.other);
+    }
+    fn said(&mut self) -> String {
+        let of = |v: &mut Vec<Duration>| {
+            v.sort();
+            let at = |p: usize| v.get((v.len() * p / 100).min(v.len().saturating_sub(1))).map_or(0.0, Duration::as_secs_f64);
+            format!("{} (median {:.2} s, 99 % {:.2}, longest {:.2})", v.len(), at(50), at(99), at(100))
+        };
+        let mut other: Vec<Duration> = self.other.iter().map(|o| o.1).collect();
+        let what = self.other.first().map_or(String::new(), |o| format!("; {}: {}", of(&mut other), o.0));
+        format!("through {}; 1041 {}{what} {:?}", of(&mut self.took), of(&mut self.memory), self.why)
+    }
+}
+
+/// Says `sql(round)` again and again until the time is over; after an error it rolls back.
+async fn again(n: Arc<Node>, until: Instant, pause: Duration, sql: impl Fn(usize) -> String) -> Seen {
+    let mut s = n.session(Some("test")).await;
+    let mut seen = Seen::default();
+    for round in 0.. {
+        if Instant::now() >= until {
+            break;
+        }
+        let began = Instant::now();
+        let said = run(&mut s, &sql(round)).await;
+        seen.note(&said, began.elapsed());
+        run(&mut s, "ROLLBACK").await;
+        tokio::time::sleep(pause).await;
+    }
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows() {
+    let asked = std::env::var("RV_ROWS").unwrap();
+    let (case, seconds) = asked.split_once(' ').unwrap();
+    let n = Arc::new(Node::start().await);
+    let mut s = n.session(Some("test")).await;
+    let rows = (1..=60).map(|i| format!("({i}, 0)")).collect::<Vec<_>>().join(",");
+    assert_eq!(run(&mut s, &format!("INSERT INTO u VALUES {rows}")).await, "");
+    // 475 bytes for a number: two of the large ones fit into the 96 MB, and a third doesn't.
+    let (large, middle, small) = (Arc::new(list(80_000)), Arc::new(list(50_000)), Arc::new(list(10_000)));
+    let until = Instant::now() + Duration::from_secs(seconds.parse().unwrap());
+    let ms = Duration::from_millis;
+    let mut groups: Vec<(&str, Vec<tokio::task::JoinHandle<Seen>>)> = Vec::new();
+    // A transaction that has locked row `row`, and then asks for much.
+    let writes = |row: usize, times: usize| {
+        let large = large.clone();
+        let ask = format!("SELECT COUNT(*) FROM t WHERE id = 1 AND SLEEP(0.1) = 0 AND n IN ({large});");
+        tokio::spawn(again(n.clone(), until, ms(5), move |_| format!("BEGIN; UPDATE u SET n = n + 1 WHERE id = {row}; {} COMMIT", ask.repeat(times))))
+    };
+    // One that has much and wants row `row` then.
+    let wants = |row: usize| {
+        let middle = middle.clone();
+        tokio::spawn(again(n.clone(), until, ms(5), move |_| format!("UPDATE u SET n = n + 1 WHERE id = {row} AND (n >= 0 OR n IN ({middle}))")))
+    };
+    // Somebody with one short statement on row `row`.
+    let short = |row: usize| tokio::spawn(again(n.clone(), until, ms(50), move |_| format!("UPDATE u SET n = n + 1 WHERE id = {row}")));
+    let reads = || {
+        let small = small.clone();
+        tokio::spawn(again(n.clone(), until, ms(5), move |_| format!("SELECT COUNT(*) FROM t WHERE id = 1 AND SLEEP(0.02) = 0 AND n IN ({small})")))
+    };
+    let mut held = None;
+    match case {
+        // Nobody wants another's row.
+        "own" => groups.push(("writers", (1..=20).map(|i| writes(i, 1)).collect())),
+        // Seven for each of three rows.
+        "hot" => {
+            groups.push(("writers", (1..=20).map(|i| writes(i % 3 + 1, 1)).collect()));
+            groups.push(("short on the same rows", (1..=3).map(short).collect()));
+        }
+        // Who has the memory wants the rows of those who wait for it.
+        "circle" | "circle_beside_reads" => {
+            groups.push(("writers", (1..=10).map(|i| writes(i % 3 + 1, 1)).collect()));
+            groups.push(("have much, want the rows", (1..=10).map(|i| wants(i % 3 + 1)).collect()));
+            groups.push(("short on the same rows", (1..=3).map(short).collect()));
+            if case == "circle_beside_reads" {
+                groups.push(("small reads", (0..6).map(|_| reads()).collect()));
+            }
+        }
+        // Somebody waits for a name all the time.
+        "own_beside_get_lock" => {
+            let (mut has, mut waits) = (n.session(Some("test")).await, n.session(Some("test")).await);
+            run(&mut has, "SELECT GET_LOCK('job', 1)").await;
+            tokio::spawn(async move { run(&mut waits, "SELECT GET_LOCK('job', 1000)").await });
+            held = Some(has);
+            groups.push(("writers", (1..=20).map(|i| writes(i, 1)).collect()));
+        }
+        // Ten large ones in each transaction.
+        "long" => {
+            groups.push(("writers of ten", (1..=12).map(|i| writes(i, 10)).collect()));
+            groups.push(("short on the same rows", (1..=3).map(short).collect()));
+        }
+        // ALTER TABLE waits for one of the transactions, and whoever wants to read the table behind it.
+        "alter" => {
+            groups.push(("writers", (1..=20).map(|i| writes(i, 1)).collect()));
+            let alter = |round: usize| if round % 2 == 0 { "ALTER TABLE u ADD COLUMN c INT".into() } else { "ALTER TABLE u DROP COLUMN c".to_string() };
+            groups.push(("ALTER TABLE", vec![tokio::spawn(again(n.clone(), until, ms(1000), alter))]));
+            groups.push(("short reads of the table", (30..34).map(|i| tokio::spawn(again(n.clone(), until, ms(50), move |_| format!("SELECT n FROM u WHERE id = {i}")))).collect()));
+        }
+        "alter_reads" => {
+            let ask = format!("SELECT COUNT(*) FROM t WHERE id = 1 AND SLEEP(0.1) = 0 AND n IN ({large});");
+            groups.push(("readers", (1..=20).map(|i| { let ask = ask.clone(); tokio::spawn(again(n.clone(), until, ms(5), move |_| format!("BEGIN; SELECT n FROM u WHERE id = {i}; {ask} COMMIT"))) }).collect()));
+            let alter = |round: usize| if round % 2 == 0 { "ALTER TABLE u ADD COLUMN c INT".into() } else { "ALTER TABLE u DROP COLUMN c".to_string() };
+            groups.push(("ALTER TABLE", vec![tokio::spawn(again(n.clone(), until, ms(1000), alter))]));
+            groups.push(("short reads of the table", (30..34).map(|i| tokio::spawn(again(n.clone(), until, ms(50), move |_| format!("SELECT n FROM u WHERE id = {i}")))).collect()));
+        }
+        // Who asks for much keeps its row FOR SHARE. Of those who want to change it some give up after a second, so that others who
+        // read it FOR SHARE behind them get it, and who wants to change it behind those waits for the first one still.
+        "shared" => {
+            let large = large.clone();
+            groups.push(("keep a row FOR SHARE", (1..=12).map(|i| {
+                let large = large.clone();
+                tokio::spawn(again(n.clone(), until, ms(5), move |_| format!("BEGIN; SELECT n FROM u WHERE id = {} FOR SHARE; SELECT COUNT(*) FROM t WHERE id = 1 AND SLEEP(0.1) = 0 AND n IN ({large}); COMMIT", i % 3 + 1)))
+            }).collect()));
+            groups.push(("have much, want the rows", (1..=6).map(|i| wants(i % 3 + 1)).collect()));
+            groups.push(("give up after a second", (1..=6).map(|i| tokio::spawn(again(n.clone(), until, ms(50), move |_| format!("SET innodb_lock_wait_timeout = 1; UPDATE u SET n = n + 1 WHERE id = {}", i % 3 + 1)))).collect()));
+            groups.push(("read FOR SHARE", (1..=6).map(|i| tokio::spawn(again(n.clone(), until, ms(20), move |_| format!("BEGIN; SELECT n FROM u WHERE id = {} FOR SHARE; DO SLEEP(0.5); COMMIT", i % 3 + 1)))).collect()));
+            groups.push(("short on the same rows", (1..=3).map(short).collect()));
+        }
+        c => panic!("{c}"),
+    }
+    for (who, all) in groups {
+        let mut seen = Seen::default();
+        let k = all.len();
+        for one in all {
+            seen.join(one.await.unwrap());
+        }
+        println!("LOOK {case}: {k} {who}: {}", seen.said());
+    }
+    drop(held);
+}
