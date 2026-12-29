@@ -50782,6 +50782,8 @@ versions of the transaction's own that go (`perms::Undone`, the session's), look
 never makes a statement stale**, nor does the transaction's own catalog when it follows theirs. Own ones are neither shared (`shared_env`) nor moved on
 (`env_stands`, `passed_over`). Loops around `perms::lock` count by `perms::Rounds`: a cancel ends them, and the second round over one catalog throws what is kept away. A sequence read as
 a table is read when the statement runs (a373-10, above).
+The two checks of a checked build, `re-planned ..` (litplan.rs) and `kept plan of ..` (session/mod.rs), don't see it when both guards are gone, the noted bodies and `Undone`: 78 wrong values in kept_plans'
+`plans_made_over_what_was_undone_are_gone_with_it` and neither fires (with one guard gone the values are right). The values that test compares are the guard. `re-planned ..` says nothing where another session's DDL came in between.
 Different from 18.6 on purpose: a prepared statement looks its names up again after any DDL. 18.6 keeps what they
 meant until something of the plan is invalidated, so a table, view, sequence, function or type made later in a schema earlier in
 the search_path is found by ours and not by 18.6 (12 of 19 cases, among them a session's second temporary table that takes a

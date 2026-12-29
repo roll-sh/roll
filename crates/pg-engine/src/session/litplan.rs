@@ -395,7 +395,8 @@ impl Session {
                     false => self.lit_replan(&u, &env.path),
                 };
                 // (Debug builds: what binding it again gives. A table's size that another session changes in between makes
-                // them differ: then both once more.)
+                // them differ: then both once more. Another session's DDL does too, for good: `u` was analyzed over the catalog of
+                // `env`, and a statement asks for the catalog's version again once it has its locks. So nothing is said then.)
                 #[cfg(debug_assertions)]
                 {
                     let types: Vec<DataType> = types;
@@ -408,6 +409,7 @@ impl Session {
                             (None, None) => true,
                             _ => false,
                         };
+                        same = same || self.lit_env().as_ref() != Some(&env);
                         if same {
                             break;
                         }
