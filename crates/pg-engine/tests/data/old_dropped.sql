@@ -13,4 +13,16 @@ create table wh(z int, a int, b text); alter table wh drop z; create trigger t1 
 create table st(z int, a int, b text); alter table st drop z; create statistics s1 on (ch(a)), b from st; insert into st select i, 'x' from generate_series(1, 50) i;
 create table tw(y int, a int, z date, b text, x int, c int, d text, constraint c1 check (ch(a) > 2 and ov(b) < 0 and ch(c) > 2)); alter table tw drop y; alter table tw drop z; alter table tw drop x;
 create table su(z int, a int, d date, constraint c1 check (ch(a + 0) > 2)); alter table su drop z; create unique index su1 on su (pl(a + 0));
+create table mck(a int, z date, b text, constraint c1 check (ch(a) > 2 and ov(b) < 0)); alter table mck drop z; create unique index mck1 on mck (pl(a)) where ov(b) < 0;
+create table mge(a int, z date, b text, g int generated always as (ov(a)) stored, constraint me1 exclude using btree (ch(a) with =)); alter table mge drop z;
+create table mpa(a int, z date, b text) partition by range (ch(a)); alter table mpa drop z; create table mpa1 partition of mpa for values from (0) to (10);
+create table mpo(a int, z date, b text); alter table mpo drop z; create policy p1 on mpo using (ch(a) > 2 and ov(b) < 0); alter table mpo enable row level security; insert into mpo values (1, 'one'), (5, 'five');
+create table mwh(a int, z date, b text); alter table mwh drop z; create trigger t1 before insert on mwh for each row when (ch(new.a) > 2 and ov(new.b) < 0) execute function tr();
+create statistics ms1 on (ch(a)), (ov(b)) from mwh;
+create table lck(a int, b text, z date, constraint c1 check (ch(a) > 2 and ov(b) < 0)); alter table lck drop z; create unique index lck1 on lck (pl(a)) where ov(b) < 0;
+create table lge(a int, b text, g int generated always as (ov(a)) stored, z date, constraint le1 exclude using btree (ch(a) with =)); alter table lge drop z;
+create table lpa(a int, b text, z date) partition by range (ch(a)); alter table lpa drop z; create table lpa1 partition of lpa for values from (0) to (10);
+create table lpo(a int, b text, z date); alter table lpo drop z; create policy p1 on lpo using (ch(a) > 2 and ov(b) < 0); alter table lpo enable row level security; insert into lpo values (1, 'one'), (5, 'five');
+create table lwh(a int, b text, z date); alter table lwh drop z; create trigger t1 before insert on lwh for each row when (ch(new.a) > 2 and ov(new.b) < 0) execute function tr();
+create statistics ls1 on (ch(a)), (ov(b)) from lwh;
 grant all on all tables in schema od to od_u;
