@@ -4845,6 +4845,7 @@ impl Ddl<'_, '_> {
         crate::sql::binder::perms::lock_directly_named(&bq.perms, self.ctx)?;
         while self.moved_on() {
             drop(b);
+            self.ctx.check()?;
             self.refresh_catalog()?;
             b = self.query_binder();
             b.unplanned = unplanned;

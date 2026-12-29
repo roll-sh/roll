@@ -51208,3 +51208,9 @@ for the catalog's version once it has the locks, and binds again.) `kept plan of
 
 An INTERSECT or EXCEPT over a join of DISTINCTs under a collation that isn't deterministic lost a row where nested loops, hash joins, sorts and hashed grouping were all disabled (rv-a371-5's nest79.py; before a371-40 too): the plan has the DISTINCT
 sorted, at run time it is judged alone and hashed, and the set operation read its rows as sorted. `same_orders` asks what the DISTINCT really does (`runs_sorted`, `pghash::distinct_order`, which the node itself goes by). Test locale a371_distinct_not_sorted.
+
+**A pending DETACH CONCURRENTLY and the catalog's version** (agent 364, cand/a364-95, 2026-12-29; found by rv-a364 as a stack overflow that took the server down). While a detach
+waits, a statement whose snapshot sees its mark reads a copy of the catalog without the partition (`Database::detach_view`). The copy had a new version each time it was made, and only
+those of one catalog were kept: with DDL beside it sessions threw out each other's, and `catalog().version` was another at every call. Whatever looks again until the version stands
+still never ended: `Ddl::drop_objects_as` called itself until the stack was full, CREATE VIEW and CREATE TABLE AS went round. The same catalog without the same partitions has the same version
+now (`Lookups::views`), and those loops look for a cancel. Tests: ddl_merge `ddl_beside_a_pending_detach_ends`, `a_catalog_without_the_same_partitions_has_the_same_version`.

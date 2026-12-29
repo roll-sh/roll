@@ -1218,6 +1218,7 @@ impl Ddl<'_, '_> {
         crate::sql::binder::perms::lock_directly_named(&bq.perms, self.ctx)?;
         while self.moved_on() {
             drop(b);
+            self.ctx.check()?;
             self.refresh_catalog()?;
             b = self.binder();
             b.unplanned = true;
@@ -6557,76 +6558,82 @@ impl Ddl<'_, '_> {
         use crate::catalog::depend::{self, Report};
         let internal = matches!(how, Deletion::Internal { .. });
         let keep_extensions = matches!(how, Deletion::Internal { keep_extensions: true });
-        // (A copy nothing changes: its lookups may hash.)
-        let cat = {
-            let mut c = self.cat.clone();
-            c.freeze();
-            Arc::new(c)
-        };
-        let sp = self.search_path().to_vec();
-        let required = |r: depend::Required| {
-            let other = depend::describe(&cat, &sp, r.owner).unwrap_or_default();
+        let required = |cat: &Arc<crate::catalog::Catalog>, sp: &[String], r: depend::Required| {
+            let other = depend::describe(cat, sp, r.owner).unwrap_or_default();
             Error::new(
                 code::DEPENDENT_OBJECTS_STILL_EXIST,
                 format!(
                     "cannot drop {} because {other} requires it",
-                    depend::describe(&cat, &sp, r.obj).unwrap_or_default()
+                    depend::describe(cat, sp, r.obj).unwrap_or_default()
                 ),
             )
             .hint(format!("You can drop {other} instead."))
             .routine_at(r.at.0, r.at.1)
         };
-        let targets = {
-            // Only the dependencies of what may depend on the objects the walk reaches are
-            // derived (`depend::scoped_dependents`), when it can tell; otherwise the whole
-            // catalog's.
-            let scoped = depend::scoped_dependents(self.ctx, &cat, roots, keep_extensions).map(Ok);
-            let full = || {
-                let deps = depend::depends(self.ctx, &cat);
-                depend::find_dependents(&cat, &deps, roots, keep_extensions)
+        let (cat, sp, targets) = loop {
+            // (A copy nothing changes: its lookups may hash.)
+            let cat = {
+                let mut c = self.cat.clone();
+                c.freeze();
+                Arc::new(c)
             };
-            #[cfg(debug_assertions)]
-            if let Some(Ok(t)) = &scoped {
-                let key = |t: &[depend::Target]| -> Vec<(depend::Addr, u16, Option<depend::Addr>)> {
-                    t.iter().map(|x| (x.obj, x.flags, x.dependee)).collect()
+            let sp = self.search_path().to_vec();
+            let targets = {
+                // Only the dependencies of what may depend on the objects the walk reaches are
+                // derived (`depend::scoped_dependents`), when it can tell; otherwise the whole
+                // catalog's.
+                let scoped = depend::scoped_dependents(self.ctx, &cat, roots, keep_extensions).map(Ok);
+                let full = || {
+                    let deps = depend::depends(self.ctx, &cat);
+                    depend::find_dependents(&cat, &deps, roots, keep_extensions)
                 };
-                let f = full().ok().unwrap_or_default();
-                debug_assert_eq!(key(t), key(&f), "a scoped DROP's dependents");
+                #[cfg(debug_assertions)]
+                if let Some(Ok(t)) = &scoped {
+                    let key = |t: &[depend::Target]| -> Vec<(depend::Addr, u16, Option<depend::Addr>)> {
+                        t.iter().map(|x| (x.obj, x.flags, x.dependee)).collect()
+                    };
+                    let f = full().ok().unwrap_or_default();
+                    debug_assert_eq!(key(t), key(&f), "a scoped DROP's dependents");
+                }
+                match scoped {
+                    Some(t) => t,
+                    None => full(),
+                }
+                .map_err(|r| required(&cat, &sp, r))?
+            };
+            // AcquireDeletionLock of each relation the walk found (the roots are locked already), in the
+            // order it came upon them, before what deleting the others locks; then the walk again if
+            // others committed DDL while one was waited for.
+            let mut rels: Vec<&depend::Target> =
+                targets.iter().filter(|t| t.obj.0 == depend::REL && !(t.obj.2 == 0 && roots.contains(&t.obj))).collect();
+            rels.sort_by_key(|t| t.met);
+            for t in rels {
+                self.note_lock_ok(t.obj.1, super::table::lockmode::ACCESS_EXCLUSIVE)?;
             }
-            match scoped {
-                Some(t) => t,
-                None => full(),
-            }
-            .map_err(required)?
-        };
-        // AcquireDeletionLock of each relation the walk found (the roots are locked already), in the
-        // order it came upon them, before what deleting the others locks; then the walk again if
-        // others committed DDL while one was waited for.
-        let mut rels: Vec<&depend::Target> =
-            targets.iter().filter(|t| t.obj.0 == depend::REL && !(t.obj.2 == 0 && roots.contains(&t.obj))).collect();
-        rels.sort_by_key(|t| t.met);
-        for t in rels {
-            self.note_lock_ok(t.obj.1, super::table::lockmode::ACCESS_EXCLUSIVE)?;
-        }
-        for t in &targets {
-            let root = t.obj.0 == depend::REL && t.obj.2 == 0 && roots.contains(&t.obj);
-            for (rel, mode) in deletion_locks(&cat, t.obj) {
-                if !(root && rel == t.obj.1) {
-                    self.note_lock_ok(rel, mode)?;
+            for t in &targets {
+                let root = t.obj.0 == depend::REL && t.obj.2 == 0 && roots.contains(&t.obj);
+                for (rel, mode) in deletion_locks(&cat, t.obj) {
+                    if !(root && rel == t.obj.1) {
+                        self.note_lock_ok(rel, mode)?;
+                    }
                 }
             }
-        }
-        if self.moved_on() {
+            if !self.moved_on() {
+                break (cat, sp, targets);
+            }
+            // (What the server deletes by itself goes on: a session that ends has no one to tell.)
+            if !internal {
+                self.ctx.check()?;
+            }
             self.refresh_catalog()?;
-            return self.drop_objects_as(roots, cascade, how);
-        }
+        };
         let more = |n: usize| match n {
             0 => String::new(),
             1 => "\nand 1 other object (see server log for list)".to_string(),
             n => format!("\nand {n} other objects (see server log for list)"),
         };
         match depend::report(&cat, &sp, &targets, cascade) {
-            Report::Required(r) => return Err(required(r)),
+            Report::Required(r) => return Err(required(&cat, &sp, r)),
             Report::Restricted(lines, n) => {
                 let what = match roots {
                     [one] => format!(
