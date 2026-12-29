@@ -26,6 +26,7 @@ impl IntoResponse for ControlError {
             ControlError::Conflict(_) | ControlError::Asleep(_) => StatusCode::CONFLICT,
             ControlError::Forbidden(_) => StatusCode::FORBIDDEN,
             ControlError::Elsewhere(_) | ControlError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
+            ControlError::Internal(e) if code_sql::unavailable(e) => StatusCode::SERVICE_UNAVAILABLE,
             ControlError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let mut body = json!({ "error": self.to_string() });

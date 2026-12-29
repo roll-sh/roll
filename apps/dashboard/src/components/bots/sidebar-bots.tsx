@@ -3,7 +3,10 @@ import { useLocation } from "@tanstack/react-router";
 import { Suspense, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { onDemand } from "@/components/on-demand";
 import { botAppHref, openTeammate, panelViewOf, useTeammatePanel, type PanelView } from "@/lib/bots-panel";
-import { BOTS, useRoster } from "@/lib/bots-roster";
+import { rowWants as wants, useRoster, useWhoseBot } from "@/lib/bots-roster";
+import { dropOn } from "@/lib/desk-switch";
+import { NEW, scopeOfName, useDesk } from "@/lib/desks";
+import { useOrgs, type Whose } from "@/lib/org-scope";
 import { putTeamChat, putTeamSession, rosterLine, useTeam, type TeamRow } from "@/lib/bots-team";
 import { planOf, planProgress, subjectLine } from "@/lib/bot-state";
 import { useViewer } from "@/lib/viewer";
@@ -11,6 +14,7 @@ import { useOperatorToken } from "@/lib/code-token";
 import { Link } from "@/components/link";
 import { arrange } from "@/lib/arrange";
 import { useReorder } from "../workspace/reorder";
+import { OwnerMark } from "../workspace/owner-mark";
 import { Grip, SectionHead, useFolded } from "../workspace/side-section";
 import { SideCard, useSideCard } from "../workspace/side-card";
 import { openNewBot } from "./new-bot-open";
@@ -32,9 +36,6 @@ export function RosterHead({ row, size = HEAD }: { row: TeamRow; size?: number }
   );
 }
 
-/** What a bot has for the viewer: its question, and its replies they haven't read. The one number a row shows. */
-const wants = (r: TeamRow) => (r.chat?.unread ?? 0) + (r.kind === "asks" ? 1 : 0);
-
 /** Bots this tab has shown in the roster: one that wasn't, arriving later (just made), slides in. */
 const shownBots = new Set<string>();
 let rosterSeeded = false;
@@ -55,8 +56,14 @@ export function SidebarBots() {
   const panel = useTeammatePanel();
   const pathname = useLocation({ select: (l) => l.pathname });
   const [open, toggle] = useFolded("bots");
-  const { bots, placed } = useRoster();
-  const reorder = useReorder((ids) => arrange(BOTS, ids));
+  const { list, bots, placed } = useRoster();
+  const desk = useDesk();
+  const { orgs } = useOrgs();
+  const whoseOf = useWhoseBot();
+  const reorder = useReorder((ids) => arrange(list, ids), (id, to) => {
+    const b = bots.find((r) => r.bot.id === id)?.bot;
+    if (b) dropOn(to, "bots", id, scopeOfName(b.owner, orgs), b.display_name);
+  });
   // Grown in (its height, then there) the first time the team is read; on later pages it's simply there.
   const ready = team.status === "ready";
   useEffect(() => {
@@ -80,7 +87,8 @@ export function SidebarBots() {
             <Plus className="size-3.5" />
           </button>
         </SectionHead>
-        {ready && open && !bots.length && (
+        {ready && open && !bots.length && (desk.id === NEW || team.bots.length > 0) && <p className="px-2 py-1 text-[12px] text-subtle">{desk.id === NEW ? "None picked yet" : "None in this space"}</p>}
+        {ready && open && !team.bots.length && desk.id !== NEW && (
           <button type="button" onClick={() => openNewBot()} className="block w-full rounded-lg border border-dashed border-line-2 px-2.5 py-2.5 text-left text-[12.5px] font-medium text-fg/90 transition-colors hover:border-line-3 hover:text-fg">
             Make your first bot
             <span className="mt-0.5 block text-[11px] font-normal text-subtle">Tell it what you need. It does the work.</span>
@@ -92,9 +100,10 @@ export function SidebarBots() {
               <Grip className="inset-y-0 group-hover/row:opacity-100" />
               <BotItem
                 row={r}
+                whose={whoseOf(r.bot.owner)}
                 current={isOpen(current, r)}
-                onTop={bots[0] === r ? undefined : () => arrange(BOTS, [r.bot.id, ...bots.filter((x) => x !== r).map((x) => x.bot.id)])}
-                onReset={placed ? () => arrange(BOTS, null) : undefined}
+                onTop={bots[0] === r ? undefined : () => arrange(list, [r.bot.id, ...bots.filter((x) => x !== r).map((x) => x.bot.id)])}
+                onReset={placed ? () => arrange(list, null) : undefined}
               />
             </li>
           ))}
@@ -158,15 +167,18 @@ function PanelLink({ view, href, current, className, children, label, onClick, t
   );
 }
 
-/** A bot's row: its living face and its name, and at the end a number for the viewer or "working". */
-function BotItem({ row: r, current, onTop, onReset }: { row: TeamRow; current: boolean; onTop?: () => void; onReset?: () => void }) {
+/**
+ * A bot's row: its living face and its name, and at the end a number for the viewer or "working".
+ * One that isn't the desk's own says whose it is, the way a project does (`ProjectItem`).
+ */
+function BotItem({ row: r, whose, current, onTop, onReset }: { row: TeamRow; whose: Whose | null; current: boolean; onTop?: () => void; onReset?: () => void }) {
   const b = r.bot;
   const ref = useRef<HTMLAnchorElement>(null);
   const card = useSideCard(ref);
   const view: PanelView = { kind: "bot", owner: b.owner, handle: b.handle };
   const line = rosterLine(r);
   const unread = r.chat?.unread ?? 0;
-  const label = `${b.display_name}${unread ? `, ${unread} unread` : ""}${line ? `: ${line.text}` : ""}`;
+  const label = `${b.display_name}${whose ? `, ${whose.label}` : ""}${unread ? `, ${unread} unread` : ""}${line ? `: ${line.text}` : ""}`;
   const color = useBotColor(b.owner, b.handle, b.avatar);
   const [menu, setMenu] = useState<{ x: number; y: number } | "button" | null>(null);
   const more = useRef<HTMLButtonElement>(null);
@@ -188,8 +200,18 @@ function BotItem({ row: r, current, onTop, onReset }: { row: TeamRow; current: b
         }}
         {...card.trigger}
       >
-        <RosterHead row={r} />
-        <span className={`min-w-0 flex-1 truncate text-[13px] ${n ? "font-semibold text-fg" : r.kind === "off" ? "text-subtle" : "font-medium"}`}>{b.display_name}</span>
+        <span className="relative shrink-0">
+          <RosterHead row={r} />
+          {whose && (
+            <span className={`absolute -right-1.5 -bottom-1 bg-bg ring-2 ring-bg ${whose.kind === "org" ? "rounded-[24%]" : "rounded-full"}`}>
+              <OwnerMark whose={whose} size={13} />
+            </span>
+          )}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className={`block truncate text-[13px] leading-4 ${n ? "font-semibold text-fg" : r.kind === "off" ? "text-subtle" : "font-medium"}`}>{b.display_name}</span>
+          {whose && <span className="block truncate text-[10.5px] leading-[13px] text-subtle/80">{whose.label}</span>}
+        </span>
         {/* The "…" takes its place under the pointer. */}
         <span aria-hidden className={`shrink-0 transition-opacity duration-150 group-focus-within/row:opacity-0 group-hover/row:opacity-0 ${menu ? "opacity-0" : ""}`}>
           {n > 0 ? (
@@ -226,6 +248,8 @@ function BotItem({ row: r, current, onTop, onReset }: { row: TeamRow; current: b
 /** What a bot's on, floating beside its row (`pop`): what it's doing and where, the plan around the item it's on, and Stop while it works. */
 function BotHover({ row: r }: { row: TeamRow }) {
   const b = r.bot;
+  // Here always: the card says what the row leaves out.
+  const whose = useWhoseBot(true)(b.owner);
   const s = r.session;
   const plan = s ? planOf(s) : [];
   const p = planProgress(plan);
@@ -248,7 +272,15 @@ function BotHover({ row: r }: { row: TeamRow }) {
       <div className="flex items-center gap-2.5">
         <RosterHead row={r} size={32} />
         <div className="min-w-0 flex-1">
-          <p className="truncate font-medium">{b.display_name}</p>
+          <p className="flex items-center gap-2">
+            <span className="truncate font-medium">{b.display_name}</span>
+            {whose && (
+              <span className="flex min-w-0 shrink-0 items-center gap-1 text-[11.5px] text-subtle">
+                <OwnerMark whose={whose} size={12} />
+                {whose.label}
+              </span>
+            )}
+          </p>
           <p className={`truncate text-[12px] ${r.kind === "asks" ? "text-accent" : "text-muted"}`}>
             {r.line ?? (rosterLine(r)?.text || "Free")}
             {r.arg && <span className={r.code ? "font-mono text-[11px] text-subtle" : "text-subtle"}> {r.arg}</span>}

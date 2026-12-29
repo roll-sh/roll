@@ -161,7 +161,8 @@ impl ClusterSpec {
 
 #[async_trait]
 pub trait Catalog: Send + Sync + 'static {
-    async fn lookup(&self, cluster: &str) -> Option<ClusterSpec>;
+    /// `None`: there is no such cluster. An error: that can't be told just now.
+    async fn lookup(&self, cluster: &str) -> anyhow::Result<Option<ClusterSpec>>;
 }
 
 /// A fixed set of clusters (local development, tests, single-tenant deployments).
@@ -184,8 +185,8 @@ impl StaticCatalog {
 
 #[async_trait]
 impl Catalog for StaticCatalog {
-    async fn lookup(&self, cluster: &str) -> Option<ClusterSpec> {
-        self.0.read().get(cluster).cloned()
+    async fn lookup(&self, cluster: &str) -> anyhow::Result<Option<ClusterSpec>> {
+        Ok(self.0.read().get(cluster).cloned())
     }
 }
 

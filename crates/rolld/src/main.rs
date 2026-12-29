@@ -700,6 +700,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     if let Some(p) = &postgres {
         p.join(&cluster)?;
     }
+    if args.code.cluster.system_database.as_deref().is_some_and(|u| !u.is_empty()) {
+        logs::watch_system_database(cluster.node_id().to_string());
+    }
     // roll sqlite and roll mysql: one log between them, on the node's cluster.
     let mut databases = databases::Databases::start(&args, &home, &storage, &cluster, on).await?;
     if let Some(d) = &databases {

@@ -6856,7 +6856,7 @@ async fn a_worker_starts_and_sleeps_with_its_previews_web_services() {
     // Its host names its container only: no request is routed by it.
     let host = e.engine.store.service_host(&id, "jobs").unwrap().unwrap();
     let jobs = roll_previews::runtime::container_name(&host);
-    assert_eq!((rt.service_for_host(&format!("{host}.preview.test")), rt.service_for_host("web-pr107-shop.preview.test")), (None, Some((id.clone(), "web".to_string()))));
+    assert_eq!((rt.service_for_host(&format!("{host}.preview.test")).unwrap(), rt.service_for_host("web-pr107-shop.preview.test").unwrap()), (None, Some((id.clone(), "web".to_string()))));
 
     let state = |name: &str| e.engine.store.services(&id).unwrap().into_iter().find(|s| s.name == name).unwrap().state;
     let said = |words: &str| e.engine.store.activity(&id).unwrap().iter().filter(|a| a.message.contains(words)).count();

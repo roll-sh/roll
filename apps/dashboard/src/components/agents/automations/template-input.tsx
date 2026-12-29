@@ -191,7 +191,7 @@ export function TemplateInput({
       ref={listEl}
       role="listbox"
       aria-label="Variables"
-      className="absolute inset-x-0 top-full z-[140] mt-1 max-h-64 overflow-y-auto rounded-[10px] border border-outline bg-panel-2 p-1 shadow-pop inset-shadow-highlight"
+      className="absolute inset-x-0 top-full z-[140] mt-1 max-h-64 overflow-y-auto rounded-[10px] bg-popover p-1 shadow-pop inset-shadow-highlight"
       onMouseDown={(e) => e.preventDefault()}
     >
         {options.map((v, i) => {

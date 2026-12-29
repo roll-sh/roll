@@ -16,6 +16,7 @@ use mq_core::auth::{Access, User};
 use mq_core::broker::{ConnectionInfo, Event, PRODUCT, RABBITMQ_VERSION};
 use mq_core::queue::stream::{Chunk, ChunkSink, ChunkSubscription, Entry, NativeBody, NativePublish, NativeView, encode_native};
 use mq_core::queue::{ChannelId, ConfirmTicket, ConnId, QueueRef, StreamOffset};
+use mq_core::transport::send;
 use mq_core::value::FieldTable;
 use mq_core::vhost::VHost;
 use parking_lot::Mutex;
@@ -201,7 +202,7 @@ fn negotiate(client: u32, server: u32) -> u32 {
 
 async fn write_frame(wr: &mut ConnWrite, b: &mut BytesMut, at: usize) -> std::io::Result<()> {
     finish(b, at);
-    wr.write_all(b).await?;
+    send(wr, b).await?;
     b.clear();
     Ok(())
 }
@@ -1456,7 +1457,7 @@ async fn writer_loop(mut wr: ConnWrite, mut rx: mpsc::UnboundedReceiver<Out>, sh
                 Err(_) => {
                     let at = begin(&mut buf, HEARTBEAT, 1);
                     finish(&mut buf, at);
-                    if wr.write_all(&buf).await.is_err() {
+                    if send(&mut wr, &buf).await.is_err() {
                         return;
                     }
                     buf.clear();
@@ -1477,7 +1478,7 @@ async fn writer_loop(mut wr: ConnWrite, mut rx: mpsc::UnboundedReceiver<Out>, sh
             frames += 1;
         }
         if !buf.is_empty() {
-            if let Err(e) = wr.write_all(&buf).await {
+            if let Err(e) = send(&mut wr, &buf).await {
                 debug!(error = %e, "stream write failed");
                 break;
             }

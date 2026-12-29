@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { DeskOf } from "@/lib/desks";
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 /** An icon in the width of a bot's face, so every name in the sidebar starts on one line. */
 export const Slot = ({ children }: { children: ReactNode }) => <span className="grid w-[26px] shrink-0 place-items-center">{children}</span>;
@@ -35,18 +36,20 @@ export function SideScroll({ keep, children }: { keep: string; children: ReactNo
 
 /**
  * What the sidebar showed last, whichever page's it was. Each page draws a sidebar of its own, so one
- * that opens something starts from what stood there before it and slides from that.
+ * that opens something starts from what stood there before it and slides from that. On another desk nothing
+ * stood before: what's opened there is simply there.
  */
-let last: ReactNode;
+let last: { desk: string | null; inside: ReactNode } | undefined;
 
 /** Whether what's inside stands there, and what it is: it stays while it slides away. */
-function useSlide(inside: ReactNode) {
-  const [was] = useState(last);
+function useSlide(inside: ReactNode, keeps: boolean) {
+  const desk = useContext(DeskOf);
+  const [was] = useState(() => (keeps ? (last?.desk === desk ? last.inside : undefined) : null));
   const [drawn, setDrawn] = useState(was === undefined || !!was === !!inside);
   const held = useRef(was ?? null);
   if (inside) held.current = inside;
   useEffect(() => {
-    last = inside;
+    if (keeps) last = { desk, inside };
   });
   useEffect(() => {
     if (drawn) return;
@@ -60,8 +63,8 @@ function useSlide(inside: ReactNode) {
 const PANE = "absolute inset-0 flex flex-col px-2.5 transition-[translate,opacity] duration-200 ease-drawer motion-reduce:transition-none";
 
 /** The sidebar's middle: everywhere there is to go, and in its place, once something is opened, that thing's own (side-places.tsx). */
-export function Slide({ inside, children }: { inside: ReactNode; children: ReactNode }) {
-  const { on, held } = useSlide(inside);
+export function Slide({ inside, keeps = true, children }: { inside: ReactNode; /** It's the one that's looked at: a neighbouring desk's isn't what the next page starts from. */ keeps?: boolean; children: ReactNode }) {
+  const { on, held } = useSlide(inside, keeps);
   return (
     <div className="relative -mx-2.5 min-h-0 flex-1 overflow-hidden" data-inside={on || undefined}>
       <div inert={on} className={`${PANE} ${on ? "-translate-x-full opacity-0" : ""}`}>

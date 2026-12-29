@@ -1,4 +1,3 @@
-import { useLocation } from "@tanstack/react-router";
 import { Hand } from "lucide-react";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type { Approval } from "@/lib/access-api";
@@ -9,6 +8,7 @@ import type { WorkspaceProject } from "@/lib/workspace-api";
 import { useDismiss } from "../menu-keys";
 import { Link } from "../link";
 import { onDemand } from "../on-demand";
+import { usePagePath } from "../shell-context";
 import { useWaiting } from "./use-waiting";
 
 export { askAnswered } from "./use-waiting";
@@ -61,8 +61,9 @@ export function WaitingApprovals() {
   const all = useWaiting();
   useNotices(all);
   // The access pages show the same number on their tab, and the list on two of them.
-  const shownThere = useLocation({ select: (l) => /^\/dashboard\/access(\/|$)/.test(l.pathname) });
-  const here = useLocation({ select: (l) => /^\/dashboard\/projects\/([^/]+)/.exec(l.pathname)?.[1] });
+  const path = usePagePath();
+  const shownThere = /^\/dashboard\/access(\/|$)/.test(path);
+  const here = /^\/dashboard\/projects\/([^/]+)/.exec(path)?.[1];
   const { projects } = useWorkspace();
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
@@ -98,9 +99,7 @@ export function WaitingApprovals() {
         aria-label={said}
         aria-hidden={!open}
         inert={!open}
-        className={`absolute top-full right-0 z-40 mt-1.5 w-[380px] max-w-[calc(100vw-2rem)] origin-top-right rounded-xl border border-pop bg-popover shadow-pop inset-shadow-highlight transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${
-          open ? "scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
-        }`}
+        className={`absolute top-full right-0 z-40 mt-1.5 w-[380px] max-w-[calc(100vw-2rem)] origin-top-right rounded-xl bg-popover shadow-pop inset-shadow-highlight pop-fold`}
       >
         <div className="max-h-[60vh] overflow-y-auto">
           <Suspense>

@@ -1,15 +1,20 @@
 import { ArrowUpToLine, Eraser, ListRestart, MessageCircle, Pause, Play, UserRound } from "lucide-react";
 import { useState } from "react";
 import { Menu, MenuItem, MenuPopup, MenuSeparator } from "@/components/agents/ui/menu";
+import { useOpening } from "@/components/agents/ui/opening";
 import { openTeammate } from "@/lib/bots-panel";
 import { chatChanged, putTeamBot, type TeamRow } from "@/lib/bots-team";
+import { scopeOfName } from "@/lib/desks";
+import { useOrgs } from "@/lib/org-scope";
 import { useViewer } from "@/lib/viewer";
 import { noticeFailed } from "@/lib/notice";
+import { OnDesks } from "../desks/on-desks";
 
-/** A row's menu (a right-click, or its "…"): Open, Profile, Start fresh, its place in the list, Pause or Resume. */
+/** A row's menu (a right-click, or its "…"): Open, Profile, the spaces it's in, Start fresh, its place in the list, Pause or Resume. */
 export function RowMenu({ row: r, at, onTop, onReset, onClose }: { row: TeamRow; at: Element | { x: number; y: number } | null; onTop?: () => void; onReset?: () => void; onClose: () => void }) {
   const b = r.bot;
   const viewer = useViewer();
+  const { orgs } = useOrgs();
   const me = viewer.status === "signed_in" ? viewer.handle : null;
   const [anchor] = useState(at);
   const point = anchor && !(anchor instanceof Element) ? anchor : null;
@@ -21,7 +26,7 @@ export function RowMenu({ row: r, at, onTop, onReset, onClose }: { row: TeamRow;
     return f(viewerBots);
   };
   return (
-    <Menu defaultOpen onOpenChange={(o) => o || onClose()}>
+    <Menu {...useOpening(onClose)}>
       <MenuPopup
         aria-label={`${b.display_name}'s actions`}
         anchor={point ? { getBoundingClientRect: () => DOMRect.fromRect({ x: point.x, y: point.y, width: 0, height: 0 }) } : ((anchor as Element | null) ?? undefined)}
@@ -37,6 +42,7 @@ export function RowMenu({ row: r, at, onTop, onReset, onClose }: { row: TeamRow;
           <UserRound className="size-3.5" />
           Profile
         </MenuItem>
+        <OnDesks kind="bots" id={b.id} scope={scopeOfName(b.owner, orgs)} />
         <MenuItem
           disabled={!r.chat}
           onClick={() =>

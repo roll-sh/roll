@@ -398,15 +398,7 @@ impl Conn {
             let id = self.client.id;
             let kicked = async {
                 match &db {
-                    Some(db) => {
-                        // Register before checking the flag so a kick in between isn't missed.
-                        let n = db.kicked.notified();
-                        if !db.evicting.load(Ordering::SeqCst) {
-                            n.await;
-                        }
-                        // A gradual disconnect: this connection's moment.
-                        sleep_until_ms(db.kick_turn(id)).await;
-                    }
+                    Some(db) => db.leaves(id).await,
                     None => std::future::pending().await,
                 }
             };
@@ -517,6 +509,9 @@ impl Conn {
         }
     }
 }
+
+/// How long a client may still take the rest of its answer once its database leaves.
+const LAST_ANSWER: Duration = Duration::from_secs(2);
 
 /// Attach a connection to `db` unless it already has `maxclients` of them.
 fn admit(db: &Database) -> bool {
@@ -722,12 +717,14 @@ impl Conn {
         hard.saturating_sub(self.rbuf.mem()) + self.rbuf.free() as u64
     }
 
-    /// Write `out` to the socket. While the socket is slow, keep taking pushes (they count
+    /// Write `out` to the socket, and flush it once its last byte is written: that may still be in a buffer on its way (TLS has
+    /// one). While the socket is slow, keep taking pushes (they count
     /// against the output buffer limit, checked again periodically for the soft limit). False:
     /// the connection is gone or must close.
     async fn flush<W: AsyncWrite + Unpin>(&mut self, wr: &mut W, rx: &mut mpsc::UnboundedReceiver<Msg>) -> bool {
         enum Ev {
             Wrote(std::io::Result<usize>),
+            Flushed(std::io::Result<()>),
             Msg(Option<Msg>),
             Tick,
         }
@@ -745,16 +742,29 @@ impl Conn {
                 None => break,
             }
         }
+        let mut flushed = false;
+        if self.out.is_empty() {
+            match futures::FutureExt::now_or_never(wr.flush()) {
+                Some(Ok(())) => flushed = true,
+                Some(Err(_)) => return false,
+                None => {}
+            }
+        }
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_millis(100), Duration::from_millis(100));
-        while !self.out.is_empty() {
+        let mut leaves = None;
+        while !flushed {
+            let write = async {
+                if self.out.is_empty() { Ev::Flushed(wr.flush().await) } else { Ev::Wrote(wr.write(&self.out).await) }
+            };
             let ev = tokio::select! {
                 biased;
-                r = wr.write(&self.out) => Ev::Wrote(r),
+                ev = write => ev,
                 m = rx.recv() => Ev::Msg(m),
                 _ = tick.tick() => Ev::Tick,
             };
             match ev {
-                Ev::Wrote(Ok(0) | Err(_)) => return false,
+                Ev::Wrote(Ok(0) | Err(_)) | Ev::Flushed(Err(_)) => return false,
+                Ev::Flushed(Ok(())) => flushed = true,
                 Ev::Wrote(Ok(n)) => {
                     self.out.advance(n);
                     self.rbuf.sent(n);
@@ -767,7 +777,17 @@ impl Conn {
                     }
                 }
                 Ev::Msg(None) => {}
-                Ev::Tick => self.check_obuf(),
+                Ev::Tick => {
+                    self.check_obuf();
+                    // Its database is leaving: the rest is for a client that still takes it, but not for long.
+                    if let Some(db) = self.db()
+                        && db.evicting.load(Ordering::SeqCst)
+                        && redis_engine::util::now_ms() >= db.kick_turn(self.client.id)
+                        && leaves.get_or_insert_with(tokio::time::Instant::now).elapsed() > LAST_ANSWER
+                    {
+                        return false;
+                    }
+                }
             }
             if self.obuf_closed {
                 return false;
@@ -1235,13 +1255,39 @@ impl Conn {
     {
         let Some(db) = self.db().cloned() else { return };
         self.stats.replica.store(true, Ordering::Relaxed);
-        if wr.write_all(&start.preamble).await.is_err() {
+        // Whatever ends it, also while the replica takes nothing: it is killed, all replicas are, or the database leaves. (It
+        // connects again and goes on from where it is.)
+        let reset = db.replicas_reset.notified();
+        let killed = async {
+            while let Some(msg) = rx.recv().await {
+                if matches!(msg, Msg::Kill) {
+                    return;
+                }
+            }
+            std::future::pending().await
+        };
+        let ends = async {
+            tokio::select! {
+                _ = reset => {}
+                _ = killed => {}
+                _ = db.leaves(self.client.id) => {}
+            }
+        };
+        tokio::pin!(ends);
+        let written = tokio::select! {
+            r = wr.write_all(&start.preamble) => r.is_ok(),
+            _ = &mut ends => false,
+        };
+        if !written {
             return;
         }
         db.io.repl_out.fetch_add(start.preamble.len() as u64, Ordering::Relaxed);
         // `redis-cli --rdb` and other snapshot-only clients: closed after the transfer.
         if start.rdb_only {
-            let _ = wr.flush().await;
+            tokio::select! {
+                _ = wr.flush() => {}
+                _ = &mut ends => {}
+            }
             return;
         }
         let backlog = start.backlog;
@@ -1253,26 +1299,34 @@ impl Conn {
         let limits = Limits { authenticated: true, ..Limits::default() };
         loop {
             let woken = backlog.wake.notified();
-            let reset = db.replicas_reset.notified();
             let Some(chunks) = backlog.read_from(offset) else { break };
             if !chunks.is_empty() {
-                let mut ok = true;
-                for c in chunks {
-                    if wr.write_all(&c).await.is_err() {
-                        ok = false;
-                        break;
+                let all = async {
+                    for c in chunks {
+                        wr.write_all(&c).await?;
+                        offset += c.len() as u64;
+                        db.io.repl_out.fetch_add(c.len() as u64, Ordering::Relaxed);
                     }
-                    offset += c.len() as u64;
-                    db.io.repl_out.fetch_add(c.len() as u64, Ordering::Relaxed);
-                }
-                if !ok {
-                    break;
+                    std::io::Result::Ok(())
+                };
+                tokio::select! {
+                    r = all => if r.is_err() {
+                        break;
+                    },
+                    _ = &mut ends => break,
                 }
                 continue;
             }
+            // It has all there is so far: that is flushed, too.
+            let fails = async {
+                if wr.flush().await.is_ok() {
+                    std::future::pending::<()>().await;
+                }
+            };
             tokio::select! {
+                _ = fails => break,
                 _ = woken => {}
-                _ = reset => break,
+                _ = &mut ends => break,
                 r = rd.read_buf(inbuf) => match r {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
@@ -1283,9 +1337,6 @@ impl Conn {
                             }
                         }
                     }
-                },
-                Some(msg) = rx.recv() => if matches!(msg, Msg::Kill) {
-                    break;
                 },
             }
             if self.stats.killed.load(Ordering::Relaxed) {

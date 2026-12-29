@@ -506,8 +506,15 @@ impl Store {
 
     /// Become `stream`'s owner: bump its generation, which fences every write of the previous
     /// owner from now on. Returns this tenure's generation.
+    ///
+    /// Whatever that owner writes at the same moment is there when this returns, or never will be:
+    /// this reads what [`Store::fenced`] writes there, and that reads what this writes, so only one
+    /// of them can commit as it is.
     pub fn claim(&self, stream: &str, node: &str) -> anyhow::Result<i64> {
         let g: i64 = self.write(|c| {
+            for newest in ["MAX(seq) FROM wal", "MAX(created_at) FROM topics", "MAX(updated_at) FROM txns"] {
+                c.query_row(&format!("SELECT {newest} WHERE stream_id = ?1"), [stream], |r| r.get::<_, Option<i64>>(0))?;
+            }
             c.query_row(
                 "INSERT INTO stream_owners (stream_id, generation, node, claimed_at) VALUES (?1, 1, ?2, ?3)
                  ON CONFLICT (stream_id) DO UPDATE SET generation = stream_owners.generation + 1, node = excluded.node,
@@ -755,9 +762,15 @@ impl Store {
         })
     }
 
-    pub fn insert_chunk(&self, stream: &str, topic: &Uuid, partition: i32, ch: &Chunk, now: i64) -> anyhow::Result<()> {
+    /// `false`: there is no such topic any more, and nothing is stored.
+    pub fn insert_chunk(&self, stream: &str, topic: &Uuid, partition: i32, ch: &Chunk, now: i64) -> anyhow::Result<bool> {
         let id = topic.to_string();
-        self.fenced(stream, |c| c.execute(UPSERT_CHUNK, params![id, partition, ch.first, ch.last, ch.max_timestamp, ch.bytes as i64, ch.key, now]).map(drop))
+        self.fenced(stream, |c| {
+            if c.query_row("SELECT 1 FROM topics WHERE id = ?1", [&id], |_| Ok(())).optional()?.is_none() {
+                return Ok(false);
+            }
+            c.execute(UPSERT_CHUNK, params![id, partition, ch.first, ch.last, ch.max_timestamp, ch.bytes as i64, ch.key, now]).map(|_| true)
+        })
     }
 
     /// Replace the chunks starting at `firsts` with `added`, atomically (compaction). Returns
@@ -842,6 +855,10 @@ impl Store {
     pub fn insert_aborted(&self, stream: &str, topic: &Uuid, partition: i32, a: &AbortedTxn) -> anyhow::Result<()> {
         let id = topic.to_string();
         self.fenced(stream, |c| {
+            let there = "SELECT 1 FROM aborted_txns WHERE topic_id = ?1 AND partition = ?2 AND last = ?3 AND producer_id = ?4";
+            if c.query_row(there, params![id, partition, a.last_offset, a.producer_id], |_| Ok(())).optional()?.is_some() {
+                return Ok(());
+            }
             c.execute("INSERT INTO aborted_txns (topic_id, partition, producer_id, first, last) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, partition, a.producer_id, a.first_offset, a.last_offset])
                 .map(drop)
         })
@@ -1020,14 +1037,25 @@ impl Store {
 
     // ── write-ahead log ──
 
-    /// Record a write-ahead log object: from here on the records in it are acknowledged.
+    /// Record a write-ahead log object: from here on the records in it are acknowledged. Again if
+    /// it's not known whether that worked: its key is its owner's alone. Another owner's in its place
+    /// ends the tenure, as a fenced write does.
     pub fn insert_wal(&self, stream: &str, w: &WalRow) -> anyhow::Result<()> {
         let ends: WalEnds = w.ends.iter().map(|(t, p, f, e)| (t.to_string(), *p, *f, *e)).collect();
         let ends = json(&ends);
-        self.fenced(stream, |c| {
-            c.execute("INSERT INTO wal (stream_id, seq, key, ends, bytes, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![stream, w.seq, w.key, ends, w.bytes, w.created_at])
-                .map(drop)
-        })
+        let key: String = self.fenced(stream, |c| {
+            c.execute(
+                "INSERT INTO wal (stream_id, seq, key, ends, bytes, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (stream_id, seq) DO NOTHING",
+                params![stream, w.seq, w.key, ends, w.bytes, w.created_at],
+            )?;
+            c.query_row("SELECT key FROM wal WHERE stream_id = ?1 AND seq = ?2", params![stream, w.seq], |r| r.get(0))
+        })?;
+        if key != w.key {
+            self.end_tenure(stream);
+            return Err(Fenced(stream.to_string()).into());
+        }
+        Ok(())
     }
 
     /// A stream's write-ahead log, oldest first.
@@ -1035,13 +1063,38 @@ impl Store {
         self.read(|c| c.query("SELECT seq, key, ends, bytes, created_at FROM wal WHERE stream_id = ?1 ORDER BY seq", [stream], wal_row))
     }
 
-    pub fn delete_wal(&self, stream: &str, seqs: &[i64]) -> anyhow::Result<()> {
-        self.fenced(stream, |c| {
-            for s in seqs {
-                c.execute("DELETE FROM wal WHERE stream_id = ?1 AND seq = ?2", params![stream, s])?;
-            }
-            Ok(())
-        })
+    /// Up to `limit` of its rows after `seq`, oldest first.
+    pub fn wal_after(&self, stream: &str, seq: i64, limit: usize) -> anyhow::Result<Vec<WalRow>> {
+        self.read(|c| c.query("SELECT seq, key, ends, bytes, created_at FROM wal WHERE stream_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3", params![stream, seq, limit as i64], wal_row))
+    }
+
+    /// When the newest object was recorded.
+    pub fn newest_wal(&self, stream: &str) -> anyhow::Result<Option<i64>> {
+        self.read(|c| c.query_row("SELECT created_at FROM wal WHERE stream_id = ?1 ORDER BY seq DESC LIMIT 1", [stream], |r| r.get(0)).optional())
+    }
+
+    /// Up to where each partition of a stream needs no write-ahead log: its chunks go there, or it
+    /// starts there.
+    pub fn stored_ends(&self, stream: &str) -> anyhow::Result<HashMap<(Uuid, i32), i64>> {
+        let rows: Vec<(Uuid, i32, i64)> = self.read(|c| {
+            c.query(
+                "SELECT c.topic_id, c.partition, MAX(c.last) + 1 FROM chunks c JOIN topics t ON t.id = c.topic_id WHERE t.stream_id = ?1 GROUP BY c.topic_id, c.partition
+                 UNION ALL SELECT p.topic_id, p.partition, p.log_start FROM partitions p JOIN topics t ON t.id = p.topic_id WHERE t.stream_id = ?1",
+                [stream],
+                |r| Ok((uuid_col(r, 0)?, r.get(1)?, r.get(2)?)),
+            )
+        })?;
+        let mut ends = HashMap::new();
+        for (topic, partition, end) in rows {
+            let e = ends.entry((topic, partition)).or_insert(end);
+            *e = end.max(*e);
+        }
+        Ok(ends)
+    }
+
+    /// Delete its rows up to `seq`.
+    pub fn delete_wal(&self, stream: &str, seq: i64) -> anyhow::Result<()> {
+        self.fenced(stream, |c| c.execute("DELETE FROM wal WHERE stream_id = ?1 AND seq <= ?2", params![stream, seq]).map(drop))
     }
 
     // ── usage ──
@@ -1214,8 +1267,10 @@ mod tests {
         stream(&a, "st_a");
         let id = Uuid::from_u128(1);
         let ch = |first| Chunk { first, last: first, max_timestamp: 0, bytes: 1, key: format!("k{first}") };
+        let topic = |s: &Store| s.insert_topic(&TopicRow { id, stream_id: "st_a".into(), name: "t".into(), partitions: 1, configs: BTreeMap::new(), created_at: 1 });
         assert!(is_fenced(&a.insert_chunk("st_a", &id, 0, &ch(0), 0).unwrap_err()), "nothing is written before a claim");
         let ga = a.claim("st_a", "a").unwrap();
+        topic(&a).unwrap();
         a.insert_chunk("st_a", &id, 0, &ch(0), 0).unwrap();
         let gb = b.claim("st_a", "b").unwrap();
         assert!(gb > ga);
@@ -1223,5 +1278,21 @@ mod tests {
         assert!(a.tenure("st_a").is_none(), "a fenced write ends the tenure");
         b.insert_chunk("st_a", &id, 0, &ch(1), 0).unwrap();
         assert_eq!(b.chunks(&id, 0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_write_ahead_log_row_is_recorded_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::on(Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("stream.db")), "streams").unwrap(), true).unwrap();
+        stream(&s, "st_a");
+        s.claim("st_a", "a").unwrap();
+        let row = |seq, key: &str| WalRow { seq, key: key.into(), ends: vec![(Uuid::from_u128(1), 0, 0, 3)], bytes: 10, created_at: 5 };
+        s.insert_wal("st_a", &row(1, "a1")).unwrap();
+        s.insert_wal("st_a", &row(1, "a1")).unwrap();
+        s.insert_wal("st_a", &row(2, "a2")).unwrap();
+        assert_eq!(s.wal("st_a").unwrap().iter().map(|r| (r.seq, r.key.as_str())).collect::<Vec<_>>(), [(1, "a1"), (2, "a2")]);
+        assert!(is_fenced(&s.insert_wal("st_a", &row(2, "b2")).unwrap_err()));
+        assert!(s.tenure("st_a").is_none(), "whoever takes the stream next starts from what's there");
+        assert_eq!(s.wal("st_a").unwrap().len(), 2);
     }
 }

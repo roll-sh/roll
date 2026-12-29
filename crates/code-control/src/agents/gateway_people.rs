@@ -132,17 +132,13 @@ pub(super) fn release_signin(code: &Code, owner_id: &str, signin: &str) {
 
 /// A member can use their own key. Sharing with a guest also requires management rights,
 /// including after the claim. Keys from before makers were recorded belong to the admins.
-pub(crate) fn maker_in(code: &Code, owner_id: &str, maker: Option<&str>, guest: bool) -> bool {
-    let Some(maker) = maker else { return !guest };
-    match role_now(code, owner_id, maker) {
-        Ok(Some(GatewayRole::Admin | GatewayRole::Owner)) => true,
-        Ok(Some(GatewayRole::Member)) => !guest,
-        Ok(None) => false,
-        Err(e) => {
-            tracing::warn!(error = %e, "reading a gateway key's maker's orgs");
-            false
-        }
-    }
+pub(crate) fn maker_in(code: &Code, owner_id: &str, maker: Option<&str>, guest: bool) -> Result<bool> {
+    let Some(maker) = maker else { return Ok(!guest) };
+    Ok(match role_now(code, owner_id, maker)? {
+        Some(GatewayRole::Admin | GatewayRole::Owner) => true,
+        Some(GatewayRole::Member) => !guest,
+        None => false,
+    })
 }
 
 /// `person`'s place in the owner now: `None` when they're out of it.

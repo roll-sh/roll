@@ -10,6 +10,7 @@ use mq_core::broker::{Broker, ConnectionInfo, PRODUCT, RABBITMQ_VERSION};
 use mq_core::error::*;
 use mq_core::message::MessageRef;
 use mq_core::queue::{Delivery, QueueHandle, QueueType};
+use mq_core::transport::send;
 use mq_core::value::{FieldTable, FieldValue};
 use mq_core::{AmqpError, VHost};
 use parking_lot::Mutex;
@@ -235,7 +236,7 @@ fn server_properties(broker: &Broker) -> FieldTable {
 async fn write_method<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, channel: u16, m: Method) -> anyhow::Result<()> {
     let mut b = BytesMut::new();
     m.frame(channel, &mut b);
-    w.write_all(&b).await?;
+    send(w, &b).await?;
     Ok(())
 }
 
@@ -299,7 +300,7 @@ pub async fn serve_connection<S: Stream>(
             h(broker, Box::new(stream), header, peer, local, tls).await;
             return Ok(());
         }
-        stream.write_all(PROTOCOL_HEADER).await?;
+        send(&mut stream, PROTOCOL_HEADER).await?;
         bail!("unsupported protocol header {header:?}");
     }
     if broker.draining.load(Ordering::Relaxed) {
@@ -741,7 +742,7 @@ async fn writer_loop<W: tokio::io::AsyncWrite + Unpin>(mut wr: W, mut rx: mpsc::
                     quiet = Duration::ZERO;
                     if heartbeat > 0 {
                         heartbeat_frame(&mut buf);
-                        if !matches!(tokio::time::timeout(SEND_TIMEOUT, wr.write_all(&buf)).await, Ok(Ok(()))) {
+                        if !matches!(tokio::time::timeout(SEND_TIMEOUT, send(&mut wr, &buf)).await, Ok(Ok(()))) {
                             let _ = conn.ctl.send(Ctl::Hangup);
                             return;
                         }
@@ -759,7 +760,7 @@ async fn writer_loop<W: tokio::io::AsyncWrite + Unpin>(mut wr: W, mut rx: mpsc::
             frames += 1;
             match o {
                 Out::Close => {
-                    let _ = tokio::time::timeout(SEND_TIMEOUT, wr.write_all(&buf)).await;
+                    let _ = tokio::time::timeout(SEND_TIMEOUT, send(&mut wr, &buf)).await;
                     break 'outer;
                 }
                 Out::Method(ch, m) => m.frame(ch, &mut buf),
@@ -800,7 +801,7 @@ async fn writer_loop<W: tokio::io::AsyncWrite + Unpin>(mut wr: W, mut rx: mpsc::
         }
         conn.info.send_oct.fetch_add(buf.len() as u64, Ordering::Relaxed);
         conn.info.send_cnt.fetch_add(frames, Ordering::Relaxed);
-        match tokio::time::timeout(SEND_TIMEOUT, wr.write_all(&buf)).await {
+        match tokio::time::timeout(SEND_TIMEOUT, send(&mut wr, &buf)).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => break,
             Err(_) => {

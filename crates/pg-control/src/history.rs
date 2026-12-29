@@ -46,6 +46,11 @@ impl Control {
 
     /// Stream this primary's WAL into object storage for as long as it runs.
     pub(crate) fn start_receiver(self: &Arc<Self>, ep: &Endpoint, port: u16, password: &str) {
+        // It goes on from there, so it starts once that is known (the reconciler asks again).
+        let resume = match self.store.wal_position(&ep.branch_id) {
+            Ok(p) => p.map(|p| (p.timeline, Lsn(p.flush_lsn))),
+            Err(e) => return warn!(branch = %ep.branch_id, error = %e, "where the WAL stream was can't be read; it starts later"),
+        };
         let mut receivers = self.receivers.lock().unwrap();
         if receivers.get(&ep.branch_id).is_some_and(|h| !h.is_finished()) {
             return;
@@ -58,7 +63,7 @@ impl Control {
             password: password.into(),
             spool: self.config.spool_dir(&branch),
             objects: self.objects.clone(),
-            resume: self.store.wal_position(&branch).ok().flatten().map(|p| (p.timeline, Lsn(p.flush_lsn))),
+            resume,
         };
         let this = self.clone();
         let handle = tokio::spawn(async move {

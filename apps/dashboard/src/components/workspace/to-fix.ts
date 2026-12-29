@@ -147,7 +147,7 @@ export function tellSecrets(project: string, n: number, syncs: number, at: numbe
 type Count = typeof import("../resource/secrets/syncs").toDoNow;
 const FINDINGS = "/v1/secrets/findings";
 /** What Health found in every project, asked once for all of them, and again every five minutes while somebody looks. `every: 0` hears it anew when its page opens. */
-export const useFindings = (every = 300_000) => useKnown<ProjectFindings[]>(FINDINGS, { every, person: true, read: () => read(FINDINGS) });
+export const useFindings = (every = 300_000) => useKnown<ProjectFindings[]>(FINDINGS, { every, read: () => read(FINDINGS) });
 
 /**
  * The newer of the two: what its canvas counted, or what Health found since, with the syncs only the canvas knows of.
