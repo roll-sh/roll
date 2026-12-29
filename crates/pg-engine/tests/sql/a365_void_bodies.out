@@ -1,0 +1,234 @@
+> CREATE SCHEMA a365_vb
+-- CREATE SCHEMA
+
+> SET search_path = a365_vb
+-- SET
+
+> SET check_function_bodies = off
+-- SET
+
+> CREATE FUNCTION n1() RETURNS void LANGUAGE sql AS 'SELECT x FROM nosuch'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION n1s() RETURNS SETOF void LANGUAGE sql STABLE AS 'SELECT x FROM nosuch'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION n1i(k int) RETURNS void LANGUAGE sql IMMUTABLE AS 'SELECT x + k FROM nosuch'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION n2() RETURNS void LANGUAGE sql AS 'SELECT 1; SELECT x FROM nosuch'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION n3(k int) RETURNS void LANGUAGE sql AS 'SELECT nosuch(k)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION n5() RETURNS void LANGUAGE sql AS 'INSERT INTO nosuch VALUES (1) RETURNING 1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION nd() RETURNS void LANGUAGE sql AS 'SELECT 1 / 0'
+-- CREATE FUNCTION
+
+> CREATE TABLE t(i int)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1), (2)
+-- INSERT 0 2
+
+> CREATE TABLE e(i int)
+-- CREATE TABLE
+
+> SELECT 1 FROM n1() WHERE false
+ERROR 42P01: relation "nosuch" does not exist
+QUERY: SELECT x FROM nosuch (at 15)
+CONTEXT: SQL function "n1" during inlining
+
+> SELECT 1 FROM n1s() WHERE false
+?column?:int4
+-- SELECT 0
+
+> SELECT 1 FROM t, LATERAL n1i(t.i) WHERE false
+ERROR 42P01: relation "nosuch" does not exist
+QUERY: SELECT x + k FROM nosuch (at 19)
+CONTEXT: SQL function "n1i" during inlining
+
+> SELECT 1 FROM n2() WHERE false
+?column?:int4
+-- SELECT 0
+
+> SELECT 1 FROM n5() WHERE false
+ERROR 42P01: relation "nosuch" does not exist
+QUERY: INSERT INTO nosuch VALUES (1) RETURNING 1 (at 13)
+CONTEXT: SQL function "n5" during inlining
+
+> SELECT 1 FROM e, LATERAL n3(e.i)
+ERROR 42883: function nosuch(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: SELECT nosuch(k) (at 8)
+CONTEXT: SQL function "n3" during inlining
+
+> SELECT 1 FROM t LEFT JOIN n1() ON false
+ERROR 42P01: relation "nosuch" does not exist
+QUERY: SELECT x FROM nosuch (at 15)
+CONTEXT: SQL function "n1" during inlining
+
+> SELECT 1 FROM nd() WHERE false
+?column?:int4
+-- SELECT 0
+
+> SELECT n1() WHERE false
+ERROR 42P01: relation "nosuch" does not exist
+QUERY: SELECT x FROM nosuch (at 15)
+CONTEXT: SQL function "n1" during inlining
+
+> SELECT n3(i) FROM e
+ERROR 42883: function nosuch(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: SELECT nosuch(k) (at 8)
+CONTEXT: SQL function "n3" during inlining
+
+> SELECT CASE WHEN i > 5 THEN n3(i) END FROM t
+ERROR 42883: function nosuch(integer) does not exist
+HINT: No function matches the given name and argument types. You might need to add explicit type casts.
+QUERY: SELECT nosuch(k) (at 8)
+CONTEXT: SQL function "n3" during inlining
+
+> SELECT i, (SELECT n1()) FROM e
+ERROR 42P01: relation "nosuch" does not exist
+QUERY: SELECT x FROM nosuch (at 15)
+CONTEXT: SQL function "n1" during inlining
+
+> EXPLAIN (COSTS OFF) SELECT 1 FROM n1()
+ERROR 42P01: relation "nosuch" does not exist
+QUERY: SELECT x FROM nosuch (at 15)
+CONTEXT: SQL function "n1" during inlining
+
+> EXPLAIN (COSTS OFF) SELECT 1 FROM n1() WHERE false
+ERROR 42P01: relation "nosuch" does not exist
+QUERY: SELECT x FROM nosuch (at 15)
+CONTEXT: SQL function "n1" during inlining
+
+> EXPLAIN (COSTS OFF) SELECT * FROM n1()
+ERROR 42P01: relation "nosuch" does not exist
+QUERY: SELECT x FROM nosuch (at 15)
+CONTEXT: SQL function "n1" during inlining
+
+> EXPLAIN (COSTS OFF) SELECT n1()
+ERROR 42P01: relation "nosuch" does not exist
+QUERY: SELECT x FROM nosuch (at 15)
+CONTEXT: SQL function "n1" during inlining
+
+> EXPLAIN (COSTS OFF) SELECT 1 FROM t, LATERAL n1i(t.i)
+ERROR 42P01: relation "nosuch" does not exist
+QUERY: SELECT x + k FROM nosuch (at 19)
+CONTEXT: SQL function "n1i" during inlining
+
+> PREPARE p AS SELECT 1 FROM n1() WHERE false
+-- PREPARE
+
+> EXECUTE p
+ERROR 42P01: relation "nosuch" does not exist
+QUERY: SELECT x FROM nosuch (at 15)
+CONTEXT: SQL function "n1" during inlining
+
+> INSERT INTO e SELECT 1 FROM n1() WHERE false
+ERROR 42P01: relation "nosuch" does not exist
+QUERY: SELECT x FROM nosuch (at 15)
+CONTEXT: SQL function "n1" during inlining
+
+> CREATE VIEW v AS SELECT * FROM n1()
+ERROR 42P16: column "n1" has pseudo-type void
+
+> SELECT 1 FROM v WHERE false
+ERROR 42P01: relation "v" does not exist (at 15)
+
+> DO $$ BEGIN PERFORM 1 FROM n1() WHERE false; END $$
+ERROR 42P01: relation "nosuch" does not exist
+QUERY: SELECT x FROM nosuch (at 15)
+CONTEXT: SQL function "n1" during inlining
+CONTEXT: SQL statement "SELECT 1 FROM n1() WHERE false"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at PERFORM
+
+> SELECT count(*) FROM e
+count:int8
+0
+-- SELECT 1
+
+> CREATE FUNCTION rc(n int) RETURNS void LANGUAGE sql AS 'SELECT rc(n - 1) WHERE n > 0'
+-- CREATE FUNCTION
+
+> SELECT rc(3)
+rc:void
+NULL
+-- SELECT 1
+
+> SELECT 1 FROM rc(2)
+?column?:int4
+1
+-- SELECT 1
+
+> CREATE FUNCTION px(k int) RETURNS void LANGUAGE sql AS 'SELECT x FROM nosuch'
+-- CREATE FUNCTION
+
+> REVOKE ALL ON FUNCTION px(int) FROM PUBLIC
+-- REVOKE
+
+> DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'a365_vb_r') THEN CREATE ROLE a365_vb_r; END IF; END $$
+-- DO
+
+> GRANT USAGE ON SCHEMA a365_vb TO a365_vb_r
+-- GRANT
+
+> GRANT SELECT ON t, e TO a365_vb_r
+-- GRANT
+
+> SET ROLE a365_vb_r
+-- SET
+
+> SELECT px(1)
+ERROR 42501: permission denied for function px
+
+> SELECT px(i) FROM e
+ERROR 42501: permission denied for function px
+
+> RESET ROLE
+-- RESET
+
+> SELECT px(i) FROM e
+ERROR 42P01: relation "nosuch" does not exist
+QUERY: SELECT x FROM nosuch (at 15)
+CONTEXT: SQL function "px" during inlining
+
+> CREATE FUNCTION dn(k int) RETURNS void LANGUAGE sql SECURITY DEFINER AS 'SELECT x FROM nosuch'
+-- CREATE FUNCTION
+
+> SELECT dn(i) FROM e
+dn:void
+-- SELECT 0
+
+> CREATE FUNCTION cf(k int) RETURNS void LANGUAGE sql SET work_mem = '1MB' AS 'SELECT x FROM nosuch'
+-- CREATE FUNCTION
+
+> SELECT cf(i) FROM e
+cf:void
+-- SELECT 0
+
+> DROP SCHEMA a365_vb CASCADE
+NOTICE 00000: drop cascades to 13 other objects
+DETAIL: drop cascades to function n1()
+DETAIL: drop cascades to function n1s()
+DETAIL: drop cascades to function n1i(integer)
+DETAIL: drop cascades to function n2()
+DETAIL: drop cascades to function n3(integer)
+DETAIL: drop cascades to function n5()
+DETAIL: drop cascades to function nd()
+DETAIL: drop cascades to table t
+DETAIL: drop cascades to table e
+DETAIL: drop cascades to function rc(integer)
+DETAIL: drop cascades to function px(integer)
+DETAIL: drop cascades to function dn(integer)
+DETAIL: drop cascades to function cf(integer)
+-- DROP SCHEMA
+
+> DROP ROLE a365_vb_r
+-- DROP ROLE
+

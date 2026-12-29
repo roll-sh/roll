@@ -10089,8 +10089,36 @@ impl Binder<'_, '_> {
 
     /// `bind_user_body` for a call of the function.
     pub(crate) fn bind_called_body(&mut self, f: &crate::catalog::Function, args: &[Expr]) -> Result<(Plan, Vec<OutCol>)> {
+        if !self.inline_body && runs_to_its_end(f) {
+            self.analyze_tried(f, args)?;
+        }
         self.called = true;
         self.bind_user_body(f, args)
+    }
+
+    /// Void function `f` runs when it is called, but the planner tries to inline the call first, and analyzes its body before it
+    /// finds that this gives no void (`inline_function`): what is wrong with the body is the calling statement's error, whether
+    /// or not it gets to the call. Nothing else is kept of it.
+    fn analyze_tried(&mut self, f: &crate::catalog::Function, args: &[Expr]) -> Result<()> {
+        use crate::catalog::acl::{self, ObjKind};
+        let skipped = self.unplanned || self.closed_bodies || self.deparse || self.fmgr_call || self.bodies.contains(&f.oid);
+        let evaluated = f.volatility == 'i' && args.iter().all(|a| matches!(a, Expr::Const(..)));
+        // (A SQL-standard body was analyzed when it was made.)
+        let taken = !f.returns_set && !f.security_definer && f.config.is_empty() && f.sql_body.is_none() && !crate::sql::parse::body_runs_by_statement(f);
+        if skipped || evaluated || !taken {
+            return Ok(());
+        }
+        let ctx = self.ctx;
+        if self.cat.obj_mask(ObjKind::Function, f.oid, ctx.current_user(), ctx.db_owner()).0 & acl::EXECUTE == 0 {
+            return Ok(());
+        }
+        let mut b = Binder::new(ctx, Vec::new());
+        b.cat = self.cat.clone();
+        // (Nor does analysis read the bodies of what it calls.)
+        (b.unplanned, b.closed_bodies) = (true, true);
+        let args: Vec<Expr> = args.iter().map(|a| Expr::null(a.ty())).collect();
+        let at = SqlFnCall { at: SqlFnAt::Inlining, fold: false, analyze: SqlFnAt::Inlining };
+        b.in_sql_fn(f, Some(at), |b| b.bind_own_body(f, &args)).map(|_| ())
     }
 
     /// Whether the one column of void function `f`'s `body` is void too, a call of another such function: only then
