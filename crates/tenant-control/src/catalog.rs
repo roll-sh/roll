@@ -1,6 +1,7 @@
 //! The catalog: one row for each database, on `code-sql` (a SQLite file on one node; the system
 //! database, in the product's own schema, in a cluster).
 
+use crate::batch::{self, PART, json, lock, table};
 use crate::{DAY_MS, Day, Error, Product, RECOVER_DAYS, Result, Used};
 use code_sql::{Db, OptionalExtension, Row, now_ms, params};
 use serde::Serialize;
@@ -71,6 +72,9 @@ CREATE TABLE IF NOT EXISTS jobs (name TEXT PRIMARY KEY, at_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS stops (account TEXT NOT NULL, bytes INTEGER NOT NULL, until_ms INTEGER, PRIMARY KEY (account, bytes));
 CREATE TABLE IF NOT EXISTS notices (account TEXT PRIMARY KEY, sent_ms INTEGER NOT NULL);
 ";
+
+/// In `jobs`: how far a process has [counted](Catalog::record).
+const COUNTED: &str = "counted/";
 
 fn database(r: &Row) -> code_sql::Result<Database> {
     Ok(Database {
@@ -302,28 +306,34 @@ impl Catalog {
         Ok(())
     }
 
-    /// Add what databases did to today. Rows of databases that were purged meanwhile are dropped.
-    pub(crate) fn record(&self, used: &[(String, Used)]) -> Result<()> {
+    /// Something was written: there may be garbage to collect.
+    pub(crate) fn wrote(&self) -> code_sql::Result<()> {
+        self.db.write(|c| mark(c, "written"))
+    }
+
+    /// Add what these databases did to today, all of it or nothing: [`PART`] of them at most, in the order of their ids. Those
+    /// that were purged meanwhile are left out. `by` is the process that counted it, and `nth` larger than with its last: done
+    /// again with the same one, as after an error that doesn't tell whether it was done, it counts once. Four statements.
+    pub(crate) fn record(&self, by: &str, nth: i64, used: &[(String, Used)]) -> code_sql::Result<()> {
+        debug_assert!(used.len() <= PART && used.is_sorted_by(|a, b| a.0 < b.0));
+        let ids: Vec<&str> = used.iter().map(|u| u.0.as_str()).collect();
         let now = now_ms();
-        self.db.write(|c| {
-            mark(c, "written")?;
-            for (id, u) in used {
-                let known = c.execute(
-                    "UPDATE databases SET last_used_ms = ?2, size_bytes = COALESCE(?3, size_bytes) WHERE id = ?1",
-                    params![id, now, u.size_bytes],
-                )?;
-                if known == 0 {
-                    continue;
-                }
-                let day = stores(c, id, u.stored_bytes)?;
-                c.execute(
-                    "UPDATE usage_days SET queries = queries + ?3, rows_read = rows_read + ?4, rows_written = rows_written + ?5, commits = commits + ?6, wakes = wakes + ?7, work_us = work_us + ?8
-                     WHERE id = ?1 AND day = ?2",
-                    params![id, day, u.queries, u.rows_read, u.rows_written, u.commits, u.wakes, u.work_us],
-                )?;
+        let sizes: Vec<_> = used.iter().map(|(id, u)| (id, u.size_bytes)).collect();
+        batch::write(&self.db, |c| {
+            let news = "INSERT INTO jobs (name, at_ms) VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET at_ms = excluded.at_ms WHERE jobs.at_ms < excluded.at_ms";
+            if c.execute(news, params![format!("{COUNTED}{by}"), nth])? == 0 {
+                return Ok(());
             }
-            Ok::<_, code_sql::Error>(())
-        })?;
+            let there = lock(c, &ids)?;
+            let n = table(c.backend(), &["size"]);
+            c.execute(&format!("{n} UPDATE databases SET last_used_ms = ?2, size_bytes = COALESCE(n.size, databases.size_bytes) FROM n WHERE databases.id = n.id"), params![json(&sizes), now])?;
+            add(c, used.iter().filter(|u| there.binary_search(&u.0).is_ok()).map(|(id, u)| (id.as_str(), *u)))
+        })
+    }
+
+    /// Forget how far processes counted that ended long ago.
+    pub(crate) fn forget_counters(&self, before_ms: i64) -> Result<()> {
+        self.db.execute("DELETE FROM jobs WHERE at_ms < ?1 AND substr(name, 1, 8) = ?2", params![before_ms, COUNTED])?;
         Ok(())
     }
 
@@ -419,7 +429,7 @@ impl Catalog {
 
     /// `id` stores `own` bytes.
     pub(crate) fn weighed(&self, id: &str, own: i64) -> Result<()> {
-        self.db.write(|c| if has_days(c, id)? { stores(c, id, Some(own)).map(drop) } else { Ok(()) })?;
+        self.db.write(|c| if has_days(c, id)? { stores(c, id, Some(own)) } else { Ok(()) })?;
         Ok(())
     }
 
@@ -457,7 +467,7 @@ fn move_bill(c: &code_sql::Conn<'_>, id: &str, was: &str) -> code_sql::Result<()
     if let Some(stored) = stored.filter(|b| *b > 0) {
         stores(c, was, Some(stored))?;
     }
-    stores(c, id, Some(0)).map(drop)
+    stores(c, id, Some(0))
 }
 
 pub(crate) fn insert(c: &code_sql::Conn<'_>, d: &Database) -> code_sql::Result<()> {
@@ -475,24 +485,36 @@ pub(crate) fn undelete(c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<boo
 
 /// From today on database `id` stores `own` bytes of its own (`None`: what it did, and what it has
 /// [grown by](Catalog::grow) since), and pays for what is [kept](Catalog::keep) for its tenant. Whoever pays for it
-/// has the whole day on their bill. Answers today.
-pub(crate) fn stores(c: &code_sql::Conn<'_>, id: &str, own: Option<i64>) -> code_sql::Result<i64> {
+/// has the whole day on their bill.
+pub(crate) fn stores(c: &code_sql::Conn<'_>, id: &str, own: Option<i64>) -> code_sql::Result<()> {
+    lock(c, &[id])?;
+    add(c, [(id, Used { stored_bytes: own, ..Default::default() })])
+}
+
+/// Add these to today, by id: what they did, and what they store as [`stores`] says. They are [`lock`]ed.
+fn add<'a>(c: &code_sql::Conn<'_>, used: impl IntoIterator<Item = (&'a str, Used)>) -> code_sql::Result<()> {
     let day = now_ms().div_euclid(DAY_MS);
-    let last = |what: &str| format!("COALESCE((SELECT u.{what} FROM usage_days u WHERE u.id = ?1 AND u.day < ?2 ORDER BY u.day DESC LIMIT 1), 0)");
+    let row = |(id, u): (&'a str, Used)| (id, day, u.queries, u.rows_read, u.rows_written, u.commits, u.wakes, u.work_us, u.stored_bytes);
+    let rows: Vec<_> = used.into_iter().map(row).collect();
+    let n = table(c.backend(), &["day", "queries", "rows_read", "rows_written", "commits", "wakes", "work_us", "stored"]);
+    // (`u` is its last day, today's too.)
     c.execute(
         &format!(
-            "INSERT INTO usage_days (id, day, queries, rows_read, rows_written, commits, wakes, stored_bytes, growing_bytes, kept_bytes, account)
-             VALUES (?1, ?2, 0, 0, 0, 0, 0, COALESCE(?3, {}), CASE WHEN CAST(?3 AS BIGINT) IS NULL THEN {} ELSE 0 END,
-               COALESCE((SELECT CAST(SUM(k.bytes) AS BIGINT) FROM kept k JOIN databases d ON d.tenant = k.payer WHERE d.id = ?1), 0),
-               (SELECT d.account FROM databases d WHERE d.id = ?1))
-             ON CONFLICT (id, day) DO UPDATE SET stored_bytes = COALESCE(?3, usage_days.stored_bytes),
-               growing_bytes = CASE WHEN CAST(?3 AS BIGINT) IS NULL THEN usage_days.growing_bytes ELSE 0 END,
-               kept_bytes = excluded.kept_bytes, account = excluded.account",
-            last("stored_bytes"), last("growing_bytes"),
+            "{n} INSERT INTO usage_days (id, day, queries, rows_read, rows_written, commits, wakes, work_us, stored_bytes, growing_bytes, kept_bytes, account)
+             SELECT d.id, n.day, n.queries, n.rows_read, n.rows_written, n.commits, n.wakes, n.work_us, COALESCE(n.stored, u.stored_bytes, 0),
+               CASE WHEN n.stored IS NULL THEN COALESCE(u.growing_bytes, 0) ELSE 0 END,
+               COALESCE((SELECT CAST(SUM(k.bytes) AS BIGINT) FROM kept k WHERE k.payer = d.tenant), 0), d.account
+             FROM n JOIN databases d ON d.id = n.id
+               LEFT JOIN usage_days u ON u.id = d.id AND u.day = (SELECT MAX(l.day) FROM usage_days l WHERE l.id = d.id AND l.day <= n.day)
+             WHERE TRUE
+             ON CONFLICT (id, day) DO UPDATE SET queries = usage_days.queries + excluded.queries, rows_read = usage_days.rows_read + excluded.rows_read,
+               rows_written = usage_days.rows_written + excluded.rows_written, commits = usage_days.commits + excluded.commits,
+               wakes = usage_days.wakes + excluded.wakes, work_us = usage_days.work_us + excluded.work_us,
+               stored_bytes = excluded.stored_bytes, growing_bytes = excluded.growing_bytes, kept_bytes = excluded.kept_bytes, account = excluded.account"
         ),
-        params![id, day, own],
+        [json(&rows)],
     )?;
-    Ok(day)
+    Ok(())
 }
 
 /// Whether database `id` ever did anything: only then it is on a bill.

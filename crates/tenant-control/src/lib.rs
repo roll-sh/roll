@@ -12,6 +12,7 @@
 //! - A lease is taken by the first request that needs the data and given back once it's unused.
 
 pub mod api;
+mod batch;
 mod billing;
 mod catalog;
 mod cluster;

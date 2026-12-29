@@ -5,6 +5,7 @@
 //! Who pays for a database is its project's account, which can change. The catalog keeps whose it was when it
 //! was made or last opened: counting asks nobody else, and one that sleeps is found by an index.
 
+use crate::batch::{self, PART, each, json, lock, table};
 use crate::control::{MAKING_MS, keeps};
 use crate::{Catalog, Database, Error, Product, Result, SizeNow};
 use code_sql::{Conn, OptionalExtension, now_ms, params};
@@ -296,10 +297,9 @@ impl Catalog {
                 "SELECT d.id, d.account, d.history_days, d.history_ms, d.size_bytes, u.day, COALESCE(u.stored_bytes, 0), COALESCE(u.growing_bytes, 0)
                  FROM databases d LEFT JOIN usage_days u ON u.id = d.id AND u.day = (SELECT MAX(l.day) FROM usage_days l WHERE l.id = d.id)
                  WHERE d.id IN ({})",
-                vec!["?"; filled(part.len())].join(", ")
+                each(self.sql().backend())
             );
-            let ids: Vec<&String> = fill(part).collect();
-            all.extend(self.sql().query(&sql, ids, |r| {
+            all.extend(self.sql().query(&sql, [json(part)], |r| {
                 Ok(Sizes { id: r.get(0)?, account: r.get(1)?, keeps: keeps(r.get(2)?, r.get(3)?), size: r.get(4)?, day: r.get(5)?, stored: r.get(6)?, growing: r.get(7)? })
             })?);
         }
@@ -310,20 +310,20 @@ impl Catalog {
     /// needs for the history it is to keep, or with its data as it is now where that is more (some of it is only in memory). So
     /// it may be less than when it last closed, and never goes back to that. (Its day has begun: it did something.)
     ///
-    /// Two statements for each [`PART`] of those that changed. What was written about one since [`Catalog::sizes`] stays.
+    /// Three statements for each [`PART`] of those that changed. What was written about one since [`Catalog::sizes`] stays.
     pub(crate) fn grow(&self, open: &[(&Sizes, SizeNow)]) -> Result<()> {
-        let changed: Vec<Vec<code_sql::Value>> = open.iter().filter_map(|(was, now)| was.grown(*now)).collect();
+        let now = table(self.sql().backend(), &["day", "was_size", "was_stored", "was_growing", "size", "stored", "growing"]);
+        let mut changed: Vec<_> = open.iter().filter_map(|(was, now)| was.grown(*now)).collect();
+        changed.sort_unstable();
         for part in changed.chunks(PART) {
-            let row = "(CAST(? AS TEXT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT))";
-            let now = format!("WITH n (id, day, was_size, was_stored, was_growing, size, stored, growing) AS (VALUES {})", vec![row; filled(part.len())].join(", "));
-            let values: Vec<&code_sql::Value> = fill(part).flatten().collect();
-            self.sql().write(|c| {
+            batch::write(self.sql(), |c| {
+                lock(c, &part.iter().map(|d| d.0).collect::<Vec<_>>())?;
+                c.execute(&format!("{now} UPDATE databases SET size_bytes = n.size FROM n WHERE databases.id = n.id AND databases.size_bytes = n.was_size"), [json(part)])?;
                 c.execute(
                     &format!("{now} UPDATE usage_days SET stored_bytes = n.stored, growing_bytes = n.growing FROM n
                               WHERE usage_days.id = n.id AND usage_days.day = n.day AND usage_days.stored_bytes = n.was_stored AND usage_days.growing_bytes = n.was_growing"),
-                    values.as_slice(),
-                )?;
-                c.execute(&format!("{now} UPDATE databases SET size_bytes = n.size FROM n WHERE databases.id = n.id AND databases.size_bytes = n.was_size"), values.as_slice())
+                    [json(part)],
+                )
             })?;
         }
         Ok(())
@@ -334,20 +334,6 @@ impl Catalog {
     pub fn held(&self, account: &str) -> Result<Held> {
         Ok(self.sql().read(|c| held(c, account))?)
     }
-}
-
-/// The most databases that one statement is about.
-const PART: usize = 512;
-
-/// A statement about `n` databases has room for so many: there are few such texts, as a connection keeps each prepared.
-fn filled(n: usize) -> usize {
-    n.next_power_of_two()
-}
-
-/// `part`, and its last one again until it's [`filled`].
-fn fill<T>(part: &[T]) -> impl Iterator<Item = &T> {
-    let last = part.last().into_iter().cycle();
-    part.iter().chain(last).take(filled(part.len()))
 }
 
 /// What the catalog has of a database that did something.
@@ -363,9 +349,12 @@ pub(crate) struct Sizes {
     growing: i64,
 }
 
+/// Its id and day; its size, and what it stored and had grown by; and all three as they are now.
+type Grown<'a> = (&'a str, i64, i64, i64, i64, i64, i64, i64);
+
 impl Sizes {
     /// A row for [`Catalog::grow`], if `now` says something else.
-    fn grown(&self, now: SizeNow) -> Option<Vec<code_sql::Value>> {
+    fn grown(&self, now: SizeNow) -> Option<Grown<'_>> {
         let day = self.day?;
         let (stored, growing) = match now.own {
             // (Of its data what it shares with where it came from isn't its own.)
@@ -376,8 +365,7 @@ impl Sizes {
             // The manifest is being written: a minute later it's known again.
             None => (self.stored, self.growing.max(now.grown)),
         };
-        let (was, is) = ([self.size, self.stored, self.growing], [now.size, stored, growing]);
-        (was != is).then(|| std::iter::once(code_sql::Value::Text(self.id.clone())).chain([day].into_iter().chain(was).chain(is).map(code_sql::Value::Int)).collect())
+        ((self.size, self.stored, self.growing) != (now.size, stored, growing)).then_some((&self.id, day, self.size, self.stored, self.growing, now.size, stored, growing))
     }
 }
 
@@ -452,7 +440,10 @@ mod tests {
             size_bytes: 0, created_ms: 1, last_used_ms: None, deleted_ms: None, purge_ms: None, history_ms: None,
         };
         c.sql().write(|c| ids[1..].iter().try_for_each(|id| crate::catalog::insert(c, &row(id)))).unwrap();
-        let did = |ids: &[String], u: crate::Used| c.record(&ids.iter().map(|id| (id.clone(), u)).collect::<Vec<_>>()).unwrap();
+        let did = |ids: &[String], u: crate::Used| {
+            let used: std::collections::BTreeMap<_, _> = ids.iter().map(|id| (id.clone(), u)).collect();
+            used.into_iter().collect::<Vec<_>>().chunks(PART).for_each(|part| c.record("node", now_ms(), part).unwrap());
+        };
         did(&ids, crate::Used { queries: 1, ..Default::default() });
         let then = c.sizes(&ids).unwrap();
         assert_eq!(then.len(), ids.len() - 1);
