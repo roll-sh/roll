@@ -715,7 +715,13 @@ impl Literals {
                         v
                     }
                     Some(d) => match d.answer(&ask)? {
-                        Answer::Value(v) => parse_value_ex(v, &DataType::Oid, ctx, false)?,
+                        Answer::Value(v) => {
+                            let v = parse_value_ex(v, &DataType::Oid, ctx, false)?;
+                            if let (T::Regclass, Value::Oid(o)) = (ty, &v) {
+                                crate::catalog::planepoch::note(*o);
+                            }
+                            v
+                        }
                         a => return Err(missed(format!("a stored definition answers {ask:?} with {a:?}"))),
                     },
                 })
