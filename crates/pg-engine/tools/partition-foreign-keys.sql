@@ -1,4 +1,5 @@
 -- Foreign keys of partitioned tables that some partition doesn't have: run it in each database. It only reads catalogs.
+-- (The first login in a database after the upgrade names them in the server's log too, once.)
 --
 -- Before the version of the engine that brought this file, a foreign key given with a new column (ALTER TABLE <partitioned table>
 -- ADD COLUMN c .. REFERENCES ..) reached the table and not its partitions. The partitions hold the rows, so nothing checked them: INSERT and UPDATE took values the

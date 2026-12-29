@@ -2674,6 +2674,9 @@ impl Engine {
                     for (object, what) in said {
                         warn!(database = %db.name, object = %object, "a definition an older version stored {what}");
                     }
+                    for (table, key, partitions) in crate::catalog::old_defs::keys_partitions_lack(&db.catalog()) {
+                        warn!(database = %db.name, table = %table, key = %key, partitions = %partitions, "these partitions lack a foreign key of their table's, which an older version didn't give them: rows that break it may be in them, and more can go in until they have it. The upgrade doesn't add it; tools/partition-foreign-keys.sql says how to");
+                    }
                     return Ok(());
                 }
                 Err(e) if e.code == code::SERIALIZATION_FAILURE => continue,

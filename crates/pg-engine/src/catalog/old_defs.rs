@@ -235,6 +235,26 @@ pub(crate) fn readings(text: &str, ty: &DataType, under: &FormatCtx) -> Vec<(cra
     out
 }
 
+/// The foreign keys of partitioned tables that some of their partitions lack: the table, the key, those partitions. Until this
+/// build ALTER TABLE .. ADD COLUMN .. REFERENCES gave the key to the partitioned table alone, and its partitions' rows went
+/// unchecked. Nothing gives it to them at the upgrade (their rows may break it): `tools/partition-foreign-keys.sql` says how.
+pub fn keys_partitions_lack(cat: &Catalog) -> Vec<(String, String, String)> {
+    let name = |t: &Table| format!("{}.{}", super::quote_ident(cat.schema_name(t.schema)), super::quote_ident(&t.name));
+    let mut out = Vec::new();
+    for t in cat.tables.values().filter(|t| t.partkey.is_some()) {
+        // (Not the entries a key has for each partition of the table it refers to: those are this table's alone.)
+        let entry = |c: &super::Constraint| c.parent != 0 && t.constraints.iter().any(|k| k.oid == c.parent);
+        for key in t.constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::ForeignKey { .. }) && !entry(c)) {
+            let parts = cat.partitions(t.oid).into_iter().filter_map(|p| cat.tables.get(&p));
+            let without: Vec<String> = parts.filter(|p| !p.detach_pending && !p.constraints.iter().any(|c| c.parent == key.oid)).map(|p| name(p)).collect();
+            if !without.is_empty() {
+                out.push((name(t), super::quote_ident(&key.name), without.join(", ")));
+            }
+        }
+    }
+    out
+}
+
 /// Whether `cat` has an index or a partition key that is computed: a rebuild may follow (`Upgrade::doubted`).
 pub fn computes(cat: &Catalog) -> bool {
     let index = |ix: &Arc<super::Index>| ix.predicate.is_some() || ix.columns.iter().any(|c| matches!(c.key, IndexKey::Expr(_)));
