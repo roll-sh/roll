@@ -223,7 +223,7 @@ impl Place {
         }
         if matches!(*self.turn.lock().unwrap(), Turn::No) {
             let placed = loop {
-                let placed = killer.wait("Waiting for its turn", std::pin::pin!(turns::place(database, node, &runs.who().owner, self.patience()))).await?;
+                let placed = killer.wait("Waiting for its turn", std::pin::pin!(turns::place(database, node, runs.who(), self.patience()))).await?;
                 if placed.is_some() || !self.had_turn.load(Relaxed) || database.has_room() && node.has_room() {
                     break placed;
                 }

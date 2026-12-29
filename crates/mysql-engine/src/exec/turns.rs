@@ -10,6 +10,7 @@
 //! for anything, or lets others have the thread: sixteen that sleep would keep everybody else's calls waiting.
 
 use crate::api::Killer;
+use budget::Who;
 use mysql_types::{Error, Result};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,8 +41,9 @@ const FEW: usize = 2;
 const KEPT_WAITING: usize = 4;
 const FEW_WAITING: usize = 8;
 
-/// Places for so many statements. The next one goes to the owner who has the fewest, and there to who came first: however many
-/// databases somebody has, another owner's statement doesn't wait behind all of theirs.
+/// Places for so many statements. The next one goes to the owner who has the fewest, of theirs to the database that has the fewest, and
+/// there to who came first: however many databases somebody has, another owner's statement doesn't wait behind all of theirs. (As
+/// with the cores. But a place there is had for milliseconds and counted by time, and one here for as long as a call takes.)
 struct Places(Mutex<Given>);
 
 struct Given {
@@ -58,13 +60,20 @@ struct Given {
 #[derive(Default)]
 struct Owner {
     has: usize,
+    /// Those that have one or wait for one.
+    databases: HashMap<Arc<str>, Database>,
+}
+
+#[derive(Default)]
+struct Database {
+    has: usize,
     wait: VecDeque<(u64, oneshot::Sender<OnePlace>)>,
 }
 
 /// One of them, until it is dropped: also on its way to somebody who has gone.
 struct OnePlace {
     of: Option<Arc<Places>>,
-    owner: Arc<str>,
+    who: Who,
 }
 
 impl Drop for OnePlace {
@@ -72,35 +81,60 @@ impl Drop for OnePlace {
         let Some(of) = self.of.take() else { return };
         let mut g = of.0.lock().unwrap();
         g.free += 1;
-        g.owners.get_mut(&self.owner).expect("it has one").has -= 1;
-        g.hand_out(&of, &self.owner);
+        let (owner, database) = g.of(&self.who);
+        *owner -= 1;
+        database.has -= 1;
+        g.hand_out(&of);
+        g.forget(&self.who);
     }
 }
 
 impl Given {
-    /// `owner` has one less, or one more waits.
-    fn hand_out(&mut self, of: &Arc<Places>, owner: &Arc<str>) {
-        while self.free > 0 {
-            let may = |o: &Owner| self.free > self.kept || o.has < FEW;
-            let next = self.owners.iter().filter(|(_, o)| may(o)).filter_map(|(name, o)| o.wait.front().map(|w| (o.has, w.0, name))).min();
-            let Some(name) = next.map(|n| n.2.clone()) else { break };
-            let o = self.owners.get_mut(&name).expect("just seen");
-            let (_, told) = o.wait.pop_front().expect("just seen");
+    /// How many its owner has, and its database.
+    fn of(&mut self, who: &Who) -> (&mut usize, &mut Database) {
+        let owner = self.owners.entry(who.owner.clone()).or_default();
+        (&mut owner.has, owner.databases.entry(who.database.clone()).or_default())
+    }
+
+    /// Whose the next one is.
+    fn next(&self) -> Option<Who> {
+        let first = |o: &Owner| o.databases.iter().filter_map(|(name, d)| d.wait.front().map(|w| (d.has, w.0, name.clone()))).min();
+        let longest = |o: &Owner| o.databases.values().filter_map(|d| d.wait.front().map(|w| w.0)).min();
+        let may = |o: &Owner| self.free > self.kept || o.has < FEW;
+        let (_, _, name) = self.owners.iter().filter(|(_, o)| may(o)).filter_map(|(name, o)| longest(o).map(|came| (o.has, came, name))).min()?;
+        Some(Who::new(name, &first(&self.owners[name])?.2))
+    }
+
+    fn hand_out(&mut self, of: &Arc<Places>) {
+        while self.free > 0
+            && let Some(who) = self.next()
+        {
+            let (_, told) = self.of(&who).1.wait.pop_front().expect("just seen");
             self.wait -= 1;
-            match told.send(OnePlace { of: Some(of.clone()), owner: name.clone() }) {
-                Ok(()) => (o.has, self.free) = (o.has + 1, self.free - 1),
+            match told.send(OnePlace { of: Some(of.clone()), who: who.clone() }) {
+                Ok(()) => {
+                    self.free -= 1;
+                    let (owner, database) = self.of(&who);
+                    *owner += 1;
+                    database.has += 1;
+                }
+                // (Whoever waits no longer isn't there to take it.)
                 Err(mut place) => {
                     place.of = None;
-                    self.forget(&name);
+                    self.forget(&who);
                 }
             }
         }
-        self.forget(owner);
     }
 
-    fn forget(&mut self, owner: &Arc<str>) {
-        if self.owners.get(owner).is_some_and(|o| o.has == 0 && o.wait.is_empty()) {
-            self.owners.remove(owner);
+    /// Nothing is kept of who has none and waits for none.
+    fn forget(&mut self, who: &Who) {
+        let Some(owner) = self.owners.get_mut(&who.owner) else { return };
+        if owner.databases.get(&who.database).is_some_and(|d| d.has == 0 && d.wait.is_empty()) {
+            owner.databases.remove(&who.database);
+        }
+        if owner.databases.is_empty() {
+            self.owners.remove(&who.owner);
         }
     }
 }
@@ -110,14 +144,14 @@ impl Places {
         Arc::new(Places(Mutex::new(Given { free, kept, came: 0, wait: 0, owners: HashMap::new() })))
     }
 
-    async fn one(self: &Arc<Self>, owner: &Arc<str>) -> OnePlace {
+    async fn one(self: &Arc<Self>, who: &Who) -> OnePlace {
         let (told, hears) = oneshot::channel();
         {
             let mut g = self.0.lock().unwrap();
             (g.came, g.wait) = (g.came + 1, g.wait + 1);
             let came = g.came;
-            g.owners.entry(owner.clone()).or_default().wait.push_back((came, told));
-            g.hand_out(self, owner);
+            g.of(who).1.wait.push_back((came, told));
+            g.hand_out(self);
         }
         hears.await.expect("whoever gives one back tells the next")
     }
@@ -186,10 +220,10 @@ impl Default for Turns {
 /// A statement's place in both. Its calls find a thread to wait on.
 pub struct Placed(#[expect(dead_code, reason = "given back when it is dropped")] [OnePlace; 2]);
 
-/// The next place for a statement of `owner`; `None` when it takes too long. (Whoever has one of the database's while they wait for the
+/// The next place for a statement of `who`; `None` when it takes too long. (Whoever has one of the database's while they wait for the
 /// node's holds up nobody for long: those who have both give them back with every pause.)
-pub async fn place(database: &Turns, node: &Turns, owner: &Arc<str>, most: Duration) -> Option<Placed> {
-    let both = async { Placed([database.places.one(owner).await, node.places.one(owner).await]) };
+pub async fn place(database: &Turns, node: &Turns, who: &Who, most: Duration) -> Option<Placed> {
+    let both = async { Placed([database.places.one(who).await, node.places.one(who).await]) };
     tokio::time::timeout(most, both).await.ok()
 }
 
@@ -428,7 +462,7 @@ mod tests {
         let come = |owner: &'static str| {
             let (places, order) = (places.clone(), order.clone());
             tokio::spawn(async move {
-                let place = places.one(&owner.into()).await;
+                let place = places.one(&Who::new(owner, owner)).await;
                 order.lock().unwrap().push(owner);
                 place
             })
@@ -449,7 +483,7 @@ mod tests {
         settles().await;
         assert_eq!(*order.lock().unwrap(), ["b", "a"]);
         // One is given to somebody who goes before they know of it.
-        let c = "c".into();
+        let c = Who::new("c", "c");
         let mut goes = Box::pin(places.one(&c));
         assert!(tokio::time::timeout(Duration::ZERO, &mut goes).await.is_err());
         drop(wait.pop().unwrap().await.unwrap());
@@ -461,6 +495,26 @@ mod tests {
         }
         let g = places.0.lock().unwrap();
         assert_eq!((g.free, g.owners.len()), (2, 0));
+    }
+
+    /// Of an owner's databases the one that has the fewest is next, however long another's have waited.
+    #[tokio::test]
+    async fn of_an_owners_databases_the_one_with_the_fewest_is_next() {
+        let places = Places::new(2, 0);
+        let (large, small) = (Who::new("a", "large"), Who::new("a", "small"));
+        let (first, second) = (places.one(&large).await, places.one(&large).await);
+        let (mut l, mut s) = (Box::pin(places.one(&large)), Box::pin(places.one(&small)));
+        for f in [&mut l, &mut s] {
+            assert!(tokio::time::timeout(Duration::ZERO, f).await.is_err());
+        }
+        drop(first);
+        let has = tokio::time::timeout(Duration::from_secs(1), &mut s).await.unwrap();
+        assert!(tokio::time::timeout(Duration::ZERO, &mut l).await.is_err());
+        drop((second, has));
+        drop(l.await);
+        drop(s);
+        let g = places.0.lock().unwrap();
+        assert_eq!((g.free, g.wait, g.owners.len()), (2, 0, 0));
     }
 
     /// One owner can't have all of a node's, nor of the threads for calls without: who has few finds one.
@@ -558,7 +612,7 @@ mod tests {
         assert!(!had.place().is_placed());
         let mut others = vec![];
         for _ in 0..PLACES {
-            others.push(database.places.one(&"a".into()).await);
+            others.push(database.places.one(&Who::new("a", "a")).await);
         }
         for waits in [true, false, false] {
             let began = tokio::time::Instant::now();
