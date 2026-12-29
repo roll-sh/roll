@@ -453,7 +453,7 @@ impl Catalog {
 
 /// What `id` stored is `was`'s from now on: `id` was restored, and has nothing of its own yet.
 fn move_bill(c: &code_sql::Conn<'_>, id: &str, was: &str) -> code_sql::Result<()> {
-    let stored = c.query_row("SELECT stored_bytes FROM usage_days WHERE id = ?1 ORDER BY day DESC LIMIT 1", [id], |r| r.get::<_, i64>(0)).optional()?;
+    let stored = c.query_row("SELECT stored_bytes + growing_bytes FROM usage_days WHERE id = ?1 ORDER BY day DESC LIMIT 1", [id], |r| r.get::<_, i64>(0)).optional()?;
     if let Some(stored) = stored.filter(|b| *b > 0) {
         stores(c, was, Some(stored))?;
     }
@@ -474,7 +474,7 @@ pub(crate) fn undelete(c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<boo
 }
 
 /// From today on database `id` stores `own` bytes of its own (`None`: what it did, and what it has
-/// [grown by](Catalog::grows) since), and pays for what is [kept](Catalog::keep) for its tenant. Whoever pays for it
+/// [grown by](Catalog::grow) since), and pays for what is [kept](Catalog::keep) for its tenant. Whoever pays for it
 /// has the whole day on their bill. Answers today.
 pub(crate) fn stores(c: &code_sql::Conn<'_>, id: &str, own: Option<i64>) -> code_sql::Result<i64> {
     let day = now_ms().div_euclid(DAY_MS);

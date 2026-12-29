@@ -339,6 +339,23 @@ async fn a_wake_that_only_reads_stores_nothing() {
     assert!(n.ok("GET", &format!("{one}/usage"), Value::Null).await["storage_bytes"].as_i64().unwrap() > 0);
 }
 
+/// A client that never lets a database sleep: what it stores counts all the same, also where nobody set limits or pays for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_that_never_closes_shows_what_it_stores() {
+    let n = Node::start().await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let id = d["id"].as_str().unwrap();
+    let one = format!("/v1/sqlite/databases/{id}");
+    for (sql, written) in [("CREATE TABLE t AS SELECT randomblob(1000000) AS a", 1_000_000), ("INSERT INTO t VALUES (randomblob(1000000))", 2_000_000)] {
+        n.ok("POST", &format!("{one}/query"), json!({ "sql": sql })).await;
+        // (As every minute.)
+        n.sqlite.control.usage.flush().await;
+        let stored = n.ok("GET", &format!("{one}/usage"), Value::Null).await["storage_bytes"].as_i64().unwrap();
+        assert!(stored > written, "{stored} of {written}");
+    }
+    assert!(n.sqlite.engine.size_now(id, std::time::Duration::ZERO).is_some(), "it closed meanwhile");
+}
+
 /// A restore whose last step was done and not confirmed (the control plane's own database went away just then), and one that took
 /// so long that its copy is about to be purged: the database keeps its data, what was restored or what it had.
 #[tokio::test(flavor = "multi_thread")]
@@ -420,6 +437,30 @@ async fn what_is_stored_is_on_one_databases_bill() {
     let of: String = catalog.sql().query_row("SELECT made_by FROM kept", (), |r| r.get(0)).unwrap();
     catalog.keep(&[tenant_log::Kept { of: "mysql/my-x".into(), by: vec![("mysql/my-y".into(), 9)] }, tenant_log::Kept { of, by: vec![] }]).unwrap();
     assert_eq!(stored(id).await, both - kept);
+}
+
+/// The old data can't be closed in the middle of a restore: what it had grown by is on its own bill then, as it was last told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_cant_close_the_old_data_loses_nothing_of_its_bill() {
+    let shared = common::Shared::new("sqlite_bill_unclosed");
+    let n = shared.node("test").await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let id = d["id"].as_str().unwrap();
+    let one = format!("/v1/sqlite/databases/{id}");
+    let stored = async |id: &str| n.ok("GET", &format!("/v1/sqlite/databases/{id}/usage"), Value::Null).await["storage_bytes"].as_i64().unwrap();
+    n.ok("POST", &format!("{one}/query"), json!({ "sql": "CREATE TABLE t AS SELECT randomblob(1000000) AS a" })).await;
+    n.sqlite.control.usage.flush().await;
+    let grown = stored(id).await;
+    assert!(grown > 1_000_000, "{grown}");
+    // (This is asked once the copy is made, right before the data is swapped.)
+    let storage = shared.storage.clone();
+    n.sqlite.control.on_branch(Box::new(move |_, _| {
+        storage.away(true);
+        Ok(())
+    }));
+    let was = n.ok("POST", &format!("{one}/restore"), json!({ "at_ms": now_ms() })).await["previous"].as_str().unwrap().to_string();
+    shared.storage.away(false);
+    assert_eq!((stored(id).await, stored(&was).await), (0, grown));
 }
 
 /// What the collection of garbage holds back is told, with the time since when, until somebody has put it right

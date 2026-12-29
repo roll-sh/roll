@@ -737,7 +737,7 @@ which what it stores or who pays for it changed. A row holds until the next one,
 costs nothing for it.
 
 - **What**: queries, rows read, rows written, commits, wakes, working time, and the bytes on its bill (above). While a database is open,
-  what it grew by is an estimate, and its next close says the number.
+  what it grew by is an estimate, taken once a minute while it's used, and its next close says the number.
 - **A database that sleeps** gets smaller while its history grows old. The collection of garbage says so (`Collected::shorter`),
   and its bill follows from that day on.
 - **Who paid**: the account when the day ended. A database that goes to another project is on that one's bill from that
