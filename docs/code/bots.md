@@ -4171,7 +4171,10 @@ right under the nav; the phone's drawer has it too)
     streams too; its caret shows only while words are arriving. A turn whose report is in is over
     (`turnGoing`): no caret, no Stop, the header back to the bot's role,
   - empty: a greeting at the foot ("Hi, I'm Rev." and its role) with three suggestions that fill
-    the composer, not a recorded message,
+    the composer, not a recorded message. A bot with a job (§10.2, screen 3) and no routine yet asks
+    when it should do it instead, of whoever may make its routines: a time, or "Help me decide"
+    (`whenItWorks`, `lib/bot-templates.ts`). The person sends it, and the bot settles the rest in the
+    chat and makes the routine itself (§5.12),
   - the composer, a pill ("Message Rev"), with at most one hint line ("Sent. It reads it after
     this step.") and Stop while it works. A single current question takes replies in this same
     box. Its choices stay beside it. Closing and reopening the panel preserves a pending reply.
