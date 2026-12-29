@@ -208,7 +208,7 @@ fn pg_sleep(a: &[Value], c: &FnCtx) -> Result<Value> {
         });
     let (cancel, txn_deadline) = {
         let t = c.exec.txn.borrow();
-        (t.cancel.clone(), t.txn_deadline)
+        (t.cancel.clone(), t.limits.deadline())
     };
     loop {
         let now = std::time::Instant::now();

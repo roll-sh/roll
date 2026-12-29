@@ -1,0 +1,979 @@
+> CREATE DATABASE locale_oss LOCALE_PROVIDER icu ICU_LOCALE 'en-US' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_oss
+
+> create type mood as enum ('z', 'y', 'x', 'w', 'v')
+-- CREATE TYPE
+
+> create type cic as (a text collate "en-US-x-icu", n int)
+-- CREATE TYPE
+
+> create function w(int) returns text language sql immutable as $$ select (array['a','B','b','A','Z','_x','c','Ab'])[$1 % 8 + 1] || $1 $$
+-- CREATE FUNCTION
+
+> create table u (t text primary key, e text collate "en-US-x-icu", c text collate "C", b char(9), m mood, k cic, a text[], n int)
+-- CREATE TABLE
+
+> insert into u select w(g), w(g), w(g), w(g), (array['z','y','x','w','v'])[g % 5 + 1]::mood, row(w(g), 1)::cic, array[w(g)], g from generate_series(1, 4000) g
+-- INSERT 0 4000
+
+> create index on u (e)
+-- CREATE INDEX
+
+> create index on u (c)
+-- CREATE INDEX
+
+> create index on u (b)
+-- CREATE INDEX
+
+> create index on u (m, n)
+-- CREATE INDEX
+
+> create index on u (k)
+-- CREATE INDEX
+
+> create index on u (a)
+-- CREATE INDEX
+
+> vacuum analyze u
+-- VACUUM
+
+> select count(*) from (select t from u order by t limit 3000) x join (select t from u order by t limit 3000) y using (t)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select t from u order by t), b as materialized (select t from u order by t) select count(*) from a join b using (t)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select e from u order by e limit 3000) x join (select e from u order by e limit 3000) y using (e)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select e from u order by e), b as materialized (select e from u order by e) select count(*) from a join b using (e)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select c from u order by c limit 3000) x join (select c from u order by c limit 3000) y using (c)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select c from u order by c), b as materialized (select c from u order by c) select count(*) from a join b using (c)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select b from u order by b limit 3000) x join (select b from u order by b limit 3000) y using (b)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select b from u order by b), b as materialized (select b from u order by b) select count(*) from a join b using (b)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select m, n from u order by m, n limit 3000) x join (select m, n from u order by m, n limit 3000) y using (m,n)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select m, n from u order by m, n), b as materialized (select m, n from u order by m, n) select count(*) from a join b using (m,n)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select k from u order by k limit 3000) x join (select k from u order by k limit 3000) y using (k)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select k from u order by k), b as materialized (select k from u order by k) select count(*) from a join b using (k)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select a from u order by a limit 3000) x join (select a from u order by a limit 3000) y using (a)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select a from u order by a), b as materialized (select a from u order by a) select count(*) from a join b using (a)
+count:int8
+4000
+-- SELECT 1
+
+> set enable_hashjoin = off
+-- SET
+
+> set enable_nestloop = off
+-- SET
+
+> set enable_hashagg = off
+-- SET
+
+> select count(*) from (select t from u order by t limit 3000) x join (select t from u order by t limit 3000) y using (t)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select t, count(*) z from u group by t order by t), b as materialized (select t, count(*) z from u group by t order by t) select count(*) from a full join b using (t)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select t from u order by t limit 3000) x where (t) in (select t from u order by t limit 1000)
+count:int8
+1000
+-- SELECT 1
+
+> select count(*) from (select e from u order by e limit 3000) x join (select e from u order by e limit 3000) y using (e)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select e, count(*) z from u group by e order by e), b as materialized (select e, count(*) z from u group by e order by e) select count(*) from a full join b using (e)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select e from u order by e limit 3000) x where (e) in (select e from u order by e limit 1000)
+count:int8
+1000
+-- SELECT 1
+
+> select count(*) from (select c from u order by c limit 3000) x join (select c from u order by c limit 3000) y using (c)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select c, count(*) z from u group by c order by c), b as materialized (select c, count(*) z from u group by c order by c) select count(*) from a full join b using (c)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select c from u order by c limit 3000) x where (c) in (select c from u order by c limit 1000)
+count:int8
+1000
+-- SELECT 1
+
+> select count(*) from (select b from u order by b limit 3000) x join (select b from u order by b limit 3000) y using (b)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select b, count(*) z from u group by b order by b), b as materialized (select b, count(*) z from u group by b order by b) select count(*) from a full join b using (b)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select b from u order by b limit 3000) x where (b) in (select b from u order by b limit 1000)
+count:int8
+1000
+-- SELECT 1
+
+> select count(*) from (select m, n from u order by m, n limit 3000) x join (select m, n from u order by m, n limit 3000) y using (m,n)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select m, n, count(*) z from u group by m, n order by m, n), b as materialized (select m, n, count(*) z from u group by m, n order by m, n) select count(*) from a full join b using (m,n)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select m, n from u order by m, n limit 3000) x where (m,n) in (select m, n from u order by m, n limit 1000)
+count:int8
+1000
+-- SELECT 1
+
+> select count(*) from (select k from u order by k limit 3000) x join (select k from u order by k limit 3000) y using (k)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select k, count(*) z from u group by k order by k), b as materialized (select k, count(*) z from u group by k order by k) select count(*) from a full join b using (k)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select k from u order by k limit 3000) x where (k) in (select k from u order by k limit 1000)
+count:int8
+1000
+-- SELECT 1
+
+> select count(*) from (select a from u order by a limit 3000) x join (select a from u order by a limit 3000) y using (a)
+count:int8
+3000
+-- SELECT 1
+
+> with a as materialized (select a, count(*) z from u group by a order by a), b as materialized (select a, count(*) z from u group by a order by a) select count(*) from a full join b using (a)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select a from u order by a limit 3000) x where (a) in (select a from u order by a limit 1000)
+count:int8
+1000
+-- SELECT 1
+
+> select count(*) from (select t from u union select e from u where n < 900) x join (select t from u intersect select t from u where n > 30) y using (t)
+count:int8
+3970
+-- SELECT 1
+
+> select count(*) from (select m, n from u union select m, n from u where n < 900) x join (select m, n from u order by m, n limit 3000) y using (m, n)
+count:int8
+3000
+-- SELECT 1
+
+> select count(*) from (select m, n, count(*) from u group by m, n) x join (select distinct m, n from u) y using (m, n)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select m, n from u offset 0) x join (select m, n from u union select m, n from u where n < 900) y using (m, n)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select m, n from u union select m, n from u where n < 900) x join (select m, n from u order by m, n limit 3000) y using (n)
+count:int8
+3000
+-- SELECT 1
+
+> select count(*) from (select t, count(*) from u group by t offset 0) x join (select distinct t from u offset 0) y using (t)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select e t from u union select t from u) x join (select e t from u except select t from u where n < 40) y using (t)
+count:int8
+3961
+-- SELECT 1
+
+> create table w (g int, t text, e text, primary key (g, t))
+-- CREATE TABLE
+
+> insert into w select g / 4, w(g), w(g) from generate_series(1, 4000) g
+-- INSERT 0 4000
+
+> create index on w (t, g)
+-- CREATE INDEX
+
+> vacuum analyze w
+-- VACUUM
+
+> select count(*) from (select e, g from w where t = e order by t, g limit 3000) x join (select e, g from w where t = e order by t, g limit 3000) y using (e)
+count:int8
+3000
+-- SELECT 1
+
+> select count(*) from (select g, t from w order by g, t limit 3000) x join (select g, t from w order by g, t limit 3000) y using (g, t)
+count:int8
+3000
+-- SELECT 1
+
+> select count(*) from (select g, t from w order by g limit 3000) x join (select distinct g from w) y using (g)
+count:int8
+3000
+-- SELECT 1
+
+> select count(*) from (select n from u where m = 'x' order by m, n limit 700) x join (select n from u where m = 'x' order by m, n limit 700) y using (n)
+count:int8
+700
+-- SELECT 1
+
+> with a as materialized (select lower(e) l from u group by lower(e) order by lower(e)), b as materialized (select lower(t) l from u group by lower(t) order by lower(t)) select count(*) from a join b using (l)
+count:int8
+4000
+-- SELECT 1
+
+> select count(*) from (select row(e, n % 3) l from u union select row(e, n % 3) from u where n < 900) x join (select row(e, n % 3) l from u intersect select row(e, n % 3) from u where n > 40) y using (l)
+count:int8
+3960
+-- SELECT 1
+
+> select count(*) from (select case when n % 2 = 0 then m else 'v' end l from u union select m from u where n < 900) x join (select case when n % 2 = 0 then m else 'v' end l from u order by 1 limit 1500) y using (l)
+count:int8
+1500
+-- SELECT 1
+
+> select count(*), md5(string_agg(t::text || z || x_n, ',')) from (select x.t, z, x.n x_n from (select t, n from u order by t limit 3000) x join (select t, n * 7 % 3001 z from u order by t limit 2500) y using (t) order by x.t, z, x.n offset 0) q
+count:int8 | md5:text
+2500 | f84aed2c146e8078527f9f9ec7cbdfbf
+-- SELECT 1
+
+> select count(*), md5(string_agg(t::text || coalesce(z, 0), ',')) from (select x.t, z from (select t, n from u order by t limit 3000) x left join (select t, n * 7 % 3001 z from u order by t limit 2500) y using (t) order by x.t, z limit 1500) q
+count:int8 | md5:text
+1500 | 5f69cc7de2503c66c9285c9aff2a5305
+-- SELECT 1
+
+> select count(*) from (select x.t, x.n, z from (select t, n from u order by t limit 3000) x join (select t, n * 7 % 3001 z from u order by t limit 2500) y using (t) order by x.t, z limit 2000) p join (select t, n from u order by t) q using (t, n)
+count:int8
+2000
+-- SELECT 1
+
+> select md5(string_agg(t::text || r, ',')) from (select x.t, rank() over (order by x.t) r from (select t, n from u order by t limit 3000) x join (select t, n * 7 % 3001 z from u order by t limit 2500) y using (t) order by x.t, r limit 800) q
+md5:text
+3e48a2b7dd5f83ead0bccd3b0a663cbf
+-- SELECT 1
+
+> select count(*), md5(string_agg(t::text || c, ',')) from (select x.t, count(*) c from (select t, n from u order by t limit 3000) x join (select t, n * 7 % 3001 z from u order by t limit 2500) y using (t) group by x.t order by x.t) q
+count:int8 | md5:text
+2500 | b864427094a73ebd0551f8919a423c60
+-- SELECT 1
+
+> select count(*), md5(string_agg(e::text || z || x_n, ',')) from (select x.e, z, x.n x_n from (select e, n from u order by e limit 3000) x join (select e, n * 7 % 3001 z from u order by e limit 2500) y using (e) order by x.e, z, x.n offset 0) q
+count:int8 | md5:text
+2500 | f84aed2c146e8078527f9f9ec7cbdfbf
+-- SELECT 1
+
+> select count(*), md5(string_agg(e::text || coalesce(z, 0), ',')) from (select x.e, z from (select e, n from u order by e limit 3000) x left join (select e, n * 7 % 3001 z from u order by e limit 2500) y using (e) order by x.e, z limit 1500) q
+count:int8 | md5:text
+1500 | 5f69cc7de2503c66c9285c9aff2a5305
+-- SELECT 1
+
+> select count(*) from (select x.e, x.n, z from (select e, n from u order by e limit 3000) x join (select e, n * 7 % 3001 z from u order by e limit 2500) y using (e) order by x.e, z limit 2000) p join (select e, n from u order by e) q using (e, n)
+count:int8
+2000
+-- SELECT 1
+
+> select md5(string_agg(e::text || r, ',')) from (select x.e, rank() over (order by x.e) r from (select e, n from u order by e limit 3000) x join (select e, n * 7 % 3001 z from u order by e limit 2500) y using (e) order by x.e, r limit 800) q
+md5:text
+3e48a2b7dd5f83ead0bccd3b0a663cbf
+-- SELECT 1
+
+> select count(*), md5(string_agg(e::text || c, ',')) from (select x.e, count(*) c from (select e, n from u order by e limit 3000) x join (select e, n * 7 % 3001 z from u order by e limit 2500) y using (e) group by x.e order by x.e) q
+count:int8 | md5:text
+2500 | b864427094a73ebd0551f8919a423c60
+-- SELECT 1
+
+> select count(*), md5(string_agg(b::text || z || x_n, ',')) from (select x.b, z, x.n x_n from (select b, n from u order by b limit 3000) x join (select b, n * 7 % 3001 z from u order by b limit 2500) y using (b) order by x.b, z, x.n offset 0) q
+count:int8 | md5:text
+2500 | f84aed2c146e8078527f9f9ec7cbdfbf
+-- SELECT 1
+
+> select count(*), md5(string_agg(b::text || coalesce(z, 0), ',')) from (select x.b, z from (select b, n from u order by b limit 3000) x left join (select b, n * 7 % 3001 z from u order by b limit 2500) y using (b) order by x.b, z limit 1500) q
+count:int8 | md5:text
+1500 | 5f69cc7de2503c66c9285c9aff2a5305
+-- SELECT 1
+
+> select count(*) from (select x.b, x.n, z from (select b, n from u order by b limit 3000) x join (select b, n * 7 % 3001 z from u order by b limit 2500) y using (b) order by x.b, z limit 2000) p join (select b, n from u order by b) q using (b, n)
+count:int8
+2000
+-- SELECT 1
+
+> select md5(string_agg(b::text || r, ',')) from (select x.b, rank() over (order by x.b) r from (select b, n from u order by b limit 3000) x join (select b, n * 7 % 3001 z from u order by b limit 2500) y using (b) order by x.b, r limit 800) q
+md5:text
+3e48a2b7dd5f83ead0bccd3b0a663cbf
+-- SELECT 1
+
+> select count(*), md5(string_agg(b::text || c, ',')) from (select x.b, count(*) c from (select b, n from u order by b limit 3000) x join (select b, n * 7 % 3001 z from u order by b limit 2500) y using (b) group by x.b order by x.b) q
+count:int8 | md5:text
+2500 | b864427094a73ebd0551f8919a423c60
+-- SELECT 1
+
+> select count(*), md5(string_agg(k::text || z || x_n, ',')) from (select x.k, z, x.n x_n from (select k, n from u order by k limit 3000) x join (select k, n * 7 % 3001 z from u order by k limit 2500) y using (k) order by x.k, z, x.n offset 0) q
+count:int8 | md5:text
+2500 | 47e66b70b5c9bf4032f48e5f44fb8857
+-- SELECT 1
+
+> select count(*), md5(string_agg(k::text || coalesce(z, 0), ',')) from (select x.k, z from (select k, n from u order by k limit 3000) x left join (select k, n * 7 % 3001 z from u order by k limit 2500) y using (k) order by x.k, z limit 1500) q
+count:int8 | md5:text
+1500 | 4225634185f09ac6682e208653f3b10a
+-- SELECT 1
+
+> select count(*) from (select x.k, x.n, z from (select k, n from u order by k limit 3000) x join (select k, n * 7 % 3001 z from u order by k limit 2500) y using (k) order by x.k, z limit 2000) p join (select k, n from u order by k) q using (k, n)
+count:int8
+2000
+-- SELECT 1
+
+> select md5(string_agg(k::text || r, ',')) from (select x.k, rank() over (order by x.k) r from (select k, n from u order by k limit 3000) x join (select k, n * 7 % 3001 z from u order by k limit 2500) y using (k) order by x.k, r limit 800) q
+md5:text
+d388911fcd611bcc3e2b2339164d3d3b
+-- SELECT 1
+
+> select count(*), md5(string_agg(k::text || c, ',')) from (select x.k, count(*) c from (select k, n from u order by k limit 3000) x join (select k, n * 7 % 3001 z from u order by k limit 2500) y using (k) group by x.k order by x.k) q
+count:int8 | md5:text
+2500 | fa3846f1f10b7faf1a491e9db71b6709
+-- SELECT 1
+
+> select count(*), md5(string_agg(a::text || z || x_n, ',')) from (select x.a, z, x.n x_n from (select a, n from u order by a limit 3000) x join (select a, n * 7 % 3001 z from u order by a limit 2500) y using (a) order by x.a, z, x.n offset 0) q
+count:int8 | md5:text
+2500 | a60d18c0f884eab37edd0e69f979e363
+-- SELECT 1
+
+> select count(*), md5(string_agg(a::text || coalesce(z, 0), ',')) from (select x.a, z from (select a, n from u order by a limit 3000) x left join (select a, n * 7 % 3001 z from u order by a limit 2500) y using (a) order by x.a, z limit 1500) q
+count:int8 | md5:text
+1500 | 208cb59d09c914fe72db540633aa3f99
+-- SELECT 1
+
+> select count(*) from (select x.a, x.n, z from (select a, n from u order by a limit 3000) x join (select a, n * 7 % 3001 z from u order by a limit 2500) y using (a) order by x.a, z limit 2000) p join (select a, n from u order by a) q using (a, n)
+count:int8
+2000
+-- SELECT 1
+
+> select md5(string_agg(a::text || r, ',')) from (select x.a, rank() over (order by x.a) r from (select a, n from u order by a limit 3000) x join (select a, n * 7 % 3001 z from u order by a limit 2500) y using (a) order by x.a, r limit 800) q
+md5:text
+e4340882d71f4ab744f5d841de069d21
+-- SELECT 1
+
+> select count(*), md5(string_agg(a::text || c, ',')) from (select x.a, count(*) c from (select a, n from u order by a limit 3000) x join (select a, n * 7 % 3001 z from u order by a limit 2500) y using (a) group by x.a order by x.a) q
+count:int8 | md5:text
+2500 | e0d4b67f98fd6340702c071ae5e5576e
+-- SELECT 1
+
+> select count(*), md5(string_agg(m::text || z || x_n, ',')) from (select x.m, z, x.n x_n from (select m, n from u where n < 300 order by m offset 0) x join (select m, n * 7 % 301 z from u where n < 200 order by m, n limit 100) y using (m) order by x.m, z, x.n offset 0) q
+count:int8 | md5:text
+5961 | b5cd2b9afde04ce367098fce7e657a9d
+-- SELECT 1
+
+> select count(*), md5(string_agg(m::text || coalesce(z, 0), ',')) from (select x.m, z from (select m, n from u where n < 300 order by m offset 0) x left join (select m, n * 7 % 301 z from u where n < 200 order by m, n limit 100) y using (m) order by x.m, z limit 1500) q
+count:int8 | md5:text
+1500 | 24d54a646f9faeed7dc627e7b386d27a
+-- SELECT 1
+
+> select count(*) from (select x.m, x.n, z from (select m, n from u where n < 300 order by m offset 0) x join (select m, n * 7 % 301 z from u where n < 200 order by m, n limit 100) y using (m) order by x.m, z limit 2000) p join (select m, n from u order by m, n) q using (m, n)
+count:int8
+2000
+-- SELECT 1
+
+> select md5(string_agg(m::text || r, ',')) from (select x.m, rank() over (order by x.m) r from (select m, n from u where n < 300 order by m offset 0) x join (select m, n * 7 % 301 z from u where n < 200 order by m, n limit 100) y using (m) order by x.m, r limit 800) q
+md5:text
+983c71b517a8024a35707daae234c109
+-- SELECT 1
+
+> select count(*), md5(string_agg(m::text || c, ',')) from (select x.m, count(*) c from (select m, n from u where n < 300 order by m offset 0) x join (select m, n * 7 % 301 z from u where n < 200 order by m, n limit 100) y using (m) group by x.m order by x.m) q
+count:int8 | md5:text
+3 | 698e33bbb3ed88a5b0c17b08f0fd6fe4
+-- SELECT 1
+
+> select count(*), md5(string_agg(m::text || z || x_n, ',')) from (select x.m, z, x.n x_n from (select m,n from u order by m,n limit 3000) x join (select m,n, n * 7 % 3001 z from u order by m,n limit 2500) y using (m, n) order by x.m, z, x.n offset 0) q
+count:int8 | md5:text
+2500 | b8f3200e510a95623cb34bd5d9227f69
+-- SELECT 1
+
+> select count(*), md5(string_agg(m::text || coalesce(z, 0), ',')) from (select x.m, z from (select m,n from u order by m,n limit 3000) x left join (select m,n, n * 7 % 3001 z from u order by m,n limit 2500) y using (m, n) order by x.m, z limit 1500) q
+count:int8 | md5:text
+1500 | e4a73658addb14d914f0caac3249d0cb
+-- SELECT 1
+
+> select count(*) from (select x.m, x.n, z from (select m,n from u order by m,n limit 3000) x join (select m,n, n * 7 % 3001 z from u order by m,n limit 2500) y using (m, n) order by x.m, z limit 2000) p join (select m,n from u order by m,n) q using (m, n)
+count:int8
+2000
+-- SELECT 1
+
+> select md5(string_agg(m::text || r, ',')) from (select x.m, rank() over (order by x.m) r from (select m,n from u order by m,n limit 3000) x join (select m,n, n * 7 % 3001 z from u order by m,n limit 2500) y using (m, n) order by x.m, r limit 800) q
+md5:text
+983c71b517a8024a35707daae234c109
+-- SELECT 1
+
+> select count(*), md5(string_agg(m::text || c, ',')) from (select x.m, count(*) c from (select m,n from u order by m,n limit 3000) x join (select m,n, n * 7 % 3001 z from u order by m,n limit 2500) y using (m, n) group by x.m order by x.m) q
+count:int8 | md5:text
+4 | 5897847f7dd5bea9a2b86039d9d5afa4
+-- SELECT 1
+
+> select count(*), md5(string_agg(t::text || z || x_n, ',')) from (select x.t, z, x.n x_n from (select t, n from u order by t desc limit 3000) x join (select t, n * 7 % 3001 z from u order by t desc limit 2500) y using (t) order by x.t desc, z, x.n offset 0) q
+count:int8 | md5:text
+2500 | 433d35b621f02de780e29a6052ec7e31
+-- SELECT 1
+
+> select count(*), md5(string_agg(t::text || coalesce(z, 0), ',')) from (select x.t, z from (select t, n from u order by t desc limit 3000) x left join (select t, n * 7 % 3001 z from u order by t desc limit 2500) y using (t) order by x.t desc, z limit 1500) q
+count:int8 | md5:text
+1500 | 72a491341caa14133dfbd39e0b54f64d
+-- SELECT 1
+
+> select count(*) from (select x.t, x.n, z from (select t, n from u order by t desc limit 3000) x join (select t, n * 7 % 3001 z from u order by t desc limit 2500) y using (t) order by x.t desc, z limit 2000) p join (select t, n from u order by t desc) q using (t, n)
+count:int8
+2000
+-- SELECT 1
+
+> select md5(string_agg(t::text || r, ',')) from (select x.t, rank() over (order by x.t desc) r from (select t, n from u order by t desc limit 3000) x join (select t, n * 7 % 3001 z from u order by t desc limit 2500) y using (t) order by x.t desc, r limit 800) q
+md5:text
+41dfe58f533a50d3fb4760a21b601331
+-- SELECT 1
+
+> select count(*), md5(string_agg(t::text || c, ',')) from (select x.t, count(*) c from (select t, n from u order by t desc limit 3000) x join (select t, n * 7 % 3001 z from u order by t desc limit 2500) y using (t) group by x.t order by x.t desc) q
+count:int8 | md5:text
+2500 | ff71e789f82b54c164302b1a32070e4c
+-- SELECT 1
+
+> select count(*), md5(string_agg(m::text || z || x_n, ',')) from (select x.m, z, x.n x_n from (select m,n from u order by m desc,n desc limit 3000) x join (select m,n, n * 7 % 3001 z from u order by m desc,n desc limit 2500) y using (m, n) order by x.m desc, z, x.n offset 0) q
+count:int8 | md5:text
+2500 | 98002ee9e6e001418f187476715d47df
+-- SELECT 1
+
+> select count(*), md5(string_agg(m::text || coalesce(z, 0), ',')) from (select x.m, z from (select m,n from u order by m desc,n desc limit 3000) x left join (select m,n, n * 7 % 3001 z from u order by m desc,n desc limit 2500) y using (m, n) order by x.m desc, z limit 1500) q
+count:int8 | md5:text
+1500 | a3365e758df5415f38256194d941cfe8
+-- SELECT 1
+
+> select count(*) from (select x.m, x.n, z from (select m,n from u order by m desc,n desc limit 3000) x join (select m,n, n * 7 % 3001 z from u order by m desc,n desc limit 2500) y using (m, n) order by x.m desc, z limit 2000) p join (select m,n from u order by m desc,n desc) q using (m, n)
+count:int8
+2000
+-- SELECT 1
+
+> select md5(string_agg(m::text || r, ',')) from (select x.m, rank() over (order by x.m desc) r from (select m,n from u order by m desc,n desc limit 3000) x join (select m,n, n * 7 % 3001 z from u order by m desc,n desc limit 2500) y using (m, n) order by x.m desc, r limit 800) q
+md5:text
+98b8b1eef91ca7d2943a3aa4d0165288
+-- SELECT 1
+
+> select count(*), md5(string_agg(m::text || c, ',')) from (select x.m, count(*) c from (select m,n from u order by m desc,n desc limit 3000) x join (select m,n, n * 7 % 3001 z from u order by m desc,n desc limit 2500) y using (m, n) group by x.m order by x.m desc) q
+count:int8 | md5:text
+4 | 3d16fc8c58f361458587e81f1ceb29c5
+-- SELECT 1
+
+> create type mo as enum ('h1', 'o2', 'v3', 'c4', 'j5', 'q6', 'x7', 'e8', 'l9', 's10', 'z11', 'g12', 'n13', 'u14', 'b15', 'i16')
+-- CREATE TYPE
+
+> create table s (t text collate "en-US-x-icu", m mo, a text[] collate "en-US-x-icu", n int)
+-- CREATE TABLE
+
+> insert into s select w(g % 60), (enum_range(null::mo))[g % 16 + 1], array[w(g % 60)], g from generate_series(1, 400) g
+-- INSERT 0 400
+
+> vacuum analyze s
+-- VACUUM
+
+> select t, n from (select t, n, -n z from s) x join (select t, n, -n z from s) y using (t, n) order by t, n, x.z limit 12
+t:text | n:int4
+_x13 | 13
+_x13 | 73
+_x13 | 133
+_x13 | 193
+_x13 | 253
+_x13 | 313
+_x13 | 373
+_x21 | 21
+_x21 | 81
+_x21 | 141
+_x21 | 201
+_x21 | 261
+-- SELECT 12
+
+> select md5(string_agg(t::text || n, ',')) from (select t, n from (select t, n, -n z from s order by t, -n limit 300) x left join (select t, n, -n z from s) y using (t, n) order by t, n, x.z offset 0) q
+md5:text
+7cee80eb501d679a009231cd30f7a051
+-- SELECT 1
+
+> select md5(string_agg(t::text || n, ',')) from (select y.t, y.n from (select t, n, -n z from s) x join (select t, n, -n z from s order by t, -n limit 300) y on x.t = y.t and x.n = y.n order by y.t, y.n, x.z offset 0) q
+md5:text
+7cee80eb501d679a009231cd30f7a051
+-- SELECT 1
+
+> select md5(string_agg(t::text || r, ',')) from (select t, row_number() over (order by t, n, x.z) r from (select t, n, -n z from s) x join (select t, n, -n z from s) y using (t, n) order by r offset 0) q
+md5:text
+b625de6a8f55fa41751838704c9a0a2b
+-- SELECT 1
+
+> select count(*) from (select t, n from (select t, n, -n z from s) x join (select t, n, -n z from s) y using (t, n) order by t, n, x.z limit 200) p join (select t, n from s order by t, n limit 200) q using (t, n)
+count:int8
+200
+-- SELECT 1
+
+> select m, n from (select m, n, -n z from s) x join (select m, n, -n z from s) y using (m, n) order by m, n, x.z limit 12
+m:user | n:int4
+h1 | 16
+h1 | 32
+h1 | 48
+h1 | 64
+h1 | 80
+h1 | 96
+h1 | 112
+h1 | 128
+h1 | 144
+h1 | 160
+h1 | 176
+h1 | 192
+-- SELECT 12
+
+> select md5(string_agg(m::text || n, ',')) from (select m, n from (select m, n, -n z from s order by m, -n limit 300) x left join (select m, n, -n z from s) y using (m, n) order by m, n, x.z offset 0) q
+md5:text
+0a44e9c77bc3b84962b98db5ca431e5d
+-- SELECT 1
+
+> select md5(string_agg(m::text || n, ',')) from (select y.m, y.n from (select m, n, -n z from s) x join (select m, n, -n z from s order by m, -n limit 300) y on x.m = y.m and x.n = y.n order by y.m, y.n, x.z offset 0) q
+md5:text
+0a44e9c77bc3b84962b98db5ca431e5d
+-- SELECT 1
+
+> select md5(string_agg(m::text || r, ',')) from (select m, row_number() over (order by m, n, x.z) r from (select m, n, -n z from s) x join (select m, n, -n z from s) y using (m, n) order by r offset 0) q
+md5:text
+a676702b61794c7dc16dabbcf042b6bc
+-- SELECT 1
+
+> select count(*) from (select m, n from (select m, n, -n z from s) x join (select m, n, -n z from s) y using (m, n) order by m, n, x.z limit 200) p join (select m, n from s order by m, n limit 200) q using (m, n)
+count:int8
+200
+-- SELECT 1
+
+> select a, n from (select a, n, -n z from s) x join (select a, n, -n z from s) y using (a, n) order by a, n, x.z limit 12
+a:text[] | n:int4
+{_x13} | 13
+{_x13} | 73
+{_x13} | 133
+{_x13} | 193
+{_x13} | 253
+{_x13} | 313
+{_x13} | 373
+{_x21} | 21
+{_x21} | 81
+{_x21} | 141
+{_x21} | 201
+{_x21} | 261
+-- SELECT 12
+
+> select md5(string_agg(a::text || n, ',')) from (select a, n from (select a, n, -n z from s order by a, -n limit 300) x left join (select a, n, -n z from s) y using (a, n) order by a, n, x.z offset 0) q
+md5:text
+247112b3dea389071a2e44ba5c3c5944
+-- SELECT 1
+
+> select md5(string_agg(a::text || n, ',')) from (select y.a, y.n from (select a, n, -n z from s) x join (select a, n, -n z from s order by a, -n limit 300) y on x.a = y.a and x.n = y.n order by y.a, y.n, x.z offset 0) q
+md5:text
+247112b3dea389071a2e44ba5c3c5944
+-- SELECT 1
+
+> select md5(string_agg(a::text || r, ',')) from (select a, row_number() over (order by a, n, x.z) r from (select a, n, -n z from s) x join (select a, n, -n z from s) y using (a, n) order by r offset 0) q
+md5:text
+b36db8c94e265a2fa3fe990b38533eee
+-- SELECT 1
+
+> select count(*) from (select a, n from (select a, n, -n z from s) x join (select a, n, -n z from s) y using (a, n) order by a, n, x.z limit 200) p join (select a, n from s order by a, n limit 200) q using (a, n)
+count:int8
+200
+-- SELECT 1
+
+> select md5(string_agg(t || n, ',')) from (select t, n from (select t || '' t, n, 1 z from s) x join (select t || '' t, n from s) y using (t, n) order by t, n, x.z offset 0) q
+md5:text
+0912932e5f83ef0df1885166efc6f9c6
+-- SELECT 1
+
+> select md5(string_agg(t || n, ',')) from (select y.t, n from (select upper(t) t, n from s) x join (select upper(t) t, n, 2 z from s) y using (t, n) order by y.t, n, y.z offset 0) q
+md5:text
+4f2f646575d7bdd52bae4b24a161848c
+-- SELECT 1
+
+> alter table s add b char(9) collate "en-US-x-icu"
+-- ALTER TABLE
+
+> update s set b = t
+-- UPDATE 400
+
+> vacuum analyze s
+-- VACUUM
+
+> select count(*), count(distinct t) from (select x.t from s x join s y on x.t = y.t union (select x.t from s x join s y on x.t = y.t order by x.t, y.n, x.n limit 100)) q
+count:int8 | count:int8
+60 | 60
+-- SELECT 1
+
+> select count(*), count(distinct t) from (select x.t from s x join s y on x.t = y.t union (select t from s order by t, n limit 90)) q
+count:int8 | count:int8
+60 | 60
+-- SELECT 1
+
+> select count(*) from (select x.t from s x join s y on x.t = y.t intersect all (select t from s order by t, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from (select x.t from s x join s y on x.t = y.t except (select x.t from s x join s y on x.t = y.t order by x.t, y.n, x.n limit 100)) q
+count:int8
+57
+-- SELECT 1
+
+> select count(*) from (select x.t from s x join s y on x.t = y.t except all (select t from s order by t, n limit 90)) q
+count:int8
+2590
+-- SELECT 1
+
+> select count(*) from ((select t from s order by t, n limit 90) except all select x.t from s x join s y on x.t = y.t) q
+count:int8
+0
+-- SELECT 1
+
+> select md5(string_agg(t || '.' || n || '.' || yn, ',')) from (select z.t, z.n, y.n yn from s y join s z on z.t = y.t order by z.t, z.n, y.n offset 0) q
+md5:text
+6632954e557f1c74f4ae65fe1afc9def
+-- SELECT 1
+
+> select count(*), count(distinct m) from (select x.m from s x join s y on x.m = y.m union (select x.m from s x join s y on x.m = y.m order by x.m, y.n, x.n limit 100)) q
+count:int8 | count:int8
+16 | 16
+-- SELECT 1
+
+> select count(*), count(distinct m) from (select x.m from s x join s y on x.m = y.m union (select m from s order by m, n limit 90)) q
+count:int8 | count:int8
+16 | 16
+-- SELECT 1
+
+> select count(*) from (select x.m from s x join s y on x.m = y.m intersect all (select m from s order by m, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from (select x.m from s x join s y on x.m = y.m except (select x.m from s x join s y on x.m = y.m order by x.m, y.n, x.n limit 100)) q
+count:int8
+15
+-- SELECT 1
+
+> select count(*) from (select x.m from s x join s y on x.m = y.m except all (select m from s order by m, n limit 90)) q
+count:int8
+9910
+-- SELECT 1
+
+> select count(*) from ((select m from s order by m, n limit 90) except all select x.m from s x join s y on x.m = y.m) q
+count:int8
+0
+-- SELECT 1
+
+> select md5(string_agg(m || '.' || n || '.' || yn, ',')) from (select z.m, z.n, y.n yn from s y join s z on z.m = y.m order by z.m, z.n, y.n offset 0) q
+md5:text
+56451a87f9141aa5c0799bcefad74a0f
+-- SELECT 1
+
+> select count(*), count(distinct b) from (select x.b from s x join s y on x.b = y.b union (select x.b from s x join s y on x.b = y.b order by x.b, y.n, x.n limit 100)) q
+count:int8 | count:int8
+60 | 60
+-- SELECT 1
+
+> select count(*), count(distinct b) from (select x.b from s x join s y on x.b = y.b union (select b from s order by b, n limit 90)) q
+count:int8 | count:int8
+60 | 60
+-- SELECT 1
+
+> select count(*) from (select x.b from s x join s y on x.b = y.b intersect all (select b from s order by b, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from (select x.b from s x join s y on x.b = y.b except (select x.b from s x join s y on x.b = y.b order by x.b, y.n, x.n limit 100)) q
+count:int8
+57
+-- SELECT 1
+
+> select count(*) from (select x.b from s x join s y on x.b = y.b except all (select b from s order by b, n limit 90)) q
+count:int8
+2590
+-- SELECT 1
+
+> select count(*) from ((select b from s order by b, n limit 90) except all select x.b from s x join s y on x.b = y.b) q
+count:int8
+0
+-- SELECT 1
+
+> select md5(string_agg(b || '.' || n || '.' || yn, ',')) from (select z.b, z.n, y.n yn from s y join s z on z.b = y.b order by z.b, z.n, y.n offset 0) q
+md5:text
+6632954e557f1c74f4ae65fe1afc9def
+-- SELECT 1
+
+> select md5(string_agg(t || n || yn, ',')) from (select * from (select x.t, x.n, y.n yn from s x join s y on upper(x.t) = upper(y.t)) q order by upper(q.t), q.n, q.yn offset 0) z
+md5:text
+eb7ea41a047b8beee1b1eb6d71ce21dc
+-- SELECT 1
+
+> select md5(string_agg(t || n || r, ',' order by n, r, yn)) from (select t, n, yn, rank() over (order by upper(t), n) r from (select x.t, x.n, y.n yn from s x join s y on upper(x.t) = upper(y.t)) q) z
+md5:text
+e5904f02887cb92ac03c2cb4ffd6996c
+-- SELECT 1
+
+> select count(*), count(distinct u) from (select upper(x.t) u from s x join s y on upper(x.t) = upper(y.t) union (select upper(t) from s order by upper(t), n limit 90)) q
+count:int8 | count:int8
+60 | 60
+-- SELECT 1
+
+> select count(*) from (select distinct x.t from s x join s y on x.t = y.t and x.n = y.n intersect all (select t from s order by t, n limit 90)) q
+count:int8
+14
+-- SELECT 1
+
+> select count(*) from ((select t from s order by t, n limit 90) except all (select distinct x.t from s x join s y on x.t = y.t and x.n = y.n)) q
+count:int8
+76
+-- SELECT 1
+
+> select count(*), count(distinct t) from (select distinct x.t from s x join s y on x.t = y.t and x.n = y.n union (select t from s order by t, n limit 90)) q
+count:int8 | count:int8
+60 | 60
+-- SELECT 1
+
+> select count(*) from ((with z as materialized (select 0 a) select x.t from s x join s y on x.t = y.t and x.n = y.n where x.n <> (select a from z)) intersect all (select t from s order by t, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from ((select t from s order by t, n limit 90) except all ((with z as materialized (select 0 a) select x.t from s x join s y on x.t = y.t and x.n = y.n where x.n <> (select a from z)))) q
+count:int8
+0
+-- SELECT 1
+
+> select count(*), count(distinct t) from ((with z as materialized (select 0 a) select x.t from s x join s y on x.t = y.t and x.n = y.n where x.n <> (select a from z)) union (select t from s order by t, n limit 90)) q
+count:int8 | count:int8
+60 | 60
+-- SELECT 1
+
+> select count(*) from (select t from (select x.t from s x join s y on x.t = y.t and x.n = y.n for share of x) l intersect all (select t from s order by t, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from ((select t from s order by t, n limit 90) except all (select t from (select x.t from s x join s y on x.t = y.t and x.n = y.n for share of x) l)) q
+count:int8
+0
+-- SELECT 1
+
+> select count(*), count(distinct t) from (select t from (select x.t from s x join s y on x.t = y.t and x.n = y.n for share of x) l union (select t from s order by t, n limit 90)) q
+count:int8 | count:int8
+60 | 60
+-- SELECT 1
+
+> select count(*) from (select t from (select x.t, count(*) over () c from s x join s y on x.t = y.t and x.n = y.n) w where c > 0 intersect all (select t from s order by t, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from ((select t from s order by t, n limit 90) except all (select t from (select x.t, count(*) over () c from s x join s y on x.t = y.t and x.n = y.n) w where c > 0)) q
+count:int8
+0
+-- SELECT 1
+
+> select count(*), count(distinct t) from (select t from (select x.t, count(*) over () c from s x join s y on x.t = y.t and x.n = y.n) w where c > 0 union (select t from s order by t, n limit 90)) q
+count:int8 | count:int8
+60 | 60
+-- SELECT 1
+
+> select count(*) from (select t from (select x.t, generate_series(1, 2) g from s x join s y on x.t = y.t and x.n = y.n) f intersect all (select t from s order by t, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from ((select t from s order by t, n limit 90) except all (select t from (select x.t, generate_series(1, 2) g from s x join s y on x.t = y.t and x.n = y.n) f)) q
+count:int8
+0
+-- SELECT 1
+
+> select count(*), count(distinct t) from (select t from (select x.t, generate_series(1, 2) g from s x join s y on x.t = y.t and x.n = y.n) f union (select t from s order by t, n limit 90)) q
+count:int8 | count:int8
+60 | 60
+-- SELECT 1
+
+> select count(*) from ((select x.t from s x join s y on x.t = y.t and x.n = y.n except select t from s where n < 0) intersect all (select t from s order by t, n limit 90)) q
+count:int8
+14
+-- SELECT 1
+
+> select count(*) from ((select t from s order by t, n limit 90) except all ((select x.t from s x join s y on x.t = y.t and x.n = y.n except select t from s where n < 0))) q
+count:int8
+76
+-- SELECT 1
+
+> select count(*), count(distinct t) from ((select x.t from s x join s y on x.t = y.t and x.n = y.n except select t from s where n < 0) union (select t from s order by t, n limit 90)) q
+count:int8 | count:int8
+60 | 60
+-- SELECT 1
+
+> select count(*) from (select distinct x.m from s x join s y on x.m = y.m and x.n = y.n intersect all (select m from s order by m, n limit 90)) q
+count:int8
+4
+-- SELECT 1
+
+> select count(*) from ((select m from s order by m, n limit 90) except all (select distinct x.m from s x join s y on x.m = y.m and x.n = y.n)) q
+count:int8
+86
+-- SELECT 1
+
+> select count(*), count(distinct m) from (select distinct x.m from s x join s y on x.m = y.m and x.n = y.n union (select m from s order by m, n limit 90)) q
+count:int8 | count:int8
+16 | 16
+-- SELECT 1
+
+> select count(*) from ((with z as materialized (select 0 a) select x.m from s x join s y on x.m = y.m and x.n = y.n where x.n <> (select a from z)) intersect all (select m from s order by m, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from ((select m from s order by m, n limit 90) except all ((with z as materialized (select 0 a) select x.m from s x join s y on x.m = y.m and x.n = y.n where x.n <> (select a from z)))) q
+count:int8
+0
+-- SELECT 1
+
+> select count(*), count(distinct m) from ((with z as materialized (select 0 a) select x.m from s x join s y on x.m = y.m and x.n = y.n where x.n <> (select a from z)) union (select m from s order by m, n limit 90)) q
+count:int8 | count:int8
+16 | 16
+-- SELECT 1
+
+> select count(*) from (select m from (select x.m from s x join s y on x.m = y.m and x.n = y.n for share of x) l intersect all (select m from s order by m, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from ((select m from s order by m, n limit 90) except all (select m from (select x.m from s x join s y on x.m = y.m and x.n = y.n for share of x) l)) q
+count:int8
+0
+-- SELECT 1
+
+> select count(*), count(distinct m) from (select m from (select x.m from s x join s y on x.m = y.m and x.n = y.n for share of x) l union (select m from s order by m, n limit 90)) q
+count:int8 | count:int8
+16 | 16
+-- SELECT 1
+
+> select count(*) from (select m from (select x.m, count(*) over () c from s x join s y on x.m = y.m and x.n = y.n) w where c > 0 intersect all (select m from s order by m, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from ((select m from s order by m, n limit 90) except all (select m from (select x.m, count(*) over () c from s x join s y on x.m = y.m and x.n = y.n) w where c > 0)) q
+count:int8
+0
+-- SELECT 1
+
+> select count(*), count(distinct m) from (select m from (select x.m, count(*) over () c from s x join s y on x.m = y.m and x.n = y.n) w where c > 0 union (select m from s order by m, n limit 90)) q
+count:int8 | count:int8
+16 | 16
+-- SELECT 1
+
+> select count(*) from (select m from (select x.m, generate_series(1, 2) g from s x join s y on x.m = y.m and x.n = y.n) f intersect all (select m from s order by m, n limit 90)) q
+count:int8
+90
+-- SELECT 1
+
+> select count(*) from ((select m from s order by m, n limit 90) except all (select m from (select x.m, generate_series(1, 2) g from s x join s y on x.m = y.m and x.n = y.n) f)) q
+count:int8
+0
+-- SELECT 1
+
+> select count(*), count(distinct m) from (select m from (select x.m, generate_series(1, 2) g from s x join s y on x.m = y.m and x.n = y.n) f union (select m from s order by m, n limit 90)) q
+count:int8 | count:int8
+16 | 16
+-- SELECT 1
+
+> select count(*) from ((select x.m from s x join s y on x.m = y.m and x.n = y.n except select m from s where n < 0) intersect all (select m from s order by m, n limit 90)) q
+count:int8
+4
+-- SELECT 1
+
+> select count(*) from ((select m from s order by m, n limit 90) except all ((select x.m from s x join s y on x.m = y.m and x.n = y.n except select m from s where n < 0))) q
+count:int8
+86
+-- SELECT 1
+
+> select count(*), count(distinct m) from ((select x.m from s x join s y on x.m = y.m and x.n = y.n except select m from s where n < 0) union (select m from s order by m, n limit 90)) q
+count:int8 | count:int8
+16 | 16
+-- SELECT 1
+
+> reset all
+-- RESET
+
+> \c postgres
+
+> DROP DATABASE locale_oss
+-- DROP DATABASE
+
