@@ -13,7 +13,12 @@
 //! - The owner dies between a transaction's offsets and its end: the next one commits it with them.
 //! - The write-ahead log stays short while a stream is written to, a takeover reads only what it
 //!   needs of it, and a transaction that's open longer than that is still there.
+//! - The next owner knows the producer of every record it has: after a kill, whether or not the
+//!   client had its answer, and in an open transaction.
 //! - Two nodes believing they own a stream: the one that claimed it last is the only writer.
+//! - What began under an earlier tenure of a stream ends with it: a compaction, a topic a request
+//!   kept, an append, a transaction's end.
+//! - A compacted topic's offsets go on after a takeover, whatever compaction dropped at its end.
 //! - A branch of records acknowledged only in the write-ahead log has every one of them.
 
 mod common;
@@ -22,8 +27,9 @@ use bytes::Bytes;
 use common::client::Conn;
 use common::{init_tracing, temp_dir, test_config};
 use futures::future::BoxFuture;
-use kafka_protocol::messages::{BrokerId, FetchRequest, SaslAuthenticateRequest, SaslHandshakeRequest, TopicName, fetch_request};
-use kafka_protocol::protocol::StrBytes;
+use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
+use kafka_protocol::messages::{BrokerId, FetchRequest, ProduceRequest, ProduceResponse, ResponseHeader, SaslAuthenticateRequest, SaslHandshakeRequest, TopicName, fetch_request};
+use kafka_protocol::protocol::{Decodable, StrBytes};
 use rdkafka::ClientContext;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
@@ -39,6 +45,7 @@ use std::time::{Duration, Instant};
 use stream_broker::fleet::{self, Hop, Io, Splicer};
 use stream_broker::store::{Settings, WalRow};
 use stream_broker::{Broker, server};
+use stream_log::batch::{self, BatchOptions, NewRecord};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -69,6 +76,9 @@ on_every_backend!(
     the_write_ahead_log_stays_short_under_steady_writes,
     a_takeover_reads_what_it_needs,
     a_transaction_outlasts_the_write_ahead_log,
+    a_producer_goes_on_after_a_kill_without_an_answer,
+    a_producer_goes_on_after_a_kill_with_its_answer,
+    a_new_owner_shows_no_open_transaction,
 );
 
 type Registry = Arc<RwLock<HashMap<String, Arc<Broker>>>>;
@@ -117,6 +127,10 @@ struct Fleet {
     /// How long the write-ahead log is kept, and how often it's looked at.
     retain: Duration,
     clean_interval_ms: u64,
+    /// How long the write-ahead log gathers. (Chunks are uploaded every 100 ms.)
+    linger: Duration,
+    /// How long a transaction's end waits for its markers.
+    markers_timeout: Duration,
 }
 
 struct TestNode {
@@ -147,7 +161,7 @@ impl Fleet {
         let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.join("catalog.db")), "streams").unwrap();
         // One object store for every node (S3 under one prefix with ROLL_E2E_S3_BUCKET).
         let storage = test_config(&dir).storage;
-        Some(Fleet { leases, scale, db, dir, storage, registry: Registry::default(), unanswered: Arc::default(), lazy_uploads: false, retain: Duration::from_secs(60), clean_interval_ms: 200 })
+        Some(Fleet { leases, scale, db, dir, storage, registry: Registry::default(), unanswered: Arc::default(), lazy_uploads: false, retain: Duration::from_secs(60), clean_interval_ms: 200, linger: Duration::from_millis(5), markers_timeout: T })
     }
 
     fn timings(&self, id: &str, url: &str) -> ClusterConfig {
@@ -183,12 +197,13 @@ impl Fleet {
         config.http_url = http_url.clone();
         config.default_stream = Some("test".into());
         config.clean_interval_ms = self.clean_interval_ms;
+        config.txn.markers_timeout = self.markers_timeout;
         if self.lazy_uploads {
             config.upload.min_bytes = 64 << 20;
             config.upload.max_age_ms = 600_000;
         }
         let mut f = fleet::Fleet::new(cluster.clone(), Arc::new(InProcess { nodes: self.registry.clone(), unanswered: self.unanswered.clone() }));
-        f.linger = Duration::from_millis(5);
+        f.linger = self.linger;
         f.retain = self.retain;
         let broker = Broker::on_fleet(config, self.db.clone(), f).await.unwrap();
         self.registry.write().unwrap().insert(id.to_string(), broker.clone());
@@ -699,6 +714,105 @@ async fn a_transaction_outlasts_the_write_ahead_log(kind: Kind) {
     .await;
 }
 
+/// `n` records of one idempotent producer, from sequence number `seq` on.
+fn numbered(seq: i32, n: i32) -> Bytes {
+    let recs: Vec<NewRecord> = (seq..seq + n).map(|i| NewRecord { value: Some(Bytes::from(i.to_string())), ..Default::default() }).collect();
+    batch::build(&recs, BatchOptions { producer_id: 77_000, producer_epoch: 0, base_sequence: seq, attributes: 0 }, stream_broker::ids::now_ms())
+}
+
+/// Produce with `acks=all`: the error code, or `None` if there was no answer within `wait`.
+async fn produce(c: &mut Conn, topic: &str, records: Bytes, wait: Duration) -> Option<i16> {
+    let p = PartitionProduceData::default().with_records(Some(records));
+    let t = TopicProduceData::default().with_name(TopicName(StrBytes::from_string(topic.into()))).with_partition_data(vec![p]);
+    let req = ProduceRequest::default().with_acks(-1).with_timeout_ms(20_000).with_topic_data(vec![t]);
+    c.send(9, &req).await;
+    let mut frame = tokio::time::timeout(wait, c.recv_frame()).await.ok().flatten()?;
+    let _ = ResponseHeader::decode(&mut frame, 1).unwrap();
+    Some(ProduceResponse::decode(&mut frame, 9).unwrap().responses[0].partition_responses[0].error_code)
+}
+
+async fn a_producer_goes_on_after_a_kill_without_an_answer(kind: Kind) {
+    killed_beside_an_upload(kind, false).await;
+}
+
+async fn a_producer_goes_on_after_a_kill_with_its_answer(kind: Kind) {
+    killed_beside_an_upload(kind, true).await;
+}
+
+/// The owner is killed while a batch waits for the write-ahead log's next object and chunks are
+/// uploaded all the time, before or after its client had an answer. That one carries on where it was,
+/// and each record is there once and in order.
+async fn killed_beside_an_upload(kind: Kind, answered: bool) {
+    let Some(mut f) = Fleet::new(kind, "known") else { return };
+    f.linger = Duration::from_secs(1);
+    let nodes = f.nodes(&["a", "b", "c"]).await;
+    let (owner, via) = owner_and_other(&nodes);
+    let id = stream_id(owner);
+    assert!(http_produce(&via.http, "events", "first").await.status().is_success());
+    let mut c = Conn::connect(&via.kafka).await;
+    assert_eq!(produce(&mut c, "events", numbered(0, 2), T).await, Some(0));
+    // The next owner will know the producer from the write-ahead log.
+    let started = Instant::now();
+    loop {
+        let (b, sid) = (owner.broker.clone(), id.clone());
+        let rows = blocking(move || b.store.wal(&sid).unwrap()).await;
+        if rows.iter().flat_map(|r| &r.ends).any(|e| e.3 >= 3) {
+            break;
+        }
+        assert!(started.elapsed() < T, "the write-ahead log never had the first batch");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let got = produce(&mut c, "events", numbered(2, 3), if answered { T } else { Duration::from_millis(400) }).await;
+    assert!(!answered || got == Some(0), "{got:?}");
+    owner.broker.halt().await;
+    f.kill(owner);
+    eventually("a takeover", T, || nodes.iter().any(|n| n.id != owner.id && serving(n, &id))).await;
+    let mut c = Conn::connect(&via.kafka).await;
+    if !answered {
+        assert_eq!(produce(&mut c, "events", numbered(2, 3), T).await, Some(0), "the same batch again");
+    }
+    assert_eq!(produce(&mut c, "events", numbered(5, 3), T).await, Some(0), "the next one (45: out of order)");
+    let want: Vec<String> = std::iter::once("first".to_string()).chain((0..8).map(|i| i.to_string())).collect();
+    assert_eq!(http_read(&via.http, "events").await, want);
+}
+
+/// The owner is killed with a transaction open. Until it's committed nobody reads its records from
+/// the next one either, whichever way they got there.
+async fn a_new_owner_shows_no_open_transaction(kind: Kind) {
+    let Some(mut f) = Fleet::new(kind, "opentx") else { return };
+    f.linger = Duration::from_secs(2);
+    let nodes = f.nodes(&["a", "b", "c"]).await;
+    let (owner, via) = owner_and_other(&nodes);
+    let id = stream_id(owner);
+    assert!(http_produce(&via.http, "out", "0").await.status().is_success());
+    let addr = via.kafka.clone();
+    let tx = blocking(move || {
+        let tx: BaseProducer = client(&addr).set("transactional.id", "open").set("linger.ms", "2").create().unwrap();
+        tx.init_transactions(T).unwrap();
+        tx.begin_transaction().unwrap();
+        for i in 1..4 {
+            tx.send(BaseRecord::to("out").key("k").payload(&i.to_string())).map_err(|(e, _)| e).unwrap();
+        }
+        // Sent, and in a chunk if it's going to be.
+        let until = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < until {
+            tx.poll(Duration::from_millis(20));
+        }
+        tx
+    })
+    .await;
+    owner.broker.halt().await;
+    f.kill(owner);
+    eventually("a takeover", T, || nodes.iter().any(|n| n.id != owner.id && serving(n, &id))).await;
+    let addr = via.kafka.clone();
+    blocking(move || {
+        assert_eq!(read_all(&consumer(&addr), "out", 1).len(), 1, "the transaction is still open");
+        tx.commit_transaction(T).unwrap();
+        assert_eq!(read_all(&consumer(&addr), "out", 4).iter().map(|(_, v)| *v).collect::<Vec<_>>(), [0, 1, 2, 3]);
+    })
+    .await;
+}
+
 /// Two nodes both believe they own the stream (a lease moved under a frozen owner): the one that
 /// claimed it last is the only one that can acknowledge anything. The other's write fails and
 /// is never visible; the stream carries on with an owner that claims it properly. That can be done
@@ -845,4 +959,261 @@ async fn a_branch_has_every_acknowledged_record() {
     assert!(http_produce(&via.http, "orders", "parent").await.status().is_success());
     assert_eq!(http_records(&via.http, &id, "orders").await.last().unwrap(), &(20, "branch".to_string()));
     assert_eq!(http_records(&via.http, "test", "orders").await.last().unwrap(), &(20, "parent".to_string()));
+}
+
+// ── what's left of an earlier tenure, and what compaction leaves at the end of a topic ──
+//
+// These don't depend on how a lease is held, so they run on the memory backend only.
+
+/// Make `topic` with `configs`, through the HTTP API.
+async fn create_topic(n: &TestNode, topic: &str, configs: serde_json::Value) {
+    let r = reqwest::Client::new().post(format!("{}/v1/streams/test/topics", n.http)).json(&serde_json::json!({ "name": topic, "configs": configs })).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+}
+
+/// Append records with keys in one batch, and answer the last one's offset. (`None`: a tombstone.)
+async fn append(n: &TestNode, topic: &str, records: &[(&str, Option<&str>)]) -> i64 {
+    let records: Vec<_> = records.iter().map(|(k, v)| serde_json::json!({ "key": k, "value": v })).collect();
+    let r = reqwest::Client::new().post(format!("{}/v1/streams/test/topics/{topic}/records", n.http)).json(&serde_json::json!({ "records": records })).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let v: serde_json::Value = r.json().await.unwrap();
+    v["offsets"].as_array().unwrap().last().unwrap()["offset"].as_i64().unwrap()
+}
+
+/// The numbers a consumer reads from the start of `topic`.
+async fn consume(n: &TestNode, topic: &'static str, count: usize) -> Vec<usize> {
+    let addr = n.kafka.clone();
+    blocking(move || read_all(&consumer(&addr), topic, count).into_iter().map(|(_, v)| v).collect()).await
+}
+
+/// The chunks of `topic`'s only partition.
+fn chunks(n: &TestNode, stream: &str, topic: &str) -> Vec<stream_log::Chunk> {
+    let t = n.broker.store.topics_of(stream).unwrap().into_iter().find(|t| t.name == topic).unwrap();
+    n.broker.store.chunks(&t.id, 0).unwrap()
+}
+
+/// Every record up to `last` is in a chunk.
+async fn uploaded(n: &TestNode, stream: &str, topic: &str, last: i64) {
+    eventually("a chunk", T, || chunks(n, stream, topic).last().is_some_and(|c| c.last == last)).await;
+}
+
+/// Kill `old`, and have a new node take its stream over.
+async fn replace(f: &Fleet, old: TestNode, id: &str, stream: &str) -> TestNode {
+    old.broker.halt().await;
+    f.kill(&old);
+    let n = f.join(id).await;
+    eventually("a takeover", T, || serving(&n, stream)).await;
+    n
+}
+
+/// The only node hands the stream off, so it's the next owner too.
+async fn next_tenure(n: &TestNode, stream: &str) {
+    let was = n.broker.store.tenure(stream);
+    assert!(n.cluster.handoff(&fleet::key(stream)));
+    eventually("the next tenure", T, || serving(n, stream) && n.broker.store.tenure(stream).is_some_and(|g| Some(g) != was)).await;
+}
+
+/// Compaction drops the last record of a topic (an expired tombstone). The offset it had stays given
+/// out, and what's appended after it is found by whoever takes the stream over next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn an_offset_is_given_out_once_whatever_compaction_drops() {
+    let mut f = Fleet::new(Kind::Memory, "compacted-end").unwrap();
+    f.retain = Duration::from_millis(100);
+    let a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    create_topic(&a, "state", serde_json::json!({ "cleanup.policy": "compact", "delete.retention.ms": "0", "min.cleanable.dirty.ratio": "0", "min.compaction.lag.ms": "0" })).await;
+    assert_eq!(append(&a, "state", &[("a", Some("1"))]).await, 0);
+    assert_eq!(append(&a, "state", &[("b", None)]).await, 1);
+    uploaded(&a, &id, "state", 1).await;
+    eventually("an empty write-ahead log", T, || a.broker.store.wal(&id).unwrap().is_empty()).await;
+    f.lazy_uploads = true;
+    let b = replace(&f, a, "b", &id).await;
+    eventually("a compaction", T, || chunks(&b, &id, "state").iter().any(|c| c.key.contains(".c"))).await;
+    assert_eq!(consume(&b, "state", 1).await, [1], "the tombstone is gone");
+    // From the chunks alone, then from them and the write-ahead log.
+    let c = replace(&f, b, "c", &id).await;
+    assert_eq!(append(&c, "state", &[("c", Some("3"))]).await, 2);
+    let d = replace(&f, c, "d", &id).await;
+    assert_eq!(append(&d, "state", &[("d", Some("4"))]).await, 3);
+    assert_eq!(consume(&d, "state", 3).await, [1, 3, 4]);
+}
+
+/// The same, of a chunk whose row doesn't tell the offsets it lost at its end: the write-ahead log
+/// goes on within a batch the chunk has a part of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_compacted_chunk_may_end_within_a_batch_of_the_write_ahead_log() {
+    let f = Fleet::new(Kind::Memory, "compacted-across").unwrap();
+    let a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    create_topic(&a, "state", serde_json::json!({ "cleanup.policy": "compact" })).await;
+    assert_eq!(append(&a, "state", &[("a", Some("1")), ("b", Some("2")), ("c", Some("3"))]).await, 2);
+    uploaded(&a, &id, "state", 2).await;
+    a.broker.halt().await;
+    let one = batch::build(&[NewRecord { key: Some("a".into()), value: Some("1".into()), ..Default::default() }], BatchOptions::default(), stream_broker::ids::now_ms());
+    let (key, len) = (format!("streams/{id}/0-0.c1.t1.kb"), one.len() as i64);
+    a.broker.objects.put(&key, one).await.unwrap();
+    let db = f.db.clone();
+    blocking(move || db.write(|c| -> code_sql::Result<()> { c.execute("UPDATE chunks SET last = 0, key = ?1, bytes = ?2", code_sql::params![key, len]).map(drop) }).unwrap()).await;
+    let b = replace(&f, a, "b", &id).await;
+    assert_eq!(append(&b, "state", &[("d", Some("4"))]).await, 3);
+    assert_eq!(consume(&b, "state", 2).await, [1, 4]);
+}
+
+/// A compaction that began under an earlier tenure is over when a later one has the stream, on the
+/// same node too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_compaction_ends_with_its_tenure() {
+    let mut f = Fleet::new(Kind::Memory, "late-compaction").unwrap();
+    f.clean_interval_ms = 3_600_000;
+    let a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    create_topic(&a, "state", serde_json::json!({ "cleanup.policy": "compact", "min.cleanable.dirty.ratio": "0", "min.compaction.lag.ms": "0" })).await;
+    for v in ["1", "2", "3"] {
+        append(&a, "state", &[("k", Some(v))]).await;
+    }
+    uploaded(&a, &id, "state", 2).await;
+    let open = || async {
+        next_tenure(&a, &id).await;
+        http_read(&a.http, "state").await;
+        let s = a.broker.stream(&id).unwrap();
+        let t = s.topic("state").unwrap();
+        let p = t.partition(0).unwrap();
+        let log = p.loaded().unwrap();
+        (s, t, p, log)
+    };
+    let (_, _, _, old) = open().await;
+    let (s, t, p, log) = open().await;
+    a.broker.compact_partition(&s, &t, &p, &log).await.unwrap().expect("a compaction");
+    let now = chunks(&a, &id, "state");
+    assert!(a.broker.compact_partition(&s, &t, &p, &old).await.is_err());
+    assert_eq!(chunks(&a, &id, "state"), now, "the later tenure's chunks stay");
+    append(&a, "state", &[("k", Some("4"))]).await;
+    assert_eq!(http_read(&a.http, "state").await, ["3", "4"]);
+}
+
+/// A request holds a topic while this node loses the stream and gets it back. It opens no log of its
+/// own beside the one the stream has now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_topic_kept_from_an_earlier_tenure_opens_no_log() {
+    let mut f = Fleet::new(Kind::Memory, "kept-topic").unwrap();
+    f.clean_interval_ms = 3_600_000;
+    let a = f.nodes(&["a"]).await.remove(0);
+    let (id, b) = (stream_id(&a), a.broker.clone());
+    assert!(http_produce(&a.http, "out", "0").await.status().is_success());
+    let kept = b.stream(&id).unwrap().topic("out").unwrap();
+    let p = kept.partition(0).unwrap();
+    next_tenure(&a, &id).await;
+    let now = b.stream(&id).unwrap().topic("out").unwrap();
+    b.log(&now, &now.partition(0).unwrap()).unwrap();
+    assert!(b.log(&kept, &p).is_err(), "two logs on the same files");
+    assert!(http_produce(&a.http, "out", "1").await.status().is_success());
+    assert_eq!(http_read(&a.http, "out").await, ["0", "1"]);
+}
+
+/// Nothing is appended to a stream until its next owner has replayed it, so every confirmed record
+/// is there afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn appends_wait_until_a_stream_is_replayed() {
+    let mut f = Fleet::new(Kind::Memory, "early-append").unwrap();
+    f.lazy_uploads = true;
+    f.clean_interval_ms = 3_600_000;
+    let a = f.nodes(&["a"]).await.remove(0);
+    let (id, b) = (stream_id(&a), a.broker.clone());
+    let confirmed: Vec<String> = (0..250).map(|i| i.to_string()).collect();
+    for v in &confirmed {
+        assert!(http_produce(&a.http, "out", v).await.status().is_success());
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let early = tokio::spawn({
+        let (b, id, stop) = (b.clone(), id.clone(), stop.clone());
+        async move {
+            let mut early = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let s = b.stream(&id).unwrap();
+                let recovering = || matches!(s.tenure.serving(), fleet::Serving::Recovering { .. });
+                if recovering() && let Some(t) = s.topic("out") && let Some(p) = t.partition(0) {
+                    let one = batch::build(&[NewRecord { value: Some("early".into()), ..Default::default() }], BatchOptions::default(), stream_broker::ids::now_ms());
+                    // (Replayed between the two: then it's no early one.)
+                    early += (stream_broker::handlers::produce::append(&b, &s, &t, &p, &[one]).is_ok() && recovering()) as usize;
+                }
+                tokio::time::sleep(Duration::from_micros(200)).await;
+            }
+            early
+        }
+    });
+    b.halt().await;
+    next_tenure(&a, &id).await;
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(early.await.unwrap(), 0, "appended before everything was replayed");
+    let got = http_read(&a.http, "out").await;
+    assert_eq!(confirmed.iter().filter(|v| !got.contains(v)).count(), 0, "confirmed records are missing");
+}
+
+/// Two requests of a transaction still wait when the stream has a new tenure and the client has gone
+/// on there: whatever they knew of the transaction is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_transactions_requests_end_with_their_tenure() {
+    let mut f = Fleet::new(Kind::Memory, "old-transaction").unwrap();
+    f.linger = Duration::from_secs(1);
+    f.clean_interval_ms = 3_600_000;
+    f.markers_timeout = Duration::from_secs(6);
+    let a = f.nodes(&["a"]).await.remove(0);
+    let (id, b) = (stream_id(&a), a.broker.clone());
+    assert!(http_produce(&a.http, "out", "0").await.status().is_success());
+    let parts = [("out".to_string(), 0)];
+    let old = b.txns.init(&b, &id, Some("x"), 60_000, -1, -1).await;
+    assert_eq!((old.error, old.epoch), (0, 0));
+    b.txns.add_partitions(&b, &id, "x", old.producer_id, old.epoch, &parts).await.unwrap();
+    // (Something still holds the log, so the first request waits for its markers until it gives up.)
+    let held = b.stream(&id).unwrap().topic("out").unwrap().partition(0).unwrap().loaded().unwrap();
+    let (b2, id2) = (b.clone(), id.clone());
+    let end = tokio::spawn(async move { b2.txns.end(&b2, &id2, "x", old.producer_id, old.epoch, true).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (b2, id2) = (b.clone(), id.clone());
+    let init = tokio::spawn(async move { b2.txns.init(&b2, &id2, Some("x"), 60_000, -1, -1).await.error });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    b.halt().await;
+    next_tenure(&a, &id).await;
+    let new = b.txns.init(&b, &id, Some("x"), 60_000, -1, -1).await;
+    assert_eq!(new.error, 0);
+    b.txns.add_partitions(&b, &id, "x", new.producer_id, new.epoch, &parts).await.unwrap();
+    let row = || {
+        let t = b.store.txns_of(&id).unwrap().remove(0);
+        (t.state, t.epoch, t.started_at)
+    };
+    let now = row();
+    assert!(!init.is_finished() && !end.is_finished(), "too late for what this is about");
+    let _ = (end.await.unwrap(), init.await.unwrap());
+    drop(held);
+    assert_eq!(row(), now);
+    b.txns.end(&b, &id, "x", new.producer_id, new.epoch, true).await.unwrap();
+}
+
+/// Another node claims a stream whose owner keeps its lease. Whichever write of the owner is refused
+/// first, one to a log or not, the stream is served again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_stream_claimed_elsewhere_is_served_again_whichever_write_notices() {
+    let mut f = Fleet::new(Kind::Memory, "claimed-write").unwrap();
+    f.clean_interval_ms = 3_600_000;
+    let nodes = f.nodes(&["a", "b"]).await;
+    let (owner, other) = owner_and_other(&nodes);
+    let id = stream_id(owner);
+    // (Any request, so that the stream is served there. Then a topic nobody has read or written yet.)
+    assert!(http_produce(&owner.http, "first", "0").await.status().is_success());
+    let (b, stream) = (owner.broker.clone(), id.clone());
+    blocking(move || b.create_topic(&b.stream(&stream).unwrap(), "out", 1, -1, Default::default(), false).unwrap()).await;
+    assert!(owner.broker.stream(&id).unwrap().topic("out").unwrap().partition(0).unwrap().loaded().is_none(), "it isn't open");
+    let row = stream_broker::store::OffsetRow { topic: "out".into(), partition: 0, offset: 0, leader_epoch: -1, metadata: None, committed_at: 1 };
+    let (a, b, stream) = (owner.broker.clone(), other.broker.clone(), id.clone());
+    blocking(move || {
+        b.store.claim(&stream, "somebody").unwrap();
+        assert!(a.store.commit_offsets(&stream, "g", &[row]).is_err());
+    })
+    .await;
+    let started = Instant::now();
+    while !http_produce(&owner.http, "out", "1").await.status().is_success() {
+        assert!(started.elapsed() < T, "nobody serves the stream");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(http_read(&other.http, "out").await, ["1"]);
 }
