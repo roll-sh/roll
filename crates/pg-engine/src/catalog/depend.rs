@@ -500,9 +500,10 @@ fn depends_scoped(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> V
 
 /// What the objects of `scope` depend on, and those of the kinds a `Scope` doesn't name for which `made` (class, oid) holds: class and oid.
 pub fn references(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: &Scope, made: impl Fn(u32, u32) -> bool) -> BTreeSet<(u32, u32)> {
+    let checks: BTreeSet<u32> = (pick_b(&cat.domains, Some(&scope.domains))).flat_map(|d| (0..d.checks.len()).map(|i| domain_constraint_oid(d, i))).collect();
     let of = |d: &Depend| match entity_of(cat, d.obj) {
         Some(e) if e != Entity::Always => scope.has(e),
-        _ => made(d.obj.0, d.obj.1),
+        _ => made(d.obj.0, d.obj.1) || d.obj.0 == CONSTRAINT && checks.contains(&d.obj.1),
     };
     depends_in(ctx, cat, scope).iter().filter(|d| of(d)).map(|d| (d.refobj.0, d.refobj.1)).collect()
 }
@@ -1905,6 +1906,10 @@ fn function_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, f: &Arc<super::Function>,
         ty(t, f.out_domains.get(i).copied().flatten());
     }
     ty(&f.ret, f.ret_domain);
+    // (ALTER FUNCTION .. SUPPORT.)
+    if f.support != 0 {
+        out.add((PROC, f.oid, 0), (PROC, f.support, 0), 'n');
+    }
     if let Some(a) = &f.agg {
         ty(&a.transtype, None);
         if let Some(m) = &a.mtranstype {
