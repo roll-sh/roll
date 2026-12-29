@@ -7701,14 +7701,21 @@ impl Ddl<'_, '_> {
         if t.is_foreign() {
             return Ok(());
         }
-        // (By the text too: a function's body put in its place may not read the column.)
+        // (By what they depend on: a whole row is none of its columns, and one whose text calls a function may show it only there.)
+        let ta = Arc::new(t.clone());
+        let ctx = self.ctx.reading_catalog(Arc::new({
+            let mut cat = self.cat.clone();
+            cat.put_table(t.clone());
+            cat
+        }));
         let on_them = |name: &str| {
             t.constraints.iter().any(|c| {
-                c.validated && c.name == name && matches!(&c.kind, ConstraintKind::Check { expr, .. } if columns.iter().any(|&i| view_mentions(&expr.sql, &t.columns[i].name)))
+                c.validated
+                    && c.name == name
+                    && matches!(&c.kind, ConstraintKind::Check { expr, .. } if crate::catalog::depend::check_columns(&ctx, &ta, expr).iter().any(|a| columns.iter().any(|&i| *a as usize == i + 1)))
             })
         };
-        let valid = |name: &str| t.constraints.iter().any(|c| c.validated && c.name == name && matches!(c.kind, ConstraintKind::Check { .. }));
-        let checks: Vec<_> = rules.checks.iter().filter(|(name, e)| on_them(name) || valid(name) && e.columns().iter().any(|c| columns.contains(c))).collect();
+        let checks: Vec<_> = rules.checks.iter().filter(|(name, _)| on_them(name)).collect();
         let domains: Vec<_> = columns.iter().filter_map(|&i| rules.domain_checks[i].as_ref().map(|d| (i, d))).collect();
         if checks.is_empty() && domains.is_empty() {
             return Ok(());
