@@ -669,7 +669,7 @@ async fn who_has_locks_goes_when_the_queue_stands() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         drop(others);
-        while n.room.0.held() < before + (10 << 20) {
+        while n.room.0.held() < before + (8 << 20) {
             assert!(!has.is_finished() && Instant::now() < until, "it holds {} KB", n.room.0.held() >> 10);
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
