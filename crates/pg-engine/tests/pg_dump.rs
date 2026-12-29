@@ -1,5 +1,5 @@
 //! pg_dump, pg_restore, pg_dumpall and psql round trips against the engine and the reference
-//! PostgreSQL 18.6, driven by PostgreSQL 18.6's own client programs. Two `#[ignore]`d tests;
+//! PostgreSQL 18.6, driven by PostgreSQL 18.6's own client programs. `#[ignore]`d tests;
 //! scores and the classified differences are in `tests/pg_dump/STATUS.md`.
 //!
 //! - `pg_dump_tap`: PostgreSQL's pg_dump TAP tests (`src/bin/pg_dump/t/*.pl` at REL_18_6, the
@@ -13,6 +13,8 @@
 //!   each side's custom dump restored into a fresh database on the other side with
 //!   pg_restore, and each plain dump with psql, the restores' errors counted and the restored
 //!   databases dumped again and compared; pg_dumpall's globals compared.
+//! - `pg_dump_of_a_renamed_collation`: a database of an older build (`tests/data/old_renamed.sql`), upgraded, dumped and restored
+//!   into an empty one: every table there with all its rows. Needs no reference server.
 //!
 //! ```text
 //! PGDUMP_DIR=~/.cache/x/pgdump PGREGRESS_DIR=~/.cache/x/pgregress \
@@ -887,3 +889,38 @@ fn write_report(cfg: &Config, lines: &[Line]) {
     std::fs::write(cfg.report_dir.join("REPORT.md"), s).unwrap();
 }
 
+/// A collation renamed under an older build leaves CHECKs that its rows break (`tests/data/old_renamed.sql`). Marked valid as they
+/// were, they stood in the dump's CREATE TABLE, and a restore refused the COPY: the table came out empty.
+#[test]
+#[ignore = "runs PostgreSQL's pg_dump and psql in a client container"]
+fn pg_dump_of_a_renamed_collation() {
+    let cfg = Config::from_env();
+    let data = cfg.dir.join("renamed-data");
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::create_dir_all(&data).unwrap();
+    let tgz = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/old_renamed.tar.gz");
+    assert!(Command::new("tar").arg("xzf").arg(tgz).arg("-C").arg(&data).status().unwrap().success());
+    let _engine = Engine::start(&engine_bin(&cfg), &data, cfg.port, &cfg.dir.join("renamed.log"));
+    let ask = |db: &str, sql: &str| {
+        let o = client(&cfg, cfg.port, &["psql", "-X", "-qAt", "-d", db, "-c", sql], None);
+        assert_eq!(o.code, 0, "{sql}: {}", o.stderr);
+        o.stdout.trim().to_string()
+    };
+    let dump = client(&cfg, cfg.port, &["pg_dump", "postgres"], None);
+    assert_eq!(dump.code, 0, "{}", dump.stderr);
+    ask("postgres", "CREATE DATABASE restored TEMPLATE template0");
+    let (_, errors) = psql(&cfg, cfg.port, "restored", &dump.stdout);
+    assert!(errors.is_empty(), "the restore: {errors:#?}");
+    for (table, n) in [("plain", 20), ("gen", 6), ("simple", 4), ("only broken", 3), ("child", 1), ("fine", 2), ("parts1", 1), ("parts2", 1), ("uniq", 3)] {
+        assert_eq!(ask("restored", &format!("SELECT count(*) FROM {table}")), n.to_string(), "rows of {table}");
+        // (Generated values are computed anew by a restore: as their expressions say now, in every row.)
+        if !matches!(table, "gen" | "simple") {
+            let all = format!("SELECT string_agg(x::text, ',' ORDER BY x::text) FROM {} x", table.trim_start_matches("only "));
+            assert_eq!(ask("restored", &all), ask("postgres", &all), "{table}");
+        }
+    }
+    let stale = "SELECT count(*) FROM gen WHERE is_a IS DISTINCT FROM (k = 'A') OR below <> CASE WHEN k < 'b' THEN 1 ELSE 0 END OR twice <> id * 2";
+    assert_eq!(ask("restored", stale), "0");
+    let not_valid = "SELECT string_agg(c, ' ' ORDER BY c) FROM (SELECT conrelid::regclass || '.' || conname c FROM pg_constraint WHERE contype = 'c' AND NOT convalidated AND conrelid <> 'parts'::regclass) q";
+    assert_eq!(ask("restored", not_valid), "broken.is_a child.is_a parts1.part_a");
+}

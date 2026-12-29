@@ -1418,3 +1418,45 @@ fn an_exclusion_constraint_over_conflicting_rows_checks_the_new_ones() {
         assert!(line.contains("delete the ones the detail names") && line.contains("REINDEX") && !line.contains("search_path"), "{line}");
     }
 }
+
+/// A collation renamed under a build from before names format 2: every column that named it is one of the default collation since,
+/// whatever wrote the rows (`tests/data/old_renamed.sql`). Nobody can tell which is meant, so the upgrade changes no value; but it
+/// names each stored generated column that reads such a column (its rows can be of both), and a CHECK that a row breaks now isn't
+/// valid any more: a dump puts it after the rows, and keeps them (`pg_dump`'s `pg_dump_of_a_renamed_collation`).
+#[test]
+fn what_reads_a_renamed_collations_column_is_told_and_its_checks_looked_at() {
+    let log = logged();
+    let dir = tempfile::tempdir().unwrap();
+    let tgz = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/old_renamed.tar.gz");
+    assert!(std::process::Command::new("tar").arg("xzf").arg(tgz).arg("-C").arg(dir.path()).status().unwrap().success());
+    let mut said = Vec::new();
+    for round in 0..2 {
+        let from = log.lock().unwrap().len();
+        let engine = open(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        // Every row is there, with the values it had: 'a' from before the rename is 'A', the one from after it isn't.
+        assert_eq!(rows(&mut s, "SELECT string_agg(id || k || CASE WHEN is_a THEN 't' ELSE 'f' END || below || ' ' || twice, ', ' ORDER BY id) FROM gen"), [r#"Text("1at1 2, 2At1 4, 3Bf0 6, 4bf0 8, 5af1 10, 6At1 12")"#]);
+        for (table, n) in [("plain", 20), ("simple", 4), ("broken", 4), ("child", 1), ("fine", 2), ("parts", 2), ("uniq", 3)] {
+            assert_eq!(rows(&mut s, &format!("SELECT count(*) FROM {table}")), [format!("Int8({n})")], "{table}");
+        }
+        // Those a row breaks aren't valid, the others are.
+        let checks = |valid: bool| format!("SELECT string_agg(conrelid::regclass || '.' || conname, ' ' ORDER BY conrelid::regclass::text COLLATE \"C\", conname) FROM pg_constraint WHERE contype = 'c' AND convalidated = {valid} AND conrelid::regclass::text IN ('broken', 'child', 'fine', 'parts1', 'parts2')");
+        assert_eq!(rows(&mut s, &checks(false)), [r#"Text("broken.is_a child.is_a parts1.part_a")"#], "round {round}");
+        assert_eq!(rows(&mut s, &checks(true)), [r#"Text("broken.positive child.positive fine.not_z parts2.part_a")"#], "round {round}");
+        // New rows are checked all the same.
+        let e = s.query("INSERT INTO broken VALUES (9, 'a', 9)").unwrap_err();
+        assert!(e.message.contains("violates check constraint \"is_a\""), "{}", e.message);
+        drop(s);
+        engine.shutdown();
+        said.push(String::from_utf8_lossy(&log.lock().unwrap()[from..]).to_string());
+    }
+    // The report names what somebody has to look at, once, and nothing else. (Other tests of this binary log beside this one.)
+    let named = |text: &str, what: &str| text.lines().any(|l| l.contains("upgrade report") && l.contains(what));
+    for what in ["is_a of table public.gen", "below of table public.gen", "x of table public.simple", "is_a of table public.broken", "is_a of table public.child", "part_a of table public.parts1"] {
+        assert!(named(&said[0], what), "{what} isn't told: {}", said[0]);
+        assert!(!named(&said[1], what), "{what} is told again: {}", said[1]);
+    }
+    for what in ["twice of table public.gen", "positive of table public.broken", "not_z of table public.fine"] {
+        assert!(!named(&said[0], what), "{what} is told: {}", said[0]);
+    }
+}
