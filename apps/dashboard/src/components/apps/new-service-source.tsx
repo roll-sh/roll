@@ -2,7 +2,7 @@ import { Database, FileCode2, FileUp, FolderUp, GitBranch, Image, LayoutTemplate
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ApiError, codeApi, type GithubInstallation, type Owner, type Repo } from "@/lib/code-api";
 import { STARTERS, starterFiles } from "@/lib/starters";
-import { TEMPLATES } from "@/lib/templates";
+import { useTemplates } from "@/lib/use-templates";
 import { walkArrows } from "../menu-keys";
 import { RepoMark } from "../code/host-mark";
 import { FootButton, Group, MakeButton, MakeHead, PickFoot, PickRow, PickRowsLoading, SearchField, Tile } from "../workspace/pick-row";
@@ -225,10 +225,11 @@ const FILES = "roll.toml, Compose, render.yaml, fly.toml…";
 
 /** The templates, each deployed into the project from its own page, and a file of one's own. */
 export function TemplatePane({ project, onFile }: { project: string; onFile: () => void }) {
+  const templates = useTemplates();
   return (
     <>
       <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-1.5 [scrollbar-width:none]" onKeyDown={walkArrows}>
-        {TEMPLATES.map((t) => (
+        {templates.map((t) => (
           <PickRow
             key={t.id}
             mark={

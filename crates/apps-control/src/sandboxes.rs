@@ -88,6 +88,9 @@ impl Apps {
             return Err(Error::BadRequest(format!("{env} is closed (egress roll): its sandboxes are on its network")));
         }
         let network = if tpl.spec.closed { "environment" } else { network };
+        if let Some(i) = &image {
+            self.check_registry(i).await.map_err(|e| Error::BadRequest(format!("image {i}: {e:#}")))?;
+        }
         let mut tpl = (*tpl).clone();
         let id = crate::model::new_id("sbx");
         let name = sandbox_name(service, env, &id);
