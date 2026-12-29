@@ -19,7 +19,7 @@ use mq_core::{Broker, BrokerConfig};
 use roll_cluster::{Backend, DynamoDb, DynamoDbConfig, Memory, MemoryStore};
 use std::collections::HashSet;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
@@ -109,8 +109,8 @@ impl Node {
     }
 
     /// With `front`, other nodes reach this one's internal API through a proxy on that runtime
-    /// that goes silent when the flag is set ([`cuttable`]).
-    fn start_with(env: &Env, id: &str, front: Option<(&Runtime, Arc<AtomicBool>)>) -> Node {
+    /// that can go silent ([`cuttable`]).
+    fn start_with(env: &Env, id: &str, front: Option<(&Runtime, Arc<Cut>)>) -> Node {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let (api, stream_listener) = rt.block_on(async { (tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()) });
         let stream_addr = stream_listener.local_addr().unwrap();
@@ -169,15 +169,33 @@ impl Drop for Node {
     }
 }
 
-/// A TCP proxy to `to` that, once `cut` is set, passes nothing on in either direction and closes
-/// nothing: a machine that died without a word (no FIN, no RST), as the other nodes see it.
-async fn cuttable(to: std::net::SocketAddr, cut: Arc<AtomicBool>) -> std::net::SocketAddr {
-    async fn pump(mut r: tokio::net::tcp::OwnedReadHalf, mut w: tokio::net::tcp::OwnedWriteHalf, cut: Arc<AtomicBool>) {
+/// A machine that can die without a word, as the other nodes see it ([`cuttable`]).
+#[derive(Default)]
+struct Cut {
+    /// Nothing passes in either direction any more, and nothing closes (no FIN, no RST).
+    silent: AtomicBool,
+    /// Connections the other nodes still have to it.
+    open: AtomicUsize,
+}
+
+/// A TCP proxy to `to` that `cut` can silence.
+async fn cuttable(to: std::net::SocketAddr, cut: Arc<Cut>) -> std::net::SocketAddr {
+    /// `counted`: `r` is the other nodes' side.
+    async fn pump(mut r: tokio::net::tcp::OwnedReadHalf, mut w: tokio::net::tcp::OwnedWriteHalf, cut: Arc<Cut>, counted: bool) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut buf = vec![0u8; 64 << 10];
-        while let Ok(n) = r.read(&mut buf).await {
-            while cut.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+        loop {
+            let n = r.read(&mut buf).await.unwrap_or(0);
+            let silent = cut.silent.load(Ordering::SeqCst);
+            if n == 0 && counted {
+                cut.open.fetch_sub(1, Ordering::SeqCst);
+            }
+            if silent && n > 0 {
+                continue;
+            }
+            if n == 0 && silent {
+                // The other side isn't told.
+                std::future::pending::<()>().await;
             }
             if n == 0 || w.write_all(&buf[..n]).await.is_err() {
                 return;
@@ -190,8 +208,9 @@ async fn cuttable(to: std::net::SocketAddr, cut: Arc<AtomicBool>) -> std::net::S
         while let Ok((client, _)) = l.accept().await {
             let Ok(server) = tokio::net::TcpStream::connect(to).await else { continue };
             let ((cr, cw), (sr, sw)) = (client.into_split(), server.into_split());
-            tokio::spawn(pump(cr, sw, cut.clone()));
-            tokio::spawn(pump(sr, cw, cut.clone()));
+            cut.open.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(pump(cr, sw, cut.clone(), true));
+            tokio::spawn(pump(sr, cw, cut.clone(), false));
         }
     });
     at
@@ -1037,7 +1056,7 @@ fn a_drain_hands_every_queue_off_while_clients_carry_on() {
 fn an_owner_that_vanishes_without_a_word_holds_nothing_up() {
     let env = Env::memory();
     let client = Runtime::new().unwrap();
-    let cuts = [Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false))];
+    let cuts: [Arc<Cut>; 2] = Default::default();
     let nodes = [Node::start_with(&env, "a", Some((&client, cuts[0].clone()))), Node::start_with(&env, "b", Some((&client, cuts[1].clone())))];
     client.block_on(async {
         let (_c, ch) = channel(&nodes[0].url).await;
@@ -1058,7 +1077,8 @@ fn an_owner_that_vanishes_without_a_word_holds_nothing_up() {
 
         // The owner goes silent: its membership stops (its lease lapses) and its connections
         // carry nothing more, without closing.
-        cuts[owner].store(true, Ordering::SeqCst);
+        cuts[owner].silent.store(true, Ordering::SeqCst);
+        assert!(cuts[owner].open.load(Ordering::SeqCst) > 0);
         nodes[owner].nodes.fault_kill();
         let t = Instant::now();
         let props = BasicProperties::default().with_delivery_mode(2).with_message_id("50".into());
@@ -1067,6 +1087,7 @@ fn an_owner_that_vanishes_without_a_word_holds_nothing_up() {
         assert!(c.is_ack(), "{c:?}");
         confirmed.push(50);
         assert!(other.owns("silent"), "the other node took the queue over");
+        wait_until("no connection to it is left", Duration::from_secs(5), async || cuts[owner].open.load(Ordering::SeqCst) == 0).await;
         eprintln!("confirmed {:.1}s after the owner went silent", t.elapsed().as_secs_f64());
         confirmed.extend(publish_confirmed(&ch, "silent", 51..100).await);
         assert_eq!(confirmed.len(), 100);

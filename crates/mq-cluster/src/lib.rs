@@ -295,7 +295,9 @@ impl Cluster {
         }
         match Peer::connect(node, &self.nodes).await {
             Ok(p) => {
-                self.peers.lock().insert(node.id.clone(), p.clone());
+                let mut peers = self.peers.lock();
+                peers.retain(|_, p| !p.is_closed());
+                peers.insert(node.id.clone(), p.clone());
                 Some(p)
             }
             Err(e) => {
@@ -500,7 +502,7 @@ impl Cluster {
     async fn serve_conn<S: AsyncRead + AsyncWrite + Send + 'static>(self: Arc<Self>, stream: S) {
         let (r, mut w) = tokio::io::split(stream);
         let (tx, mut rx) = mpsc::channel::<Frame>(16384);
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             let mut buf = BytesMut::with_capacity(64 << 10);
             while let Some(f) = rx.recv().await {
                 f.encode(&mut buf);
@@ -546,6 +548,7 @@ impl Cluster {
             }
             self.handle(&conn, f.id, req, f.blobs).await;
         }
+        writer.abort();
         // The other node is gone: drop its stream subscriptions, and requeue what its channels held.
         let chunk_subs: Vec<ChunkServerSub> = conn.chunk_subs.lock().drain().map(|(_, s)| s).collect();
         for s in chunk_subs {
