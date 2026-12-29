@@ -689,7 +689,7 @@ digits, and here the digits that show are compared, as MySQL does it once the ta
 **Still to be repaired before roll mysql is switched on**: these changes take other rows here than in MySQL.
 
 - **A constant or sent quotient inside IF, CASE, COALESCE, IFNULL or GREATEST beside a subquery**: `DELETE FROM t WHERE COALESCE(? / ?, ?) NOT IN
-  (SELECT c FROM r)`, sent 1, 3 and 5.5, deletes every row in MySQL and none here.
+  (SELECT c FROM r)`, sent 1, 3 and '5.5' (as many drivers send a decimal), deletes every row in MySQL and none here.
 - **Numbers sent as texts with `<= ALL`, `> ALL` and the like**, over a subquery that reads the outer row or under IS TRUE: `DELETE FROM t WHERE
   ? / ? <= ALL (SELECT a / b FROM r WHERE r.g = t.g)`, sent '1' and '3', takes 500 of 1,000 rows in MySQL and 667 here.
 - **`= ALL`, `<> ANY`, `<= ALL` and the like over `SELECT DISTINCT a / b`**: MySQL compares all digits, and here those that show are compared.
