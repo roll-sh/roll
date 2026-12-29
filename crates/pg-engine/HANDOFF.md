@@ -50448,7 +50448,7 @@ Tests: `what_the_client_was_not_sent_is_not_committed`, `a_notifier_does_not_wai
 
 **A session whose client doesn't read ends when it is terminated** (agent 375, cand/a375-9, 2026-12-28). It waited in the kernel for the socket, and pg_terminate_backend, DROP DATABASE .. (FORCE) and the server's fast stop waited for it, for good. All that goes to a client goes through `server::Wire` now: the socket has a
 send timeout (`SEND_LOOK`, 100 ms, set once), after which a send looks whether its session was terminated, and goes on waiting if not. As in 18.6 (ProcessClientWriteInterrupt) a cancel or a statement_timeout doesn't end the wait, and after a send was given up nothing more goes out, the FATAL neither: the client has
-part of a message. Test: `a_client_that_does_not_read_holds_its_session_until_a_termination` (tests/backend_lifecycle.rs).
+part of a message. Test: `a_client_that_does_not_read_holds_its_session_until_a_termination` (tests/backend_lifecycle.rs). pg_stat_activity shows the wait as 18.6 does, Client / ClientWrite (a375-25, 2026-12-29), and only while the socket takes nothing: tests wait for that (`wait_until_it_waits`), not for a time.
 
 **lock_timeout and transaction_timeout set inside a statement count at once** (agent 375, cand/a375-13, 2026-12-28). A transaction copied both, and deadlock_timeout, when a statement started: a DO block's or function's `SET LOCAL lock_timeout`,
 `set_config` and a function's `SET lock_timeout` clause were for the next statement, so a migration written that way waited for its locks without a limit, and one that lifted the limit for a step still ran into it. The session's settings and its open

@@ -418,6 +418,8 @@ struct Wire {
     s: Arc<TcpStream>,
     /// pg_terminate_backend was called on its session (once it has a backend).
     terminated: std::sync::OnceLock<Arc<AtomicBool>>,
+    /// Whose backend's wait for the client is shown (pg_stat_activity's ClientWrite), once it has one.
+    backend: std::sync::OnceLock<(std::sync::Weak<Engine>, i32)>,
     /// A send was given up: the client has part of a message, so nothing more is sent.
     cut: AtomicBool,
     /// A notice couldn't be sent: the statement that raised it ends, and its transaction doesn't commit.
@@ -440,10 +442,29 @@ struct Owed {
 /// How long a send waits for a client that doesn't read before it looks whether the session was terminated.
 const SEND_LOOK: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// The session's wait for its client to read, shown until dropped (WAIT_EVENT_CLIENT_WRITE).
+struct ClientWrite(Arc<Engine>, i32);
+
+impl ClientWrite {
+    fn begin(backend: &(std::sync::Weak<Engine>, i32)) -> Option<ClientWrite> {
+        use crate::session::state::Cluster;
+        let engine = backend.0.upgrade()?;
+        engine.set_wait(backend.1, Some(("Client", "ClientWrite")));
+        Some(ClientWrite(engine, backend.1))
+    }
+}
+
+impl Drop for ClientWrite {
+    fn drop(&mut self) {
+        use crate::session::state::Cluster;
+        self.0.set_wait(self.1, None);
+    }
+}
+
 impl Wire {
     fn new(s: Arc<TcpStream>) -> std::io::Result<Wire> {
         s.set_write_timeout(Some(SEND_LOOK))?;
-        Ok(Wire { s, terminated: Default::default(), cut: AtomicBool::new(false), unsent: AtomicBool::new(false), cancel: Default::default(), writing: Default::default(), owed: Default::default() })
+        Ok(Wire { s, terminated: Default::default(), backend: Default::default(), cut: AtomicBool::new(false), unsent: AtomicBool::new(false), cancel: Default::default(), writing: Default::default(), owed: Default::default() })
     }
 
     /// Send all of `b`, however long the client takes to read. Only a termination ends the wait
@@ -452,8 +473,8 @@ impl Wire {
     fn send(&self, b: &[u8]) -> std::io::Result<()> {
         let _writing = self.writing.lock();
         let owed = std::mem::take(&mut self.owed.lock().bytes);
-        self.write(&owed)?;
-        self.write(b)
+        self.write(&owed, true)?;
+        self.write(b, true)
     }
 
     /// Send `b`, another session's notifications, without waiting for the client: what doesn't fit goes later, by a thread
@@ -495,7 +516,7 @@ impl Wire {
                 }
                 std::mem::take(&mut owed.bytes)
             };
-            if self.write(&bytes).is_err() {
+            if self.write(&bytes, false).is_err() {
                 // (The client is gone, or the session terminated: nothing goes out any more.)
                 self.cut.store(true, Ordering::Relaxed);
                 *self.owed.lock() = Owed::default();
@@ -504,8 +525,10 @@ impl Wire {
         }
     }
 
-    fn write(&self, mut b: &[u8]) -> std::io::Result<()> {
+    /// Send `b`. `session`: it is the session that waits, not somebody who notifies it.
+    fn write(&self, mut b: &[u8], session: bool) -> std::io::Result<()> {
         use std::io::{Error, ErrorKind as K};
+        use std::os::fd::AsRawFd;
         if b.is_empty() {
             return Ok(());
         }
@@ -513,8 +536,30 @@ impl Wire {
         if self.cut.load(Ordering::Relaxed) {
             return Err(given_up());
         }
+        let mut waits = None;
         while !b.is_empty() {
-            match (&*self.s).write(b) {
+            // (What the socket takes at once; only then is it a wait.)
+            let sent = match waits {
+                None => {
+                    // SAFETY: `b` is readable for its length, and the descriptor open while `self` is.
+                    let n = unsafe { libc::send(self.s.as_raw_fd(), b.as_ptr().cast(), b.len(), libc::MSG_DONTWAIT) };
+                    match usize::try_from(n).map_err(|_| Error::last_os_error()) {
+                        Err(e) if e.kind() == K::WouldBlock => {
+                            // (A client that reads all the time, only slower, isn't waited for that long: each of those
+                            // waits shown takes two locks.)
+                            let mut fd = libc::pollfd { fd: self.s.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                            // SAFETY: `fd` is one valid pollfd, for the length of the call.
+                            if unsafe { libc::poll(&mut fd, 1, 1) } == 0 {
+                                waits = Some(self.backend.get().filter(|_| session).and_then(ClientWrite::begin));
+                            }
+                            continue;
+                        }
+                        sent => sent,
+                    }
+                }
+                Some(_) => (&*self.s).write(b),
+            };
+            match sent {
                 Ok(0) => return Err(K::WriteZero.into()),
                 Ok(n) => b = &b[n..],
                 Err(e) if e.kind() == K::Interrupted => {}
@@ -1283,6 +1328,7 @@ fn handle(
     };
     c.terminated = Some(terminated.clone());
     let _ = c.wr.terminated.set(terminated.clone());
+    let _ = c.wr.backend.set((Arc::downgrade(&engine), pid));
     c.rd.get_mut().terminated = Some(terminated.clone());
     c.reads = engine.read_counter(pid);
     if crate::log::active() {
