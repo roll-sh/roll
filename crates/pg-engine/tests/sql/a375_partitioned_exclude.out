@@ -1,0 +1,241 @@
+> set client_min_messages = warning
+-- SET
+
+> create extension if not exists btree_gist
+-- CREATE EXTENSION
+
+> create function a375px_show(t text) returns table (rel text, con text, typ "char", under boolean, idx text, valid boolean) language sql as $$
+>   select conrelid::regclass::text, conname::text, contype, conparentid <> 0, pg_get_indexdef(conindid), i.indisvalid from pg_constraint join pg_index i on i.indexrelid = conindid
+>   where conrelid in (select relid from pg_partition_tree(t::regclass)) order by conrelid::regclass::text, conname $$
+-- CREATE FUNCTION
+
+> create table a375px_p (k int, n int) partition by range (k)
+-- CREATE TABLE
+
+> create table a375px_p1 partition of a375px_p for values from (0) to (10)
+-- CREATE TABLE
+
+> create table a375px_p2 partition of a375px_p for values from (10) to (20) partition by range (k)
+-- CREATE TABLE
+
+> create table a375px_p21 partition of a375px_p2 for values from (10) to (15)
+-- CREATE TABLE
+
+> insert into a375px_p values (1, 1), (11, 1)
+-- INSERT 0 2
+
+> alter table a375px_p add constraint a375px_u exclude using btree (k with =)
+-- ALTER TABLE
+
+> select * from a375px_show('a375px_p')
+rel:text | con:text | typ:char | under:bool | idx:text | valid:bool
+a375px_p | a375px_u | x | f | CREATE INDEX a375px_u ON ONLY public.a375px_p USING btree (k) | t
+a375px_p1 | a375px_p1_k_excl | x | t | CREATE INDEX a375px_p1_k_excl ON public.a375px_p1 USING btree (k) | t
+a375px_p2 | a375px_p2_k_excl | x | t | CREATE INDEX a375px_p2_k_excl ON ONLY public.a375px_p2 USING btree (k) | t
+a375px_p21 | a375px_p21_k_excl | x | t | CREATE INDEX a375px_p21_k_excl ON public.a375px_p21 USING btree (k) | t
+-- SELECT 4
+
+> insert into a375px_p values (1, 2)
+ERROR 23P01: conflicting key value violates exclusion constraint "a375px_p1_k_excl"
+DETAIL: Key (k)=(1) conflicts with existing key (k)=(1).
+OBJECTS: schema=public table=a375px_p1 constraint=a375px_p1_k_excl
+
+> insert into a375px_p1 values (1, 2)
+ERROR 23P01: conflicting key value violates exclusion constraint "a375px_p1_k_excl"
+DETAIL: Key (k)=(1) conflicts with existing key (k)=(1).
+OBJECTS: schema=public table=a375px_p1 constraint=a375px_p1_k_excl
+
+> insert into a375px_p21 values (11, 2)
+ERROR 23P01: conflicting key value violates exclusion constraint "a375px_p21_k_excl"
+DETAIL: Key (k)=(11) conflicts with existing key (k)=(11).
+OBJECTS: schema=public table=a375px_p21 constraint=a375px_p21_k_excl
+
+> insert into a375px_p values (2, 2), (12, 2)
+-- INSERT 0 2
+
+> create table a375px_p3 partition of a375px_p for values from (20) to (30)
+-- CREATE TABLE
+
+> insert into a375px_p values (21, 1)
+-- INSERT 0 1
+
+> insert into a375px_p values (21, 1)
+ERROR 23P01: conflicting key value violates exclusion constraint "a375px_p3_k_excl"
+DETAIL: Key (k)=(21) conflicts with existing key (k)=(21).
+OBJECTS: schema=public table=a375px_p3 constraint=a375px_p3_k_excl
+
+> alter table a375px_p1 drop constraint a375px_p1_k_excl
+ERROR 42P16: cannot drop inherited constraint "a375px_p1_k_excl" of relation "a375px_p1"
+
+> alter table a375px_p drop constraint a375px_u
+-- ALTER TABLE
+
+> select * from a375px_show('a375px_p')
+rel:text | con:text | typ:char | under:bool | idx:text | valid:bool
+-- SELECT 0
+
+> insert into a375px_p values (1, 3)
+-- INSERT 0 1
+
+> alter table a375px_p add exclude using btree (k with =)
+ERROR 23P01: could not create exclusion constraint "a375px_p1_k_excl"
+DETAIL: Key (k)=(1) conflicts with key (k)=(1).
+OBJECTS: schema=public table=a375px_p1 constraint=a375px_p1_k_excl
+
+> alter table a375px_p add exclude using btree (k with =) where (n < 3)
+-- ALTER TABLE
+
+> alter table a375px_p add constraint a375px_g exclude using gist (k with =, int4range(n, n + 1) with &&)
+-- ALTER TABLE
+
+> select * from a375px_show('a375px_p')
+rel:text | con:text | typ:char | under:bool | idx:text | valid:bool
+a375px_p | a375px_g | x | f | CREATE INDEX a375px_g ON ONLY public.a375px_p USING gist (k, int4range(n, (n + 1))) | t
+a375px_p | a375px_p_k_excl | x | f | CREATE INDEX a375px_p_k_excl ON ONLY public.a375px_p USING btree (k) WHERE (n < 3) | t
+a375px_p1 | a375px_p1_k_excl | x | t | CREATE INDEX a375px_p1_k_excl ON public.a375px_p1 USING btree (k) WHERE (n < 3) | t
+a375px_p1 | a375px_p1_k_int4range_excl | x | t | CREATE INDEX a375px_p1_k_int4range_excl ON public.a375px_p1 USING gist (k, int4range(n, (n + 1))) | t
+a375px_p2 | a375px_p2_k_excl | x | t | CREATE INDEX a375px_p2_k_excl ON ONLY public.a375px_p2 USING btree (k) WHERE (n < 3) | t
+a375px_p2 | a375px_p2_k_int4range_excl | x | t | CREATE INDEX a375px_p2_k_int4range_excl ON ONLY public.a375px_p2 USING gist (k, int4range(n, (n + 1))) | t
+a375px_p21 | a375px_p21_k_excl | x | t | CREATE INDEX a375px_p21_k_excl ON public.a375px_p21 USING btree (k) WHERE (n < 3) | t
+a375px_p21 | a375px_p21_k_int4range_excl | x | t | CREATE INDEX a375px_p21_k_int4range_excl ON public.a375px_p21 USING gist (k, int4range(n, (n + 1))) | t
+a375px_p3 | a375px_p3_k_excl | x | t | CREATE INDEX a375px_p3_k_excl ON public.a375px_p3 USING btree (k) WHERE (n < 3) | t
+a375px_p3 | a375px_p3_k_int4range_excl | x | t | CREATE INDEX a375px_p3_k_int4range_excl ON public.a375px_p3 USING gist (k, int4range(n, (n + 1))) | t
+-- SELECT 10
+
+> insert into a375px_p values (1, 3)
+ERROR 23P01: conflicting key value violates exclusion constraint "a375px_p1_k_int4range_excl"
+DETAIL: Key (k, int4range(n, n + 1))=(1, [3,4)) conflicts with existing key (k, int4range(n, n + 1))=(1, [3,4)).
+OBJECTS: schema=public table=a375px_p1 constraint=a375px_p1_k_int4range_excl
+
+> create table a375px_o (k int) partition by list (k)
+-- CREATE TABLE
+
+> create table a375px_o1 partition of a375px_o for values in (1, 2)
+-- CREATE TABLE
+
+> alter table a375px_o1 add constraint a375px_mine exclude using btree (k with =)
+-- ALTER TABLE
+
+> alter table a375px_o add constraint a375px_all exclude using btree (k with =) deferrable initially deferred
+-- ALTER TABLE
+
+> select * from a375px_show('a375px_o')
+rel:text | con:text | typ:char | under:bool | idx:text | valid:bool
+a375px_o | a375px_all | x | f | CREATE INDEX a375px_all ON ONLY public.a375px_o USING btree (k) | t
+a375px_o1 | a375px_mine | x | t | CREATE INDEX a375px_mine ON public.a375px_o1 USING btree (k) | t
+-- SELECT 2
+
+> alter table only a375px_o add constraint a375px_only exclude using btree (k with =)
+-- ALTER TABLE
+
+> select * from a375px_show('a375px_o')
+rel:text | con:text | typ:char | under:bool | idx:text | valid:bool
+a375px_o | a375px_all | x | f | CREATE INDEX a375px_all ON ONLY public.a375px_o USING btree (k) | t
+a375px_o | a375px_only | x | f | CREATE INDEX a375px_only ON ONLY public.a375px_o USING btree (k) | f
+a375px_o1 | a375px_mine | x | t | CREATE INDEX a375px_mine ON public.a375px_o1 USING btree (k) | t
+-- SELECT 3
+
+> begin
+-- BEGIN
+
+> insert into a375px_o values (1), (1)
+ERROR 23P01: conflicting key value violates exclusion constraint "a375px_mine"
+DETAIL: Key (k)=(1) conflicts with existing key (k)=(1).
+OBJECTS: schema=public table=a375px_o1 constraint=a375px_mine
+
+> commit
+-- ROLLBACK
+
+> create table a375px_w (id int, d daterange) partition by list (id)
+-- CREATE TABLE
+
+> create table a375px_w1 partition of a375px_w for values in (1)
+-- CREATE TABLE
+
+> insert into a375px_w values (1, '[2026-01-01,2026-02-01)')
+-- INSERT 0 1
+
+> alter table a375px_w add constraint a375px_wk primary key (id, d without overlaps)
+-- ALTER TABLE
+
+> select * from a375px_show('a375px_w')
+rel:text | con:text | typ:char | under:bool | idx:text | valid:bool
+a375px_w | a375px_wk | p | f | CREATE UNIQUE INDEX a375px_wk ON ONLY public.a375px_w USING gist (id, d) | t
+a375px_w1 | a375px_w1_pkey | p | t | CREATE UNIQUE INDEX a375px_w1_pkey ON public.a375px_w1 USING gist (id, d) | t
+-- SELECT 2
+
+> insert into a375px_w values (1, '[2026-01-15,2026-01-16)')
+ERROR 23P01: conflicting key value violates exclusion constraint "a375px_w1_pkey"
+DETAIL: Key (id, d)=(1, [2026-01-15,2026-01-16)) conflicts with existing key (id, d)=(1, [2026-01-01,2026-02-01)).
+OBJECTS: schema=public table=a375px_w1 constraint=a375px_w1_pkey
+
+> insert into a375px_w1 values (1, '[2026-01-15,2026-01-16)')
+ERROR 23P01: conflicting key value violates exclusion constraint "a375px_w1_pkey"
+DETAIL: Key (id, d)=(1, [2026-01-15,2026-01-16)) conflicts with existing key (id, d)=(1, [2026-01-01,2026-02-01)).
+OBJECTS: schema=public table=a375px_w1 constraint=a375px_w1_pkey
+
+> insert into a375px_w1 values (1, null)
+ERROR 23502: null value in column "d" of relation "a375px_w1" violates not-null constraint
+DETAIL: Failing row contains (1, null).
+OBJECTS: schema=public table=a375px_w1 column=d
+
+> alter table a375px_w drop constraint a375px_wk
+-- ALTER TABLE
+
+> alter table a375px_w add constraint a375px_wu unique (id, d without overlaps)
+-- ALTER TABLE
+
+> insert into a375px_w1 values (1, '[2026-01-15,2026-01-16)')
+ERROR 23P01: conflicting key value violates exclusion constraint "a375px_w1_id_d_excl"
+DETAIL: Key (id, d)=(1, [2026-01-15,2026-01-16)) conflicts with existing key (id, d)=(1, [2026-01-01,2026-02-01)).
+OBJECTS: schema=public table=a375px_w1 constraint=a375px_w1_id_d_excl
+
+> create table a375px_o3 (k int)
+-- CREATE TABLE
+
+> insert into a375px_o3 values (3), (3)
+-- INSERT 0 2
+
+> alter table a375px_o attach partition a375px_o3 for values in (3)
+ERROR 23P01: could not create exclusion constraint "a375px_o3_k_excl"
+DETAIL: Key (k)=(3) conflicts with key (k)=(3).
+OBJECTS: schema=public table=a375px_o3 constraint=a375px_o3_k_excl
+
+> delete from a375px_o3
+-- DELETE 2
+
+> insert into a375px_o3 values (3)
+-- INSERT 0 1
+
+> alter table a375px_o attach partition a375px_o3 for values in (3)
+-- ALTER TABLE
+
+> insert into a375px_o values (3)
+ERROR 23P01: conflicting key value violates exclusion constraint "a375px_o3_k_excl1"
+DETAIL: Key (k)=(3) conflicts with existing key (k)=(3).
+OBJECTS: schema=public table=a375px_o3 constraint=a375px_o3_k_excl1
+
+> create table a375px_w2 (id int, d daterange)
+-- CREATE TABLE
+
+> insert into a375px_w2 values (2, '[2026-01-01,2026-02-01)'), (2, '[2026-01-15,2026-01-16)')
+-- INSERT 0 2
+
+> alter table a375px_w attach partition a375px_w2 for values in (2)
+ERROR 42804: column "id" in child table "a375px_w2" must be marked NOT NULL
+
+> alter table a375px_w drop constraint a375px_wu
+-- ALTER TABLE
+
+> alter table a375px_w attach partition a375px_w2 for values in (2)
+ERROR 42804: column "id" in child table "a375px_w2" must be marked NOT NULL
+
+> alter table a375px_w add constraint a375px_wu unique (id, d without overlaps)
+-- ALTER TABLE
+
+> drop table a375px_p, a375px_o, a375px_w
+-- DROP TABLE
+
+> drop function a375px_show
+-- DROP FUNCTION
+

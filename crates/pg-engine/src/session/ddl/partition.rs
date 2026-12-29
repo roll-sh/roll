@@ -1730,7 +1730,7 @@ impl Ddl<'_, '_> {
                     crate::catalog::Catalog::object_name(&t.name, &[], "pkey")
                 }
                 Some(c)
-                    if matches!(c.kind, ConstraintKind::Exclusion { .. }) && c.period.is_none() =>
+                    if matches!(c.kind, ConstraintKind::Exclusion { .. }) =>
                 {
                     crate::catalog::Catalog::object_name(&t.name, &refs, "excl")
                 }
@@ -2006,7 +2006,7 @@ impl Ddl<'_, '_> {
                     crate::catalog::Catalog::object_name(&part.name, &[], "pkey")
                 }
                 Some(c)
-                    if matches!(c.kind, ConstraintKind::Exclusion { .. }) && c.period.is_none() =>
+                    if matches!(c.kind, ConstraintKind::Exclusion { .. }) =>
                 {
                     crate::catalog::Catalog::object_name(&part.name, &refs, "excl")
                 }
@@ -2081,6 +2081,10 @@ impl Ddl<'_, '_> {
                     self.relayout(&old, &part)?;
                 } else {
                     self.build_index(&part, &ix)?;
+                    // (IndexCheckExclusion, of the rows that are there.)
+                    if matches!(pcon.as_ref().map(|c| &c.kind), Some(ConstraintKind::Exclusion { .. })) {
+                        self.as_owner(part.owner, |d| d.validate_exclusion(&part, ix.oid, &ix.name))?;
+                    }
                 }
             }
             oid
