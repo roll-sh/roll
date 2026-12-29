@@ -292,7 +292,8 @@ impl Typing<'_> {
                 let otherwise = otherwise.map(|e| one(*e).map(Box::new)).transpose()?;
                 Ok(Expr { kind: ExprKind::Switch { operand, whens, otherwise }, ty: Type::new(Kind::Double), nullable: e.nullable, strength: Coercibility::Numeric })
             }
-            ExprKind::Call { mut function, args } if is_extreme(function.0.name()) && args.iter().any(|a| a.ty.is_temporal() || a.ty.kind == Kind::Year) => {
+            // (Of a TEXT, and a variable's text is one, it stays the text that it is: `'10:00:00'` is 10.)
+            ExprKind::Call { mut function, args } if is_extreme(function.0.name()) && !e.ty.is_blob() && args.iter().any(|a| a.ty.is_temporal() || a.ty.kind == Kind::Year) => {
                 Arc::make_mut(&mut function.0).compares_numbers();
                 Ok(Expr { kind: ExprKind::Call { function, args }, ty: Type::new(Kind::Double), nullable: e.nullable, strength: Coercibility::Numeric })
             }
