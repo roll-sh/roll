@@ -242,9 +242,11 @@ impl Block {
         }
         let mut done = Vec::new();
         loop {
-            // (Whatever it waited for since the row before, it has no turn since then.)
+            // (Others have their turn between two of its calls, and not only between two batches: one may be of 256 rows. Whatever it
+            // waited for since the row before, it has none since then.)
             let place = cx.killer.place();
             if place.is_long() {
+                cx.step().await?;
                 place.take_turn(&cx.turns, cx.budget.work.turns(), cx.killer).await?;
             }
             // What is evaluated again warns again.
