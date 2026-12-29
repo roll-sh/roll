@@ -156,6 +156,8 @@ fn bump(c: &AtomicU64, n: usize) {
 #[derive(Default)]
 pub(crate) struct Faults {
     pub freeze: AtomicBool,
+    #[cfg(debug_assertions)]
+    pub suspend: AtomicBool,
     pub fail_db: AtomicBool,
 }
 
@@ -181,6 +183,7 @@ pub(crate) struct Inner {
     tick: OnceLock<Thread>,
     watchdog: OnceLock<Thread>,
     pub(crate) http: reqwest::Client,
+    pub(crate) looked: crate::hop::Looked,
 }
 
 /// A request (or unit of work) in flight on a key this node owns. While any guard of a key is
@@ -386,6 +389,10 @@ impl Inner {
         for k in keys {
             self.drop_held(&mut st, &k, "this node id was taken over by another process");
         }
+    }
+
+    pub(crate) fn has_member(&self, url: &str) -> bool {
+        self.state.lock().nodes.iter().any(|n| n.node.url == url)
     }
 
     pub(crate) fn refresh_nodes(&self) -> Result<()> {
@@ -842,13 +849,21 @@ impl Inner {
     }
 
     fn paused(&self) -> bool {
-        self.flags.stop.load(Ordering::SeqCst) || self.flags.superseded.load(Ordering::SeqCst) || self.faults.freeze.load(Ordering::SeqCst)
+        self.flags.stop.load(Ordering::SeqCst) || self.flags.superseded.load(Ordering::SeqCst) || self.faults.freeze.load(Ordering::SeqCst) || self.suspended()
+    }
+
+    /// Only in a build with debug assertions, which no release is ([`Cluster::fault_suspend`]).
+    fn suspended(&self) -> bool {
+        #[cfg(debug_assertions)]
+        return self.faults.suspend.load(Ordering::SeqCst);
+        #[cfg(not(debug_assertions))]
+        false
     }
 
     fn watchdog_loop(self: Arc<Self>) {
         let poll = (self.cfg.lease_margin / 8).clamp(Duration::from_millis(5), Duration::from_millis(100));
         while !self.flags.stop.load(Ordering::SeqCst) {
-            let next = self.fence_expired();
+            let next = if self.suspended() { None } else { self.fence_expired() };
             let now = clock::now();
             let wait = next.map_or(poll, |d| d.saturating_sub(now).min(poll));
             std::thread::park_timeout(wait.max(Duration::from_millis(1)));
@@ -957,6 +972,7 @@ impl Cluster {
             tick: OnceLock::new(),
             watchdog: OnceLock::new(),
             http,
+            looked: Default::default(),
         });
         let cluster = Cluster { inner: inner.clone(), threads: Mutex::new(Vec::new()) };
         // From here on, dropping `cluster` on an error leaves cleanly.
@@ -1053,7 +1069,7 @@ impl Cluster {
     /// Whether the node at `url` was alive when the members were last read (every heartbeat); one that
     /// drains is. It asks nobody: a node that stopped is missed for up to `node_ttl` and a heartbeat.
     pub fn is_alive(&self, url: &str) -> bool {
-        self.inner.state.lock().nodes.iter().any(|n| n.node.url == url)
+        self.inner.has_member(url)
     }
 
     /// The node `key` belongs on: rendezvous hashing over the live, non-draining nodes.
@@ -1420,6 +1436,17 @@ impl Cluster {
     #[doc(hidden)]
     pub fn fault_freeze(&self, on: bool) {
         self.inner.faults.freeze.store(on, Ordering::SeqCst);
+        self.inner.wake_tick();
+    }
+
+    /// Test hook: stall all of the cluster layer's threads, the fencing watchdog too, as a suspended machine
+    /// would. What runs on this node meanwhile and after it has nothing but [`Cluster::owns`] and
+    /// [`Cluster::tenure`] to tell it that a lease ran out: nothing says `Lost`, and no guard ends. (Not there
+    /// in a release build.)
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn fault_suspend(&self, on: bool) {
+        self.inner.faults.suspend.store(on, Ordering::SeqCst);
         self.inner.wake_tick();
     }
 

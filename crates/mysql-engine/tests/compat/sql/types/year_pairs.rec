@@ -1,0 +1,3150 @@
+>>> 28ad0a1a s1 CREATE TABLE a (id INT PRIMARY KEY, y YEAR, d DATE, t DATETIME, ts TIMESTAMP NULL, h TIME, v VARCHAR
+  ok 0
+>>> 2516890e s1 INSERT INTO a VALUES (1,2024,'2024-02-29','2024-02-29 10:00:00','2024-02-29 10:00:00','00:20:24','20
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> f625b088 s1 CREATE TABLE k (id INT PRIMARY KEY, y YEAR, d DATE, t DATETIME, ts TIMESTAMP NULL, h TIME, v VARCHAR
+  ok 0
+>>> 64ce8630 s1 ALTER TABLE k ADD KEY (y), ADD KEY (d), ADD KEY (t), ADD KEY (h)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 36592fc1 s1 INSERT INTO k SELECT * FROM a
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 0de1b142 s1 UPDATE a SET z = z WHERE a.y = a.d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 94be749a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = a.d
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> f852f1c1 s1 UPDATE a SET z = z WHERE a.y < a.d
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> c6ae7d99 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < a.d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 03bd2e4c s1 UPDATE a SET z = z WHERE a.y IN (a.d, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 73a37cc4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN (a.d, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 9919f821 s1 UPDATE a SET z = z WHERE a.y BETWEEN a.d AND a.d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 772c70f9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN a.d AND a.d
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 5606450e s1 UPDATE a SET z = z WHERE a.d BETWEEN a.y AND a.y
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1b1e1916 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.d BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> bf75e572 s1 UPDATE a SET z = z WHERE a.y = a.t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c5b40e8a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = a.t
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 29e7ef71 s1 UPDATE a SET z = z WHERE a.y < a.t
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> f8437b49 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < a.t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> e0fed6dc s1 UPDATE a SET z = z WHERE a.y IN (a.t, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7360c4f4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN (a.t, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 12b73041 s1 UPDATE a SET z = z WHERE a.y BETWEEN a.t AND a.t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ea48be39 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN a.t AND a.t
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 93f6ea3e s1 UPDATE a SET z = z WHERE a.t BETWEEN a.y AND a.y
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1e577d26 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.t BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> b51aaa9b s1 UPDATE a SET z = z WHERE a.y = a.ts
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fe6a5f03 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = a.ts
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 22cf00fe s1 UPDATE a SET z = z WHERE a.y < a.ts
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> a1433366 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < a.ts
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 2d15e949 s1 UPDATE a SET z = z WHERE a.y IN (a.ts, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bce39eb1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN (a.ts, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> cc725417 s1 UPDATE a SET z = z WHERE a.y BETWEEN a.ts AND a.ts
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e5849e6f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN a.ts AND a.ts
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 2e8f1855 s1 UPDATE a SET z = z WHERE a.ts BETWEEN a.y AND a.y
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e392508d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.ts BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> c97c19ae s1 UPDATE a SET z = z WHERE a.y = a.h
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> e14f0e16 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = a.h
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+>>> 8bc225e5 s1 UPDATE a SET z = z WHERE a.y < a.h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2bb2184d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < a.h
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+>>> 0a83a678 s1 UPDATE a SET z = z WHERE a.y IN (a.h, 7)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> cd3e4760 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN (a.h, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+>>> f08ee389 s1 UPDATE a SET z = z WHERE a.y BETWEEN a.h AND a.h
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 79e9d5c1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN a.h AND a.h
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+>>> 9dbff2d2 s1 UPDATE a SET z = z WHERE a.h BETWEEN a.y AND a.y
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 8ed47b6a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.h BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+>>> 244d71ea s1 UPDATE a SET z = z WHERE a.y = DATE '2024-02-29'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 06f26202 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = DATE '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 26e57c6d s1 UPDATE a SET z = z WHERE a.y < DATE '2024-02-29'
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> bf315ca5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < DATE '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  2,3,4
+  rows 1
+>>> 6c31ced0 s1 UPDATE a SET z = z WHERE a.y IN (DATE '2024-02-29', 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 400ac228 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN (DATE '2024-02-29', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> fb0b9379 s1 UPDATE a SET z = z WHERE a.y BETWEEN DATE '2024-02-29' AND DATE '2024-02-29'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e25f1bd1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN DATE '2024-02-29' AND DATE '20
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> af13f4ee s1 UPDATE a SET z = z WHERE DATE '2024-02-29' BETWEEN a.y AND a.y
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ef807036 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE DATE '2024-02-29' BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 063ff3c5 s1 UPDATE a SET z = z WHERE a.y = TIMESTAMP '2024-02-29 10:00:00'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5026760d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = TIMESTAMP '2024-02-29 10:00:00'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> aba6917e s1 UPDATE a SET z = z WHERE a.y < TIMESTAMP '2024-02-29 10:00:00'
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> fe6f78a6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < TIMESTAMP '2024-02-29 10:00:00'
+# found long_blob(65536,31) charset 255
+  = found
+  2,3,4
+  rows 1
+>>> 1bd906df s1 UPDATE a SET z = z WHERE a.y IN (TIMESTAMP '2024-02-29 10:00:00', 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b82c9ac7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN (TIMESTAMP '2024-02-29 10:00:00', 7
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 4a42d1c1 s1 UPDATE a SET z = z WHERE a.y BETWEEN TIMESTAMP '2024-02-29 10:00:00' AND TIMESTAMP '2024-02-29 10:00
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1a5d0499 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN TIMESTAMP '2024-02-29 10:00:00
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 867ab165 s1 UPDATE a SET z = z WHERE TIMESTAMP '2024-02-29 10:00:00' BETWEEN a.y AND a.y
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bf8e84bd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE TIMESTAMP '2024-02-29 10:00:00' BETWEEN a.
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 6bffc6da s1 UPDATE a SET z = z WHERE a.y = TIME '00:20:24'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9ef289e2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = TIME '00:20:24'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> b04ec5c5 s1 UPDATE a SET z = z WHERE a.y < TIME '00:20:24'
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 9359a62d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < TIME '00:20:24'
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 6d913448 s1 UPDATE a SET z = z WHERE a.y IN (TIME '00:20:24', 7)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b8e83210 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN (TIME '00:20:24', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> edd148a9 s1 UPDATE a SET z = z WHERE a.y BETWEEN TIME '00:20:24' AND TIME '00:20:24'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4f7f56a1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN TIME '00:20:24' AND TIME '00:2
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> cbd843d6 s1 UPDATE a SET z = z WHERE TIME '00:20:24' BETWEEN a.y AND a.y
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 423077ee s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE TIME '00:20:24' BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 629e1b24 s1 UPDATE a SET z = z WHERE a.y = '2024-02-29'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b9a3f5ac s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 06d355d9 s1 UPDATE a SET z = z WHERE a.y < '2024-02-29'
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 92f5f941 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  2,3,4
+  rows 1
+>>> 24c7307a s1 UPDATE a SET z = z WHERE a.y IN ('2024-02-29', 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> d31da2c2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN ('2024-02-29', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 392ece71 s1 UPDATE a SET z = z WHERE a.y BETWEEN '2024-02-29' AND '2024-02-29'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5f712649 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN '2024-02-29' AND '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> bfe6253e s1 UPDATE a SET z = z WHERE '2024-02-29' BETWEEN a.y AND a.y
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 7a295a76 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '2024-02-29' BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 2e929c12 s1 UPDATE a SET z = z WHERE a.y = '2024-xx'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3d40a16a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = '2024-xx'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 2a9aed49 s1 UPDATE a SET z = z WHERE a.y < '2024-xx'
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 43b80381 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < '2024-xx'
+# found long_blob(65536,31) charset 255
+  = found
+  2,3,4
+  rows 1
+>>> 2ada07a0 s1 UPDATE a SET z = z WHERE a.y IN ('2024-xx', 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 48a43cf8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN ('2024-xx', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+>>> b343c301 s1 UPDATE a SET z = z WHERE a.y BETWEEN '2024-xx' AND '2024-xx'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e7c168d9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN '2024-xx' AND '2024-xx'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> cd035372 s1 UPDATE a SET z = z WHERE '2024-xx' BETWEEN a.y AND a.y
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 75e881da s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '2024-xx' BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 9b091fdd s1 UPDATE a SET z = z WHERE a.y = '2x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 979b6625 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = '2x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> e855f930 s1 UPDATE a SET z = z WHERE a.y < '2x'
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 33101338 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < '2x'
+# found long_blob(65536,31) charset 255
+  = found
+  2,3,4
+  rows 1
+>>> dea4bef3 s1 UPDATE a SET z = z WHERE a.y IN ('2x', 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 310fd33b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN ('2x', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> 6c279a27 s1 UPDATE a SET z = z WHERE a.y BETWEEN '2x' AND '2x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d4751ebf s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN '2x' AND '2x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> ea4a902b s1 UPDATE a SET z = z WHERE '2x' BETWEEN a.y AND a.y
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 740f1e03 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '2x' BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> bc3c697b s1 UPDATE a SET z = z WHERE a.y = 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> ad5d0ed3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = 'x'
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> fe387a20 s1 UPDATE a SET z = z WHERE a.y < 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 485bcad8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < 'x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 88246095 s1 UPDATE a SET z = z WHERE a.y IN ('x', 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> a391ef0d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN ('x', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 74638555 s1 UPDATE a SET z = z WHERE a.y BETWEEN 'x' AND 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> cba077cd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN 'x' AND 'x'
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> a8caf563 s1 UPDATE a SET z = z WHERE 'x' BETWEEN a.y AND a.y
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> b43976eb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 'x' BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> ec9ac22f s1 UPDATE a SET z = z WHERE a.y = ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 450a0687 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = ''
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+>>> 45c33796 s1 UPDATE a SET z = z WHERE a.y < ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4f04baee s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < ''
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 633d8e65 s1 UPDATE a SET z = z WHERE a.y IN ('', 7)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b2cf45fd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN ('', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+>>> 622cc863 s1 UPDATE a SET z = z WHERE a.y BETWEEN '' AND ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9d5ab91b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN '' AND ''
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+>>> 5178bd3d s1 UPDATE a SET z = z WHERE '' BETWEEN a.y AND a.y
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 51f67c65 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '' BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+>>> 2aa31151 s1 UPDATE a SET z = z WHERE a.y = '24'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4ac46169 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = '24'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 4b7712fc s1 UPDATE a SET z = z WHERE a.y < '24'
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> dc59cdb4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < '24'
+# found long_blob(65536,31) charset 255
+  = found
+  2,3,4
+  rows 1
+>>> f3155a47 s1 UPDATE a SET z = z WHERE a.y IN ('24', 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 271fa1ff s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN ('24', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> b9bd07b7 s1 UPDATE a SET z = z WHERE a.y BETWEEN '24' AND '24'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 64078bef s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN '24' AND '24'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> b111ddc7 s1 UPDATE a SET z = z WHERE '24' BETWEEN a.y AND a.y
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d34424ef s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '24' BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 3fd07543 s1 UPDATE a SET z = z WHERE a.y = '2024'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 63d83b9b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = '2024'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> ab47a50a s1 UPDATE a SET z = z WHERE a.y < '2024'
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> bce79ce2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < '2024'
+# found long_blob(65536,31) charset 255
+  = found
+  2,3,4
+  rows 1
+>>> 70db0b49 s1 UPDATE a SET z = z WHERE a.y IN ('2024', 7)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 28ce9001 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN ('2024', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 1b7e0d2b s1 UPDATE a SET z = z WHERE a.y BETWEEN '2024' AND '2024'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 155c9463 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN '2024' AND '2024'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> b8b8f281 s1 UPDATE a SET z = z WHERE '2024' BETWEEN a.y AND a.y
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5a515a09 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '2024' BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 037a6547 s1 UPDATE a SET z = z WHERE a.y = 24
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 02db3ebf s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = 24
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 61a68c96 s1 UPDATE a SET z = z WHERE a.y < 24
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 7624e9ce s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < 24
+# found long_blob(65536,31) charset 255
+  = found
+  2,3,4
+  rows 1
+>>> 796ea589 s1 UPDATE a SET z = z WHERE a.y IN (24, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b43407c1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN (24, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 357a236b s1 UPDATE a SET z = z WHERE a.y BETWEEN 24 AND 24
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3c967e63 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN 24 AND 24
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> a6af17d1 s1 UPDATE a SET z = z WHERE 24 BETWEEN a.y AND a.y
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d40d3099 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 24 BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> c6c101bd s1 UPDATE a SET z = z WHERE a.y = 2024
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f95da955 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = 2024
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 59b54bfc s1 UPDATE a SET z = z WHERE a.y < 2024
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> bac05914 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < 2024
+# found long_blob(65536,31) charset 255
+  = found
+  2,3,4
+  rows 1
+>>> bf59215f s1 UPDATE a SET z = z WHERE a.y IN (2024, 7)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 05d2c117 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN (2024, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 61bd484f s1 UPDATE a SET z = z WHERE a.y BETWEEN 2024 AND 2024
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ee0a4bc7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN 2024 AND 2024
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 0fdb94a3 s1 UPDATE a SET z = z WHERE 2024 BETWEEN a.y AND a.y
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ab3d558b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 2024 BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 5ee5f67c s1 UPDATE a SET z = z WHERE a.y = 2024.5
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 85710064 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = 2024.5
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 82cc4b81 s1 UPDATE a SET z = z WHERE a.y < 2024.5
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 5e5cd989 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < 2024.5
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 0e86ead6 s1 UPDATE a SET z = z WHERE a.y IN (2024.5, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b1c858be s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN (2024.5, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 3138a671 s1 UPDATE a SET z = z WHERE a.y BETWEEN 2024.5 AND 2024.5
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 48add6c9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN 2024.5 AND 2024.5
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> a2af49e2 s1 UPDATE a SET z = z WHERE 2024.5 BETWEEN a.y AND a.y
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4cb72cda s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 2024.5 BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 8ed0f562 s1 UPDATE a SET z = z WHERE a.y = 20240229
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 33a1802a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = 20240229
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> e40fd703 s1 UPDATE a SET z = z WHERE a.y < 20240229
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> f33f8ceb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < 20240229
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> c2415c54 s1 UPDATE a SET z = z WHERE a.y IN (20240229, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2eba917c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN (20240229, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> d8aa67bd s1 UPDATE a SET z = z WHERE a.y BETWEEN 20240229 AND 20240229
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f5531315 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN 20240229 AND 20240229
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 944bd6c0 s1 UPDATE a SET z = z WHERE 20240229 BETWEEN a.y AND a.y
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 35dfe6d8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 20240229 BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> e10a16fc s1 UPDATE a SET z = z WHERE a.y = a.v
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> e8857494 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y = a.v
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 4cb9557b s1 UPDATE a SET z = z WHERE a.y < a.v
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> 9b1417d3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y < a.v
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> f7ad964e s1 UPDATE a SET z = z WHERE a.y IN (a.v, 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> beba48a6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN (a.v, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 9989d7e1 s1 UPDATE a SET z = z WHERE a.y BETWEEN a.v AND a.v
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> 4764c659 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y BETWEEN a.v AND a.v
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 66681afc s1 UPDATE a SET z = z WHERE a.v BETWEEN a.y AND a.y
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> f082a804 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.v BETWEEN a.y AND a.y
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 7cdfbdc6 s1 UPDATE a SET z = z WHERE (a.y + 0) = a.d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c889c26e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = a.d
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 288afe15 s1 UPDATE a SET z = z WHERE (a.y + 0) < a.d
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 51c4ac1d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < a.d
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> b0bd7830 s1 UPDATE a SET z = z WHERE (a.y + 0) IN (a.d, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 825ddaf8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN (a.d, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 5de9ca7d s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN a.d AND a.d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ba1d5d45 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN a.d AND a.d
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> c099a26a s1 UPDATE a SET z = z WHERE a.d BETWEEN (a.y + 0) AND (a.y + 0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 02c18bd2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.d BETWEEN (a.y + 0) AND (a.y + 0)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> caac25d6 s1 UPDATE a SET z = z WHERE (a.y + 0) = a.t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fa1ec01e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = a.t
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> f6f60065 s1 UPDATE a SET z = z WHERE (a.y + 0) < a.t
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 1f91ddad s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < a.t
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 6f12ea80 s1 UPDATE a SET z = z WHERE (a.y + 0) IN (a.t, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> df134888 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN (a.t, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 306db2bd s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN a.t AND a.t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f25b2c45 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN a.t AND a.t
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 86526e9a s1 UPDATE a SET z = z WHERE a.t BETWEEN (a.y + 0) AND (a.y + 0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5494b3a2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.t BETWEEN (a.y + 0) AND (a.y + 0)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 7fd15527 s1 UPDATE a SET z = z WHERE (a.y + 0) = a.ts
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d8eb19bf s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = a.ts
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 2e0fa65a s1 UPDATE a SET z = z WHERE (a.y + 0) < a.ts
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 99022112 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < a.ts
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 1e835e25 s1 UPDATE a SET z = z WHERE (a.y + 0) IN (a.ts, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 81674c1d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN (a.ts, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 627620e3 s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN a.ts AND a.ts
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 796a422b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN a.ts AND a.ts
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> bb4dba29 s1 UPDATE a SET z = z WHERE a.ts BETWEEN (a.y + 0) AND (a.y + 0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 40f0d281 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.ts BETWEEN (a.y + 0) AND (a.y + 0)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> af11264a s1 UPDATE a SET z = z WHERE (a.y + 0) = a.h
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 0cef5a02 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = a.h
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+>>> 951bc9f1 s1 UPDATE a SET z = z WHERE (a.y + 0) < a.h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6d5faba9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < a.h
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+>>> 0b2c6414 s1 UPDATE a SET z = z WHERE (a.y + 0) IN (a.h, 7)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 7b9762cc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN (a.h, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+>>> 344114c5 s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN a.h AND a.h
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 54cbb58d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN a.h AND a.h
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+>>> cbee706e s1 UPDATE a SET z = z WHERE a.h BETWEEN (a.y + 0) AND (a.y + 0)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 14b966e6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.h BETWEEN (a.y + 0) AND (a.y + 0)
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+>>> f029d16e s1 UPDATE a SET z = z WHERE (a.y + 0) = DATE '2024-02-29'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 76feeef6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = DATE '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 2468b381 s1 UPDATE a SET z = z WHERE (a.y + 0) < DATE '2024-02-29'
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 4acdb769 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < DATE '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 824291e4 s1 UPDATE a SET z = z WHERE (a.y + 0) IN (DATE '2024-02-29', 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 85139d6c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN (DATE '2024-02-29', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 42d9f275 s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN DATE '2024-02-29' AND DATE '2024-02-29'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b3ff97fd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN DATE '2024-02-29' AND DA
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> e466b84a s1 UPDATE a SET z = z WHERE DATE '2024-02-29' BETWEEN (a.y + 0) AND (a.y + 0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 75245972 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE DATE '2024-02-29' BETWEEN (a.y + 0) AND (a
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 322e5629 s1 UPDATE a SET z = z WHERE (a.y + 0) = TIMESTAMP '2024-02-29 10:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c2c05641 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = TIMESTAMP '2024-02-29 10:00:00
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> f4a50972 s1 UPDATE a SET z = z WHERE (a.y + 0) < TIMESTAMP '2024-02-29 10:00:00'
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> cf8857aa s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < TIMESTAMP '2024-02-29 10:00:00
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 1ba6c043 s1 UPDATE a SET z = z WHERE (a.y + 0) IN (TIMESTAMP '2024-02-29 10:00:00', 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3e1c45bb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN (TIMESTAMP '2024-02-29 10:00:
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 45eb880d s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN TIMESTAMP '2024-02-29 10:00:00' AND TIMESTAMP '2024-02-29
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a3f402b5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN TIMESTAMP '2024-02-29 10
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 8e7129f9 s1 UPDATE a SET z = z WHERE TIMESTAMP '2024-02-29 10:00:00' BETWEEN (a.y + 0) AND (a.y + 0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3e928df1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE TIMESTAMP '2024-02-29 10:00:00' BETWEEN (a
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 134b374e s1 UPDATE a SET z = z WHERE (a.y + 0) = TIME '00:20:24'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 7fbbccc6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = TIME '00:20:24'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> b45c6209 s1 UPDATE a SET z = z WHERE (a.y + 0) < TIME '00:20:24'
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> f7898e81 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < TIME '00:20:24'
+# found long_blob(65536,31) charset 255
+  = found
+  2,3,4
+  rows 1
+>>> b828d99c s1 UPDATE a SET z = z WHERE (a.y + 0) IN (TIME '00:20:24', 7)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 34e30dd4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN (TIME '00:20:24', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 5cb81ce5 s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN TIME '00:20:24' AND TIME '00:20:24'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 80018c0d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN TIME '00:20:24' AND TIME
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 3f0e0692 s1 UPDATE a SET z = z WHERE TIME '00:20:24' BETWEEN (a.y + 0) AND (a.y + 0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2a2bcb4a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE TIME '00:20:24' BETWEEN (a.y + 0) AND (a.y
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 1c873b68 s1 UPDATE a SET z = z WHERE (a.y + 0) = '2024-02-29'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 3d22d5c0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 8d11d85d s1 UPDATE a SET z = z WHERE (a.y + 0) < '2024-02-29'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 388b9a15 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> f4f55d5e s1 UPDATE a SET z = z WHERE (a.y + 0) IN ('2024-02-29', 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 135cd7d6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN ('2024-02-29', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> ec9fda9d s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN '2024-02-29' AND '2024-02-29'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> c5579d25 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN '2024-02-29' AND '2024-0
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> dcecb99a s1 UPDATE a SET z = z WHERE '2024-02-29' BETWEEN (a.y + 0) AND (a.y + 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 00145db2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '2024-02-29' BETWEEN (a.y + 0) AND (a.y + 
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 7cb8a706 s1 UPDATE a SET z = z WHERE (a.y + 0) = '2024-xx'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 77a3b9ae s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = '2024-xx'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 6758b70d s1 UPDATE a SET z = z WHERE (a.y + 0) < '2024-xx'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 58e7b675 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < '2024-xx'
+# found long_blob(65536,31) charset 255
+  = found
+  2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 59c8dc04 s1 UPDATE a SET z = z WHERE (a.y + 0) IN ('2024-xx', 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-xx'
+>>> eee82f2c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN ('2024-xx', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+>>> ce08c01d s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN '2024-xx' AND '2024-xx'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 9a52f765 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN '2024-xx' AND '2024-xx'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 5ebd520e s1 UPDATE a SET z = z WHERE '2024-xx' BETWEEN (a.y + 0) AND (a.y + 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-xx'
+>>> cfcef956 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '2024-xx' BETWEEN (a.y + 0) AND (a.y + 0)
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 05241209 s1 UPDATE a SET z = z WHERE (a.y + 0) = '2x'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 0e3b8fc1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = '2x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> 8ebdbfdc s1 UPDATE a SET z = z WHERE (a.y + 0) < '2x'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> b7644214 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < '2x'
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> 8482368f s1 UPDATE a SET z = z WHERE (a.y + 0) IN ('2x', 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 203732a7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN ('2x', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> bcc1a393 s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN '2x' AND '2x'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 60c30a3b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN '2x' AND '2x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> d6ffa0a7 s1 UPDATE a SET z = z WHERE '2x' BETWEEN (a.y + 0) AND (a.y + 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 0541385f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '2x' BETWEEN (a.y + 0) AND (a.y + 0)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> 80d475ef s1 UPDATE a SET z = z WHERE (a.y + 0) = 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 862b4d57 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = 'x'
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> c84ff844 s1 UPDATE a SET z = z WHERE (a.y + 0) < 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> ed1399cc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < 'x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 25a5a6c9 s1 UPDATE a SET z = z WHERE (a.y + 0) IN ('x', 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 52730091 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN ('x', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 37db1951 s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN 'x' AND 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 5b3d7759 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN 'x' AND 'x'
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 4540f83f s1 UPDATE a SET z = z WHERE 'x' BETWEEN (a.y + 0) AND (a.y + 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 85ab1667 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 'x' BETWEEN (a.y + 0) AND (a.y + 0)
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> c0bd0fbb s1 UPDATE a SET z = z WHERE (a.y + 0) = ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a2ed8563 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = ''
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+>>> 899ce1b2 s1 UPDATE a SET z = z WHERE (a.y + 0) < ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b73610ba s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < ''
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 2e784231 s1 UPDATE a SET z = z WHERE (a.y + 0) IN ('', 7)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ad737d99 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN ('', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+>>> b21433bf s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN '' AND ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 138b1f87 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN '' AND ''
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+>>> 0b1f5e71 s1 UPDATE a SET z = z WHERE '' BETWEEN (a.y + 0) AND (a.y + 0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> adf304f9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '' BETWEEN (a.y + 0) AND (a.y + 0)
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+>>> d1fa4d45 s1 UPDATE a SET z = z WHERE (a.y + 0) = '24'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7299de0d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = '24'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 9db91710 s1 UPDATE a SET z = z WHERE (a.y + 0) < '24'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9ac0e218 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < '24'
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+>>> a3f0660b s1 UPDATE a SET z = z WHERE (a.y + 0) IN ('24', 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8da2a653 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN ('24', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 7c6d0d83 s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN '24' AND '24'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c577ddcb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN '24' AND '24'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> b9cc9a23 s1 UPDATE a SET z = z WHERE '24' BETWEEN (a.y + 0) AND (a.y + 0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a0cc428b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '24' BETWEEN (a.y + 0) AND (a.y + 0)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 30a007a7 s1 UPDATE a SET z = z WHERE (a.y + 0) = '2024'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9b064eef s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = '2024'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 3853349e s1 UPDATE a SET z = z WHERE (a.y + 0) < '2024'
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 3dd8c3e6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < '2024'
+# found long_blob(65536,31) charset 255
+  = found
+  2,3,4
+  rows 1
+>>> a1167f2d s1 UPDATE a SET z = z WHERE (a.y + 0) IN ('2024', 7)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 27a5e795 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN ('2024', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 2d586497 s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN '2024' AND '2024'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9cc489ff s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN '2024' AND '2024'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 66bcb225 s1 UPDATE a SET z = z WHERE '2024' BETWEEN (a.y + 0) AND (a.y + 0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c454790d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '2024' BETWEEN (a.y + 0) AND (a.y + 0)
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> a4d9babb s1 UPDATE a SET z = z WHERE (a.y + 0) = 24
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ead1fc83 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = 24
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 86e2c65a s1 UPDATE a SET z = z WHERE (a.y + 0) < 24
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5a034062 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < 24
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+>>> 072f53ed s1 UPDATE a SET z = z WHERE (a.y + 0) IN (24, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 994b1915 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN (24, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 73436617 s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN 24 AND 24
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5f2caadf s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN 24 AND 24
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 374a5fb5 s1 UPDATE a SET z = z WHERE 24 BETWEEN (a.y + 0) AND (a.y + 0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 90e1f29d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 24 BETWEEN (a.y + 0) AND (a.y + 0)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> c71f2f91 s1 UPDATE a SET z = z WHERE (a.y + 0) = 2024
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4d389f19 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = 2024
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> b43dbd70 s1 UPDATE a SET z = z WHERE (a.y + 0) < 2024
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 66d28698 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < 2024
+# found long_blob(65536,31) charset 255
+  = found
+  2,3,4
+  rows 1
+>>> ff092db3 s1 UPDATE a SET z = z WHERE (a.y + 0) IN (2024, 7)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e74d083b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN (2024, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> f555950b s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN 2024 AND 2024
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 54b7c793 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN 2024 AND 2024
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 30dc907f s1 UPDATE a SET z = z WHERE 2024 BETWEEN (a.y + 0) AND (a.y + 0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 81307487 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 2024 BETWEEN (a.y + 0) AND (a.y + 0)
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> bc1b6f10 s1 UPDATE a SET z = z WHERE (a.y + 0) = 2024.5
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 33d81c28 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = 2024.5
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> e1b66ca5 s1 UPDATE a SET z = z WHERE (a.y + 0) < 2024.5
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> c134457d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < 2024.5
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> d328fdea s1 UPDATE a SET z = z WHERE (a.y + 0) IN (2024.5, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 25ce9de2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN (2024.5, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 089a129d s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN 2024.5 AND 2024.5
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> dd064045 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN 2024.5 AND 2024.5
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 5816223e s1 UPDATE a SET z = z WHERE 2024.5 BETWEEN (a.y + 0) AND (a.y + 0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> dc2db456 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 2024.5 BETWEEN (a.y + 0) AND (a.y + 0)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> b1e376b6 s1 UPDATE a SET z = z WHERE (a.y + 0) = 20240229
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d5f2e9ee s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = 20240229
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> ee4fcd07 s1 UPDATE a SET z = z WHERE (a.y + 0) < 20240229
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> be8bd8ff s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < 20240229
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 6c9a2348 s1 UPDATE a SET z = z WHERE (a.y + 0) IN (20240229, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 012fce00 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN (20240229, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 25904129 s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN 20240229 AND 20240229
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0d16ecd1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN 20240229 AND 20240229
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 7c546ee4 s1 UPDATE a SET z = z WHERE 20240229 BETWEEN (a.y + 0) AND (a.y + 0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6a92947c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 20240229 BETWEEN (a.y + 0) AND (a.y + 0)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> ed7d8be0 s1 UPDATE a SET z = z WHERE (a.y + 0) = a.v
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> 1bb2f1a8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) = a.v
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 188a31ef s1 UPDATE a SET z = z WHERE (a.y + 0) < a.v
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> c2627a37 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) < a.v
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 70d8edd2 s1 UPDATE a SET z = z WHERE (a.y + 0) IN (a.v, 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> 5934835a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) IN (a.v, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 03c9625d s1 UPDATE a SET z = z WHERE (a.y + 0) BETWEEN a.v AND a.v
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> d35e4485 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (a.y + 0) BETWEEN a.v AND a.v
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 828aa710 s1 UPDATE a SET z = z WHERE a.v BETWEEN (a.y + 0) AND (a.y + 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> ff753bf8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.v BETWEEN (a.y + 0) AND (a.y + 0)
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> aac0dce4 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = a.d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3ba1e85c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = a.d
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 57774843 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < a.d
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 16fe399b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < a.d
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+>>> e56872f6 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN (a.d, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 77ebfa4e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN (a.d, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 8e015e07 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN a.d AND a.d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4ec8335f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN a.d AND a.d
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 669b2cb4 s1 UPDATE a SET z = z WHERE a.d BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b4e1ebdc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.d BETWEEN (SELECT MAX(y) FROM k) AND (SE
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 5cf474d4 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = a.t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 896e506c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = a.t
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 086dabb3 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < a.t
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> e5693beb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < a.t
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+>>> 8fb57a26 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN (a.t, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 221903fe s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN (a.t, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> e411e047 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN a.t AND a.t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 89c6b31f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN a.t AND a.t
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 785f30e4 s1 UPDATE a SET z = z WHERE a.t BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7022832c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.t BETWEEN (SELECT MAX(y) FROM k) AND (SE
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 2abd400d s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = a.ts
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 696c9e95 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = a.ts
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 13309358 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < a.ts
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> b7daf600 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < a.ts
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+>>> 8ab658e3 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN (a.ts, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 27b23e8b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN (a.ts, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 717177a5 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN a.ts AND a.ts
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 29a0b0bd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN a.ts AND a.
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 12653d83 s1 UPDATE a SET z = z WHERE a.ts BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f47429bb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.ts BETWEEN (SELECT MAX(y) FROM k) AND (S
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 788f7460 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = a.h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f73c50c8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = a.h
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 3bdc48b7 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < a.h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> aa6d6dbf s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < a.h
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+>>> 34db26b2 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN (a.h, 7)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6198b2da s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN (a.h, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 6db05d8f s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN a.h AND a.h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> caeaab47 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN a.h AND a.h
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 80760518 s1 UPDATE a SET z = z WHERE a.h BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b66187f0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.h BETWEEN (SELECT MAX(y) FROM k) AND (SE
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> dbb6f8f8 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = DATE '2024-02-29'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 30dae350 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = DATE '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 106a88c3 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < DATE '2024-02-29'
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> d4d75adb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < DATE '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 0a23705e s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN (DATE '2024-02-29', 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d1920b16 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN (DATE '2024-02-2
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 3fef5517 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN DATE '2024-02-29' AND DATE '2024-02-29'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a380522f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN DATE '2024-
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 23f10414 s1 UPDATE a SET z = z WHERE DATE '2024-02-29' BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 79d3bdfc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE DATE '2024-02-29' BETWEEN (SELECT MAX(y) F
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 90604d77 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = TIMESTAMP '2024-02-29 10:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b0ba2abf s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = TIMESTAMP '2024-0
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 2ea9ba28 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < TIMESTAMP '2024-02-29 10:00:00'
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 7c31ed70 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < TIMESTAMP '2024-0
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 50c34231 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN (TIMESTAMP '2024-02-29 10:00:00', 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0a900b99 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN (TIMESTAMP '2024
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 82c51f5f s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN TIMESTAMP '2024-02-29 10:00:00' AND TIMESTAM
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2256a1f7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN TIMESTAMP '
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> d9265b13 s1 UPDATE a SET z = z WHERE TIMESTAMP '2024-02-29 10:00:00' BETWEEN (SELECT MAX(y) FROM k) AND (SELECT 
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 478b2e2b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE TIMESTAMP '2024-02-29 10:00:00' BETWEEN (S
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 8763b710 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = TIME '00:20:24'
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 3995e818 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = TIME '00:20:24'
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 625985bb s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < TIME '00:20:24'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cdb2d903 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < TIME '00:20:24'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 9003cf2e s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN (TIME '00:20:24', 7)
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> c7168136 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN (TIME '00:20:24'
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> da8c4697 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN TIME '00:20:24' AND TIME '00:20:24'
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> e4e7fd6f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN TIME '00:20
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> c159309c s1 UPDATE a SET z = z WHERE TIME '00:20:24' BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> a8a2ef14 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE TIME '00:20:24' BETWEEN (SELECT MAX(y) FRO
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 5dda8666 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = '2024-02-29'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> f9618bae s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 87b89fc3 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < '2024-02-29'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 6480176b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> ff55e1fc s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN ('2024-02-29', 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 859ac6c4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN ('2024-02-29', 7
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> fd3f3377 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN '2024-02-29' AND '2024-02-29'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 297b132f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN '2024-02-29
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 2b6a13e4 s1 UPDATE a SET z = z WHERE '2024-02-29' BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> b3cdc33c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '2024-02-29' BETWEEN (SELECT MAX(y) FROM k
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 8b329228 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = '2024-xx'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 8003a4c0 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = '2024-xx'
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 417f7427 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < '2024-xx'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 5ba4c7df s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < '2024-xx'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 0279e2e6 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN ('2024-xx', 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 43d14c7e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN ('2024-xx', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 880f8c8f s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN '2024-xx' AND '2024-xx'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 6d5198e7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN '2024-xx' A
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 76241038 s1 UPDATE a SET z = z WHERE '2024-xx' BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 334a4e20 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '2024-xx' BETWEEN (SELECT MAX(y) FROM k) A
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+>>> b38c135b s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = '2x'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 64f34a83 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = '2x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> f8659e56 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < '2x'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 3ca3e77e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < '2x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> 1633fde9 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN ('2x', 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 4fa769b1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN ('2x', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> 65f6ee95 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN '2x' AND '2x'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 94a0566d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN '2x' AND '2
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> d7997839 s1 UPDATE a SET z = z WHERE '2x' BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> e057e831 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '2x' BETWEEN (SELECT MAX(y) FROM k) AND (S
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> 2e72ad19 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> c894feb1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = 'x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 6c7341de s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> b78eb816 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < 'x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 590ffa03 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN ('x', 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 6feac2fb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN ('x', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> c063a6db s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN 'x' AND 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 5a69d293 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN 'x' AND 'x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 11a02991 s1 UPDATE a SET z = z WHERE 'x' BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> b40e27f9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 'x' BETWEEN (SELECT MAX(y) FROM k) AND (SE
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> b69a5549 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 86b78681 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = ''
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> be5419b0 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9fef4c28 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < ''
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 685662e7 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN ('', 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2dd23c7f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN ('', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 634d5839 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN '' AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b90f6d51 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN '' AND ''
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> e4b3e2ab s1 UPDATE a SET z = z WHERE '' BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 60214e13 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '' BETWEEN (SELECT MAX(y) FROM k) AND (SEL
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 9e37619f s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = '24'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f067f1f7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = '24'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> a1af58d2 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < '24'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 20639b8a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < '24'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 0e6651bd s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN ('24', 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8e0b1875 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN ('24', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 633278c5 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN '24' AND '24'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f04a85dd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN '24' AND '2
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> e4fcc355 s1 UPDATE a SET z = z WHERE '24' BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> faeed0bd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '24' BETWEEN (SELECT MAX(y) FROM k) AND (S
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 7114d98d s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = '2024'
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> eb4ace05 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = '2024'
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 57d13b84 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < '2024'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ffbe653c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < '2024'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> ff4fd94b s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN ('2024', 7)
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> f501d363 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN ('2024', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> ef4e4371 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN '2024' AND '2024'
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 00857309 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN '2024' AND 
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 5d7fab2f s1 UPDATE a SET z = z WHERE '2024' BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 6b0d84f7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '2024' BETWEEN (SELECT MAX(y) FROM k) AND 
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 326473cd s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = 24
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 56082dc5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = 24
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> a9de3f94 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < 24
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cf410bcc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < 24
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 8d2e203f s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN (24, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d6caced7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN (24, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> ffd1d7e1 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN 24 AND 24
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cc081739 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN 24 AND 24
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> ad4049bf s1 UPDATE a SET z = z WHERE 24 BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 24c8b487 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 24 BETWEEN (SELECT MAX(y) FROM k) AND (SEL
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> f4664ff7 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = 2024
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 99562cef s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = 2024
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> bcc3763e s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < 2024
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ae758556 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < 2024
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 5d1205c9 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN (2024, 7)
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 6906c641 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN (2024, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 92eb62dd s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN 2024 AND 2024
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 7ff1e1f5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN 2024 AND 20
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 5b22a0d1 s1 UPDATE a SET z = z WHERE 2024 BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 6a946819 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 2024 BETWEEN (SELECT MAX(y) FROM k) AND (S
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> f3f9f552 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = 2024.5
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9cb0b2fa s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = 2024.5
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 3b664ce7 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < 2024.5
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> a340b18f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < 2024.5
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 282f1114 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN (2024.5, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f5b5911c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN (2024.5, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 62bda62f s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN 2024.5 AND 2024.5
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a28492a7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN 2024.5 AND 
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 260fb028 s1 UPDATE a SET z = z WHERE 2024.5 BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1f712120 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 2024.5 BETWEEN (SELECT MAX(y) FROM k) AND 
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 5251baec s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = 20240229
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a07c93d4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = 20240229
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> e85465ed s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < 20240229
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 289d96d5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < 20240229
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 78cb6136 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN (20240229, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e4cb441e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN (20240229, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 058a5163 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN 20240229 AND 20240229
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4d7429bb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN 20240229 AN
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 72207b3e s1 UPDATE a SET z = z WHERE 20240229 BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e62f0a96 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 20240229 BETWEEN (SELECT MAX(y) FROM k) AN
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 3a230eca s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) = a.v
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> e73b84a2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) = a.v
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> e6d97a29 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) < a.v
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> 43d5d3e1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) < a.v
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 445bf674 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) IN (a.v, 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> 83fb924c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) IN (a.v, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 79e9c427 s1 UPDATE a SET z = z WHERE (SELECT MAX(y) FROM k) BETWEEN a.v AND a.v
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> abda8a9f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT MAX(y) FROM k) BETWEEN a.v AND a.v
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 5336b0ba s1 UPDATE a SET z = z WHERE a.v BETWEEN (SELECT MAX(y) FROM k) AND (SELECT MAX(y) FROM k)
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> f5a08a62 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.v BETWEEN (SELECT MAX(y) FROM k) AND (SE
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 330ba36f s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = a.d
+  error 1292 22007 Incorrect date value: '2024' for column 'd' at row 1
+>>> 35b9b147 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = a.d
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 1
+>>> d160f100 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < a.d
+  error 1292 22007 Incorrect date value: '2024' for column 'd' at row 1
+>>> 4f379278 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < a.d
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 1
+>>> 18350665 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN (a.d, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bec052bd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN (a.d, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> c8f343fc s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN a.d AND a.d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 49fba814 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN a.d AND a.d
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 0d8ca48e s1 UPDATE a SET z = z WHERE a.d BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  error 1292 22007 Incorrect date value: '2024' for column 'd' at row 1
+>>> 2f560976 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.d BETWEEN CAST(2024 AS YEAR) AND CAST(20
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 1
+>>> e49fd79f s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = a.t
+  error 1292 22007 Incorrect datetime value: '2024' for column 't' at row 1
+>>> 0424b397 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = a.t
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 1
+>>> 839488f0 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < a.t
+  error 1292 22007 Incorrect datetime value: '2024' for column 't' at row 1
+>>> 80cc9028 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < a.t
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 1
+>>> 6cf36215 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN (a.t, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d48108cd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN (a.t, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 781dd2bc s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN a.t AND a.t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 64a8cd14 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN a.t AND a.t
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 9c1afefe s1 UPDATE a SET z = z WHERE a.t BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  error 1292 22007 Incorrect datetime value: '2024' for column 't' at row 1
+>>> 23beb7c6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.t BETWEEN CAST(2024 AS YEAR) AND CAST(20
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 1
+>>> 329ada5c s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = a.ts
+  error 1292 22007 Incorrect datetime value: '2024' for column 'ts' at row 1
+>>> 04f8be84 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = a.ts
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '2024' for column 'ts' at row 1
+>>> c816f261 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < a.ts
+  error 1292 22007 Incorrect datetime value: '2024' for column 'ts' at row 1
+>>> 8e7b41a9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < a.ts
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+  warning 1292 Incorrect datetime value: '2024' for column 'ts' at row 1
+>>> 47be192a s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN (a.ts, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d3a4d9f2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN (a.ts, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 7d7a1972 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN a.ts AND a.ts
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 78238d6a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN a.ts AND a.ts
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 77aa7501 s1 UPDATE a SET z = z WHERE a.ts BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  error 1292 22007 Incorrect datetime value: '2024' for column 'ts' at row 1
+>>> 4754dd39 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.ts BETWEEN CAST(2024 AS YEAR) AND CAST(2
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '2024' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2024' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2024' for column 'ts' at row 1
+>>> a0d9a3cb s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = a.h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 51f28193 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = a.h
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 84d05784 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < a.h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 943afacc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < a.h
+# found long_blob(65536,31) charset 255
+  = found
+  2
+  rows 1
+>>> 19182199 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN (a.h, 7)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0665a661 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN (a.h, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 775f9e94 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN a.h AND a.h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> bf559b8c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN a.h AND a.h
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> dbb6e262 s1 UPDATE a SET z = z WHERE a.h BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6972b01a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.h BETWEEN CAST(2024 AS YEAR) AND CAST(20
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> cf70947f s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = DATE '2024-02-29'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 494c6f97 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = DATE '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> baea6c24 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < DATE '2024-02-29'
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 22e08abc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < DATE '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 3fcf35f1 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN (DATE '2024-02-29', 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2ba21749 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN (DATE '2024-02-29', 
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 36c0e594 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN DATE '2024-02-29' AND DATE '2024-02-29'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5ea40cec s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN DATE '2024-02-2
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 652f086e s1 UPDATE a SET z = z WHERE DATE '2024-02-29' BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3b0cf816 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE DATE '2024-02-29' BETWEEN CAST(2024 AS YEA
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> e2759a84 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = TIMESTAMP '2024-02-29 10:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7922cf0c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = TIMESTAMP '2024-02-29
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 7d698103 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < TIMESTAMP '2024-02-29 10:00:00'
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> a0866eeb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < TIMESTAMP '2024-02-29
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> ba1fc28a s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN (TIMESTAMP '2024-02-29 10:00:00', 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 18946032 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN (TIMESTAMP '2024-02-
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> f800b034 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN TIMESTAMP '2024-02-29 10:00:00' AND TIMESTAMP '2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 97ed506c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN TIMESTAMP '2024
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 3854de11 s1 UPDATE a SET z = z WHERE TIMESTAMP '2024-02-29 10:00:00' BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0b0a6569 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE TIMESTAMP '2024-02-29 10:00:00' BETWEEN CA
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 311ab797 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = TIME '00:20:24'
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 2032b41f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = TIME '00:20:24'
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 6009cc8c s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < TIME '00:20:24'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 637821b4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < TIME '00:20:24'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> faa50a99 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN (TIME '00:20:24', 7)
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 752ad0c1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN (TIME '00:20:24', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> e55d0774 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN TIME '00:20:24' AND TIME '00:20:24'
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> b87068cc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN TIME '00:20:24'
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 3896f136 s1 UPDATE a SET z = z WHERE TIME '00:20:24' BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 20da936e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE TIME '00:20:24' BETWEEN CAST(2024 AS YEAR)
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> b2011c7f s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = '2024-02-29'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 4a8a7b87 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> cc2f3af2 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < '2024-02-29'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 4b7b16da s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> ce13bccd s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN ('2024-02-29', 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 8085f275 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN ('2024-02-29', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 47de6d30 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN '2024-02-29' AND '2024-02-29'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> 6417daa8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN '2024-02-29' AN
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> c0d881fe s1 UPDATE a SET z = z WHERE '2024-02-29' BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> bdd41156 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '2024-02-29' BETWEEN CAST(2024 AS YEAR) AN
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
+>>> c2a17ca3 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = '2024-xx'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 0fcf823b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = '2024-xx'
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 6c498be4 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < '2024-xx'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 5d3c265c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < '2024-xx'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 357271ad s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN ('2024-xx', 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 59610205 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN ('2024-xx', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 13d5ce94 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN '2024-xx' AND '2024-xx'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 96de9fec s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN '2024-xx' AND '
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 2103e082 s1 UPDATE a SET z = z WHERE '2024-xx' BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-xx'
+>>> 8738c38a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '2024-xx' BETWEEN CAST(2024 AS YEAR) AND C
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-xx'
+>>> d6c0b36a s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = '2x'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 5647fdb2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = '2x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> f4dba79f s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < '2x'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 27d0eb27 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < '2x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> 37ad3dc0 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN ('2x', 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 504f8c08 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN ('2x', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> d1a9bd3e s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN '2x' AND '2x'
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> cac7ced6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN '2x' AND '2x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> 3b2a65c7 s1 UPDATE a SET z = z WHERE '2x' BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> b2a9779f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '2x' BETWEEN CAST(2024 AS YEAR) AND CAST(2
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> 428576ba s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> a5ff0212 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = 'x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 1332c835 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 7153a5ad s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < 'x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 9ca0c720 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN ('x', 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> f27f1358 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN ('x', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> ceccfe90 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN 'x' AND 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 50ce0a08 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN 'x' AND 'x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> ec20177f s1 UPDATE a SET z = z WHERE 'x' BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 48261387 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 'x' BETWEEN CAST(2024 AS YEAR) AND CAST(20
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> f31d7c04 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9fd174fc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = ''
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 8882c4dd s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> dd672255 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < ''
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> ef56e0d2 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN ('', 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 47ebf0aa s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN ('', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 28e4874e s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN '' AND ''
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2aad7546 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN '' AND ''
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> cd9309e9 s1 UPDATE a SET z = z WHERE '' BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 91507111 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '' BETWEEN CAST(2024 AS YEAR) AND CAST(202
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 503b1c5e s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = '24'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cfc4efb6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = '24'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 0a30595b s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < '24'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 059e20f3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < '24'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> ad855aec s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN ('24', 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2c99b4e4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN ('24', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> fa7b6a26 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN '24' AND '24'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 11eea93e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN '24' AND '24'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 1dbdab13 s1 UPDATE a SET z = z WHERE '24' BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bf1e351b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '24' BETWEEN CAST(2024 AS YEAR) AND CAST(2
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 0422ab10 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = '2024'
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 632d4388 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = '2024'
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 6e6b4639 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < '2024'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e11edf11 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < '2024'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> ce3dfb76 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN ('2024', 7)
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 3fbd6c2e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN ('2024', 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 0e3b3e7e s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN '2024' AND '2024'
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 8608cf36 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN '2024' AND '202
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 0ca9f6cd s1 UPDATE a SET z = z WHERE '2024' BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 618b4b95 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE '2024' BETWEEN CAST(2024 AS YEAR) AND CAST
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 4e74cf20 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = 24
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 617c27b8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = 24
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 56a571b9 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < 24
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 22d7bf51 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < 24
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 3ced76b2 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN (24, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> afef95aa s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN (24, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> c99c0c3a s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN 24 AND 24
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1afaa3b2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN 24 AND 24
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> b4b3211d s1 UPDATE a SET z = z WHERE 24 BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 30a3ace5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 24 BETWEEN CAST(2024 AS YEAR) AND CAST(202
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 3d84ddba s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = 2024
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 101a6d12 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = 2024
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 0ac42d43 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < 2024
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 47aaa7bb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < 2024
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 2e90a80c s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN (2024, 7)
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 8a12ed64 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN (2024, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 15b9fbaa s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN 2024 AND 2024
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> dabb72c2 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN 2024 AND 2024
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 098550bf s1 UPDATE a SET z = z WHERE 2024 BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 43fbd8a7 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 2024 BETWEEN CAST(2024 AS YEAR) AND CAST(2
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> b9ba63b3 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = 2024.5
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4dac46db s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = 2024.5
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 88b4820e s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < 2024.5
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> e14d7996 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < 2024.5
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> ce4cf935 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN (2024.5, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f96f91fd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN (2024.5, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 807acb74 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN 2024.5 AND 2024.5
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cbe1e4ac s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN 2024.5 AND 2024
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 81efa572 s1 UPDATE a SET z = z WHERE 2024.5 BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9f44368a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 2024.5 BETWEEN CAST(2024 AS YEAR) AND CAST
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 52591f79 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = 20240229
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 65689f61 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = 20240229
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 572c5b28 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < 20240229
+  ok 0 Rows matched: 4  Changed: 0  Warnings: 0
+>>> 3fc43330 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < 20240229
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+>>> 85ae2e93 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN (20240229, 7)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ca292cbb s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN (20240229, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> b454180c s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN 20240229 AND 20240229
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c0ab4644 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN 20240229 AND 20
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 91b193a0 s1 UPDATE a SET z = z WHERE 20240229 BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 57b3f638 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE 20240229 BETWEEN CAST(2024 AS YEAR) AND CA
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 430c6f95 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) = a.v
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> e290820d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) = a.v
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 60c322e6 s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) < a.v
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> 5f385e9e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) < a.v
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 20649dfb s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) IN (a.v, 7)
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> 58f8beb3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) IN (a.v, 7)
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> b6fb70fc s1 UPDATE a SET z = z WHERE CAST(2024 AS YEAR) BETWEEN a.v AND a.v
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> 638f3434 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE CAST(2024 AS YEAR) BETWEEN a.v AND a.v
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> a3decaec s1 UPDATE a SET z = z WHERE a.v BETWEEN CAST(2024 AS YEAR) AND CAST(2024 AS YEAR)
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> 9b477874 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.v BETWEEN CAST(2024 AS YEAR) AND CAST(20
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 1b2b3f29 s1 UPDATE a SET z = z WHERE (SELECT a.y) = a.d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8e1d0da1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = a.d
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> e9964179 s1 UPDATE a SET z = z WHERE (SELECT a.y) = a.t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3fb141d1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = a.t
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 67af5996 s1 UPDATE a SET z = z WHERE (SELECT a.y) = a.ts
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0ff9475e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = a.ts
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> ff903f9d s1 UPDATE a SET z = z WHERE (SELECT a.y) = a.h
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> a04e43c5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = a.h
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+>>> 630a2a55 s1 UPDATE a SET z = z WHERE (SELECT a.y) = DATE '2024-02-29'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ee08e74d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = DATE '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 5f226036 s1 UPDATE a SET z = z WHERE (SELECT a.y) = TIMESTAMP '2024-02-29 10:00:00'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2e84d29e s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = TIMESTAMP '2024-02-29 10:00
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 9b2ce51d s1 UPDATE a SET z = z WHERE (SELECT a.y) = TIME '00:20:24'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 758e2fa5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = TIME '00:20:24'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 9e25a771 s1 UPDATE a SET z = z WHERE (SELECT a.y) = '2024-02-29'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2243f139 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = '2024-02-29'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> a2787f51 s1 UPDATE a SET z = z WHERE (SELECT a.y) = '2024-xx'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4d141ba9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = '2024-xx'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 3be5ac28 s1 UPDATE a SET z = z WHERE (SELECT a.y) = '2x'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 55a32d10 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = '2x'
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 6d996488 s1 UPDATE a SET z = z WHERE (SELECT a.y) = 'x'
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 4bc71100 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = 'x'
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+>>> 05e6f6de s1 UPDATE a SET z = z WHERE (SELECT a.y) = ''
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 799069f6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = ''
+# found long_blob(65536,31) charset 255
+  = found
+  4
+  rows 1
+>>> 1edb6fe4 s1 UPDATE a SET z = z WHERE (SELECT a.y) = '24'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 46a7d5dc s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = '24'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> 16e05ad2 s1 UPDATE a SET z = z WHERE (SELECT a.y) = '2024'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ec0c23ea s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = '2024'
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> caa810be s1 UPDATE a SET z = z WHERE (SELECT a.y) = 24
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9573bef6 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = 24
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> bd3e5d04 s1 UPDATE a SET z = z WHERE (SELECT a.y) = 2024
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3ec6865c s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = 2024
+# found long_blob(65536,31) charset 255
+  = found
+  1
+  rows 1
+>>> f9cca499 s1 UPDATE a SET z = z WHERE (SELECT a.y) = 2024.5
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 220dfbe1 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = 2024.5
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> d6e6d6db s1 UPDATE a SET z = z WHERE (SELECT a.y) = 20240229
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7a6d4ee3 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = 20240229
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 8bc90d43 s1 UPDATE a SET z = z WHERE (SELECT a.y) = a.v
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> 6145735b s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE (SELECT a.y) = a.v
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 22395197 s1 UPDATE a SET z = z WHERE a.y IN (SELECT d FROM k)
+  error 1292 22007 Incorrect date value: '2024' for column 'd' at row 1
+>>> 24e6973f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN (SELECT d FROM k)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 1
+  warning 1292 Incorrect date value: '1999' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2001' for column 'd' at row 1
+>>> 53be74d5 s1 UPDATE a SET z = z WHERE a.d IN (SELECT y FROM k)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9bac15fd s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.d IN (SELECT y FROM k)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 68e602ce s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM k WHERE k.d = a.y)
+  error 1292 22007 Incorrect date value: '2024' for column 'd' at row 1
+>>> 485ff756 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE EXISTS (SELECT 1 FROM k WHERE k.d = a.y)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 1
+  warning 1292 Incorrect date value: '1999' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2001' for column 'd' at row 1
+>>> 043e1a0a s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM k WHERE k.y = a.d)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 65e41892 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE EXISTS (SELECT 1 FROM k WHERE k.y = a.d)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 651d6c87 s1 UPDATE a SET z = z WHERE a.y IN (SELECT t FROM k)
+  error 1292 22007 Incorrect datetime value: '2024' for column 't' at row 1
+>>> 5c4a56ef s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN (SELECT t FROM k)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '1999' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2001' for column 't' at row 1
+>>> ee9a08e5 s1 UPDATE a SET z = z WHERE a.t IN (SELECT y FROM k)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 86e4e76d s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.t IN (SELECT y FROM k)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 7097a5be s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM k WHERE k.t = a.y)
+  error 1292 22007 Incorrect datetime value: '2024' for column 't' at row 1
+>>> e30db686 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE EXISTS (SELECT 1 FROM k WHERE k.t = a.y)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '1999' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2001' for column 't' at row 1
+>>> e2195a5a s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM k WHERE k.y = a.t)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 431ff522 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE EXISTS (SELECT 1 FROM k WHERE k.y = a.t)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> f5bb109c s1 UPDATE a SET z = z WHERE a.y IN (SELECT ts FROM k)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1cb06914 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN (SELECT ts FROM k)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 3a17e3cc s1 UPDATE a SET z = z WHERE a.ts IN (SELECT y FROM k)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e8acb2c4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.ts IN (SELECT y FROM k)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 0111a5bd s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM k WHERE k.ts = a.y)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0eb896d5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE EXISTS (SELECT 1 FROM k WHERE k.ts = a.y)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> 4c571ea7 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM k WHERE k.y = a.ts)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5c988d9f s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE EXISTS (SELECT 1 FROM k WHERE k.y = a.ts)
+# found long_blob(65536,31) charset 255
+  = found
+  \N
+  rows 1
+>>> dc1c70fb s1 UPDATE a SET z = z WHERE a.y IN (SELECT h FROM k)
+  error 1292 22007 Incorrect time value: '1999' for column 'h' at row 2
+>>> 1b2b6133 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN (SELECT h FROM k)
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+  warning 1292 Incorrect time value: '1999' for column 'h' at row 1
+>>> 3b29e851 s1 UPDATE a SET z = z WHERE a.h IN (SELECT y FROM k)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> c30598e9 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.h IN (SELECT y FROM k)
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+>>> 94c42d62 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM k WHERE k.h = a.y)
+  error 1292 22007 Incorrect time value: '1999' for column 'h' at row 2
+>>> 0c7d519a s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE EXISTS (SELECT 1 FROM k WHERE k.h = a.y)
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+  warning 1292 Incorrect time value: '1999' for column 'h' at row 1
+>>> 887e527e s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM k WHERE k.y = a.h)
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 4733e176 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE EXISTS (SELECT 1 FROM k WHERE k.y = a.h)
+# found long_blob(65536,31) charset 255
+  = found
+  1,3,4
+  rows 1
+>>> 2d716e3d s1 UPDATE a SET z = z WHERE a.y IN (SELECT v FROM k)
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> ba463ac5 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.y IN (SELECT v FROM k)
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 8a996d0b s1 UPDATE a SET z = z WHERE a.v IN (SELECT y FROM k)
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> 9be8be13 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE a.v IN (SELECT y FROM k)
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 51260da0 s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM k WHERE k.v = a.y)
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> 3490a3e8 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE EXISTS (SELECT 1 FROM k WHERE k.v = a.y)
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3,4
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'
+>>> 39bb046c s1 UPDATE a SET z = z WHERE EXISTS (SELECT 1 FROM k WHERE k.y = a.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: '1999-12-31'
+>>> 11e40cb4 s1 SELECT GROUP_CONCAT(id ORDER BY id) AS found FROM a WHERE EXISTS (SELECT 1 FROM k WHERE k.y = a.v)
+# found long_blob(65536,31) charset 255
+  = found
+  1,2,3
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '1999-12-31'
+  warning 1292 Truncated incorrect DOUBLE value: '2001abc'

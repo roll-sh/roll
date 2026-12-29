@@ -1,0 +1,3516 @@
+>>> 845c3aee s1 CREATE TABLE k (id INT PRIMARY KEY, b BIGINT, u BIGINT UNSIGNED, i INT, n DECIMAL(6,2), f DOUBLE)
+  ok 0
+>>> 68d4fe0a s1 INSERT INTO k VALUES (1, 9007199254740993, 18446744073709551615, 1, 1.00, 1.5), (2, -900719925474099
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> dc042b24 s1 SET @v0 = 7
+  ok 0
+>>> 954a86f2 s1 SET @v1 = 7e0
+  ok 0
+>>> 2169394e s1 SET @v2 = 7.5e0
+  ok 0
+>>> 442847ec s1 SET @v3 = 7.25
+  ok 0
+>>> 05b5b06e s1 SET @v4 = '7'
+  ok 0
+>>> e5772ae2 s1 SET @v5 = '7.5'
+  ok 0
+>>> bc452193 s1 SET @v6 = '1e2'
+  ok 0
+>>> 61402929 s1 SET @v7 = -7e0
+  ok 0
+>>> a2f4e6bb s1 SET @v8 = 1e20
+  ok 0
+>>> 41e4596b s1 SET @v9 = NULL
+  ok 0
+>>> 915885f8 s1 SET @v10 = 9007199254740993
+  ok 0
+>>> a734f0a2 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> a3b8d74a s1 EXECUTE q USING @v0
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 20109f05 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 7
+  rows 3
+>>> d5193c18 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b5d3f7d1 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> fbdc6211 s1 PREPARE q FROM 'SELECT id, COALESCE(b, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> a4b8d8dd s1 EXECUTE q USING @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v longlong(21) charset 63 binary
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 7
+  rows 3
+>>> a834f235 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 029fbcf5 s1 EXECUTE q USING @v1
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1f109d72 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7
+  rows 3
+>>> d6193dab s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b4d3f63e s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> fadc607e s1 PREPARE q FROM 'SELECT id, COALESCE(b, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 019fbb62 s1 EXECUTE q USING @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7
+  rows 3
+>>> a534ed7c s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> c68a3d54 s1 EXECUTE q USING @v2
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1e109bdf s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7.5
+  rows 3
+>>> d7193f3e s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b3d3f4ab s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> f9dc5eeb s1 PREPARE q FROM 'SELECT id, COALESCE(b, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> c78a3ee7 s1 EXECUTE q USING @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7.5
+  rows 3
+>>> a634ef0f s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 257122ff s1 EXECUTE q USING @v3
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1d109a4c s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | -9007199254740993.000000000000000000000000000000
+  3 | 7.250000000000000000000000000000
+  rows 3
+>>> d81940d1 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b2d3f318 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a334ea56 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 68bd091e s1 EXECUTE q USING @v4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1c1098b9 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 7
+  rows 3
+>>> d9194264 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b9d3fe1d s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a434ebe9 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 47055489 s1 EXECUTE q USING @v5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1b109726 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | -9007199254740993.000000000000000000000000000000
+  3 | 7.500000000000000000000000000000
+  rows 3
+>>> da1943f7 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b8d3fc8a s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a134e730 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 8a513aa8 s1 EXECUTE q USING @v6
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1a109593 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | -9007199254740993.000000000000000000000000000000
+  3 | 100.000000000000000000000000000000
+  rows 3
+>>> db19458a s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b7d3faf7 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a234e8c3 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> e9d5f113 s1 EXECUTE q USING @v7
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 19109400 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | -7
+  rows 3
+>>> dc19471d s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b6d3f964 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> af34fd3a s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 2d21d732 s1 EXECUTE q USING @v8
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2810ab9d s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 1e20
+  rows 3
+>>> cd192f80 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> add3eb39 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> f8dc5d58 s1 PREPARE q FROM 'SELECT id, COALESCE(b, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 2e21d8c5 s1 EXECUTE q USING @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 1e20
+  rows 3
+>>> b034fecd s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 2b6a54fd s1 EXECUTE q USING @v9
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2710aa0a s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> ce193113 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> acd3e9a6 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> d058fddf s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 97e34edf s1 EXECUTE q USING @v10
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 29278ee6 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 9007199254740993
+  rows 3
+>>> a4bbfb01 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b7ac580a s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 8163d4c7 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IFNULL(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> a1b8d424 s1 EXECUTE q USING @v0
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2a279079 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 7
+  rows 3
+>>> a3bbf96e s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b8ac599d s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> db5d8f68 s1 PREPARE q FROM 'SELECT id, IFNULL(b, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> a2b8d5b7 s1 EXECUTE q USING @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v longlong(21) charset 63 binary
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 7
+  rows 3
+>>> 8063d334 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IFNULL(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 009fb9cf s1 EXECUTE q USING @v1
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 27278bc0 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(23,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7
+  rows 3
+>>> a2bbf7db s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b5ac54e4 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> dc5d90fb s1 PREPARE q FROM 'SELECT id, IFNULL(b, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> ff9fb83c s1 EXECUTE q USING @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7
+  rows 3
+>>> 8363d7ed s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IFNULL(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> c88a407a s1 EXECUTE q USING @v2
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 28278d53 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(23,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7.5
+  rows 3
+>>> a1bbf648 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b6ac5677 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> dd5d928e s1 PREPARE q FROM 'SELECT id, IFNULL(b, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> c98a420d s1 EXECUTE q USING @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7.5
+  rows 3
+>>> 8263d65a s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IFNULL(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 2471216c s1 EXECUTE q USING @v3
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2d279532 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | -9007199254740993.000000000000000000000000000000
+  3 | 7.250000000000000000000000000000
+  rows 3
+>>> a8bc014d s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b3ac51be s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 7d63ce7b s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IFNULL(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 69bd0ab1 s1 EXECUTE q USING @v4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2e2796c5 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 7
+  rows 3
+>>> a7bbffba s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b4ac5351 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 7c63cce8 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IFNULL(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 460552f6 s1 EXECUTE q USING @v5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2b27920c s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | -9007199254740993.000000000000000000000000000000
+  3 | 7.500000000000000000000000000000
+  rows 3
+>>> a6bbfe27 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b1ac4e98 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 7f63d1a1 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IFNULL(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 8b513c3b s1 EXECUTE q USING @v6
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 2c27939f s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | -9007199254740993.000000000000000000000000000000
+  3 | 100.000000000000000000000000000000
+  rows 3
+>>> a5bbfc94 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b2ac502b s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 7e63d00e s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IFNULL(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> e8d5ef80 s1 EXECUTE q USING @v7
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 31279b7e s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(23,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | -7
+  rows 3
+>>> 9cbbee69 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> afac4b72 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 7963c82f s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IFNULL(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 2b21d40c s1 EXECUTE q USING @v8
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 32279d11 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(23,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 1e20
+  rows 3
+>>> 9bbbecd6 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b0ac4d05 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> de5d9421 s1 PREPARE q FROM 'SELECT id, IFNULL(b, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 2c21d59f s1 EXECUTE q USING @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 1e20
+  rows 3
+>>> 7863c69c s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IFNULL(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 2a6a536a s1 EXECUTE q USING @v9
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 4325793d s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> aabe430a s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b1aa1001 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 21252f4c s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IFNULL(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 96e34d4c s1 EXECUTE q USING @v10
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 422577aa s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 9007199254740993
+  rows 3
+>>> abbe449d s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b0aa0e6e s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> c81ea4aa s1 PREPARE q FROM 'CREATE TABLE made SELECT id, GREATEST(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 9fb8d0fe s1 EXECUTE q USING @v0
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 41257617 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | 7
+  3 | \N
+  rows 3
+>>> a8be3fe4 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> afaa0cdb s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 37eb7f31 s1 PREPARE q FROM 'SELECT id, GREATEST(b, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> a0b8d291 s1 EXECUTE q USING @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v longlong(21) charset 63 binary
+  = id | v
+  1 | 9007199254740993
+  2 | 7
+  3 | \N
+  rows 3
+>>> c91ea63d s1 PREPARE q FROM 'CREATE TABLE made SELECT id, GREATEST(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> fe9fb6a9 s1 EXECUTE q USING @v1
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 40257484 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | 7
+  3 | \N
+  rows 3
+>>> a9be4177 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> aeaa0b48 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 36eb7d9e s1 PREPARE q FROM 'SELECT id, GREATEST(b, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> fd9fb516 s1 EXECUTE q USING @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254740992e15
+  2 | 7
+  3 | \N
+  rows 3
+>>> c61ea184 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, GREATEST(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> c28a3708 s1 EXECUTE q USING @v2
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3f2572f1 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | 7.5
+  3 | \N
+  rows 3
+>>> a6be3cbe s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b5aa164d s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 35eb7c0b s1 PREPARE q FROM 'SELECT id, GREATEST(b, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> c38a389b s1 EXECUTE q USING @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254740992e15
+  2 | 7.5
+  3 | \N
+  rows 3
+>>> c71ea317 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, GREATEST(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 27712625 s1 EXECUTE q USING @v3
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3e25715e s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | 7.250000000000000000000000000000
+  3 | \N
+  rows 3
+>>> a7be3e51 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b4aa14ba s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> c41e9e5e s1 PREPARE q FROM 'CREATE TABLE made SELECT id, GREATEST(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 66bd05f8 s1 EXECUTE q USING @v4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3d256fcb s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | 7
+  3 | \N
+  rows 3
+>>> a4be3998 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b3aa1327 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> c51e9ff1 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, GREATEST(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 45055163 s1 EXECUTE q USING @v5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3c256e38 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | 7.500000000000000000000000000000
+  3 | \N
+  rows 3
+>>> a5be3b2b s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b2aa1194 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> c21e9b38 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, GREATEST(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 8c513dce s1 EXECUTE q USING @v6
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3b256ca5 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | 100.000000000000000000000000000000
+  3 | \N
+  rows 3
+>>> a2be3672 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a9aa0369 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> c31e9ccb s1 PREPARE q FROM 'CREATE TABLE made SELECT id, GREATEST(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> ebd5f439 s1 EXECUTE q USING @v7
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3a256b12 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -7
+  3 | \N
+  rows 3
+>>> a3be3805 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a8aa01d6 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> c01e9812 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, GREATEST(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 2921d0e6 s1 EXECUTE q USING @v8
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3d233134 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1e20
+  2 | 1e20
+  3 | \N
+  rows 3
+>>> 10c12233 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> aba7c7f8 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 34eb7a78 s1 PREPARE q FROM 'SELECT id, GREATEST(b, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 2a21d279 s1 EXECUTE q USING @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 1e20
+  2 | 1e20
+  3 | \N
+  rows 3
+>>> c11e99a5 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, GREATEST(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 296a51d7 s1 EXECUTE q USING @v9
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3e2332c7 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | \N
+  2 | \N
+  3 | \N
+  rows 3
+>>> 0fc120a0 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> aca7c98b s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a83f6677 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, GREATEST(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 99e35205 s1 EXECUTE q USING @v10
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3f23345a s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | 9007199254740993
+  3 | \N
+  rows 3
+>>> 12c12559 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> ada7cb1e s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> e7efc7e9 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IF(id = 3, ?, b) v FROM k'
+  ok 0 Statement prepared
+>>> 9db8cdd8 s1 EXECUTE q USING @v0
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 402335ed s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 7
+  rows 3
+>>> 11c123c6 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> aea7ccb1 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> d9a2e9f6 s1 PREPARE q FROM 'SELECT id, IF(id = 3, ?, b) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 9eb8cf6b s1 EXECUTE q USING @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v longlong(21) charset 63 binary
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 7
+  rows 3
+>>> e6efc656 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IF(id = 3, ?, b) v FROM k'
+  ok 0 Statement prepared
+>>> fc9fb383 s1 EXECUTE q USING @v1
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 39232ae8 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7
+  rows 3
+>>> 14c1287f s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> afa7ce44 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> daa2eb89 s1 PREPARE q FROM 'SELECT id, IF(id = 3, ?, b) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> fb9fb1f0 s1 EXECUTE q USING @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7
+  rows 3
+>>> e5efc4c3 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IF(id = 3, ?, b) v FROM k'
+  ok 0 Statement prepared
+>>> c48a3a2e s1 EXECUTE q USING @v2
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3a232c7b s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7.5
+  rows 3
+>>> 13c126ec s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b0a7cfd7 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> d7a2e6d0 s1 PREPARE q FROM 'SELECT id, IF(id = 3, ?, b) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> c58a3bc1 s1 EXECUTE q USING @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7.5
+  rows 3
+>>> e4efc330 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IF(id = 3, ?, b) v FROM k'
+  ok 0 Statement prepared
+>>> 26712492 s1 EXECUTE q USING @v3
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3b232e0e s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | -9007199254740993.000000000000000000000000000000
+  3 | 7.250000000000000000000000000000
+  rows 3
+>>> 16c12ba5 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b1a7d16a s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> ebefce35 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IF(id = 3, ?, b) v FROM k'
+  ok 0 Statement prepared
+>>> 67bd078b s1 EXECUTE q USING @v4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3c232fa1 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 7
+  rows 3
+>>> 15c12a12 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b2a7d2fd s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> eaefcca2 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IF(id = 3, ?, b) v FROM k'
+  ok 0 Statement prepared
+>>> 44054fd0 s1 EXECUTE q USING @v5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3523249c s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | -9007199254740993.000000000000000000000000000000
+  3 | 7.500000000000000000000000000000
+  rows 3
+>>> 18c12ecb s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a3a7bb60 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> e9efcb0f s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IF(id = 3, ?, b) v FROM k'
+  ok 0 Statement prepared
+>>> 8d513f61 s1 EXECUTE q USING @v6
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 3623262f s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | -9007199254740993.000000000000000000000000000000
+  3 | 100.000000000000000000000000000000
+  rows 3
+>>> 17c12d38 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a4a7bcf3 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> e8efc97c s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IF(id = 3, ?, b) v FROM k'
+  ok 0 Statement prepared
+>>> ead5f2a6 s1 EXECUTE q USING @v7
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b7201fab s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | -7
+  rows 3
+>>> 16c36a3c s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b5b920d7 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> efefd481 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IF(id = 3, ?, b) v FROM k'
+  ok 0 Statement prepared
+>>> 2721cdc0 s1 EXECUTE q USING @v8
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b6201e18 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 1e20
+  rows 3
+>>> 17c36bcf s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b4b91f44 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> d8a2e863 s1 PREPARE q FROM 'SELECT id, IF(id = 3, ?, b) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 2821cf53 s1 EXECUTE q USING @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 1e20
+  rows 3
+>>> eeefd2ee s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IF(id = 3, ?, b) v FROM k'
+  ok 0 Statement prepared
+>>> 286a5044 s1 EXECUTE q USING @v9
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b92022d1 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> 18c36d62 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b7b923fd s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> f1755292 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, IF(id = 3, ?, b) v FROM k'
+  ok 0 Statement prepared
+>>> 98e35072 s1 EXECUTE q USING @v10
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b820213e s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 9007199254740993
+  rows 3
+>>> 19c36ef5 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b6b9226a s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 1f4882f0 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, CASE WHEN id = 3 THEN ? ELSE b END v FROM k'
+  ok 0 Statement prepared
+>>> 9bb8cab2 s1 EXECUTE q USING @v0
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> bb2025f7 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 7
+  rows 3
+>>> 12c363f0 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b1b91a8b s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 886bc37b s1 PREPARE q FROM 'SELECT id, CASE WHEN id = 3 THEN ? ELSE b END v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 9cb8cc45 s1 EXECUTE q USING @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v longlong(21) charset 63 binary
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 7
+  rows 3
+>>> 20488483 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, CASE WHEN id = 3 THEN ? ELSE b END v FROM k'
+  ok 0 Statement prepared
+>>> 0a9fc98d s1 EXECUTE q USING @v1
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ba202464 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7
+  rows 3
+>>> 13c36583 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b0b918f8 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 876bc1e8 s1 PREPARE q FROM 'SELECT id, CASE WHEN id = 3 THEN ? ELSE b END v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 099fc7fa s1 EXECUTE q USING @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7
+  rows 3
+>>> 21488616 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, CASE WHEN id = 3 THEN ? ELSE b END v FROM k'
+  ok 0 Statement prepared
+>>> be8a30bc s1 EXECUTE q USING @v2
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> bd20291d s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7.5
+  rows 3
+>>> 14c36716 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b3b91db1 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 8a6bc6a1 s1 PREPARE q FROM 'SELECT id, CASE WHEN id = 3 THEN ? ELSE b END v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> bf8a324f s1 EXECUTE q USING @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7.5
+  rows 3
+>>> 224887a9 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, CASE WHEN id = 3 THEN ? ELSE b END v FROM k'
+  ok 0 Statement prepared
+>>> 21711cb3 s1 EXECUTE q USING @v3
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> bc20278a s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | -9007199254740993.000000000000000000000000000000
+  3 | 7.250000000000000000000000000000
+  rows 3
+>>> 15c368a9 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b2b91c1e s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 2348893c s1 PREPARE q FROM 'CREATE TABLE made SELECT id, CASE WHEN id = 3 THEN ? ELSE b END v FROM k'
+  ok 0 Statement prepared
+>>> 6cbd0f6a s1 EXECUTE q USING @v4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> af201313 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 7
+  rows 3
+>>> 1ec376d4 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> adb9143f s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 24488acf s1 PREPARE q FROM 'CREATE TABLE made SELECT id, CASE WHEN id = 3 THEN ? ELSE b END v FROM k'
+  ok 0 Statement prepared
+>>> 4b055ad5 s1 EXECUTE q USING @v5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ae201180 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | -9007199254740993.000000000000000000000000000000
+  3 | 7.500000000000000000000000000000
+  rows 3
+>>> 1fc37867 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> acb912ac s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 25488c62 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, CASE WHEN id = 3 THEN ? ELSE b END v FROM k'
+  ok 0 Statement prepared
+>>> 8e5140f4 s1 EXECUTE q USING @v6
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b11dd7a2 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | -9007199254740993.000000000000000000000000000000
+  3 | 100.000000000000000000000000000000
+  rows 3
+>>> 1cc5b245 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> afb6d8ce s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 26488df5 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, CASE WHEN id = 3 THEN ? ELSE b END v FROM k'
+  ok 0 Statement prepared
+>>> edd5f75f s1 EXECUTE q USING @v7
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b21dd935 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | -7
+  rows 3
+>>> 1bc5b0b2 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b0b6da61 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 27488f88 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, CASE WHEN id = 3 THEN ? ELSE b END v FROM k'
+  ok 0 Statement prepared
+>>> 3521e3ca s1 EXECUTE q USING @v8
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> af1dd47c s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 1e20
+  rows 3
+>>> 1ac5af1f s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> adb6d5a8 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 896bc50e s1 PREPARE q FROM 'SELECT id, CASE WHEN id = 3 THEN ? ELSE b END v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 3621e55d s1 EXECUTE q USING @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 1e20
+  rows 3
+>>> 2848911b s1 PREPARE q FROM 'CREATE TABLE made SELECT id, CASE WHEN id = 3 THEN ? ELSE b END v FROM k'
+  ok 0 Statement prepared
+>>> 276a4eb1 s1 EXECUTE q USING @v9
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b01dd60f s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> 19c5ad8c s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> aeb6d73b s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 8528e5c9 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, CASE WHEN id = 3 THEN ? ELSE b END v FROM k'
+  ok 0 Statement prepared
+>>> 93e34893 s1 EXECUTE q USING @v10
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ad1dd156 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 9007199254740993
+  rows 3
+>>> 18c5abf9 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b3b6df1a s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a38e7e2b s1 PREPARE q FROM 'CREATE TABLE made SELECT id, NULLIF(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 3bfd7d17 s1 EXECUTE q USING @v0
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ae1dd2e9 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(20) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> 17c5aa66 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b4b6e0ad s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a043f614 s1 PREPARE q FROM 'SELECT id, NULLIF(b, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 3afd7b84 s1 EXECUTE q USING @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v longlong(20) charset 63 binary
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> a28e7c98 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, NULLIF(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> e073e216 s1 EXECUTE q USING @v1
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ab1dce30 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(20) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> 16c5a8d3 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b1b6dbf4 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a143f7a7 s1 PREPARE q FROM 'SELECT id, NULLIF(b, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> e173e3a9 s1 EXECUTE q USING @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v longlong(20) charset 63 binary
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> a58e8151 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, NULLIF(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> f5a0ec75 s1 EXECUTE q USING @v2
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ac1dcfc3 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(20) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> 15c5a740 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b2b6dd87 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a243f93a s1 PREPARE q FROM 'SELECT id, NULLIF(b, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> f4a0eae2 s1 EXECUTE q USING @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v longlong(20) charset 63 binary
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> a48e7fbe s1 PREPARE q FROM 'CREATE TABLE made SELECT id, NULLIF(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 20711b20 s1 EXECUTE q USING @v3
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b91de43a s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(20) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> 24c5bedd s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a7b6cc36 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a78e8477 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, NULLIF(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 6dbd10fd s1 EXECUTE q USING @v4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ba1de5cd s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(20) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> 23c5bd4a s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a8b6cdc9 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a68e82e4 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, NULLIF(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 4a055942 s1 EXECUTE q USING @v5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ab1b8f99 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(20) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> a2c8c3ce s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 29b3c745 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a98e879d s1 PREPARE q FROM 'CREATE TABLE made SELECT id, NULLIF(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 8f514287 s1 EXECUTE q USING @v6
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> aa1b8e06 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(20) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> a3c8c561 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 28b3c5b2 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a88e860a s1 PREPARE q FROM 'CREATE TABLE made SELECT id, NULLIF(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> ecd5f5cc s1 EXECUTE q USING @v7
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a91b8c73 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(20) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> a0c8c0a8 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 27b3c41f s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 9b8e7193 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, NULLIF(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 944889af s1 EXECUTE q USING @v8
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a81b8ae0 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(20) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> a1c8c23b s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 26b3c28c s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a343facd s1 PREPARE q FROM 'SELECT id, NULLIF(b, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 9348881c s1 EXECUTE q USING @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v longlong(20) charset 63 binary
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> 9a8e7000 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, NULLIF(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 266a4d1e s1 EXECUTE q USING @v9
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> af1b95e5 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(20) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> a6c8ca1a s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 25b3c0f9 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 8e4e3c78 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, NULLIF(b, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 92e34700 s1 EXECUTE q USING @v10
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ae1b9452 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(20) charset 63 from test.made
+  = id | v
+  1 | \N
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> a7c8cbad s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 24b3bf66 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 700ab7a7 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(u, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 3dfd803d s1 EXECUTE q USING @v0
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ad1b92bf s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(21) charset 63 from test.made
+  = id | v
+  1 | 18446744073709551615
+  2 | 9007199254740993
+  3 | 7
+  rows 3
+>>> a4c8c6f4 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(20,0) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 23b3bdd3 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 70ae60e4 s1 PREPARE q FROM 'SELECT id, COALESCE(u, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 3cfd7eaa s1 EXECUTE q USING @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v newdecimal(21) charset 63 binary
+  = id | v
+  1 | 18446744073709551615
+  2 | 9007199254740993
+  3 | 7
+  rows 3
+>>> 6f0ab614 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(u, ?) v FROM k'
+  ok 0 Statement prepared
+>>> de73def0 s1 EXECUTE q USING @v1
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ac1b912c s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1.8446744073709552e19
+  2 | 9.007199254740992e15
+  3 | 7
+  rows 3
+>>> a5c8c887 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 22b3bc40 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 71ae6277 s1 PREPARE q FROM 'SELECT id, COALESCE(u, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> df73e083 s1 EXECUTE q USING @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 1.8446744073709552e19
+  2 | 9.007199254740992e15
+  3 | 7
+  rows 3
+>>> 720abacd s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(u, ?) v FROM k'
+  ok 0 Statement prepared
+>>> f3a0e94f s1 EXECUTE q USING @v2
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b31b9c31 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1.8446744073709552e19
+  2 | 9.007199254740992e15
+  3 | 7.5
+  rows 3
+>>> 9ac8b736 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 31b3d3dd s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 72ae640a s1 PREPARE q FROM 'SELECT id, COALESCE(u, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> f2a0e7bc s1 EXECUTE q USING @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 1.8446744073709552e19
+  2 | 9.007199254740992e15
+  3 | 7.5
+  rows 3
+>>> 710ab93a s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(u, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 23711fd9 s1 EXECUTE q USING @v3
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b21b9a9e s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 18446744073709551615.000000000000000000000000000000
+  2 | 9007199254740993.000000000000000000000000000000
+  3 | 7.250000000000000000000000000000
+  rows 3
+>>> 9bc8b8c9 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 30b3d24a s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 6c0ab15b s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(u, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 6abd0c44 s1 EXECUTE q USING @v4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a5194790 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 unsigned from test.made
+  = id | v
+  1 | 18446744073709551615
+  2 | 9007199254740993
+  3 | 7
+  rows 3
+>>> a8cb0bd7 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint unsigned DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 23b17f3c s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 6b0aafc8 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(u, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 490557af s1 EXECUTE q USING @v5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a6194923 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 18446744073709551615.000000000000000000000000000000
+  2 | 9007199254740993.000000000000000000000000000000
+  3 | 7.500000000000000000000000000000
+  rows 3
+>>> a7cb0a44 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 24b180cf s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 6e0ab481 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(u, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 9051441a s1 EXECUTE q USING @v6
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a7194ab6 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 18446744073709551615.000000000000000000000000000000
+  2 | 9007199254740993.000000000000000000000000000000
+  3 | 100.000000000000000000000000000000
+  rows 3
+>>> aacb0efd s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 25b18262 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 6d0ab2ee s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(u, ?) v FROM k'
+  ok 0 Statement prepared
+>>> efd5fa85 s1 EXECUTE q USING @v7
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a8194c49 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1.8446744073709552e19
+  2 | 9.007199254740992e15
+  3 | -7
+  rows 3
+>>> a9cb0d6a s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 26b183f5 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 680aab0f s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(u, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 96488cd5 s1 EXECUTE q USING @v8
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a9194ddc s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1.8446744073709552e19
+  2 | 9.007199254740992e15
+  3 | 1e20
+  rows 3
+>>> a4cb058b s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 1fb178f0 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 73ae659d s1 PREPARE q FROM 'SELECT id, COALESCE(u, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 95488b42 s1 EXECUTE q USING @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 1.8446744073709552e19
+  2 | 9.007199254740992e15
+  3 | 1e20
+  rows 3
+>>> 670aa97c s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(u, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 256a4b8b s1 EXECUTE q USING @v9
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> aa194f6f s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 unsigned from test.made
+  = id | v
+  1 | 18446744073709551615
+  2 | 9007199254740993
+  3 | \N
+  rows 3
+>>> a3cb03f8 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint unsigned DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 20b17a83 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> f1dcbaac s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(u, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 95e34bb9 s1 EXECUTE q USING @v10
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ab195102 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(21) charset 63 from test.made
+  = id | v
+  1 | 18446744073709551615
+  2 | 9007199254740993
+  3 | 9007199254740993
+  rows 3
+>>> a6cb08b1 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(20,0) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 21b17c16 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> b5fba3fb s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 37fd76cb s1 EXECUTE q USING @v0
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ac195295 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 1
+  2 | 7
+  3 | 7
+  rows 3
+>>> a5cb071e s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 22b17da9 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> add70030 s1 PREPARE q FROM 'SELECT id, COALESCE(i, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 36fd7538 s1 EXECUTE q USING @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v longlong(21) charset 63 binary
+  = id | v
+  1 | 1
+  2 | 7
+  3 | 7
+  rows 3
+>>> b4fba268 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> e473e862 s1 EXECUTE q USING @v1
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ad195428 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1
+  2 | 7
+  3 | 7
+  rows 3
+>>> a0caff3f s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 2bb18bd4 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> aed701c3 s1 PREPARE q FROM 'SELECT id, COALESCE(i, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> e573e9f5 s1 EXECUTE q USING @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 1
+  2 | 7
+  3 | 7
+  rows 3
+>>> b7fba721 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> f1a0e629 s1 EXECUTE q USING @v2
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ae1955bb s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1
+  2 | 7
+  3 | 7.5
+  rows 3
+>>> 9fcafdac s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 2cb18d67 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> afd70356 s1 PREPARE q FROM 'SELECT id, COALESCE(i, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> f0a0e496 s1 EXECUTE q USING @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 1
+  2 | 7
+  3 | 7.5
+  rows 3
+>>> b6fba58e s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 22711e46 s1 EXECUTE q USING @v3
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> bf3e4157 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 1.000000000000000000000000000000
+  2 | 7.000000000000000000000000000000
+  3 | 7.250000000000000000000000000000
+  rows 3
+>>> 8ea61210 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> ad9aff2b s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> b9fbaa47 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 6bbd0dd7 s1 EXECUTE q USING @v4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> be3e3fc4 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 1
+  2 | 7
+  3 | 7
+  rows 3
+>>> 8fa613a3 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> ac9afd98 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> b8fba8b4 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 4805561c s1 EXECUTE q USING @v5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c13e447d s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 1.000000000000000000000000000000
+  2 | 7.000000000000000000000000000000
+  3 | 7.500000000000000000000000000000
+  rows 3
+>>> 90a61536 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> af9b0251 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> bbfbad6d s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 915145ad s1 EXECUTE q USING @v6
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c03e42ea s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 1.000000000000000000000000000000
+  2 | 7.000000000000000000000000000000
+  3 | 100.000000000000000000000000000000
+  rows 3
+>>> 91a616c9 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> ae9b00be s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> bafbabda s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> eed5f8f2 s1 EXECUTE q USING @v7
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> bb3e3b0b s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1
+  2 | 7
+  3 | -7
+  rows 3
+>>> 92a6185c s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b19b0577 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> adfb9763 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 90488363 s1 EXECUTE q USING @v8
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ba3e3978 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1
+  2 | 7
+  3 | 1e20
+  rows 3
+>>> 93a619ef s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b09b03e4 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> b0d704e9 s1 PREPARE q FROM 'SELECT id, COALESCE(i, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 8f4881d0 s1 EXECUTE q USING @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 1
+  2 | 7
+  3 | 1e20
+  rows 3
+>>> acfb95d0 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 246a49f8 s1 EXECUTE q USING @v9
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> bd3e3e31 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 1
+  2 | 7
+  3 | \N
+  rows 3
+>>> 94a61b82 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b39b089d s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 40209088 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 94e34a26 s1 EXECUTE q USING @v10
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> bc3e3c9e s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 1
+  2 | 7
+  3 | 9007199254740993
+  rows 3
+>>> 95a61d15 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b29b070a s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> f4ad634e s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(n, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 39fd79f1 s1 EXECUTE q USING @v0
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b73e34bf s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 1.000000000000000000000000000000
+  2 | 7.500000000000000000000000000000
+  3 | 7.000000000000000000000000000000
+  rows 3
+>>> 96a61ea8 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a59af293 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> c0688305 s1 PREPARE q FROM 'SELECT id, COALESCE(n, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 38fd785e s1 EXECUTE q USING @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v newdecimal(67,30) charset 63 binary
+  = id | v
+  1 | 1.000000000000000000000000000000
+  2 | 7.500000000000000000000000000000
+  3 | 7.000000000000000000000000000000
+  rows 3
+>>> f5ad64e1 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(n, ?) v FROM k'
+  ok 0 Statement prepared
+>>> e273e53c s1 EXECUTE q USING @v1
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b63e332c s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1
+  2 | 7.5
+  3 | 7
+  rows 3
+>>> 97a6203b s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a49af100 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> bf688172 s1 PREPARE q FROM 'SELECT id, COALESCE(n, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> e373e6cf s1 EXECUTE q USING @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 1
+  2 | 7.5
+  3 | 7
+  rows 3
+>>> f2ad6028 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(n, ?) v FROM k'
+  ok 0 Statement prepared
+>>> efa0e303 s1 EXECUTE q USING @v2
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b93bf94e s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1
+  2 | 7.5
+  3 | 7.5
+  rows 3
+>>> 94a85a19 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a798b722 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> be687fdf s1 PREPARE q FROM 'SELECT id, COALESCE(n, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> eea0e170 s1 EXECUTE q USING @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 1
+  2 | 7.5
+  3 | 7.5
+  rows 3
+>>> f3ad61bb s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(n, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 2d712f97 s1 EXECUTE q USING @v3
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ba3bfae1 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 1.000000000000000000000000000000
+  2 | 7.500000000000000000000000000000
+  3 | 7.250000000000000000000000000000
+  rows 3
+>>> 93a85886 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a898b8b5 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> f8ad699a s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(n, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 60bcfc86 s1 EXECUTE q USING @v4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b73bf628 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 1.000000000000000000000000000000
+  2 | 7.500000000000000000000000000000
+  3 | 7.000000000000000000000000000000
+  rows 3
+>>> 92a856f3 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a598b3fc s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> f9ad6b2d s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(n, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 4f056121 s1 EXECUTE q USING @v5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b83bf7bb s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 1.000000000000000000000000000000
+  2 | 7.500000000000000000000000000000
+  3 | 7.500000000000000000000000000000
+  rows 3
+>>> 91a85560 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a698b58f s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> f6ad6674 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(n, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 82512e10 s1 EXECUTE q USING @v6
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> bd3bff9a s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 1.000000000000000000000000000000
+  2 | 7.500000000000000000000000000000
+  3 | 100.000000000000000000000000000000
+  rows 3
+>>> 98a86065 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a398b0d6 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> f7ad6807 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(n, ?) v FROM k'
+  ok 0 Statement prepared
+>>> f1d5fdab s1 EXECUTE q USING @v7
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> be3c012d s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1
+  2 | 7.5
+  3 | -7
+  rows 3
+>>> 97a85ed2 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a498b269 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> ecad56b6 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(n, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 92488689 s1 EXECUTE q USING @v8
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> bb3bfc74 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1
+  2 | 7.5
+  3 | 1e20
+  rows 3
+>>> 96a85d3f s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a198adb0 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> bd687e4c s1 PREPARE q FROM 'SELECT id, COALESCE(n, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 914884f6 s1 EXECUTE q USING @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 1
+  2 | 7.5
+  3 | 1e20
+  rows 3
+>>> edad5849 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(n, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 236a4865 s1 EXECUTE q USING @v9
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> bc3bfe07 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 1.000000000000000000000000000000
+  2 | 7.500000000000000000000000000000
+  3 | \N
+  rows 3
+>>> 95a85bac s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a298af43 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 90f5b503 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(n, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 9fe35b77 s1 EXECUTE q USING @v10
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b13becb6 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 1.000000000000000000000000000000
+  2 | 7.500000000000000000000000000000
+  3 | 9007199254740993.000000000000000000000000000000
+  rows 3
+>>> 9ca866b1 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> af98c3ba s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a79656d6 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(f, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 33fd707f s1 EXECUTE q USING @v0
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b23bee49 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1.5
+  2 | 0.1
+  3 | 7
+  rows 3
+>>> 9ba8651e s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> b098c54d s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> f6b2292d s1 PREPARE q FROM 'SELECT id, COALESCE(f, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 32fd6eec s1 EXECUTE q USING @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 1.5
+  2 | 0.1
+  3 | 7
+  rows 3
+>>> a8965869 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(f, ?) v FROM k'
+  ok 0 Statement prepared
+>>> e873eeae s1 EXECUTE q USING @v1
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9f45dae2 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1.5
+  2 | 0.1
+  3 | 7
+  rows 3
+>>> 84ec6e23 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 5e4ee34e s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> f5b2279a s1 PREPARE q FROM 'SELECT id, COALESCE(f, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> e973f041 s1 EXECUTE q USING @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 1.5
+  2 | 0.1
+  3 | 7
+  rows 3
+>>> a59653b0 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(f, ?) v FROM k'
+  ok 0 Statement prepared
+>>> fda0f90d s1 EXECUTE q USING @v2
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a045dc75 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1.5
+  2 | 0.1
+  3 | 7.5
+  rows 3
+>>> 83ec6c90 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 5f4ee4e1 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> f4b22607 s1 PREPARE q FROM 'SELECT id, COALESCE(f, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> fca0f77a s1 EXECUTE q USING @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 1.5
+  2 | 0.1
+  3 | 7.5
+  rows 3
+>>> a6965543 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(f, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 2c712e04 s1 EXECUTE q USING @v3
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9d45d7bc s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1.5
+  2 | 0.1
+  3 | 7.25
+  rows 3
+>>> 86ec7149 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 5c4ee028 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> ab965d22 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(f, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 61bcfe19 s1 EXECUTE q USING @v4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9e45d94f s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1.5
+  2 | 0.1
+  3 | 7
+  rows 3
+>>> 85ec6fb6 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 5d4ee1bb s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> ac965eb5 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(f, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 4e055f8e s1 EXECUTE q USING @v5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9b45d496 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1.5
+  2 | 0.1
+  3 | 7.5
+  rows 3
+>>> 88ec746f s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 624ee99a s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a99659fc s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(f, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 83512fa3 s1 EXECUTE q USING @v6
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9c45d629 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1.5
+  2 | 0.1
+  3 | 100
+  rows 3
+>>> 87ec72dc s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 634eeb2d s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> aa965b8f s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(f, ?) v FROM k'
+  ok 0 Statement prepared
+>>> f0d5fc18 s1 EXECUTE q USING @v7
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9945d170 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1.5
+  2 | 0.1
+  3 | -7
+  rows 3
+>>> 8aec7795 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 604ee674 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> af96636e s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(f, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 9c489647 s1 EXECUTE q USING @v8
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9a45d303 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1.5
+  2 | 0.1
+  3 | 1e20
+  rows 3
+>>> 89ec7602 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 614ee807 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> f3b22474 s1 PREPARE q FROM 'SELECT id, COALESCE(f, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 9b4894b4 s1 EXECUTE q USING @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 1.5
+  2 | 0.1
+  3 | 1e20
+  rows 3
+>>> b0966501 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(f, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 226a46d2 s1 EXECUTE q USING @v9
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a745e77a s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1.5
+  2 | 0.1
+  3 | \N
+  rows 3
+>>> 8cec7abb s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 564ed6b6 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> bdad141b s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(f, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 9ee359e4 s1 EXECUTE q USING @v10
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a845e90d s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1.5
+  2 | 0.1
+  3 | 9.007199254740992e15
+  rows 3
+>>> 8bec7928 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 574ed849 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 291d81cf s1 PREPARE q FROM 'CREATE TABLE made SELECT id, b + ? v FROM k'
+  ok 0 Statement prepared
+>>> a9f5db7c s1 EXECUTE q USING @v0
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a54822eb s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(22) charset 63 from test.made
+  = id | v
+  1 | 9007199254741000
+  2 | -9007199254740986
+  3 | \N
+  rows 3
+>>> 1ee98efa s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 64512b57 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 829c9936 s1 PREPARE q FROM 'SELECT id, b + ? v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> aaf5dd0f s1 EXECUTE q USING @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v longlong(22) charset 63 binary
+  = id | v
+  1 | 9007199254741000
+  2 | -9007199254740986
+  3 | \N
+  rows 3
+>>> 281d803c s1 PREPARE q FROM 'CREATE TABLE made SELECT id, b + ? v FROM k'
+  ok 0 Statement prepared
+>>> fa71cc6d s1 EXECUTE q USING @v1
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a4482158 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254741e15
+  2 | -9.007199254740985e15
+  3 | \N
+  rows 3
+>>> 1fe9908d s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 635129c4 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 839c9ac9 s1 PREPARE q FROM 'SELECT id, b + ? v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> f971cada s1 EXECUTE q USING @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254741e15
+  2 | -9.007199254740985e15
+  3 | \N
+  rows 3
+>>> 2b1d84f5 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, b + ? v FROM k'
+  ok 0 Statement prepared
+>>> fba3347e s1 EXECUTE q USING @v2
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a7482611 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254741e15
+  2 | -9.007199254740984e15
+  3 | \N
+  rows 3
+>>> 1ce98bd4 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 66512e7d s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 809c9610 s1 PREPARE q FROM 'SELECT id, b + ? v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> fca33611 s1 EXECUTE q USING @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254741e15
+  2 | -9.007199254740984e15
+  3 | \N
+  rows 3
+>>> 2a1d8362 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, b + ? v FROM k'
+  ok 0 Statement prepared
+>>> ba1783d4 s1 EXECUTE q USING @v3
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a648247e s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254741000.250000000000000000000000000000
+  2 | -9007199254740985.750000000000000000000000000000
+  3 | \N
+  rows 3
+>>> 1de98d67 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 65512cea s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 251d7b83 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, b + ? v FROM k'
+  ok 0 Statement prepared
+>>> f5978913 s1 EXECUTE q USING @v4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a9482937 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(22) charset 63 from test.made
+  = id | v
+  1 | 9007199254741000
+  2 | -9007199254740986
+  3 | \N
+  rows 3
+>>> 1ae988ae s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 6051250b s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 241d79f0 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, b + ? v FROM k'
+  ok 0 Statement prepared
+>>> 00614db2 s1 EXECUTE q USING @v5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a84827a4 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254741000.500000000000000000000000000000
+  2 | -9007199254740985.500000000000000000000000000000
+  3 | \N
+  rows 3
+>>> 1be98a41 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 5f512378 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 271d7ea9 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, b + ? v FROM k'
+  ok 0 Statement prepared
+>>> 5be18551 s1 EXECUTE q USING @v6
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ab482c5d s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254741093.000000000000000000000000000000
+  2 | -9007199254740893.000000000000000000000000000000
+  3 | \N
+  rows 3
+>>> 18e98588 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 62512831 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 261d7d16 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, b + ? v FROM k'
+  ok 0 Statement prepared
+>>> 38c85210 s1 EXECUTE q USING @v7
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> aa482aca s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740985e15
+  2 | -9.007199254741e15
+  3 | \N
+  rows 3
+>>> 19e9871b s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 6151269e s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 311d8e67 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, b + ? v FROM k'
+  ok 0 Statement prepared
+>>> 22411a74 s1 EXECUTE q USING @v8
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9d481653 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1.0000900719925474e20
+  2 | 9.999099280074526e19
+  3 | \N
+  rows 3
+>>> 16e98262 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 5c511ebf s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 819c97a3 s1 PREPARE q FROM 'SELECT id, b + ? v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 23411c07 s1 EXECUTE q USING @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 1.0000900719925474e20
+  2 | 9.999099280074526e19
+  3 | \N
+  rows 3
+>>> 301d8cd4 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, b + ? v FROM k'
+  ok 0 Statement prepared
+>>> 1f6136ae s1 EXECUTE q USING @v9
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9c4814c0 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(22) charset 63 from test.made
+  = id | v
+  1 | \N
+  2 | \N
+  3 | \N
+  rows 3
+>>> 17e983f5 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 5b511d2c s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 327092e4 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, b + ? v FROM k'
+  ok 0 Statement prepared
+>>> 03d2fa34 s1 EXECUTE q USING @v10
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 93414ad0 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(22) charset 63 from test.made
+  = id | v
+  1 | 18014398509481986
+  2 | 0
+  3 | \N
+  rows 3
+>>> 18e746f1 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> d24989bc s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 9a238198 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(?, b) v FROM k'
+  ok 0 Statement prepared
+>>> abf5dea2 s1 EXECUTE q USING @v0
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 94414c63 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 7
+  2 | 7
+  3 | 7
+  rows 3
+>>> 17e7455e s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> d3498b4f s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> cbdea2e3 s1 PREPARE q FROM 'SELECT id, COALESCE(?, b) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> acf5e035 s1 EXECUTE q USING @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v longlong(21) charset 63 binary
+  = id | v
+  1 | 7
+  2 | 7
+  3 | 7
+  rows 3
+>>> 9b23832b s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(?, b) v FROM k'
+  ok 0 Statement prepared
+>>> f871c947 s1 EXECUTE q USING @v1
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 95414df6 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 7
+  2 | 7
+  3 | 7
+  rows 3
+>>> 16e743cb s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> d4498ce2 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> cadea150 s1 PREPARE q FROM 'SELECT id, COALESCE(?, b) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> f771c7b4 s1 EXECUTE q USING @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 7
+  2 | 7
+  3 | 7
+  rows 3
+>>> 9c2384be s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(?, b) v FROM k'
+  ok 0 Statement prepared
+>>> f9a33158 s1 EXECUTE q USING @v2
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 96414f89 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 7.5
+  2 | 7.5
+  3 | 7.5
+  rows 3
+>>> 15e74238 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> d5498e75 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> cddea609 s1 PREPARE q FROM 'SELECT id, COALESCE(?, b) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> faa332eb s1 EXECUTE q USING @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 7.5
+  2 | 7.5
+  3 | 7.5
+  rows 3
+>>> 9d238651 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(?, b) v FROM k'
+  ok 0 Statement prepared
+>>> bb178567 s1 EXECUTE q USING @v3
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9741511c s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 7.250000000000000000000000000000
+  2 | 7.250000000000000000000000000000
+  3 | 7.250000000000000000000000000000
+  rows 3
+>>> 1ce74d3d s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> ce498370 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 9e2387e4 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(?, b) v FROM k'
+  ok 0 Statement prepared
+>>> f4978780 s1 EXECUTE q USING @v4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 984152af s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 7
+  2 | 7
+  3 | 7
+  rows 3
+>>> 1be74baa s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> cf498503 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 9f238977 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(?, b) v FROM k'
+  ok 0 Statement prepared
+>>> 01614f45 s1 EXECUTE q USING @v5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 99415442 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 7.500000000000000000000000000000
+  2 | 7.500000000000000000000000000000
+  3 | 7.500000000000000000000000000000
+  rows 3
+>>> 1ae74a17 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> d0498696 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a0238b0a s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(?, b) v FROM k'
+  ok 0 Statement prepared
+>>> 5ae183be s1 EXECUTE q USING @v6
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9a4155d5 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 100.000000000000000000000000000000
+  2 | 100.000000000000000000000000000000
+  3 | 100.000000000000000000000000000000
+  rows 3
+>>> 19e74884 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> d1498829 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a1238c9d s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(?, b) v FROM k'
+  ok 0 Statement prepared
+>>> 39c853a3 s1 EXECUTE q USING @v7
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9b415768 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | -7
+  2 | -7
+  3 | -7
+  rows 3
+>>> 10e73a59 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> da499654 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 92237500 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(?, b) v FROM k'
+  ok 0 Statement prepared
+>>> 24411d9a s1 EXECUTE q USING @v8
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9c4158fb s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 1e20
+  2 | 1e20
+  3 | 1e20
+  rows 3
+>>> 0fe738c6 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> db4997e7 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> ccdea476 s1 PREPARE q FROM 'SELECT id, COALESCE(?, b) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 25411f2d s1 EXECUTE q USING @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 1e20
+  2 | 1e20
+  3 | 1e20
+  rows 3
+>>> 93237693 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(?, b) v FROM k'
+  ok 0 Statement prepared
+>>> 20613841 s1 EXECUTE q USING @v9
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 994392d9 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> 12e4fee8 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> d84bd1c5 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 53e76381 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(?, b) v FROM k'
+  ok 0 Statement prepared
+>>> 04d2fbc7 s1 EXECUTE q USING @v10
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 98439146 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | 9007199254740993
+  3 | 9007199254740993
+  rows 3
+>>> 13e5007b s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> d74bd032 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 588782d5 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> a5f5d530 s1 EXECUTE q USING @v0
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 97438fb3 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 7
+  rows 3
+>>> 14e5020e s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> d64bce9f s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a11fafa4 s1 PREPARE q FROM 'SELECT id, COALESCE(b, i, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> a6f5d6c3 s1 EXECUTE q USING @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v longlong(21) charset 63 binary
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 7
+  rows 3
+>>> 57878142 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> f671c621 s1 EXECUTE q USING @v1
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 96438e20 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7
+  rows 3
+>>> 15e503a1 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> d54bcd0c s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a21fb137 s1 PREPARE q FROM 'SELECT id, COALESCE(b, i, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> f571c48e s1 EXECUTE q USING @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7
+  rows 3
+>>> 56877faf s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> ffa33aca s1 EXECUTE q USING @v2
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9d439925 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7.5
+  rows 3
+>>> 16e50534 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> d44bcb79 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a31fb2ca s1 PREPARE q FROM 'SELECT id, COALESCE(b, i, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 00a33c5d s1 EXECUTE q USING @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7.5
+  rows 3
+>>> 55877e1c s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> bc1786fa s1 EXECUTE q USING @v3
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9c439792 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | -9007199254740993.000000000000000000000000000000
+  3 | 7.250000000000000000000000000000
+  rows 3
+>>> 17e506c7 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> d34bc9e6 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 54877c89 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> f7978c39 s1 EXECUTE q USING @v4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9b4395ff s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 7
+  rows 3
+>>> 18e5085a s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> d24bc853 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 53877af6 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> fe614a8c s1 EXECUTE q USING @v5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 9a43946c s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | -9007199254740993.000000000000000000000000000000
+  3 | 7.500000000000000000000000000000
+  rows 3
+>>> 19e509ed s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> d14bc6c0 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 52877963 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 59e1822b s1 EXECUTE q USING @v6
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a1439f71 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(67,30) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.000000000000000000000000000000
+  2 | -9007199254740993.000000000000000000000000000000
+  3 | 100.000000000000000000000000000000
+  rows 3
+>>> 0ae4f250 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(65,30) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> e04bde5d s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 518777d0 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 3ac85536 s1 EXECUTE q USING @v7
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a0439dde s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | -7
+  rows 3
+>>> 0be4f3e3 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> df4bdcca s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 60878f6d s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 1e411428 s1 EXECUTE q USING @v8
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 174f9226 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 1e20
+  rows 3
+>>> 1cf657c7 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 6644628a s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> a41fb45d s1 PREPARE q FROM 'SELECT id, COALESCE(b, i, ?) v FROM k ORDER BY id'
+  ok 0 Statement prepared
+>>> 1f4115bb s1 EXECUTE q USING @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# v double(23,31) charset 63 binary
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 1e20
+  rows 3
+>>> 5f878dda s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 1d613388 s1 EXECUTE q USING @v9
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 184f93b9 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | \N
+  rows 3
+>>> 1bf65634 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 6744641d s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 3c50c676 s1 PREPARE q FROM 'CREATE TABLE made SELECT id, COALESCE(b, i, ?) v FROM k'
+  ok 0 Statement prepared
+>>> 05d2fd5a s1 EXECUTE q USING @v10
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 154f8f00 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v longlong(21) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993
+  2 | -9007199254740993
+  3 | 9007199254740993
+  rows 3
+>>> 1ef65aed s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 64445f64 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 28124fcd s1 CREATE TABLE made SELECT id, COALESCE(b, 7e0) v FROM k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 164f9093 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 not_null from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7
+  rows 3
+>>> 1df6595a s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double NOT NULL DEFAULT '0'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 654460f7 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 1c35fefa s1 CREATE TABLE made SELECT id, IFNULL(b, 7.5) v FROM k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1b4f9872 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(22,1) charset 63 not_null from test.made
+  = id | v
+  1 | 9007199254740993.0
+  2 | -9007199254740993.0
+  3 | 7.5
+  rows 3
+>>> 18f6517b s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(20,1) NOT NULL DEFAULT '0.0'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 62445c3e s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> f4a7b409 s1 CREATE TABLE made SELECT id, GREATEST(b, 7e0) v FROM k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1c4f9a05 s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | 7
+  3 | \N
+  rows 3
+>>> 17f64fe8 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 63445dd1 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 36f3de26 s1 CREATE TABLE made SELECT id, IF(id = 3, 7e0, b) v FROM k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 194f954c s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | 7
+  rows 3
+>>> 1af654a1 s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 60445918 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 13111737 s1 CREATE TABLE made SELECT id, COALESCE(b, f) v FROM k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1a4f96df s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v double(22,31) charset 63 from test.made
+  = id | v
+  1 | 9.007199254740992e15
+  2 | -9.007199254740992e15
+  3 | \N
+  rows 3
+>>> 19f6530e s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 61445aab s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 120e92bf s1 CREATE TABLE made SELECT id, COALESCE(b, n) v FROM k
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 1f4f9ebe s1 SELECT * FROM made ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.made
+# v newdecimal(23,2) charset 63 from test.made
+  = id | v
+  1 | 9007199254740993.00
+  2 | -9007199254740993.00
+  3 | \N
+  rows 3
+>>> 14f64b2f s1 SHOW CREATE TABLE made
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  made | CREATE TABLE `made` (\n  `id` int NOT NULL,\n  `v` decimal(21,2) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 5e4455f2 s1 DROP TABLE IF EXISTS made
+  ok 0
+>>> 43fb10cc s1 DROP TABLE k
+  ok 0

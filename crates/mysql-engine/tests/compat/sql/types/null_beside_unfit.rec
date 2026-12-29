@@ -1,0 +1,136 @@
+>>> c893410b s1 CREATE TABLE a (id INT PRIMARY KEY, d DATE, h TIME, i INT, n DECIMAL(8,2), s VARCHAR(20), z INT DEFA
+  ok 0
+>>> acd2e12b s1 INSERT INTO a VALUES (1, '2024-02-29', '10:00', 1, 1, '1', 0), (2, '1999-12-31', '11:00', 2, 2, '2',
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> ce5f7f7d s1 CREATE TABLE b (id INT PRIMARY KEY, d DATE, h TIME, i INT, n DECIMAL(8,2), s VARCHAR(20), z INT DEFA
+  ok 0
+>>> 4b4f1cb4 s1 INSERT INTO b VALUES (1, '2024-02-29', '10:00', 1, 1, '1', 0), (2, '1999-12-31', '11:00', 2, 2, '2',
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 5044ba9f s1 UPDATE a SET z = z + 1 WHERE d IN (COALESCE(d, 'x'), '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> f74d1157 s1 UPDATE a SET z = z + 1 WHERE d IN ('1999-12-31', COALESCE(d, 'x'))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> b1ba1eba s1 UPDATE a SET z = z + 1 WHERE d NOT IN (COALESCE(d, 'x'), '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 60d5c17e s1 UPDATE a SET z = z + 1 WHERE d IN (COALESCE(d, 'x'))
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 8265f5da s1 UPDATE a SET z = z + 1 WHERE id > 2 AND d IN (s, '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 94d1b813 s1 UPDATE a SET z = z + 1 WHERE id > 2 AND d NOT IN ('1999-12-31', s)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> d9309f5f s1 UPDATE a SET z = z + 1 WHERE id > 2 AND d IN (s)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e0a07da2 s1 UPDATE a SET z = z + 1 WHERE id > 2 AND d = s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e3c5cbcf s1 UPDATE a SET z = z + 1 WHERE id > 2 AND d > s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f754df95 s1 UPDATE a SET z = z + 1 WHERE id > 2 AND d BETWEEN s AND '2030-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 732e4bb4 s1 UPDATE a SET z = z + 1 WHERE id > 2 AND d IN (s, NULL)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 78110881 s1 UPDATE a SET z = z + 1 WHERE i IN (s, 1)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> f3acd919 s1 UPDATE a SET z = z + 1 WHERE i IN (1, s)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 7f4ac77b s1 UPDATE a SET z = z + 1 WHERE id > 2 AND i IN (s, '1')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> dd63e475 s1 UPDATE a SET z = z + 1 WHERE i = s
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 9c305138 s1 UPDATE a SET z = z + 1 WHERE n IN (s, 1)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> e1286e70 s1 UPDATE a SET z = z + 1 WHERE n IN (s, i)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 69bd6d16 s1 UPDATE a SET z = z + 1 WHERE id > 2 AND h IN (s, '10:00')
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 831a1766 s1 UPDATE a SET z = z + 1 WHERE id > 2 AND h IN ('10:00', s)
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 22c4bdfb s1 UPDATE a SET z = z + 1 WHERE id > 3 AND d IN (s, '1999-12-31')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4d3bd579 s1 UPDATE a SET z = z + 1 WHERE d IN (h, '1999-12-31')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2e41d2d4 s1 UPDATE a SET z = z + 1 WHERE d IN (i, 20240229)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ec22723d s1 UPDATE a SET z = z + 1 WHERE i IN (n, z)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> c2472c61 s1 SELECT id FROM a WHERE d IN (s, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  rows 1
+  warning 1292 Incorrect date value: '1' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+>>> 5abb9d7a s1 SELECT id, z FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# z long(11) charset 63 from test.a
+  = id | z
+  1 | 4
+  2 | 4
+  3 | 0
+  4 | 0
+  rows 4
+>>> 65eac026 s1 UPDATE b SET z = z + 1 WHERE d IN (COALESCE(d, 'x'), '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> a9b31f36 s1 UPDATE b SET z = z + 1 WHERE d IN ('1999-12-31', COALESCE(d, 'x'))
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> 9a2ec6f7 s1 UPDATE b SET z = z + 1 WHERE d NOT IN (COALESCE(d, 'x'), '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 3
+>>> f314b783 s1 UPDATE b SET z = z + 1 WHERE d IN (COALESCE(d, 'x'))
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 7ac2bbb3 s1 UPDATE b SET z = z + 1 WHERE id > 2 AND d IN (s, '1999-12-31')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> e2a8138e s1 UPDATE b SET z = z + 1 WHERE id > 2 AND d NOT IN ('1999-12-31', s)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> bf99f90a s1 UPDATE b SET z = z + 1 WHERE id > 2 AND d IN (s)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 969215b1 s1 UPDATE b SET z = z + 1 WHERE id > 2 AND d = s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9b3ab298 s1 UPDATE b SET z = z + 1 WHERE id > 2 AND d > s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 316e9410 s1 UPDATE b SET z = z + 1 WHERE id > 2 AND d BETWEEN s AND '2030-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 46ffdca5 s1 UPDATE b SET z = z + 1 WHERE id > 2 AND d IN (s, NULL)
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 2455a280 s1 UPDATE b SET z = z + 1 WHERE i IN (s, 1)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 130ab504 s1 UPDATE b SET z = z + 1 WHERE i IN (1, s)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> b7c569e8 s1 UPDATE b SET z = z + 1 WHERE id > 2 AND i IN (s, '1')
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 88f34700 s1 UPDATE b SET z = z + 1 WHERE i = s
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 5e5ba0a9 s1 UPDATE b SET z = z + 1 WHERE n IN (s, 1)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 934ad811 s1 UPDATE b SET z = z + 1 WHERE n IN (s, i)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 83911c81 s1 UPDATE b SET z = z + 1 WHERE id > 2 AND h IN (s, '10:00')
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 60268651 s1 UPDATE b SET z = z + 1 WHERE id > 2 AND h IN ('10:00', s)
+  error 1292 22007 Truncated incorrect time value: 'x'
+>>> 3f288492 s1 UPDATE b SET z = z + 1 WHERE id > 3 AND d IN (s, '1999-12-31')
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 32958d76 s1 UPDATE b SET z = z + 1 WHERE d IN (h, '1999-12-31')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8ca754fb s1 UPDATE b SET z = z + 1 WHERE d IN (i, 20240229)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8b659278 s1 UPDATE b SET z = z + 1 WHERE i IN (n, z)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> b3f9880a s1 SELECT id FROM b WHERE d IN (s, '1999-12-31') ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  2
+  rows 1
+  warning 1292 Incorrect date value: '1' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'd' at row 2
+>>> f85dde7b s1 SELECT id, z FROM b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# z long(11) charset 63 from test.b
+  = id | z
+  1 | 4
+  2 | 4
+  3 | 0
+  4 | 0
+  rows 4
+>>> 0d8d44fc s1 DROP TABLE a, b
+  ok 0

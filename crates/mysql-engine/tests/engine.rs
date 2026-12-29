@@ -2115,6 +2115,11 @@ async fn a_parameter_has_the_type_of_what_stands_beside_it() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+    // Who prepares is told it, also of a new table's: mysql2 for Node sends a whole number as a double where it isn't asked for one,
+    // and a BIGINT beside that would be one too.
+    let p = c.0.prepare(b"CREATE TABLE made SELECT id, IFNULL(b, ?) v, COALESCE(s, ?) x FROM a WHERE m > ?").await.unwrap();
+    let told: Vec<_> = p.params.iter().map(|p| p.ty.kind).collect();
+    assert_eq!(told, [mysql_types::Kind::BigInt, mysql_types::Kind::VarChar, mysql_types::Kind::Decimal]);
     // What is stored, and what isn't a number.
     for (q, v, left) in [
         ("b = b + ?", "'1'", "9007199254740994|9007199254740993|12345678901234567.8800"), ("b = b + ?", "'2.5'", "9007199254740996|9007199254740993|12345678901234567.8800"), ("bu = bu + ?", "'-1'", "9007199254740993|9007199254740992|12345678901234567.8800"),

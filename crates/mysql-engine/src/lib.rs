@@ -25,6 +25,7 @@ mod bounds;
 mod catalog;
 mod ddl;
 mod definitions;
+mod digits;
 mod dml;
 mod engine;
 mod error;

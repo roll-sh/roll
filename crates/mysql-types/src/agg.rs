@@ -320,7 +320,7 @@ impl State {
             State::Count(n) => Value::Int(*n as i64),
             State::Exact { n: 0, .. } | State::Real { n: 0, .. } | State::Spread { n: 0, .. } => Value::Null,
             State::Exact { sum, .. } if f.kind == Kinds::Sum => Value::Decimal(sum.padded(f.ty.scale)),
-            State::Exact { sum, n } => match sum.div(&(*n).into(), (f.ty.scale + 5).min(MAX_SCALE)) {
+            State::Exact { sum, n } => match sum.div(&(*n).into(), crate::func::op::digits_of_quotient(sum, &(*n).into(), f.ty.scale, env)) {
                 Some(Ok(d)) => Value::Decimal(d),
                 _ => return Err(sum_overflow()),
             },

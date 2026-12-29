@@ -1,0 +1,3410 @@
+>>> 674f3c23 s1 CREATE TABLE s (id INT PRIMARY KEY, c CHAR(20), v VARCHAR(20), l VARCHAR(300), x TEXT, b BLOB, vb VA
+  ok 0
+>>> a2498ae4 s1 INSERT INTO s VALUES (1,'5','5','5','5','5','5'),(2,' 5',' 5',' 5',' 5',' 5',' 5'),(3,'5 ','5 ','5 '
+  ok 9 Records: 9  Duplicates: 0  Warnings: 0
+>>> 8e90d95c s1 CREATE TABLE t (id INT PRIMARY KEY, i INT, bi BIGINT, y YEAR, d DOUBLE, f FLOAT, n DECIMAL(10,2))
+  ok 0
+>>> e7c3574f s1 INSERT INTO t VALUES (1,0,0,0,0,0,0)
+  ok 1
+>>> b8d5f14c s1 CREATE TABLE dd (id INT PRIMARY KEY, d DATE, dt DATETIME, h TIME, KEY (d), KEY (dt), KEY (h))
+  ok 0
+>>> 7c578bd1 s1 INSERT INTO dd VALUES (1,'2024-01-01','2024-01-01','10:00:00'),(2,'2024-01-02','2024-01-02','11:00:0
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 4e94aa58 s1 CREATE TABLE o0 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> 44f50cee s1 INSERT INTO o0 VALUES (0,0),(0,0)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 355281cb s1 CREATE TABLE o1 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> 97d0b01f s1 INSERT INTO o1 VALUES (1,1),(1,1)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> fa552c86 s1 CREATE TABLE o2 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> e8572388 s1 INSERT INTO o2 VALUES (5,5),(5,5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 1f0d29a9 s1 CREATE TABLE o3 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> 44a7c5a9 s1 INSERT INTO o3 VALUES (99,99),(99,99)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 22b9028c s1 CREATE TABLE o4 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> f96f890a s1 INSERT INTO o4 VALUES (100,100),(100,100)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 2c48b8bf s1 CREATE TABLE o5 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> 5439fdeb s1 INSERT INTO o5 VALUES (101,101),(101,101)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e1fe4fda s1 CREATE TABLE o6 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> ccd60d7c s1 INSERT INTO o6 VALUES (1231,1231),(1231,1231)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> baee74bd s1 CREATE TABLE o7 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> a8a9d9f9 s1 INSERT INTO o7 VALUES (1301,1301),(1301,1301)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> bb2758b0 s1 CREATE TABLE o8 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> e3237e56 s1 INSERT INTO o8 VALUES (100000,100000),(100000,100000)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e3012423 s1 CREATE TABLE o9 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> 675f0107 s1 INSERT INTO o9 VALUES (100100,100100),(100100,100100)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 982901ab s1 CREATE TABLE o10 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> be7073ad s1 INSERT INTO o10 VALUES (120000,120000),(120000,120000)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> c80ae9b8 s1 CREATE TABLE o11 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> f0c289d4 s1 INSERT INTO o11 VALUES (691231,691231),(691231,691231)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 86963589 s1 CREATE TABLE o12 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> 744724f7 s1 INSERT INTO o12 VALUES (691232,691232),(691232,691232)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 50d8b1e6 s1 CREATE TABLE o13 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> a93872e2 s1 INSERT INTO o13 VALUES (700100,700100),(700100,700100)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 37d2721f s1 CREATE TABLE o14 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> 33fe61d1 s1 INSERT INTO o14 VALUES (700101,700101),(700101,700101)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 51e9ae6c s1 CREATE TABLE o15 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> 00b0e544 s1 INSERT INTO o15 VALUES (991231,991231),(991231,991231)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 560d499d s1 CREATE TABLE o16 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> 995952eb s1 INSERT INTO o16 VALUES (1000000,1000000),(1000000,1000000)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5d999dba s1 CREATE TABLE o17 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> 6abbf77a s1 INSERT INTO o17 VALUES (10000101,10000101),(10000101,10000101)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8c151983 s1 CREATE TABLE o18 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> e9d44039 s1 INSERT INTO o18 VALUES (20240100,20240100),(20240100,20240100)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3a039c10 s1 CREATE TABLE o19 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> 7fe6aa28 s1 INSERT INTO o19 VALUES (20240101,20240101),(20240101,20240101)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> bb8dbb50 s1 CREATE TABLE o20 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> f6d7c6d4 s1 INSERT INTO o20 VALUES (20240132,20240132),(20240132,20240132)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> c895d6c3 s1 CREATE TABLE o21 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> fbb9b2a1 s1 INSERT INTO o21 VALUES (20241301,20241301),(20241301,20241301)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> d437b09e s1 CREATE TABLE o22 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> 1445feaa s1 INSERT INTO o22 VALUES (20240000,20240000),(20240000,20240000)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 0cdf07c1 s1 CREATE TABLE o23 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> 680b568f s1 INSERT INTO o23 VALUES (20230229,20230229),(20230229,20230229)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8661ebe4 s1 CREATE TABLE o24 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> ec5af788 s1 INSERT INTO o24 VALUES (99999999,99999999),(99999999,99999999)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 633eb717 s1 CREATE TABLE o25 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> a5facf71 s1 INSERT INTO o25 VALUES (20240101000000,20240101000000),(20240101000000,20240101000000)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 259324f2 s1 CREATE TABLE o26 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> 22453d82 s1 INSERT INTO o26 VALUES (20240101250000,20240101250000),(20240101250000,20240101250000)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> e28b73f5 s1 CREATE TABLE o27 (i BIGINT, j BIGINT, KEY (i))
+  ok 0
+>>> bfad9a17 s1 INSERT INTO o27 VALUES (-1,-1),(-1,-1)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 8a6cbed4 s1 SET SESSION sql_mode = CONCAT(@@sql_mode, '')
+  ok 0
+>>> 2053422a s1 UPDATE t, s SET t.i = s.v WHERE s.id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 7871865c s1 UPDATE t, s SET t.bi = s.v WHERE s.id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0e38ceda s1 UPDATE t, s SET t.y = s.v WHERE s.id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 87ea8643 s1 UPDATE t, s SET t.d = s.v WHERE s.id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 7bb86889 s1 UPDATE t, s SET t.f = s.v WHERE s.id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 863b5701 s1 UPDATE t, s SET t.n = s.v WHERE s.id = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 10178d54 s1 UPDATE t, s SET t.i = s.x WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f78af5e2 s1 UPDATE t, s SET t.bi = s.x WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f866e284 s1 UPDATE t, s SET t.y = s.x WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8f7b4f45 s1 UPDATE t, s SET t.d = s.x WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 20d051bf s1 UPDATE t, s SET t.f = s.x WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 861540e7 s1 UPDATE t, s SET t.n = s.x WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0e9a3bae s1 UPDATE t, s SET t.i = s.b WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> cadd3ed8 s1 UPDATE t, s SET t.bi = s.b WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f26d9efe s1 UPDATE t, s SET t.y = s.b WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 32eae3a7 s1 UPDATE t, s SET t.d = s.b WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> bd6a9b2d s1 UPDATE t, s SET t.f = s.b WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9ed6d085 s1 UPDATE t, s SET t.n = s.b WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b6ed80c2 s1 UPDATE t, s SET t.i = s.vb WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 237e5794 s1 UPDATE t, s SET t.bi = s.vb WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> da8bb912 s1 UPDATE t, s SET t.y = s.vb WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0c20509d s1 UPDATE t, s SET t.d = s.vb WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8dc00aa3 s1 UPDATE t, s SET t.f = s.vb WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1afaeb4b s1 UPDATE t, s SET t.n = s.vb WHERE s.id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 20cd8fdf s1 UPDATE t, s SET t.i = s.v WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d525091d s1 UPDATE t, s SET t.bi = s.v WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8f51b6cf s1 UPDATE t, s SET t.y = s.v WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8633040e s1 UPDATE t, s SET t.d = s.v WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> bf044ea8 s1 UPDATE t, s SET t.f = s.v WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a9870ac0 s1 UPDATE t, s SET t.n = s.v WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4c2d0cf5 s1 UPDATE t, s SET t.i = s.x WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1942aa77 s1 UPDATE t, s SET t.bi = s.x WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b51afc65 s1 UPDATE t, s SET t.y = s.x WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d2c73564 s1 UPDATE t, s SET t.d = s.x WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9f18060a s1 UPDATE t, s SET t.f = s.x WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 645d8c52 s1 UPDATE t, s SET t.n = s.x WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8f1552e3 s1 UPDATE t, s SET t.i = s.b WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 879158b9 s1 UPDATE t, s SET t.bi = s.b WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f3875073 s1 UPDATE t, s SET t.y = s.b WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 11332f12 s1 UPDATE t, s SET t.d = s.b WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e0b64eec s1 UPDATE t, s SET t.f = s.b WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e222b6a4 s1 UPDATE t, s SET t.n = s.b WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d76800d7 s1 UPDATE t, s SET t.i = s.vb WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5f93d735 s1 UPDATE t, s SET t.bi = s.vb WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fc436da7 s1 UPDATE t, s SET t.y = s.vb WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> af6ccddc s1 UPDATE t, s SET t.d = s.vb WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0d44f36e s1 UPDATE t, s SET t.f = s.vb WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 79e1d0f6 s1 UPDATE t, s SET t.n = s.vb WHERE s.id = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 41e773b4 s1 UPDATE t, s SET t.i = s.v WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 55a02052 s1 UPDATE t, s SET t.bi = s.v WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> afcc36e4 s1 UPDATE t, s SET t.y = s.v WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e5b7ba79 s1 UPDATE t, s SET t.d = s.v WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1e890513 s1 UPDATE t, s SET t.f = s.v WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a90cbd0b s1 UPDATE t, s SET t.n = s.v WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ed46274a s1 UPDATE t, s SET t.i = s.x WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 99bdc1ac s1 UPDATE t, s SET t.bi = s.x WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d5957c7a s1 UPDATE t, s SET t.y = s.x WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b24cb54f s1 UPDATE t, s SET t.d = s.x WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fdfeebb5 s1 UPDATE t, s SET t.f = s.x WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e3e2751d s1 UPDATE t, s SET t.n = s.x WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 302e6d38 s1 UPDATE t, s SET t.i = s.b WHERE s.id = 3
+  error 1265 01000 Data truncated for column 'i' at row 1
+>>> 280ca24e s1 UPDATE t, s SET t.bi = s.b WHERE s.id = 3
+  error 1265 01000 Data truncated for column 'bi' at row 1
+>>> 153f0508 s1 UPDATE t, s SET t.y = s.b WHERE s.id = 3
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 90b817dd s1 UPDATE t, s SET t.d = s.b WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 603b37b7 s1 UPDATE t, s SET t.f = s.b WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c1a8368f s1 UPDATE t, s SET t.n = s.b WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d91f830c s1 UPDATE t, s SET t.i = s.vb WHERE s.id = 3
+  error 1265 01000 Data truncated for column 'i' at row 1
+>>> 00acf18a s1 UPDATE t, s SET t.bi = s.vb WHERE s.id = 3
+  error 1265 01000 Data truncated for column 'bi' at row 1
+>>> fd5d1f1c s1 UPDATE t, s SET t.y = s.vb WHERE s.id = 3
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> ae531c67 s1 UPDATE t, s SET t.d = s.vb WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> eb8d3ed9 s1 UPDATE t, s SET t.f = s.vb WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f8298541 s1 UPDATE t, s SET t.n = s.vb WHERE s.id = 3
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 439ef5e9 s1 UPDATE t, s SET t.i = s.v WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> bbbd6c7b s1 UPDATE t, s SET t.bi = s.v WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b0e5e859 s1 UPDATE t, s SET t.y = s.v WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 649ed284 s1 UPDATE t, s SET t.d = s.v WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d86beb4a s1 UPDATE t, s SET t.f = s.v WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 42ef70e2 s1 UPDATE t, s SET t.n = s.v WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 33634113 s1 UPDATE t, s SET t.i = s.x WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3ad6dc01 s1 UPDATE t, s SET t.bi = s.x WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1bb29643 s1 UPDATE t, s SET t.y = s.x WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f5989b6e s1 UPDATE t, s SET t.d = s.x WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 85b06968 s1 UPDATE t, s SET t.f = s.x WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4b93c070 s1 UPDATE t, s SET t.n = s.x WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a87cef85 s1 UPDATE t, s SET t.i = s.b WHERE s.id = 4
+  error 1265 01000 Data truncated for column 'i' at row 1
+>>> e4c0bc2f s1 UPDATE t, s SET t.bi = s.b WHERE s.id = 4
+  error 1265 01000 Data truncated for column 'bi' at row 1
+>>> 0d8e50d5 s1 UPDATE t, s SET t.y = s.b WHERE s.id = 4
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> f8696330 s1 UPDATE t, s SET t.d = s.b WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0387b4f6 s1 UPDATE t, s SET t.f = s.b WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 04f41cae s1 UPDATE t, s SET t.n = s.b WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fa3966e1 s1 UPDATE t, s SET t.i = s.vb WHERE s.id = 4
+  error 1265 01000 Data truncated for column 'i' at row 1
+>>> 46ca0b53 s1 UPDATE t, s SET t.bi = s.vb WHERE s.id = 4
+  error 1265 01000 Data truncated for column 'bi' at row 1
+>>> 1dd79f31 s1 UPDATE t, s SET t.y = s.vb WHERE s.id = 4
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 510035e6 s1 UPDATE t, s SET t.d = s.vb WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ea738d64 s1 UPDATE t, s SET t.f = s.vb WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 57106aec s1 UPDATE t, s SET t.n = s.vb WHERE s.id = 4
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 641975fe s1 UPDATE t, s SET t.i = s.v WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'i' at row 1
+>>> a744bffe s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 3cd65470 s1 UPDATE t, s SET t.bi = s.v WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'bi' at row 1
+>>> a844c191 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> d29d9cee s1 UPDATE t, s SET t.y = s.v WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> a544bcd8 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> df529696 s1 ROLLBACK
+  ok 0
+>>> 359f1438 s1 BEGIN
+  ok 0
+>>> 42e71def s1 UPDATE t, s SET t.d = s.v WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> a644be6b s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> e0529829 s1 ROLLBACK
+  ok 0
+>>> 3c9f1f3d s1 BEGIN
+  ok 0
+>>> 3752d0f5 s1 UPDATE t, s SET t.f = s.v WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'f' at row 1
+>>> ab44c64a s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> e15299bc s1 ROLLBACK
+  ok 0
+>>> 3b9f1daa s1 BEGIN
+  ok 0
+>>> c1d688ed s1 UPDATE t, s SET t.n = s.v WHERE s.id = 5
+  error 1366 HY000 Incorrect decimal value: '1e400' for column 'n' at row 1
+>>> ac44c7dd s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> e2529b4f s1 ROLLBACK
+  ok 0
+>>> 3a9f1c17 s1 BEGIN
+  ok 0
+>>> d3de8aa8 s1 UPDATE t, s SET t.i = s.x WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'i' at row 1
+>>> a944c324 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> e3529ce2 s1 ROLLBACK
+  ok 0
+>>> 399f1a84 s1 BEGIN
+  ok 0
+>>> bc8f27b6 s1 UPDATE t, s SET t.bi = s.x WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'bi' at row 1
+>>> aa44c4b7 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> e4529e75 s1 ROLLBACK
+  ok 0
+>>> 309f0c59 s1 BEGIN
+  ok 0
+>>> bccbb098 s1 UPDATE t, s SET t.y = s.x WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 9f44b366 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> e552a008 s1 ROLLBACK
+  ok 0
+>>> 2f9f0ac6 s1 BEGIN
+  ok 0
+>>> d3e0e6d9 s1 UPDATE t, s SET t.d = s.x WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> a044b4f9 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> e652a19b s1 ROLLBACK
+  ok 0
+>>> fd71e22a s1 BEGIN
+  ok 0
+>>> e5351fd3 s1 UPDATE t, s SET t.f = s.x WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'f' at row 1
+>>> 853cd073 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 2f00df49 s1 ROLLBACK
+  ok 0
+>>> fe71e3bd s1 BEGIN
+  ok 0
+>>> ca7ad87b s1 UPDATE t, s SET t.n = s.x WHERE s.id = 5
+  error 1366 HY000 Incorrect decimal value: '1e400' for column 'n' at row 1
+>>> 843ccee0 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 2e00ddb6 s1 ROLLBACK
+  ok 0
+>>> fb71df04 s1 BEGIN
+  ok 0
+>>> 4a356d9a s1 UPDATE t, s SET t.i = s.b WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'i' at row 1
+>>> 873cd399 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 2d00dc23 s1 ROLLBACK
+  ok 0
+>>> fc71e097 s1 BEGIN
+  ok 0
+>>> 067870c4 s1 UPDATE t, s SET t.bi = s.b WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'bi' at row 1
+>>> 863cd206 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 2c00da90 s1 ROLLBACK
+  ok 0
+>>> f971dbde s1 BEGIN
+  ok 0
+>>> aea76b2a s1 UPDATE t, s SET t.y = s.b WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 893cd6bf s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3300e595 s1 ROLLBACK
+  ok 0
+>>> fa71dd71 s1 BEGIN
+  ok 0
+>>> 77507b3b s1 UPDATE t, s SET t.d = s.b WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> 883cd52c s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3200e402 s1 ROLLBACK
+  ok 0
+>>> f771d8b8 s1 BEGIN
+  ok 0
+>>> 81cf6941 s1 UPDATE t, s SET t.f = s.b WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'f' at row 1
+>>> 8b3cd9e5 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3100e26f s1 ROLLBACK
+  ok 0
+>>> f871da4b s1 BEGIN
+  ok 0
+>>> e33c6819 s1 UPDATE t, s SET t.n = s.b WHERE s.id = 5
+  error 1366 HY000 Incorrect decimal value: '1e400' for column 'n' at row 1
+>>> 8a3cd852 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3000e0dc s1 ROLLBACK
+  ok 0
+>>> f571d592 s1 BEGIN
+  ok 0
+>>> fab3b496 s1 UPDATE t, s SET t.i = s.vb WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'i' at row 1
+>>> 8d3cdd0b s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3700ebe1 s1 ROLLBACK
+  ok 0
+>>> f671d725 s1 BEGIN
+  ok 0
+>>> e74554e8 s1 UPDATE t, s SET t.bi = s.vb WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'bi' at row 1
+>>> 8c3cdb78 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3600ea4e s1 ROLLBACK
+  ok 0
+>>> f76f9a21 s1 BEGIN
+  ok 0
+>>> 9ef08726 s1 UPDATE t, s SET t.y = s.vb WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 13356138 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 35032752 s1 ROLLBACK
+  ok 0
+>>> f66f988e s1 BEGIN
+  ok 0
+>>> cfe74df1 s1 UPDATE t, s SET t.d = s.vb WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> 143562cb s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 360328e5 s1 ROLLBACK
+  ok 0
+>>> f56f96fb s1 BEGIN
+  ok 0
+>>> c9f90d4f s1 UPDATE t, s SET t.f = s.vb WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'f' at row 1
+>>> 1535645e s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3303242c s1 ROLLBACK
+  ok 0
+>>> f46f9568 s1 BEGIN
+  ok 0
+>>> d69553b7 s1 UPDATE t, s SET t.n = s.vb WHERE s.id = 5
+  error 1366 HY000 Incorrect decimal value: '1e400' for column 'n' at row 1
+>>> 163565f1 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 340325bf s1 ROLLBACK
+  ok 0
+>>> fb6fa06d s1 BEGIN
+  ok 0
+>>> 65332773 s1 UPDATE t, s SET t.i = s.v WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'i' at row 1
+>>> 17356784 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 31032106 s1 ROLLBACK
+  ok 0
+>>> fa6f9eda s1 BEGIN
+  ok 0
+>>> 98ec0671 s1 UPDATE t, s SET t.bi = s.v WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'bi' at row 1
+>>> 18356917 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 32032299 s1 ROLLBACK
+  ok 0
+>>> f96f9d47 s1 BEGIN
+  ok 0
+>>> 5318b423 s1 UPDATE t, s SET t.y = s.v WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 19356aaa s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 2f031de0 s1 ROLLBACK
+  ok 0
+>>> f86f9bb4 s1 BEGIN
+  ok 0
+>>> 41cd6c7a s1 UPDATE t, s SET t.d = s.v WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> 1a356c3d s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 30031f73 s1 ROLLBACK
+  ok 0
+>>> ef6f8d89 s1 BEGIN
+  ok 0
+>>> fb3d5154 s1 UPDATE t, s SET t.f = s.v WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'f' at row 1
+>>> 0b3554a0 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3d0333ea s1 ROLLBACK
+  ok 0
+>>> ee6f8bf6 s1 BEGIN
+  ok 0
+>>> e5223cac s1 UPDATE t, s SET t.n = s.v WHERE s.id = 6
+  error 1366 HY000 Incorrect decimal value: '-1e400' for column 'n' at row 1
+>>> 0c355633 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3e03357d s1 ROLLBACK
+  ok 0
+>>> 716c8898 s1 BEGIN
+  ok 0
+>>> 9092a489 s1 UPDATE t, s SET t.i = s.x WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'i' at row 1
+>>> 1937a941 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3b056f5b s1 ROLLBACK
+  ok 0
+>>> 726c8a2b s1 BEGIN
+  ok 0
+>>> 5da8420b s1 UPDATE t, s SET t.bi = s.x WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'bi' at row 1
+>>> 1837a7ae s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3a056dc8 s1 ROLLBACK
+  ok 0
+>>> 736c8bbe s1 BEGIN
+  ok 0
+>>> 797fca79 s1 UPDATE t, s SET t.y = s.x WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 1737a61b s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3d057281 s1 ROLLBACK
+  ok 0
+>>> 746c8d51 s1 BEGIN
+  ok 0
+>>> 172cccf8 s1 UPDATE t, s SET t.d = s.x WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> 1637a488 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3c0570ee s1 ROLLBACK
+  ok 0
+>>> 756c8ee4 s1 BEGIN
+  ok 0
+>>> 641c37de s1 UPDATE t, s SET t.f = s.x WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'f' at row 1
+>>> 1d37af8d s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3f0575a7 s1 ROLLBACK
+  ok 0
+>>> 766c9077 s1 BEGIN
+  ok 0
+>>> 28c25a66 s1 UPDATE t, s SET t.n = s.x WHERE s.id = 6
+  error 1366 HY000 Incorrect decimal value: '-1e400' for column 'n' at row 1
+>>> 1c37adfa s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3e057414 s1 ROLLBACK
+  ok 0
+>>> 776c920a s1 BEGIN
+  ok 0
+>>> cb4e558f s1 UPDATE t, s SET t.i = s.b WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'i' at row 1
+>>> 1b37ac67 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 410578cd s1 ROLLBACK
+  ok 0
+>>> 786c939d s1 BEGIN
+  ok 0
+>>> c32c8aa5 s1 UPDATE t, s SET t.bi = s.b WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'bi' at row 1
+>>> 1a37aad4 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 4005773a s1 ROLLBACK
+  ok 0
+>>> 696c7c00 s1 BEGIN
+  ok 0
+>>> af21b8df s1 UPDATE t, s SET t.y = s.b WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 11379ca9 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 330562c3 s1 ROLLBACK
+  ok 0
+>>> 6a6c7d93 s1 BEGIN
+  ok 0
+>>> d597fd26 s1 UPDATE t, s SET t.d = s.b WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> 10379b16 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 32056130 s1 ROLLBACK
+  ok 0
+>>> 7b7de177 s1 BEGIN
+  ok 0
+>>> a51b1d00 s1 UPDATE t, s SET t.f = s.b WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'f' at row 1
+>>> 1744720e s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 4107b764 s1 ROLLBACK
+  ok 0
+>>> 7a7ddfe4 s1 BEGIN
+  ok 0
+>>> 26884e38 s1 UPDATE t, s SET t.n = s.b WHERE s.id = 6
+  error 1366 HY000 Incorrect decimal value: '-1e400' for column 'n' at row 1
+>>> 184473a1 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 4207b8f7 s1 ROLLBACK
+  ok 0
+>>> 7d7de49d s1 BEGIN
+  ok 0
+>>> 9bccceeb s1 UPDATE t, s SET t.i = s.vb WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'i' at row 1
+>>> 15446ee8 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 4307ba8a s1 ROLLBACK
+  ok 0
+>>> 7c7de30a s1 BEGIN
+  ok 0
+>>> a3f96ec9 s1 UPDATE t, s SET t.bi = s.vb WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'bi' at row 1
+>>> 1644707b s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 4407bc1d s1 ROLLBACK
+  ok 0
+>>> 777ddb2b s1 BEGIN
+  ok 0
+>>> 40a9053b s1 UPDATE t, s SET t.y = s.vb WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 1b44785a s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3d07b118 s1 ROLLBACK
+  ok 0
+>>> 767dd998 s1 BEGIN
+  ok 0
+>>> 73d19bf0 s1 UPDATE t, s SET t.d = s.vb WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> 1c4479ed s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3e07b2ab s1 ROLLBACK
+  ok 0
+>>> 797dde51 s1 BEGIN
+  ok 0
+>>> 48e0255a s1 UPDATE t, s SET t.f = s.vb WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'f' at row 1
+>>> 19447534 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3f07b43e s1 ROLLBACK
+  ok 0
+>>> 787ddcbe s1 BEGIN
+  ok 0
+>>> b4dd9f22 s1 UPDATE t, s SET t.n = s.vb WHERE s.id = 6
+  error 1366 HY000 Incorrect decimal value: '-1e400' for column 'n' at row 1
+>>> 1a4476c7 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 4007b5d1 s1 ROLLBACK
+  ok 0
+>>> 737dd4df s1 BEGIN
+  ok 0
+>>> 86eadc08 s1 UPDATE t, s SET t.i = s.v WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0f446576 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 300 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3907aacc s1 ROLLBACK
+  ok 0
+>>> 727dd34c s1 BEGIN
+  ok 0
+>>> 1a04ee66 s1 UPDATE t, s SET t.bi = s.v WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 10446709 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 300 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3a07ac5f s1 ROLLBACK
+  ok 0
+>>> 757b996e s1 BEGIN
+  ok 0
+>>> f431ce78 s1 UPDATE t, s SET t.y = s.v WHERE s.id = 7
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 1d46ba17 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> c70ac8ed s1 ROLLBACK
+  ok 0
+>>> 767b9b01 s1 BEGIN
+  ok 0
+>>> 2152ec65 s1 UPDATE t, s SET t.d = s.v WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1c46b884 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 300 | 5 | 5.00
+  rows 1
+>>> c60ac75a s1 ROLLBACK
+  ok 0
+>>> 737b9648 s1 BEGIN
+  ok 0
+>>> 5a2436ff s1 UPDATE t, s SET t.f = s.v WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1f46bd3d s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 300 | 5.00
+  rows 1
+>>> c50ac5c7 s1 ROLLBACK
+  ok 0
+>>> 747b97db s1 BEGIN
+  ok 0
+>>> 64a72577 s1 UPDATE t, s SET t.n = s.v WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1e46bbaa s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 300.00
+  rows 1
+>>> c40ac434 s1 ROLLBACK
+  ok 0
+>>> 797b9fba s1 BEGIN
+  ok 0
+>>> b24a591e s1 UPDATE t, s SET t.i = s.x WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1946b3cb s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 300 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> c30ac2a1 s1 ROLLBACK
+  ok 0
+>>> 7a7ba14d s1 BEGIN
+  ok 0
+>>> 5e228fc0 s1 UPDATE t, s SET t.bi = s.x WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1846b238 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 300 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> c20ac10e s1 ROLLBACK
+  ok 0
+>>> 777b9c94 s1 BEGIN
+  ok 0
+>>> 19fb140e s1 UPDATE t, s SET t.y = s.x WHERE s.id = 7
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 1b46b6f1 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> c10abf7b s1 ROLLBACK
+  ok 0
+>>> 787b9e27 s1 BEGIN
+  ok 0
+>>> 7613b2a3 s1 UPDATE t, s SET t.d = s.x WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1a46b55e s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 300 | 5 | 5.00
+  rows 1
+>>> c00abde8 s1 ROLLBACK
+  ok 0
+>>> 6d7b8cd6 s1 BEGIN
+  ok 0
+>>> 42648349 s1 UPDATE t, s SET t.f = s.x WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1546ad7f s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 300 | 5.00
+  rows 1
+>>> bf0abc55 s1 ROLLBACK
+  ok 0
+>>> 6e7b8e69 s1 BEGIN
+  ok 0
+>>> a7a97271 s1 UPDATE t, s SET t.n = s.x WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1446abec s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 300.00
+  rows 1
+>>> be0abac2 s1 ROLLBACK
+  ok 0
+>>> 6f795165 s1 BEGIN
+  ok 0
+>>> ebc8d5a4 s1 UPDATE t, s SET t.i = s.b WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8b3f187c s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 300 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ad0cde96 s1 ROLLBACK
+  ok 0
+>>> 6e794fd2 s1 BEGIN
+  ok 0
+>>> e3a70aba s1 UPDATE t, s SET t.bi = s.b WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8c3f1a0f s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 300 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ae0ce029 s1 ROLLBACK
+  ok 0
+>>> 6d794e3f s1 BEGIN
+  ok 0
+>>> d03b9cb4 s1 UPDATE t, s SET t.y = s.b WHERE s.id = 7
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 8d3f1ba2 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ab0cdb70 s1 ROLLBACK
+  ok 0
+>>> 6c794cac s1 BEGIN
+  ok 0
+>>> 547f1531 s1 UPDATE t, s SET t.d = s.b WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8e3f1d35 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 300 | 5 | 5.00
+  rows 1
+>>> ac0cdd03 s1 ROLLBACK
+  ok 0
+>>> 6b794b19 s1 BEGIN
+  ok 0
+>>> a4a0cf4b s1 UPDATE t, s SET t.f = s.b WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 873f1230 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 300 | 5.00
+  rows 1
+>>> b10ce4e2 s1 ROLLBACK
+  ok 0
+>>> 6a794986 s1 BEGIN
+  ok 0
+>>> 856f33e3 s1 UPDATE t, s SET t.n = s.b WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 883f13c3 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 300.00
+  rows 1
+>>> b20ce675 s1 ROLLBACK
+  ok 0
+>>> 697947f3 s1 BEGIN
+  ok 0
+>>> 1d851aa0 s1 UPDATE t, s SET t.i = s.vb WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 893f1556 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 300 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> af0ce1bc s1 ROLLBACK
+  ok 0
+>>> 68794660 s1 BEGIN
+  ok 0
+>>> c5b1235e s1 UPDATE t, s SET t.bi = s.vb WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8a3f16e9 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 300 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> b00ce34f s1 ROLLBACK
+  ok 0
+>>> 77795dfd s1 BEGIN
+  ok 0
+>>> c1c1ed30 s1 UPDATE t, s SET t.y = s.vb WHERE s.id = 7
+  error 1264 22003 Out of range value for column 'y' at row 1
+>>> 933f2514 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> b50ceb2e s1 ROLLBACK
+  ok 0
+>>> 76795c6a s1 BEGIN
+  ok 0
+>>> f2b8b3fb s1 UPDATE t, s SET t.d = s.vb WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 943f26a7 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 300 | 5 | 5.00
+  rows 1
+>>> b60cecc1 s1 ROLLBACK
+  ok 0
+>>> 6977095c s1 BEGIN
+  ok 0
+>>> a727a745 s1 UPDATE t, s SET t.f = s.vb WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 91416085 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 300 | 5.00
+  rows 1
+>>> b30f269f s1 ROLLBACK
+  ok 0
+>>> 6a770aef s1 BEGIN
+  ok 0
+>>> 33c4b72d s1 UPDATE t, s SET t.n = s.vb WHERE s.id = 7
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 90415ef2 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 300.00
+  rows 1
+>>> b20f250c s1 ROLLBACK
+  ok 0
+>>> 6b770c82 s1 BEGIN
+  ok 0
+>>> 2803f65d s1 UPDATE t, s SET t.i = s.v WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'i' at row 1
+>>> 8f415d5f s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> b50f29c5 s1 ROLLBACK
+  ok 0
+>>> 6c770e15 s1 BEGIN
+  ok 0
+>>> cdeea29f s1 UPDATE t, s SET t.bi = s.v WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'bi' at row 1
+>>> 8e415bcc s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> b40f2832 s1 ROLLBACK
+  ok 0
+>>> 65770310 s1 BEGIN
+  ok 0
+>>> 15e9830d s1 UPDATE t, s SET t.y = s.v WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 8d415a39 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> af0f2053 s1 ROLLBACK
+  ok 0
+>>> 667704a3 s1 BEGIN
+  ok 0
+>>> b12f6c00 s1 UPDATE t, s SET t.d = s.v WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'd' at row 1
+>>> 8c4158a6 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ae0f1ec0 s1 ROLLBACK
+  ok 0
+>>> 67770636 s1 BEGIN
+  ok 0
+>>> a63a82c6 s1 UPDATE t, s SET t.f = s.v WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'f' at row 1
+>>> 8b415713 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> b10f2379 s1 ROLLBACK
+  ok 0
+>>> 687707c9 s1 BEGIN
+  ok 0
+>>> 7e8aa2ce s1 UPDATE t, s SET t.n = s.v WHERE s.id = 8
+  error 1366 HY000 Incorrect decimal value: '5x' for column 'n' at row 1
+>>> 8a415580 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> b00f21e6 s1 ROLLBACK
+  ok 0
+>>> 717715f4 s1 BEGIN
+  ok 0
+>>> 172a70c7 s1 UPDATE t, s SET t.i = s.x WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'i' at row 1
+>>> 99416d1d s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> bb0f3337 s1 ROLLBACK
+  ok 0
+>>> 72771787 s1 BEGIN
+  ok 0
+>>> ce461025 s1 UPDATE t, s SET t.bi = s.x WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'bi' at row 1
+>>> 98416b8a s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ba0f31a4 s1 ROLLBACK
+  ok 0
+>>> f360894b s1 BEGIN
+  ok 0
+>>> 001796b7 s1 UPDATE t, s SET t.y = s.x WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 0f265062 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 39123828 s1 ROLLBACK
+  ok 0
+>>> f26087b8 s1 BEGIN
+  ok 0
+>>> 39fe3302 s1 UPDATE t, s SET t.d = s.x WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'd' at row 1
+>>> 102651f5 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3a1239bb s1 ROLLBACK
+  ok 0
+>>> f5608c71 s1 BEGIN
+  ok 0
+>>> 4a15377c s1 UPDATE t, s SET t.f = s.x WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'f' at row 1
+>>> 0d264d3c s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3b123b4e s1 ROLLBACK
+  ok 0
+>>> f4608ade s1 BEGIN
+  ok 0
+>>> fdc5f274 s1 UPDATE t, s SET t.n = s.x WHERE s.id = 8
+  error 1366 HY000 Incorrect decimal value: '5x' for column 'n' at row 1
+>>> 0e264ecf s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3c123ce1 s1 ROLLBACK
+  ok 0
+>>> f7608f97 s1 BEGIN
+  ok 0
+>>> 964bb961 s1 UPDATE t, s SET t.i = s.b WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'i' at row 1
+>>> 0b264a16 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3d123e74 s1 ROLLBACK
+  ok 0
+>>> f6608e04 s1 BEGIN
+  ok 0
+>>> 528ebc8b s1 UPDATE t, s SET t.bi = s.b WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'bi' at row 1
+>>> 0c264ba9 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3e124007 s1 ROLLBACK
+  ok 0
+>>> f96092bd s1 BEGIN
+  ok 0
+>>> 7a1f1cb1 s1 UPDATE t, s SET t.y = s.b WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 092646f0 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3f12419a s1 ROLLBACK
+  ok 0
+>>> f860912a s1 BEGIN
+  ok 0
+>>> aa9b9534 s1 UPDATE t, s SET t.d = s.b WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'd' at row 1
+>>> 0a264883 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 4012432d s1 ROLLBACK
+  ok 0
+>>> eb607cb3 s1 BEGIN
+  ok 0
+>>> 35b91d7a s1 UPDATE t, s SET t.f = s.b WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'f' at row 1
+>>> 17265cfa s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 31122b90 s1 ROLLBACK
+  ok 0
+>>> ea607b20 s1 BEGIN
+  ok 0
+>>> 4959b442 s1 UPDATE t, s SET t.n = s.b WHERE s.id = 8
+  error 1366 HY000 Incorrect decimal value: '5x' for column 'n' at row 1
+>>> 18265e8d s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 32122d23 s1 ROLLBACK
+  ok 0
+>>> ed5e4142 s1 BEGIN
+  ok 0
+>>> 0c6a9d05 s1 UPDATE t, s SET t.i = s.vb WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'i' at row 1
+>>> 1528986b s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3f148031 s1 ROLLBACK
+  ok 0
+>>> ee5e42d5 s1 BEGIN
+  ok 0
+>>> 2a913b07 s1 UPDATE t, s SET t.bi = s.vb WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'bi' at row 1
+>>> 142896d8 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3e147e9e s1 ROLLBACK
+  ok 0
+>>> eb5e3e1c s1 BEGIN
+  ok 0
+>>> b146d355 s1 UPDATE t, s SET t.y = s.vb WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'y' at row 1
+>>> 17289b91 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3d147d0b s1 ROLLBACK
+  ok 0
+>>> ec5e3faf s1 BEGIN
+  ok 0
+>>> 046f9c6a s1 UPDATE t, s SET t.d = s.vb WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'd' at row 1
+>>> 162899fe s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 3c147b78 s1 ROLLBACK
+  ok 0
+>>> e95e3af6 s1 BEGIN
+  ok 0
+>>> b84224e0 s1 UPDATE t, s SET t.f = s.vb WHERE s.id = 8
+  error 1265 01000 Data truncated for column 'f' at row 1
+>>> 19289eb7 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 4314867d s1 ROLLBACK
+  ok 0
+>>> ea5e3c89 s1 BEGIN
+  ok 0
+>>> 93496d98 s1 UPDATE t, s SET t.n = s.vb WHERE s.id = 8
+  error 1366 HY000 Incorrect decimal value: '5x' for column 'n' at row 1
+>>> 18289d24 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 421484ea s1 ROLLBACK
+  ok 0
+>>> e75e37d0 s1 BEGIN
+  ok 0
+>>> a87f0d92 s1 UPDATE t, s SET t.i = s.v WHERE s.id = 9
+  error 1366 HY000 Incorrect integer value: '' for column 'i' at row 1
+>>> 1b28a1dd s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 41148357 s1 ROLLBACK
+  ok 0
+>>> e85e3963 s1 BEGIN
+  ok 0
+>>> ef088674 s1 UPDATE t, s SET t.bi = s.v WHERE s.id = 9
+  error 1366 HY000 Incorrect integer value: '' for column 'bi' at row 1
+>>> 1a28a04a s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 401481c4 s1 ROLLBACK
+  ok 0
+>>> f55e4dda s1 BEGIN
+  ok 0
+>>> 17033482 s1 UPDATE t, s SET t.y = s.v WHERE s.id = 9
+  error 1366 HY000 Incorrect integer value: '' for column 'y' at row 1
+>>> 0d288bd3 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 37147399 s1 ROLLBACK
+  ok 0
+>>> f65e4f6d s1 BEGIN
+  ok 0
+>>> b0b51e4b s1 UPDATE t, s SET t.d = s.v WHERE s.id = 9
+  error 1265 01000 Data truncated for column 'd' at row 1
+>>> 0c288a40 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 36147206 s1 ROLLBACK
+  ok 0
+>>> 1446eeee s1 BEGIN
+  ok 0
+>>> a520d151 s1 UPDATE t, s SET t.f = s.v WHERE s.id = 9
+  error 1265 01000 Data truncated for column 'f' at row 1
+>>> 01bbd979 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 775fcb7b s1 ROLLBACK
+  ok 0
+>>> 1546f081 s1 BEGIN
+  ok 0
+>>> de0f5939 s1 UPDATE t, s SET t.n = s.v WHERE s.id = 9
+  error 1366 HY000 Incorrect decimal value: '' for column 'n' at row 1
+>>> 00bbd7e6 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 765fc9e8 s1 ROLLBACK
+  ok 0
+>>> 1246ebc8 s1 BEGIN
+  ok 0
+>>> 984358bc s1 UPDATE t, s SET t.i = s.x WHERE s.id = 9
+  error 1366 HY000 Incorrect integer value: '' for column 'i' at row 1
+>>> ffbbd653 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 795fcea1 s1 ROLLBACK
+  ok 0
+>>> 1346ed5b s1 BEGIN
+  ok 0
+>>> eec0903a s1 UPDATE t, s SET t.bi = s.x WHERE s.id = 9
+  error 1366 HY000 Incorrect integer value: '' for column 'bi' at row 1
+>>> febbd4c0 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 785fcd0e s1 ROLLBACK
+  ok 0
+>>> 1846f53a s1 BEGIN
+  ok 0
+>>> 8092adec s1 UPDATE t, s SET t.y = s.x WHERE s.id = 9
+  error 1366 HY000 Incorrect integer value: '' for column 'y' at row 1
+>>> 05bbdfc5 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 7b5fd1c7 s1 ROLLBACK
+  ok 0
+>>> 1946f6cd s1 BEGIN
+  ok 0
+>>> 38e4818d s1 UPDATE t, s SET t.d = s.x WHERE s.id = 9
+  error 1265 01000 Data truncated for column 'd' at row 1
+>>> 04bbde32 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 7a5fd034 s1 ROLLBACK
+  ok 0
+>>> 1646f214 s1 BEGIN
+  ok 0
+>>> c8fc4f87 s1 UPDATE t, s SET t.f = s.x WHERE s.id = 9
+  error 1265 01000 Data truncated for column 'f' at row 1
+>>> 03bbdc9f s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 7d5fd4ed s1 ROLLBACK
+  ok 0
+>>> 1746f3a7 s1 BEGIN
+  ok 0
+>>> dcac0e9f s1 UPDATE t, s SET t.n = s.x WHERE s.id = 9
+  error 1366 HY000 Incorrect decimal value: '' for column 'n' at row 1
+>>> 02bbdb0c s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 7c5fd35a s1 ROLLBACK
+  ok 0
+>>> 0c46e256 s1 BEGIN
+  ok 0
+>>> 96c60716 s1 UPDATE t, s SET t.i = s.b WHERE s.id = 9
+  error 1366 HY000 Incorrect integer value: '' for column 'i' at row 1
+>>> 09bbe611 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 6f5fbee3 s1 ROLLBACK
+  ok 0
+>>> 0d46e3e9 s1 BEGIN
+  ok 0
+>>> 53090a40 s1 UPDATE t, s SET t.bi = s.b WHERE s.id = 9
+  error 1366 HY000 Incorrect integer value: '' for column 'bi' at row 1
+>>> 08bbe47e s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> 6e5fbd50 s1 ROLLBACK
+  ok 0
+>>> 1a4936f7 s1 BEGIN
+  ok 0
+>>> fb3804a6 s1 UPDATE t, s SET t.y = s.b WHERE s.id = 9
+  error 1366 HY000 Incorrect integer value: '' for column 'y' at row 1
+>>> fbb99170 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> f15cb9f2 s1 ROLLBACK
+  ok 0
+>>> 19493564 s1 BEGIN
+  ok 0
+>>> 8981b15f s1 UPDATE t, s SET t.d = s.b WHERE s.id = 9
+  error 1265 01000 Data truncated for column 'd' at row 1
+>>> fcb99303 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> f25cbb85 s1 ROLLBACK
+  ok 0
+>>> 1c493a1d s1 BEGIN
+  ok 0
+>>> 153e9d65 s1 UPDATE t, s SET t.f = s.b WHERE s.id = 9
+  error 1265 01000 Data truncated for column 'f' at row 1
+>>> fdb99496 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ef5cb6cc s1 ROLLBACK
+  ok 0
+>>> 1b49388a s1 BEGIN
+  ok 0
+>>> 484002cd s1 UPDATE t, s SET t.n = s.b WHERE s.id = 9
+  error 1366 HY000 Incorrect decimal value: '' for column 'n' at row 1
+>>> feb99629 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> f05cb85f s1 ROLLBACK
+  ok 0
+>>> 164930ab s1 BEGIN
+  ok 0
+>>> ae231b1a s1 UPDATE t, s SET t.i = s.vb WHERE s.id = 9
+  error 1366 HY000 Incorrect integer value: '' for column 'i' at row 1
+>>> ffb997bc s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ed5cb3a6 s1 ROLLBACK
+  ok 0
+>>> 15492f18 s1 BEGIN
+  ok 0
+>>> abaa22fc s1 UPDATE t, s SET t.bi = s.vb WHERE s.id = 9
+  error 1366 HY000 Incorrect integer value: '' for column 'bi' at row 1
+>>> 00b9994f s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ee5cb539 s1 ROLLBACK
+  ok 0
+>>> 184933d1 s1 BEGIN
+  ok 0
+>>> 525fedaa s1 UPDATE t, s SET t.y = s.vb WHERE s.id = 9
+  error 1366 HY000 Incorrect integer value: '' for column 'y' at row 1
+>>> 01b99ae2 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> eb5cb080 s1 ROLLBACK
+  ok 0
+>>> 1749323e s1 BEGIN
+  ok 0
+>>> 63568215 s1 UPDATE t, s SET t.d = s.vb WHERE s.id = 9
+  error 1265 01000 Data truncated for column 'd' at row 1
+>>> 02b99c75 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ec5cb213 s1 ROLLBACK
+  ok 0
+>>> 12492a5f s1 BEGIN
+  ok 0
+>>> 3689d92b s1 UPDATE t, s SET t.f = s.vb WHERE s.id = 9
+  error 1265 01000 Data truncated for column 'f' at row 1
+>>> 03b99e08 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> f95cc68a s1 ROLLBACK
+  ok 0
+>>> 114928cc s1 BEGIN
+  ok 0
+>>> f2305343 s1 UPDATE t, s SET t.n = s.vb WHERE s.id = 9
+  error 1366 HY000 Incorrect decimal value: '' for column 'n' at row 1
+>>> 04b99f9b s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> fa5cc81d s1 ROLLBACK
+  ok 0
+>>> 08425edc s1 BEGIN
+  ok 0
+>>> 698076dc s1 UPDATE t, s SET t.d = s.v + 0 WHERE s.id = 5
+  error 1292 22007 Truncated incorrect DOUBLE value: '1e400'
+>>> 8dc1330b s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> eb5a71e9 s1 ROLLBACK
+  ok 0
+>>> 0942606f s1 BEGIN
+  ok 0
+>>> d2521cfe s1 UPDATE t, s SET t.d = ABS(s.v) WHERE s.id = 5
+  error 1292 22007 Truncated incorrect DOUBLE value: '1e400'
+>>> 8cc13178 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ea5a7056 s1 ROLLBACK
+  ok 0
+>>> 0a426202 s1 BEGIN
+  ok 0
+>>> 9249c7c2 s1 UPDATE t, s SET t.d = COALESCE(s.v, 1) WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> 8fc13631 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> e95a6ec3 s1 ROLLBACK
+  ok 0
+>>> 0b426395 s1 BEGIN
+  ok 0
+>>> 20c959fd s1 UPDATE t, s SET t.d = IF(1, s.v, 1) WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> 8ec1349e s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> e85a6d30 s1 ROLLBACK
+  ok 0
+>>> 04425890 s1 BEGIN
+  ok 0
+>>> d510702c s1 UPDATE t, s SET t.d = CONCAT(s.v) WHERE s.id = 5
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> 91c13957 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ef5a7835 s1 ROLLBACK
+  ok 0
+>>> 05425a23 s1 BEGIN
+  ok 0
+>>> 96ed5482 s1 UPDATE t, s SET t.d = CAST(s.v AS DOUBLE) WHERE s.id = 5
+  error 1292 22007 Truncated incorrect DOUBLE value: '1e400'
+>>> 90c137c4 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ee5a76a2 s1 ROLLBACK
+  ok 0
+>>> 06425bb6 s1 BEGIN
+  ok 0
+>>> 6dd25d8a s1 UPDATE t, s SET t.d = s.x + 0 WHERE s.id = 5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 93c13c7d s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 1.7976931348623157e308 | 5 | 5.00
+  rows 1
+>>> ed5a750f s1 ROLLBACK
+  ok 0
+>>> 07425d49 s1 BEGIN
+  ok 0
+>>> db5fd5ab s1 UPDATE t, s SET t.d = CAST(s.v AS SIGNED) WHERE s.id = 5
+  error 1292 22007 Truncated incorrect INTEGER value: '1e400'
+>>> 92c13aea s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ec5a737c s1 ROLLBACK
+  ok 0
+>>> 10426b74 s1 BEGIN
+  ok 0
+>>> c676f3ac s1 UPDATE t, s SET t.d = CAST(s.v AS DECIMAL(10,2)) WHERE s.id = 5
+  error 1292 22007 Truncated incorrect DECIMAL value: '1'
+>>> 85c12673 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> f35a7e81 s1 ROLLBACK
+  ok 0
+>>> 11426d07 s1 BEGIN
+  ok 0
+>>> 87741320 s1 UPDATE t, s SET t.d = 1 WHERE s.id = 5 AND s.v = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '1e400'
+>>> 84c124e0 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> f25a7cee s1 ROLLBACK
+  ok 0
+>>> 0e44a6e5 s1 BEGIN
+  ok 0
+>>> 76e822c4 s1 UPDATE t, s SET t.d = 1 WHERE s.id = 5 AND s.v > 1e308
+  error 1292 22007 Truncated incorrect DOUBLE value: '1e400'
+>>> 87beeb02 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> e55829e0 s1 ROLLBACK
+  ok 0
+>>> 0d44a552 s1 BEGIN
+  ok 0
+>>> 79b298fc s1 UPDATE t SET d = '1e400'
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> 88beec95 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> e6582b73 s1 ROLLBACK
+  ok 0
+>>> 0c44a3bf s1 BEGIN
+  ok 0
+>>> c633f99d s1 UPDATE t, s SET t.d = s.v + 0 WHERE s.id = 6
+  error 1292 22007 Truncated incorrect DOUBLE value: '-1e400'
+>>> 85bee7dc s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> e7582d06 s1 ROLLBACK
+  ok 0
+>>> 0b44a22c s1 BEGIN
+  ok 0
+>>> d36bce73 s1 UPDATE t, s SET t.d = ABS(s.v) WHERE s.id = 6
+  error 1292 22007 Truncated incorrect DOUBLE value: '-1e400'
+>>> 86bee96f s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> e8582e99 s1 ROLLBACK
+  ok 0
+>>> 0a44a099 s1 BEGIN
+  ok 0
+>>> b2c447d7 s1 UPDATE t, s SET t.d = COALESCE(s.v, 1) WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> 83bee4b6 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> e958302c s1 ROLLBACK
+  ok 0
+>>> 09449f06 s1 BEGIN
+  ok 0
+>>> 44150dbc s1 UPDATE t, s SET t.d = IF(1, s.v, 1) WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> 84bee649 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ea5831bf s1 ROLLBACK
+  ok 0
+>>> 08449d73 s1 BEGIN
+  ok 0
+>>> b1c4bc6d s1 UPDATE t, s SET t.d = CONCAT(s.v) WHERE s.id = 6
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> 81bee190 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> eb583352 s1 ROLLBACK
+  ok 0
+>>> 07449be0 s1 BEGIN
+  ok 0
+>>> b767d497 s1 UPDATE t, s SET t.d = CAST(s.v AS DOUBLE) WHERE s.id = 6
+  error 1292 22007 Truncated incorrect DOUBLE value: '-1e400'
+>>> 82bee323 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ec5834e5 s1 ROLLBACK
+  ok 0
+>>> 1644b37d s1 BEGIN
+  ok 0
+>>> ef8aa93f s1 UPDATE t, s SET t.d = s.x + 0 WHERE s.id = 6
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8fbef79a s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | -1.7976931348623157e308 | 5 | 5.00
+  rows 1
+>>> ed583678 s1 ROLLBACK
+  ok 0
+>>> 1544b1ea s1 BEGIN
+  ok 0
+>>> 3a46bb56 s1 UPDATE t, s SET t.d = CAST(s.v AS SIGNED) WHERE s.id = 6
+  error 1292 22007 Truncated incorrect INTEGER value: '-1e400'
+>>> 90bef92d s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ee58380b s1 ROLLBACK
+  ok 0
+>>> 9c3d37aa s1 BEGIN
+  ok 0
+>>> a32b3fed s1 UPDATE t, s SET t.d = CAST(s.v AS DECIMAL(10,2)) WHERE s.id = 6
+  error 1292 22007 Truncated incorrect DECIMAL value: '-1'
+>>> 99c5c31d s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ef6982bf s1 ROLLBACK
+  ok 0
+>>> 9d3d393d s1 BEGIN
+  ok 0
+>>> 566c9f71 s1 UPDATE t, s SET t.d = 1 WHERE s.id = 6 AND s.v = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '-1e400'
+>>> 98c5c18a s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> ee69812c s1 ROLLBACK
+  ok 0
+>>> 9a3d3484 s1 BEGIN
+  ok 0
+>>> 7ee32eb5 s1 UPDATE t, s SET t.d = 1 WHERE s.id = 6 AND s.v > 1e308
+  error 1292 22007 Truncated incorrect DOUBLE value: '-1e400'
+>>> 97c5bff7 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> f16985e5 s1 ROLLBACK
+  ok 0
+>>> 9b3d3617 s1 BEGIN
+  ok 0
+>>> cd08a179 s1 UPDATE t SET d = '-1e400'
+  error 1264 22003 Out of range value for column 'd' at row 1
+>>> 96c5be64 s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# i long(11) charset 63 from test.t
+# bi longlong(20) charset 63 from test.t
+# y year(4) charset 63 unsigned zerofill from test.t
+# d double(22,31) charset 63 from test.t
+# f float(12,31) charset 63 from test.t
+# n newdecimal(12,2) charset 63 from test.t
+  = id | i | bi | y | d | f | n
+  1 | 5 | 5 | 2005 | 5 | 5 | 5.00
+  rows 1
+>>> f0698452 s1 ROLLBACK
+  ok 0
+>>> bbc1f257 s1 UPDATE t SET y = CAST(300 AS YEAR)
+  error 1292 22007 Truncated incorrect YEAR value: '300'
+>>> 2f5491a0 s1 UPDATE t SET i = IF(id > 9, CAST(300 AS YEAR), 1)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a6aa8190 s1 UPDATE t SET i = 1 WHERE CAST(300 AS YEAR) IS NULL OR id = 1
+  error 1292 22007 Truncated incorrect YEAR value: '300'
+>>> c454118e s1 UPDATE t SET y = CAST(-1 AS YEAR)
+  error 1292 22007 Truncated incorrect YEAR value: '-1'
+>>> 8b1b25cb s1 UPDATE t SET i = IF(id > 9, CAST(-1 AS YEAR), 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 76558dc1 s1 UPDATE t SET i = 1 WHERE CAST(-1 AS YEAR) IS NULL OR id = 1
+  error 1292 22007 Truncated incorrect YEAR value: '-1'
+>>> f8ed8bc9 s1 UPDATE t SET y = CAST('300' AS YEAR)
+  error 1292 22007 Truncated incorrect YEAR value: '300'
+>>> 10f15f82 s1 UPDATE t SET i = IF(id > 9, CAST('300' AS YEAR), 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9186af4a s1 UPDATE t SET i = 1 WHERE CAST('300' AS YEAR) IS NULL OR id = 1
+  error 1292 22007 Truncated incorrect YEAR value: '300'
+>>> 4d0696de s1 UPDATE t SET y = CAST(2156 AS YEAR)
+  error 1292 22007 Truncated incorrect YEAR value: '2156'
+>>> 77495fdf s1 UPDATE t SET i = IF(id > 9, CAST(2156 AS YEAR), 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 112b2ff1 s1 UPDATE t SET i = 1 WHERE CAST(2156 AS YEAR) IS NULL OR id = 1
+  error 1292 22007 Truncated incorrect YEAR value: '2156'
+>>> 7733a3c2 s1 UPDATE t SET y = CAST(99 AS YEAR)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> efcda93f s1 UPDATE t SET i = IF(id > 9, CAST(99 AS YEAR), 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 650d487d s1 UPDATE t SET i = 1 WHERE CAST(99 AS YEAR) IS NULL OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 82a59705 s1 UPDATE t SET y = CAST(100 AS YEAR)
+  error 1292 22007 Truncated incorrect YEAR value: '100'
+>>> b4f579a6 s1 UPDATE t SET i = IF(id > 9, CAST(100 AS YEAR), 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> aa31cdde s1 UPDATE t SET i = 1 WHERE CAST(100 AS YEAR) IS NULL OR id = 1
+  error 1292 22007 Truncated incorrect YEAR value: '100'
+>>> 006bc778 s1 UPDATE t SET y = CAST('x' AS YEAR)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1525 Incorrect YEAR value: 'x'
+>>> 6351fd2f s1 UPDATE t SET i = IF(id > 9, CAST('x' AS YEAR), 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c7c33ec3 s1 UPDATE t SET i = 1 WHERE CAST('x' AS YEAR) IS NULL OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1525 Incorrect YEAR value: 'x'
+>>> 3215f141 s1 UPDATE t SET y = CAST(2.5 AS YEAR)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3c2392b6 s1 UPDATE t SET i = IF(id > 9, CAST(2.5 AS YEAR), 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 41a93ed2 s1 UPDATE t SET i = 1 WHERE CAST(2.5 AS YEAR) IS NULL OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> aa689334 s1 UPDATE t SET y = CAST('2024x' AS YEAR)
+  error 1292 22007 Truncated incorrect YEAR value: '2024x'
+>>> 8d8a4cfb s1 UPDATE t SET i = IF(id > 9, CAST('2024x' AS YEAR), 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6f0143e7 s1 UPDATE t SET i = 1 WHERE CAST('2024x' AS YEAR) IS NULL OR id = 1
+  error 1292 22007 Truncated incorrect YEAR value: '2024x'
+>>> dd415d02 s1 UPDATE t SET y = CAST('' AS YEAR)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1525 Incorrect YEAR value: ''
+>>> f57417f3 s1 UPDATE t SET i = IF(id > 9, CAST('' AS YEAR), 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ff8d53bd s1 UPDATE t SET i = 1 WHERE CAST('' AS YEAR) IS NULL OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 1
+  warning 1525 Incorrect YEAR value: ''
+>>> bd119c82 s1 UPDATE t SET y = CAST(DATE'2024-01-01' AS YEAR)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 66e177cb s1 UPDATE t SET i = IF(id > 9, CAST(DATE'2024-01-01' AS YEAR), 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a74c1b3d s1 UPDATE t SET i = 1 WHERE CAST(DATE'2024-01-01' AS YEAR) IS NULL OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ed007da3 s1 UPDATE t SET y = CAST(NULL AS YEAR)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ca7ba2be s1 UPDATE t SET i = IF(id > 9, CAST(NULL AS YEAR), 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f727a074 s1 UPDATE t SET i = 1 WHERE CAST(NULL AS YEAR) IS NULL OR id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fa60372e s1 UPDATE t SET y = CAST('20240101' AS YEAR)
+  error 1292 22007 Truncated incorrect YEAR value: '20240101'
+>>> 0c02552f s1 UPDATE t SET i = IF(id > 9, CAST('20240101' AS YEAR), 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c8d9d461 s1 UPDATE t SET i = 1 WHERE CAST('20240101' AS YEAR) IS NULL OR id = 1
+  error 1292 22007 Truncated incorrect YEAR value: '20240101'
+>>> 03b4258f s1 UPDATE o0 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e7b6822c s1 UPDATE o0 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4efc15b6 s1 UPDATE o0 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7805a0b0 s1 UPDATE o0 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 6b764f9a s1 UPDATE o0 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> eb8f6b37 s1 UPDATE dd LEFT JOIN o0 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 0a82ed94 s1 UPDATE dd LEFT JOIN o0 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 10a186eb s1 UPDATE o0 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o0.j)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4b515ca4 s1 UPDATE o0 SET i = i WHERE j IN (SELECT d FROM dd)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5caaadad s1 UPDATE o0 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 27c870b4 s1 UPDATE o1 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ac388157 s1 UPDATE o1 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b010e083 s1 UPDATE o1 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> ca8d0ec7 s1 UPDATE o1 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  error 1292 22007 Incorrect datetime value: '1' for column 'dt' at row 1
+>>> 550b74d7 s1 UPDATE o1 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 844c27b8 s1 UPDATE dd LEFT JOIN o1 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d3d341fb s1 UPDATE dd LEFT JOIN o1 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 2ad14e91 s1 UPDATE o1 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o1.j)
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> 20f738ef s1 UPDATE o1 SET i = i WHERE j IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> f5dd5f9a s1 UPDATE o1 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> 51b9fd59 s1 UPDATE o2 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 44d10922 s1 UPDATE o2 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2e6705e0 s1 UPDATE o2 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  error 1292 22007 Incorrect date value: '5' for column 'd' at row 1
+>>> ebdbf9f6 s1 UPDATE o2 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  error 1292 22007 Incorrect datetime value: '5' for column 'dt' at row 1
+>>> b4fa4d8c s1 UPDATE o2 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b77b4211 s1 UPDATE dd LEFT JOIN o2 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e249869a s1 UPDATE dd LEFT JOIN o2 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d70d2c5f s1 UPDATE o2 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o2.j)
+  error 1292 22007 Incorrect date value: '5' for column 'd' at row 1
+>>> 733a0ac2 s1 UPDATE o2 SET i = i WHERE j IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '5' for column 'd' at row 1
+>>> 785d543b s1 UPDATE o2 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '5' for column 'd' at row 1
+>>> 2af76f5e s1 UPDATE o3 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 504f55d5 s1 UPDATE o3 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 79ead0d5 s1 UPDATE o3 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  error 1292 22007 Incorrect date value: '99' for column 'd' at row 1
+>>> feb3d795 s1 UPDATE o3 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  error 1292 22007 Incorrect datetime value: '99' for column 'dt' at row 1
+>>> 2e7f1889 s1 UPDATE o3 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  error 1292 22007 Incorrect time value: '99' for column 'h' at row 1
+>>> e4d4a592 s1 UPDATE dd LEFT JOIN o3 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 6a068849 s1 UPDATE dd LEFT JOIN o3 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f12187e9 s1 UPDATE o3 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o3.j)
+  error 1292 22007 Incorrect date value: '99' for column 'd' at row 1
+>>> 3418fb05 s1 UPDATE o3 SET i = i WHERE j IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '99' for column 'd' at row 1
+>>> c4974940 s1 UPDATE o3 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '99' for column 'd' at row 1
+>>> 17adb023 s1 UPDATE o4 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9e7a5b40 s1 UPDATE o4 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 97afb142 s1 UPDATE o4 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  error 1292 22007 Incorrect date value: '100' for column 'd' at row 1
+>>> c192aadc s1 UPDATE o4 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  error 1292 22007 Incorrect datetime value: '100' for column 'dt' at row 1
+>>> 32a4744e s1 UPDATE o4 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b25209b3 s1 UPDATE dd LEFT JOIN o4 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 11e78d90 s1 UPDATE dd LEFT JOIN o4 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 4d39a2b3 s1 UPDATE o4 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o4.j)
+  error 1292 22007 Incorrect date value: '100' for column 'd' at row 1
+>>> 70c5d9b8 s1 UPDATE o4 SET i = i WHERE j IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '100' for column 'd' at row 1
+>>> c8785459 s1 UPDATE o4 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '100' for column 'd' at row 1
+>>> fb23de18 s1 UPDATE o5 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 472d4cdb s1 UPDATE o5 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 612f22af s1 UPDATE o5 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a5256453 s1 UPDATE o5 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 30e5f9cb s1 UPDATE o5 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 4c633894 s1 UPDATE dd LEFT JOIN o5 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 2d6fb637 s1 UPDATE dd LEFT JOIN o5 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a90454b1 s1 UPDATE o5 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o5.j)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d9728423 s1 UPDATE o5 SET i = i WHERE j IN (SELECT d FROM dd)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cff25856 s1 UPDATE o5 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 3c058f7d s1 UPDATE o6 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3116d7c6 s1 UPDATE o6 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cbd79f1c s1 UPDATE o6 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 28cf3442 s1 UPDATE o6 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> ab3fd9b0 s1 UPDATE o6 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b5cfc14d s1 UPDATE dd LEFT JOIN o6 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f5bf3d16 s1 UPDATE dd LEFT JOIN o6 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 1daa4f8f s1 UPDATE o6 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o6.j)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a85cbff6 s1 UPDATE o6 SET i = i WHERE j IN (SELECT d FROM dd)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 10dc1cb7 s1 UPDATE o6 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> afcec142 s1 UPDATE o7 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d2f641f9 s1 UPDATE o7 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 45712d11 s1 UPDATE o7 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  error 1292 22007 Incorrect date value: '1301' for column 'd' at row 1
+>>> 6d89f241 s1 UPDATE o7 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  error 1292 22007 Incorrect datetime value: '1301' for column 'dt' at row 1
+>>> fe6a4ded s1 UPDATE o7 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> bd8fdeee s1 UPDATE dd LEFT JOIN o7 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 0602bee5 s1 UPDATE dd LEFT JOIN o7 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> fe7729a9 s1 UPDATE o7 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o7.j)
+  error 1292 22007 Incorrect date value: '1301' for column 'd' at row 1
+>>> 6881f349 s1 UPDATE o7 SET i = i WHERE j IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '1301' for column 'd' at row 1
+>>> 93563c5c s1 UPDATE o7 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '1301' for column 'd' at row 1
+>>> fd1c63b7 s1 UPDATE o8 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1c0fe614 s1 UPDATE o8 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ad06477e s1 UPDATE o8 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7b2afba8 s1 UPDATE o8 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> ef0cda72 s1 UPDATE o8 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 4f68e01f s1 UPDATE dd LEFT JOIN o8 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 99c21b7c s1 UPDATE dd LEFT JOIN o8 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 163caacb s1 UPDATE o8 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o8.j)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6af0ccdc s1 UPDATE o8 SET i = i WHERE j IN (SELECT d FROM dd)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e6635f85 s1 UPDATE o8 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> b9aac03c s1 UPDATE o9 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> eb374adf s1 UPDATE o9 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> af659f2b s1 UPDATE o9 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 2f2b035f s1 UPDATE o9 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 267f838f s1 UPDATE o9 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> af98d520 s1 UPDATE dd LEFT JOIN o9 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 20115d83 s1 UPDATE dd LEFT JOIN o9 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f544ec41 s1 UPDATE o9 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o9.j)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a6c65d07 s1 UPDATE o9 SET i = i WHERE j IN (SELECT d FROM dd)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 24fb33d2 s1 UPDATE o9 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 047e787e s1 UPDATE o10 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0391cc75 s1 UPDATE o10 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3c86e2f5 s1 UPDATE o10 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> da96bd35 s1 UPDATE o10 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c1c5cc29 s1 UPDATE o10 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7b61f050 s1 UPDATE dd LEFT JOIN o10 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 979c8973 s1 UPDATE dd LEFT JOIN o10 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c83c1d7f s1 UPDATE o10 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o10.j)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 161fc7e5 s1 UPDATE o10 SET i = i WHERE j IN (SELECT d FROM dd)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> dfacede0 s1 UPDATE o10 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c8f76379 s1 UPDATE o11 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a5cfe2c2 s1 UPDATE o11 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2e8c8b00 s1 UPDATE o11 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d994e816 s1 UPDATE o11 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 8478eb2c s1 UPDATE o11 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 3d08a9cf s1 UPDATE dd LEFT JOIN o11 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> ffe2d26c s1 UPDATE dd LEFT JOIN o11 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 67029e0f s1 UPDATE o11 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o11.j)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6a3d78a2 s1 UPDATE o11 SET i = i WHERE j IN (SELECT d FROM dd)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 93c0addb s1 UPDATE o11 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a1f81754 s1 UPDATE o12 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8cb927f7 s1 UPDATE o12 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ebb23d23 s1 UPDATE o12 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  error 1292 22007 Incorrect date value: '691232' for column 'd' at row 1
+>>> 8e8464e7 s1 UPDATE o12 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  error 1292 22007 Incorrect datetime value: '691232' for column 'dt' at row 1
+>>> b3acb477 s1 UPDATE o12 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 2d0c868a s1 UPDATE dd LEFT JOIN o12 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d4809641 s1 UPDATE dd LEFT JOIN o12 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 4518f2e3 s1 UPDATE o12 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o12.j)
+  error 1292 22007 Incorrect date value: '691232' for column 'd' at row 1
+>>> c67ac94f s1 UPDATE o12 SET i = i WHERE j IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '691232' for column 'd' at row 1
+>>> 4dcb5aba s1 UPDATE o12 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '691232' for column 'd' at row 1
+>>> 4526e7af s1 UPDATE o13 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3745db4c s1 UPDATE o13 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 90b84356 s1 UPDATE o13 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  error 1292 22007 Incorrect date value: '700100' for column 'd' at row 1
+>>> 6d025c50 s1 UPDATE o13 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  error 1292 22007 Incorrect datetime value: '700100' for column 'dt' at row 1
+>>> 1a04fa3a s1 UPDATE o13 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> cb9ad689 s1 UPDATE dd LEFT JOIN o13 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 8ba3b9d2 s1 UPDATE dd LEFT JOIN o13 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 2d12fffb s1 UPDATE o13 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o13.j)
+  error 1292 22007 Incorrect date value: '700100' for column 'd' at row 1
+>>> 382bce04 s1 UPDATE o13 SET i = i WHERE j IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '700100' for column 'd' at row 1
+>>> f49867cd s1 UPDATE o13 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '700100' for column 'd' at row 1
+>>> 923f7ee2 s1 UPDATE o14 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 57462219 s1 UPDATE o14 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8d331bb1 s1 UPDATE o14 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 26439561 s1 UPDATE o14 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 7881438d s1 UPDATE o14 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> ce783f6c s1 UPDATE dd LEFT JOIN o14 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 0b9e16cf s1 UPDATE dd LEFT JOIN o14 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 627f7d27 s1 UPDATE o14 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o14.j)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4fca2ca9 s1 UPDATE o14 SET i = i WHERE j IN (SELECT d FROM dd)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b035a5fc s1 UPDATE o14 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 5a5e0a1d s1 UPDATE o15 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8bdaea66 s1 UPDATE o15 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5b3c903c s1 UPDATE o15 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 587d9ee2 s1 UPDATE o15 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c931d250 s1 UPDATE o15 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 6ff1cdab s1 UPDATE dd LEFT JOIN o15 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> db17caa8 s1 UPDATE dd LEFT JOIN o15 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 12f0c667 s1 UPDATE o15 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o15.j)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bc7d41d6 s1 UPDATE o15 SET i = i WHERE j IN (SELECT d FROM dd)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 70280cd7 s1 UPDATE o15 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 205a04b8 s1 UPDATE o16 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6fe11efb s1 UPDATE o16 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8892aecf s1 UPDATE o16 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f13127f3 s1 UPDATE o16 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 99a5456b s1 UPDATE o16 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> ab09ea66 s1 UPDATE dd LEFT JOIN o16 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 798d0a1d s1 UPDATE dd LEFT JOIN o16 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 3b513d33 s1 UPDATE o16 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o16.j)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 26bdef83 s1 UPDATE o16 SET i = i WHERE j IN (SELECT d FROM dd)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 618a4cf6 s1 UPDATE o16 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 6881c0c3 s1 UPDATE o17 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8702e260 s1 UPDATE o17 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4eb06ae2 s1 UPDATE o17 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> eda288fc s1 UPDATE o17 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 76fe00ee s1 UPDATE o17 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  error 1292 22007 Incorrect time value: '10000101' for column 'h' at row 1
+>>> 69c188e5 s1 UPDATE dd LEFT JOIN o17 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 214ea8ee s1 UPDATE dd LEFT JOIN o17 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d9f5582b s1 UPDATE o17 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o17.j)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f2e85d98 s1 UPDATE o17 SET i = i WHERE j IN (SELECT d FROM dd)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 92a9e679 s1 UPDATE o17 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 84b51246 s1 UPDATE o18 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8fa3c9fd s1 UPDATE o18 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 24eea5fd s1 UPDATE o18 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> da044c4d s1 UPDATE o18 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 3d7ba6a1 s1 UPDATE o18 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  error 1292 22007 Incorrect time value: '20240100' for column 'h' at row 1
+>>> f5e389e8 s1 UPDATE dd LEFT JOIN o18 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d92075eb s1 UPDATE dd LEFT JOIN o18 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 9ea7741f s1 UPDATE o18 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o18.j)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> eecf35dd s1 UPDATE o18 SET i = i WHERE j IN (SELECT d FROM dd)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> afd422f8 s1 UPDATE o18 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 3cdaed81 s1 UPDATE o19 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4e9b16ca s1 UPDATE o19 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b290c2e8 s1 UPDATE o19 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d3a2486e s1 UPDATE o19 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 3d3ba724 s1 UPDATE o19 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  error 1292 22007 Incorrect time value: '20240101' for column 'h' at row 1
+>>> 337081e7 s1 UPDATE dd LEFT JOIN o19 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 597a1544 s1 UPDATE dd LEFT JOIN o19 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 346689cf s1 UPDATE o19 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o19.j)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> eee2a69a s1 UPDATE o19 SET i = i WHERE j IN (SELECT d FROM dd)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 612d8d53 s1 UPDATE o19 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0b6966cd s1 UPDATE o20 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4b58e296 s1 UPDATE o20 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8aec326c s1 UPDATE o20 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  error 1292 22007 Incorrect date value: '20240132' for column 'd' at row 1
+>>> 7e884192 s1 UPDATE o20 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  error 1292 22007 Incorrect datetime value: '20240132' for column 'dt' at row 1
+>>> dd52b840 s1 UPDATE o20 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  error 1292 22007 Incorrect time value: '20240132' for column 'h' at row 1
+>>> 6ad180a7 s1 UPDATE dd LEFT JOIN o20 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 8ad22d04 s1 UPDATE dd LEFT JOIN o20 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> bbfe68e3 s1 UPDATE o20 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o20.j)
+  error 1292 22007 Incorrect date value: '20240132' for column 'd' at row 1
+>>> eb40ea86 s1 UPDATE o20 SET i = i WHERE j IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '20240132' for column 'd' at row 1
+>>> 1b187f67 s1 UPDATE o20 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '20240132' for column 'd' at row 1
+>>> dbdc3d52 s1 UPDATE o21 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1bd35a09 s1 UPDATE o21 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 874387a1 s1 UPDATE o21 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  error 1292 22007 Incorrect date value: '20241301' for column 'd' at row 1
+>>> 2fb47dd1 s1 UPDATE o21 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  error 1292 22007 Incorrect datetime value: '20241301' for column 'dt' at row 1
+>>> 6eb686fd s1 UPDATE o21 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  error 1292 22007 Incorrect time value: '20241301' for column 'h' at row 1
+>>> 13b2c8a8 s1 UPDATE dd LEFT JOIN o21 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> a88ccbab s1 UPDATE dd LEFT JOIN o21 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 068b6113 s1 UPDATE o21 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o21.j)
+  error 1292 22007 Incorrect date value: '20241301' for column 'd' at row 1
+>>> edf2b5d9 s1 UPDATE o21 SET i = i WHERE j IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '20241301' for column 'd' at row 1
+>>> 627972cc s1 UPDATE o21 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '20241301' for column 'd' at row 1
+>>> 2252a8b3 s1 UPDATE o22 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 81e82c90 s1 UPDATE o22 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 087a0292 s1 UPDATE o22 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 35e5eeac s1 UPDATE o22 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> dfd7359e s1 UPDATE o22 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  error 1292 22007 Incorrect time value: '20240000' for column 'h' at row 1
+>>> 8cf247c1 s1 UPDATE dd LEFT JOIN o22 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e57e380a s1 UPDATE dd LEFT JOIN o22 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> bfcdae63 s1 UPDATE o22 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o22.j)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1a384d48 s1 UPDATE o22 SET i = i WHERE j IN (SELECT d FROM dd)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7e6a8149 s1 UPDATE o22 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 185999a8 s1 UPDATE o23 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ad339cab s1 UPDATE o23 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8bbad6ff s1 UPDATE o23 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  error 1292 22007 Incorrect date value: '20230229' for column 'd' at row 1
+>>> 8a5b7fe3 s1 UPDATE o23 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  error 1292 22007 Incorrect datetime value: '20230229' for column 'dt' at row 1
+>>> 27aeabdb s1 UPDATE o23 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  error 1292 22007 Incorrect time value: '20230229' for column 'h' at row 1
+>>> e5fad6c2 s1 UPDATE dd LEFT JOIN o23 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 09225779 s1 UPDATE dd LEFT JOIN o23 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 9e5edbf3 s1 UPDATE o23 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o23.j)
+  error 1292 22007 Incorrect date value: '20230229' for column 'd' at row 1
+>>> 7ec37073 s1 UPDATE o23 SET i = i WHERE j IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '20230229' for column 'd' at row 1
+>>> 0c15b606 s1 UPDATE o23 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '20230229' for column 'd' at row 1
+>>> 8cf02c29 s1 UPDATE o24 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7907e472 s1 UPDATE o24 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e8d20d70 s1 UPDATE o24 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  error 1292 22007 Incorrect date value: '99999999' for column 'd' at row 1
+>>> 4ee46106 s1 UPDATE o24 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  error 1292 22007 Incorrect datetime value: '99999999' for column 'dt' at row 1
+>>> 1361bedc s1 UPDATE o24 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  error 1292 22007 Incorrect time value: '99999999' for column 'h' at row 1
+>>> 10db5523 s1 UPDATE dd LEFT JOIN o24 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 97a80040 s1 UPDATE dd LEFT JOIN o24 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 93bb0bab s1 UPDATE o24 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o24.j)
+  error 1292 22007 Incorrect date value: '99999999' for column 'd' at row 1
+>>> 42e60312 s1 UPDATE o24 SET i = i WHERE j IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '99999999' for column 'd' at row 1
+>>> 8d01836b s1 UPDATE o24 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '99999999' for column 'd' at row 1
+>>> f7b257ae s1 UPDATE o25 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 36699ca5 s1 UPDATE o25 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4810a9a5 s1 UPDATE o25 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 2d98c5a5 s1 UPDATE o25 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> f9fae9d9 s1 UPDATE o25 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 2
+  note 1292 Incorrect time value: '20240101000000' for column 'h' at row 1
+  note 1292 Incorrect time value: '20240101000000' for column 'h' at row 2
+>>> 4a56c504 s1 UPDATE dd LEFT JOIN o25 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 2a5618a7 s1 UPDATE dd LEFT JOIN o25 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 810e7bcb s1 UPDATE o25 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o25.j)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 376b9555 s1 UPDATE o25 SET i = i WHERE j IN (SELECT d FROM dd)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 225981b0 s1 UPDATE o25 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> ad941a9f s1 UPDATE o26 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f7ed55fc s1 UPDATE o26 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 58352fc6 s1 UPDATE o26 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  error 1292 22007 Incorrect date value: '20240101250000' for column 'd' at row 1
+>>> d8894d00 s1 UPDATE o26 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  error 1292 22007 Incorrect datetime value: '20240101250000' for column 'dt' at row 1
+>>> 1470972a s1 UPDATE o26 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  error 1292 22007 Incorrect time value: '20240101250000' for column 'h' at row 1
+>>> d2e45dfd s1 UPDATE dd LEFT JOIN o26 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c7f5a646 s1 UPDATE dd LEFT JOIN o26 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 16cdea5b s1 UPDATE o26 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o26.j)
+  error 1292 22007 Incorrect date value: '20240101250000' for column 'd' at row 1
+>>> 11147f34 s1 UPDATE o26 SET i = i WHERE j IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '20240101250000' for column 'd' at row 1
+>>> 2e2a8b5d s1 UPDATE o26 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '20240101250000' for column 'd' at row 1
+>>> b4184244 s1 UPDATE o27 o JOIN dd ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8e0eaee7 s1 UPDATE o27 o JOIN dd ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d45ccf93 s1 UPDATE o27 o LEFT JOIN dd ON o.j = dd.d SET o.j = o.j
+  error 1292 22007 Incorrect date value: '-1' for column 'd' at row 1
+>>> f0307697 s1 UPDATE o27 o LEFT JOIN dd ON o.j = dd.dt SET o.j = o.j
+  error 1292 22007 Incorrect datetime value: '-1' for column 'dt' at row 1
+>>> 8742b027 s1 UPDATE o27 o LEFT JOIN dd ON o.j = dd.h SET o.j = o.j
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 6fd79f9e s1 UPDATE dd LEFT JOIN o27 o ON o.i = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> aa28e715 s1 UPDATE dd LEFT JOIN o27 o ON o.j = dd.d SET dd.h = dd.h
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e034a98b s1 UPDATE o27 SET i = i WHERE EXISTS (SELECT 1 FROM dd WHERE dd.d = o27.j)
+  error 1292 22007 Incorrect date value: '-1' for column 'd' at row 1
+>>> 3857c23f s1 UPDATE o27 SET i = i WHERE j IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '-1' for column 'd' at row 1
+>>> a6454c8a s1 UPDATE o27 SET i = i WHERE j NOT IN (SELECT d FROM dd)
+  error 1292 22007 Incorrect date value: '-1' for column 'd' at row 1

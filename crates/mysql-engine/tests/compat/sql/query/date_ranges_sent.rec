@@ -1,0 +1,152 @@
+>>> 5fdad4fa s1 CREATE TABLE k (id INT PRIMARY KEY, d DATE, t DATETIME, i INT, KEY (d))
+  ok 0
+>>> dcdcf530 s1 INSERT INTO k VALUES (1, '2024-01-01', '2024-01-01 10:00:00', 1), (2, '2024-02-29', '2024-02-29 00:0
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> a7231d1c s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 6a61b48c s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  4
+  rows 3
+>>> ef098e82 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 30fc9366 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  4
+  rows 3
+>>> c50488d2 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  4
+  rows 3
+>>> e2fe80b6 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 773765c3 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 9f0fc8b1 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 6509c9e9 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  rows 0
+>>> ee5b87db s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  rows 0
+>>> 9d780220 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  rows 2
+>>> 88082481 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  rows 2
+>>> 69ba7c7f s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  rows 0
+>>> b455dd9a s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  rows 0
+>>> 9e072102 s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  rows 0
+>>> b31014d2 s1 SELECT id FROM k WHERE t BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  rows 0
+>>> c648bc2e s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  rows 0
+>>> 4f7f50be s1 SELECT id FROM k WHERE t BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  rows 0
+>>> 9d95665b s1 SELECT id FROM k WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  2
+  rows 1
+>>> 3a9efb6b s1 SELECT id FROM k WHERE t BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  rows 2
+>>> 989f2b0c s1 SELECT id FROM k WHERE t BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  rows 0
+>>> e23135c9 s1 SELECT id FROM k WHERE d NOT BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  rows 0
+>>> fcc3c6dc s1 SELECT id FROM k WHERE d >= ? AND d <= ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 7962d666 s1 SELECT id FROM k USE INDEX () WHERE d BETWEEN ? AND ? ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 304d2217 s1 UPDATE k SET i = i + 10 WHERE d BETWEEN ? AND ?
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 8836d17b s1 DELETE FROM k WHERE d BETWEEN ? AND ?
+  error 1292 22007 Incorrect date value: 'garbage' for column 'd' at row 1
+>>> 5cb22a17 s1 SELECT id, i FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# i long(11) charset 63 from test.k
+  = id | i
+  1 | 1
+  2 | 2
+  3 | \N
+  4 | 4
+  rows 4
+>>> 43fb10cc s1 DROP TABLE k
+  ok 0
