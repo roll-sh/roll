@@ -49936,7 +49936,10 @@ and Execute is cured. Nothing is stored wrong. **A plan made again at the Execut
 `Portal::settings`, kept once another statement runs in between; `Session::planned_as_bound`): before, SET LOCAL search_path between the two and any DDL sent
 an INSERT to the other schema's table, and SET LOCAL datestyle read its literals as other days. Rights are asked of the role at the Execute, as in 18.6. The body of an SQL
 function that 18.6 doesn't inline goes by the settings of its call: a plan with one read into it at the Bind (`Procs::bodies`) is made again where the settings
-are others at the Execute, with those bodies left to their call (`SessionState::bodies_when_called`), and where another session changed the catalog and one is a volatile function's in FROM. The written table's
+are others at the Execute, with those bodies left to their call (`SessionState::bodies_when_called`).
+Where the catalog has changed since the Bind, by another session or the transaction itself, the plan stays as long as nothing it uses has (`plandeps::runs_as_bound`):
+a nearer table made meanwhile isn't found, as in 18.6; before, a bound INSERT wrote to it. Only the bodies of SQL functions that aren't inlined are read again, at
+their calls (`SessionState::bodies_anew`). The written table's
 CHECKs, generated columns and trigger conditions 18.6 plans as the statement starts to run: all that their functions read is left to the call then (`Binder::planned_as_run`).
 A stable expression in a one-row FROM item isn't folded (golden a364_stable_in_from). Also open, older:
 in a rule's condition 18.6 numbers the alias of a table the action reads too (`s1.u u_1`), we print it without. After another session's
