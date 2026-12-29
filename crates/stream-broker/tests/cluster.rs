@@ -28,7 +28,7 @@ use common::client::Conn;
 use common::{init_tracing, temp_dir, test_config};
 use futures::future::BoxFuture;
 use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
-use kafka_protocol::messages::{BrokerId, FetchRequest, ProduceRequest, ProduceResponse, ResponseHeader, SaslAuthenticateRequest, SaslHandshakeRequest, TopicName, fetch_request};
+use kafka_protocol::messages::{BrokerId, EndTxnRequest, FetchRequest, ProduceRequest, ProduceResponse, ResponseHeader, SaslAuthenticateRequest, SaslHandshakeRequest, TopicName, TransactionalId, fetch_request};
 use kafka_protocol::protocol::{Decodable, StrBytes};
 use rdkafka::ClientContext;
 use rdkafka::config::ClientConfig;
@@ -1460,4 +1460,65 @@ async fn chunks_replaced_at_the_last_moment_are_found() {
         }
         assert_eq!(consume(&n, "state", 4 - start).await, (start..4).collect::<Vec<_>>(), "{next}");
     }
+}
+
+/// The stream moves while a request can't be answered (a transaction's end whose markers take their
+/// time, here). The connection closes with the tenure: its client asks the next owner instead of
+/// waiting on this one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_connection_closes_with_the_tenure_whatever_is_unanswered() {
+    let mut f = Fleet::new(Kind::Memory, "unanswered").unwrap();
+    f.linger = Duration::from_secs(1);
+    let a = f.nodes(&["a"]).await.remove(0);
+    let (id, b) = (stream_id(&a), a.broker.clone());
+    assert!(http_produce(&a.http, "out", "0").await.status().is_success());
+    let x = b.txns.init(&b, &id, Some("x"), 60_000, -1, -1).await;
+    b.txns.add_partitions(&b, &id, "x", x.producer_id, x.epoch, &[("out".to_string(), 0)]).await.unwrap();
+    // (Something still holds the log, so its markers wait.)
+    let held = b.stream(&id).unwrap().topic("out").unwrap().partition(0).unwrap().loaded().unwrap();
+    let mut c = Conn::connect(&a.kafka).await;
+    let end = EndTxnRequest::default().with_transactional_id(TransactionalId(StrBytes::from_static_str("x"))).with_producer_id(x.producer_id.into()).with_producer_epoch(x.epoch).with_committed(true);
+    c.send(1, &end).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    b.halt().await;
+    next_tenure(&a, &id).await;
+    let closed = tokio::time::timeout(Duration::from_secs(3), async { while c.recv_frame().await.is_some() {} }).await;
+    assert!(closed.is_ok(), "the connection is still open");
+    drop(held);
+}
+
+/// The stream moves while a flush takes long. A producer that isn't idempotent has its answer all the
+/// same: without one it would send its records again, and they'd be there twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_slow_handoff_answers_every_produce() {
+    let mut f = Fleet::new(Kind::Memory, "slow-handoff").unwrap();
+    f.linger = Duration::from_secs(5);
+    f.scale = 4;
+    let nodes = f.nodes(&["a", "b"]).await;
+    let (owner, other) = owner_and_other(&nodes);
+    let id = stream_id(owner);
+    create_topic(owner, "steady", serde_json::json!({})).await;
+    let addr = other.kafka.clone();
+    let p = blocking(move || {
+        let p: ThreadedProducer<Deliveries> = client(&addr).set("linger.ms", "2").create_with_context(Deliveries::default()).unwrap();
+        for i in 0..20 {
+            send(&p, "steady", i);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        p
+    })
+    .await;
+    let drained = tokio::spawn({
+        let c = owner.cluster.clone();
+        async move { c.drain(Duration::from_secs(20)).await }
+    });
+    let answered = blocking(move || {
+        p.flush(T).unwrap();
+        p.context().ok.load(Ordering::Relaxed)
+    })
+    .await;
+    drained.await.unwrap();
+    assert_eq!(answered, 20);
+    eventually("another owner", T, || serving(other, &id)).await;
+    assert_eq!(consume(other, "steady", 20).await, (0..20).collect::<Vec<_>>());
 }
