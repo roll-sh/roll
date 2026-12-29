@@ -10,7 +10,7 @@ In capitals: rows that are wrong.
 
 | applications | scripts | statements | cause | for example |
 | ---: | ---: | ---: | --- | --- |
-| 9 | 40 | 316 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
+| 9 | 40 | 318 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
 | 9 | 16 | 42 | column definitions: extra not_null, length of var_string | apps/hibernate: `SELECT @@session.transaction_isolation` |
 | 7 | 18 | 37 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
 | 5 | 16 | 84 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
@@ -29,7 +29,7 @@ In capitals: rows that are wrong.
 | 3 | 4 | 7 | column definitions: type var_string is blob | apps/django: `SELECT table_name, table_type, table_comment FROM information_schema.tables WHERE table_schema = DATABASE()` |
 | 3 | 3 | 5 | column definitions: length of blob, length of var_string | apps/hibernate: `SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN CA` |
 | 3 | 3 | 3 | column definitions: extra binary, no auto_increment, no part_key, … | apps/drizzle: `with `sq` as (select `id` from `users`) select `id` from `sq`` |
-| 2 | 16 | 628 | column definitions: type long_blob is blob | apps/hibernate: `select case when c1_0.city='Oslo' then 1 else 2 end,count(distinct c1_0.name),group_concat(c1_0.name order by ` |
+| 2 | 16 | 657 | column definitions: type long_blob is blob | apps/hibernate: `select case when c1_0.city='Oslo' then 1 else 2 end,count(distinct c1_0.name),group_concat(c1_0.name order by ` |
 | 2 | 7 | 13 | column definitions: length of var_string, no no_default_value, table | apps/pma: `SHOW SESSION VARIABLES LIKE 'character_set_server'` |
 | 2 | 5 | 8 | column definitions: no num | apps/django: `SELECT DISTINCT CAST(DATE_FORMAT(`shopapp_item`.`at`, '%Y-%m-01') AS DATE) AS `datefield` FROM `shopapp_item` ` |
 | 2 | 5 | 5 | answer: columns' names or how many | apps/metabase: `SHOW GRANTS FOR CURRENT_USER()` |
@@ -43,7 +43,7 @@ In capitals: rows that are wrong.
 | 2 | 2 | 3 | column definitions: extra binary, extra multiple_key, extra part_key, … | apps/hibernate: `select c1_0.name,rank() over(partition by c1_0.city order by c1_0.id),sum(c1_0.id) over(order by c1_0.id rows ` |
 | 2 | 2 | 2 | answer: ORDER OF ROWS | apps/hibernate: `SELECT WORD FROM INFORMATION_SCHEMA.KEYWORDS WHERE RESERVED = 1 ORDER BY WORD` |
 | 1 | 17 | 501 | answer: a warning's text or how many | apps/hibernate: `update orders o1_0 set total=(o1_0.total*1.1),kind='PAID' where o1_0.total>1` |
-| 1 | 16 | 688 | column definitions: type medium_blob is blob | apps/tools: `CHECK TABLE `a`` |
+| 1 | 16 | 775 | column definitions: type medium_blob is blob | apps/tools: `CHECK TABLE `a`` |
 | 1 | 15 | 59 | column definitions: type long is longlong | apps/pma: `SHOW WARNINGS` |
 | 1 | 9 | 73 | column definitions: length of longlong | apps/wordpress: `SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_i` |
 | 1 | 5 | 7 | column definitions: extra zerofill | apps/hibernate: `select year(o1_0.at),month(o1_0.at),cast(o1_0.at as date),hour(o1_0.at),timestampadd(day,1,o1_0.at),coalesce(o` |
@@ -96,7 +96,7 @@ In capitals: rows that are wrong.
 | 1 | 1 | 1 | column definitions: extra multiple_key, no pri_key | apps/prisma: `SELECT `prisma`.`_PostToTag`.`A`, `prisma`.`_PostToTag`.`B` FROM `prisma`.`_PostToTag` WHERE `prisma`.`_PostTo` |
 | 1 | 1 | 1 | column definitions: length of var_string, no no_default_value | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
 | 1 | 1 | 1 | column definitions: length of var_string, type var_string is string | apps/typeorm: `SELECT `kcu`.`TABLE_SCHEMA`, `kcu`.`TABLE_NAME`, `kcu`.`CONSTRAINT_NAME`, `kcu`.`COLUMN_NAME`, `kcu`.`REFERENC` |
-| 0 | 20 | 612 | answer: affected rows, id or info | query/calculated_digits: `UPDATE o JOIN vt s ON o.id = s.id SET o.y = s.x, o.t = s.x, o.d = s.x` |
+| 0 | 20 | 623 | answer: affected rows, id or info | query/calculated_digits: `UPDATE o JOIN vt s ON o.id = s.id SET o.y = s.x, o.t = s.x, o.d = s.x` |
 | 0 | 17 | 435 | 1292 22007 Incorrect datetime value: '…' | query/date_ranges_sent: `DELETE FROM k WHERE d BETWEEN ? AND ?` |
 | 0 | 14 | 130 | no error where MySQL has 1292 | query/lists_and_loops: `UPDATE e SET s = 'z' WHERE i NOT IN (1, 'x')` |
 | 0 | 12 | 222 | 1292 22007 Truncated incorrect DOUBLE value: '…' | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')` |
@@ -105,9 +105,9 @@ In capitals: rows that are wrong.
 | 0 | 8 | 44 | 1292 22007 Incorrect datetime value: '' | query/date_ranges_sent: `UPDATE k SET i = i + 10 WHERE d BETWEEN ? AND ?` |
 | 0 | 6 | 19 | column definitions: extra binary, extra part_key, extra pri_key | query/calculated_digits: `SELECT s.id, SUM(s.x) OVER (ORDER BY s.id) FROM vt s ORDER BY s.id` |
 | 0 | 5 | 85 | column definitions: extra part_key, extra pri_key | ddl/routines: `SELECT id, f(id) AS d FROM t WHERE f(id) > 2 ORDER BY f(id) DESC` |
+| 0 | 5 | 54 | column definitions: extra binary, no no_default_value, no part_key, … | query/calculated_digits: `SELECT s.id, s.x * 3 FROM (SELECT id, g, i / 3 x FROM k) s ORDER BY s.id` |
 | 0 | 5 | 53 | 1292 22007 Incorrect time value: '…' for column '…' at row 1 | session/changes_refused: `UPDATE t SET k=k WHERE ti <> @x` |
 | 0 | 5 | 26 | column definitions: length of double | query/stops_early: `SELECT NULL + (SELECT a FROM two)` |
-| 0 | 4 | 52 | column definitions: extra binary, no no_default_value, no part_key, … | query/calculated_digits: `SELECT s.id, s.x * 3 FROM (SELECT id, g, i / 3 x FROM k) s ORDER BY s.id` |
 | 0 | 4 | 27 | answer: extra warning 1292 | query/lists_and_loops: `SELECT id FROM n WHERE i IN (1, NULL, 'x') ORDER BY id` |
 | 0 | 4 | 12 | 1292 22007 Incorrect date value: '…' for column '…' at row 1 | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE d IN (20240101, 'x')` |
 | 0 | 4 | 4 | answer: no warning 1287 | basic/prepared: `SELECT 1 \|\| 0, 'a' \|\| 'b'` |
@@ -243,7 +243,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 30027 of 33079 answers right (2351 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 30735 of 33800 answers right (2469 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -492,7 +492,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | query/day_of_a_query | 35 | 91 | 0 |
 | query/distinct_windows | 10 | 10 | 7 |
 | query/enum_in_expressions | 24 | 24 | 7 |
-| query/found_by_subqueries | 1751 | 1796 | 295 |
+| query/found_by_subqueries | 2459 | 2517 | 413 |
 | query/group_by_queries | 13 | 13 | 8 |
 | query/groups | 24 | 25 | 12 |
 | query/joins | 35 | 35 | 1 |
