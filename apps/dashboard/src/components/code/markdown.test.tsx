@@ -18,7 +18,7 @@ const SAFE_HREF = /^(https?:|mailto:|\/(?!\/)|#|\.\.?\/)/i;
 /**
  * No active elements, no handler attributes, and only safe link targets anywhere; inside the
  * rendered markdown, no SVG at all and no style but table alignment. (The cards' own chrome has
- * lucide icons and people's dot portraits, which aren't from the body.)
+ * lucide icons and people's portraits, which aren't from the body.)
  */
 function expectInert(root: HTMLElement) {
   expect(root.querySelectorAll(ACTIVE)).toHaveLength(0);

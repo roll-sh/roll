@@ -339,9 +339,14 @@ async fn nothing_is_told_once_the_lease_ran_out() {
     let key = tenant_control::lease_key(sqlite_control::PRODUCT, &id);
     assert_eq!(a.node.data(&token, "CREATE TABLE t (a)").await.0, 200);
     let counts = |to: u64| format!("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < {to}) SELECT count(*) FROM s");
-    let began = Instant::now();
-    assert_eq!(a.node.data(&token, &counts(1_000_000)).await.0, 200);
-    let n = (1_000_000.0 * 12.0 / began.elapsed().as_secs_f64()) as u64;
+    // (The fastest of three: one that other tests held up would make the statement below end before the lease does.)
+    let mut million = f64::MAX;
+    for _ in 0..3 {
+        let began = Instant::now();
+        assert_eq!(a.node.data(&token, &counts(1_000_000)).await.0, 200);
+        million = million.min(began.elapsed().as_secs_f64());
+    }
+    let n = (1_000_000.0 * 12.0 / million) as u64;
     let mut ws = socket(a.data, &token, "SELECT count(*) FROM t").await;
     // A cursor whose client has read a little of it. (Large rows: most of them are read after that.)
     let rows = "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 60) SELECT zeroblob(1000000) FROM s";
@@ -369,4 +374,32 @@ async fn nothing_is_told_once_the_lease_ran_out() {
     println!("socket, by when after the lease went: {said:?}");
     assert!(!said.iter().any(|(_, m)| m.to_text().is_ok_and(|t| t.contains("response_ok"))), "{said:?}");
     assert!(said.iter().any(|(_, m)| matches!(m, Message::Close(Some(c)) if u16::from(c.code) == 1012)), "{said:?}");
+}
+
+/// A node stands still as a whole, also what ends its leases, and another has its database meanwhile. When it goes on, a
+/// client whose WebSocket stayed there asks before anything tells the node: it hears nothing of what the database was.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_wakes_up_tells_nothing_of_before() {
+    let (a, b, make, _shared) = two("sqlite_wakes_up").await;
+    let (id, token) = make().await;
+    let key = tenant_control::lease_key(sqlite_control::PRODUCT, &id);
+    assert_eq!(a.node.data(&token, "CREATE TABLE t (a)").await.0, 200);
+    // (Its transaction keeps the connection it has, and reads nothing yet.)
+    let mut ws = socket(a.data, &token, "BEGIN").await;
+    a.cluster.fault_suspend(true);
+    let theirs = async {
+        while !b.cluster.owns(&key) {
+            let _ = b.cluster.acquire(&key);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), theirs).await.expect("the other node takes it");
+    assert_eq!(b.node.data(&token, "INSERT INTO t VALUES (1)").await.0, 200);
+    assert!(tenant_control::Engine::is_open(&*a.node.sqlite.engine, &id), "something told the node, and this shows nothing");
+    ws.send(statement(3, "SELECT count(*) FROM t")).await.unwrap();
+    let said: Vec<_> = listen(ws).await.unwrap().into_iter().map(|(_, m)| m).collect();
+    assert!(said[0].to_text().is_ok_and(|t| t.contains("response_error") && t.contains("uncertain")), "{said:?}");
+    assert!(matches!(said.last(), Some(Message::Close(Some(c))) if u16::from(c.code) == 1012), "{said:?}");
+    a.cluster.fault_suspend(false);
 }

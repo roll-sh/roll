@@ -35,6 +35,8 @@ pub struct Turns {
     running: Mutex<Vec<(usize, Instant)>>,
     waiting: AtomicUsize,
     places: Arc<Semaphore>,
+    /// Who waits for memory and keeps what they have. (Of a database.)
+    pub line: budget::line::Line,
 }
 
 /// A database's.
@@ -55,7 +57,7 @@ pub async fn place(database: &Turns, node: &Turns, most: Duration) -> Option<Pla
 
 impl Turns {
     fn of(places: usize) -> Turns {
-        Turns { running: Mutex::default(), waiting: AtomicUsize::new(0), places: Arc::new(Semaphore::new(places)) }
+        Turns { running: Mutex::default(), waiting: AtomicUsize::new(0), places: Arc::new(Semaphore::new(places)), line: Default::default() }
     }
 
     pub fn of_node() -> Turns {

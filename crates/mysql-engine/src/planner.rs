@@ -7,6 +7,7 @@
 use crate::catalog::{IndexKind, Table};
 use crate::exec::spill::Kept;
 use crate::plan::{Access, Aggregate, Compare, Expr, ExprKind, HashKey, Join, KeyRange, Limit, Lock, Node, Op, Order, Query, Scan, Wait, Window};
+use crate::digits;
 use crate::partitions::{Chosen, Function, Known, Wanted, few, follows};
 use mysql_parser::ast::{IndexHint, IndexHintKind};
 use mysql_types::compare::As;
@@ -83,6 +84,10 @@ pub struct From {
     pub straight: bool,
     /// The session's time zone puts its clock back now and then.
     pub local: bool,
+    /// Its rows are changed: a calculated number is equal to a column's with all its digits, however they are joined.
+    pub exact: bool,
+    /// Slots of what subqueries of WHERE find ([`unnest`]): the same holds for these.
+    pub found: BTreeSet<usize>,
     /// Where to ask how much there is, for a read that locks.
     pub looks: Option<(Arc<Looks>, mysql_types::Env)>,
     pub joined: Joined,
@@ -112,7 +117,8 @@ impl Clone for Joined {
 #[derive(Clone)]
 pub enum Item {
     Table { table: Arc<Table>, alias: String, first_slot: usize, lock: Option<Lock>, hints: Vec<IndexHint>, key_slot: Option<usize>, partitions: Option<Chosen> },
-    Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool },
+    /// `shown`: with the digits its columns show ([`crate::digits`]).
+    Derived { slots: Range<usize>, query: Arc<Query>, lateral: bool, shown: bool },
     Working { slots: Range<usize>, id: usize },
     /// Rows made already.
     Rows { slots: Range<usize>, rows: Arc<Kept> },
@@ -144,6 +150,7 @@ const SEEK: f64 = 4.0;
 const WHOLE: f64 = 2.0 * SEEK;
 
 pub fn join(mut f: From) -> Planned {
+    asks_for_days(&mut f);
     let Some(tree) = f.tree.take() else {
         let one = Node { op: Op::One, rows: 1.0, cost: 0.0 };
         return Planned { node: filter(one, f.filter), ordered: true };
@@ -151,10 +158,11 @@ pub fn join(mut f: From) -> Planned {
     if f.filter.iter().any(never) {
         return Planned { node: Node { op: Op::Nothing, rows: 0.0, cost: 0.0 }, ordered: true };
     }
-    let conditions = std::mem::take(&mut f.filter);
+    let mut conditions = std::mem::take(&mut f.filter);
     let mut rejected = BTreeSet::new();
     conditions.iter().for_each(|c| rejects(c, &mut rejected));
-    let tree = simplify(&f, tree, &rejected);
+    let mut tree = simplify(&f, tree, &rejected);
+    digits::move_in(&mut f, &mut tree, &mut conditions);
     let order = std::mem::take(&mut f.order);
     let none = BTreeSet::new();
     if matches!(tree, Tree::Item(_)) {
@@ -284,14 +292,16 @@ fn implied(conditions: &mut Vec<Expr>) {
 /// `copies` is asked for room before an expression is copied, for so many nodes.
 pub fn merge(f: &mut From, kept: &BTreeSet<usize>, copies: &impl Fn(usize) -> Result<()>) -> Result<BTreeMap<usize, Expr>> {
     let mut out = BTreeMap::new();
+    // Of tables that show their digits: what a condition on one alone looks at.
+    let mut alone: Vec<(Range<usize>, BTreeMap<usize, Expr>)> = Vec::new();
     let Some(tree) = f.tree.take() else { return Ok(out) };
     let mut optional = BTreeSet::new();
     outer_items(&tree, false, &mut optional);
     let mut trees: BTreeMap<usize, Tree> = BTreeMap::new();
     for i in 0..f.items.len() {
-        let Item::Derived { slots, query, lateral: false } = &f.items[i] else { continue };
+        let Item::Derived { slots, query, lateral: false, shown } = &f.items[i] else { continue };
         let Some(plain) = query.plain.clone().filter(|p| f.items.len() + p.from.items.len() <= MAX_TABLES) else { continue };
-        let columns = slots.clone();
+        let (columns, shown) = (slots.clone(), *shown);
         // On the side that an outer join may leave out, a constant would be there all the same.
         let columns_alone = plain.exprs.iter().all(|e| matches!(e.kind, ExprKind::Slot(_)));
         if columns.clone().any(|s| kept.contains(&s)) || optional.contains(&i) && !(columns_alone && plain.from.filter.is_empty()) {
@@ -328,16 +338,28 @@ pub fn merge(f: &mut From, kept: &BTreeSet<usize>, copies: &impl Fn(usize) -> Re
         trees.insert(i, placed(t, base, &moved));
         f.filter.extend(plain.from.filter.iter().map(&moved));
         copies(plain.exprs.iter().chain(&plain.from.filter).map(Expr::nodes).sum())?;
+        let slots = columns.clone();
+        let mut its = BTreeMap::new();
         for (s, e) in columns.zip(&plain.exprs) {
             let mut e = moved(e);
             e.nullable |= optional.contains(&i);
+            if shown {
+                its.insert(s, e.clone());
+                digits::as_shown(&mut e);
+            }
             out.insert(s, e);
+        }
+        if shown {
+            alone.push((slots.clone(), its));
         }
     }
     f.tree = Some(replace(tree, &mut trees));
     if !out.is_empty() {
         copies(growth(f.conditions(), &out))?;
-        f.filter.iter_mut().for_each(|e| put(e, &out));
+        for e in &mut f.filter {
+            let its = alone.iter().find(|(slots, its)| digits::is_about(e, slots, |n| its[&(slots.start + n)].ty.kind == mysql_types::Kind::Decimal));
+            put(e, its.map_or(&out, |(_, its)| its));
+        }
         if let Some(t) = &mut f.tree {
             put_in_tree(t, &out);
         }
@@ -425,7 +447,7 @@ pub fn unnest(f: &mut From, subqueries: &[crate::plan::Subquery]) {
     let Some(mut tree) = f.tree.take() else { return };
     let mut rest = Vec::with_capacity(f.filter.len());
     for c in std::mem::take(&mut f.filter) {
-        let ExprKind::Quantified { op: Compare::Eq, all: false, left, query } = &c.kind else {
+        let ExprKind::Quantified { op: Compare::Eq, all: false, left, query, .. } = &c.kind else {
             rest.push(c);
             continue;
         };
@@ -439,18 +461,21 @@ pub fn unnest(f: &mut From, subqueries: &[crate::plan::Subquery]) {
             As::Str(c) => to.ty.is_string() && to.ty.collation == c,
             _ => crate::exec::hashes(by, &a.ty, &to.ty),
         };
-        if !s.once || !s.free || !movable(a) || a.slots().is_empty() || !same {
+        // (A table of the different values has them as they show.)
+        let calculated = !s.shown && to.ty.kind == Kind::Decimal && !matches!(&s.query.root.op, Op::Project { input, exprs } if matches!(exprs[0].kind, ExprKind::Slot(_)) && digits::are_stored(input));
+        if !s.once || !s.free || !movable(a) || a.slots().is_empty() || !same || calculated {
             rest.push(c);
             continue;
         }
         let slot = f.width;
         f.width += 1;
+        f.found.insert(slot);
         let rows = s.query.root.rows;
         let one = crate::typing::column(0, to.ty.clone(), to.nullable);
         // Its values, each once.
-        let node = distinct(project(derived(s.query.clone()), vec![one]), 1);
+        let node = distinct(project(derived(s.query.clone(), s.shown), vec![one]), 1);
         let q = Query::new(Node { rows, ..node }, 1, vec![to.clone()], Arc::from([]));
-        f.items.push(Item::Derived { slots: slot..slot + 1, query: Arc::new(q), lateral: false });
+        f.items.push(Item::Derived { slots: slot..slot + 1, query: Arc::new(q), lateral: false, shown: false });
         let right = crate::typing::column(slot, to.ty.clone(), to.nullable);
         let on = Expr { kind: ExprKind::Compare(Compare::Eq, Box::new(a.clone()), Box::new(right), by.clone()), ..c.clone() };
         tree = Tree::Join { left: Box::new(tree), right: Box::new(Tree::Item(f.items.len() - 1)), kind: Join::Inner, on: vec![on] };
@@ -459,10 +484,10 @@ pub fn unnest(f: &mut From, subqueries: &[crate::plan::Subquery]) {
     f.tree = Some(tree);
 }
 
-fn derived(query: Arc<Query>) -> Node {
+fn derived(query: Arc<Query>, shown: bool) -> Node {
     let (rows, cost) = (query.root.rows, query.root.cost);
     let slots = 0..query.columns.len();
-    Node { op: Op::Derived { slots, query, lateral: false }, rows, cost }
+    Node { op: Op::Derived { slots, query, lateral: false, shown }, rows, cost }
 }
 
 /// A condition that holds for no row.
@@ -723,7 +748,7 @@ fn join_pair(f: &From, left: Node, right: Tree, right_slots: &BTreeSet<usize>, o
     let mut rest = stay.clone();
     let mut alone = Vec::new();
     for c in &inside {
-        match hash_key(c, known, right_slots) {
+        match hash_key(c, known, right_slots, f.exact || c.slots().iter().any(|s| f.found.contains(s))) {
             Some(k) => keys.push(k),
             None if reads_only(c, right_slots) => alone.push(c.clone()),
             None => rest.push(c.clone()),
@@ -766,7 +791,7 @@ fn reads_whole(n: &Node) -> bool {
 
 /// `left = right` with a side of each, whose equality is the same as their hash keys' equality:
 /// both sides have one type, or compare as integers or as text of one collation.
-fn hash_key(c: &Expr, known: &BTreeSet<usize>, right: &BTreeSet<usize>) -> Option<HashKey> {
+fn hash_key(c: &Expr, known: &BTreeSet<usize>, right: &BTreeSet<usize>, exact: bool) -> Option<HashKey> {
     let ExprKind::Compare(op @ (Compare::Eq | Compare::NullSafeEq), a, b, by) = &c.kind else { return None };
     if !matches!(by.0.by, As::Int | As::Str(_)) && a.ty != b.ty {
         return None;
@@ -777,7 +802,8 @@ fn hash_key(c: &Expr, known: &BTreeSet<usize>, right: &BTreeSet<usize>) -> Optio
         _ if side(b, known) && side(a, right) => (b, a),
         _ => return None,
     };
-    Some(HashKey { left: (**l).clone(), right: (**r).clone(), by: by.clone(), null_safe: *op == Compare::NullSafeEq })
+    let exact = exact && a.ty.kind == Kind::Decimal && b.ty.kind == Kind::Decimal;
+    Some(HashKey { left: (**l).clone(), right: (**r).clone(), by: by.clone(), null_safe: *op == Compare::NullSafeEq, exact })
 }
 
 /// It can be asked where its slots are first known: it changes nothing, and isn't asked anew for a
@@ -828,6 +854,72 @@ fn same_order(by: As, ty: &Type, other: &Expr) -> Option<bool> {
     same.then_some(true)
 }
 
+/// These are one column, for which an index can be asked.
+pub fn is_indexed(f: &From, exprs: &[Expr]) -> bool {
+    let [Expr { kind: ExprKind::Slot(slot), .. }] = exprs else { return false };
+    f.items.iter().any(|i| match i {
+        Item::Table { table, first_slot, hints, .. } => table.columns.get(slot.wrapping_sub(*first_slot)).is_some_and(|c| {
+            let first = |n: usize| table.parts(&table.indexes[n]).first().is_some_and(|p| p.column == c.id && p.prefix.is_none());
+            (0..table.indexes.len()).any(|n| usable(table, n, hints) && first(n))
+        }),
+        _ => false,
+    })
+}
+
+/// `day = integer` of two tables, where an index has the days: MySQL looks the integer up as a day, and one that is none ends a
+/// strict change, whichever row would have been found. (Without an index both are numbers, and nothing is wrong with either;
+/// nor where the days come first, on the left side of a LEFT JOIN.)
+fn asks_for_days(f: &mut From) {
+    let table_of: BTreeMap<usize, usize> = f.items.iter().enumerate().flat_map(|(n, i)| item_slots(i).map(move |s| (s, n))).collect();
+    let days: BTreeSet<usize> = f.items.iter().filter_map(|i| if let Item::Table { table, first_slot, hints, .. } = i { Some((table, *first_slot, hints)) } else { None })
+        .flat_map(|(table, first, hints)| {
+            let leads = |n: usize| usable(table, n, hints).then(|| table.parts(&table.indexes[n]).first().map(|p| p.column)).flatten();
+            let led: BTreeSet<u32> = (0..table.indexes.len()).filter_map(leads).collect();
+            let day = |c: &crate::catalog::Column| led.contains(&c.id) && matches!(&c.ty.kind[..], "date" | "datetime" | "timestamp" | "time");
+            table.columns.iter().enumerate().filter(|(_, c)| day(c)).map(|(n, _)| first + n).collect::<Vec<_>>()
+        })
+        .collect();
+    if days.is_empty() {
+        return;
+    }
+    // What each ON of a LEFT JOIN has on its left side.
+    fn lefts(t: &Tree, out: &mut Vec<(BTreeSet<usize>, usize)>) {
+        if let Tree::Join { left, right, kind, on } = t {
+            let (mut items, mut reads) = (Vec::new(), BTreeSet::new());
+            items_and_reads(left, &mut items, &mut reads);
+            let items = if *kind == Join::Left { items.into_iter().collect() } else { BTreeSet::new() };
+            out.push((items, on.len()));
+            crate::walk::deeper(|| lefts(left, out));
+            crate::walk::deeper(|| lefts(right, out));
+        }
+    }
+    let mut first = Vec::new();
+    f.tree.iter().for_each(|t| lefts(t, &mut first));
+    // In the order of `conditions_mut`: those of WHERE, and then each join's.
+    let of_where = f.filter.len();
+    let first: Vec<BTreeSet<usize>> = std::iter::repeat_n(BTreeSet::new(), of_where).chain(first.into_iter().flat_map(|(items, n)| std::iter::repeat_n(items, n))).collect();
+    for (c, first) in f.conditions_mut().into_iter().zip(first) {
+        if let ExprKind::Compare(Compare::Eq | Compare::NullSafeEq, a, b, by) = &mut c.kind {
+            let is_day = |e: &Expr| matches!(e.kind, ExprKind::Slot(s) if days.contains(&s));
+            // (What is the same for every row is nothing that an index is asked for row by row.)
+            let varies = |e: &Expr| e.any(&mut |e| matches!(e.kind, ExprKind::Slot(_) | ExprKind::Outer(..)));
+            let is_number = |e: &Expr, day: &Expr| {
+                let here = day.slots().first().and_then(|s| table_of.get(s));
+                e.ty.is_integer() && varies(e) && !e.slots().iter().any(|s| table_of.get(s) == here) && !here.is_some_and(|i| first.contains(i))
+            };
+            by.0.key = [is_day(a) && is_number(b, a), is_day(b) && is_number(a, b)];
+        }
+    }
+}
+
+/// `number = text` for a text of another row: the rows of the number it says are looked up, 0 for one that says none, and
+/// then compared. So a strict change is refused by a text that is no number only where a row has that key, as in MySQL: what
+/// is in no table can be cleaned up.
+fn is_number_in_text(op: Compare, by: As, ty: &Type, other: &Expr) -> bool {
+    let whole = ty.is_integer() && !matches!(ty.kind, Kind::Year | Kind::Bit);
+    op == Compare::Eq && by == As::Real && (whole || ty.is_real()) && other.ty.is_string() && !other.ty.literal_bits && !matches!(other.kind, ExprKind::Const(_) | ExprKind::Refused(_))
+}
+
 fn movable(e: &Expr) -> bool {
     !e.any(&mut |e| match &e.kind {
         ExprKind::AssignUserVar(..) | ExprKind::UserVar(_) | ExprKind::UserLock(..) => true,
@@ -845,9 +937,9 @@ fn reads_only(e: &Expr, slots: &BTreeSet<usize>) -> bool {
 
 fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>, order: &[(usize, bool)]) -> Node {
     match &f.items[i] {
-        Item::Derived { slots, query, lateral } => {
+        Item::Derived { slots, query, lateral, shown } => {
             let (rows, cost) = (query.root.rows, query.root.cost);
-            filter(Node { op: Op::Derived { slots: slots.clone(), query: query.clone(), lateral: *lateral }, rows, cost }, conditions)
+            filter(Node { op: Op::Derived { slots: slots.clone(), query: query.clone(), lateral: *lateral, shown: *shown }, rows, cost }, conditions)
         }
         Item::Rows { slots, rows } => {
             let n = rows.len() as f64;
@@ -954,7 +1046,7 @@ fn item_node(f: &From, i: usize, conditions: Vec<Expr>, known: &BTreeSet<usize>,
 }
 
 /// An index a query may use: not invisible, not FULLTEXT, and as the hints say.
-fn usable(t: &Table, n: usize, hints: &[IndexHint]) -> bool {
+pub fn usable(t: &Table, n: usize, hints: &[IndexHint]) -> bool {
     let i = &t.indexes[n];
     if i.kind == IndexKind::FullText || i.invisible {
         return false;
@@ -1119,7 +1211,10 @@ impl Ask<'_> {
         let here = self.own.clone();
         let known = other.slots().iter().all(|s| self.known.contains(s) && !here.contains(s));
         let ty = if a.kind == slot { &a.ty } else { &b.ty };
-        let one = same_order(by.0.by, ty, other)?;
+        let one = match is_number_in_text(op, by.0.by, ty, other) {
+            true => false,
+            false => same_order(by.0.by, ty, other)?,
+        };
         (known && movable(other)).then_some((op, other, one))
     }
 
@@ -1133,6 +1228,8 @@ impl Ask<'_> {
         let (mut low, mut high) = (Bound::Unbounded, Bound::Unbounded);
         let mut several: Option<Vec<Expr>> = None;
         let mut like = None;
+        // The bounds are one value.
+        let mut equal = false;
         let position = |id: u32| self.table.columns.iter().position(|c| c.id == id);
         let parts = self.table.parts(i);
         let within = self.table.within(i);
@@ -1171,6 +1268,7 @@ impl Ask<'_> {
                 let bound = if matches!(op, Compare::Lt | Compare::Gt) && exact { Bound::Excluded(e.clone()) } else { Bound::Included(e.clone()) };
                 if op == Compare::Eq && matches!((&low, &high), (Bound::Unbounded, Bound::Unbounded)) {
                     (low, high) = (bound.clone(), bound);
+                    equal = true;
                     continue;
                 }
                 let end = match op {
@@ -1240,7 +1338,12 @@ impl Ask<'_> {
             }
             None if whole_key(fixed) => Access::Points(vec![prefix]),
             None => {
-                if ranged {
+                if equal {
+                    found = match i.is_unique() && fixed + 1 == parts.len() {
+                        true => 1.0,
+                        false => self.table.distinct(i.id, fixed + 1 + within).map(|d| d / self.read.1).map_or(found * 0.1, |d| rows / d).max(1.0),
+                    };
+                } else if ranged {
                     bounded = Some(found);
                     let both = like.is_some() || !matches!(low, Bound::Unbounded) && !matches!(high, Bound::Unbounded);
                     found = (found * if both { 0.1 } else { 0.3 }).max(1.0);
@@ -1345,10 +1448,10 @@ pub fn distinct(input: Node, columns: usize) -> Node {
     Node { op: Op::Distinct { input: Arc::new(input), columns }, rows, cost }
 }
 
-pub fn aggregate(input: Node, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool) -> Node {
+pub fn aggregate(input: Node, keys: Vec<Expr>, aggregates: Vec<Aggregate>, rollup: bool, shown: bool) -> Node {
     let rows = if keys.is_empty() { 1.0 } else { (input.rows * 0.1).max(1.0) };
     let cost = input.cost + input.rows;
-    Node { op: Op::Aggregate { input: Arc::new(input), keys, aggregates, rollup }, rows, cost }
+    Node { op: Op::Aggregate { input: Arc::new(input), keys, aggregates, rollup, shown }, rows, cost }
 }
 
 pub fn window(input: Node, windows: Vec<Window>) -> Node {

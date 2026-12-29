@@ -46,6 +46,11 @@ impl Control {
 
     /// Stream this primary's WAL into object storage for as long as it runs.
     pub(crate) fn start_receiver(self: &Arc<Self>, ep: &Endpoint, port: u16, password: &str) {
+        // It goes on from there, so it starts once that is known (the reconciler asks again).
+        let resume = match self.store.wal_position(&ep.branch_id) {
+            Ok(p) => p.map(|p| (p.timeline, Lsn(p.flush_lsn))),
+            Err(e) => return warn!(branch = %ep.branch_id, error = %e, "where the WAL stream was can't be read; it starts later"),
+        };
         let mut receivers = self.receivers.lock().unwrap();
         if receivers.get(&ep.branch_id).is_some_and(|h| !h.is_finished()) {
             return;
@@ -58,7 +63,7 @@ impl Control {
             password: password.into(),
             spool: self.config.spool_dir(&branch),
             objects: self.objects.clone(),
-            resume: self.store.wal_position(&branch).ok().flatten().map(|p| (p.timeline, Lsn(p.flush_lsn))),
+            resume,
         };
         let this = self.clone();
         let handle = tokio::spawn(async move {
@@ -473,6 +478,7 @@ impl Control {
         self.store.set_pending_recovery(&branch.id, recover)?;
         // Its old history is another timeline's: the receiver starts again with a base backup.
         self.store.forget_history(&branch.id)?;
+        self.store.forget_known(&branch.id)?;
         self.objects.delete_prefix(&pg_storage::objects::branch_prefix(&branch.id)).await?;
         let _ = std::fs::remove_dir_all(&old);
         let _ = std::fs::remove_dir_all(self.config.spool_dir(&branch.id));
@@ -481,6 +487,9 @@ impl Control {
         // `app_connection_uri` keeps working.
         if branch.app_password.is_some() {
             return self.ensure_app_role(project_id, &branch.id).await;
+        }
+        if !schema_only {
+            self.hand_down_known(&parent.id, &branch.id).await;
         }
         self.branch_in(project_id, &branch.id)
     }
@@ -540,6 +549,7 @@ impl Control {
                 let _ = std::fs::remove_dir_all(self.config.spool_dir(&branch.id));
             }
         }
+        self.store.forget_known(&branch.id)?;
         drop(held);
         // Finish recovery now rather than on the first connection.
         self.ensure_running(&ep.id).await?;

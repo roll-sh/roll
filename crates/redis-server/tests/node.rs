@@ -1,9 +1,12 @@
 //! Multi-tenant nodes: routing, scale to zero, lazy restore.
 
+#[path = "../../../tests/support/held.rs"]
+mod held;
+
 use redis_engine::Reply;
 use redis_server::client::RespClient;
 use redis_server::directory::AuthRequest;
-use redis_server::node::{DbSpec, Node, NodeConfig, StaticCatalog, route};
+use redis_server::node::{Catalog, DbSpec, Node, NodeConfig, StaticCatalog, route};
 use redis_server::persist::{Shipper, ShipperConfig};
 use redis_server::{Directory, serve_tcp};
 use std::net::SocketAddr;
@@ -31,6 +34,31 @@ async fn start(idle: Option<Duration>) -> (SocketAddr, Arc<Node>) {
     let dir: Arc<dyn Directory> = node.clone();
     tokio::spawn(serve_tcp(listener, dir));
     (addr, node)
+}
+
+/// A catalog that can't be asked just now.
+struct Unread;
+
+impl Catalog for Unread {
+    fn lookup(&self, _: &str) -> futures::future::BoxFuture<'_, anyhow::Result<Option<DbSpec>>> {
+        Box::pin(async { Err(anyhow::anyhow!("no answer")) })
+    }
+}
+
+/// Whether there is such a database can't be told: nobody is let in, and nobody hears that their password is wrong.
+#[tokio::test]
+async fn a_login_that_cant_be_looked_up_is_to_be_tried_again() {
+    let node = Node::new(Arc::new(Unread), None, NodeConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let dir: Arc<dyn Directory> = node;
+    tokio::spawn(serve_tcp(listener, dir.clone()));
+    let mut c = RespClient::connect(addr).await.unwrap();
+    assert!(matches!(c.cmd(["AUTH", "alpha_pa"]).await.unwrap(), Reply::Error(e) if e.starts_with("LOADING ")));
+    assert!(matches!(c.cmd(["GET", "k"]).await.unwrap(), Reply::Error(e) if e.starts_with("NOAUTH ")));
+    let rest = redis_server::http::start(dir).await.unwrap();
+    let r = reqwest::Client::new().get(format!("http://{rest}/get/k")).bearer_auth("alpha_pa").send().await.unwrap();
+    assert_eq!(r.status(), 503);
 }
 
 /// DEBUG's crash and restart subcommands restart the database like SHUTDOWN: no reply, every
@@ -243,6 +271,147 @@ async fn tls_with_sni_routing() {
     let s = String::from_utf8_lossy(&got);
     assert!(s.starts_with("+OK\r\n"), "{s}");
     assert!(s.contains("addr=203.0.113.7:51234"), "{s}");
+}
+
+/// An answer is flushed when its last byte is written, and so is what a replica is sent.
+#[tokio::test]
+async fn an_answer_is_flushed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (plain, node) = start(None).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (sock, peer) = listener.accept().await.unwrap();
+        redis_server::conn::serve_with(redis_server::conn::Fixed(held::Held::new(sock)), peer, addr, node, None, -1).await;
+    });
+    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut other = RespClient::connect(plain).await.unwrap();
+    assert_eq!(other.cmd(["AUTH", "alpha_pa"]).await.unwrap(), Reply::Ok);
+    let mut heard = Vec::new();
+    for (says, hears) in [("AUTH alpha_pa\r\n", "+OK\r\n"), ("SET k one\r\n", "+OK\r\n"), ("GET k\r\n", "$3\r\none\r\n"), ("PSYNC ? -1\r\n", "+FULLRESYNC "), ("", "written-later")] {
+        c.write_all(says.as_bytes()).await.unwrap();
+        if says.is_empty() {
+            assert_eq!(other.cmd(["SET", "k", "written-later"]).await.unwrap(), Reply::Ok);
+        }
+        let all = async {
+            while !heard.windows(hears.len()).any(|w| w == hears.as_bytes()) {
+                assert!(c.read_buf(&mut heard).await.unwrap() > 0, "closed before {hears:?}");
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), all).await.unwrap_or_else(|_| panic!("{hears:?} isn't flushed after {says:?}"));
+        heard.clear();
+    }
+}
+
+/// Who takes no more of what is flushed is let go when their database leaves, and a replica when it is killed.
+#[tokio::test]
+async fn who_takes_no_more_is_let_go() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (plain, node) = start(None).await;
+    let mut other = RespClient::connect(plain).await.unwrap();
+    assert_eq!(other.cmd(["AUTH", "alpha_pa"]).await.unwrap(), Reply::Ok);
+    assert_eq!(other.cmd(["SET", "k", &"v".repeat(1000)]).await.unwrap(), Reply::Ok);
+    for (says, answers) in [("PSYNC ? -1\r\n", &b"+FULLRESYNC"[..]), ("GET k\r\n", b"$1000\r\nvv")] {
+        let (mut c, theirs) = tokio::io::duplex(64);
+        let (dir, at) = (node.clone(), SocketAddr::from(([127, 0, 0, 1], 1)));
+        let served = tokio::spawn(redis_server::conn::serve_with(redis_server::conn::Fixed(held::Held::new(theirs)), at, at, dir, None, -1));
+        c.write_all(b"AUTH alpha_pa\r\n").await.unwrap();
+        c.read_exact(&mut [0; 5]).await.unwrap();
+        c.write_all(says.as_bytes()).await.unwrap();
+        // It takes the beginning, and nothing after that.
+        let mut begins = vec![0; answers.len()];
+        c.read_exact(&mut begins).await.unwrap();
+        assert_eq!(begins, answers);
+        if says.starts_with("PSYNC") {
+            assert_eq!(other.cmd(["CLIENT", "KILL", "TYPE", "replica"]).await.unwrap(), Reply::Int(1));
+        } else {
+            assert!(node.evict("alpha").await.unwrap(), "unloaded");
+        }
+        tokio::time::timeout(Duration::from_secs(5), served).await.unwrap_or_else(|_| panic!("still there after {says:?}")).unwrap();
+    }
+}
+
+/// A replica from outside is let go when its database leaves, whether it takes what it's sent or not; and one that takes nothing
+/// more can be killed in the middle of a write.
+#[tokio::test]
+async fn a_replica_is_let_go() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (plain, node) = start(None).await;
+    let connect = async || {
+        let mut c = RespClient::connect(plain).await.unwrap();
+        assert_eq!(c.cmd(["AUTH", "alpha_pa"]).await.unwrap(), Reply::Ok);
+        c
+    };
+    for (reads, killed) in [(true, false), (false, false), (false, true)] {
+        let mut other = connect().await;
+        let (mut c, theirs) = tokio::io::duplex(64);
+        let (dir, at) = (node.clone(), SocketAddr::from(([127, 0, 0, 1], 1)));
+        let served = tokio::spawn(redis_server::conn::serve_with(redis_server::conn::Fixed(theirs), at, at, dir, None, -1));
+        c.write_all(b"AUTH alpha_pa\r\n").await.unwrap();
+        c.read_exact(&mut [0; 5]).await.unwrap();
+        c.write_all(b"PSYNC ? -1\r\n").await.unwrap();
+        let mut begins = [0; 11];
+        c.read_exact(&mut begins).await.unwrap();
+        assert_eq!(&begins, b"+FULLRESYNC");
+        let _reader = if reads {
+            tokio::spawn(async move { tokio::io::copy(&mut c, &mut tokio::io::sink()).await.map(|_| ()) })
+        } else {
+            tokio::spawn(async move {
+                let _c = c;
+                std::future::pending().await
+            })
+        };
+        assert_eq!(other.cmd(["SET", "k", &"v".repeat(100_000)]).await.unwrap(), Reply::Ok);
+        if killed {
+            assert_eq!(other.cmd(["CLIENT", "KILL", "TYPE", "replica"]).await.unwrap(), Reply::Int(1));
+        } else {
+            assert!(node.evict("alpha").await.unwrap(), "unloaded");
+        }
+        tokio::time::timeout(Duration::from_secs(2), served).await.unwrap_or_else(|_| panic!("still there: reads {reads}, killed {killed}")).unwrap();
+    }
+}
+
+/// The same over TLS, with a socket that is full while an answer is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_is_flushed_over_tls() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+    let ck = rcgen::generate_simple_self_signed(vec!["*.redis.test".into()]).unwrap();
+    let acceptor = redis_server::net::tls_acceptor(ck.cert.pem().as_bytes(), ck.signing_key.serialize_pem().as_bytes()).unwrap();
+    let (_, node) = start(None).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (sock, peer) = listener.accept().await.unwrap();
+        // With so small a buffer the socket is full when the last bytes are written.
+        socket2::SockRef::from(&sock).set_send_buffer_size(16 << 10).unwrap();
+        let tls = acceptor.accept(sock).await.unwrap();
+        redis_server::conn::serve_with(tls, peer, addr, node, Some("beta.redis.test".into()), -1).await;
+    });
+
+    let mut roots = RootCertStore::empty();
+    roots.add(ck.cert.der().clone()).unwrap();
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let cfg = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(16 << 10).unwrap();
+    let tcp = socket.connect(addr).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(ServerName::try_from("beta.redis.test").unwrap(), tcp).await.unwrap();
+    const SIZE: usize = 1 << 20;
+    tls.write_all(format!("AUTH pb\r\nSETRANGE k {} x\r\n", SIZE - 1).as_bytes()).await.unwrap();
+    tls.flush().await.unwrap();
+    let (mut heard, mut some) = (0, vec![0u8; 64 << 10]);
+    let first = format!("+OK\r\n:{SIZE}\r\n").len();
+    let answer = format!("${SIZE}\r\n").len() + SIZE + 2;
+    for n in 0..4 {
+        while heard < first + n * answer {
+            let read = tokio::time::timeout(Duration::from_secs(10), tls.read(&mut some)).await;
+            heard += read.unwrap_or_else(|_| panic!("{} bytes of answer {n} aren't flushed", first + n * answer - heard)).unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tls.write_all(b"GET k\r\n").await.unwrap();
+        tls.flush().await.unwrap();
+    }
 }
 
 #[tokio::test]

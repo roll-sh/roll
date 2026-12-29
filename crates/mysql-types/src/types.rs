@@ -70,6 +70,9 @@ pub struct Type {
     pub literal_bits: bool,
     /// The text of a date or a time, NULLIF's: a number is made of its digits, `10:20:30` is 102030.
     pub dated: bool,
+    /// Where a DOUBLE is wanted any text of it is one, the number it begins with or 0, without a warning or the end of a strict
+    /// change: a column of a TEXT or a BLOB, and what COALESCE chose.
+    pub loose: bool,
 }
 
 impl Type {
@@ -95,7 +98,7 @@ impl Type {
             Kind::Null | Kind::VarChar | Kind::Enum | Kind::Set => (0, 0),
         };
         // A YEAR column is filled up to four digits; one that was computed isn't.
-        Type { kind, unsigned: kind == Kind::Year || kind == Kind::Bit, zerofill: kind == Kind::Year, length, scale, collation: Collation::BINARY, members: None, literal_bits: false, dated: false }
+        Type { kind, unsigned: kind == Kind::Year || kind == Kind::Bit, zerofill: kind == Kind::Year, length, scale, collation: Collation::BINARY, members: None, literal_bits: false, dated: false, loose: false }
     }
 
     pub fn int(kind: Kind, unsigned: bool) -> Type {
@@ -109,6 +112,11 @@ impl Type {
 
     pub fn decimal(precision: u32, scale: u8) -> Type {
         Type { length: precision, scale, ..Type::new(Kind::Decimal) }
+    }
+
+    /// DECIMAL(65, 30), which is what is calculated with a parameter: it says nothing of the digits.
+    pub fn is_widest(&self) -> bool {
+        self.kind == Kind::Decimal && self.length == 65 && self.scale == 30
     }
 
     pub fn double() -> Type {
@@ -164,6 +172,12 @@ impl Type {
 
     pub fn is_numeric(&self) -> bool {
         self.is_integer() || self.is_real() || self.kind == Kind::Decimal
+    }
+
+    /// The type as that of a table's column.
+    pub fn of_column(self) -> Type {
+        // (MySQL takes some words of a VARCHAR too, by their length: of four bytes in a long one, of two in a short one.)
+        Type { loose: matches!(self.kind, Kind::TinyText | Kind::Text | Kind::MediumText | Kind::LongText), ..self }
     }
 
     /// Of a value that was chosen or computed: the year 0 is `0`, and `0000` only as a column has it.

@@ -118,7 +118,7 @@ impl Secrets {
                 return Ok((Arc::new(OcspResponse::try_later().to_der().map_err(|e| Error::Internal(e.to_string()))?), false));
             }
         }
-        let opened = self.pki()?.open(id).map_err(|_| Error::NotFound(format!("no CA {id}")))?;
+        let opened = self.pki()?.open(id).map_err(|e| e.or_missing(|| format!("no CA {id}")))?;
         // The key the request names (a root renewed with a new key keeps its previous one while
         // that one's leaves last), else the current: an answer is signed by the issuer asked about.
         let parsed = |pem: &str| -> Result<(Vec<u8>, Vec<u8>)> {

@@ -26,6 +26,8 @@ pub struct ProducerEntry {
     pub txn_first_offset: Option<i64>,
     pub coordinator_epoch: i32,
     pub last_timestamp: i64,
+    /// What it wrote in this epoch isn't known any more: any sequence number may be its next.
+    pub unknown: bool,
 }
 
 impl ProducerEntry {
@@ -120,16 +122,17 @@ impl ProducerStates {
         }
         let current = e.last_seq();
         if current == NO_SEQUENCE {
-            return if first == 0 { SeqCheck::Append } else { SeqCheck::UnknownProducer };
+            return if first == 0 || e.unknown { SeqCheck::Append } else { SeqCheck::UnknownProducer };
         }
         if first == next_seq(current) { SeqCheck::Append } else { SeqCheck::OutOfOrder }
     }
 
-    /// Record an appended batch (already offset-assigned).
+    /// Record an appended batch (already offset-assigned), or one that's read again.
     pub fn update(&mut self, h: &Header) {
         if !h.has_producer() {
             return;
         }
+        let known = self.producers.contains_key(&h.producer_id);
         let e = self.producers.entry(h.producer_id).or_default();
         if h.producer_epoch > e.epoch {
             e.epoch = h.producer_epoch;
@@ -137,9 +140,12 @@ impl ProducerStates {
         }
         e.last_timestamp = e.last_timestamp.max(h.max_timestamp);
         if h.is_control() {
+            // Only a marker is left of what it wrote.
+            e.unknown |= !known;
             return;
         }
         if h.base_sequence != NO_SEQUENCE {
+            e.unknown = false;
             e.batches.push_back(BatchMeta {
                 first_seq: h.base_sequence,
                 last_seq: h.last_sequence(),
@@ -163,6 +169,7 @@ impl ProducerStates {
         if h.producer_epoch > e.epoch {
             e.epoch = h.producer_epoch;
             e.batches.clear();
+            e.unknown = false;
         }
         e.coordinator_epoch = coordinator_epoch;
         e.last_timestamp = e.last_timestamp.max(h.max_timestamp);

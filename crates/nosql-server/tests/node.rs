@@ -14,7 +14,7 @@ use nosql_engine::Dialect;
 use nosql_proto::client::{Client, ClientConfig, ClientError, TlsConfig};
 use nosql_proto::event::{EventType, StatusChangeType};
 use nosql_proto::{Event, QueryParams, ResultBody, Value, Version, code};
-use nosql_server::{DbSpec, Directory, ListenOptions, Node, NodeConfig, net};
+use nosql_server::{Catalog, DbSpec, Directory, ListenOptions, Node, NodeConfig, net};
 use nosql_storage::store::{Store, StoreConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -697,10 +697,28 @@ async fn single_mode_default_database() {
     assert!(n.node.get_loaded("n1").is_none());
     // Users without a database go to the default; users naming one go there.
     let dir: Arc<dyn Directory> = n.node.clone();
-    assert_eq!(dir.route_user("bob").await.unwrap().0.id, "n2");
-    assert_eq!(dir.route_user("bob@n1").await.unwrap().0.id, "n1");
-    let (spec, role) = dir.route_user("bob@nope").await.unwrap();
+    assert_eq!(dir.route_user("bob").await.unwrap().unwrap().0.id, "n2");
+    assert_eq!(dir.route_user("bob@n1").await.unwrap().unwrap().0.id, "n1");
+    let (spec, role) = dir.route_user("bob@nope").await.unwrap().unwrap();
     assert_eq!((spec.id.as_str(), role.as_str()), ("n2", "bob@nope"));
+}
+
+/// A catalog that can't be asked just now.
+struct Unread;
+
+impl Catalog for Unread {
+    fn lookup(&self, _: &str) -> futures::future::BoxFuture<'_, anyhow::Result<Option<DbSpec>>> {
+        Box::pin(async { Err(anyhow::anyhow!("no answer")) })
+    }
+}
+
+/// Whether there is such a database can't be told: nobody is let in, and nobody hears that their credentials are bad.
+#[tokio::test]
+async fn a_login_that_cant_be_looked_up_is_to_be_tried_again() {
+    let node = Node::new(Arc::new(Unread), store("unread").await, NodeConfig::default());
+    let addr = net::start(node as Arc<dyn Directory>, ListenOptions::default()).await.unwrap();
+    let e = server_error(Client::connect(user(addr, "cassandra@n1", "pw1")).await.expect_err("nobody is let in"));
+    assert_eq!(e.code, code::SERVER_ERROR, "{e:?}");
 }
 
 fn cfg_v(addr: std::net::SocketAddr) -> ClientConfig {
@@ -711,8 +729,8 @@ fn cfg_v(addr: std::net::SocketAddr) -> ClientConfig {
 async fn token_routing() {
     let n = start(NodeConfig::default(), ListenOptions::default()).await;
     let dir: Arc<dyn Directory> = n.node.clone();
-    assert_eq!(dir.route_token(Some("n1_tok1")).await.unwrap().id, "n1");
-    assert!(dir.route_token(Some("n1_wrong")).await.is_none());
-    assert!(dir.route_token(Some("n2_tok1")).await.is_none(), "n2 has no tokens");
-    assert!(dir.route_token(None).await.is_none());
+    assert_eq!(dir.route_token(Some("n1_tok1")).await.unwrap().unwrap().id, "n1");
+    assert!(dir.route_token(Some("n1_wrong")).await.unwrap().is_none());
+    assert!(dir.route_token(Some("n2_tok1")).await.unwrap().is_none(), "n2 has no tokens");
+    assert!(dir.route_token(None).await.unwrap().is_none());
 }

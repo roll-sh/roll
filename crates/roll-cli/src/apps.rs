@@ -7839,6 +7839,10 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 println!("this month  ${:.2}{}", v["month_usd"].as_f64().unwrap_or(0.0), if v["capped"] == true { "  (paused: at its limit)" } else { "" });
                 println!("alert       {}", usd("alert_usd"));
                 println!("hard limit  {}", usd("hard_usd"));
+                // What the project's account may use over all its projects, where there's such a limit.
+                if let (Some(used), Some(most)) = (v["account"]["month_usd"].as_f64(), v["account"]["limit_usd"].as_f64()) {
+                    println!("account     ${used:.2} of ${most:.2} a month over all its projects{}", if v["account"]["capped"] == true { "  (paused until next month)" } else { "" });
+                }
                 return Ok(());
             }
             v

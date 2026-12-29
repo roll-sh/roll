@@ -132,9 +132,11 @@ impl IntoResponse for Error {
             Error::Conflict(_) => (StatusCode::CONFLICT, None),
             Error::ConflictCode(_, code) => (StatusCode::CONFLICT, Some(*code)),
             Error::Unavailable(_, code) => (StatusCode::SERVICE_UNAVAILABLE, Some(*code)),
+            Error::Db(e) if e.is_unavailable() => (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")),
             Error::Db(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, None),
         };
         let msg = match &self {
+            Error::Db(e) if e.is_unavailable() => "accounts are unavailable; try again".to_string(),
             Error::Db(_) | Error::Internal(_) => {
                 tracing::warn!(error = %self, "accounts: request failed");
                 "internal error".to_string()

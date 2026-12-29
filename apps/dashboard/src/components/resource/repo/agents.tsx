@@ -12,6 +12,7 @@ import { agentsHref, type AgentsView } from "@/lib/agents-surface";
 import { automationsFor, useAutomationsState } from "@/lib/automations-store";
 import { useTeam, type TeamState } from "@/lib/bots-team";
 import { openAgentsWindow } from "@/lib/desktop";
+import { useAgentsOwner } from "@/lib/on-space";
 import { Button } from "../states";
 
 // The composer and all it needs come with the first click.
@@ -47,10 +48,10 @@ export function checkoutOf(data: AgentsData, repos: ReadonlySet<string>, main: s
 }
 
 /** A link that opens the desktop app's Agents window there, and is a plain link everywhere else. */
-const to = (view: Extract<AgentsView, { kind: "thread" | "canvas" }>) => ({
-  href: agentsHref(view),
+const to = (view: Extract<AgentsView, { kind: "thread" | "canvas" }>, of?: string) => ({
+  href: agentsHref(view, undefined, of),
   onClick: (e: MouseEvent) => {
-    if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && openAgentsWindow(view)) e.preventDefault();
+    if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && !of && openAgentsWindow(view)) e.preventDefault();
   },
 });
 
@@ -59,12 +60,13 @@ const botOf = (team: TeamState, thread: string) =>
   team.bots.find((b) => team.sessions[b.id]?.some((s) => s.live?.agents.some((a) => a.thread === thread)))?.display_name;
 
 /**
- * Whoever looks sees their own agents here, as the server lets them. It says nothing until those were
+ * Whoever looks sees their own agents here, or their organisation's in its space, as the server lets them. It says nothing until those were
  * read, so nothing for somebody who has none to read.
  */
 export function Agents({ names, main, writes }: { names: readonly string[]; main: string; writes: boolean }) {
   const demo = useDemoParam();
-  const { client, services } = useAgentsConnection({ demo });
+  const of = useAgentsOwner();
+  const { client, services } = useAgentsConnection({ demo, ...of });
   useHold(client);
   const snap = useAgentsSnapshot(client);
   const team = useTeam();
@@ -107,7 +109,7 @@ export function Agents({ names, main, writes }: { names: readonly string[]; main
           {all.slice(0, most).map(({ thread: t, is, asked }) => {
             const machine = data.threads.get(t.id)?.machine;
             const provider = providersFor(data, machine).find((p) => p.id === t.provider) ?? { id: t.provider, name: t.provider };
-            const link = to({ kind: "thread", thread: t.id });
+            const link = to({ kind: "thread", thread: t.id }, of.owner);
             const by = automated.get(t.id)?.name ?? botOf(team, t.id);
             return (
               <li key={t.id}>
@@ -134,7 +136,7 @@ export function Agents({ names, main, writes }: { names: readonly string[]; main
         </ul>
       )}
       {all.length > most && (
-        <Link className="rp-place" {...to({ kind: "canvas" })}>
+        <Link className="rp-place" {...to({ kind: "canvas" }, of.owner)}>
           {all.length - most} more
         </Link>
       )}

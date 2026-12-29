@@ -201,7 +201,7 @@ export function Conversation({ thread, machine, start, end, pin }: {
               // T3's "Scroll to end": a glass pill, with what's queued.
               <button
                 onClick={scrollToEnd}
-                className="glass absolute bottom-3 left-1/2 flex h-7 -translate-x-1/2 items-center gap-1 rounded-full border border-pop px-3 text-[12px] text-muted shadow-pop transition-opacity duration-150 starting:opacity-0 motion-reduce:transition-none hover:text-fg"
+                className="glass absolute bottom-3 left-1/2 flex h-7 -translate-x-1/2 items-center gap-1 rounded-full px-3 text-[12px] text-muted shadow-pop transition-opacity duration-150 starting:opacity-0 motion-reduce:transition-none hover:text-fg"
               >
                 <ChevronDown className="size-3.5" /> Scroll to end
                 {thread.queued.length > 0 && <span className="text-subtle">· {thread.queued.length} queued</span>}
@@ -449,7 +449,7 @@ function ContextStrip({ thread, machine, runs, onDiff, meter }: { thread: Thread
               )}
             </PopoverTrigger>
           </div>
-          <PopoverPopup side="top" align="start" sideOffset={6} aria-label="Workspace" className="agent-picker w-72 flex-col gap-2 overflow-y-auto p-3 text-[12px] text-muted select-text">
+          <PopoverPopup side="top" align="start" sideOffset={6} aria-label="Workspace" className="w-72 flex-col gap-2 overflow-y-auto p-3 text-[12px] text-muted select-text">
             <div className="flex items-center justify-between gap-2">
               <span className="font-medium wrap-anywhere text-fg">{machine?.name ?? "Machine unavailable"}</span>
               <span className={cn("shrink-0", worktree && "text-accent")}>Worktree {worktree ? "on" : "off"}</span>

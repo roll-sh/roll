@@ -1,0 +1,516 @@
+//! Statements that each fit into their database's memory and don't fit together: every one is answered, in the order they
+//! come, and one that can never fit is refused at once.
+
+use async_trait::async_trait;
+use budget::{Budget, Hold, Share, Who};
+use kv_store::{Store, StoreOptions};
+use mysql_engine::{Access, ClientOptions, Column, Done, Engine, Login, Options, Param, Room, Session, Sink, Work, WorkOptions};
+use mysql_types::{Collation, Result, Type, Value};
+use pg_storage::{Objects, StorageConfig};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+use tenant_log::{Log, LogConfig};
+use tokio::sync::Barrier;
+
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
+/// What a database may have on a node of 8 GB.
+const SHARE: usize = 96 << 20;
+
+/// A database's part of a node: the owner is of the same name.
+struct Of(Arc<Budget>, &'static str);
+
+impl Room for Of {
+    fn hold(&self) -> Hold {
+        self.0.nothing(&self.who())
+    }
+    fn who(&self) -> Who {
+        Who::new(self.1, self.1)
+    }
+}
+
+/// The text of every value, a tab between two and a line for a row.
+#[derive(Default)]
+struct Text(String);
+
+#[async_trait]
+impl Sink for Text {
+    async fn columns(&mut self, _: &[Column]) -> Result<()> {
+        Ok(())
+    }
+    async fn rows(&mut self, rows: &[Vec<Value>]) -> Result<()> {
+        for r in rows {
+            self.0 += &r.iter().map(|v| match v {
+                Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                Value::Int(n) => n.to_string(),
+                Value::UInt(n) => n.to_string(),
+                v => format!("{v:?}"),
+            }).collect::<Vec<_>>().join("\t");
+            self.0.push('\n');
+        }
+        Ok(())
+    }
+    async fn done(&mut self, _: &Done) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct Node {
+    engine: Arc<Engine>,
+    room: Arc<Of>,
+    _dir: tempfile::TempDir,
+}
+
+impl Node {
+    async fn start() -> Node {
+        Node::with(SHARE).await
+    }
+
+    async fn with(share: usize) -> Node {
+        Node::on(&Budget::new(Share { node: 512 << 20, owner: 128 << 20, database: share }), "a").await
+    }
+
+    /// Database `name` on a node whose memory it has with others.
+    async fn on(all: &Arc<Budget>, name: &'static str) -> Node {
+        let share = all.share().database;
+        let dir = tempfile::tempdir().unwrap();
+        let spill = dir.path().join("spill");
+        std::fs::create_dir(&spill).unwrap();
+        let work = Work::new(WorkOptions { statement_most: share, ..WorkOptions::new(spill.clone()) }).unwrap();
+        let objects = Objects::new(&StorageConfig::Local(dir.path().into())).unwrap();
+        let log = Log::start("test", objects, LogConfig { min_gap: Duration::ZERO, ..LogConfig::default() }).await.unwrap();
+        let store = Store::new(log, StoreOptions { spill_dir: Some(spill), ..StoreOptions::default() }).unwrap();
+        store.create("mysql/a", Duration::from_secs(3600)).await.unwrap();
+        let room = Arc::new(Of(all.clone(), name));
+        let engine = Engine::open(Options { store, tenant: "mysql/a".into(), work, directory: None, sleepers: None, room: Some(room.clone()) }).await.unwrap();
+        let n = Node { engine, room, _dir: dir };
+        let made = "CREATE DATABASE test; CREATE TABLE test.t (id INT PRIMARY KEY, n INT); INSERT INTO test.t VALUES (1, 1), (2, 2); CREATE TABLE test.u (id INT PRIMARY KEY, n INT)";
+        assert_eq!(run(&mut n.session(None).await, made).await, "");
+        n
+    }
+
+    async fn session(&self, database: Option<&str>) -> Session {
+        let options = ClientOptions { multi_statements: true, ..ClientOptions::default() };
+        // (Locks of names and the process list go by it.)
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let login = Login { connection_id: NEXT.fetch_add(1, Relaxed), user: "app".into(), host: "localhost".into(), access: Access::Full, database: database.map(Into::into), collation: 255, options, ..Login::default() };
+        self.engine.connect(login).await.unwrap()
+    }
+
+    /// `n` connections say `sql(i)` at the same moment. What they were answered, and how long the last one took.
+    async fn at_once(&self, n: usize, sql: impl Fn(usize) -> String) -> (Vec<String>, Duration) {
+        let all = Arc::new(Barrier::new(n + 1));
+        let mut running = Vec::new();
+        for i in 0..n {
+            let (mut s, sql, all) = (self.session(Some("test")).await, sql(i), all.clone());
+            running.push(tokio::spawn(async move {
+                all.wait().await;
+                run(&mut s, &sql).await
+            }));
+        }
+        let began = Instant::now();
+        all.wait().await;
+        let said = futures::future::join_all(running).await.into_iter().map(|s| s.unwrap()).collect();
+        (said, began.elapsed())
+    }
+}
+
+async fn run(s: &mut Session, sql: &str) -> String {
+    let mut sink = Text::default();
+    match s.execute(sql.as_bytes(), &mut sink).await {
+        Ok(()) => sink.0,
+        Err(e) => sink.0 + &format!("{} {}", e.code, e.message),
+    }
+}
+
+fn list(n: usize) -> String {
+    (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_fits_alone_is_answered_however_many_come_at_once() {
+    let n = Node::start().await;
+    // As many as fit by twos, by fives, and only alone: 475 bytes for a number.
+    for (connections, numbers) in [(8, 40_000), (5, 60_000), (5, 100_000), (5, 180_000), (50, 40_000)] {
+        let list = list(numbers);
+        let (said, took) = n.at_once(connections, |_| format!("SELECT COUNT(*) FROM t WHERE n IN ({list})")).await;
+        println!("{connections} at once with {numbers} numbers: {took:.1?}");
+        assert_eq!(said, vec!["2\n"; connections], "{connections} at once with {numbers} numbers, {took:?}");
+    }
+    // It changes rows, and is one of several statements in a text: those before it were answered, and aren't again.
+    let numbers = list(60_000);
+    let (said, _) = n.at_once(6, |i| format!("SELECT {i}; INSERT INTO u SELECT id + {}, n FROM t WHERE n IN ({numbers}); SELECT ROW_COUNT(); SELECT COUNT(*) FROM t WHERE n IN ({numbers}); SELECT 'end'", i * 10)).await;
+    assert_eq!(said, (0..6).map(|i| format!("{i}\n2\n2\nend\n")).collect::<Vec<_>>());
+    let mut s = n.session(Some("test")).await;
+    assert_eq!(run(&mut s, "SELECT COUNT(*) FROM u").await, "12\n");
+    // In a transaction with locks it waits for less long (2 s, so there is only one to wait for), and what it had locked stays.
+    let (said, _) = n.at_once(2, |i| format!("BEGIN; UPDATE u SET n = 7 WHERE id = {}; SELECT COUNT(*) FROM t WHERE n IN ({numbers}); COMMIT", i * 10 + 1)).await;
+    assert_eq!(said, vec!["2\n"; 2]);
+    assert_eq!(run(&mut s, "SELECT COUNT(*) FROM u WHERE n = 7").await, "2\n");
+    // Nothing of it is still counted.
+    assert!(n.room.0.held() < 1 << 20, "{}", n.room.0.held());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_begins_again_is_one_statement() {
+    let n = Node::start().await;
+    let numbers = list(100_000);
+    // Prepared over the protocol, with a text as its parameter: that is converted once.
+    let mut running = Vec::new();
+    let all = Arc::new(Barrier::new(5));
+    for i in 0..5 {
+        let (mut s, all) = (n.session(Some("test")).await, all.clone());
+        run(&mut s, "SET NAMES latin1").await;
+        let p = s.prepare(format!("SELECT COUNT(*), ? FROM t WHERE n IN ({numbers})").as_bytes()).await.unwrap();
+        running.push(tokio::spawn(async move {
+            let before = run(&mut s, "SHOW SESSION STATUS LIKE 'Com_select'").await;
+            all.wait().await;
+            let mut sink = Text::default();
+            let text = Param { value: Value::bytes(b"\xe9".to_vec()), ty: Type::varchar(1, Collation::DEFAULT) };
+            let out = s.execute_prepared(p.id, vec![text], &mut sink).await;
+            let after = run(&mut s, "SHOW SESSION STATUS LIKE 'Com_select'").await;
+            let count = |s: &str| s.trim().rsplit('\t').next().unwrap().parse::<u64>().unwrap();
+            (i, out.map(|()| sink.0), count(&after) - count(&before))
+        }));
+    }
+    for r in running {
+        let (i, said, selects) = r.await.unwrap();
+        assert!(said.as_ref().is_ok_and(|s| s.starts_with("2\t")), "{i}: {said:?}");
+        assert_eq!(selects, 1, "{i}");
+    }
+    // What the statement before warned of is still what it was.
+    let (said, _) = n.at_once(4, |_| format!("SELECT 1 / 0; SELECT @@warning_count, COUNT(*) FROM t WHERE n IN ({numbers})")).await;
+    assert_eq!(said, vec!["Null\n1\t2\n"; 4]);
+    // One that has a limit begins again with it, and the next statement of the same connection has none of it left over.
+    let (said, _) = n.at_once(5, |_| format!("SET max_execution_time = 60000; SELECT COUNT(*) FROM t WHERE n IN ({numbers}); SET max_execution_time = 0; SELECT SLEEP(0.01)")).await;
+    assert_eq!(said, vec!["2\n0\n"; 5]);
+}
+
+/// A statement that fires triggers can't begin again: what its triggers do waits for room where it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_trigger_does_waits_for_room() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    let list = list(60_000);
+    for sql in [
+        "CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT)".to_string(),
+        format!("CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = NEW.n IN ({list})"),
+        format!("CREATE TRIGGER fires_u BEFORE UPDATE ON fires FOR EACH ROW SET NEW.s = (SELECT COUNT(*) FROM t WHERE n IN ({list}))"),
+    ] {
+        assert_eq!(run(&mut s, &sql).await, "");
+    }
+    for (sql, answer) in [("INSERT INTO fires (id, n) VALUES (1, 7); SELECT s FROM fires", "1\n"), ("UPDATE fires SET n = 8; SELECT s FROM fires", "2\n")] {
+        // Somebody has most of the memory, for a second and a half.
+        let (mut other, long) = (n.session(Some("test")).await, format!("SELECT COUNT(*) FROM t WHERE id = 1 AND SLEEP(1.5) = 0 AND n IN ({})", self::list(180_000)));
+        let holds = tokio::spawn(async move { run(&mut other, &long).await });
+        // (As long as it is being bound it would be the one to give everything back and begin again.)
+        while !run(&mut s, "SHOW PROCESSLIST").await.contains("User sleep") {
+            assert!(!holds.is_finished());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let began = Instant::now();
+        assert_eq!(run(&mut s, sql).await, answer, "{sql} after {:?}", began.elapsed());
+        println!("{:.1?}: {sql}", began.elapsed());
+        assert!(began.elapsed() > Duration::from_millis(500), "it had room at once: {:?}", began.elapsed());
+        assert_eq!(holds.await.unwrap(), "1\n");
+    }
+    assert!(n.room.0.held() < 1 << 20, "{}", n.room.0.held());
+}
+
+/// Such statements keep what they have while they wait. If all that hold the memory waited, none would get on before their
+/// time is over, and then maybe none at all: the one that would be the last is refused at once, and the others go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn those_who_keep_what_they_have_never_all_wait_for_each_other() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    // 38 MB for the statement and 28 MB more for its trigger: one fits, and two only without their triggers.
+    for sql in ["CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT)".to_string(), format!("CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = (NEW.n IN ({})) + SLEEP(0.2)", list(85_000))] {
+        assert_eq!(run(&mut s, &sql).await, "");
+    }
+    let own = list(80_000);
+    // (Two who both waited would take ten seconds. Six go one after the other.)
+    for (connections, most) in [(2, 9), (2, 9), (2, 9), (6, 40)] {
+        let (said, took) = n.at_once(connections, |i| format!("INSERT INTO fires SELECT id + {}, n, 0 FROM t WHERE n IN ({own})", i * 10)).await;
+        let answered = said.iter().filter(|s| s.is_empty()).count();
+        println!("{answered} of {connections} that fire triggers, after {took:.1?}");
+        assert!(said.iter().all(|s| s.is_empty() || s.starts_with("1041 ")), "{said:?}");
+        assert!(answered > 0 && took < Duration::from_secs(most), "{answered} of {connections} after {took:?}");
+        assert_eq!(run(&mut s, "SELECT COUNT(*), SUM(s) FROM fires; DELETE FROM fires").await, format!("{}\tDecimal({})\n", 2 * answered, 2 * answered));
+    }
+    // Many small statements whose trigger needs much: one after the other, or each would get a part and none enough.
+    assert_eq!(run(&mut s, &format!("DROP TRIGGER fires_i; CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = (NEW.n IN ({})) + SLEEP(0.01)", list(60_000))).await, "");
+    let (said, took) = n.at_once(12, |i| format!("INSERT INTO fires VALUES ({i}, 1, 0)")).await;
+    println!("{} of 12 small ones that fire a large trigger, after {took:.1?}", said.iter().filter(|s| s.is_empty()).count());
+    assert!(said.iter().all(String::is_empty), "{said:?} after {took:?}");
+    run(&mut s, "DELETE FROM fires").await;
+    // Who could help both of them goes, and it turns out that they lack more than that was.
+    assert_eq!(run(&mut s, &format!("DROP TRIGGER fires_i; CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = NEW.n IN ({})", list(95_000))).await, "");
+    let (own, helps) = (list(60_000), list(40_000));
+    for _ in 0..3 {
+        let (said, took) = n.at_once(3, |i| match i {
+            2 => format!("SELECT COUNT(*) FROM t WHERE id = 1 AND SLEEP(2) = 0 AND n IN ({helps})"),
+            i => format!("INSERT INTO fires SELECT id + {}, n, 0 FROM t WHERE n IN ({own}) AND SLEEP(0.4) = 0", i * 10),
+        }).await;
+        println!("two that fire triggers beside one that goes: {:?} after {took:.1?}", said.iter().map(|s| s.chars().take(4).collect::<String>()).collect::<Vec<_>>());
+        assert!(said[..2].iter().any(String::is_empty) && said[2] == "1\n" && took < Duration::from_secs(9), "{said:?} after {took:?}");
+        run(&mut s, "DELETE FROM fires").await;
+    }
+    // One that waits for what it binds beside one that waits for a value.
+    for sql in ["CREATE TABLE values_of (id INT PRIMARY KEY, n INT, s INT)", "CREATE TRIGGER values_i BEFORE INSERT ON values_of FOR EACH ROW SET NEW.s = LENGTH(REPEAT(CHAR(64 + NEW.n), 30000000))"] {
+        assert_eq!(run(&mut s, sql).await, "");
+    }
+    for _ in 0..3 {
+        let (said, took) = n.at_once(2, |i| format!("INSERT INTO {} SELECT id, n, 0 FROM t WHERE n IN ({}) AND SLEEP(0.2) = 0", ["fires", "values_of"][i], list(78_000))).await;
+        println!("one for its binding and one for a value: {:?} after {took:.1?}", said.iter().map(|s| s.chars().take(4).collect::<String>()).collect::<Vec<_>>());
+        assert!(said.iter().any(String::is_empty) && took < Duration::from_secs(9), "{said:?} after {took:?}");
+        run(&mut s, "DELETE FROM fires; DELETE FROM values_of").await;
+    }
+    assert!(n.room.0.held() < 1 << 20, "{}", n.room.0.held());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_never_fits_is_refused_at_once() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    let sql = format!("SELECT COUNT(*) FROM t WHERE n IN ({})", list(400_000));
+    let began = Instant::now();
+    let said = run(&mut s, &sql).await;
+    assert!(said.starts_with("1041") && said.contains("too large") && began.elapsed() < Duration::from_secs(5), "{said} after {:?}", began.elapsed());
+    // Beside others that fit: they aren't kept waiting for it, nor it for long.
+    let small = list(40_000);
+    let (said, took) = n.at_once(9, |i| if i == 4 { sql.clone() } else { format!("SELECT COUNT(*) FROM t WHERE n IN ({small})") }).await;
+    println!("one that never fits among eight that do: {took:.1?}");
+    for (i, said) in said.iter().enumerate() {
+        assert!(if i == 4 { said.starts_with("1041") } else { said == "2\n" }, "{i}: {said}");
+    }
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+/// One that needs nearly all of the memory comes while somebody has a little of it, and is refused when it has most: it asks
+/// for what it needs, and not for all there was then. The other one's session keeps some bytes when it is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_needs_nearly_all_isnt_left_waiting_for_nobody() {
+    let n = Node::start().await;
+    let (small, large) = (list(30_000), list(185_000));
+    let (mut a, mut b) = (n.session(Some("test")).await, n.session(Some("test")).await);
+    let holds = tokio::spawn(async move { run(&mut a, &format!("SELECT COUNT(*) FROM t WHERE n IN ({small}) AND SLEEP(1) = 0")).await });
+    while n.room.0.held() < 10 << 20 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let began = Instant::now();
+    let said = run(&mut b, &format!("SELECT COUNT(*) FROM t WHERE n IN ({large})")).await;
+    println!("one that needs nearly all, after another: {:.1?}", began.elapsed());
+    assert_eq!(said, "2\n", "after {:?}", began.elapsed());
+    assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
+    assert_eq!(holds.await.unwrap(), "2\n");
+}
+
+/// Twenty small statements whose trigger needs much more than they do, in a sixth of the memory: what is kept for one beside
+/// what it has taken is for the others when it waits, or all of it would be kept and nobody get on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn twenty_that_fire_a_large_trigger_are_all_answered() {
+    let n = Node::with(16 << 20).await;
+    let mut s = n.session(Some("test")).await;
+    for sql in ["CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT)".to_string(), format!("CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = (NEW.n IN ({})) + SLEEP(0.01)", list(10_000))] {
+        assert_eq!(run(&mut s, &sql).await, "");
+    }
+    let own = list(800);
+    let (said, took) = n.at_once(20, |i| format!("INSERT INTO fires SELECT id + {}, n, 0 FROM t WHERE n IN ({own}) AND id = 1", i * 10)).await;
+    println!("{} of 20 that fire a large trigger, after {took:.1?}", said.iter().filter(|s| s.is_empty()).count());
+    assert!(said.iter().all(String::is_empty), "{said:?} after {took:?}");
+}
+
+/// Others have so much of the node that a trigger doesn't fit, whose own database has next to nothing: it waits for them as
+/// for its own database's statements, and hears that the node is busy only when its time is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_trigger_does_waits_for_room_on_a_full_node_too() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    assert_eq!(run(&mut s, &format!("CREATE TABLE fires (id INT PRIMARY KEY, s INT); CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = NEW.id IN ({})", list(30_000))).await, "");
+    let mut others = n.room.0.nothing(&Who::new("others", "others"));
+    others.must_grow(505 << 20);
+    let began = Instant::now();
+    // (Its transaction has locks: its time is short.)
+    let said = run(&mut s, "BEGIN; UPDATE t SET n = 1 WHERE id = 1; INSERT INTO fires VALUES (1, 0)").await;
+    println!("on a full node: {said} after {:.1?}", began.elapsed());
+    assert!(said.contains("1041 ") && said.contains("this node is busy") && began.elapsed() > Duration::from_millis(500), "{said} after {:?}", began.elapsed());
+    assert_eq!(run(&mut s, "ROLLBACK").await, "");
+    let gone = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(others);
+    });
+    let (said, took) = n.at_once(4, |i| format!("INSERT INTO fires VALUES ({i}, 0)")).await;
+    println!("four, until others are gone: {took:.1?}");
+    assert_eq!(said, [""; 4], "after {took:?}");
+    assert!(took > Duration::from_millis(900), "there was room at once: {took:?}");
+    gone.await.unwrap();
+}
+
+/// Two databases of two owners, each with room enough by itself, and the node is what is full: they don't wait for each other
+/// until their time is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_databases_never_wait_for_each_other() {
+    let all = Budget::new(Share { node: 128 << 20, owner: 128 << 20, database: SHARE });
+    let (a, b) = (Node::on(&all, "a").await, Node::on(&all, "b").await);
+    for n in [&a, &b] {
+        let made = format!("CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT); CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = NEW.n IN ({})", list(110_000));
+        assert_eq!(run(&mut n.session(Some("test")).await, &made).await, "");
+    }
+    let sql = format!("INSERT INTO fires SELECT id, n, 0 FROM t WHERE n IN ({}) AND SLEEP(0.3) = 0", list(100_000));
+    for _ in 0..3 {
+        let began = Instant::now();
+        let ((x, _), (y, _)) = tokio::join!(a.at_once(1, |_| sql.clone()), b.at_once(1, |_| sql.clone()));
+        let (said, took) = ([&x[0], &y[0]], began.elapsed());
+        println!("two databases: {:?} after {took:.1?}", said.map(|s| s.chars().take(60).collect::<String>()));
+        assert!(said.iter().all(|s| s.is_empty() || s.starts_with("1041 ")) && said.iter().filter(|s| s.is_empty()).count() == 1, "{said:?} after {took:?}");
+        assert!(took < Duration::from_secs(8), "{took:?}");
+        for n in [&a, &b] {
+            run(&mut n.session(Some("test")).await, "DELETE FROM fires").await;
+        }
+    }
+}
+
+/// A statement that waits to be parsed, and once more to run, has one time for both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_waits_twice_waits_no_longer() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    let others = Who::new("others", "others");
+    // More than there may be beside them of a large one, and then room for its tree, but not for all of it.
+    let (mut much, mut rest) = (n.room.0.nothing(&others), n.room.0.nothing(&others));
+    rest.must_grow(200 << 20);
+    much.must_grow(56 << 20);
+    let gone = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        much.shrink_to(26 << 20);
+        much
+    });
+    // (With locks it has two seconds.)
+    assert_eq!(run(&mut s, "BEGIN; UPDATE t SET n = 1 WHERE id = 1").await, "");
+    let began = Instant::now();
+    let said = run(&mut s, &format!("SELECT COUNT(*) FROM t WHERE n IN ({})", list(150_000))).await;
+    println!("one that waits twice: {said} after {:.1?}", began.elapsed());
+    assert!(said.starts_with("1041 ") && said.contains("this node is busy"), "{said}");
+    assert!((1900..3200).contains(&began.elapsed().as_millis()), "after {:?}", began.elapsed());
+    drop((gone.await.unwrap(), rest));
+    assert_eq!(run(&mut s, "ROLLBACK").await, "");
+}
+
+/// Others give the node's memory back bit by bit: each time there is room for the place that a large statement waits for, and it
+/// turns out to need more than there is then. It isn't refused before its time is over, however often that happens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_finds_too_little_again_and_again_is_answered_all_the_same() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    // Half of the node is open to who holds as much as this one: 256 MB.
+    let mut others = n.room.0.nothing(&Who::new("others", "others"));
+    others.must_grow((256 - 10) << 20);
+    let gives = tokio::spawn(async move {
+        for free in [21, 74, 77, 80, 83, 256] {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            others.shrink_to((256 - free) << 20);
+        }
+    });
+    let began = Instant::now();
+    let said = run(&mut s, &format!("SELECT COUNT(*) FROM t WHERE n IN ({})", list(185_000))).await;
+    println!("one that finds too little six times: {said} after {:.1?}", began.elapsed());
+    assert_eq!(said, "2\n", "after {:?}", began.elapsed());
+    assert!(began.elapsed() > Duration::from_secs(3), "it had room before: {:?}", began.elapsed());
+    gives.await.unwrap();
+}
+
+/// Others keep most of the node. Of twelve who each hold a list and need five times as much for their trigger some have to go,
+/// at once and one after the other, and the rest is answered: or all would hold what they lack until their time is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_a_node_that_others_have_most_are_answered() {
+    let n = Node::start().await;
+    let made = format!("CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT); CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = NEW.n IN ({})", list(35_000));
+    assert_eq!(run(&mut n.session(Some("test")).await, &made).await, "");
+    let mut others = n.room.0.nothing(&Who::new("others", "others"));
+    // 34 MB are open to who holds much: the twelve have 28, and 13 more are needed for each trigger.
+    others.must_grow(222 << 20);
+    let own = list(5_000);
+    let (said, took) = n.at_once(12, |i| format!("INSERT INTO fires SELECT id + {}, n, 0 FROM t WHERE n IN ({own})", i * 10)).await;
+    let answered = said.iter().filter(|s| s.is_empty()).count();
+    println!("{answered} of 12 on a node that others have, after {took:.1?}");
+    assert!(said.iter().all(|s| s.is_empty() || s.starts_with("1041 ")), "{said:?}");
+    assert!(answered >= 5, "{answered} of 12 after {took:?}: {said:?}");
+}
+
+/// Somebody in the middle of their work keeps their row locks while they wait for memory: whoever wants such a row waits as much
+/// longer, and gets it when they are through, or have been refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_wants_a_row_of_one_that_waits_gets_it_afterwards() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    let made = format!("CREATE TABLE fires (id INT PRIMARY KEY, n INT, s INT); INSERT INTO fires VALUES (1, 1, 0); CREATE TRIGGER fires_u BEFORE UPDATE ON fires FOR EACH ROW SET NEW.s = NEW.n IN ({})", list(30_000));
+    assert_eq!(run(&mut s, &made).await, "");
+    // (By itself it may wait ten seconds; in a transaction that has locks before, not one.)
+    for (before, answer, goes) in [("", "", true), ("BEGIN; SELECT n FROM fires WHERE id = 1 FOR UPDATE", "1041", false)] {
+        let mut others = Some(n.room.0.nothing(&Who::new("others", "others")));
+        // (384 MB of the node are open to who holds little: 9 are left, for all but the trigger.)
+        others.as_mut().unwrap().must_grow(375 << 20);
+        let (mut a, mut b) = (n.session(Some("test")).await, n.session(Some("test")).await);
+        run(&mut a, before).await;
+        let waits = tokio::spawn(async move {
+            let said = run(&mut a, "UPDATE fires SET n = n + 1 WHERE id = 1").await;
+            run(&mut a, "ROLLBACK").await;
+            said
+        });
+        let mut began = Instant::now();
+        loop {
+            let said = run(&mut s, "SHOW PROCESSLIST").await;
+            if said.contains("Waiting for memory") {
+                break;
+            }
+            assert!(!waits.is_finished() && began.elapsed() < Duration::from_secs(5), "{said}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        began = Instant::now();
+        let wants = tokio::spawn(async move { run(&mut b, "SELECT n FROM fires WHERE id = 1 FOR UPDATE").await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!wants.is_finished(), "it has the row, whose lock another one keeps");
+        if goes {
+            others = None;
+        }
+        assert_eq!(wants.await.unwrap(), "2\n");
+        println!("who wanted the row had it after {:.1?}", began.elapsed());
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        assert!(waits.await.unwrap().starts_with(answer));
+        drop(others);
+    }
+}
+
+/// Somebody in the middle has its memory, and finds that a table its trigger reads is locked. That can take long: whoever stands
+/// in the queue meanwhile gets a place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_waits_for_a_lock_holds_up_nobody_in_the_queue() {
+    let n = Node::start().await;
+    let mut s = n.session(Some("test")).await;
+    let made = format!("CREATE TABLE locked (id INT PRIMARY KEY); CREATE TABLE fires (id INT PRIMARY KEY, s INT); CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW SET NEW.s = (NEW.id IN ({})) + (SELECT COUNT(*) FROM locked)", list(60_000));
+    assert_eq!(run(&mut s, &made).await, "");
+    // Somebody has most of the database's memory, for a second and a half.
+    let (mut holds, mut a, mut c) = (n.session(Some("test")).await, n.session(Some("test")).await, n.session(Some("test")).await);
+    let long = format!("SELECT COUNT(*) FROM t WHERE id = 1 AND SLEEP(1.5) = 0 AND n IN ({})", list(180_000));
+    let holds = tokio::spawn(async move { run(&mut holds, &long).await });
+    while n.room.0.held() < 85 << 20 {
+        assert!(!holds.is_finished());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let waits = tokio::spawn(async move { run(&mut a, "INSERT INTO fires VALUES (1, 0)").await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waits.is_finished());
+    assert_eq!(run(&mut s, "LOCK TABLES locked WRITE").await, "");
+    let began = Instant::now();
+    assert_eq!(run(&mut c, &format!("SELECT COUNT(*) FROM t WHERE n IN ({})", list(120_000))).await, "2\n");
+    println!("the one in the queue was answered after {:.1?}; the other one is through: {}", began.elapsed(), waits.is_finished());
+    assert!(began.elapsed() < Duration::from_secs(8), "{:?}", began.elapsed());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waits.is_finished(), "the table is locked");
+    assert_eq!(run(&mut s, "UNLOCK TABLES").await, "");
+    assert_eq!(waits.await.unwrap(), "");
+    assert_eq!(holds.await.unwrap(), "1\n");
+}

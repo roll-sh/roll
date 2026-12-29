@@ -9,6 +9,12 @@
 //! Only a number's type changes the value. Beside a text, a date, a year, bits or JSON it is what was sent, which those
 //! read as they read a literal; so is one that is assigned to a column as it is.
 //!
+//! What is sent beside a DATE and is none is NULL to a query: `d BETWEEN '' AND '2024-02-29'` finds nothing. But one value
+//! there that has a time too (or is the number 0) makes a DATETIME of what MySQL took for a DATE, and it prepares the statement
+//! anew, with every value as what it is. Then a text that is no date comes before all days, `d BETWEEN '' AND '2024-02-29 12:00'`
+//! finds what is up to then, and a 5 is a number ([`Binder::anew`]). (`d = ''` is an error then. Here it finds nothing. And
+//! '2024-02-30' as the lower end finds nothing there where an index is asked, and is before all days without one: here always.)
+//!
 //! **Not the same**: a statement that runs again with another type is prepared anew by MySQL, and stays so. After a double
 //! it calculates with doubles whatever is sent later. Here each run is by itself.
 
@@ -74,7 +80,8 @@ fn number(v: &Value, ty: &Type, want: &Type, env: &mut Env) -> Result<(Value, Ty
     };
     let as_exact = |d: Decimal| -> Value {
         let most = Decimal::max(65, 30);
-        let d = d.round(30).unwrap_or(if d.is_negative() { -most } else { most });
+        // (With the digits it has: what shows more of them pads it.)
+        let d = if d.scale() > 30 { d.round(30).unwrap_or(if d.is_negative() { -most } else { most }) } else { d };
         Value::Decimal(if d.abs() > most { if d.is_negative() { -most } else { most } } else { d })
     };
     let Some(text) = text else {
@@ -168,15 +175,6 @@ impl Binder<'_> {
             }
             self.note_sent(at, 1292, message);
         }
-        if self.stored && let Value::Decimal(d) = &made {
-            let digits = match v {
-                Value::Decimal(d) => d.scale(),
-                Value::Bytes(b) => Decimal::parse(b.trim_ascii()).map_or(0, |(d, _)| d.scale()),
-                _ => 0,
-            }.min(30);
-            let d = d.round(digits).unwrap_or(*d);
-            return Ok(typing::constant(Value::Decimal(d), Type::decimal(65, digits)));
-        }
         // Compared, a date is the number it is. (A double beside a column too: `literals` sees to that.)
         if !matches!(sits, Sits::Free | Sits::Among) && want.kind != Kind::Double && !matches!(made, Value::Real(_)) && let Some((made, ty)) = self.types.exactly(&made, &made_ty, want, false) {
             return Ok(typing::constant(made, ty));
@@ -197,6 +195,10 @@ impl Binder<'_> {
         let text = cast::to_text(v, &sent.ty, &env);
         let digits = text.trim_ascii();
         let digits = digits.strip_prefix(b"-").or(digits.strip_prefix(b"+")).unwrap_or(digits);
+        // (To a query a fraction is one, and lies between two years.)
+        if want.kind == Kind::Year && !self.types.env.writing && sent.ty.is_string() && let (r, true) = cast::parse_real(&text) && r.fract() != 0.0 {
+            return Ok(typing::constant(Value::Real(r), Type::new(Kind::Double)));
+        }
         if sent.ty.is_string() && (digits.is_empty() || !digits.iter().all(u8::is_ascii_digit)) {
             let message = format!("Truncated incorrect INTEGER value: '{}'", String::from_utf8_lossy(&text));
             if self.types.env.writing && self.types.env.mode.strict {
@@ -219,7 +221,9 @@ impl Binder<'_> {
     fn day(&mut self, at: ast::Span, sent: Expr, want: &Type, sits: Sits) -> Bound<Expr> {
         let ExprKind::Const(v) = &sent.kind else { return Ok(sent) };
         let number = matches!(v, Value::Int(_) | Value::UInt(_) | Value::Real(_) | Value::Decimal(_));
+        let is_date = want.kind == Kind::Date;
         if !number && !sent.ty.is_string() || v.is_null() {
+            self.timed |= is_date && matches!(sent.ty.kind, Kind::DateTime | Kind::Timestamp);
             return Ok(sent);
         }
         let mut env = self.types.env.clone();
@@ -227,13 +231,18 @@ impl Binder<'_> {
         env.warnings.clear();
         // (The zero date is one, and as a number it's before all days.)
         if number && cast::to_f64(v, &sent.ty, &mut env)? == 0.0 {
+            self.timed |= is_date;
             return Ok(sent);
         }
         let text = cast::to_text(v, &sent.ty, &env);
         let zero = text.trim_ascii().starts_with(b"0000");
         if let Ok(d) = cast::to_datetime_checked(v, &sent.ty, Kind::DateTime, true, &mut env) {
+            self.timed |= is_date && match number {
+                true => cast::to_f64(v, &sent.ty, &mut env)? > 99_999_999.0,
+                false => text.trim_ascii().iter().any(|c| matches!(c, b' ' | b'T')),
+            };
             // A number that says one is one, also in a list with others.
-            let is_day = want.kind == Kind::Date && (d.hour, d.minute, d.second, d.micros) == (0, 0, 0, 0);
+            let is_day = is_date && (d.hour, d.minute, d.second, d.micros) == (0, 0, 0, 0);
             return Ok(match number && !zero && d.month > 0 {
                 true => typing::constant(Value::DateTime(d), if is_day { Type::new(Kind::Date) } else { Type::temporal(Kind::DateTime, 0) }),
                 false => sent,
@@ -262,11 +271,16 @@ impl Binder<'_> {
             }
         }
         let message = format!("Incorrect datetime value: '{}'", String::from_utf8_lossy(&text));
+        self.unfit |= is_date;
         if self.types.env.writing && self.types.env.mode.strict {
-            return Ok(refused(message, Type::temporal(Kind::DateTime, 0)));
+            return Ok(if self.anew && is_date && number { sent } else { refused(message, Type::temporal(Kind::DateTime, 0)) });
         }
         self.note_sent(at, 1292, message);
-        Ok(typing::constant(Value::Null, Type::temporal(Kind::DateTime, 0)))
+        Ok(match self.anew && is_date {
+            true if number => sent,
+            true => typing::constant(Value::DateTime(mysql_types::DateTime::ZERO), Type::new(Kind::Date)),
+            false => typing::constant(Value::Null, Type::temporal(Kind::DateTime, 0)),
+        })
     }
 
     /// A parameter that is compared with a time: of a date its own. What is none is NULL, of a text that begins with one
@@ -323,6 +337,14 @@ impl Binder<'_> {
         }
     }
 
+    /// [`Binder::expr_as`], but what is calculated is calculated with the parameters as they were sent.
+    pub(super) fn expr_as_sent(&mut self, e: &ast::Expr, want: &Type) -> Bound<Expr> {
+        self.as_sent = true;
+        let bound = self.expr_as(e, want);
+        self.as_sent = false;
+        bound
+    }
+
     /// A condition.
     pub(super) fn truth(&mut self, e: &ast::Expr) -> Bound<Expr> {
         let e = self.expr_as(e, &whole(false))?;
@@ -333,7 +355,11 @@ impl Binder<'_> {
     pub(super) fn open_operands(&mut self, list: &[&ast::Expr], wanted: Option<Type>, default: Type, by: By) -> Bound<Vec<Expr>> {
         let sits = std::mem::take(&mut self.sits);
         if let Some(ty) = wanted {
-            return list.iter().map(|e| self.settle(e, ty.clone(), sits)).collect();
+            let calculates = self.as_sent || ty.is_string() && default.is_numeric();
+            return list.iter().map(|e| {
+                let ty = if calculates { self.sent_as(e) } else { None }.unwrap_or_else(|| ty.clone());
+                self.settle(e, ty, sits)
+            }).collect();
         }
         let mut out = Vec::with_capacity(list.len());
         for e in list {
@@ -361,6 +387,20 @@ impl Binder<'_> {
         }).collect()
     }
 
+    /// What a parameter is that is calculated with where a text is wanted: what it was sent as, and a text a double.
+    fn sent_as(&self, e: &ast::Expr) -> Option<Type> {
+        let ast::ExprKind::Param(n) = e.kind else { return None };
+        let (v, ty) = self.params.get(n as usize)?;
+        match v {
+            Value::Int(_) => Some(whole(false)),
+            Value::UInt(_) => Some(whole(true)),
+            Value::Decimal(_) => Some(exact()),
+            Value::Real(_) => Some(double()),
+            Value::Bytes(_) if ty.is_string() && !ty.literal_bits => Some(double()),
+            _ => None,
+        }
+    }
+
     /// The same where the operation has a type of its own: nothing outside can say what they are.
     pub(super) fn operands(&mut self, list: &[&ast::Expr], default: Type, by: By) -> Bound<Vec<Expr>> {
         match self.open_operands(list, None, default, by) {
@@ -379,7 +419,14 @@ impl Binder<'_> {
     /// A function's arguments, each open one as that function takes it.
     pub(super) fn arguments(&mut self, name: &str, list: &[ast::Expr], wanted: Option<Type>) -> Bound<Vec<Expr>> {
         if !self.has_params {
-            return self.exprs(list);
+            return match list {
+                [c, rest @ ..] if name == "if" => {
+                    let mut all = vec![self.keeping(false, |s| s.expr(c))?];
+                    all.append(&mut self.exprs(rest)?);
+                    Ok(all)
+                }
+                _ => self.exprs(list),
+            };
         }
         let all: Vec<&ast::Expr> = list.iter().collect();
         let text = self.text_type();
@@ -391,10 +438,10 @@ impl Binder<'_> {
             ("greatest" | "least" | "nullif", _) => self.open_operands(&all, wanted, text, By::Together),
             ("if", [c, a, b]) => {
                 let mut two = self.looking_later(|s| { s.sits = s.judged(Sits::Among); s.open_operands(&[a, b], wanted, text, By::Together) })?;
-                two.insert(0, self.truth(c)?);
+                two.insert(0, self.keeping(false, |s| s.truth(c))?);
                 Ok(two)
             }
-            ("mod", _) => self.open_operands(&all, wanted, double(), By::First),
+            ("mod" | "abs" | "ceil" | "ceiling" | "floor", _) => self.open_operands(&all, wanted, double(), By::First),
             ("field", _) => self.operands(&all, text, By::First),
             _ => {
                 if wanted.is_some() {
@@ -408,6 +455,15 @@ impl Binder<'_> {
     /// Where a sent value stands in an expression, for a strict change. A query takes what it can of one.
     pub(super) fn judged(&self, sits: Sits) -> Sits {
         if self.types.env.writing && self.types.env.mode.strict { sits } else { Sits::Free }
+    }
+
+    /// Binds what goes into a text column or a quotient, with the digits it has ([`typing::Typing::kept`]), or what goes nowhere itself, the
+    /// condition of a choice.
+    pub(super) fn keeping<T>(&mut self, kept: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let around = std::mem::replace(&mut self.types.kept, kept);
+        let out = f(self);
+        self.types.kept = around;
+        out
     }
 
     /// For arguments that aren't all evaluated.
@@ -438,10 +494,27 @@ impl Binder<'_> {
             CastType::DateTime(_) => Type::temporal(Kind::DateTime, 6),
             CastType::Time(_) => Type::temporal(Kind::Time, 6),
             CastType::Json => Type::new(Kind::Json),
-            CastType::Year => Type::new(Kind::Year),
+            // (A whole number: 5 is 2005, and a text that is none ends a change.)
+            CastType::Year => {
+                let its = self.expr_as(e, &whole(false))?;
+                return self.whole_year(e, its);
+            }
             _ => self.text_type(),
         };
         self.expr_as(e, &ty)
+    }
+
+    /// '5.5' that is sent isn't one either: a query has the 5 of it.
+    fn whole_year(&mut self, e: &ast::Expr, its: Expr) -> Bound<Expr> {
+        let (ast::ExprKind::Param(n), ExprKind::Const(Value::Decimal(d))) = (&e.kind, &its.kind) else { return Ok(its) };
+        let Some((Value::Bytes(sent), _)) = self.params.get(*n as usize).filter(|_| d.scale() > 0) else { return Ok(its) };
+        let message = format!("Truncated incorrect INTEGER value: '{}'", String::from_utf8_lossy(sent));
+        if self.types.env.writing && self.types.env.mode.strict {
+            return Err(Error::new(1292, message).into());
+        }
+        let whole_of = d.truncate(0).ok().and_then(|d| d.to_i128()).and_then(|n| i64::try_from(n).ok()).unwrap_or(0);
+        self.note_sent(e.span, 1292, message);
+        Ok(typing::constant(Value::Int(whole_of), whole(false)))
     }
 
     pub(super) fn aggregated(&mut self, f: AggregateFunc, list: &[ast::Expr]) -> Bound<Vec<Expr>> {
@@ -451,7 +524,7 @@ impl Binder<'_> {
             StddevPop | StddevSamp | VarPop | VarSamp => exact(),
             _ => self.text_type(),
         };
-        list.iter().map(|e| self.expr_as(e, &ty)).collect()
+        self.keeping(matches!(f, Sum | Avg | Min | Max), |s| list.iter().map(|e| s.expr_as(e, &ty)).collect())
     }
 
     /// The value of a column: a parameter as it was sent, which that column takes as it takes any other.
@@ -463,20 +536,18 @@ impl Binder<'_> {
             self.says(n, &ty);
             return Ok(e);
         }
-        self.stored = to.is_string() && is_sum(e);
-        let bound = self.expr_as(e, to);
-        self.stored = false;
-        bound
+        let mut bound = self.keeping(true, |s| s.expr_as(e, to))?;
+        typing::with_its_digits(&mut bound);
+        Ok(bound)
     }
 }
 
-/// Sums and products of what stands there, and of nothing that is a text on the way.
-fn is_sum(e: &ast::Expr) -> bool {
+/// Sums, products and choices: what hands on the digits of what it is made of.
+pub(super) fn hands_on(e: &ast::Expr) -> bool {
     use ast::{BinaryOp::*, ExprKind as A, UnaryOp};
     match &e.kind {
-        A::Param(_) | A::Literal(_) | A::Column(_) => true,
-        A::Unary { op: UnaryOp::Neg, expr } => crate::walk::deeper(|| is_sum(expr)),
-        A::Binary { op: Add | Sub | Mul, left, right } => crate::walk::deeper(|| is_sum(left) && is_sum(right)),
+        A::Param(_) | A::Literal(_) | A::Column(_) | A::Case { .. } | A::Aggregate(_) | A::Unary { op: UnaryOp::Neg, .. } | A::Binary { op: Add | Sub | Mul | Div | Mod, .. } => true,
+        A::Func { name, .. } => name.schema.is_none() && typing::hands_on_from(&name.name.name.to_ascii_lowercase()).is_some(),
         _ => false,
     }
 }
@@ -485,7 +556,7 @@ fn is_sum(e: &ast::Expr) -> bool {
 fn takes(name: &str, n: usize) -> Option<Type> {
     let date = || Type::temporal(Kind::DateTime, 6);
     Some(match (name, n) {
-        ("abs" | "ceil" | "ceiling" | "floor" | "sign" | "sqrt" | "pow" | "power" | "exp" | "ln" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "cot" | "asin" | "acos"
+        ("sign" | "sqrt" | "pow" | "power" | "exp" | "ln" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "cot" | "asin" | "acos"
             | "atan" | "atan2" | "degrees" | "radians" | "rand" | "sleep", _) => double(),
         ("round" | "truncate" | "format" | "from_unixtime" | "sec_to_time", 0) | ("maketime", 2) => exact(),
         ("round" | "truncate" | "format" | "left" | "right" | "repeat" | "lpad" | "rpad" | "sha2" | "week" | "yearweek" | "get_lock", 1)

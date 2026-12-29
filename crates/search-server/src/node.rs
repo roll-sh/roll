@@ -1355,6 +1355,13 @@ async fn keep_lease(leases: &dyn Leases, cluster: &str, node: &str, epoch: u64, 
     }
 }
 
+/// Whether there is such a cluster, and whose, can't be told just now: never that the credentials are wrong.
+fn unread(cluster: &str, e: &anyhow::Error) -> Rejected {
+    tracing::debug!(cluster, error = %format!("{e:#}"), "looking up a cluster");
+    let error = EsError::new(503, "cluster_block_exception", format!("cluster [{cluster}] can't be looked up just now: try again"));
+    Rejected { error, dialect: Dialect::Elasticsearch }
+}
+
 /// The user a verified claim authenticates: its credential's user, else the cluster's owner.
 fn authenticated_user(c: &auth::Claim) -> Arc<str> {
     Arc::from(c.user.as_deref().unwrap_or("elastic"))
@@ -1744,8 +1751,8 @@ impl Node {
         // the slot loading and wait in `pending_specs`.
         let spec = match (&r, self.cfg.default_cluster.is_none()) {
             (Ok(_), true) => match self.catalog.lookup(&name).await {
-                Some(fresh) => ClusterSpec { dialect: spec.dialect, destructive_requires_name: spec.destructive_requires_name, ..fresh },
-                None => spec,
+                Ok(Some(fresh)) => ClusterSpec { dialect: spec.dialect, destructive_requires_name: spec.destructive_requires_name, ..fresh },
+                Ok(None) | Err(_) => spec,
             },
             _ => spec,
         };
@@ -2830,8 +2837,9 @@ impl Node {
         let spec = match self.get_loaded(&name) {
             Some(l) => l.spec(),
             None => match Box::pin(self.catalog.lookup(&name)).await {
-                Some(s) => Arc::new(s),
-                None => return Ok(None),
+                Ok(Some(s)) => Arc::new(s),
+                // (Can't be told: the request is, as any other.)
+                Ok(None) | Err(_) => return Ok(None),
             },
         };
         if !spec.ip_allowlist.admits(origin) {
@@ -2975,9 +2983,10 @@ impl Node {
             }
         }
         let spec = match self.catalog.lookup(name).await {
-            Some(spec) => spec,
-            None if self.cfg.default_cluster.is_some() => ClusterSpec::new(name.to_string()),
-            None => return Err(failed().into()),
+            Ok(Some(spec)) => spec,
+            Ok(None) if self.cfg.default_cluster.is_some() => ClusterSpec::new(name.to_string()),
+            Ok(None) => return Err(failed().into()),
+            Err(e) => return Err(unread(name, &e).into()),
         };
         if !spec.ip_allowlist.admits(origin) {
             return Err(Refused::Filtered);

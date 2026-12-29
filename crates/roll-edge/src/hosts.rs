@@ -59,7 +59,8 @@ pub enum Host {
     Preview(String),
     /// `<bucket>.roll.site`: a public bucket or site (served by the CDN Worker).
     Site(String),
-    /// `<slug>.up.roll.site`: a roll apps service's environment (docs/apps/README.md).
+    /// `<slug>.up.roll.site`: a roll apps service's environment (docs/apps/README.md). DNS only:
+    /// Cloudflare's certificate for the zone covers one label, and the edge has the wildcard's.
     App(String),
     Unknown,
 }
@@ -71,7 +72,7 @@ impl Host {
     /// Whether Cloudflare proxies this hostname (so `CF-Connecting-IP` from a Cloudflare address
     /// is the client).
     pub fn proxied(&self) -> bool {
-        matches!(self, Host::Dashboard | Host::Api | Host::Preview(_) | Host::Site(_) | Host::App(_))
+        matches!(self, Host::Dashboard | Host::Api | Host::Preview(_) | Host::Site(_))
     }
 
     /// The tenant a tenant hostname names.
@@ -284,6 +285,8 @@ mod tests {
         for (host, want) in cases {
             assert_eq!(h.classify(host), want, "{host}");
         }
+        // An app's address is DNS only: no client certificate of Cloudflare's is asked of a visitor.
+        assert!(!h.classify("web-acme.up.roll.site").proxied() && h.classify("chg-abc.roll.site").proxied());
         // Nothing names a product that is off.
         let off = h.cert_sets(false);
         assert_eq!(off, h.cert_sets(true)[..off.len()]);

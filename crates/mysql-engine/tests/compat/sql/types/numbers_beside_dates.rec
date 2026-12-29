@@ -1,0 +1,302 @@
+>>> 949f2513 s1 CREATE TABLE a (id INT PRIMARY KEY, i INT, b BIGINT, n DECIMAL(12,2), f DOUBLE, y YEAR, d DATE, t DA
+  ok 0
+>>> fdd1bc7d s1 INSERT INTO a VALUES (1,-1,-1,-1,-1,2001,'2024-01-01','2024-01-01 10:00:00','10:00:00',0),(2,2024010
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 4e936b27 s1 CREATE TABLE k LIKE a
+  ok 0
+>>> e67b7114 s1 ALTER TABLE k ADD KEY (d), ADD KEY (t), ADD KEY (h)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 36592fc1 s1 INSERT INTO k SELECT * FROM a
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b3dd1ba4 s1 CREATE TABLE ki LIKE a
+  ok 0
+>>> 00dc99ce s1 ALTER TABLE ki ADD KEY (i)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> ac9ff636 s1 INSERT INTO ki SELECT * FROM a
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ef2c3bc6 s1 SET @d = '2024-01-01', @n = '2001', @w = 'x', @x = '2x'
+  ok 0
+>>> 4a1602fe s1 UPDATE a SET z = z WHERE i = d
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 16c65e1e s1 UPDATE a SET z = z WHERE d = i
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b73110b4 s1 UPDATE k SET z = z WHERE i = d
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> eb9f8b88 s1 UPDATE a JOIN a o ON a.i = o.d SET a.z = a.z
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a50a0f23 s1 UPDATE a JOIN a o ON a.i < o.d SET a.z = a.z
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 3565b10d s1 UPDATE a JOIN a o ON a.id = 1 AND a.i = o.d SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b38f440a s1 UPDATE a JOIN k o ON a.i = o.d SET a.z = a.z
+  error 1292 22007 Incorrect date value: '-1' for column 'd' at row 1
+>>> 7b599895 s1 UPDATE a LEFT JOIN a o ON a.i = o.d SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 9881cece s1 UPDATE a SET z = z WHERE i = t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 77f7bf0e s1 UPDATE a SET z = z WHERE t = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 063aad44 s1 UPDATE k SET z = z WHERE i = t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> dcb9a378 s1 UPDATE a JOIN a o ON a.i = o.t SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8a674f33 s1 UPDATE a JOIN a o ON a.i < o.t SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 513bd09d s1 UPDATE a JOIN a o ON a.id = 1 AND a.i = o.t SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0d53a45a s1 UPDATE a JOIN k o ON a.i = o.t SET a.z = a.z
+  error 1292 22007 Incorrect datetime value: '-1' for column 't' at row 1
+>>> 85341205 s1 UPDATE a LEFT JOIN a o ON a.i = o.t SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 8e7b9a92 s1 UPDATE a SET z = z WHERE i = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3ec238e2 s1 UPDATE a SET z = z WHERE h = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 04fedeb0 s1 UPDATE k SET z = z WHERE i = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 48479d54 s1 UPDATE a JOIN a o ON a.i = o.h SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e6073eb7 s1 UPDATE a JOIN a o ON a.i < o.h SET a.z = a.z
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 1f1e6571 s1 UPDATE a JOIN a o ON a.id = 1 AND a.i = o.h SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 244174f6 s1 UPDATE a JOIN k o ON a.i = o.h SET a.z = a.z
+  error 1292 22007 Incorrect time value: '20240101' for column 'h' at row 1
+>>> 06190a09 s1 UPDATE a LEFT JOIN a o ON a.i = o.h SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> fe0cf35b s1 UPDATE a SET z = z WHERE b = d
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 400b43db s1 UPDATE a SET z = z WHERE d = b
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0e98e23d s1 UPDATE k SET z = z WHERE b = d
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fb69c23d s1 UPDATE a JOIN a o ON a.b = o.d SET a.z = a.z
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 7d929a2a s1 UPDATE a JOIN a o ON a.b < o.d SET a.z = a.z
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> af5902d8 s1 UPDATE a JOIN a o ON a.id = 1 AND a.b = o.d SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ddecc943 s1 UPDATE a JOIN k o ON a.b = o.d SET a.z = a.z
+  error 1292 22007 Incorrect date value: '-1' for column 'd' at row 1
+>>> 6952e8b0 s1 UPDATE a LEFT JOIN a o ON a.b = o.d SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> cc77f5ab s1 UPDATE a SET z = z WHERE b = t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a279d94b s1 UPDATE a SET z = z WHERE t = b
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5da27ecd s1 UPDATE k SET z = z WHERE b = t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 93cf95ad s1 UPDATE a JOIN a o ON a.b = o.t SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 073322fa s1 UPDATE a JOIN a o ON a.b < o.t SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 8abd3968 s1 UPDATE a JOIN a o ON a.id = 1 AND a.b = o.t SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2505e4d3 s1 UPDATE a JOIN k o ON a.b = o.t SET a.z = a.z
+  error 1292 22007 Incorrect datetime value: '-1' for column 't' at row 1
+>>> 4f7b7b40 s1 UPDATE a LEFT JOIN a o ON a.b = o.t SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 917c277f s1 UPDATE a SET z = z WHERE b = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 371184af s1 UPDATE a SET z = z WHERE h = b
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2a33e1c9 s1 UPDATE k SET z = z WHERE b = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8d810de1 s1 UPDATE a JOIN a o ON a.b = o.h SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e1d1e296 s1 UPDATE a JOIN a o ON a.b < o.h SET a.z = a.z
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d0ad24e4 s1 UPDATE a JOIN a o ON a.id = 1 AND a.b = o.h SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ead538d7 s1 UPDATE a JOIN k o ON a.b = o.h SET a.z = a.z
+  error 1292 22007 Incorrect time value: '20240101' for column 'h' at row 1
+>>> 3e8c52ac s1 UPDATE a LEFT JOIN a o ON a.b = o.h SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 5795592f s1 UPDATE a SET z = z WHERE n = d
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d37a77ff s1 UPDATE a SET z = z WHERE d = n
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 28540e79 s1 UPDATE k SET z = z WHERE n = d
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> be9807a9 s1 UPDATE a JOIN a o ON a.n = o.d SET a.z = a.z
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 78822f46 s1 UPDATE a JOIN a o ON a.n < o.d SET a.z = a.z
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> e6ea89a4 s1 UPDATE a JOIN a o ON a.id = 1 AND a.n = o.d SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 65bd43df s1 UPDATE a JOIN k o ON a.n = o.d SET a.z = a.z
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ac397ccc s1 UPDATE a LEFT JOIN a o ON a.n = o.d SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 09298d5f s1 UPDATE a SET z = z WHERE n = t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 34abd8ef s1 UPDATE a SET z = z WHERE t = n
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 59e90c29 s1 UPDATE k SET z = z WHERE n = t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cc743899 s1 UPDATE a JOIN a o ON a.n = o.t SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 216575f6 s1 UPDATE a JOIN a o ON a.n < o.t SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> f4ef2874 s1 UPDATE a JOIN a o ON a.id = 1 AND a.n = o.t SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6f48c12f s1 UPDATE a JOIN k o ON a.n = o.t SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9671589c s1 UPDATE a LEFT JOIN a o ON a.n = o.t SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> c563598b s1 UPDATE a SET z = z WHERE n = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a4df850b s1 UPDATE a SET z = z WHERE h = n
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0c1b3e2d s1 UPDATE k SET z = z WHERE n = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6432a335 s1 UPDATE a JOIN a o ON a.n = o.h SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0a77a55a s1 UPDATE a JOIN a o ON a.n < o.h SET a.z = a.z
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> d4eb3098 s1 UPDATE a JOIN a o ON a.id = 1 AND a.n = o.h SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 80af143b s1 UPDATE a JOIN k o ON a.n = o.h SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5ab1c750 s1 UPDATE a LEFT JOIN a o ON a.n = o.h SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> ee89be87 s1 UPDATE a SET z = z WHERE f = d
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 7ba675c7 s1 UPDATE a SET z = z WHERE d = f
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1d241b11 s1 UPDATE k SET z = z WHERE f = d
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1771ab01 s1 UPDATE a JOIN a o ON a.f = o.d SET a.z = a.z
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3b0dedfe s1 UPDATE a JOIN a o ON a.f < o.d SET a.z = a.z
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c3c8016c s1 UPDATE a JOIN a o ON a.id = 1 AND a.f = o.d SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a33bf217 s1 UPDATE a JOIN k o ON a.f = o.d SET a.z = a.z
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> afc13384 s1 UPDATE a LEFT JOIN a o ON a.f = o.d SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> bcf4c0d7 s1 UPDATE a SET z = z WHERE f = t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5e1441b7 s1 UPDATE a SET z = z WHERE t = f
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6b8fe6e1 s1 UPDATE k SET z = z WHERE f = t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1a7a7731 s1 UPDATE a JOIN a o ON a.f = o.t SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> eb62e44e s1 UPDATE a JOIN a o ON a.f < o.t SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> c7b87d3c s1 UPDATE a JOIN a o ON a.id = 1 AND a.f = o.t SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> dcf2c727 s1 UPDATE a JOIN k o ON a.f = o.t SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a49c14d4 s1 UPDATE a LEFT JOIN a o ON a.f = o.t SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 0ac28ed3 s1 UPDATE a SET z = z WHERE f = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7c14ed03 s1 UPDATE a SET z = z WHERE h = f
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> af561ab5 s1 UPDATE k SET z = z WHERE f = h
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8ab39e5d s1 UPDATE a JOIN a o ON a.f = o.h SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 592417e2 s1 UPDATE a JOIN a o ON a.f < o.h SET a.z = a.z
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 03b4b670 s1 UPDATE a JOIN a o ON a.id = 1 AND a.f = o.h SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a1569183 s1 UPDATE a JOIN k o ON a.f = o.h SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 390e1af8 s1 UPDATE a LEFT JOIN a o ON a.f = o.h SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> ac84986e s1 UPDATE a SET z = z WHERE y = d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e531606e s1 UPDATE a SET z = z WHERE d = y
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 56849b64 s1 UPDATE k SET z = z WHERE y = d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 37e5e7b8 s1 UPDATE a JOIN a o ON a.y = o.d SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c0894bd3 s1 UPDATE a JOIN a o ON a.y < o.d SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 129781dd s1 UPDATE a JOIN a o ON a.id = 1 AND a.y = o.d SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c5b1cd3a s1 UPDATE a JOIN k o ON a.y = o.d SET a.z = a.z
+  error 1292 22007 Incorrect date value: '2001' for column 'd' at row 1
+>>> abbda1a5 s1 UPDATE a LEFT JOIN a o ON a.y = o.d SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> de19961e s1 UPDATE a SET z = z WHERE y = t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 298bf33e s1 UPDATE a SET z = z WHERE t = y
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 08b83354 s1 UPDATE k SET z = z WHERE y = t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ce248ac8 s1 UPDATE a JOIN a o ON a.y = o.t SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 79703043 s1 UPDATE a JOIN a o ON a.y < o.t SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 3aa2564d s1 UPDATE a JOIN a o ON a.id = 1 AND a.y = o.t SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f04fa16a s1 UPDATE a JOIN k o ON a.y = o.t SET a.z = a.z
+  error 1292 22007 Incorrect datetime value: '2001' for column 't' at row 1
+>>> 21a3db35 s1 UPDATE a LEFT JOIN a o ON a.y = o.t SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> f0ea3002 s1 UPDATE a SET z = z WHERE y = h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 70573692 s1 UPDATE a SET z = z WHERE h = y
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 245332e0 s1 UPDATE k SET z = z WHERE y = h
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1177a544 s1 UPDATE a JOIN a o ON a.y = o.h SET a.z = a.z
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6cd39ce7 s1 UPDATE a JOIN a o ON a.y < o.h SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 9f558e81 s1 UPDATE a JOIN a o ON a.id = 1 AND a.y = o.h SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4effa8a6 s1 UPDATE a JOIN k o ON a.y = o.h SET a.z = a.z
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 89e57099 s1 UPDATE a LEFT JOIN a o ON a.y = o.h SET a.z = a.z
+  ok 0 Rows matched: 3  Changed: 0  Warnings: 0
+>>> 0ce5a1da s1 UPDATE ki a JOIN a o ON a.i = o.d SET a.z = a.z
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 31682058 s1 UPDATE ki a JOIN k o ON a.i = o.d SET a.z = a.z
+  error 1292 22007 Incorrect date value: '-1' for column 'd' at row 1
+>>> c9581cba s1 UPDATE a SET z = z WHERE y = @d
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 88254d1b s1 UPDATE a SET z = z WHERE y < @d
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> f7dda0b6 s1 UPDATE a SET z = z WHERE y IN (@d, 1)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2024-01-01'
+>>> 4515d734 s1 UPDATE a SET z = z WHERE y BETWEEN 2000 AND @d
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> c192f389 s1 UPDATE a SET z = z WHERE id = 99 AND y = @d
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 74554e2c s1 UPDATE a SET z = z WHERE y = @n
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3d28b2c9 s1 UPDATE a SET z = z WHERE y < @n
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4a5f235c s1 UPDATE a SET z = z WHERE y IN (@n, 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> abad7112 s1 UPDATE a SET z = z WHERE y BETWEEN 2000 AND @n
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0c8f8ddb s1 UPDATE a SET z = z WHERE id = 99 AND y = @n
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7c06025f s1 UPDATE a SET z = z WHERE y = @w
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> b5773516 s1 UPDATE a SET z = z WHERE y < @w
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 869ce2bb s1 UPDATE a SET z = z WHERE y IN (@w, 1)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 50d38da5 s1 UPDATE a SET z = z WHERE y BETWEEN 2000 AND @w
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d349dbf8 s1 UPDATE a SET z = z WHERE id = 99 AND y = @w
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c81c4e26 s1 UPDATE a SET z = z WHERE y = @x
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> e9ff838f s1 UPDATE a SET z = z WHERE y < @x
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> c91763ba s1 UPDATE a SET z = z WHERE y IN (@x, 1)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> e0b00d40 s1 UPDATE a SET z = z WHERE y BETWEEN 2000 AND @x
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f501908d s1 UPDATE a SET z = z WHERE id = 99 AND y = @x
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0

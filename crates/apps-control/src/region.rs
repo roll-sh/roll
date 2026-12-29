@@ -16,11 +16,14 @@ pub struct Regions {
     pub here: String,
     /// Development only: any well-formed id is taken, as a label (nothing moves).
     pub any: bool,
+    /// Whether a service can have a volume here (not yet on the fleet, whose tasks have no disk
+    /// that outlives them).
+    pub disks: bool,
 }
 
 impl Default for Regions {
     fn default() -> Self {
-        Regions { here: LOCAL.into(), any: false }
+        Regions { here: LOCAL.into(), any: false, disks: true }
     }
 }
 
@@ -35,6 +38,8 @@ pub struct Region {
     pub name: String,
     pub default: bool,
     pub available: bool,
+    /// A service may have a volume there.
+    pub disks: bool,
 }
 
 /// Where a linked database is, as its product reports it.
@@ -53,13 +58,14 @@ pub fn well_formed(id: &str) -> bool {
 impl Regions {
     pub fn list(&self) -> Vec<Region> {
         let name = if self.here == LOCAL { "This server".to_string() } else { self.here.clone() };
-        vec![Region { id: self.here.clone(), name, default: true, available: true }]
+        vec![Region { id: self.here.clone(), name, default: true, available: true, disks: self.disks }]
     }
 
     /// Whether `run` may run here: its region, when it names one, is available.
     pub fn check(&self, run: &Run) -> Result<()> {
         match run.region.as_deref() {
             Some(r) if r != self.here && !self.any => Err(Error::Refused(Code::RegionUnavailable, format!("region {r} isn't available: only {} runs services here (GET /v1/apps/regions)", self.here))),
+            _ if run.volume.is_some() && !self.disks => Err(Error::BadRequest("roll doesn't have disks for apps here yet, and this app needs one. Keep its data in a roll database or bucket instead".into())),
             _ => Ok(()),
         }
     }
@@ -85,11 +91,13 @@ mod tests {
 
     #[test]
     fn only_the_deployments_region_runs_unless_any_is_allowed() {
-        let here = Regions { here: "eu-central-1".into(), any: false };
+        let here = Regions { here: "eu-central-1".into(), any: false, disks: true };
         let run = |r: Option<&str>| Run { region: r.map(str::to_string), ..Run::default() };
         assert!(here.check(&run(None)).is_ok() && here.check(&run(Some("eu-central-1"))).is_ok());
         assert!(matches!(here.check(&run(Some("us-east-1"))), Err(Error::Refused(Code::RegionUnavailable, _))));
         assert!(Regions { any: true, ..here.clone() }.check(&run(Some("us-east-1"))).is_ok());
+        let disk = Run { volume: Some(crate::model::Volume { mount: "/data".into(), size_gb: 1, shared: false, backups: None }), ..Run::default() };
+        assert!(here.check(&disk).is_ok() && matches!(Regions { disks: false, ..here.clone() }.check(&disk), Err(Error::BadRequest(m)) if m.contains("needs one")));
         assert_eq!(Regions::default().list()[0].name, "This server");
         assert_eq!(here.named("local".into()), "eu-central-1");
     }

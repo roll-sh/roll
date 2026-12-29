@@ -157,6 +157,37 @@ impl Resolved {
     }
 }
 
+/// The columns a SELECT's first items go into: what is calculated there with parameters alone is what that column wants, as in VALUES.
+#[derive(Clone, Default)]
+struct GoesInto {
+    types: Vec<Type>,
+    /// Not through the table of a UNION: what is calculated of constants keeps its digits ([`Typing::kept`]).
+    at_once: bool,
+}
+
+/// Where an expression is in WHERE.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Stands {
+    /// In another expression, or not in WHERE at all.
+    #[default]
+    Within,
+    /// It is all of WHERE, or a part of its AND.
+    Itself,
+    /// The same with a NOT before it.
+    Not,
+}
+
+impl Stands {
+    /// What stands in a NOT there.
+    fn turned(self) -> Stands {
+        match self {
+            Stands::Within => Stands::Within,
+            Stands::Itself => Stands::Not,
+            Stands::Not => Stands::Itself,
+        }
+    }
+}
+
 pub struct Binder<'a> {
     settings: Settings<'a>,
     types: Typing<'a>,
@@ -164,6 +195,8 @@ pub struct Binder<'a> {
     /// A prepared statement's parameters. Each run binds anew with their values, as constants: the
     /// plan is the one those values ask for. PREPARE binds with none, for the columns' types.
     pub params: &'a [(Value, Type)],
+    /// The items of a query that has none itself.
+    pub given: Option<&'a [ast::Expr]>,
     /// The blocks around what is being bound, the outermost first.
     blocks: Vec<Block>,
     /// Binding is one piece of work: it looks for KILL, and lets others have the thread, by its expressions.
@@ -195,10 +228,30 @@ pub struct Binder<'a> {
     sits: params::Sits,
     /// It stands in COALESCE, IF or CASE, which don't look at each of their arguments.
     skipped: bool,
-    /// It is a sum that goes straight into a text column, with as many digits as what was sent has.
-    stored: bool,
+    /// What is open is calculated with as it was sent, whatever is wanted ([`Binder::expr_as_sent`]).
+    as_sent: bool,
+    /// Where the next SELECT's items go.
+    goes_into: GoesInto,
+    /// The statement changes rows, and how. And so many subqueries of expressions stand around what is bound now.
+    changes: Option<Privileges>,
+    asked: usize,
+    /// It has an ORDER BY or a LIMIT: what its WHERE asks a subquery is asked anew for each row ([`crate::digits`]).
+    row_by_row: bool,
+    /// How the next expression stands in WHERE.
+    stands: Stands,
+    /// The groups of the next SELECT are written nowhere: [`digits::with_all`].
+    unwritten: bool,
+    /// The next SELECT is an EXISTS's that stands so in WHERE: [`digits::of_exists`].
+    exists: Stands,
     /// What MySQL would say at prepare of each parameter.
     pub described: BTreeMap<u32, Type>,
+    /// Of what was sent to be compared with a DATE, one has a time too (or is the number 0), and another one is no date. MySQL
+    /// then prepares the statement anew, and so it's bound anew here: what is no date comes before all days (see [`params`]).
+    pub timed: bool,
+    pub unfit: bool,
+    pub anew: bool,
+    /// `NOT (…)` stands around the IN that is bound next.
+    turned: bool,
     /// Where the statement's first SELECT stands: the only one that may have SQL_CALC_FOUND_ROWS.
     first: Option<(u32, u32)>,
     /// SELECTs, by where they stand, whose rows are one group because a query inside them asks for an aggregate of theirs:
@@ -248,6 +301,8 @@ enum CteIs {
 /// One SELECT while it's bound.
 #[derive(Default)]
 struct Block {
+    /// Its one column is one that an index can be asked for.
+    indexed: bool,
     tables: Vec<Table>,
     /// Slots of an input row.
     width: usize,
@@ -284,6 +339,13 @@ struct Block {
     /// The conditions of the views whose tables are its own now, and the join of the last one's.
     filter: Vec<Expr>,
     merged_tree: Option<crate::planner::Tree>,
+    /// Its query is a table of its own where it is named: `Query::apart`. And what NO_MERGE names in it.
+    apart: bool,
+    /// [`Query::by_key`], [`Query::gathers`], [`Query::otherwise`]
+    by_key: bool,
+    gathers: bool,
+    otherwise: bool,
+    unmerged: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -357,7 +419,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, stored: false, described: BTreeMap::new(), first: None, grouped: Default::default(), assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
+        Binder { settings, types: Typing { env: settings.env, kept: false }, relations, params, given: None, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, as_sent: false, goes_into: GoesInto::default(), changes: None, asked: 0, row_by_row: false, stands: Stands::Within, unwritten: false, exists: Stands::Within, described: BTreeMap::new(), timed: false, unfit: false, anew: false, turned: false, first: None, grouped: Default::default(), assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {
@@ -414,7 +476,9 @@ impl<'a> Binder<'a> {
     fn column(&mut self, name: &ast::ColumnName) -> Bound<Expr> {
         // A program's variable goes before a column of its name.
         if let Some((v, ty)) = self.local(name)? {
-            return Ok(typing::constant(v, ty));
+            // (It holds on to its collation as a column does, whatever the client's is: `CONCAT(x, 'b')`.)
+            let weight = typing::strength(&ty);
+            return Ok(typing::weighing(typing::constant(v, ty), weight));
         }
         let clause = self.block().clause;
         for at in (0..self.blocks.len()).rev() {

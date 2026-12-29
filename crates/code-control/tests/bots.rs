@@ -5813,7 +5813,7 @@ async fn a_step_that_needs_a_yes_parks_and_the_yes_finishes_it() {
     let v = w.chat_until("ana", "both cards", |v| v["requests"].as_array().is_some_and(|l| l.iter().filter(|r| r["state"] == "open").count() == 2)).await;
     let ship = v["requests"].as_array().unwrap().iter().find(|r| r["platform"].is_object()).unwrap()["id"].as_str().unwrap().to_string();
     // It reads an outsider's words: its grant narrows.
-    w.a.code.platform_marked(&grant, true, "an outsider's issue");
+    w.a.code.platform_marked(&grant, true, "an outsider's issue").unwrap();
     // It goes on with the rest and reports once.
     assert_eq!(w.report(&chat, &token, json!({ "status": "done", "summary": "Built web. Waiting on your yes to deploy it and to delete @ivy." })).await, StatusCode::NO_CONTENT);
     let v = w.chat_until("ana", "the turn parked", |v| v["turns"][0]["reason"] == "parked").await;
@@ -6007,10 +6007,10 @@ impl code_control::Platform for Platform {
             m.1 = Some(p.into());
         }
     }
-    fn marks(&self, grant: &str) -> (code_control::Marked, code_control::Marked) {
+    fn marks(&self, grant: &str) -> Result<(code_control::Marked, code_control::Marked), String> {
         let now = code_sql::now_ms();
         let m = self.marks.lock().unwrap().get(grant).cloned().unwrap_or_default();
-        (m.0.map(|w| (now, w)), m.1.map(|w| (now, w)))
+        Ok((m.0.map(|w| (now, w)), m.1.map(|w| (now, w))))
     }
     fn decide(&self, id: &str, approve: bool, by: &str) -> Result<Value, (u16, String, String)> {
         self.decided.lock().unwrap().push((id.into(), approve, by.into()));
@@ -6235,7 +6235,7 @@ async fn a_turn_reaches_rolls_platform_within_its_person() {
     assert_eq!(w.as_person("ana", "POST", &undo, None).await.0, StatusCode::CONFLICT, "a service links it");
 
     // Outside text read through the platform: every change asks, no reveal, and the token is held.
-    w.a.code.platform_marked(&grant, true, "postgres_query, data from the user's systems");
+    w.a.code.platform_marked(&grant, true, "postgres_query, data from the user's systems").unwrap();
     let now_rules = p.rules.lock().unwrap()[&grant].clone();
     let redis = now_rules.as_array().unwrap().iter().find(|r| r["product"] == "redis").cloned().unwrap();
     assert_eq!((&redis["actions"]["read"], &redis["actions"]["write"], redis["actions"].get("reveal")), (&json!("allow"), &json!("ask"), None), "{now_rules}");

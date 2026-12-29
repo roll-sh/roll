@@ -2,6 +2,9 @@ import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@te
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { BotRequest, BotRow, Chat, ChatLast, InboxItem } from "@/lib/bots-api";
+import { enter, NEW, putOn, resetDesks } from "@/lib/desks";
+import { resetOrgs } from "@/lib/org-scope";
+import type { Org } from "@/lib/orgs-api";
 import { liveOf, publicBot, request, session, step, T0, turn } from "@/test/bots";
 
 const bots = vi.hoisted(() => ({ inbox: vi.fn(), answer: vi.fn(), bots: vi.fn(), botSessions: vi.fn(), chat: vi.fn() }));
@@ -43,6 +46,22 @@ beforeEach(() => {
 });
 
 describe("the sidebar's bots", () => {
+  it("says whose a bot is, but not where the space is that owner's own", async () => {
+    resetOrgs({ status: "ready", orgs: [{ id: "org_1", name: "acme", display_name: "Acme", role: "owner", members: 3 } as Org] });
+    act(() => {
+      enter(NEW);
+      putOn(NEW, "bots", "bot_rev", "org_1", true);
+    });
+    const { unmount } = render(<SidebarBots />);
+    await waitFor(() => expect(said("Rev")).toBe("Rev, Acme"));
+    unmount();
+    act(() => enter("org_1"));
+    render(<SidebarBots />);
+    await waitFor(() => expect(said("Rev")).toBe("Rev"));
+    resetOrgs();
+    resetDesks();
+  });
+
   it("tells the operator's token that bots are a person's, and leads it to signing in as one", () => {
     who.viewer = { status: "signed_in", user: null, handle: null };
     who.operator = true;

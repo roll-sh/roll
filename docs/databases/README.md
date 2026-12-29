@@ -636,7 +636,9 @@ Every stored byte is on one database's bill, or on none for a while; never on tw
   in the trash. A close says how much that is, without a request.
 - **What a branch shares with its parent** is the parent's. A branch pays only for what it wrote.
 - **After a restore** the database is a branch of what it was, and that lies in the trash as a deleted database of
-  the same owner: its bytes move there with it, on the day of the restore.
+  the same owner: its bytes move there with it, on the day of the restore. A size goes with the data and not with the
+  database that had it: if the old data closes only later, what that says is on the bill of the one in the trash, and on
+  nobody's once that is purged. What clients did (queries, rows, commits) stays with the database they asked.
 - **What was made by one that doesn't need it any more** (it was purged, or let go of it) and is kept only for its
   branches is on *their* bill: each object on the oldest of those that need it, at any depth. Nothing is split: a
   part of an object would change on somebody's bill whenever somebody else's branch comes or goes.
@@ -737,7 +739,7 @@ which what it stores or who pays for it changed. A row holds until the next one,
 costs nothing for it.
 
 - **What**: queries, rows read, rows written, commits, wakes, working time, and the bytes on its bill (above). While a database is open,
-  what it grew by is an estimate, and its next close says the number.
+  what it grew by is an estimate, taken once a minute while it's used, and its next close says the number.
 - **A database that sleeps** gets smaller while its history grows old. The collection of garbage says so (`Collected::shorter`),
   and its bill follows from that day on.
 - **Who paid**: the account when the day ended. A database that goes to another project is on that one's bill from that

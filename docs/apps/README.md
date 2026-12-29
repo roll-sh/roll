@@ -20,7 +20,7 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   deployments, a template database's data, logs, numbers, alerts, variables, jobs, shell, domains and settings.
 
 ```
-  browser / curl ──▶ <slug>.up.roll.site, custom domains  (Cloudflare, proxied)
+  browser / curl ──▶ <slug>.up.roll.site, custom domains
                           │
                     rolld (any node) ─ edge: Host → service ─┐
                           │                                   │ dispatch to the owner of
@@ -1345,9 +1345,11 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   anyone's after. A few names are roll's (`www`, `api`, `status`…), and a name with `--` would
   read as a deployment's own (`<id>--<name>`). Where custom domains' CNAMEs name the old one
   (locally; the fleet's target is fixed), the rename waits until they're removed. `up.roll.site` keeps apps off the bucket namespace
-  (`<bucket>.roll.site`) and on roll.site, which only serves user content. Cloudflare proxies it
-  (`*.up.roll.site` needs Advanced Certificate Manager on the zone, a fixed $10 a month; the
-  origin has the wildcard from ACME DNS-01 like the other site names). Locally the domain is
+  (`<bucket>.roll.site`) and on roll.site, which only serves user content. On roll.sh it's DNS only,
+  straight to the edge, which has the wildcard's certificate from ACME DNS-01 like the other site
+  names (Cloudflare's own covers one label: proxying `*.up.roll.site` takes Advanced Certificate
+  Manager, a fixed $10 a month, and `Host::proxied` saying so). There's no plain HTTP there, so an
+  address is `https://`. Locally the domain is
   `apps.localhost` on the apps listener (`ROLL_APPS_LISTEN`, `127.0.0.1:7080`), and each service
   can also get a port of its own (`ROLL_APPS_PORTS=58100-58199`) so it opens on a machine without
   wildcard DNS (a Tailscale name).
@@ -2578,7 +2580,8 @@ that the person asks for it themselves (403 `reveal_approval_required`).
   Instances, when more than one answered.
 - **Metering**: usage per service and environment per hour: CPU-seconds used, GB-seconds of
   memory resident while running, requests, egress bytes, build minutes. Suspended and stopped
-  instances meter nothing.
+  instances meter nothing. A finished minute is written once: while the database can't be reached
+  it isn't kept for later (`Apps::flush_meters`), unlike the other products' usage.
 - **Prices** (roll cloud, per second of real use; the dashboard shows them and the month so
   far):
 
@@ -8604,6 +8607,50 @@ key appends to both.
 `api.rs::a_drain_into_the_projects_bucket_has_a_key_of_its_own`, and against roll search's intake
 in `rolld/tests/secrets.rs::an_apps_drain_appends_to_its_own_search_data_stream`.
 
+## On the fleet's AWS
+
+`deploy/cloud/aws/roll-cloud.yaml` has roll apps behind one parameter, `Apps` (`false` by default),
+and `AppsTrial` (`true` by default: `ROLL_APPS_TRIAL`, only roll's admins have it, and to everybody
+else it's a product that's off). With it on:
+
+- **Instances** run in the isolated subnets with the isolated security group, on the preview port,
+  with a public IP as their only way out, as previews do. A task has no role, so there are no AWS
+  credentials in it. ECS starts it with `AppsExecutionRole`: pull `apps/*` and the guard's image,
+  read `apps/env/*` and the `roll-apps/vars/*` and `roll-apps/registry/*` secrets, write its log.
+- **Builds** run in the CodeBuild project `<stack>-apps` (Graviton, privileged for BuildKit, no VPC).
+  Its role reads `apps/builds/*` and the `roll-apps/builds/*` secrets and writes its log, and can't
+  touch an image. BuildKit uses a registry's login for every image a Dockerfile names there, so a
+  build logs in as `AppsPushRole` with a session policy naming its own service's repository
+  (`ROLL_APPS_CODEBUILD_PUSH_ROLE`): `FROM <another service's image>` is refused. Such a session
+  lasts an hour, so keep `ROLL_APPS_BUILD_TIMEOUT` under 60 minutes.
+- **An image service never names that registry** (`Runtime::holds_images`), nor does a sandbox or a
+  sidecar: ECS would pull another tenant's image with the execution role
+  (`fargate.rs::an_image_in_rolls_own_registry_is_refused`).
+- **Nodes** may run only task definitions named `roll-apps-*`, with that execution role, and use only
+  repositories under `apps/` and secrets under `roll-apps/`.
+- `apps/env/` and `apps/builds/` expire after a day, old versions too. A service's repository drops
+  what no tag names after a day (each build moves the cache's tag).
+- **Disks**: none yet. `run.volume` is a 400 (`GET /v1/apps/regions` says `disks: false`), and the
+  dashboard doesn't offer the templates that need one, nor those that need Postgres to people who
+  don't have it.
+
+The account's Fargate vCPU quota is shared by every service, check and preview.
+`AppsServiceVcpus` (`ROLL_APPS_SERVICE_VCPUS`, 4) is the most one service may ask for: `cpu` times
+`max_instances`.
+
+## An account's allowance
+
+`ROLL_APPS_ACCOUNT_USD` (the stack's `AppsAccountUsd`) is what one account's services may use in a
+calendar month, at roll's prices, over all its projects: the limit while nobody pays for roll apps
+(docs/billing.md). The account is the person or the organisation a project belongs to
+(`integrations::Payers`); roll's own accounts and the operator's projects have none. The node that
+checks projects' limits adds the month up every 30 s, and past the allowance every service of the
+account is paused as at a hard limit ("Spend limits" below): instances stop, visitors get the 402
+page, and deploys, jobs, shells and new services are refused until the month ends. What a deleted
+service or project used still counts. `GET …/limits` answers it as `account`, and Settings → Spending
+and `roll apps limits` show it.
+`api.rs::an_account_past_its_allowance_is_paused_in_every_project`.
+
 ## Spend limits
 
 A project can have a monthly alert and a hard limit (`PUT /v1/apps/projects/{project}/limits`,
@@ -8959,18 +9006,7 @@ so the next step (a Dockerfile, the root directory) is plain.
   and put to sleep; a failed build; a failed health check leaving the old task serving; a
   rollback running the old image; a deleted service leaving no image, repository, task
   definition or secret; a cron run's exit code; no variable in any `RunTask` or `StartBuild`
-  request), not against AWS. The stack (`deploy/cloud/aws/roll-cloud.yaml`) doesn't
-  have them yet: the CodeBuild project (privileged, no VPC configuration: "A CodeBuild build";
-  its role may push to `apps/*`, read
-  `<prefix>builds/*` and the `roll-apps/builds/*` secrets), the execution role (pull `apps/*`,
-  read `<prefix>env/*`, write the log group), the fleet role's rights (`RunTask` of `roll-apps-*` families, register task
-  definitions, and list, deregister and delete them when a service is deleted for good, pass the
-  execution role, `StartBuild`/`StopBuild`/`BatchGetBuilds` on the project,
-  ECR `CreateRepository`/`BatchDeleteImage`/`DeleteRepository` under `apps/`, Secrets Manager under
-  `roll-apps/builds/`), a bucket lifecycle rule expiring `<prefix>env/` and `<prefix>builds/`
-  after a day, current and noncurrent versions alike (the data bucket is versioned: a deleted
-  environment file, its secrets in it, is otherwise a noncurrent version for 35 days; the
-  `code/runs/` rule is the model), and the `ROLL_APPS_*` node settings. A private image pulls with the service's
+  request), not against AWS. What they need there is in the stack ([On the fleet's AWS](#on-the-fleets-aws)). A private image pulls with the service's
   login as a Secrets Manager secret `roll-apps/registry/<service>` named in the task definition
   (repository credentials; tested against the fake AWS): the fleet role needs
   `CreateSecret`/`PutSecretValue`/`DeleteSecret` there and the execution role `GetSecretValue`;

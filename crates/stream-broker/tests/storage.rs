@@ -253,8 +253,8 @@ async fn idle_partitions_scale_to_zero_and_wake_on_demand() {
     // search's wake sweep asks it of sleeping clusters' topics).
     assert_eq!(tb.broker.offsets(&topic, &part).unwrap(), (0, 10));
     assert!(part.loaded().is_none(), "reading its offsets opened it");
+    // A read opens it again. (It may be closed once more by now.)
     assert_eq!(read_all(&mut c, "idle", 0).await, expected(10));
-    assert!(part.loaded().is_some(), "a read opens it again");
     assert_eq!(produce(&mut c, "idle", batch_of(10, 10, None)).await, 10);
     eventually("unload again", || part.loaded().is_none()).await;
     assert_eq!(read_all(&mut c, "idle", 0).await, expected(20));
@@ -449,4 +449,23 @@ async fn a_branch_outlives_what_happens_to_its_parent() {
     b.delete_stream(&keep.id).await.unwrap();
     objects_become(&tb, &stream_broker::config::stream_prefix(&src.id), &[]).await;
     objects_become(&tb, &stream_broker::config::stream_prefix(&keep.id), &[]).await;
+}
+
+/// A topic is deleted while a chunk of it is on its way: the upload ends there, and nothing is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_ends_with_its_topic() {
+    let tb = TestBroker::start_with("upload-deleted", |c| c.upload.interval_ms = 3_600_000).await;
+    let b = tb.broker.clone();
+    let (s, _, _) = b.create_stream("src", Default::default()).unwrap();
+    for round in 0..10 {
+        let name = format!("t{round}");
+        let topic = b.create_topic(&s, &name, 1, -1, Default::default(), false).unwrap().unwrap();
+        http_produce(&tb.http, &s.id, &name, 0..50).await;
+        let puts = || s.usage.puts.load(std::sync::atomic::Ordering::Relaxed);
+        let before = puts();
+        let both = async { tokio::join!(b.upload_once(true), b.delete_topic(&s, &topic)).1.unwrap() };
+        tokio::time::timeout(Duration::from_secs(10), both).await.expect("the upload goes on without its topic");
+        assert!(puts() - before <= 1 && b.store.chunks(&topic.id, 0).unwrap().is_empty(), "round {round}");
+    }
+    objects_become(&tb, &stream_broker::config::stream_prefix(&s.id), &[]).await;
 }

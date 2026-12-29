@@ -1,0 +1,2120 @@
+>>> 09702830 s1 SET time_zone = '+00:00'
+  ok 0
+>>> 23ce0b7d s1 CREATE TABLE a (id INT PRIMARY KEY, ts TIMESTAMP NULL, z INT DEFAULT 0)
+  ok 0
+>>> 13b71023 s1 INSERT INTO a VALUES (1, '2024-02-29 10:00:00', 0), (2, '1999-12-31 23:59:59', 0), (3, NULL, 0), (4,
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> a5db6bfa s1 CREATE TABLE b LIKE a
+  ok 0
+>>> 35d5138e s1 ALTER TABLE b ADD KEY (ts)
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> b24d4116 s1 INSERT INTO b SELECT * FROM a
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> fdbd812b s1 UPDATE a SET z = z + 1 WHERE ts = 20240230
+  error 1292 22007 Incorrect datetime value: '20240230' for column 'ts' at row 1
+>>> 966a2b0a s1 UPDATE a SET z = z + 1 WHERE ts <> 20240230
+  error 1292 22007 Incorrect datetime value: '20240230' for column 'ts' at row 1
+>>> c040006c s1 UPDATE a SET z = z + 1 WHERE ts > 20240230
+  error 1292 22007 Incorrect datetime value: '20240230' for column 'ts' at row 1
+>>> c1502d35 s1 UPDATE a SET z = z + 1 WHERE ts <= 20240230
+  error 1292 22007 Incorrect datetime value: '20240230' for column 'ts' at row 1
+>>> 2d34647b s1 UPDATE a SET z = z + 1 WHERE ts <=> 20240230
+  error 1292 22007 Incorrect datetime value: '20240230' for column 'ts' at row 1
+>>> 61ba28c8 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 20240230 AND 20300101
+  error 1292 22007 Incorrect datetime value: '20240230' for column 'ts' at row 1
+>>> fb278efb s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND 20240230
+  error 1292 22007 Incorrect datetime value: '20240230' for column 'ts' at row 1
+>>> fe3cedc2 s1 UPDATE a SET z = z + 1 WHERE ts IN (20240230, 20240301)
+  error 1292 22007 Incorrect datetime value: '20240230' for column 'ts' at row 1
+>>> 8b17b2a8 s1 UPDATE a SET z = z + 1 WHERE ts IN (20240230, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c1cdcca1 s1 UPDATE a SET z = z + 1 WHERE ts = 20240100
+  error 1292 22007 Incorrect datetime value: '20240100' for column 'ts' at row 1
+>>> 53b22c70 s1 UPDATE a SET z = z + 1 WHERE ts <> 20240100
+  error 1292 22007 Incorrect datetime value: '20240100' for column 'ts' at row 1
+>>> 5cc76902 s1 UPDATE a SET z = z + 1 WHERE ts > 20240100
+  error 1292 22007 Incorrect datetime value: '20240100' for column 'ts' at row 1
+>>> 74253783 s1 UPDATE a SET z = z + 1 WHERE ts <= 20240100
+  error 1292 22007 Incorrect datetime value: '20240100' for column 'ts' at row 1
+>>> 7006b1f1 s1 UPDATE a SET z = z + 1 WHERE ts <=> 20240100
+  error 1292 22007 Incorrect datetime value: '20240100' for column 'ts' at row 1
+>>> bd45115e s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 20240100 AND 20300101
+  error 1292 22007 Incorrect datetime value: '20240100' for column 'ts' at row 1
+>>> 3df9dc71 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND 20240100
+  error 1292 22007 Incorrect datetime value: '20240100' for column 'ts' at row 1
+>>> 34468870 s1 UPDATE a SET z = z + 1 WHERE ts IN (20240100, 20240301)
+  error 1292 22007 Incorrect datetime value: '20240100' for column 'ts' at row 1
+>>> 2ce80e86 s1 UPDATE a SET z = z + 1 WHERE ts IN (20240100, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 447be393 s1 UPDATE a SET z = z + 1 WHERE ts = 20240230000000
+  error 1292 22007 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+>>> 743f2ada s1 UPDATE a SET z = z + 1 WHERE ts <> 20240230000000
+  error 1292 22007 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+>>> 7029d4ec s1 UPDATE a SET z = z + 1 WHERE ts > 20240230000000
+  error 1292 22007 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+>>> 99f831cd s1 UPDATE a SET z = z + 1 WHERE ts <= 20240230000000
+  error 1292 22007 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+>>> bde64963 s1 UPDATE a SET z = z + 1 WHERE ts <=> 20240230000000
+  error 1292 22007 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+>>> ff0bc1d8 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 20240230000000 AND 20300101
+  error 1292 22007 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+>>> c9ec1fe3 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND 20240230000000
+  error 1292 22007 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+>>> cc65b94a s1 UPDATE a SET z = z + 1 WHERE ts IN (20240230000000, 20240301)
+  error 1292 22007 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+>>> 992d9f50 s1 UPDATE a SET z = z + 1 WHERE ts IN (20240230000000, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d38cce7e s1 UPDATE a SET z = z + 1 WHERE ts = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1ed9816d s1 UPDATE a SET z = z + 1 WHERE ts <> 0
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 66928bdb s1 UPDATE a SET z = z + 1 WHERE ts > 0
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> b691d644 s1 UPDATE a SET z = z + 1 WHERE ts <= 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0a8804ce s1 UPDATE a SET z = z + 1 WHERE ts <=> 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4bc9c7d5 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 0 AND 20300101
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 83ec7c4e s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0c390dd1 s1 UPDATE a SET z = z + 1 WHERE ts IN (0, 20240301)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 390a1e8f s1 UPDATE a SET z = z + 1 WHERE ts IN (0, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> eead8055 s1 UPDATE a SET z = z + 1 WHERE ts = 5
+  error 1292 22007 Incorrect datetime value: '5' for column 'ts' at row 1
+>>> 64f69b36 s1 UPDATE a SET z = z + 1 WHERE ts <> 5
+  error 1292 22007 Incorrect datetime value: '5' for column 'ts' at row 1
+>>> 2346a5bc s1 UPDATE a SET z = z + 1 WHERE ts > 5
+  error 1292 22007 Incorrect datetime value: '5' for column 'ts' at row 1
+>>> d9dd8a03 s1 UPDATE a SET z = z + 1 WHERE ts <= 5
+  error 1292 22007 Incorrect datetime value: '5' for column 'ts' at row 1
+>>> a5a7ed25 s1 UPDATE a SET z = z + 1 WHERE ts <=> 5
+  error 1292 22007 Incorrect datetime value: '5' for column 'ts' at row 1
+>>> e0a1d9d4 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 5 AND 20300101
+  error 1292 22007 Incorrect datetime value: '5' for column 'ts' at row 1
+>>> 1f0c64a5 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND 5
+  error 1292 22007 Incorrect datetime value: '5' for column 'ts' at row 1
+>>> 89a802a0 s1 UPDATE a SET z = z + 1 WHERE ts IN (5, 20240301)
+  error 1292 22007 Incorrect datetime value: '5' for column 'ts' at row 1
+>>> 854a2bf6 s1 UPDATE a SET z = z + 1 WHERE ts IN (5, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9b961f6d s1 UPDATE a SET z = z + 1 WHERE ts = 20240229
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 85d74b08 s1 UPDATE a SET z = z + 1 WHERE ts <> 20240229
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 6c83576a s1 UPDATE a SET z = z + 1 WHERE ts > 20240229
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> b5aba2d7 s1 UPDATE a SET z = z + 1 WHERE ts <= 20240229
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3dc7447d s1 UPDATE a SET z = z + 1 WHERE ts <=> 20240229
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ab17b7f6 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 20240229 AND 20300101
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 0bba6efd s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND 20240229
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e3ba110c s1 UPDATE a SET z = z + 1 WHERE ts IN (20240229, 20240301)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c63c6a82 s1 UPDATE a SET z = z + 1 WHERE ts IN (20240229, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 59de1bd9 s1 UPDATE a SET z = z + 1 WHERE ts = 19690101
+  error 1292 22007 Incorrect datetime value: '19690101' for column 'ts' at row 1
+>>> 78d9d82c s1 UPDATE a SET z = z + 1 WHERE ts <> 19690101
+  error 1292 22007 Incorrect datetime value: '19690101' for column 'ts' at row 1
+>>> c59f8c82 s1 UPDATE a SET z = z + 1 WHERE ts > 19690101
+  error 1292 22007 Incorrect datetime value: '19690101' for column 'ts' at row 1
+>>> 3763a7e7 s1 UPDATE a SET z = z + 1 WHERE ts <= 19690101
+  error 1292 22007 Incorrect datetime value: '19690101' for column 'ts' at row 1
+>>> 074d9d29 s1 UPDATE a SET z = z + 1 WHERE ts <=> 19690101
+  error 1292 22007 Incorrect datetime value: '19690101' for column 'ts' at row 1
+>>> 3e486202 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19690101 AND 20300101
+  error 1292 22007 Incorrect datetime value: '19690101' for column 'ts' at row 1
+>>> d540c7a9 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND 19690101
+  error 1292 22007 Incorrect datetime value: '19690101' for column 'ts' at row 1
+>>> 5bbede0c s1 UPDATE a SET z = z + 1 WHERE ts IN (19690101, 20240301)
+  error 1292 22007 Incorrect datetime value: '19690101' for column 'ts' at row 1
+>>> 29010782 s1 UPDATE a SET z = z + 1 WHERE ts IN (19690101, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6c04c277 s1 UPDATE a SET z = z + 1 WHERE ts = 19700101
+  error 1292 22007 Incorrect datetime value: '19700101' for column 'ts' at row 1
+>>> 02b00d8e s1 UPDATE a SET z = z + 1 WHERE ts <> 19700101
+  error 1292 22007 Incorrect datetime value: '19700101' for column 'ts' at row 1
+>>> cd763c24 s1 UPDATE a SET z = z + 1 WHERE ts > 19700101
+  error 1292 22007 Incorrect datetime value: '19700101' for column 'ts' at row 1
+>>> 4ce8d7d5 s1 UPDATE a SET z = z + 1 WHERE ts <= 19700101
+  error 1292 22007 Incorrect datetime value: '19700101' for column 'ts' at row 1
+>>> 613bf847 s1 UPDATE a SET z = z + 1 WHERE ts <=> 19700101
+  error 1292 22007 Incorrect datetime value: '19700101' for column 'ts' at row 1
+>>> 9da9feb4 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19700101 AND 20300101
+  error 1292 22007 Incorrect datetime value: '19700101' for column 'ts' at row 1
+>>> 2f2f22c7 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND 19700101
+  error 1292 22007 Incorrect datetime value: '19700101' for column 'ts' at row 1
+>>> c39373d2 s1 UPDATE a SET z = z + 1 WHERE ts IN (19700101, 20240301)
+  error 1292 22007 Incorrect datetime value: '19700101' for column 'ts' at row 1
+>>> 6f55d338 s1 UPDATE a SET z = z + 1 WHERE ts IN (19700101, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 4a4d0de2 s1 UPDATE a SET z = z + 1 WHERE ts = 19700102
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 04678fc3 s1 UPDATE a SET z = z + 1 WHERE ts <> 19700102
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 8a2a5605 s1 UPDATE a SET z = z + 1 WHERE ts > 19700102
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 0f9623b4 s1 UPDATE a SET z = z + 1 WHERE ts <= 19700102
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c0c0aeb2 s1 UPDATE a SET z = z + 1 WHERE ts <=> 19700102
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8e6fd26b s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19700102 AND 20300101
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 8eb3d932 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND 19700102
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> aa26bee1 s1 UPDATE a SET z = z + 1 WHERE ts IN (19700102, 20240301)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a212335f s1 UPDATE a SET z = z + 1 WHERE ts IN (19700102, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 17bfeb9e s1 UPDATE a SET z = z + 1 WHERE ts = 20380119
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b5865aeb s1 UPDATE a SET z = z + 1 WHERE ts <> 20380119
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> a5bd9b35 s1 UPDATE a SET z = z + 1 WHERE ts > 20380119
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 29f1d0d0 s1 UPDATE a SET z = z + 1 WHERE ts <= 20380119
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> e298f5ae s1 UPDATE a SET z = z + 1 WHERE ts <=> 20380119
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d78e1dab s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 20380119 AND 20300101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b08c202e s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND 20380119
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 8782cfc5 s1 UPDATE a SET z = z + 1 WHERE ts IN (20380119, 20240301)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 919441f3 s1 UPDATE a SET z = z + 1 WHERE ts IN (20380119, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 32280da2 s1 UPDATE a SET z = z + 1 WHERE ts = 20380120
+  error 1292 22007 Incorrect datetime value: '20380120' for column 'ts' at row 1
+>>> 5e59ff2b s1 UPDATE a SET z = z + 1 WHERE ts <> 20380120
+  error 1292 22007 Incorrect datetime value: '20380120' for column 'ts' at row 1
+>>> bcea76e1 s1 UPDATE a SET z = z + 1 WHERE ts > 20380120
+  error 1292 22007 Incorrect datetime value: '20380120' for column 'ts' at row 1
+>>> 32b260c0 s1 UPDATE a SET z = z + 1 WHERE ts <= 20380120
+  error 1292 22007 Incorrect datetime value: '20380120' for column 'ts' at row 1
+>>> 7d9fb1f2 s1 UPDATE a SET z = z + 1 WHERE ts <=> 20380120
+  error 1292 22007 Incorrect datetime value: '20380120' for column 'ts' at row 1
+>>> a6e6a1db s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 20380120 AND 20300101
+  error 1292 22007 Incorrect datetime value: '20380120' for column 'ts' at row 1
+>>> 4b92dc72 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND 20380120
+  error 1292 22007 Incorrect datetime value: '20380120' for column 'ts' at row 1
+>>> 1883d905 s1 UPDATE a SET z = z + 1 WHERE ts IN (20380120, 20240301)
+  error 1292 22007 Incorrect datetime value: '20380120' for column 'ts' at row 1
+>>> 0aec9f33 s1 UPDATE a SET z = z + 1 WHERE ts IN (20380120, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 213bb944 s1 UPDATE a SET z = z + 1 WHERE ts = 20400101
+  error 1292 22007 Incorrect datetime value: '20400101' for column 'ts' at row 1
+>>> 8a8ddea1 s1 UPDATE a SET z = z + 1 WHERE ts <> 20400101
+  error 1292 22007 Incorrect datetime value: '20400101' for column 'ts' at row 1
+>>> 7fbfd3e7 s1 UPDATE a SET z = z + 1 WHERE ts > 20400101
+  error 1292 22007 Incorrect datetime value: '20400101' for column 'ts' at row 1
+>>> e0c3fda2 s1 UPDATE a SET z = z + 1 WHERE ts <= 20400101
+  error 1292 22007 Incorrect datetime value: '20400101' for column 'ts' at row 1
+>>> 00f13754 s1 UPDATE a SET z = z + 1 WHERE ts <=> 20400101
+  error 1292 22007 Incorrect datetime value: '20400101' for column 'ts' at row 1
+>>> e0cf2151 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 20400101 AND 20300101
+  error 1292 22007 Incorrect datetime value: '20400101' for column 'ts' at row 1
+>>> cee461d4 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND 20400101
+  error 1292 22007 Incorrect datetime value: '20400101' for column 'ts' at row 1
+>>> e2e6d50f s1 UPDATE a SET z = z + 1 WHERE ts IN (20400101, 20240301)
+  error 1292 22007 Incorrect datetime value: '20400101' for column 'ts' at row 1
+>>> 076d0d8d s1 UPDATE a SET z = z + 1 WHERE ts IN (20400101, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ff0e9061 s1 UPDATE a SET z = z + 1 WHERE ts = 99991231
+  error 1292 22007 Incorrect datetime value: '99991231' for column 'ts' at row 1
+>>> 09fc39dc s1 UPDATE a SET z = z + 1 WHERE ts <> 99991231
+  error 1292 22007 Incorrect datetime value: '99991231' for column 'ts' at row 1
+>>> f08ec3fe s1 UPDATE a SET z = z + 1 WHERE ts > 99991231
+  error 1292 22007 Incorrect datetime value: '99991231' for column 'ts' at row 1
+>>> ffc9a123 s1 UPDATE a SET z = z + 1 WHERE ts <= 99991231
+  error 1292 22007 Incorrect datetime value: '99991231' for column 'ts' at row 1
+>>> 3a1c3e31 s1 UPDATE a SET z = z + 1 WHERE ts <=> 99991231
+  error 1292 22007 Incorrect datetime value: '99991231' for column 'ts' at row 1
+>>> 35a19e2a s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 99991231 AND 20300101
+  error 1292 22007 Incorrect datetime value: '99991231' for column 'ts' at row 1
+>>> 080f68b1 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND 99991231
+  error 1292 22007 Incorrect datetime value: '99991231' for column 'ts' at row 1
+>>> 6c956dd0 s1 UPDATE a SET z = z + 1 WHERE ts IN (99991231, 20240301)
+  error 1292 22007 Incorrect datetime value: '99991231' for column 'ts' at row 1
+>>> fa9aa7e6 s1 UPDATE a SET z = z + 1 WHERE ts IN (99991231, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8c10947a s1 UPDATE a SET z = z + 1 WHERE ts = 20240229120000
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7be5fcf3 s1 UPDATE a SET z = z + 1 WHERE ts <> 20240229120000
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> d0431791 s1 UPDATE a SET z = z + 1 WHERE ts > 20240229120000
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6bf80048 s1 UPDATE a SET z = z + 1 WHERE ts <= 20240229120000
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 7fcac70a s1 UPDATE a SET z = z + 1 WHERE ts <=> 20240229120000
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> da6a9dab s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 20240229120000 AND 20300101
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8bd09d8a s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND 20240229120000
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 2efe73dd s1 UPDATE a SET z = z + 1 WHERE ts IN (20240229120000, 20240301)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c301826b s1 UPDATE a SET z = z + 1 WHERE ts IN (20240229120000, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3a481889 s1 UPDATE a SET z = z + 1 WHERE ts = '1969-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 37100b2c s1 UPDATE a SET z = z + 1 WHERE ts <> '1969-01-01'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> b7929612 s1 UPDATE a SET z = z + 1 WHERE ts > '1969-01-01'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 268932df s1 UPDATE a SET z = z + 1 WHERE ts <= '1969-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> acbf9819 s1 UPDATE a SET z = z + 1 WHERE ts <=> '1969-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b0a48b42 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN '1969-01-01' AND 20300101
+  error 1292 22007 Incorrect datetime value: '1969-01-01' for column 'ts' at row 1
+>>> 7f5aea99 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND '1969-01-01'
+  error 1292 22007 Incorrect datetime value: '1969-01-01' for column 'ts' at row 1
+>>> e5c27154 s1 UPDATE a SET z = z + 1 WHERE ts IN ('1969-01-01', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 17985eaa s1 UPDATE a SET z = z + 1 WHERE ts IN ('1969-01-01', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9565324b s1 UPDATE a SET z = z + 1 WHERE ts = '1970-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fec38452 s1 UPDATE a SET z = z + 1 WHERE ts <> '1970-01-01'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> b5646f58 s1 UPDATE a SET z = z + 1 WHERE ts > '1970-01-01'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 28dae791 s1 UPDATE a SET z = z + 1 WHERE ts <= '1970-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7cfb9e9b s1 UPDATE a SET z = z + 1 WHERE ts <=> '1970-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e61253f0 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN '1970-01-01' AND 20300101
+  error 1292 22007 Incorrect datetime value: '1970-01-01' for column 'ts' at row 1
+>>> 4f96f11b s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND '1970-01-01'
+  error 1292 22007 Incorrect datetime value: '1970-01-01' for column 'ts' at row 1
+>>> 6ee7e5f6 s1 UPDATE a SET z = z + 1 WHERE ts IN ('1970-01-01', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2740663c s1 UPDATE a SET z = z + 1 WHERE ts IN ('1970-01-01', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> dea1595c s1 UPDATE a SET z = z + 1 WHERE ts = '1970-01-02'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2caafa55 s1 UPDATE a SET z = z + 1 WHERE ts <> '1970-01-02'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> f3a24c97 s1 UPDATE a SET z = z + 1 WHERE ts > '1970-01-02'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> c147684e s1 UPDATE a SET z = z + 1 WHERE ts <= '1970-01-02'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0c8af2ec s1 UPDATE a SET z = z + 1 WHERE ts <=> '1970-01-02'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5abe6e6d s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN '1970-01-02' AND 20300101
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> df26456c s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND '1970-01-02'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a0be1bf3 s1 UPDATE a SET z = z + 1 WHERE ts IN ('1970-01-02', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7610b3a1 s1 UPDATE a SET z = z + 1 WHERE ts IN ('1970-01-02', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2ded4e92 s1 UPDATE a SET z = z + 1 WHERE ts = '2040-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 81bc5a3b s1 UPDATE a SET z = z + 1 WHERE ts <> '2040-01-01'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 1837c269 s1 UPDATE a SET z = z + 1 WHERE ts > '2040-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f74c4380 s1 UPDATE a SET z = z + 1 WHERE ts <= '2040-01-01'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> f646f2a2 s1 UPDATE a SET z = z + 1 WHERE ts <=> '2040-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 497ded63 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN '2040-01-01' AND 20300101
+  error 1292 22007 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> c8e24522 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND '2040-01-01'
+  error 1292 22007 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> 28c6ed35 s1 UPDATE a SET z = z + 1 WHERE ts IN ('2040-01-01', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 37c66063 s1 UPDATE a SET z = z + 1 WHERE ts IN ('2040-01-01', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 33836269 s1 UPDATE a SET z = z + 1 WHERE ts = '9999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 952b3fbc s1 UPDATE a SET z = z + 1 WHERE ts <> '9999-12-31'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 26faf7fe s1 UPDATE a SET z = z + 1 WHERE ts > '9999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9d54498b s1 UPDATE a SET z = z + 1 WHERE ts <= '9999-12-31'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 9bee1679 s1 UPDATE a SET z = z + 1 WHERE ts <=> '9999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e2fbec4a s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN '9999-12-31' AND 20300101
+  error 1292 22007 Incorrect datetime value: '9999-12-31' for column 'ts' at row 1
+>>> 6e8968f9 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND '9999-12-31'
+  error 1292 22007 Incorrect datetime value: '9999-12-31' for column 'ts' at row 1
+>>> 6c636b88 s1 UPDATE a SET z = z + 1 WHERE ts IN ('9999-12-31', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 17a287fe s1 UPDATE a SET z = z + 1 WHERE ts IN ('9999-12-31', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6768c340 s1 UPDATE a SET z = z + 1 WHERE ts = '9999-12-31 23:59:59'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 01c6a9fb s1 UPDATE a SET z = z + 1 WHERE ts <> '9999-12-31 23:59:59'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 07a05c91 s1 UPDATE a SET z = z + 1 WHERE ts > '9999-12-31 23:59:59'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 48b0c00e s1 UPDATE a SET z = z + 1 WHERE ts <= '9999-12-31 23:59:59'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 505af930 s1 UPDATE a SET z = z + 1 WHERE ts <=> '9999-12-31 23:59:59'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 759565d3 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN '9999-12-31 23:59:59' AND 20300101
+  error 1292 22007 Incorrect datetime value: '9999-12-31 23:59:59' for column 'ts' at row 1
+>>> 6baa48b0 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND '9999-12-31 23:59:59'
+  error 1292 22007 Incorrect datetime value: '9999-12-31 23:59:59' for column 'ts' at row 1
+>>> 2cace813 s1 UPDATE a SET z = z + 1 WHERE ts IN ('9999-12-31 23:59:59', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 85177941 s1 UPDATE a SET z = z + 1 WHERE ts IN ('9999-12-31 23:59:59', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b36cfd62 s1 UPDATE a SET z = z + 1 WHERE ts = '0000-00-00'
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 'ts' at row 1
+>>> baa015cb s1 UPDATE a SET z = z + 1 WHERE ts <> '0000-00-00'
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 'ts' at row 1
+>>> 3313e3c5 s1 UPDATE a SET z = z + 1 WHERE ts > '0000-00-00'
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 'ts' at row 1
+>>> 866bec3c s1 UPDATE a SET z = z + 1 WHERE ts <= '0000-00-00'
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 'ts' at row 1
+>>> 57078bb2 s1 UPDATE a SET z = z + 1 WHERE ts <=> '0000-00-00'
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 'ts' at row 1
+>>> a19f752b s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN '0000-00-00' AND 20300101
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 29a2de32 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND '0000-00-00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1d5d7109 s1 UPDATE a SET z = z + 1 WHERE ts IN ('0000-00-00', 20240301)
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 'ts' at row 1
+>>> cec0b5a7 s1 UPDATE a SET z = z + 1 WHERE ts IN ('0000-00-00', '2024-03-01')
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 'ts' at row 1
+>>> c1e5149b s1 UPDATE a SET z = z + 1 WHERE ts = '1000-01-01 00:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1bb570b4 s1 UPDATE a SET z = z + 1 WHERE ts <> '1000-01-01 00:00:00'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> f543ea62 s1 UPDATE a SET z = z + 1 WHERE ts > '1000-01-01 00:00:00'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> b3856061 s1 UPDATE a SET z = z + 1 WHERE ts <= '1000-01-01 00:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 99ce898b s1 UPDATE a SET z = z + 1 WHERE ts <=> '1000-01-01 00:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7e5b734a s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN '1000-01-01 00:00:00' AND 20300101
+  error 1292 22007 Incorrect datetime value: '1000-01-01 00:00:00' for column 'ts' at row 1
+>>> b51dd90b s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND '1000-01-01 00:00:00'
+  error 1292 22007 Incorrect datetime value: '1000-01-01 00:00:00' for column 'ts' at row 1
+>>> 748df3c6 s1 UPDATE a SET z = z + 1 WHERE ts IN ('1000-01-01 00:00:00', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8279724c s1 UPDATE a SET z = z + 1 WHERE ts IN ('1000-01-01 00:00:00', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> df1e7a92 s1 UPDATE a SET z = z + 1 WHERE ts = DATE '2040-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 57b1f211 s1 UPDATE a SET z = z + 1 WHERE ts <> DATE '2040-01-01'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 7a706deb s1 UPDATE a SET z = z + 1 WHERE ts > DATE '2040-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 94d53474 s1 UPDATE a SET z = z + 1 WHERE ts <= DATE '2040-01-01'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 332d2762 s1 UPDATE a SET z = z + 1 WHERE ts <=> DATE '2040-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d8626a01 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN DATE '2040-01-01' AND 20300101
+  error 1292 22007 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> 84de7ee2 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND DATE '2040-01-01'
+  error 1292 22007 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> 83f5b261 s1 UPDATE a SET z = z + 1 WHERE ts IN (DATE '2040-01-01', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e0bcdedf s1 UPDATE a SET z = z + 1 WHERE ts IN (DATE '2040-01-01', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c0140849 s1 UPDATE a SET z = z + 1 WHERE ts = TIMESTAMP '1969-01-01 00:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c386430a s1 UPDATE a SET z = z + 1 WHERE ts <> TIMESTAMP '1969-01-01 00:00:00'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 9d8cfd40 s1 UPDATE a SET z = z + 1 WHERE ts > TIMESTAMP '1969-01-01 00:00:00'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> cad170af s1 UPDATE a SET z = z + 1 WHERE ts <= TIMESTAMP '1969-01-01 00:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f755d4b9 s1 UPDATE a SET z = z + 1 WHERE ts <=> TIMESTAMP '1969-01-01 00:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 56f4be08 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN TIMESTAMP '1969-01-01 00:00:00' AND 20300101
+  error 1292 22007 Incorrect datetime value: '1969-01-01 00:00:00' for column 'ts' at row 1
+>>> 5e486039 s1 UPDATE a SET z = z + 1 WHERE ts BETWEEN 19990101 AND TIMESTAMP '1969-01-01 00:00:00'
+  error 1292 22007 Incorrect datetime value: '1969-01-01 00:00:00' for column 'ts' at row 1
+>>> e0d08184 s1 UPDATE a SET z = z + 1 WHERE ts IN (TIMESTAMP '1969-01-01 00:00:00', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 16326b1a s1 UPDATE a SET z = z + 1 WHERE ts IN (TIMESTAMP '1969-01-01 00:00:00', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9a17d472 s1 SET @v = 20240230
+  ok 0
+>>> 1fedf556 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 4d59f41e s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 52fda5c9 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 4e59f5b1 s1 EXECUTE q USING @v
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> facae7c1 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 4b59f0f8 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c5a6d098 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 4c59f28b s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '20240230'
+>>> e69ea444 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 5159fa6a s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '20240230'
+>>> 5d4708f9 s1 SELECT id FROM a WHERE ts > 20240230 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '20240230' for column 'ts' at row 1
+>>> 122df1f8 s1 SET @v = 20240100
+  ok 0
+>>> 20edf6e9 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 5259fbfd s1 EXECUTE q USING @v
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 51fda436 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 4f59f744 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f9cae62e s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 5059f8d7 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c6a6d22b s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 4559e786 s1 EXECUTE q USING @v
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> e79ea5d7 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 4659e919 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 8181fbf7 s1 SELECT id FROM a WHERE ts > 20240100 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '20240100' for column 'ts' at row 1
+>>> b4a928e2 s1 SET @v = 20240230000000
+  ok 0
+>>> 1dedf230 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> d89d7a13 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 50fda2a3 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> d79d7880 s1 EXECUTE q USING @v
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> f8cae49b s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> da9d7d39 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c7a6d3be s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> d99d7ba6 s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '20240230000000'
+>>> e89ea76a s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> dc9d805f s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '20240230000000'
+>>> c96718d1 s1 SELECT id FROM a WHERE ts > 20240230000000 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  4
+  rows 1
+  warning 1292 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+>>> 72ee4445 s1 SET @v = 0
+  ok 0
+>>> 1eedf3c3 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> db9d7ecc s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 4ffda110 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> de9d8385 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f7cae308 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> dd9d81f2 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c8a6d551 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> e09d86ab s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> e99ea8fd s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> df9d8518 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 34774e0c s1 SELECT id FROM a WHERE ts > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+>>> d90b906e s1 SET @v = 5
+  ok 0
+>>> 23edfba2 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 66960ad8 s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '5'
+>>> 56fdac15 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 67960c6b s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '5'
+>>> fecaee0d s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 68960dfe s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '5'
+>>> c9a6d6e4 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 69960f91 s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '5'
+>>> e29e9df8 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 6a961124 s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '5'
+>>> 096ed1e3 s1 SELECT id FROM a WHERE ts > 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '5' for column 'ts' at row 1
+>>> 56b2c240 s1 SET @v = 20240229
+  ok 0
+>>> 24edfd35 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 6b9612b7 s1 EXECUTE q USING @v
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 55fdaa82 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 6c96144a s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> fdcaec7a s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 6d9615dd s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> caa6d877 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 5e95fe40 s1 EXECUTE q USING @v
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> e39e9f8b s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 5f95ffd3 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> dcd68bf3 s1 SELECT id FROM a WHERE ts > 20240229 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  4
+  rows 2
+>>> 9c812334 s1 SET @v = 19690101
+  ok 0
+>>> 21edf87c s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> ec991c61 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 54fda8ef s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> eb991ace s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fccaeae7 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> ea99193b s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cba6da0a s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> e99917a8 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> e49ea11e s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> f09922ad s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 35764caf s1 SELECT id FROM a WHERE ts > 19690101 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '19690101' for column 'ts' at row 1
+>>> 2b4d12e6 s1 SET @v = 19700101
+  ok 0
+>>> 22edfa0f s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> ef99211a s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 53fda75c s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> ee991f87 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fbcae954 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> ed991df4 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cca6db9d s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> e4990fc9 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> e59ea2b1 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> e3990e36 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e59d2c95 s1 SELECT id FROM a WHERE ts > 19700101 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '19700101' for column 'ts' at row 1
+>>> cd0590fb s1 SET @v = 19700102
+  ok 0
+>>> 27ee01ee s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 6aa51bae s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 5afdb261 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 6ba51d41 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f2cadb29 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 68a51888 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bda6c400 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 69a51a1b s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> de9e97ac s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 6ea521fa s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 90b331c0 s1 SELECT id FROM a WHERE ts > 19700102 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 60fdcc93 s1 SET @v = 20380119
+  ok 0
+>>> 28ee0381 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 6fa5238d s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 59fdb0ce s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 6ca51ed4 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> f1cad996 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 6da52067 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bea6c593 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 62a50f16 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> df9e993f s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 63a510a9 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 568544a4 s1 SELECT id FROM a WHERE ts > 20380119 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> d79ea263 s1 SET @v = 20380120
+  ok 0
+>>> af9b979b s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 70a763b7 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 18493572 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 6fa76224 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 5868413a s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 72a766dd s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d39cc081 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 71a7654a s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 85bf2aa5 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 6ca75d6b s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 59a436f8 s1 SELECT id FROM a WHERE ts > 20380120 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '20380120' for column 'ts' at row 1
+>>> e7827ca9 s1 SET @v = 20400101
+  ok 0
+>>> ae9b9608 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 6ba75bd8 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 19493705 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 6ea76091 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 596842cd s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 6da75efe s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d29cbeee s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 68a7571f s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 84bf2912 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 67a7558c s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 486c5b1a s1 SELECT id FROM a WHERE ts > 20400101 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '20400101' for column 'ts' at row 1
+>>> b55212e4 s1 SET @v = 99991231
+  ok 0
+>>> b19b9ac1 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 5ea08b9c s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1649324c s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 5fa08d2f s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 56683e14 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 60a08ec2 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d19cbd5b s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 61a09055 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 83bf277f s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 5aa08550 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 958d1a8f s1 SELECT id FROM a WHERE ts > 99991231 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '99991231' for column 'ts' at row 1
+>>> c934c32b s1 SET @v = 20240229120000
+  ok 0
+>>> b09b992e s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 5ba086e3 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 174933df s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 5ca08876 s1 EXECUTE q USING @v
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 57683fa7 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 5da08a09 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d09cbbc8 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 66a09834 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 82bf25ec s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 67a099c7 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0c7f4588 s1 SELECT id FROM a WHERE ts > 20240229120000 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  4
+  rows 1
+>>> b5bd4614 s1 SET @v = '1969-01-01'
+  ok 0
+>>> b39b9de7 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 64a2d3a5 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 14492f26 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 63a2d212 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 54683aee s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 62a2d07f s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d79cc6cd s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 61a2ceec s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 81bf2459 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 60a2cd59 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 4c07cccf s1 SELECT id FROM a WHERE ts > '1969-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+>>> bc87b64a s1 SET @v = '1970-01-01'
+  ok 0
+>>> b29b9c54 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 5fa2cbc6 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 154930b9 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 5ea2ca33 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 55683c81 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 5da2c8a0 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d69cc53a s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 6ca2e03d s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 80bf22c6 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 6ba2deaa s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b7ab7259 s1 SELECT id FROM a WHERE ts > '1970-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+>>> ea6f2c4d s1 SET @v = '1970-01-02'
+  ok 0
+>>> b59ba10d s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> e287c382 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 12492c00 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> e387c515 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 526837c8 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> e087c05c s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d59cc3a7 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> e187c1ef s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 7fbf2133 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> de87bd36 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> aa0a79b2 s1 SELECT id FROM a WHERE ts > '1970-01-02' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 2066d6a3 s1 SET @v = '2040-01-01'
+  ok 0
+>>> b49b9f7a s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> df87bec9 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 13492d93 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> dc87ba10 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 5368395b s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> dd87bba3 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d49cc214 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> ea87d01a s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7ebf1fa0 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> eb87d1ad s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 54d80e70 s1 SELECT id FROM a WHERE ts > '2040-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> ad9bb304 s1 SET @v = '9999-12-31'
+  ok 0
+>>> a79b8b03 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> e88a0b8b s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2049420a s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> e78a09f8 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 506834a2 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> ea8a0eb1 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cb9cb3e9 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> e98a0d1e s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8dbf373d s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> ec8a11d7 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> cab39b87 s1 SELECT id FROM a WHERE ts > '9999-12-31' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> abf22213 s1 SET @v = '9999-12-31 23:59:59'
+  ok 0
+>>> a69b8970 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> eb8a1044 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2149439d s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> ee8a14fd s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 51683635 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> ed8a136a s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ca9cb256 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> e089fef3 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8cbf35aa s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> df89fd60 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a8c3a456 s1 SELECT id FROM a WHERE ts > '9999-12-31 23:59:59' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 5d6ec493 s1 SET @v = '0000-00-00'
+  ok 0
+>>> 1d93f600 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 22e74519 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 1246ed69 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 21e74386 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5265f931 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 20e741f3 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d99f088a s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 1fe74060 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 8bc172ae s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 26e74b65 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f9c89538 s1 SELECT id FROM a WHERE ts > '0000-00-00' ORDER BY id
+  error 1525 HY000 Incorrect TIMESTAMP value: '0000-00-00'
+>>> d15ad0ac s1 SET @v = '1000-01-01 00:00:00'
+  ok 0
+>>> 1e93f793 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 25e749d2 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 1146ebd6 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 24e7483f s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5165f79e s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 23e746ac s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> da9f0a1d s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 2ae751b1 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 8cc17441 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 29e7501e s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 13a7a5b9 s1 SELECT id FROM a WHERE ts > '1000-01-01 00:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 5abb9d7a s1 SELECT id, z FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# z long(11) charset 63 from test.a
+  = id | z
+  1 | 67
+  2 | 65
+  3 | 0
+  4 | 115
+  rows 4
+>>> a64166fa s1 UPDATE b SET z = z + 1 WHERE ts = 20240230
+  error 1292 22007 Incorrect datetime value: '20240230' for column 'ts' at row 1
+>>> dd3ad737 s1 UPDATE b SET z = z + 1 WHERE ts < 20240230
+  error 1292 22007 Incorrect datetime value: '20240230' for column 'ts' at row 1
+>>> c34c186c s1 UPDATE b SET z = z + 1 WHERE ts >= 20240230
+  error 1292 22007 Incorrect datetime value: '20240230' for column 'ts' at row 1
+>>> fa387033 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 20240230 AND 20300101
+  error 1292 22007 Incorrect datetime value: '20240230' for column 'ts' at row 1
+>>> 422f5568 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND 20240230
+  error 1292 22007 Incorrect datetime value: '20240230' for column 'ts' at row 1
+>>> 7f0ae6cd s1 UPDATE b SET z = z + 1 WHERE ts IN (20240230, 20240301)
+  error 1292 22007 Incorrect datetime value: '20240230' for column 'ts' at row 1
+>>> c1227c1b s1 UPDATE b SET z = z + 1 WHERE ts IN (20240230, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '20240230' for column 'ts' at row 1
+>>> d6e30de0 s1 UPDATE b SET z = z + 1 WHERE ts = 20240100
+  error 1292 22007 Incorrect datetime value: '20240100' for column 'ts' at row 1
+>>> 9fe0d88d s1 UPDATE b SET z = z + 1 WHERE ts < 20240100
+  error 1292 22007 Incorrect datetime value: '20240100' for column 'ts' at row 1
+>>> 5fd38102 s1 UPDATE b SET z = z + 1 WHERE ts >= 20240100
+  error 1292 22007 Incorrect datetime value: '20240100' for column 'ts' at row 1
+>>> 474fefb1 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 20240100 AND 20300101
+  error 1292 22007 Incorrect datetime value: '20240100' for column 'ts' at row 1
+>>> ea91689e s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND 20240100
+  error 1292 22007 Incorrect datetime value: '20240100' for column 'ts' at row 1
+>>> 4049e593 s1 UPDATE b SET z = z + 1 WHERE ts IN (20240100, 20240301)
+  error 1292 22007 Incorrect datetime value: '20240100' for column 'ts' at row 1
+>>> 06e6cec1 s1 UPDATE b SET z = z + 1 WHERE ts IN (20240100, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '20240100' for column 'ts' at row 1
+>>> 48944e0a s1 UPDATE b SET z = z + 1 WHERE ts = 20240230000000
+  error 1292 22007 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+>>> 305bbd1f s1 UPDATE b SET z = z + 1 WHERE ts < 20240230000000
+  error 1292 22007 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+>>> 0a152cec s1 UPDATE b SET z = z + 1 WHERE ts >= 20240230000000
+  error 1292 22007 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+>>> ba87085b s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 20240230000000 AND 20300101
+  error 1292 22007 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+>>> d65e3628 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND 20240230000000
+  error 1292 22007 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+>>> 9364616d s1 UPDATE b SET z = z + 1 WHERE ts IN (20240230000000, 20240301)
+  error 1292 22007 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+>>> a750c2bb s1 UPDATE b SET z = z + 1 WHERE ts IN (20240230000000, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+>>> 62eed75d s1 UPDATE b SET z = z + 1 WHERE ts = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1ddb271a s1 UPDATE b SET z = z + 1 WHERE ts < 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 814b53db s1 UPDATE b SET z = z + 1 WHERE ts >= 0
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> c3ac1234 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 0 AND 20300101
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 38de33f7 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7ecfe08c s1 UPDATE b SET z = z + 1 WHERE ts IN (0, 20240301)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1abfb202 s1 UPDATE b SET z = z + 1 WHERE ts IN (0, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a7cebca6 s1 UPDATE b SET z = z + 1 WHERE ts = 5
+  error 1292 22007 Incorrect datetime value: '5' for column 'ts' at row 1
+>>> c0884099 s1 UPDATE b SET z = z + 1 WHERE ts < 5
+  error 1292 22007 Incorrect datetime value: '5' for column 'ts' at row 1
+>>> 3dff6dbc s1 UPDATE b SET z = z + 1 WHERE ts >= 5
+  error 1292 22007 Incorrect datetime value: '5' for column 'ts' at row 1
+>>> 39124db5 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 5 AND 20300101
+  error 1292 22007 Incorrect datetime value: '5' for column 'ts' at row 1
+>>> 7dbe1940 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND 5
+  error 1292 22007 Incorrect datetime value: '5' for column 'ts' at row 1
+>>> 15b3a4c5 s1 UPDATE b SET z = z + 1 WHERE ts IN (5, 20240301)
+  error 1292 22007 Incorrect datetime value: '5' for column 'ts' at row 1
+>>> a33d66f3 s1 UPDATE b SET z = z + 1 WHERE ts IN (5, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '5' for column 'ts' at row 1
+>>> 88699238 s1 UPDATE b SET z = z + 1 WHERE ts = 20240229
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7f634c09 s1 UPDATE b SET z = z + 1 WHERE ts < 20240229
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6f8f6f6a s1 UPDATE b SET z = z + 1 WHERE ts >= 20240229
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 2f8b4005 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 20240229 AND 20300101
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 000777b6 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND 20240229
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2b3fc4cb s1 UPDATE b SET z = z + 1 WHERE ts IN (20240229, 20240301)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ad839479 s1 UPDATE b SET z = z + 1 WHERE ts IN (20240229, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> de53b1dc s1 UPDATE b SET z = z + 1 WHERE ts = 19690101
+  error 1292 22007 Incorrect datetime value: '19690101' for column 'ts' at row 1
+>>> 37f1a7d5 s1 UPDATE b SET z = z + 1 WHERE ts < 19690101
+  error 1292 22007 Incorrect datetime value: '19690101' for column 'ts' at row 1
+>>> c8aba482 s1 UPDATE b SET z = z + 1 WHERE ts >= 19690101
+  error 1292 22007 Incorrect datetime value: '19690101' for column 'ts' at row 1
+>>> 1e4a4bb9 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19690101 AND 20300101
+  error 1292 22007 Incorrect datetime value: '19690101' for column 'ts' at row 1
+>>> 739ab58e s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND 19690101
+  error 1292 22007 Incorrect datetime value: '19690101' for column 'ts' at row 1
+>>> 95ebae43 s1 UPDATE b SET z = z + 1 WHERE ts IN (19690101, 20240301)
+  error 1292 22007 Incorrect datetime value: '19690101' for column 'ts' at row 1
+>>> 737b37b1 s1 UPDATE b SET z = z + 1 WHERE ts IN (19690101, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '19690101' for column 'ts' at row 1
+>>> fc49e9fe s1 UPDATE b SET z = z + 1 WHERE ts = 19700101
+  error 1292 22007 Incorrect datetime value: '19700101' for column 'ts' at row 1
+>>> 0e4ad273 s1 UPDATE b SET z = z + 1 WHERE ts < 19700101
+  error 1292 22007 Incorrect datetime value: '19700101' for column 'ts' at row 1
+>>> d0825424 s1 UPDATE b SET z = z + 1 WHERE ts >= 19700101
+  error 1292 22007 Incorrect datetime value: '19700101' for column 'ts' at row 1
+>>> 9f470487 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19700101 AND 20300101
+  error 1292 22007 Incorrect datetime value: '19700101' for column 'ts' at row 1
+>>> 8287d820 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND 19700101
+  error 1292 22007 Incorrect datetime value: '19700101' for column 'ts' at row 1
+>>> 98c84a85 s1 UPDATE b SET z = z + 1 WHERE ts IN (19700101, 20240301)
+  error 1292 22007 Incorrect datetime value: '19700101' for column 'ts' at row 1
+>>> e966a8b3 s1 UPDATE b SET z = z + 1 WHERE ts IN (19700101, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '19700101' for column 'ts' at row 1
+>>> fd639b73 s1 UPDATE b SET z = z + 1 WHERE ts = 19700102
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0d3120fe s1 UPDATE b SET z = z + 1 WHERE ts < 19700102
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8d366e05 s1 UPDATE b SET z = z + 1 WHERE ts >= 19700102
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 6bc28840 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19700102 AND 20300101
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 5f3c2461 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND 19700102
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f955c5e6 s1 UPDATE b SET z = z + 1 WHERE ts IN (19700102, 20240301)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6b66226c s1 UPDATE b SET z = z + 1 WHERE ts IN (19700102, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c51017db s1 UPDATE b SET z = z + 1 WHERE ts = 20380119
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a42c1692 s1 UPDATE b SET z = z + 1 WHERE ts < 20380119
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> a8c9b335 s1 UPDATE b SET z = z + 1 WHERE ts >= 20380119
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5af0d94c s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 20380119 AND 20300101
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 45d47399 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND 20380119
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 607edb5e s1 UPDATE b SET z = z + 1 WHERE ts IN (20380119, 20240301)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1ba7c344 s1 UPDATE b SET z = z + 1 WHERE ts IN (20380119, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 6de3bc1b s1 UPDATE b SET z = z + 1 WHERE ts = 20380120
+  error 1292 22007 Incorrect datetime value: '20380120' for column 'ts' at row 1
+>>> 64c01046 s1 UPDATE b SET z = z + 1 WHERE ts < 20380120
+  error 1292 22007 Incorrect datetime value: '20380120' for column 'ts' at row 1
+>>> bff68ee1 s1 UPDATE b SET z = z + 1 WHERE ts >= 20380120
+  error 1292 22007 Incorrect datetime value: '20380120' for column 'ts' at row 1
+>>> 70ddcc08 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 20380120 AND 20300101
+  error 1292 22007 Incorrect datetime value: '20380120' for column 'ts' at row 1
+>>> 867dae65 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND 20380120
+  error 1292 22007 Incorrect datetime value: '20380120' for column 'ts' at row 1
+>>> 67211382 s1 UPDATE b SET z = z + 1 WHERE ts IN (20380120, 20240301)
+  error 1292 22007 Incorrect datetime value: '20380120' for column 'ts' at row 1
+>>> 24887468 s1 UPDATE b SET z = z + 1 WHERE ts IN (20380120, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '20380120' for column 'ts' at row 1
+>>> 1a645111 s1 UPDATE b SET z = z + 1 WHERE ts = 20400101
+  error 1292 22007 Incorrect datetime value: '20400101' for column 'ts' at row 1
+>>> 4e23b730 s1 UPDATE b SET z = z + 1 WHERE ts < 20400101
+  error 1292 22007 Incorrect datetime value: '20400101' for column 'ts' at row 1
+>>> 82cbebe7 s1 UPDATE b SET z = z + 1 WHERE ts >= 20400101
+  error 1292 22007 Incorrect datetime value: '20400101' for column 'ts' at row 1
+>>> dd7360ea s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 20400101 AND 20300101
+  error 1292 22007 Incorrect datetime value: '20400101' for column 'ts' at row 1
+>>> 05328f53 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND 20400101
+  error 1292 22007 Incorrect datetime value: '20400101' for column 'ts' at row 1
+>>> a33ebaa0 s1 UPDATE b SET z = z + 1 WHERE ts IN (20400101, 20240301)
+  error 1292 22007 Incorrect datetime value: '20400101' for column 'ts' at row 1
+>>> ef9463f6 s1 UPDATE b SET z = z + 1 WHERE ts IN (20400101, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '20400101' for column 'ts' at row 1
+>>> b5e03d4c s1 UPDATE b SET z = z + 1 WHERE ts = 99991231
+  error 1292 22007 Incorrect datetime value: '99991231' for column 'ts' at row 1
+>>> f688ae95 s1 UPDATE b SET z = z + 1 WHERE ts < 99991231
+  error 1292 22007 Incorrect datetime value: '99991231' for column 'ts' at row 1
+>>> f39adbfe s1 UPDATE b SET z = z + 1 WHERE ts >= 99991231
+  error 1292 22007 Incorrect datetime value: '99991231' for column 'ts' at row 1
+>>> 1d49ae79 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 99991231 AND 20300101
+  error 1292 22007 Incorrect datetime value: '99991231' for column 'ts' at row 1
+>>> fe5c5202 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND 99991231
+  error 1292 22007 Incorrect datetime value: '99991231' for column 'ts' at row 1
+>>> 8bdff02f s1 UPDATE b SET z = z + 1 WHERE ts IN (99991231, 20240301)
+  error 1292 22007 Incorrect datetime value: '99991231' for column 'ts' at row 1
+>>> a8ad8ead s1 UPDATE b SET z = z + 1 WHERE ts IN (99991231, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '99991231' for column 'ts' at row 1
+>>> 2b1049e3 s1 UPDATE b SET z = z + 1 WHERE ts = 20240229120000
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 75c68c36 s1 UPDATE b SET z = z + 1 WHERE ts < 20240229120000
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 6a2e6f91 s1 UPDATE b SET z = z + 1 WHERE ts >= 20240229120000
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 826ed818 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 20240229120000 AND 20300101
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> d4e8801d s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND 20240229120000
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 02a092aa s1 UPDATE b SET z = z + 1 WHERE ts IN (20240229120000, 20240301)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 4020a630 s1 UPDATE b SET z = z + 1 WHERE ts IN (20240229120000, '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c9f4491c s1 UPDATE b SET z = z + 1 WHERE ts = '1969-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 93dff035 s1 UPDATE b SET z = z + 1 WHERE ts < '1969-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 05482e12 s1 UPDATE b SET z = z + 1 WHERE ts >= '1969-01-01'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 99a02859 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN '1969-01-01' AND 20300101
+  error 1292 22007 Incorrect datetime value: '1969-01-01' for column 'ts' at row 1
+>>> dab034fe s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND '1969-01-01'
+  error 1292 22007 Incorrect datetime value: '1969-01-01' for column 'ts' at row 1
+>>> 400cdfd3 s1 UPDATE b SET z = z + 1 WHERE ts IN ('1969-01-01', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '1969-01-01' for column 'ts' at row 1
+>>> 016f2d01 s1 UPDATE b SET z = z + 1 WHERE ts IN ('1969-01-01', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '1969-01-01' for column 'ts' at row 1
+>>> 7a87f5c2 s1 UPDATE b SET z = z + 1 WHERE ts = '1970-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 18f26ec7 s1 UPDATE b SET z = z + 1 WHERE ts < '1970-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 031a0758 s1 UPDATE b SET z = z + 1 WHERE ts >= '1970-01-01'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 9ad0fce3 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN '1970-01-01' AND 20300101
+  error 1292 22007 Incorrect datetime value: '1970-01-01' for column 'ts' at row 1
+>>> 590c9514 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND '1970-01-01'
+  error 1292 22007 Incorrect datetime value: '1970-01-01' for column 'ts' at row 1
+>>> 72394481 s1 UPDATE b SET z = z + 1 WHERE ts IN ('1970-01-01', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '1970-01-01' for column 'ts' at row 1
+>>> a73323ff s1 UPDATE b SET z = z + 1 WHERE ts IN ('1970-01-01', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '1970-01-01' for column 'ts' at row 1
+>>> 27316dc5 s1 UPDATE b SET z = z + 1 WHERE ts = '1970-01-02'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> dab49188 s1 UPDATE b SET z = z + 1 WHERE ts < '1970-01-02'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4157e497 s1 UPDATE b SET z = z + 1 WHERE ts >= '1970-01-02'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> badf3bc2 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN '1970-01-02' AND 20300101
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> ef326ae3 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND '1970-01-02'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 343763c0 s1 UPDATE b SET z = z + 1 WHERE ts IN ('1970-01-02', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 806fc896 s1 UPDATE b SET z = z + 1 WHERE ts IN ('1970-01-02', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0f41106b s1 UPDATE b SET z = z + 1 WHERE ts = '2040-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4bc38d5e s1 UPDATE b SET z = z + 1 WHERE ts < '2040-01-01'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 65ed5a69 s1 UPDATE b SET z = z + 1 WHERE ts >= '2040-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c9f654e0 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN '2040-01-01' AND 20300101
+  error 1292 22007 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> f4541d95 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND '2040-01-01'
+  error 1292 22007 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> 63bfe202 s1 UPDATE b SET z = z + 1 WHERE ts IN ('2040-01-01', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> 7de5aae8 s1 UPDATE b SET z = z + 1 WHERE ts IN ('2040-01-01', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> ef37b56c s1 UPDATE b SET z = z + 1 WHERE ts = '9999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f02be07d s1 UPDATE b SET z = z + 1 WHERE ts < '9999-12-31'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 74b08ffe s1 UPDATE b SET z = z + 1 WHERE ts >= '9999-12-31'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> da8f17c1 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN '9999-12-31' AND 20300101
+  error 1292 22007 Incorrect datetime value: '9999-12-31' for column 'ts' at row 1
+>>> 964029a2 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND '9999-12-31'
+  error 1292 22007 Incorrect datetime value: '9999-12-31' for column 'ts' at row 1
+>>> b2f0df4f s1 UPDATE b SET z = z + 1 WHERE ts IN ('9999-12-31', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '9999-12-31' for column 'ts' at row 1
+>>> 139d7bcd s1 UPDATE b SET z = z + 1 WHERE ts IN ('9999-12-31', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '9999-12-31' for column 'ts' at row 1
+>>> 6fda218b s1 UPDATE b SET z = z + 1 WHERE ts = '9999-12-31 23:59:59'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 947af2bc s1 UPDATE b SET z = z + 1 WHERE ts < '9999-12-31 23:59:59'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> bcffa491 s1 UPDATE b SET z = z + 1 WHERE ts >= '9999-12-31 23:59:59'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1ce66a6e s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN '9999-12-31 23:59:59' AND 20300101
+  error 1292 22007 Incorrect datetime value: '9999-12-31 23:59:59' for column 'ts' at row 1
+>>> 9b08aead s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND '9999-12-31 23:59:59'
+  error 1292 22007 Incorrect datetime value: '9999-12-31 23:59:59' for column 'ts' at row 1
+>>> 51e5c4ba s1 UPDATE b SET z = z + 1 WHERE ts IN ('9999-12-31 23:59:59', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '9999-12-31 23:59:59' for column 'ts' at row 1
+>>> c5b341c0 s1 UPDATE b SET z = z + 1 WHERE ts IN ('9999-12-31 23:59:59', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '9999-12-31 23:59:59' for column 'ts' at row 1
+>>> 5644fbfb s1 UPDATE b SET z = z + 1 WHERE ts = '0000-00-00'
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 'ts' at row 1
+>>> 0acfe976 s1 UPDATE b SET z = z + 1 WHERE ts < '0000-00-00'
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 'ts' at row 1
+>>> 80c97bc5 s1 UPDATE b SET z = z + 1 WHERE ts >= '0000-00-00'
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 'ts' at row 1
+>>> 39671458 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN '0000-00-00' AND 20300101
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 5fdda959 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND '0000-00-00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d436dc7e s1 UPDATE b SET z = z + 1 WHERE ts IN ('0000-00-00', 20240301)
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 'ts' at row 1
+>>> 0ffabf64 s1 UPDATE b SET z = z + 1 WHERE ts IN ('0000-00-00', '2024-03-01')
+  error 1292 22007 Incorrect datetime value: '0000-00-00' for column 'ts' at row 1
+>>> a4b93204 s1 UPDATE b SET z = z + 1 WHERE ts = '1000-01-01 00:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9be76887 s1 UPDATE b SET z = z + 1 WHERE ts < '1000-01-01 00:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> aaa33262 s1 UPDATE b SET z = z + 1 WHERE ts >= '1000-01-01 00:00:00'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 97f883a3 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN '1000-01-01 00:00:00' AND 20300101
+  error 1292 22007 Incorrect datetime value: '1000-01-01 00:00:00' for column 'ts' at row 1
+>>> b72df15e s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND '1000-01-01 00:00:00'
+  error 1292 22007 Incorrect datetime value: '1000-01-01 00:00:00' for column 'ts' at row 1
+>>> 34701b63 s1 UPDATE b SET z = z + 1 WHERE ts IN ('1000-01-01 00:00:00', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '1000-01-01 00:00:00' for column 'ts' at row 1
+>>> 54e25451 s1 UPDATE b SET z = z + 1 WHERE ts IN ('1000-01-01 00:00:00', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '1000-01-01 00:00:00' for column 'ts' at row 1
+>>> c3e207c1 s1 UPDATE b SET z = z + 1 WHERE ts = DATE '2040-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> 20f7619e s1 UPDATE b SET z = z + 1 WHERE ts < DATE '2040-01-01'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 1
+  warning 1292 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> 30eb35eb s1 UPDATE b SET z = z + 1 WHERE ts >= DATE '2040-01-01'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> 0933a920 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN DATE '2040-01-01' AND 20300101
+  error 1292 22007 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> be9af7d7 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND DATE '2040-01-01'
+  error 1292 22007 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> 3e4ad52c s1 UPDATE b SET z = z + 1 WHERE ts IN (DATE '2040-01-01', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> 7c35d8a2 s1 UPDATE b SET z = z + 1 WHERE ts IN (DATE '2040-01-01', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> 1bd9b29a s1 UPDATE b SET z = z + 1 WHERE ts = TIMESTAMP '1969-01-01 00:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 370451c5 s1 UPDATE b SET z = z + 1 WHERE ts < TIMESTAMP '1969-01-01 00:00:00'
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5cfa8540 s1 UPDATE b SET z = z + 1 WHERE ts >= TIMESTAMP '1969-01-01 00:00:00'
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> f0bfb509 s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN TIMESTAMP '1969-01-01 00:00:00' AND 20300101
+  error 1292 22007 Incorrect datetime value: '1969-01-01 00:00:00' for column 'ts' at row 1
+>>> 8cab85cc s1 UPDATE b SET z = z + 1 WHERE ts BETWEEN 19990101 AND TIMESTAMP '1969-01-01 00:00:00'
+  error 1292 22007 Incorrect datetime value: '1969-01-01 00:00:00' for column 'ts' at row 1
+>>> e6dd34d9 s1 UPDATE b SET z = z + 1 WHERE ts IN (TIMESTAMP '1969-01-01 00:00:00', 20240301)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '1969-01-01 00:00:00' for column 'ts' at row 1
+>>> f2c9d0f7 s1 UPDATE b SET z = z + 1 WHERE ts IN (TIMESTAMP '1969-01-01 00:00:00', '2024-03-01')
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '1969-01-01 00:00:00' for column 'ts' at row 1
+>>> 9b17d605 s1 SET @v = 20240230
+  ok 0
+>>> 30735d1b s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 1ce4fd10 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '2024-02-30 00:00:00' for column 'ts' at row 1
+>>> a87f3956 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 1de4fea3 s1 EXECUTE q USING @v
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 1
+  warning 1292 Incorrect datetime value: '2024-02-30 00:00:00' for column 'ts' at row 1
+>>> 9ee8c884 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 1ee50036 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '2024-02-30 00:00:00' for column 'ts' at row 1
+>>> 7722c493 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 1fe501c9 s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '20240230'
+>>> 94d020ef s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 20e5035c s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '20240230'
+>>> b9e04e6c s1 SELECT id FROM b WHERE ts > 20240230 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '20240230' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '20240230' for column 'ts' at row 1
+>>> 132df38b s1 SET @v = 20240100
+  ok 0
+>>> 2f735b88 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 21e504ef s1 EXECUTE q USING @v
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 1
+  warning 1292 Incorrect datetime value: '2024-01-00' for column 'ts' at row 1
+>>> a97f3ae9 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 22e50682 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '2024-01-00' for column 'ts' at row 1
+>>> 9fe8ca17 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 23e50815 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '2024-01-00' for column 'ts' at row 1
+>>> 7622c300 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 24e509a8 s1 EXECUTE q USING @v
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 1
+  warning 1292 Incorrect datetime value: '2024-01-00' for column 'ts' at row 1
+>>> 93d01f5c s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 25e50b3b s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '2024-01-00' for column 'ts' at row 1
+>>> ac2e539a s1 SELECT id FROM b WHERE ts > 20240100 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '20240100' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '20240100' for column 'ts' at row 1
+>>> b5a92a75 s1 SET @v = 20240230000000
+  ok 0
+>>> 32736041 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 2eebd52b s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '2024-02-30 00:00:00' for column 'ts' at row 1
+>>> a67f3630 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 2debd398 s1 EXECUTE q USING @v
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 1
+  warning 1292 Incorrect datetime value: '2024-02-30 00:00:00' for column 'ts' at row 1
+>>> a0e8cbaa s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 30ebd851 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '2024-02-30 00:00:00' for column 'ts' at row 1
+>>> 7922c7b9 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 2febd6be s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '20240230000000'
+>>> 96d02415 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 32ebdb77 s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '20240230000000'
+>>> 896ac57c s1 SELECT id FROM b WHERE ts > 20240230000000 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  4
+  rows 1
+  warning 1292 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '20240230000000' for column 'ts' at row 1
+>>> 71ee42b2 s1 SET @v = 0
+  ok 0
+>>> 31735eae s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 31ebd9e4 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> a77f37c3 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 34ebde9d s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a1e8cd3d s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 33ebdd0a s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7822c626 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 26ebc893 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 95d02282 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 25ebc700 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 61575527 s1 SELECT id FROM b WHERE ts > 0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+>>> da0b9201 s1 SET @v = 5
+  ok 0
+>>> 34736367 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 28e98d22 s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '5'
+>>> ac7f3fa2 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 29e98eb5 s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '5'
+>>> 9ae8c238 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 26e989fc s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '5'
+>>> 7b22cadf s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 27e98b8f s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '5'
+>>> 90d01aa3 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 24e986d6 s1 EXECUTE q USING @v
+  error 1292 22007 Incorrect datetime value: '5'
+>>> 61e18148 s1 SELECT id FROM b WHERE ts > 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '5' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '5' for column 'ts' at row 1
+>>> 57b2c3d3 s1 SET @v = 20240229
+  ok 0
+>>> 337361d4 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 25e98869 s1 EXECUTE q USING @v
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> ad7f4135 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 22e983b0 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9be8c3cb s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 23e98543 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7a22c94c s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 30e999ba s1 EXECUTE q USING @v
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 8fd01910 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 31e99b4d s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b82f0b12 s1 SELECT id FROM b WHERE ts > 20240229 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  4
+  rows 2
+>>> 9d8124c7 s1 SET @v = 19690101
+  ok 0
+>>> 3673668d s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> baf12ebd s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> aa7f3c7c s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> b9f12d2a s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9ce8c55e s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> b8f12b97 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7d22ce05 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> b7f12a04 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 1
+  warning 1292 Incorrect datetime value: '1969-01-01' for column 'ts' at row 1
+>>> 92d01dc9 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> b6f12871 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '1969-01-01' for column 'ts' at row 1
+>>> cd0634b6 s1 SELECT id FROM b WHERE ts > 19690101 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '19690101' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '19690101' for column 'ts' at row 1
+>>> 2c4d1479 s1 SET @v = 19700101
+  ok 0
+>>> 357364fa s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> b5f126de s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> ab7f3e0f s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> b4f1254b s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9de8c6f1 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> b3f123b8 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7c22cc72 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> b2f12225 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 1
+  warning 1292 Incorrect datetime value: '1970-01-01' for column 'ts' at row 1
+>>> 91d01c36 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> b1f12092 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '1970-01-01' for column 'ts' at row 1
+>>> d55e6750 s1 SELECT id FROM b WHERE ts > 19700101 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '19700101' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '19700101' for column 'ts' at row 1
+>>> cc058f68 s1 SET @v = 19700102
+  ok 0
+>>> 28735083 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> b4eee6b4 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> b07f45ee s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> b5eee847 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 96e8bbec s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> b6eee9da s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7f22d12b s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> b7eeeb6d s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 9cd02d87 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> b0eee068 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 7b55b3e5 s1 SELECT id FROM b WHERE ts > 19700102 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 5ffdcb00 s1 SET @v = 20380119
+  ok 0
+>>> 27734ef0 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> b1eee1fb s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b17f4781 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> b2eee38e s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 97e8bd7f s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> b3eee521 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7e22cf98 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> aceeda1c s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9bd02bf4 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> adeedbaf s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a7b5e04d s1 SELECT id FROM b WHERE ts > 20380119 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+>>> d69ea0d0 s1 SET @v = 20380120
+  ok 0
+>>> 6a9962a8 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 26f655ef s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ac49a39b s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 25f6545c s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> e2763b65 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 28f65915 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 28b94490 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 27f65782 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '2038-01-20' for column 'ts' at row 1
+>>> 1ca17704 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 22f64fa3 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '2038-01-20' for column 'ts' at row 1
+>>> 134554bd s1 SELECT id FROM b WHERE ts > 20380120 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '20380120' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '20380120' for column 'ts' at row 1
+>>> e6827b16 s1 SET @v = 20400101
+  ok 0
+>>> 6b99643b s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 21f64e10 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ab49a208 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 24f652c9 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> e17639d2 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 23f65136 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 29b94623 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 2ef66287 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> 1da17897 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 2df660f4 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> 6ec99bcb s1 SELECT id FROM b WHERE ts > 20400101 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '20400101' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '20400101' for column 'ts' at row 1
+>>> b6521477 s1 SET @v = 99991231
+  ok 0
+>>> 6c9965ce s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> a0f34466 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ae49a6c1 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> a1f345f9 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> e076383f s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 9ef34140 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2ab947b6 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 9ff342d3 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '9999-12-31' for column 'ts' at row 1
+>>> 1ea17a2a s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> a4f34ab2 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '9999-12-31' for column 'ts' at row 1
+>>> 310a7d46 s1 SELECT id FROM b WHERE ts > 99991231 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '99991231' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '99991231' for column 'ts' at row 1
+>>> c834c198 s1 SET @v = 20240229120000
+  ok 0
+>>> 6d996761 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> a5f34c45 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ad49a52e s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> a2f3478c s1 EXECUTE q USING @v
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> df7636ac s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> a3f3491f s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2bb94949 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> a8f350fe s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1fa17bbd s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> a9f35291 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e17ce6f5 s1 SELECT id FROM b WHERE ts > 20240229120000 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  4
+  rows 1
+>>> b6bd47a7 s1 SET @v = '1969-01-01'
+  ok 0
+>>> 6e9968f4 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 32fae601 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> b049a9e7 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 31fae46e s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> de763519 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 30fae2db s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2cb94adc s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 2ffae148 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 1
+  warning 1292 Incorrect datetime value: '1969-01-01' for column 'ts' at row 1
+>>> 18a170b8 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 36faec4d s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '1969-01-01' for column 'ts' at row 1
+>>> 105a9496 s1 SELECT id FROM b WHERE ts > '1969-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+>>> bd87b7dd s1 SET @v = '1970-01-01'
+  ok 0
+>>> 6f996a87 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 35faeaba s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> af49a854 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 34fae927 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> dd763386 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 33fae794 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2db94c6f s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 2afad969 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 1
+  warning 1292 Incorrect datetime value: '1970-01-01' for column 'ts' at row 1
+>>> 19a1724b s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 29fad7d6 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '1970-01-01' for column 'ts' at row 1
+>>> 11c5c294 s1 SELECT id FROM b WHERE ts > '1970-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+>>> e96f2aba s1 SET @v = '1970-01-02'
+  ok 0
+>>> 70996c1a s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 2cf89df8 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> b249ad0d s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 2df89f8b s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> dc7631f3 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 2ef8a11e s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2eb94e02 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 2ff8a2b1 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 1aa173de s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 30f8a444 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 86c7c5bf s1 SELECT id FROM b WHERE ts > '1970-01-02' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 1f66d510 s1 SET @v = '2040-01-01'
+  ok 0
+>>> 71996dad s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 31f8a5d7 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b149ab7a s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 32f8a76a s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> db763060 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 33f8a8fd s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2fb94f95 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 24f89160 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> 1ba17571 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 25f892f3 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '2040-01-01' for column 'ts' at row 1
+>>> 0f595a3d s1 SELECT id FROM b WHERE ts > '2040-01-01' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+>>> ae9bb497 s1 SET @v = '9999-12-31'
+  ok 0
+>>> 62995610 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 66332b38 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a4499703 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 67332ccb s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> ea7647fd s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 68332e5e s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 30b95128 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 69332ff1 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '9999-12-31' for column 'ts' at row 1
+>>> 14a16a6c s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 6a333184 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '9999-12-31' for column 'ts' at row 1
+>>> 124ea426 s1 SELECT id FROM b WHERE ts > '9999-12-31' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+>>> aaf22080 s1 SET @v = '9999-12-31 23:59:59'
+  ok 0
+>>> 639957a3 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 6b333317 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a3499570 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 6c3334aa s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> e976466a s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 6d33363d s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 31b952bb s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 5e331ea0 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '9999-12-31 23:59:59' for column 'ts' at row 1
+>>> 15a16bff s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 5f332033 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '9999-12-31 23:59:59' for column 'ts' at row 1
+>>> e0b88fad s1 SELECT id FROM b WHERE ts > '9999-12-31 23:59:59' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+>>> 5c6ec300 s1 SET @v = '0000-00-00'
+  ok 0
+>>> dca0d1e3 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 6c357341 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 1a420200 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 6b3571ae s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e878836e s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 6a35701b s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3ac01cab s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 69356e88 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 8ea8e63f s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 7035798d s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ac1f738d s1 SELECT id FROM b WHERE ts > '0000-00-00' ORDER BY id
+  error 1525 HY000 Incorrect TIMESTAMP value: '0000-00-00'
+>>> d25ad23f s1 SET @v = '1000-01-01 00:00:00'
+  ok 0
+>>> dba0d050 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts > ?'
+  ok 0 Statement prepared
+>>> 6f3577fa s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 1b420393 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts <= ?'
+  ok 0 Statement prepared
+>>> 6e357667 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e9788501 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts = ?'
+  ok 0 Statement prepared
+>>> 6d3574d4 s1 EXECUTE q USING @v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 39c01b18 s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts BETWEEN ? AND ''2030-01-01'''
+  ok 0 Statement prepared
+>>> 643566a9 s1 EXECUTE q USING @v
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 1
+  warning 1292 Incorrect datetime value: '1000-01-01 00:00:00' for column 'ts' at row 1
+>>> 8da8e4ac s1 PREPARE q FROM 'UPDATE b SET z = z + 1 WHERE ts IN (?, ''2024-03-01'')'
+  ok 0 Statement prepared
+>>> 63356516 s1 EXECUTE q USING @v
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 1
+  warning 1292 Incorrect datetime value: '1000-01-01 00:00:00' for column 'ts' at row 1
+>>> 2b01789e s1 SELECT id FROM b WHERE ts > '1000-01-01 00:00:00' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+>>> f85dde7b s1 SELECT id, z FROM b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# z long(11) charset 63 from test.b
+  = id | z
+  1 | 53
+  2 | 50
+  3 | 0
+  4 | 101
+  rows 4
+>>> 0d8d44fc s1 DROP TABLE a, b
+  ok 0

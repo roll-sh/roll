@@ -1,0 +1,308 @@
+>>> 35a97a43 s1 CREATE DATABASE stored_casts
+  ok 1
+>>> 7eebd8dd s1 USE stored_casts
+  ok 0
+>>> 58d2521f s1 CREATE TABLE c0 (id INT PRIMARY KEY, v DECIMAL(40,0))
+  ok 0
+>>> 5fb9a490 s1 INSERT INTO c0 VALUES (1, CAST(1e20 AS SIGNED))
+  ok 1
+>>> 49d4fc84 s1 INSERT INTO c0 VALUES (2, CAST(1e20 AS UNSIGNED))
+  ok 1
+>>> a89c97d4 s1 INSERT INTO c0 VALUES (3, CAST(9.3e18 AS SIGNED))
+  ok 1
+>>> d9816c08 s1 INSERT INTO c0 VALUES (4, CAST(9.3e18 AS UNSIGNED))
+  ok 1
+>>> 395c9911 s1 INSERT INTO c0 VALUES (5, CAST(9223372036854775807e0 AS SIGNED))
+  ok 1
+>>> f80ecbe7 s1 INSERT INTO c0 VALUES (6, CAST(9223372036854775807e0 AS UNSIGNED))
+  ok 1
+>>> 8e98ba0c s1 INSERT INTO c0 VALUES (7, CAST(1.8e19 AS SIGNED))
+  ok 1
+>>> 2a7e56b8 s1 INSERT INTO c0 VALUES (8, CAST(1.8e19 AS UNSIGNED))
+  ok 1
+>>> e0ebd5f7 s1 INSERT INTO c0 VALUES (9, CAST(1.9e19 AS SIGNED))
+  ok 1
+>>> 227aff3a s1 INSERT INTO c0 VALUES (10, CAST(1.9e19 AS UNSIGNED))
+  ok 1
+>>> 1442be74 s1 INSERT INTO c0 VALUES (11, CAST(-1e0 AS SIGNED))
+  ok 1
+>>> 07e78928 s1 INSERT INTO c0 VALUES (12, CAST(-1e0 AS UNSIGNED))
+  ok 1
+>>> 7e4c81a9 s1 INSERT INTO c0 VALUES (13, CAST(-0.6e0 AS SIGNED))
+  ok 1
+>>> 3348d139 s1 INSERT INTO c0 VALUES (14, CAST(-0.6e0 AS UNSIGNED))
+  ok 1
+>>> 26bb79b1 s1 INSERT INTO c0 VALUES (15, CAST(-0.4e0 AS SIGNED))
+  ok 1
+>>> d99ed2e9 s1 INSERT INTO c0 VALUES (16, CAST(-0.4e0 AS UNSIGNED))
+  ok 1
+>>> a7456ca8 s1 INSERT INTO c0 VALUES (17, CAST(1.5e0 AS SIGNED))
+  ok 1
+>>> 62484556 s1 INSERT INTO c0 VALUES (18, CAST(1.5e0 AS UNSIGNED))
+  ok 1
+>>> cdede0df s1 INSERT INTO c0 VALUES (19, CAST(2.5e0 AS SIGNED))
+  ok 1
+>>> 23e183dc s1 INSERT INTO c0 VALUES (20, CAST(2.5e0 AS UNSIGNED))
+  ok 1
+>>> 701c3c5d s1 INSERT INTO c0 VALUES (21, CAST(1e300 AS SIGNED))
+  ok 1
+>>> a14519b7 s1 INSERT INTO c0 VALUES (22, CAST(1e300 AS UNSIGNED))
+  ok 1
+>>> fa84eeab s1 INSERT INTO c0 VALUES (23, CAST(100000000000000000000 AS SIGNED))
+  error 1292 22007 Truncated incorrect DECIMAL value: '100000000000000000000'
+>>> 15020ba1 s1 INSERT INTO c0 VALUES (24, CAST(100000000000000000000 AS UNSIGNED))
+  error 1292 22007 Truncated incorrect DECIMAL value: '100000000000000000000'
+>>> af61e8d0 s1 INSERT INTO c0 VALUES (25, CAST(-100000000000000000000 AS SIGNED))
+  error 1292 22007 Truncated incorrect DECIMAL value: '-100000000000000000000'
+>>> f0b812dc s1 INSERT INTO c0 VALUES (26, CAST(-100000000000000000000 AS UNSIGNED))
+  error 1292 22007 Truncated incorrect DECIMAL value: '-100000000000000000000'
+>>> db827b85 s1 INSERT INTO c0 VALUES (27, CAST(99999999999999999999.5 AS SIGNED))
+  error 1292 22007 Truncated incorrect DECIMAL value: '99999999999999999999.5'
+>>> fa5790f9 s1 INSERT INTO c0 VALUES (28, CAST(99999999999999999999.5 AS UNSIGNED))
+  error 1292 22007 Truncated incorrect DECIMAL value: '99999999999999999999.5'
+>>> 1706aceb s1 INSERT INTO c0 VALUES (29, CAST(18446744073709551615 AS SIGNED))
+  ok 1
+>>> b859067e s1 INSERT INTO c0 VALUES (30, CAST(18446744073709551615 AS UNSIGNED))
+  ok 1
+>>> 57531ef9 s1 INSERT INTO c0 VALUES (31, CAST(18446744073709551616 AS SIGNED))
+  error 1292 22007 Truncated incorrect DECIMAL value: '18446744073709551616'
+>>> 8a5a210d s1 INSERT INTO c0 VALUES (32, CAST(18446744073709551616 AS UNSIGNED))
+  error 1292 22007 Truncated incorrect DECIMAL value: '18446744073709551616'
+>>> d8c9d0c9 s1 INSERT INTO c0 VALUES (33, CAST(-1 AS SIGNED))
+  ok 1
+>>> adc46cbd s1 INSERT INTO c0 VALUES (34, CAST(-1 AS UNSIGNED))
+  ok 1
+>>> 7e231b5e s1 INSERT INTO c0 VALUES (35, CAST(-1.5 AS SIGNED))
+  ok 1
+>>> 9c0678ca s1 INSERT INTO c0 VALUES (36, CAST(-1.5 AS UNSIGNED))
+  ok 1
+>>> 2b470d34 s1 INSERT INTO c0 VALUES (37, CAST(-0.4 AS SIGNED))
+  ok 1
+>>> 5aa594f4 s1 INSERT INTO c0 VALUES (38, CAST(-0.4 AS UNSIGNED))
+  ok 1
+>>> 5ec252bb s1 INSERT INTO c0 VALUES (39, CAST('1e20' AS SIGNED))
+  error 1292 22007 Truncated incorrect INTEGER value: '1e20'
+>>> 5015e8e8 s1 INSERT INTO c0 VALUES (40, CAST('1e20' AS UNSIGNED))
+  error 1292 22007 Truncated incorrect INTEGER value: '1e20'
+>>> a7b82ba1 s1 INSERT INTO c0 VALUES (41, CAST('100000000000000000000' AS SIGNED))
+  error 1292 22007 Truncated incorrect INTEGER value: '100000000000000000000'
+>>> 5cdd4aa3 s1 INSERT INTO c0 VALUES (42, CAST('100000000000000000000' AS UNSIGNED))
+  error 1292 22007 Truncated incorrect INTEGER value: '100000000000000000000'
+>>> 04691ffe s1 INSERT INTO c0 VALUES (43, CAST('-100000000000000000000' AS SIGNED))
+  error 1292 22007 Truncated incorrect INTEGER value: '-100000000000000000000'
+>>> 2110c602 s1 INSERT INTO c0 VALUES (44, CAST('-100000000000000000000' AS UNSIGNED))
+  error 1292 22007 Truncated incorrect INTEGER value: '-100000000000000000000'
+>>> 956e9d62 s1 INSERT INTO c0 VALUES (45, CAST('18446744073709551616' AS SIGNED))
+  error 1292 22007 Truncated incorrect INTEGER value: '18446744073709551616'
+>>> 1c2ee85a s1 INSERT INTO c0 VALUES (46, CAST('18446744073709551616' AS UNSIGNED))
+  error 1292 22007 Truncated incorrect INTEGER value: '18446744073709551616'
+>>> c6359f02 s1 INSERT INTO c0 VALUES (47, CAST('-1' AS SIGNED))
+  ok 1
+>>> 55d6fd76 s1 INSERT INTO c0 VALUES (48, CAST('-1' AS UNSIGNED))
+  ok 1
+  warning 1105 Cast to unsigned converted negative integer to its positive complement
+>>> 1e90743a s1 INSERT INTO c0 VALUES (49, CAST('1.9' AS SIGNED))
+  error 1292 22007 Truncated incorrect INTEGER value: '1.9'
+>>> d6e910a3 s1 INSERT INTO c0 VALUES (50, CAST('1.9' AS UNSIGNED))
+  error 1292 22007 Truncated incorrect INTEGER value: '1.9'
+>>> 6f37c331 s1 INSERT INTO c0 VALUES (51, CAST('abc' AS SIGNED))
+  error 1292 22007 Truncated incorrect INTEGER value: 'abc'
+>>> 5f7db6df s1 INSERT INTO c0 VALUES (52, CAST('abc' AS UNSIGNED))
+  error 1292 22007 Truncated incorrect INTEGER value: 'abc'
+>>> 2d9fab14 s1 INSERT INTO c0 VALUES (53, CAST(NULL AS SIGNED))
+  ok 1
+>>> c0e79c5c s1 INSERT INTO c0 VALUES (54, CAST(NULL AS UNSIGNED))
+  ok 1
+>>> 3ce0539a s1 INSERT INTO c0 VALUES (55, CAST(CAST('2.5' AS JSON) AS SIGNED))
+  ok 1
+>>> f604852c s1 INSERT INTO c0 VALUES (56, CAST(CAST('2.5' AS JSON) AS UNSIGNED))
+  ok 1
+>>> a888dcbb s1 INSERT INTO c0 VALUES (57, CAST(CAST('-1' AS JSON) AS SIGNED))
+  ok 1
+>>> 1618190f s1 INSERT INTO c0 VALUES (58, CAST(CAST('-1' AS JSON) AS UNSIGNED))
+  ok 1
+>>> 84bc2a8f s1 CREATE TABLE x (id INT PRIMARY KEY, r DOUBLE, f FLOAT, d DECIMAL(40,2))
+  ok 0
+>>> c149805a s1 INSERT INTO x VALUES (1, 1e20, 1e18, 100000000000000000000), (2, -1e20, -1e18, -10000000000000000000
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> d5ceca33 s1 SELECT id, CAST(r AS SIGNED) FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_casts.x
+# CAST(r AS SIGNED) longlong(21) charset 63 binary
+  = id | CAST(r AS SIGNED)
+  1 | 9223372036854775807
+  2 | -9223372036854775808
+  3 | -1
+  4 | 2
+  rows 4
+  warning 1292 Truncated incorrect INTEGER value: '1e20'
+  warning 1292 Truncated incorrect INTEGER value: '-1e20'
+>>> 6157694a s1 INSERT INTO c0 SELECT 59, CAST(r AS SIGNED) FROM x WHERE id = 1
+  error 1292 22007 Truncated incorrect INTEGER value: '1e20'
+>>> e487886b s1 INSERT INTO c0 SELECT 60, CAST(r AS SIGNED) FROM x WHERE id = 2
+  error 1292 22007 Truncated incorrect INTEGER value: '-1e20'
+>>> b8fe2e45 s1 INSERT INTO c0 SELECT 61, CAST(r AS SIGNED) FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 985e9ba3 s1 INSERT INTO c0 SELECT 62, CAST(r AS SIGNED) FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 0d6fe131 s1 UPDATE x SET d = d + 0 WHERE CAST(r AS SIGNED) > 5 AND id = 1
+  error 1292 22007 Truncated incorrect INTEGER value: '1e20'
+>>> 40a773dc s1 SELECT id, CAST(r AS UNSIGNED) FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_casts.x
+# CAST(r AS UNSIGNED) longlong(21) charset 63 unsigned binary
+  = id | CAST(r AS UNSIGNED)
+  1 | 9223372036854775807
+  2 | 9223372036854775808
+  3 | 18446744073709551615
+  4 | 2
+  rows 4
+  warning 1292 Truncated incorrect INTEGER value: '1e20'
+  warning 1292 Truncated incorrect INTEGER value: '-1e20'
+>>> 90265740 s1 INSERT INTO c0 SELECT 63, CAST(r AS UNSIGNED) FROM x WHERE id = 1
+  error 1292 22007 Truncated incorrect INTEGER value: '1e20'
+>>> e5f65ac2 s1 INSERT INTO c0 SELECT 64, CAST(r AS UNSIGNED) FROM x WHERE id = 2
+  error 1292 22007 Truncated incorrect INTEGER value: '-1e20'
+>>> edf1f59c s1 INSERT INTO c0 SELECT 65, CAST(r AS UNSIGNED) FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8446d49a s1 INSERT INTO c0 SELECT 66, CAST(r AS UNSIGNED) FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 848bab26 s1 UPDATE x SET d = d + 0 WHERE CAST(r AS UNSIGNED) > 5 AND id = 1
+  error 1292 22007 Truncated incorrect INTEGER value: '1e20'
+>>> 65790a77 s1 SELECT id, CAST(f AS SIGNED) FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_casts.x
+# CAST(f AS SIGNED) longlong(21) charset 63 binary
+  = id | CAST(f AS SIGNED)
+  1 | 999999984306749440
+  2 | -999999984306749440
+  3 | -1
+  4 | 2
+  rows 4
+>>> 1f88e4d5 s1 INSERT INTO c0 SELECT 67, CAST(f AS SIGNED) FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 58b1feb7 s1 INSERT INTO c0 SELECT 68, CAST(f AS SIGNED) FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> bd710d61 s1 INSERT INTO c0 SELECT 69, CAST(f AS SIGNED) FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 35ebc50e s1 INSERT INTO c0 SELECT 70, CAST(f AS SIGNED) FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 63a5fa6d s1 UPDATE x SET d = d + 0 WHERE CAST(f AS SIGNED) > 5 AND id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 43292380 s1 SELECT id, CAST(f AS UNSIGNED) FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_casts.x
+# CAST(f AS UNSIGNED) longlong(21) charset 63 unsigned binary
+  = id | CAST(f AS UNSIGNED)
+  1 | 999999984306749440
+  2 | 17446744089402802176
+  3 | 18446744073709551615
+  4 | 2
+  rows 4
+>>> 31a05dd5 s1 INSERT INTO c0 SELECT 71, CAST(f AS UNSIGNED) FROM x WHERE id = 1
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c0dc9b13 s1 INSERT INTO c0 SELECT 72, CAST(f AS UNSIGNED) FROM x WHERE id = 2
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> c92dd559 s1 INSERT INTO c0 SELECT 73, CAST(f AS UNSIGNED) FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f8d80e93 s1 INSERT INTO c0 SELECT 74, CAST(f AS UNSIGNED) FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> de8efd82 s1 UPDATE x SET d = d + 0 WHERE CAST(f AS UNSIGNED) > 5 AND id = 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 98394d79 s1 SELECT id, CAST(d AS SIGNED) FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_casts.x
+# CAST(d AS SIGNED) longlong(21) charset 63 binary
+  = id | CAST(d AS SIGNED)
+  1 | 9223372036854775807
+  2 | -9223372036854775808
+  3 | -1
+  4 | 3
+  rows 4
+  warning 1292 Truncated incorrect DECIMAL value: '100000000000000000000.00'
+  warning 1292 Truncated incorrect DECIMAL value: '-100000000000000000000.00'
+>>> 3337d91a s1 INSERT INTO c0 SELECT 75, CAST(d AS SIGNED) FROM x WHERE id = 1
+  error 1292 22007 Truncated incorrect DECIMAL value: '100000000000000000000.00'
+>>> 725df7c0 s1 INSERT INTO c0 SELECT 76, CAST(d AS SIGNED) FROM x WHERE id = 2
+  error 1292 22007 Truncated incorrect DECIMAL value: '-100000000000000000000.00'
+>>> 84047c0e s1 INSERT INTO c0 SELECT 77, CAST(d AS SIGNED) FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9d916e78 s1 INSERT INTO c0 SELECT 78, CAST(d AS SIGNED) FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4f0fe677 s1 UPDATE x SET d = d + 0 WHERE CAST(d AS SIGNED) > 5 AND id = 1
+  error 1292 22007 Truncated incorrect DECIMAL value: '100000000000000000000.00'
+>>> 46954136 s1 SELECT id, CAST(d AS UNSIGNED) FROM x ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_casts.x
+# CAST(d AS UNSIGNED) longlong(21) charset 63 unsigned binary
+  = id | CAST(d AS UNSIGNED)
+  1 | 18446744073709551615
+  2 | 9223372036854775808
+  3 | 18446744073709551615
+  4 | 3
+  rows 4
+  warning 1292 Truncated incorrect DECIMAL value: '100000000000000000000.00'
+  warning 1292 Truncated incorrect DECIMAL value: '-100000000000000000000.00'
+>>> 1a6a23ab s1 INSERT INTO c0 SELECT 79, CAST(d AS UNSIGNED) FROM x WHERE id = 1
+  error 1292 22007 Truncated incorrect DECIMAL value: '100000000000000000000.00'
+>>> 2957c78a s1 INSERT INTO c0 SELECT 80, CAST(d AS UNSIGNED) FROM x WHERE id = 2
+  error 1292 22007 Truncated incorrect DECIMAL value: '-100000000000000000000.00'
+>>> e297cb1c s1 INSERT INTO c0 SELECT 81, CAST(d AS UNSIGNED) FROM x WHERE id = 3
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> ba90afa2 s1 INSERT INTO c0 SELECT 82, CAST(d AS UNSIGNED) FROM x WHERE id = 4
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f0a21bd8 s1 UPDATE x SET d = d + 0 WHERE CAST(d AS UNSIGNED) > 5 AND id = 1
+  error 1292 22007 Truncated incorrect DECIMAL value: '100000000000000000000.00'
+>>> 9fd264cf s1 SELECT * FROM c0 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from stored_casts.c0
+# v newdecimal(41) charset 63 from stored_casts.c0
+  = id | v
+  1 | 9223372036854775807
+  2 | 9223372036854775807
+  3 | 9223372036854775807
+  4 | 9223372036854775807
+  5 | 9223372036854775807
+  6 | 9223372036854775807
+  7 | 9223372036854775807
+  8 | 9223372036854775807
+  9 | 9223372036854775807
+  10 | 9223372036854775807
+  11 | -1
+  12 | 18446744073709551615
+  13 | -1
+  14 | 18446744073709551615
+  15 | 0
+  16 | 0
+  17 | 2
+  18 | 2
+  19 | 2
+  20 | 2
+  21 | 9223372036854775807
+  22 | 9223372036854775807
+  29 | -1
+  30 | 18446744073709551615
+  33 | -1
+  34 | 18446744073709551615
+  35 | -2
+  36 | 18446744073709551614
+  37 | 0
+  38 | 0
+  47 | -1
+  48 | 18446744073709551615
+  53 | \N
+  54 | \N
+  55 | 2
+  56 | 2
+  57 | -1
+  58 | 18446744073709551615
+  61 | -1
+  62 | 2
+  65 | 18446744073709551615
+  66 | 2
+  67 | 999999984306749440
+  68 | -999999984306749440
+  69 | -1
+  70 | 2
+  71 | 999999984306749440
+  72 | 17446744089402802176
+  73 | 18446744073709551615
+  74 | 2
+  77 | -1
+  78 | 3
+  81 | 18446744073709551615
+  82 | 3
+  rows 54

@@ -536,31 +536,30 @@ pub(crate) fn sweep(code: &Code) {
 
 /// The turn a grant is, when it's a live turn's: (turn, session, bot).
 fn turn_of(code: &Code, grant: &str) -> Option<(String, String, String, bool)> {
+    look_up_turn_of(code, grant).ok().flatten()
+}
+
+fn look_up_turn_of(code: &Code, grant: &str) -> code_sql::Result<Option<(String, String, String, bool)>> {
     code.db
         .sql()
         .query_row("SELECT turn_id, session_id, bot_id, untrusted FROM bot_platform_grants WHERE grant_id = ?", [grant], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)))
         .optional()
-        .ok()
-        .flatten()
 }
 
 /// The turn's grant read outside text (either credential did): every change asks its person from
-/// now on, and it can't show or hand out a credential at all.
-fn distrust(code: &Code, grant: &str) {
+/// now on, and it can't show or hand out a credential at all. An error: it may not be so yet, and
+/// what the turn read is held.
+fn distrust(code: &Code, grant: &str) -> crate::Result<()> {
     // The turn holds outside text for good (`bot_turns.untrusted`), not only while a mark lives:
     // whatever follows it (a parked turn's follow-up, §5.14) starts with its restrictions.
-    if let Err(e) = code.db.sql().execute("UPDATE bot_turns SET untrusted = 1 WHERE id = (SELECT turn_id FROM bot_platform_grants WHERE grant_id = ?)", [grant]) {
-        tracing::warn!(error = %e, grant, "keeping that a turn read outside text");
-    }
-    let Some(p) = code.platform.get() else { return };
+    code.db.sql().execute("UPDATE bot_turns SET untrusted = 1 WHERE id = (SELECT turn_id FROM bot_platform_grants WHERE grant_id = ?)", [grant])?;
+    let Some(p) = code.platform.get() else { return Ok(()) };
     let row: Option<(String, Option<String>, Option<String>)> = code
         .db
         .sql()
         .query_row("SELECT products, projects, connections FROM bot_platform_grants WHERE grant_id = ? AND untrusted = 0", [grant], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .optional()
-        .ok()
-        .flatten();
-    let Some((products, projects, connections)) = row else { return };
+        .optional()?;
+    let Some((products, projects, connections)) = row else { return Ok(()) };
     let products: Vec<String> = serde_json::from_str(&products).unwrap_or_default();
     let projects: Option<Vec<String>> = projects.and_then(|p| serde_json::from_str(&p).ok());
     let connections: Vec<String> = connections.and_then(|c| serde_json::from_str(&c).ok()).unwrap_or_default();
@@ -568,28 +567,31 @@ fn distrust(code: &Code, grant: &str) {
     match p.set_rules(grant, &rules) {
         Ok(()) => {
             let _ = code.db.sql().execute("UPDATE bot_platform_grants SET untrusted = 1 WHERE grant_id = ?", [grant]);
+            Ok(())
         }
-        Err(e) => tracing::warn!(error = %e, grant, "narrowing a turn's grant after outside text"),
+        Err(e) => {
+            tracing::warn!(error = %e, grant, "narrowing a turn's grant after outside text");
+            Err(crate::Error::Unavailable("a turn that read outside text couldn't be narrowed just now".into()))
+        }
     }
 }
 
 /// roll code's token of a turn was marked (its own MCP server's guard): the turn's grant is marked
 /// the same.
-pub(crate) fn token_marked(code: &Code, turn: &str, untrusted: Option<&str>, private: Option<&str>) {
+pub(crate) fn token_marked(code: &Code, turn: &str, untrusted: Option<&str>, private: Option<&str>) -> crate::Result<()> {
     // Kept for good on the turn, as [`distrust`] keeps it, grant or not.
-    if untrusted.is_some()
-        && let Err(e) = code.db.sql().execute("UPDATE bot_turns SET untrusted = 1 WHERE id = ?", [turn])
-    {
-        tracing::warn!(error = %e, turn, "keeping that a turn read outside text");
+    if untrusted.is_some() {
+        code.db.sql().execute("UPDATE bot_turns SET untrusted = 1 WHERE id = ?", [turn])?;
     }
-    let Some(p) = code.platform.get() else { return };
-    let grants: Vec<String> = code.db.sql().query("SELECT grant_id FROM bot_platform_grants WHERE turn_id = ? AND retired_at IS NULL", [turn], |r| r.get(0)).unwrap_or_default();
+    let Some(p) = code.platform.get() else { return Ok(()) };
+    let grants: Vec<String> = code.db.sql().query("SELECT grant_id FROM bot_platform_grants WHERE turn_id = ? AND retired_at IS NULL", [turn], |r| r.get(0))?;
     for g in grants {
         p.mark(&g, untrusted, private);
         if untrusted.is_some() {
-            distrust(code, &g);
+            distrust(code, &g)?;
         }
     }
+    Ok(())
 }
 
 /// Inside a write: a running turn's token was handed marks (`mcp_flow::give`): its grant is marked
@@ -606,16 +608,26 @@ pub(crate) fn flush_marks(code: &Code) {
     }
     let turns: Vec<String> = code.db.sql().query("SELECT turn_id FROM bot_platform_marks_out LIMIT 50", (), |r| r.get(0)).unwrap_or_default();
     for t in turns {
-        // Claimed before the marks are read: a mark handed after the read sets the row again, and
-        // the next flush takes it (never read, then deleted with it).
-        match code.db.sql().execute("DELETE FROM bot_platform_marks_out WHERE turn_id = ?", [t.as_str()]) {
-            Ok(n) if n > 0 => {}
-            _ => continue,
-        }
-        let tokens: Vec<String> = code.db.sql().query("SELECT hash FROM owner_tokens WHERE turn_id = ?", [t.as_str()], |r| r.get(0)).unwrap_or_default();
-        for hash in tokens {
-            let (u, pr) = crate::mcp_flow::marks_of_hash(code, &hash);
-            token_marked(code, &t, u.as_ref().map(|m| m.1.as_str()), pr.as_ref().map(|m| m.1.as_str()));
+        let marks = |c: &Conn<'_>| -> code_sql::Result<Vec<(crate::mcp_flow::Pair, crate::mcp_flow::Pair)>> {
+            let tokens = c.query("SELECT hash FROM owner_tokens WHERE turn_id = ? ORDER BY hash", [t.as_str()], |r| r.get::<_, String>(0))?;
+            tokens.iter().map(|hash| crate::mcp_flow::marks_in(c, hash)).collect()
+        };
+        let flushed = || -> crate::Result<()> {
+            let set = code.db.sql().read(marks)?;
+            for (u, p) in &set {
+                token_marked(code, &t, u.as_ref().map(|m| m.1.as_str()), p.as_ref().map(|m| m.1.as_str()))?;
+            }
+            // Done only once they're set, and only if none was handed meanwhile, seen in the same write: the next flush takes that.
+            code.db.sql().write(|c| {
+                if marks(c)? == set {
+                    c.execute("DELETE FROM bot_platform_marks_out WHERE turn_id = ?", [t.as_str()])?;
+                }
+                Ok::<_, code_sql::Error>(())
+            })?;
+            Ok(())
+        };
+        if let Err(e) = flushed() {
+            tracing::warn!(error = %e, turn = t, "marking a turn's grant; tried again");
         }
     }
 }
@@ -699,9 +711,9 @@ impl Code {
         let (Some(id), Some(grant)) = (approval["id"].as_str(), approval["grant_id"].as_str()) else { return };
         let Some((turn, session, bot_id, distrusted)) = turn_of(self, grant) else { return };
         // Whether the turn holds outside text (§5.14): the flow guard asked, or its grant was
-        // narrowed, or its untrusted mark is live. The card says so: the person weighs a yes to
+        // narrowed, or its untrusted mark is live (or can't be read just now). The card says so: the person weighs a yes to
         // words a stranger may have put in the bot's mouth.
-        let outside = approval["flow"].is_string() || distrusted || self.platform.get().is_some_and(|p| p.marks(grant).0.is_some());
+        let outside = approval["flow"].is_string() || distrusted || self.platform.get().is_some_and(|p| p.marks(grant).map_or(true, |m| m.0.is_some()));
         let Ok(Some(t)) = super::turn::turn_by_id(self.db.sql(), &turn) else { return };
         let Ok(Some(bot)) = super::bot_by_id(self.db.sql(), &bot_id) else { return };
         let summary = approval["summary"].as_str().unwrap_or_default();
@@ -837,13 +849,12 @@ impl Code {
 
     /// The flow guard marked a grant (roll's platform MCP): a turn's roll code token is marked the
     /// same, and a turn that read outside text loses `reveal`.
-    pub fn platform_marked(&self, grant: &str, untrusted: bool, what: &str) {
-        let Some((turn, ..)) = turn_of(self, grant) else { return };
+    /// An error: it may not be so yet, and the answer that set the mark is held.
+    pub fn platform_marked(&self, grant: &str, untrusted: bool, what: &str) -> crate::Result<()> {
+        let Some((turn, ..)) = look_up_turn_of(self, grant)? else { return Ok(()) };
         let (u, p) = if untrusted { (Some(what), None) } else { (None, Some(what)) };
-        crate::mcp_flow::mark_turn(self, &turn, u, p);
-        if untrusted {
-            distrust(self, grant);
-        }
+        crate::mcp_flow::mark_turn(self, &turn, u, p)?;
+        if untrusted { distrust(self, grant) } else { Ok(()) }
     }
 
     /// A grant's request made a resource: a receipt on the turn whose grant it is, linking the

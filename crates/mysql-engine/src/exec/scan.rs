@@ -105,7 +105,9 @@ impl ScanCursor {
                     let mut bounds = [None, None];
                     for (out, b) in bounds.iter_mut().zip([&r.low, &r.high]) {
                         if let Bound::Included(x) | Bound::Excluded(x) = b {
-                            *out = Some((block.value(cx, x, &base).await?, &x.ty, matches!(b, Bound::Included(_))));
+                            let v = block.value(cx, x, &base).await?;
+                            let v = if matches!(x.kind, ExprKind::Const(_)) { v } else { number_in(v, &x.ty, parts.get(r.prefix.len()).map(|(_, p)| p)) };
+                            *out = Some((v, &x.ty, matches!(b, Bound::Included(_))));
                         }
                     }
                     let [low, high] = bounds;
@@ -391,6 +393,20 @@ fn apart(v: Value, is_low: bool, env: &Env) -> Value {
     match (v, &env.zone) {
         (Value::Timestamp(t), Zone::Named(_)) => Value::Timestamp(if is_low { t - MOST } else { t + MOST }),
         (v, _) => v,
+    }
+}
+
+/// The number a text of a row says, to look for: whether it says one is asked when a row is compared with it.
+fn number_in(v: Value, ty: &Type, part: Option<&KeyPart>) -> Value {
+    match (&v, part) {
+        (Value::Bytes(b), Some(p)) if p.ty.is_numeric() && ty.is_string() && !ty.literal_bits && ty.charset().is_ascii_based() => {
+            // (An integer has all its digits.)
+            let exact = std::str::from_utf8(b).is_ok_and(|s| s.parse::<i128>().is_ok());
+            let n = cast::parse_real(b).0;
+            // (The key of `.5x` is 1: the row that has it isn't equal, but it is what refuses the text.)
+            if exact { v } else { Value::Real(if p.ty.is_integer() { n.round() } else { n }) }
+        }
+        _ => v,
     }
 }
 

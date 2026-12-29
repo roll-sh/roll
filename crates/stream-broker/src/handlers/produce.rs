@@ -65,7 +65,7 @@ pub fn append(b: &Broker, stream: &Stream, topic: &Topic, p: &Arc<Partition>, ba
         // Object storage isn't taking the write-ahead log: don't pile up what can't be acknowledged.
         return Err(KafkaError::new(ResponseError::NotEnoughReplicas, "object storage is not keeping up; retry"));
     }
-    let log = b.log(topic, p)?;
+    let log = b.log_to_write(stream, topic, p)?;
     let e = topic.effective();
     if e.compact {
         // Compaction keeps the latest record per key, so every record needs one.
@@ -138,9 +138,9 @@ pub async fn produce(ctx: Ctx, req: ProduceRequest) -> Handled {
                                 Some(_) => ctx
                                     .b
                                     .txns
-                                    .verify(&ctx.stream.id, h.producer_id, h.producer_epoch, &topic.name, p.index)
+                                    .verify(&ctx.b, &ctx.stream.id, h.producer_id, h.producer_epoch, &topic.name, p.index)
                                     .await
-                                    .map_err(KafkaError::code),
+                                    .map_err(|e| KafkaError::code(if e == ResponseError::NotCoordinator { ResponseError::NotLeaderOrFollower } else { e })),
                             };
                             break;
                         }

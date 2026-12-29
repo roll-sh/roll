@@ -68,9 +68,7 @@ impl Apps {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_u64().filter(|m| (256..=16384).contains(m)).ok_or_else(|| Error::BadRequest("memory_mb is 256–16384".into()))? as u32),
         };
-        if self.capped(service) {
-            return Err(Error::Refused(Code::SpendLimit, "this project reached its spending limit for the month".into()));
-        }
+        self.refuse_capped(service)?;
         let live = self.load_live(service, env).await?;
         if live.paused() {
             return Err(Error::Refused(Code::Paused, "this environment is paused: resume it to run a job".into()));

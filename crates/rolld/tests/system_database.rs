@@ -70,17 +70,44 @@ async fn a_node_answers_while_the_system_database_doesnt() {
     direct.set_port(Some(port)).unwrap();
     direct.set_path(&name);
 
-    let home = tempfile::tempdir().unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rolld"));
-    cmd.env_clear().env("PATH", home.path()).env("ROLL_HOME", home.path()).env("RUST_LOG", "info");
-    // As a node of the fleet: two threads for all requests.
-    cmd.env("TOKIO_WORKER_THREADS", "2").env("ROLL_SYSTEM_DB_CONNECTIONS", "7").env("ROLL_SYSTEM_DATABASE", direct.as_str());
-    cmd.env("ROLL_PRODUCTS", "code,streams").env("ROLL_ADMIN_TOKEN", ADMIN);
-    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
-    let mut rolld = Ends(cmd.spawn().expect("rolld starts"));
-    let api = started.addrs(&mut rolld.0).await.url("api");
-
     let http = reqwest::Client::new();
+    // The object storage of a node that is one of several: another rolld's.
+    let homes = tempfile::tempdir().unwrap();
+    let start = async |name: &str, products: &str, env: &[(&str, &str)]| {
+        let home = homes.path().join(name);
+        std::fs::create_dir_all(&home).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rolld"));
+        cmd.env_clear().env("PATH", &home).env("ROLL_HOME", &home).env("RUST_LOG", "info").env("ROLL_PRODUCTS", products).env("ROLL_ADMIN_TOKEN", ADMIN);
+        cmd.envs(env.iter().copied());
+        let started = common::on_any_port(&mut cmd, common::LISTENERS, &home);
+        let mut rolld = Ends(cmd.spawn().expect("rolld starts"));
+        let addrs = started.addrs(&mut rolld.0).await;
+        (rolld, started, addrs)
+    };
+    let (id, secret) = ("systemdatabasetest", ADMIN);
+    let (_storage, _, addrs) = start("storage", "storage", &[("ROLL_S3_ACCESS_KEY", id), ("ROLL_S3_SECRET_KEY", secret)]).await;
+    let made = http.post(format!("{}/v1/storage/buckets", addrs.url("api"))).bearer_auth(ADMIN).json(&json!({ "name": "roll-data" })).send().await.unwrap();
+    assert!(made.status().is_success(), "{}", made.text().await.unwrap());
+    let s3 = addrs.url("s3");
+
+    // As a node of the fleet: two threads for all requests, and what the streams' catalog holds is in the system database.
+    let env = [
+        ("TOKIO_WORKER_THREADS", "2"),
+        ("ROLL_SYSTEM_DB_CONNECTIONS", "7"),
+        ("ROLL_SYSTEM_DATABASE", direct.as_str()),
+        ("ROLL_CLUSTER_SECRET", "0123456789abcdef0123456789abcdef0123456789abcdef"),
+        ("ROLL_SECRET_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        ("ROLL_NODE_ID", "one"),
+        ("ROLL_ADVERTISE_URL", "http://127.0.0.1:1"),
+        ("ROLL_S3_BUCKET", "roll-data"),
+        ("ROLL_S3_ENDPOINT", &s3),
+        ("AWS_ACCESS_KEY_ID", id),
+        ("AWS_SECRET_ACCESS_KEY", secret),
+        ("AWS_REGION", "us-east-1"),
+    ];
+    let (rolld, started, addrs) = start("node", "code,streams", &env).await;
+    let api = addrs.url("api");
+
     let post = async |path: &str, body: serde_json::Value| {
         let r = http.post(format!("{api}{path}")).bearer_auth(ADMIN).json(&body).send().await.unwrap();
         assert!(r.status().is_success(), "{path}: {} {}", r.status(), started.tail());
@@ -102,6 +129,22 @@ async fn a_node_answers_while_the_system_database_doesnt() {
             unanswered.push(at);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let token = format!("rlc_{}", "0".repeat(48));
+    // By now nobody waits for it any more, and who asks for what is in it is to ask again: also a login, which nobody can tell to be
+    // wrong (git would forget it). (Every ten seconds one call goes through all the same and waits. That may be one of these, not two.)
+    let mut one_waited = false;
+    for ask in [
+        each_new.get(format!("{api}/v1/code/owners")).bearer_auth(ADMIN),
+        each_new.get(format!("{api}/v1/code/owners")).bearer_auth(&token),
+        each_new.get(format!("{api}/git/acme/app.git/info/refs?service=git-upload-pack")).basic_auth("ada", Some(&token)),
+    ] {
+        let r = match ask.try_clone().unwrap().send().await {
+            Err(e) if e.is_timeout() && !std::mem::replace(&mut one_waited, true) => ask.send().await.unwrap(),
+            r => r.unwrap(),
+        };
+        let (status, again) = (r.status(), r.headers().contains_key("retry-after"));
+        assert!(status == 503 && again, "{status} {}\n{}", r.text().await.unwrap(), started.tail());
     }
     quiet.send(false).unwrap();
     assert!(unanswered.is_empty(), "nobody answered at {unanswered:.1?}\n{}", started.tail());

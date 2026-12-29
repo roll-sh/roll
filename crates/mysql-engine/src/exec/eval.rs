@@ -4,7 +4,7 @@ use super::work::Charge;
 use super::{hashes, key_part};
 use crate::fulltext::{Found, Search};
 use crate::kept::UserVars;
-use crate::plan::{By, Compare, Expr, ExprKind, Function, StoredCall, Subquery, Takes};
+use crate::plan::{By, Compare, Expr, ExprKind, Function, StoredCall, Subquery, Takes, Words};
 use crate::userlocks::LockCall;
 use mysql_types::func::Volatility;
 use mysql_types::{Env, Error, Row, Type, Value, cast, value};
@@ -196,11 +196,21 @@ impl Scope<'_> {
             ExprKind::In(a, list, values) => {
                 let x = self.eval(a, row)?;
                 if x.is_null() {
+                    // (A change reads what a row has in the list also where its own column is NULL.)
+                    if list.len() > 1 && self.env.writing && self.env.mode.strict && matches!(a.kind, ExprKind::Slot(_) | ExprKind::Outer(..)) {
+                        for (b, by) in list.iter().filter(|(b, _)| !matches!(b.kind, ExprKind::Const(_) | ExprKind::Refused(_))) {
+                            let y = self.eval(b, row)?;
+                            by.0.read_right(&y, self.env)?;
+                        }
+                    }
                     return Ok(Value::Null);
                 }
                 if let Some(v) = values {
                     let mut key = Vec::new();
-                    super::key_part(&x, &a.ty, &v.by, self.env, &mut key)?;
+                    match v.by.0.by == mysql_types::compare::As::Decimal {
+                        true => super::exact_part(&x, &mut key),
+                        false => super::key_part(&x, &a.ty, &v.by, self.env, &mut key)?,
+                    }
                     let found = v.keys.contains(&key);
                     return Ok(truth(if !found && v.null { None } else { Some(found) }));
                 }
@@ -275,7 +285,12 @@ impl Scope<'_> {
                 }
                 return self.or_null(otherwise, &e.ty, row);
             }
-            ExprKind::Cast(a) => return self.eval_as(a, &e.ty, row),
+            // (To its own type: with the digits that shows, `digits::as_shown`.)
+            ExprKind::Cast(a) => {
+                let mut v = self.eval_as(a, &e.ty, row)?;
+                super::stored(&mut v, &e.ty);
+                return Ok(v);
+            }
             ExprKind::Call { function, args } => {
                 let mut values = Vec::with_capacity(args.len());
                 let mut chosen = Chosen::All;
@@ -383,7 +398,7 @@ impl Scope<'_> {
             }
             ExprKind::Exists(n) => truth(Some(!self.answer(*n, 1)?.is_empty())),
             // `a IN (query)`, where equal values have equal keys.
-            ExprKind::Quantified { op: Compare::Eq, all: false, left, query } if left.len() == 1 && hashes(&left[0].1, &left[0].0.ty, &self.subqueries[*query].query.columns[0].ty) => {
+            ExprKind::Quantified { op: Compare::Eq, all: false, left, query, .. } if left.len() == 1 && hashes(&left[0].1, &left[0].0.ty, &self.subqueries[*query].query.columns[0].ty) => {
                 let (a, by) = &left[0];
                 let v = self.eval(a, row)?;
                 let answers = self.answers;
@@ -395,10 +410,34 @@ impl Scope<'_> {
                     return Ok(Value::Null);
                 }
                 let mut key = Vec::new();
-                key_part(&v, &a.ty, by, self.env, &mut key)?;
+                match by.0.by == mysql_types::compare::As::Decimal {
+                    true => super::exact_part(&v, &mut key),
+                    false => key_part(&v, &a.ty, by, self.env, &mut key)?,
+                }
                 truth(if set.keys.contains(&key) { Some(true) } else if set.null { None } else { Some(false) })
             }
-            ExprKind::Quantified { op, all, left, query } => {
+            // Of a text beside numbers the same, but one that is no number is an error: where only the rows of its key are
+            // compared with it, if there is one.
+            ExprKind::Quantified { op: Compare::Eq, all: false, left, query, words } if left.len() == 1 && super::is_text_in_numbers(&left[0].1, &left[0].0.ty, &self.subqueries[*query].query.columns[0].ty) => {
+                let (a, by) = &left[0];
+                let v = self.eval(a, row)?;
+                let answers = self.answers;
+                let Some(Answer::Set(set)) = &answers[*query] else { return Err(Stop::Needs(vec![(*query, Want::Set(by.clone()))])) };
+                if set.keys.is_empty() && !set.null {
+                    return Ok(truth(Some(false)));
+                }
+                let Value::Bytes(text) = &v else { return Ok(Value::Null) };
+                let mut key = Vec::new();
+                key_part(&Value::Real(mysql_types::cast::parse_real(text).0), &Type::double(), by, self.env, &mut key)?;
+                let found = set.keys.contains(&key);
+                // (Nothing is said of an ENUM's text.)
+                let is_member = matches!(&a.kind, ExprKind::Cast(e) if matches!(e.ty.kind, mysql_types::Kind::Enum | mysql_types::Kind::Set));
+                if !is_member && (!self.env.writing || !self.env.mode.strict) || *words == Words::Compared || found && *words == Words::Found {
+                    mysql_types::cast::to_f64(&v, &a.ty, self.env)?;
+                }
+                truth(if found { Some(true) } else if set.null { None } else { Some(false) })
+            }
+            ExprKind::Quantified { op, all, left, query, .. } => {
                 let mut l = Vec::with_capacity(left.len());
                 for (a, by) in left {
                     l.push((self.eval(a, row)?, by));
@@ -452,7 +491,7 @@ impl Scope<'_> {
         if v.is_null() || e.ty == *ty {
             return Ok(v);
         }
-        let made = mysql_types::cast::cast(&v, &e.ty, ty, self.env)?;
+        let made = mysql_types::cast::cast_of_a_row(&v, &e.ty, ty, self.env)?;
         // A document may be long, but the text of one that a function made may not: a text in a document in a text …
         // doubles with each.
         let made_by = match &e.kind {
