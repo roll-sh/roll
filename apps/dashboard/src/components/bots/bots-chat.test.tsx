@@ -4,10 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BotRow, Chat, PlatformCall, SessionView } from "@/lib/bots-api";
 import { logOf, request, session, step, T0, turn } from "@/test/bots";
 import { forgetDrafts } from "@/lib/drafts";
+import type { OwnerContext } from "./owner-context";
 import { applyTeamEvent, chatChanged, putTeamChat, resetTeam, teamRow, useTeam } from "@/lib/bots-team";
 import { useBotStream } from "@/lib/bots-live";
 
-const bots = vi.hoisted(() => ({ chat: vi.fn(), readChat: vi.fn(), undoAction: vi.fn(), say: vi.fn(), answer: vi.fn() }));
+const bots = vi.hoisted(() => ({ chat: vi.fn(), readChat: vi.fn(), undoAction: vi.fn(), say: vi.fn(), answer: vi.fn(), instructions: vi.fn(), schedules: vi.fn() }));
 vi.mock("@/lib/bots-api", async (orig) => ({ ...(await orig()), viewerBots: bots }));
 vi.mock("@/lib/bots-live", async (orig) => ({ ...(await orig()), useBotStream: vi.fn(() => true) }));
 // The viewer is the card's own person, the one who may answer it.
@@ -37,7 +38,7 @@ const changed = vi.fn();
 const openAccess = vi.fn();
 function Open({ composer }: { composer: boolean }) {
   const c = useChat(rev, "ada");
-  if (composer) return <Conversation bot={rev} c={c} ctx={null} form="dock" onAccess={openAccess} />;
+  if (composer) return <Conversation bot={rev} c={c} ctx={{ settings: {}, options: { manage: true } } as unknown as OwnerContext} form="dock" onAccess={openAccess} />;
   if (!c.chat) return <p>Loading</p>;
   return <ChatTranscript ctx={{ owner: "acme", handle: "rev", chat: c.chat, plan: { turn: null, items: [] }, routine: () => null, onChanged: changed }} fresh={c.chat.fresh} empty={<p>Say hi</p>} start={null} />;
 }
@@ -66,6 +67,25 @@ afterEach(() => {
 });
 
 describe("a bot's one chat", () => {
+  it("asks a new bot's person when it does its job, until it has a routine", async () => {
+    bots.chat.mockImplementation(async () => ({ ...chat(), turns: [], fresh: [] }));
+    bots.instructions.mockResolvedValue({ rev: 1, text: "## Your job\n\nLabel new issues.\n\n## How you work\n" });
+    bots.schedules.mockResolvedValue([]);
+    const first = show(true);
+    expect(await screen.findByText(/When should I do my job on my own/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Every weekday at 9:00" }));
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message Rev" }).value).toContain(`every weekday at 9:00 (${zone} time)`);
+    // Nothing is sent, or set up, until the person sends it.
+    expect(bots.say).not.toHaveBeenCalled();
+
+    first.unmount();
+    bots.schedules.mockResolvedValue([{ id: "bsc_1" }]);
+    show(true);
+    expect(await screen.findByRole("button", { name: "Fix the failing checks" })).toBeInTheDocument();
+    expect(screen.queryByText(/When should I do my job/)).toBeNull();
+  });
+
   it("tells the bot which page the person is on, shows it as a link under their words, and leaves it out when they say so", async () => {
     history.replaceState(null, "", "/dashboard/agents/project/prj_1");
     document.title = "api · Workspaces · roll";
