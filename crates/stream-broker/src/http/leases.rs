@@ -5,6 +5,9 @@
 //! between requests with no join/sync protocol. Offsets go to the same table Kafka groups
 //! use, so `kafka-consumer-groups` shows HTTP groups and their lag.
 //!
+//! On the fleet leases are in the memory of the stream's owner and end with its tenure: the next one,
+//! the same node after a while too, starts from what's committed.
+//!
 //! Commit modes:
 //! - `auto` (default): what a consumer received is committed on its next read or when it
 //!   leaves — at-least-once, like the Kafka client's auto-commit. If the consumer vanishes,
@@ -18,6 +21,7 @@ use crate::broker::{Stream, Topic};
 use crate::error::KafkaError;
 use crate::ids::{now, random_string};
 use crate::store::OffsetRow;
+use kafka_protocol::ResponseError;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -46,6 +50,8 @@ struct Lease {
 
 #[derive(Default)]
 struct Group {
+    /// The stream's tenure it belongs to (fleet).
+    tenure: Option<i64>,
     /// `(topic, partition) → lease`.
     leases: HashMap<(String, i32), Lease>,
     /// Consumers and when their lease window ends.
@@ -69,7 +75,19 @@ impl Group {
 }
 
 #[derive(Default)]
-pub struct Leases(Mutex<HashMap<(String, String), Group>>);
+pub struct Leases(Mutex<Groups>);
+
+type Groups = HashMap<(String, String), Group>;
+
+/// `group` of `stream`, if it's one of this `tenure`.
+fn of_tenure<'a>(map: &'a mut Groups, stream: &Stream, tenure: Option<i64>, group: &str) -> Option<&'a mut Group> {
+    map.get_mut(&(stream.id.clone(), group.to_string())).filter(|g| g.tenure == tenure)
+}
+
+/// `group` of `stream` as it is in the stream's present tenure.
+fn present<'a>(map: &'a mut Groups, stream: &Stream, group: &str) -> Option<&'a mut Group> {
+    of_tenure(map, stream, stream.tenure.generation(), group)
+}
 
 fn rows(items: Vec<(String, i32, i64)>) -> Vec<OffsetRow> {
     let at = now();
@@ -80,10 +98,13 @@ impl Leases {
     /// Renew `consumer`'s leases on `topic` and claim its share; returns `(partition, position)`
     /// to read (marked busy) and offsets to commit first.
     #[allow(clippy::too_many_arguments)]
-    fn claim(&self, stream: &str, group: &str, consumer: &str, topic: &str, partitions: i32, lease: Duration, mode: Mode) -> (Vec<(i32, Option<i64>)>, Vec<OffsetRow>) {
+    fn claim(&self, stream: &str, tenure: Option<i64>, group: &str, consumer: &str, topic: &str, partitions: i32, lease: Duration, mode: Mode) -> (Vec<(i32, Option<i64>)>, Vec<OffsetRow>) {
         let now = Instant::now();
         let mut map = self.0.lock().unwrap();
         let g = map.entry((stream.to_string(), group.to_string())).or_default();
+        if g.tenure != tenure {
+            *g = Group { tenure, ..Default::default() };
+        }
         g.expire(now);
         let commit = if mode == Mode::Auto { g.take_pending(consumer) } else { vec![] };
         g.consumers.insert(consumer.to_string(), now + lease);
@@ -130,9 +151,9 @@ impl Leases {
     }
 
     /// Offsets were committed explicitly: nothing is pending below them any more.
-    pub fn committed(&self, stream: &str, group: &str, consumer: Option<&str>, committed: &[OffsetRow]) {
+    pub fn committed(&self, stream: &Stream, group: &str, consumer: Option<&str>, committed: &[OffsetRow]) {
         let mut map = self.0.lock().unwrap();
-        let Some(g) = map.get_mut(&(stream.to_string(), group.to_string())) else { return };
+        let Some(g) = present(&mut map, stream, group) else { return };
         for r in committed {
             if let Some(l) = g.leases.get_mut(&(r.topic.clone(), r.partition))
                 && consumer.is_none_or(|c| c == l.consumer)
@@ -144,19 +165,19 @@ impl Leases {
     }
 
     /// A consumer leaves: its pending offsets (to commit) and its partitions are released.
-    pub fn leave(&self, stream: &str, group: &str, consumer: &str) -> Vec<OffsetRow> {
+    pub fn leave(&self, stream: &Stream, group: &str, consumer: &str) -> Vec<OffsetRow> {
         let mut map = self.0.lock().unwrap();
-        let Some(g) = map.get_mut(&(stream.to_string(), group.to_string())) else { return vec![] };
+        let Some(g) = present(&mut map, stream, group) else { return vec![] };
         let pending = g.take_pending(consumer);
         g.leases.retain(|_, l| l.consumer != consumer || l.busy);
         g.consumers.remove(consumer);
         rows(pending)
     }
 
-    pub fn consumers(&self, stream: &str, group: &str) -> Vec<Value> {
+    pub fn consumers(&self, stream: &Stream, group: &str) -> Vec<Value> {
         let now = Instant::now();
         let mut map = self.0.lock().unwrap();
-        let Some(g) = map.get_mut(&(stream.to_string(), group.to_string())) else { return vec![] };
+        let Some(g) = present(&mut map, stream, group) else { return vec![] };
         g.expire(now);
         let mut by: BTreeMap<String, Vec<Value>> = g.consumers.keys().map(|c| (c.clone(), vec![])).collect();
         for ((t, p), l) in &g.leases {
@@ -170,11 +191,11 @@ impl Leases {
             .collect()
     }
 
-    pub fn groups(&self, stream: &str) -> Vec<String> {
+    pub fn groups(&self, stream: &Stream) -> Vec<String> {
         let now = Instant::now();
         let mut map = self.0.lock().unwrap();
         map.iter_mut()
-            .filter(|((s, _), _)| s == stream)
+            .filter(|((s, _), g)| *s == stream.id && g.tenure == stream.tenure.generation())
             .filter_map(|((_, g), group)| {
                 group.expire(now);
                 (!group.consumers.is_empty()).then(|| g.clone())
@@ -182,10 +203,10 @@ impl Leases {
             .collect()
     }
 
-    pub fn is_active(&self, stream: &str, group: &str) -> bool {
+    pub fn is_active(&self, stream: &Stream, group: &str) -> bool {
         let now = Instant::now();
         let mut map = self.0.lock().unwrap();
-        map.get_mut(&(stream.to_string(), group.to_string())).is_some_and(|g| {
+        present(&mut map, stream, group).is_some_and(|g| {
             g.expire(now);
             !g.consumers.is_empty()
         })
@@ -213,6 +234,7 @@ impl Leases {
 struct Reading<'a> {
     leases: &'a Leases,
     stream: &'a Stream,
+    tenure: Option<i64>,
     group: &'a str,
     consumer: &'a str,
     topic: &'a str,
@@ -225,7 +247,7 @@ impl Reading<'_> {
         self.parts.clear();
         let now = Instant::now();
         let mut map = self.leases.0.lock().unwrap();
-        let Some(g) = map.get_mut(&(self.stream.id.clone(), self.group.to_string())) else { return vec![] };
+        let Some(g) = of_tenure(&mut map, self.stream, self.tenure, self.group) else { return vec![] };
         let mut commit = vec![];
         for (p, o) in pos {
             let Some(l) = g.leases.get_mut(&(self.topic.to_string(), *p)) else { continue };
@@ -252,7 +274,7 @@ impl Drop for Reading<'_> {
             return;
         }
         let mut map = self.leases.0.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(g) = map.get_mut(&(self.stream.id.clone(), self.group.to_string())) else { return };
+        let Some(g) = of_tenure(&mut map, self.stream, self.tenure, self.group) else { return };
         for p in &self.parts {
             if let Some(l) = g.leases.get_mut(&(self.topic.to_string(), *p))
                 && l.consumer == self.consumer
@@ -287,11 +309,16 @@ pub async fn consume(api: &Api, stream: &Stream, topic: &Topic, group: &str, q: 
     let consumer = q.consumer.clone().unwrap_or_else(|| format!("http-{}", random_string(12)));
     let b = &api.b;
 
-    let (claimed, first_commit) = api.leases.claim(&stream.id, group, &consumer, &topic.name, topic.partition_count(), lease, mode);
+    let tenure = stream.tenure.generation();
+    let moved = || ApiError::from(KafkaError::code(ResponseError::NotLeaderOrFollower));
+    if b.fleet.is_some() && tenure.is_none() {
+        return Err(moved());
+    }
+    let (claimed, first_commit) = api.leases.claim(&stream.id, tenure, group, &consumer, &topic.name, topic.partition_count(), lease, mode);
     let parts: Vec<i32> = claimed.iter().map(|(p, _)| *p).collect();
-    let reading = Reading { leases: &api.leases, stream, group, consumer: &consumer, topic: &topic.name, parts: parts.clone() };
+    let reading = Reading { leases: &api.leases, stream, tenure, group, consumer: &consumer, topic: &topic.name, parts: parts.clone() };
     if !first_commit.is_empty() {
-        b.store.commit_offsets(&stream.id, group, &first_commit).map_err(KafkaError::stored)?;
+        b.store.commit_offsets(&stream.id, tenure, group, &first_commit).map_err(KafkaError::stored)?;
     }
     let (records, pos) = {
         let mut pos = BTreeMap::new();
@@ -324,9 +351,13 @@ pub async fn consume(api: &Api, stream: &Stream, topic: &Topic, group: &str, q: 
         };
         (records, pos)
     };
+    // Its next owner doesn't know that these were delivered.
+    if stream.tenure.generation() != tenure {
+        return Err(moved());
+    }
     let now_commit = reading.finish(&pos, lease, mode);
     if !now_commit.is_empty() {
-        b.store.commit_offsets(&stream.id, group, &now_commit).map_err(KafkaError::stored)?;
+        b.store.commit_offsets(&stream.id, tenure, group, &now_commit).map_err(KafkaError::stored)?;
     }
     let commit: Vec<Value> = pos.iter().map(|(p, o)| json!({ "topic": topic.name, "partition": p, "offset": o })).collect();
     Ok(json!({

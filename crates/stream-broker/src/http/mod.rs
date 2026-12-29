@@ -251,7 +251,15 @@ impl IntoResponse for ApiError {
         if self.status == StatusCode::UNAUTHORIZED {
             resp.headers_mut().insert(header::WWW_AUTHENTICATE, header::HeaderValue::from_static("Basic realm=\"roll\""));
         }
+        ask_later(&mut resp);
         resp
+    }
+}
+
+/// A 503 says when to ask again.
+fn ask_later(resp: &mut Response) {
+    if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+        resp.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
     }
 }
 
@@ -729,14 +737,14 @@ async fn list_groups(State(api): S, Path(key): Path<String>) -> ApiResult<Json<V
     for (id, protocol_type, state) in api.b.groups.list(&api.b, &s.id) {
         let (_, lag) = group_lag(&api.b, &s, &id)?;
         let members = api.b.groups.describe(&api.b, &s.id, &id).map(|g| g.members.len()).unwrap_or(0);
-        let http = api.leases.consumers(&s.id, &id);
+        let http = api.leases.consumers(&s, &id);
         out.push(json!({ "group_id": id, "protocol_type": protocol_type, "state": state, "members": members, "http_consumers": http.len(), "lag": lag }));
         seen.insert(id);
     }
-    for id in api.leases.groups(&s.id) {
+    for id in api.leases.groups(&s) {
         if !seen.contains(&id) {
             let (_, lag) = group_lag(&api.b, &s, &id)?;
-            let http = api.leases.consumers(&s.id, &id);
+            let http = api.leases.consumers(&s, &id);
             out.push(json!({ "group_id": id, "protocol_type": "http", "state": "Stable", "members": 0, "http_consumers": http.len(), "lag": lag }));
         }
     }
@@ -746,7 +754,7 @@ async fn list_groups(State(api): S, Path(key): Path<String>) -> ApiResult<Json<V
 async fn get_group(State(api): S, Path((key, group)): Path<(String, String)>) -> ApiResult<Json<Value>> {
     let s = stream_of(&api, &key)?;
     let info = api.b.groups.describe(&api.b, &s.id, &group);
-    let http = api.leases.consumers(&s.id, &group);
+    let http = api.leases.consumers(&s, &group);
     if info.is_none() && http.is_empty() {
         return Err(ApiError::not_found(format!("group {group} not found")));
     }
@@ -762,7 +770,7 @@ async fn get_group(State(api): S, Path((key, group)): Path<(String, String)>) ->
 
 async fn delete_group(State(api): S, Path((key, group)): Path<(String, String)>) -> ApiResult<StatusCode> {
     let s = stream_of(&api, &key)?;
-    if api.leases.is_active(&s.id, &group) {
+    if api.leases.is_active(&s, &group) {
         return Err(ApiError::conflict("the group has active HTTP consumers"));
     }
     api.b.groups.delete(&api.b, &s.id, &group).map_err(KafkaError::code)?;
@@ -783,7 +791,8 @@ struct ResetGroup {
 /// must be inactive.
 async fn reset_group(State(api): S, Path((key, group)): Path<(String, String)>, Json(req): Json<ResetGroup>) -> ApiResult<Json<Value>> {
     let s = stream_of(&api, &key)?;
-    if api.b.groups.is_active(&s.id, &group) || api.leases.is_active(&s.id, &group) {
+    let tenure = s.tenure.generation();
+    if api.b.groups.is_active(&s.id, &group) || api.leases.is_active(&s, &group) {
         return Err(ApiError::conflict("stop the group's consumers before resetting offsets"));
     }
     let t = topic_of(&s, &req.topic)?;
@@ -810,7 +819,7 @@ async fn reset_group(State(api): S, Path((key, group)): Path<(String, String)>, 
         };
         rows.push(crate::store::OffsetRow { topic: t.name.clone(), partition: p.index, offset, leader_epoch: -1, metadata: None, committed_at: now() });
     }
-    api.b.store.commit_offsets(&s.id, &group, &rows).map_err(KafkaError::stored)?;
+    api.b.store.commit_offsets(&s.id, tenure, &group, &rows).map_err(KafkaError::stored)?;
     api.leases.drop_group(&s.id, &group);
     let (offsets, lag) = group_lag(&api.b, &s, &group)?;
     Ok(Json(json!({ "group_id": group, "offsets": offsets, "lag": lag })))

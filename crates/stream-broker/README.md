@@ -125,7 +125,9 @@ default lets a client that has signed in go on.
   same partition a Kafka client would pick.
 - Read with stateless cursors, with long polling, or as Server-Sent Events.
 - Server-managed groups lease partitions to consumers and commit for them. These are the same
-  committed offsets that Kafka groups see.
+  committed offsets that Kafka groups see. The leases are in the memory of the stream's owner and end
+  with its tenure: after a move consumers go on from what's committed.
+- A request that a move cuts off answers 503 with `Retry-After`.
 - Confluent REST v3 and the control plane (streams, keys, topics, configs, usage) are under the same
   router.
 

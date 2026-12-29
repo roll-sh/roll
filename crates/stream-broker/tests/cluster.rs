@@ -1207,7 +1207,7 @@ async fn a_stream_claimed_elsewhere_is_served_again_whichever_write_notices() {
     let (a, b, stream) = (owner.broker.clone(), other.broker.clone(), id.clone());
     blocking(move || {
         b.store.claim(&stream, "somebody").unwrap();
-        assert!(a.store.commit_offsets(&stream, "g", &[row]).is_err());
+        assert!(a.store.commit_offsets(&stream, a.store.tenure(&stream), "g", &[row]).is_err());
     })
     .await;
     let started = Instant::now();
@@ -1363,4 +1363,55 @@ async fn taken_over_with_a_gap(left: Left, policy: &str, served: bool) {
     assert_eq!(append(&c, "state", &[("f", Some("6"))]).await, 5);
     let want: &[usize] = if left == Left::Compacted { &[1, 5, 6] } else { &[5, 6] };
     assert_eq!(consume(&c, "state", want.len()).await, want, "{left:?}, {policy}");
+}
+
+/// A read by an HTTP consumer of group `g`.
+async fn read_as(n: &TestNode, consumer: &str, more: &str) -> reqwest::Response {
+    reqwest::get(format!("{}/v1/streams/test/topics/out/records?group=g&consumer={consumer}{more}", n.http)).await.unwrap()
+}
+
+async fn values(r: reqwest::Response) -> Vec<String> {
+    let status = r.status();
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert!(status.is_success(), "{status}: {v}");
+    v["records"].as_array().unwrap().iter().map(|r| r["value"].as_str().unwrap().to_string()).collect()
+}
+
+/// An HTTP consumer's group went on elsewhere while this node didn't have the stream. When it's back
+/// its consumers go on from what's committed, not from where this node saw them last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn http_consumers_go_on_from_what_is_committed() {
+    let f = Fleet::new(Kind::Memory, "http-group").unwrap();
+    let a = f.nodes(&["a"]).await.remove(0);
+    let (id, b) = (stream_id(&a), a.broker.clone());
+    for i in 0..5 {
+        assert!(http_produce(&a.http, "out", &i.to_string()).await.status().is_success());
+    }
+    assert_eq!(values(read_as(&a, "c", "&limit=2").await).await, ["0", "1"]);
+    next_tenure(&a, &id).await;
+    // (What the owner in between committed.)
+    let row = stream_broker::store::OffsetRow { topic: "out".into(), partition: 0, offset: 4, leader_epoch: -1, metadata: None, committed_at: stream_broker::ids::now() };
+    b.store.commit_offsets(&id, b.store.tenure(&id), "g", &[row]).unwrap();
+    assert_eq!(values(read_as(&a, "c", "").await).await, ["4"]);
+    assert_eq!(b.store.offsets(&id, "g").unwrap()[0].offset, 4);
+    // It's delivered again to whoever comes next if this one never does.
+    next_tenure(&a, &id).await;
+    assert_eq!(values(read_as(&a, "d", "").await).await, ["4"]);
+}
+
+/// The stream moves while a consumer's read waits for records: it hears that it should ask again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn an_http_read_beside_a_move_is_asked_again() {
+    let f = Fleet::new(Kind::Memory, "http-move").unwrap();
+    let a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    assert!(http_produce(&a.http, "out", "0").await.status().is_success());
+    assert_eq!(values(read_as(&a, "c", "").await).await, ["0"]);
+    let (waits, ()) = tokio::join!(read_as(&a, "c", "&wait_ms=8000"), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        next_tenure(&a, &id).await;
+        assert!(http_produce(&a.http, "out", "1").await.status().is_success());
+    });
+    assert_eq!(waits.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(waits.headers()["retry-after"], "1");
 }

@@ -325,7 +325,7 @@ async fn offsets_expire_once_a_group_stays_empty() {
         send(&p, "quiet", "k", "v");
         p.flush(T).unwrap();
         let row = OffsetRow { topic: "quiet".into(), partition: 0, offset: 0, leader_epoch: -1, metadata: None, committed_at: stream_broker::ids::now() - 3600 };
-        b.store.commit_offsets(&stream, "g", &[row]).unwrap();
+        b.store.commit_offsets(&stream, None, "g", &[row]).unwrap();
         let left = || {
             b.groups.expire_offsets(&b);
             b.store.offsets(&stream, "g").unwrap().len()

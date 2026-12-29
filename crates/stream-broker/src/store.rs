@@ -877,8 +877,9 @@ impl Store {
 
     // ── offsets ──
 
-    pub fn commit_offsets(&self, stream: &str, group: &str, rows: &[OffsetRow]) -> anyhow::Result<()> {
-        self.fenced(stream, |c| {
+    /// Under the tenure the request began in: an earlier one's positions may be behind by now.
+    pub fn commit_offsets(&self, stream: &str, tenure: Option<i64>, group: &str, rows: &[OffsetRow]) -> anyhow::Result<()> {
+        self.fenced_by(stream, tenure, |c| {
             for r in rows {
                 c.execute(
                     &format!("INSERT INTO offsets (stream_id, group_id, {OFFSET_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) {LAST_OFFSET_WINS}"),
@@ -1194,8 +1195,8 @@ mod tests {
         let (s, _d) = store();
         stream(&s, "st_a");
         let row = |p, o, at| OffsetRow { topic: "t".into(), partition: p, offset: o, leader_epoch: 0, metadata: Some("m".into()), committed_at: at };
-        s.commit_offsets("st_a", "g", &[row(0, 10, 100), row(1, 20, 200)]).unwrap();
-        s.commit_offsets("st_a", "g", &[row(0, 11, 300)]).unwrap();
+        s.commit_offsets("st_a", None, "g", &[row(0, 10, 100), row(1, 20, 200)]).unwrap();
+        s.commit_offsets("st_a", None, "g", &[row(0, 11, 300)]).unwrap();
         assert_eq!(s.offsets("st_a", "g").unwrap(), vec![row(0, 11, 300), row(1, 20, 200)]);
         assert_eq!(s.offset_groups("st_a").unwrap(), vec!["g".to_string()]);
         assert_eq!(s.expire_offsets("st_a", &["g".into()], 250).unwrap(), 1);
