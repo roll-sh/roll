@@ -44,9 +44,7 @@ export function AvatarMenu({ viewer }: { viewer: Extract<Viewer, { status: "sign
       <div
         role="menu"
         inert={!open}
-        className={`absolute top-[calc(100%+8px)] right-0 z-50 pop w-64 origin-top-right rounded-xl p-1.5 transition-[opacity,scale] duration-150 ease-out-soft motion-reduce:transition-none ${
-          open ? "scale-100 opacity-100" : "pointer-events-none scale-95 opacity-0"
-        }`}
+        className={`absolute top-[calc(100%+8px)] right-0 z-50 pop w-64 origin-top-right rounded-xl p-1.5 pop-fold`}
       >
         <div className="px-2.5 pt-1.5 pb-2.5">
           <p className="truncate text-[13px] font-medium">{name}</p>

@@ -199,7 +199,7 @@ export function StepsLine({ part, waits, sure, lost, over = false, ...line }: { 
   const place = usePlace<HTMLDivElement>(part, !there || (waits && lost) ? "lost" : waits ? "grey" : "here", "there");
   if (!there && !held) return null;
   return (
-    <div ref={place} aria-hidden={!there || undefined} className={there ? "" : "invisible"}>
+    <div ref={place} aria-hidden={!there || undefined} data-room={there ? undefined : "all"} className={there ? "" : "invisible"}>
       <NextSteps key={String(there)} {...line} whole={false} grey={!there || (waits && !lost)} />
     </div>
   );

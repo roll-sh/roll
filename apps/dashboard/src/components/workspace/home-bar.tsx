@@ -1,8 +1,9 @@
-import { useLocation } from "@tanstack/react-router";
 import { House, Plus } from "lucide-react";
 import { Link } from "@/components/link";
 import { tabLink } from "@/components/tab-link";
+import { usePagePath } from "@/components/shell-context";
 import { appHref } from "@/lib/app-path";
+import { contextOf, useSpace } from "@/lib/desks";
 import { useOrgs } from "@/lib/org-scope";
 import { ConnectAgent } from "./connect-agent";
 import { openNewProject } from "./new-project-open";
@@ -18,8 +19,10 @@ const TABS = [
  * so an org's Home hasn't got it. On a phone the tabs are all there's room for (`crumbOnPhone`).
  */
 export function HomeCrumb() {
-  const own = useOrgs().scope === "personal";
-  const pathname = useLocation({ select: (l) => l.pathname });
+  // Explore is in their own space: from another one's Home it would leave that.
+  const [space, { scope }] = [useSpace(), useOrgs()];
+  const own = scope === "personal" && contextOf(space) === "personal";
+  const pathname = usePagePath();
   return (
     <>
       <span className={`flex shrink-0 items-center gap-2 ${own ? "max-sm:hidden" : ""}`}>
