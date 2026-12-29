@@ -232,12 +232,14 @@ async fn who_waits_for_something_else_keeps_no_turn_for_long_calls() {
                 late.push(format!("{what}, in {whose}: {answer:?} after {:?}", began.elapsed()));
             }
         }
-        for (n, c) in waits.iter_mut().enumerate() {
+        for (n, c) in waits.iter().enumerate() {
             kills[n / 16].query(&format!("KILL QUERY {}", c.id)).await.unwrap();
-            c.result().await;
         }
         for c in &mut holds {
             c.query(gives).await.unwrap();
+        }
+        for c in &mut waits {
+            c.result().await;
         }
     }
     assert!(late.is_empty(), "{late:#?}");
