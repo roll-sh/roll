@@ -51049,3 +51049,8 @@ ADD FOREIGN KEY has (`fk_columns_fit`), for either side of the key and before a 
 `SELECT d::name k FROM t EXCEPT SELECT k FROM (SELECT k, rank() OVER (ORDER BY k) FROM (SELECT d::name k FROM t) q) m` left rows in an ICU database (rv-a371-5's nest79.py): paths/colls.rs gave the cast name's own "C", where the binder sorts it by its
 input's, the default. A type's own collation counts only where nothing collatable goes in (`common`, `unsaid_collation`). Test locale a371_order_over_joins. **Not copied**: 18.6 finds no row for `name = text` under a collation that isn't
 deterministic, joined by hash or nested loop (its FULL JOIN too), though 'a' equals 'a' there; we find them. **Open, only shown**: 18.6's EXPLAIN has COLLATE "default" on a sort of such a name.
+
+### A DISTINCT that runs hashed gives no order (a371-87)
+
+An INTERSECT or EXCEPT over a join of DISTINCTs under a collation that isn't deterministic lost a row where nested loops, hash joins, sorts and hashed grouping were all disabled (rv-a371-5's nest79.py; before a371-40 too): the plan has the DISTINCT
+sorted, at run time it is judged alone and hashed, and the set operation read its rows as sorted. `same_orders` asks what the DISTINCT really does (`runs_sorted`, `pghash::distinct_order`, which the node itself goes by). Test locale a371_distinct_not_sorted.
