@@ -13,8 +13,15 @@
 //!   table and whatever else, each row is a group and stands in none.
 //! - what rows are sorted by, and what window functions take: where these are written down (`exec`).
 //!
-//! For `a IN (SELECT …)` and EXISTS its plan decides: the same statement compares all digits where the tables are small and the
-//! shown ones where they are large or have an index. Here it is always as it is there with large ones ([`Subquery::shown`]).
+//! What a subquery finds is such a table too, where MySQL finds it once and keeps it ([`Subquery::shown`]); the value beside it has
+//! all its digits. It is kept
+//!
+//! - for IN, `= ANY`, NOT IN and `<> ALL`, where the subquery reads nothing of the row around it and is no UNION, and
+//! - for IN and EXISTS that are a condition of WHERE by themselves, also where it does read that row.
+//!
+//! In an UPDATE or DELETE with an ORDER BY or a LIMIT it never is: there, and in all other places, it is asked anew for each row
+//! and has all its digits. An ENUM or a SET beside its numbers goes by the same: its member's number beside what is kept, else the
+//! number that its text says. (On tables of a few rows MySQL's plan may be another one, and with it the digits: docs/mysql.)
 //!
 //! [`Subquery::shown`]: crate::plan::Subquery::shown
 

@@ -44,6 +44,7 @@ impl Binder<'_> {
     fn expr_here(&mut self, e: &ast::Expr) -> Bound<Expr> {
         use ast::ExprKind as A;
         let (wanted, sits) = (self.wanted.take(), std::mem::take(&mut self.sits));
+        let by_itself = std::mem::take(&mut self.by_itself);
         if let Some(key) = self.group_key(e)? {
             return Ok(key);
         }
@@ -99,9 +100,15 @@ impl Binder<'_> {
                 e
             }
 
-            A::And(list) => logic(ExprKind::And, list.iter().map(|e| self.truth(e)).collect::<Bound<_>>()?),
+            A::And(list) => logic(ExprKind::And, list.iter().map(|e| {
+                self.by_itself = by_itself;
+                self.truth(e)
+            }).collect::<Bound<_>>()?),
             A::Or(list) => logic(or, list.iter().map(|e| self.truth(e)).collect::<Bound<_>>()?),
-            A::Not(a) => self.not(a)?,
+            A::Not(a) => {
+                self.by_itself = by_itself && matches!(a.kind, A::Exists(_));
+                self.not(a)?
+            }
             A::Unary { op: UnaryOp::Neg, expr } => match &expr.kind {
                 // The one integer whose positive half doesn't fit.
                 A::Literal(Literal::Int(n)) if *n == 1 << 63 => typing::constant(Value::Int(i64::MIN), typing::int_type(20)),
@@ -133,12 +140,12 @@ impl Binder<'_> {
                 let op = comparison(*op).ok_or_else(|| Error::unsupported("this operator before ANY or ALL"))?;
                 match (op, all) {
                     // `NOT IN`.
-                    (Compare::Ne, true) => negate(self.quantified(Compare::Eq, false, left, query, true)?, true),
-                    _ => self.quantified(op, *all, left, query, false)?,
+                    (Compare::Ne, true) => negate(self.quantified(Compare::Eq, false, left, query, true, false)?, true),
+                    _ => self.quantified(op, *all, left, query, false, by_itself)?,
                 }
             }
             A::InQuery { expr, query, not } => {
-                let found = self.quantified(Compare::Eq, false, expr, query, *not)?;
+                let found = self.quantified(Compare::Eq, false, expr, query, *not, by_itself && !*not)?;
                 negate(found, *not)
             }
             A::IsNull { expr, not } => {
@@ -146,6 +153,7 @@ impl Binder<'_> {
                 negate(sure(ExprKind::IsNull(Box::new(a))), *not)
             }
             A::IsTruth { expr, value, not } => {
+                self.by_itself = by_itself && *value == Some(true) && !*not;
                 let a = Box::new(self.truth(expr)?);
                 negate(sure(match value {
                     Some(true) => ExprKind::IsTrue(a),
@@ -235,7 +243,7 @@ impl Binder<'_> {
                 self.types.text(Expr { strength: columns[0].strength, ..typing::of(ExprKind::Scalar(n), columns[0].ty.clone(), true) })?
             }
             A::Exists(q) => {
-                self.exists = matches!(self.changes, None | Some(Privileges::INSERT));
+                self.exists = by_itself && !self.asks_anew();
                 let found = self.subquery(q);
                 self.exists = false;
                 let (n, _) = found?;
@@ -711,8 +719,8 @@ impl Binder<'_> {
 
     /// `not`: of `NOT IN`. What a strict change makes of a text there that is no number, beside a column of numbers: MySQL
     /// makes a key of it (0, if it says none), and compares it with the rows that have it. It has one where the column has an
-    /// index, and always for `NOT IN`.
-    fn quantified(&mut self, op: Compare, all: bool, left: &ast::Expr, query: &ast::Query, not: bool) -> Bound<Expr> {
+    /// index, and always for `NOT IN`. `by_itself`: it is a condition of WHERE.
+    fn quantified(&mut self, op: Compare, all: bool, left: &ast::Expr, query: &ast::Query, not: bool, by_itself: bool) -> Bound<Expr> {
         // One value: any of it and all of it are the same.
         if let (Some(one), false) = (alone(query), matches!(left.kind, ast::ExprKind::Row(_))) {
             return self.compare(op, left, one);
@@ -732,10 +740,11 @@ impl Binder<'_> {
         // (A table of its own is made of one.)
         let is_union = !matches!(query.body, ast::QueryBody::Select(_));
         let (query, columns) = self.subquery(query)?;
-        // `= ANY` and `<> ALL`, as MySQL has it for large tables: see `digits`.
-        let keeps = op == Compare::Eq && !all && !is_union && self.keeps_found && !(not && self.changes == Some(Privileges::DELETE));
+        // Of `= ANY` and `<> ALL`: see `digits`.
+        let (is_found, anew) = (op == Compare::Eq && !all, is_union || self.asks_anew());
         let its = &mut self.block().subqueries[query];
-        its.shown = keeps && its.once;
+        its.shown = is_found && !anew && (its.once || by_itself);
+        let as_text = is_found && !its.shown;
         let mut types = columns.iter().map(|c| &c.ty);
         let left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
             (Some(e), _) => Ok(e),
@@ -745,17 +754,29 @@ impl Binder<'_> {
         if columns.len() != left.len() {
             return Err(Error::new(1241, format!("Operand should contain {} column(s)", left.len())).into());
         }
+        // (An ENUM is the number of its member beside what is kept.)
+        let is_member = as_text && matches!((&left[..], &columns[..]), ([e], [c]) if matches!(e.ty.kind, Kind::Enum | Kind::Set) && c.ty.is_numeric());
+        let left = match is_member {
+            true => left.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?,
+            false => left,
+        };
         let right: Vec<Expr> = columns.iter().enumerate().map(|(n, c)| Expr { strength: c.strength, ..typing::column(n, c.ty.clone(), c.nullable) }).collect();
         let indexed = self.block().subqueries[query].query.indexed;
         let words = match &right[..] {
             [r] if op == Compare::Eq && !all && r.ty.kind != Kind::Decimal => match indexed {
-                _ if not || is_union => plan::Words::Never,
+                _ if not || is_union || is_member => plan::Words::Never,
                 true => plan::Words::Found,
                 false => plan::Words::Compared,
             },
+            _ if is_member => plan::Words::Never,
             _ => plan::Words::Compared,
         };
         Ok(self.types.quantified(op, all, left, &right, (query, indexed), words)?)
+    }
+
+    /// A condition of WHERE that is bound now asks its subquery anew for each row of the change.
+    fn asks_anew(&self) -> bool {
+        self.row_by_row && self.asked == 0
     }
 
     /// Bind a query inside this block's expression: its place, and what it answers.

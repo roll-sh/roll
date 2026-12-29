@@ -281,7 +281,10 @@ impl Binder<'_> {
         self.lock_items(locking, &mut from.items)?;
 
         if let Some(f) = &s.filter {
-            let e = self.during("where clause", Phase::Input, |b| b.truth(f))?;
+            let e = self.during("where clause", Phase::Input, |b| {
+                b.by_itself = true;
+                b.truth(f)
+            })?;
             self.types.constants_hold(&e)?;
             conjuncts(e, &mut from.filter);
         }

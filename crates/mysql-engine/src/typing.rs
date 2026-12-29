@@ -952,7 +952,10 @@ impl Typing<'_> {
                 continue;
             }
             let mut key = Vec::new();
-            crate::exec::key_part(v, &e.ty, &out.by, &mut env, &mut key)?;
+            match out.by.0.by == As::Decimal {
+                true => crate::exec::exact_part(v, &mut key),
+                false => crate::exec::key_part(v, &e.ty, &out.by, &mut env, &mut key)?,
+            }
             out.keys.insert(key);
         }
         Ok(Some(Arc::new(out)))

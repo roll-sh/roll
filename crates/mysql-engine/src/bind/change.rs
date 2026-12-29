@@ -235,7 +235,7 @@ impl Binder<'_> {
     }
 
     pub fn update(&mut self, u: &ast::Update) -> Bound<Target> {
-        (self.changes, self.keeps_found) = (Some(Privileges::UPDATE), false);
+        (self.changes, self.row_by_row) = (Some(Privileges::UPDATE), !u.order_by.is_empty() || u.limit.is_some());
         self.rereads = true;
         if let Some(w) = &u.with {
             self.common(w, None)?;
@@ -284,8 +284,7 @@ impl Binder<'_> {
     }
 
     pub fn delete(&mut self, d: &ast::Delete) -> Bound<Target> {
-        // (With tables named before FROM, an order or a limit it is found row by row.)
-        (self.changes, self.keeps_found) = (Some(Privileges::DELETE), d.targets.is_empty() && d.order_by.is_empty() && d.limit.is_none());
+        (self.changes, self.row_by_row) = (Some(Privileges::DELETE), !d.order_by.is_empty() || d.limit.is_some());
         self.rereads = true;
         if let Some(w) = &d.with {
             self.common(w, None)?;
@@ -346,6 +345,7 @@ impl Binder<'_> {
                 return Err(Error::new(1221, format!("Incorrect usage of UPDATE and {what}")).into());
             }
             if let Some(e) = filter {
+                self.by_itself = true;
                 let e = self.truth(e)?;
                 self.types.constants_hold(&e)?;
                 query::conjuncts(e, &mut f.filter);

@@ -207,7 +207,10 @@ impl Scope<'_> {
                 }
                 if let Some(v) = values {
                     let mut key = Vec::new();
-                    super::key_part(&x, &a.ty, &v.by, self.env, &mut key)?;
+                    match v.by.0.by == mysql_types::compare::As::Decimal {
+                        true => super::exact_part(&x, &mut key),
+                        false => super::key_part(&x, &a.ty, &v.by, self.env, &mut key)?,
+                    }
                     let found = v.keys.contains(&key);
                     return Ok(truth(if !found && v.null { None } else { Some(found) }));
                 }
@@ -407,7 +410,7 @@ impl Scope<'_> {
                     return Ok(Value::Null);
                 }
                 let mut key = Vec::new();
-                match by.0.by == mysql_types::compare::As::Decimal && !self.subqueries[*query].shown {
+                match by.0.by == mysql_types::compare::As::Decimal {
                     true => super::exact_part(&v, &mut key),
                     false => key_part(&v, &a.ty, by, self.env, &mut key)?,
                 }
