@@ -541,6 +541,7 @@ impl Session {
             bound: Mutex::new(None),
             plans: Default::default(),
             lit: None,
+            pinned: Default::default(),
         };
         p.plans.lock().param_oids = domains.clone();
         // SELECT ... INTO: its parameters are the query's.
@@ -566,6 +567,7 @@ impl Session {
                 bound: Mutex::new(None),
                 plans: Default::default(),
                 lit: None,
+                pinned: p.pinned.clone(),
             };
             q.plans.lock().param_oids = domains;
             self.infer_params = true;
@@ -866,6 +868,7 @@ impl Session {
                 bound: Mutex::new(None),
                 plans: Default::default(),
                 lit: None,
+                pinned: Default::default(),
             }),
         };
         let q = match &*p.stmt {
@@ -1074,6 +1077,7 @@ impl Session {
             bound: Mutex::new(None),
             plans: Default::default(),
             lit: None,
+            pinned: Default::default(),
         };
         // (As parse analysis and PerformCursorOpen refuse it: before it is planned.)
         let refused = |me: &Self, bq: &crate::sql::binder::BoundQuery| {
@@ -1231,6 +1235,7 @@ impl Session {
                 let allowed = self.state.allow(&self.catalog_now(), Identity::SessionAuthorization, None, false)?;
                 self.state.settings.borrow_mut().act_as(allowed, ActAs::Set { local: false, in_txn: false });
                 self.state.settings.borrow_mut().reset_all();
+                self.state.plans_epoch.set(self.state.plans_epoch.get() + 1);
                 self.prepared.retain(|n, _| n.is_empty());
                 self.prepared_listed = false;
                 self.state.prepared_sql.borrow_mut().clear();
@@ -1246,6 +1251,7 @@ impl Session {
                 Ok(QueryResult::command("DISCARD ALL"))
             }
             M::DiscardPlans => {
+                self.state.plans_epoch.set(self.state.plans_epoch.get() + 1);
                 for p in self.prepared.values() {
                     *p.bound.lock() = None;
                 }

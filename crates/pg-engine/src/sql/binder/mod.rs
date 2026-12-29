@@ -21,6 +21,7 @@ pub(crate) mod partition;
 pub(crate) mod partprune;
 pub mod perms;
 pub(crate) mod pin;
+pub(crate) mod pinned;
 mod reached;
 pub(crate) mod refute;
 mod recursion;
@@ -1251,6 +1252,8 @@ pub struct Binder<'b, 'a> {
     pub(crate) late_exists: Vec<usize>,
     /// How names are looked up: by the path, or in a stored definition's table (`decisions`).
     pub(crate) mode: decisions::Mode,
+    /// What is bound is a kept statement: what its dates said when it was analysed.
+    pub(crate) pinned: Option<Arc<pinned::Pinned>>,
     /// Don't look into the bodies of the functions called: only the definition's own names matter, and
     /// after a rename a body may not bind (`Reading::Follow`).
     pub(crate) closed_bodies: bool,
@@ -1449,6 +1452,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             fmgr_call: false,
             param_consts: false,
             mode: decisions::Mode::Free,
+            pinned: None,
             stale_rows: Vec::new(),
             rows_of: None,
             body_here: false,
@@ -2293,7 +2297,17 @@ impl<'b, 'a> Binder<'b, 'a> {
         let known = match &self.mode {
             _ if !Literals::matter_in(to) => return parse_value_ex(s, to, self.literal_fmt(), explicit),
             // (Of an older build's definition too: a date that its owner's settings can't read is read by `Literals`.)
-            Mode::Free if !crate::catalog::old_defs::reading() => return parse_value_ex(s, to, self.literal_fmt(), explicit),
+            Mode::Free if !crate::catalog::old_defs::reading() => {
+                let pinned = self.pinned.as_ref().filter(|_| pinned::Pinned::matter_in(to));
+                if let Some(v) = pinned.and_then(|p| p.value(&self.cat, to, s, explicit)) {
+                    return Ok(v);
+                }
+                let v = parse_value_ex(s, to, self.literal_fmt(), explicit)?;
+                if let Some(p) = pinned {
+                    p.note(self.ctx, &self.cat, to, s, explicit, &v);
+                }
+                return Ok(v);
+            }
             Mode::Free | Mode::Record(_) => None,
             Mode::Stored(d) => Some(d.clone()),
         };

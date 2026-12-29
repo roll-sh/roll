@@ -1,0 +1,301 @@
+> SET datestyle = 'ISO, MDY'
+-- SET
+
+> SET timezone = 'UTC'
+-- SET
+
+> CREATE TABLE kept_t (d date)
+-- CREATE TABLE
+
+> INSERT INTO kept_t VALUES ('2020-03-04'), ('2020-04-03')
+-- INSERT 0 2
+
+> CREATE FUNCTION kept_pl() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v date := '03/04/2020'; w date; n int; BEGIN w := '03/04/2020'; SELECT count(*) INTO n FROM kept_t WHERE d = '03/04/2020'; RETURN to_char(v, 'Mon DD ') || to_char(w, 'Mon DD ') || to_char('03/04/2020'::date, 'Mon DD ') || (SELECT string_agg(to_char(x, 'Mon DD'), ',') FROM unnest('{03/04/2020}'::date[]) x) || ' ' || n; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION kept_sql(int) RETURNS text LANGUAGE sql VOLATILE AS $$ INSERT INTO kept_t SELECT '03/04/2020' WHERE $1 < 0; SELECT to_char('03/04/2020'::date, 'Mon DD ') || count(*) FROM kept_t WHERE d = '03/04/2020' $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION kept_inlined() RETURNS text LANGUAGE sql STABLE AS $$ SELECT to_char('03/04/2020'::date, 'Mon DD') $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION kept_dynamic() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r text; BEGIN EXECUTE 'SELECT to_char(''03/04/2020''::date, ''Mon DD'')' INTO r; RETURN r; END $$
+-- CREATE FUNCTION
+
+> PREPARE kept_p AS SELECT to_char('03/04/2020'::date, 'Mon DD') AS one, to_char('03/04/2020 01:00'::timestamptz AT TIME ZONE 'UTC', 'Mon DD HH24') AS two, count(*) FROM kept_t WHERE d = '03/04/2020'
+-- PREPARE
+
+> PREPARE kept_q(int) AS SELECT to_char(d, 'Mon DD') FROM kept_t WHERE d BETWEEN '03/04/2020' AND '03/05/2020' AND $1 = 1
+-- PREPARE
+
+> PREPARE kept_i AS SELECT kept_inlined()
+-- PREPARE
+
+> SELECT kept_pl(), kept_sql(1), kept_inlined(), kept_dynamic()
+kept_pl:text | kept_sql:text | kept_inlined:text | kept_dynamic:text
+Mar 04 Mar 04 Mar 04 Mar 04 1 | Mar 04 1 | Mar 04 | Mar 04
+-- SELECT 1
+
+> SET datestyle = 'ISO, DMY'
+-- SET
+
+> SET timezone = 'Asia/Tokyo'
+-- SET
+
+> SELECT kept_pl(), kept_sql(1), kept_inlined(), kept_dynamic()
+kept_pl:text | kept_sql:text | kept_inlined:text | kept_dynamic:text
+Apr 03 Mar 04 Mar 04 Mar 04 1 | Mar 04 1 | Apr 03 | Apr 03
+-- SELECT 1
+
+> EXECUTE kept_p
+one:text | two:text | count:int8
+Mar 04 | Mar 04 01 | 1
+-- SELECT 1
+
+> EXECUTE kept_q(1)
+to_char:text
+Mar 04
+-- SELECT 1
+
+> CREATE TABLE kept_other (a int)
+-- CREATE TABLE
+
+> SELECT kept_pl(), kept_sql(1), kept_inlined(), kept_dynamic()
+kept_pl:text | kept_sql:text | kept_inlined:text | kept_dynamic:text
+Apr 03 Mar 04 Mar 04 Mar 04 1 | Mar 04 1 | Apr 03 | Apr 03
+-- SELECT 1
+
+> EXECUTE kept_p
+one:text | two:text | count:int8
+Mar 04 | Mar 04 01 | 1
+-- SELECT 1
+
+> SET plan_cache_mode = force_custom_plan
+-- SET
+
+> EXECUTE kept_q(1)
+to_char:text
+Mar 04
+-- SELECT 1
+
+> SELECT kept_pl(), kept_sql(1)
+kept_pl:text | kept_sql:text
+Apr 03 Mar 04 Mar 04 Mar 04 1 | Mar 04 1
+-- SELECT 1
+
+> SET plan_cache_mode = force_generic_plan
+-- SET
+
+> EXECUTE kept_q(1)
+to_char:text
+Mar 04
+-- SELECT 1
+
+> SELECT kept_pl(), kept_sql(1)
+kept_pl:text | kept_sql:text
+Apr 03 Mar 04 Mar 04 Mar 04 1 | Mar 04 1
+-- SELECT 1
+
+> RESET plan_cache_mode
+-- RESET
+
+> ALTER TABLE kept_t ADD COLUMN x int
+-- ALTER TABLE
+
+> SELECT kept_pl(), kept_sql(1)
+kept_pl:text | kept_sql:text
+Apr 03 Mar 04 Mar 04 Mar 04 1 | Apr 03 1
+-- SELECT 1
+
+> EXECUTE kept_p
+one:text | two:text | count:int8
+Apr 03 | Apr 02 16 | 1
+-- SELECT 1
+
+> EXECUTE kept_q(1)
+to_char:text
+Apr 03
+-- SELECT 1
+
+> SET datestyle = 'ISO, MDY'
+-- SET
+
+> EXECUTE kept_p
+one:text | two:text | count:int8
+Apr 03 | Apr 02 16 | 1
+-- SELECT 1
+
+> CREATE SCHEMA kept_s
+-- CREATE SCHEMA
+
+> SET search_path = kept_s, public
+-- SET
+
+> EXECUTE kept_p
+one:text | two:text | count:int8
+Mar 04 | Mar 03 16 | 1
+-- SELECT 1
+
+> SELECT kept_pl(), kept_sql(1)
+kept_pl:text | kept_sql:text
+Mar 04 Mar 04 Mar 04 Mar 04 1 | Mar 04 1
+-- SELECT 1
+
+> SET datestyle = 'ISO, DMY'
+-- SET
+
+> EXECUTE kept_p
+one:text | two:text | count:int8
+Mar 04 | Mar 03 16 | 1
+-- SELECT 1
+
+> DISCARD PLANS
+-- DISCARD PLANS
+
+> EXECUTE kept_p
+one:text | two:text | count:int8
+Apr 03 | Apr 02 16 | 1
+-- SELECT 1
+
+> EXECUTE kept_q(1)
+to_char:text
+Apr 03
+-- SELECT 1
+
+> SELECT kept_pl(), kept_sql(1)
+kept_pl:text | kept_sql:text
+Apr 03 Apr 03 Apr 03 Apr 03 1 | Apr 03 1
+-- SELECT 1
+
+> RESET search_path
+-- RESET
+
+> CREATE TYPE kept_e AS ENUM ('old')
+-- CREATE TYPE
+
+> CREATE TYPE kept_c AS (d date, i interval)
+-- CREATE TYPE
+
+> PREPARE kept_k AS SELECT extract(epoch FROM '-1 2:00:00'::interval) AS i, upper('[2020-01-01,03/04/2020)'::daterange) - '2020-01-01'::date AS r, (('(03/04/2020,-1 2:00:00)'::kept_c).d - '2020-01-01'::date) AS c, 'old'::kept_e AS e
+-- PREPARE
+
+> EXECUTE kept_k
+i:numeric | r:int4 | c:int4 | e:user
+-79200.000000 | 93 | 93 | old
+-- SELECT 1
+
+> SET intervalstyle = sql_standard
+-- SET
+
+> SET datestyle = 'ISO, MDY'
+-- SET
+
+> ALTER TYPE kept_e RENAME VALUE 'old' TO 'new'
+-- ALTER TYPE
+
+> EXECUTE kept_k
+i:numeric | r:int4 | c:int4 | e:user
+-79200.000000 | 93 | 93 | new
+-- SELECT 1
+
+> SELECT extract(epoch FROM '-1 2:00:00'::interval)
+extract:numeric
+-93600.000000
+-- SELECT 1
+
+> RESET intervalstyle
+-- RESET
+
+> CREATE FUNCTION kept_label() RETURNS kept_e LANGUAGE plpgsql AS $$ BEGIN RETURN 'new'::kept_e; END $$
+-- CREATE FUNCTION
+
+> SELECT kept_label()
+kept_label:user
+new
+-- SELECT 1
+
+> ALTER TYPE kept_e RENAME VALUE 'new' TO 'newer'
+-- ALTER TYPE
+
+> EXECUTE kept_k
+i:numeric | r:int4 | c:int4 | e:user
+-79200.000000 | 93 | 93 | newer
+-- SELECT 1
+
+> SELECT kept_label()
+kept_label:user
+newer
+-- SELECT 1
+
+> DROP FUNCTION kept_label()
+-- DROP FUNCTION
+
+> SET datestyle = 'ISO, MDY'
+-- SET
+
+> CREATE FUNCTION kept_first(x int) RETURNS text LANGUAGE sql VOLATILE AS $$ SELECT to_char('03/04/2020'::date, 'Mon DD') WHERE x = 1 $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION kept_set() RETURNS SETOF text LANGUAGE sql STABLE AS $$ SELECT to_char('03/04/2020'::date, 'Mon DD') $$
+-- CREATE FUNCTION
+
+> CREATE VIEW kept_view AS SELECT * FROM kept_set(), kept_first(1) f
+-- CREATE VIEW
+
+> PREPARE kept_later AS SELECT kept_first(1)
+-- PREPARE
+
+> EXPLAIN (COSTS OFF) SELECT kept_first(1)
+QUERY PLAN:text
+Result
+-- EXPLAIN
+
+> SELECT * FROM kept_set()
+kept_set:text
+Mar 04
+-- SELECT 1
+
+> SET datestyle = 'ISO, DMY'
+-- SET
+
+> SELECT kept_first(1)
+kept_first:text
+Apr 03
+-- SELECT 1
+
+> EXECUTE kept_later
+kept_first:text
+Apr 03
+-- SELECT 1
+
+> SELECT * FROM kept_set()
+kept_set:text
+Apr 03
+-- SELECT 1
+
+> SELECT * FROM kept_view
+kept_set:text | f:text
+Apr 03 | Apr 03
+-- SELECT 1
+
+> DROP VIEW kept_view
+-- DROP VIEW
+
+> DROP FUNCTION kept_first(int), kept_set()
+-- DROP FUNCTION
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> DROP FUNCTION kept_pl(), kept_sql(int), kept_inlined(), kept_dynamic()
+-- DROP FUNCTION
+
+> DROP TABLE kept_t, kept_other
+-- DROP TABLE
+
+> DROP TYPE kept_c, kept_e
+-- DROP TYPE
+
+> DROP SCHEMA kept_s
+-- DROP SCHEMA
+

@@ -19,6 +19,7 @@ use crate::sql::plan::{OutCol, Plan};
 use crate::types::array::ArrayValue;
 use crate::types::text::format_value;
 use crate::types::{DataType, Value};
+use crate::sql::binder::pinned::Pinned;
 use func::PlFn;
 pub(crate) use func::{compiled_footprint, granted, set_compiled_bytes};
 use parse::{
@@ -912,6 +913,33 @@ pub(crate) fn sql_fn_context_plan(
     Ok(Some((plan, perms)))
 }
 
+/// What the dates in statement `stmt` of SQL function `f` said when the session first analysed it.
+pub(crate) fn sql_fn_pinned(ctx: &ExecCtx, f: &Function, stmt: usize) -> Arc<Pinned> {
+    match ctx.sess.sql_fn_pinned.borrow().get(&(f.oid, stmt)) {
+        Some((body, p)) if **body == *f.body => {
+            p.settle(ctx);
+            p.clone()
+        }
+        _ => Default::default(),
+    }
+}
+
+/// The statement was bound with `p` from `sql_fn_pinned`: kept for the session, if it has dates.
+pub(crate) fn sql_fn_pin(ctx: &ExecCtx, f: &Function, stmt: usize, p: &Arc<Pinned>, perms: &crate::sql::binder::perms::Perms) {
+    if !p.any() {
+        return;
+    }
+    ctx.with_catalog(|c| p.analysed(c, perms));
+    let mut kept = ctx.sess.sql_fn_pinned.borrow_mut();
+    if kept.len() >= 4096 {
+        kept.clear();
+    }
+    let e = kept.entry((f.oid, stmt)).or_insert_with(|| (Arc::from(f.body.as_str()), p.clone()));
+    if !Arc::ptr_eq(&e.1, p) {
+        *e = (Arc::from(f.body.as_str()), p.clone());
+    }
+}
+
 /// The arguments of the call whose statement `c` is: the innermost outer row.
 pub(crate) fn sql_fn_args(ctx: &ExecCtx, c: &crate::sql::plan::SqlFnCustom) -> Result<Vec<Value>> {
     (0..c.arg_types.len()).map(|i| ctx.outer_value(1, i)).collect()
@@ -995,11 +1023,14 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
                             let bind = |custom: bool| {
                                 let mut b = Binder::new(ctx, Vec::new());
                                 b.sql_fn_statement = true;
+                                let pinned = sql_fn_pinned(ctx, f, i);
+                                b.pinned = Some(pinned.clone());
                                 // A custom plan: the arguments are constants, folded while
                                 // planning (and while inlining the calls over them).
                                 b.fold_args = custom;
                                 let (plan, cols) =
                                     crate::sql::scs::quietly(|| b.bind_sql_fn_statement(&one, &consts))?;
+                                sql_fn_pin(ctx, f, i, &pinned, &b.perms);
                                 let rtes = b.hidden_rtes;
                                 Ok((b, plan, cols, rtes))
                             };
@@ -2531,7 +2562,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             #[cfg(debug_assertions)]
             if self.with_plans(e.id, |p| p.custom) == 1 {
                 let text = self.lexed(e.id, &to.sql(e, stmt))?;
-                if let Compiled::Query { plan: own, .. } = self.bind_text_as(&text, to, true, true)? {
+                if let Compiled::Query { plan: own, .. } = self.bind_text_as(&text, to, true, true, self.func.pinned(e.id, &self.cx()))? {
                     assert!(self.same_as_generic(&own, plan), "custom plan of {:?}", e.text);
                 }
             }
@@ -2539,7 +2570,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             return Ok((c, Some(before)));
         }
         let text = self.lexed(e.id, &to.sql(e, stmt))?;
-        let custom = self.bind_text_as(&text, to, true, true)?;
+        let custom = self.bind_text_as(&text, to, true, true, self.func.pinned(e.id, &self.cx()))?;
         let mut before = None;
         if let Compiled::Query { plan: own, .. } = &custom {
             before = Some(count(self.plan_cost(own, true)));
@@ -2678,7 +2709,8 @@ impl<'c, 'a> Interp<'c, 'a> {
         self.resync();
         // (The parts of `key` below that can change during a call; the others are the call's
         // or fixed by where the expression is in the body.)
-        let fp = self.plan_fingerprint(e.id, stmt, to);
+        let pinned = self.func.pinned(e.id, &self.cx());
+        let fp = self.plan_fingerprint(e.id, stmt, to, pinned.as_deref());
         // (A function's expressions by its oid across calls: its body and options are the
         // catalog version's, which the fingerprint has. A DO block's for its run.)
         let shared = (self.fn_oid != 0).then(|| (self.cx().sess.db.instance, self.fn_oid, e.id));
@@ -2687,7 +2719,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         // would leave an index out where later snapshots can use it. Plans here are the
         // thread's, any session's.)
         if !crate::sql::paths::every_index_readable(self.ctx) {
-            return self.compile_generic_keyed(e, stmt, to, false);
+            return Ok(self.compile_generic_keyed(e, stmt, to, false, pinned)?.0);
         }
         let hit = match shared {
             Some(k) => FN_PLANS.with(|m| m.borrow().get(&k).filter(|(f, _)| *f == fp).map(|(_, c)| c.clone())),
@@ -2696,7 +2728,10 @@ impl<'c, 'a> Interp<'c, 'a> {
         if let Some(c) = hit {
             return Ok(c);
         }
-        let c = self.compile_generic_keyed(e, stmt, to, true)?;
+        let first = pinned.is_none();
+        let (c, pinned) = self.compile_generic_keyed(e, stmt, to, true, pinned)?;
+        // (Its dates are known now.)
+        let fp = if first && pinned.is_some() { self.plan_fingerprint(e.id, stmt, to, pinned.as_deref()) } else { fp };
         match shared {
             Some(k) => FN_PLANS.with(|m| {
                 let mut m = m.borrow_mut();
@@ -2714,8 +2749,9 @@ impl<'c, 'a> Interp<'c, 'a> {
 
     /// What `compile_generic`'s plan for expression `id` depends on that may change while a
     /// call runs: the settings, catalog and role (`sync_key`), the search path, the
-    /// variables' types and collations, transition tables, the scanner's setting.
-    fn plan_fingerprint(&self, id: usize, stmt: bool, to: To) -> u64 {
+    /// variables' types and collations, transition tables, the scanner's setting; and what its
+    /// dates said (the plans are the thread's, any session's).
+    fn plan_fingerprint(&self, id: usize, stmt: bool, to: To, pinned: Option<&Pinned>) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         sync_key(self.ctx).hash(&mut h);
@@ -2735,16 +2771,22 @@ impl<'c, 'a> Interp<'c, 'a> {
         if self.fn_name == "inline_code_block" {
             crate::sql::scs::opts().standard_strings.hash(&mut h);
         }
+        if let Some(p) = pinned {
+            p.key().hash(&mut h);
+        }
         h.finish()
     }
 
+    /// `pinned`: what its dates said when it was analysed. None: it is analysed now, or has none; given back with the
+    /// plan where it has.
     fn compile_generic_keyed(
         &self,
         e: &PlExpr,
         stmt: bool,
         to: To,
         keep: bool,
-    ) -> Result<Rc<Compiled>> {
+        pinned: Option<Arc<Pinned>>,
+    ) -> Result<(Rc<Compiled>, Option<Arc<Pinned>>)> {
         let (sig, quals, aliases, records) = self.signature();
         let cat = self.cx().catalog();
         // Row-level security binds policies for the current role into plans.
@@ -2779,14 +2821,27 @@ impl<'c, 'a> Interp<'c, 'a> {
             pl_vars,
             self.cx().sess.rls_unforced.get()
         );
-        if keep && let Some(c) = PLANS.with(|p| p.borrow().get(&key).cloned()) {
-            return Ok(c);
+        // (One of a statement with dates is kept under what they say. So what is found without that has none, and
+        // is any session's, whatever its DateStyle.)
+        let keyed = |p: Option<&Pinned>| p.map_or_else(|| key.clone(), |p| format!("{key}#{}", p.key()));
+        if keep && let Some(c) = PLANS.with(|p| p.borrow().get(&keyed(pinned.as_deref())).cloned()) {
+            return Ok((c, pinned));
         }
         let text = self.lexed(e.id, &to.sql(e, stmt))?;
-        let c = Rc::new(self.bind_text(&text, to, true)?);
-        if !keep {
-            return Ok(c);
+        let first = pinned.is_none();
+        let of = pinned.unwrap_or_default();
+        let c = Rc::new(self.bind_text(&text, to, true, of.clone())?);
+        let pinned = of.any().then_some(of);
+        if first && let Some(p) = &pinned {
+            if let Compiled::Query { perms, .. } = &*c {
+                p.analysed(&self.cx().catalog(), perms);
+            }
+            self.func.pin(e.id, p.clone());
         }
+        if !keep {
+            return Ok((c, pinned));
+        }
+        let key = keyed(pinned.as_deref());
         PLANS.with(|p| {
             let mut p = p.borrow_mut();
             if p.len() > 1024 {
@@ -2794,7 +2849,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             }
             p.insert(key, c.clone());
         });
-        Ok(c)
+        Ok((c, pinned))
     }
 
     /// `text` (expression or statement `id` of the body) as first scanned here
@@ -2833,8 +2888,9 @@ impl<'c, 'a> Interp<'c, 'a> {
         text: &str,
         to: To,
         with_vars: bool,
+        pinned: Arc<Pinned>,
     ) -> Result<Compiled> {
-        self.bind_text_as(text, to, with_vars, false)
+        self.bind_text_as(text, to, with_vars, false, Some(pinned))
     }
 
     /// `bind_text`; `consts`: the variables are their current values, as constants (a
@@ -2845,6 +2901,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         to: To,
         with_vars: bool,
         consts: bool,
+        pinned: Option<Arc<Pinned>>,
     ) -> Result<Compiled> {
         let stmts = crate::sql::parse::parse(text)?;
         if stmts.len() != 1 {
@@ -2860,6 +2917,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         } else {
             Binder::new(&cx, Vec::new()).of_trigger()
         };
+        b.pinned = pinned;
         if consts {
             let lvl = &mut b.levels[0];
             lvl.params = self

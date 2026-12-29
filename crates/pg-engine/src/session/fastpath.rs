@@ -383,6 +383,7 @@ impl Session {
             bound: Mutex::new(None),
             plans: Default::default(),
             lit: None,
+            pinned: Default::default(),
         });
         let Outcome::Done(r) = self.execute_with(&p, &values, 0)? else {
             return Err(crate::error::internal("fastpath call returned no rows"));

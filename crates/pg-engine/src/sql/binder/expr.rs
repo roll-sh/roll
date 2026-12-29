@@ -9143,7 +9143,18 @@ impl Binder<'_, '_> {
         // (A body written as a string is read under the caller's path, whatever calls it.)
         let stored = (std::mem::take(&mut self.op_scope), std::mem::take(&mut self.stored_call));
         // (Names in it are its own: a definition's table ends here, and a SQL-standard body has one.)
+        // (Its dates say what they said when the session first ran it, which `sql_fn_pinned` knows of a call bound as it ran:
+        // the statement bound here may be a view's or one that is only prepared. A function that isn't volatile can be
+        // inlined, in FROM too, and is read with the statement it is inlined in, each time that is planned.)
+        let caller = (!by_statement).then(|| self.pinned.take());
+        let own = (!by_statement && !inline && fdef.language == "sql" && fdef.volatility == 'v' && fdef.sql_body.is_none()).then(|| crate::plpgsql::sql_fn_pinned(self.ctx, fdef, 0));
+        if own.is_some() {
+            self.pinned = own;
+        }
         let (r, _) = self.with_mode(super::decisions::Mode::of_body(fdef), |b| b.bind_user_body_in(fdef, written, args, by_statement, inline, row, None));
+        if let Some(caller) = caller {
+            self.pinned = caller;
+        }
         (self.op_scope, self.stored_call) = stored;
         r
     }
@@ -10451,6 +10462,8 @@ impl Binder<'_, '_> {
             .collect();
         let mut b = Binder::new(ctx, Vec::new());
         b.sql_fn_statement = true;
+        let pinned = crate::plpgsql::sql_fn_pinned(ctx, f, 0);
+        b.pinned = Some(pinned.clone());
         let prev = b.fold_err.replace(Vec::new());
         b.fold_args = true;
         let r = match &c.place {
@@ -10468,6 +10481,7 @@ impl Binder<'_, '_> {
         {
             return Err(e);
         }
+        crate::plpgsql::sql_fn_pin(ctx, f, 0, &pinned, &b.perms);
         b.perms.add_plan_locks(&plan, &b.cat, b.expanded);
         Ok((plan, b.hidden_rtes, b.perms))
     }

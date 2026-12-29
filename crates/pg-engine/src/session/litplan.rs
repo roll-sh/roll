@@ -761,6 +761,8 @@ pub(super) struct Parsed {
     pub param_oids: Vec<(usize, u32)>,
     pub fixed_result: Option<Vec<(String, u32, i32)>>,
     pub bq: Arc<BoundQuery>,
+    /// What the statement's dates said.
+    pub pinned: Arc<crate::sql::binder::pinned::Pinned>,
 }
 
 const MAX_PARAM_KEYS: usize = 256;

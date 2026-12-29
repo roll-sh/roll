@@ -10,9 +10,10 @@ use crate::catalog::{Catalog, CompositeType, FIRST_USER_OID, Function, Table, Vi
 use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
 use crate::sql::binder::VarConflict;
+use crate::sql::binder::pinned::Pinned;
 use crate::types::DataType;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub struct PlFn {
@@ -42,6 +43,10 @@ pub struct PlFn {
     /// The types it declares, by the place of their `TypeSpec` in `block`: not those that name a
     /// variable of it.
     types: Mutex<HashMap<usize, Declared>>,
+    /// What the dates in its expressions and statements said when each was first analysed, by its id: of those that
+    /// have any, and whether one has.
+    pinned: Mutex<HashMap<usize, Arc<Pinned>>>,
+    has_pinned: AtomicBool,
 }
 
 /// A declared type as it was resolved (PLpgSQL_type), and the catalog version it was looked at in.
@@ -187,7 +192,24 @@ impl PlFn {
             conflict,
             strict_params,
             types: Mutex::new(types),
+            pinned: Default::default(),
+            has_pinned: AtomicBool::new(false),
         })
+    }
+
+    /// What the dates of expression `id` said when it was analysed, if it was and has any, and that still holds in `ctx`.
+    pub(super) fn pinned(&self, id: usize, ctx: &ExecCtx) -> Option<Arc<Pinned>> {
+        if !self.has_pinned.load(Ordering::Relaxed) {
+            return None;
+        }
+        let p = self.pinned.lock().unwrap().get(&id).cloned()?;
+        p.settle(ctx);
+        p.any().then_some(p)
+    }
+
+    pub(super) fn pin(&self, id: usize, p: Arc<Pinned>) {
+        self.pinned.lock().unwrap().insert(id, p);
+        self.has_pinned.store(true, Ordering::Relaxed);
     }
 
     /// Declared type `t` of its body (and the domain, or array of one, it names).

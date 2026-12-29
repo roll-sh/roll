@@ -50805,3 +50805,16 @@ Golden `plpgsql_assign_parts`.
 composite variable hides has no `fn_quals`, a composite variable that a scalar hides is in `fn_records`. Assignments had it since a374-10 (`Interp::resolve`): change both together. A `record` declared with a
 value (`r record := f()`) takes its shape; it was "not assigned yet". Golden `plpgsql_names`.
 - Open: with two nested blocks of one label, `label.v.i` looks only at the inner block's `v` (42809 when that has no fields); 18.6 goes on to the outer one's. Assigning a scalar to a record that has a shape names the anonymous type in its error (0A000), 18.6 the record's own (22P02).
+
+## A date in a kept statement is the day it was when the statement was analysed (agent 374, cand/a374-12, 2026-12-29)
+
+PostgreSQL reads a literal in parse analysis and keeps the analysed tree of a prepared statement, a PL/pgSQL expression and a SQL function's statement. Ours binds a kept statement from its text again: for a custom plan, and for every plan after any session's DDL (the catalog's version is in the plan's key). So
+`'03/04/2020'::date` became another day after a SET, by an unrelated CREATE TABLE in another session.
+- `sql/binder/pinned.rs`: what the date, time and interval literals of one kept statement said, by type and text; asked first by `Binder::read_literal`. It goes with another search path, a changed relation of the statement, and DISCARD PLANS (`SessionState::plans_epoch`).
+- It lives with what 18.6 calls the plan source: `Prepared`; a compiled PL/pgSQL function (`PlFn`), by expression; `SessionState::sql_fn_pinned`. A SQL function that is inlined, and EXECUTE's text, are read with the statement that runs them, as there.
+- `PLANS` and `FN_PLANS` are the thread's, any session's: a plan with such literals is kept under what they say, and one found without that has none.
+- A SQL function's literals are kept once it ran (`sql_fn_pinned`: a call bound as it runs), and read again as its call is bound for a volatile one alone: any other may be inlined, in FROM as well. Open, as before: a volatile function without arguments is bound with its caller and reads them
+  each time that is planned; 18.6 keeps those of its first run. So is a kept statement whose type was renamed since: it is bound from its text, and 18.6 has the type's oid.
+- Open: a call of an IMMUTABLE function with a SET clause over constants runs as a view of it is made or a statement with it prepared, and so keeps its literals from then; 18.6 runs it with the first statement. And where 18.6 refuses a renamed label (22P02) because it reads a body once to see whether it can be inlined, this answers.
+- An enum's literal is kept as its label's oid: a renamed one is followed. Not kept: a composite literal that has a label beside a date; xml, tsquery, reg*. A conversion at run time (`x::text::date`) is not this: cand/a374-13.
+Golden `kept_statement_dates`.
