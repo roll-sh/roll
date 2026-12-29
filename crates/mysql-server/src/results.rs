@@ -128,9 +128,28 @@ impl<'c> Results<'c> {
     }
 
     /// Whether rows that aren't certain yet are kept here for now: a commit they come from takes a while to be stored, and
-    /// on a busy database there is always another. So whoever reads much waits once for many rows, not for each few.
-    pub fn keeps(&mut self) -> bool {
-        self.out.packets.out.len() < KEEP_AT_MOST && self.out.count().is_ok()
+    /// on a busy database there is always another. So whoever reads much waits once for many rows, not for each few. What waits
+    /// is counted, however much it is: a row that there is no room for is refused here, and not when it could go.
+    pub fn keeps(&mut self) -> Result<bool, Gone> {
+        // (Nor do those before it go, which aren't certain either.)
+        Ok(self.counted(self.certain)? && self.out.packets.out.len() < KEEP_AT_MOST)
+    }
+
+    /// Count what waits to be sent. `false`: there's no room for more, but what is here may stay until it goes. When the last row is
+    /// too much it ends the statement, and what is here is cut back to `to`.
+    fn counted(&mut self, to: (usize, u8)) -> Result<bool, Gone> {
+        // (What was kept for a while finds no room any more: it goes, and the last row with it, if that is a usual one.)
+        let kept = self.last.0 >= SEND_AT && self.out.packets.out.len() - self.last.0 <= SEND_AT;
+        match self.out.count() {
+            Ok(()) => Ok(true),
+            Err(_) if kept => Ok(false),
+            Err(full) => {
+                self.out.cut(to);
+                self.out.packets.out.shrink_to(SEND_AT);
+                self.failed = Some(no_memory(full));
+                Err(Gone)
+            }
+        }
     }
 
     /// Wait until there is room for more rows: at once, or when the client has taken those before.
@@ -141,17 +160,8 @@ impl<'c> Results<'c> {
         if self.out.packets.out.len() < SEND_AT {
             return Ok(());
         }
-        // (What was kept for a while finds no room any more: it goes now, and the last row with it, if that is a usual one.)
-        let kept = self.last.0 >= SEND_AT && self.out.packets.out.len() - self.last.0 <= SEND_AT;
-        if let Err(full) = self.out.count()
-            && !kept
-        {
-            // The row that is too much isn't sent; those before it may have been.
-            self.out.cut(self.last);
-            self.out.packets.out.shrink_to(SEND_AT);
-            self.failed = Some(no_memory(full));
-            return Err(Gone);
-        }
+        // (The row that is too much isn't sent; those before it may have been.)
+        self.counted(self.last)?;
         // Whoever calls this knows that they may go. If the flush is broken off, what it has begun to send isn't taken back.
         self.certain = self.out.end();
         self.out.flush().await?;
@@ -494,7 +504,7 @@ mod tests {
             for n in 0..600 {
                 give(&mut results, n);
                 if results.goes() && !sure {
-                    if results.keeps() {
+                    if results.keeps().unwrap() {
                         kept += 1;
                         assert_eq!(client.got.lock().len(), 0, "rows went before they were certain");
                         continue;
@@ -511,6 +521,45 @@ mod tests {
             let (end, rows) = packets[2..].split_last().unwrap();
             assert!(rows.iter().cloned().eq((0..600).map(row)), "{compression:?}: {} rows", rows.len());
             assert_eq!(end[0], 0xfe, "{compression:?}");
+        }
+    }
+
+    /// A large row that may not go yet is counted while it waits. One that there is no room for is refused before that, and what was
+    /// kept before it isn't sent with the error: none of it is certain.
+    #[tokio::test]
+    async fn a_large_row_is_counted_before_it_waits() {
+        const ROOM: usize = 8 << 20;
+        let share = || Share { node: ROOM, owner: ROOM, database: ROOM };
+        let budgets = Budgets { memory: Budget::new(share()), asleep: Budget::new(share()), cursors: Budget::new(share()), connections: Budget::new(share()) };
+        let memory = budgets.memory.clone();
+        let peers = Arc::new(ByDatabase::new(budgets));
+        let of = peers.of("db", None);
+        for (size, fits) in [(2 << 20, true), (12 << 20, false)] {
+            let client = Client::default();
+            let mut wire = Wire::new(Box::new(client.clone()), CancellationToken::new());
+            wire.output.share = Some(of.memory());
+            let listener = Notify::new();
+            let mut results = Results::new(&mut wire.output, &wire.input, &listener, 0, 1 << 24);
+            results.columns(&[], 0);
+            for n in 0..50 {
+                give(&mut results, n);
+                assert!(!results.goes() || results.keeps() == Ok(true));
+            }
+            results.row(|o| { o.resize(o.len() + size, b'x'); Ok::<_, ()>(()) }).unwrap();
+            assert!(results.goes());
+            if fits {
+                assert_eq!(results.keeps(), Ok(false));
+                assert!(memory.held() >= size, "{} counted for {size}", memory.held());
+                continue;
+            }
+            assert_eq!(results.keeps(), Err(Gone));
+            assert!(memory.held() < 1 << 20, "{} counted", memory.held());
+            // (What was read is never stored: the 1053 for that doesn't get as far as the client.)
+            assert!(results.finish(Err(SqlError::new(1053, "08S01", "the database is moving"))).await.is_none());
+            wire.output.flush().await.unwrap();
+            let packets = client.packets(None);
+            assert_eq!(packets[2][..3], [&[0xff][..], &1041u16.to_le_bytes()].concat(), "{} packets", packets.len());
+            assert_eq!(packets.len(), 3, "rows went that aren't certain");
         }
     }
 }
