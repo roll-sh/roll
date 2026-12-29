@@ -447,6 +447,13 @@ counts for both, down to 32 MB, which any database has.
     a large one in the queue may never find its place. Measured with 12 connections that insert without a pause, with a
     trigger of 20,000 numbers, beside 12 that ask with lists of 100,000: about half of the large ones were refused, after 30
     to 40 s.
+  - **A crowd on a database that has just woken up:** many connections at one moment, whose trigger has a list of some 60,000 numbers or
+    more that nobody has compiled yet. One compiles it for all; then all of them are in the middle at once, keep the room from each
+    other, and those at the end of the line hear "try again in a moment" after 10 s. Measured with 40 connections that insert two
+    rows each, four times (29 December 2026): 126 of 160 were answered with 60,000 numbers and 64 of 160 with 100,000. When those who
+    were refused asked again, all 34 were answered with 60,000 and 73 of 96 with 100,000. With triggers of up to 20,000 numbers
+    nobody was refused. Functions with such lists that call one another do the same: of 20 connections with ten in one another 15 were
+    answered.
   - **With 96 MB for the database,** in the model that is tested (`crates/budget/tests/waiting.rs`): twenty lists of
     150,000 numbers at once are all answered, and three of 185,000 (about 89 MB each), but of eight of these about six, as
     what waits keeps its text (1.2 MB there). With others holding 40 % of the node, 18 of 20 small statements at once are
