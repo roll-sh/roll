@@ -952,7 +952,7 @@ impl Log {
     pub fn replay(&self, data: Bytes, now_ms: i64) -> Result<bool, AppendError> {
         let mut h = batch::validate(&data)?;
         let mut g = self.lock();
-        if h.base_offset < g.leo {
+        if h.base_offset < g.leo && !(h.last_offset() >= g.leo && g.begin_at(&self.dir, h.base_offset, now_ms)?) {
             if h.last_offset() >= g.leo {
                 warn!(dir = %self.dir.display(), base = h.base_offset, leo = g.leo, "a replayed batch straddles the log end; keeping only its producer state");
             }
@@ -1539,6 +1539,22 @@ impl Inner {
 
     fn last_stable(&self) -> i64 {
         self.producers.first_unstable_offset().map(|o| o.min(self.high_watermark)).unwrap_or(self.high_watermark)
+    }
+
+    /// The log's start is within the batch at `base`, the first there is (`DeleteRecords` goes to any
+    /// offset): what's stored begins with the whole batch. False if that isn't why it's below the end:
+    /// a chunk has a part of it, or there's local data.
+    fn begin_at(&mut self, dir: &Path, base: i64, now_ms: i64) -> io::Result<bool> {
+        let chunked = self.chunks.iter().any(|c| c.last >= self.log_start.max(base));
+        if chunked || self.leo != self.log_start || self.segments.iter().any(|s| s.size > 0) {
+            return Ok(false);
+        }
+        let first = Segment::create(dir, base, now_ms)?;
+        for s in std::mem::replace(&mut self.segments, vec![first]) {
+            let _ = std::fs::remove_file(&s.path);
+        }
+        (self.leo, self.high_watermark, self.uploaded_end, self.wal_first) = (base, base, base, base);
+        Ok(true)
     }
 
     fn write(&mut self, dir: &Path, h: &mut Header, data: Bytes, now_ms: i64) -> io::Result<()> {

@@ -1217,3 +1217,56 @@ async fn a_stream_claimed_elsewhere_is_served_again_whichever_write_notices() {
     }
     assert_eq!(http_read(&other.http, "out").await, ["1"]);
 }
+
+/// Records are deleted up to an offset within a batch that no chunk has yet, and the owner dies. What's
+/// after that offset was confirmed: it's there, whatever follows it, and no offset is given out twice.
+/// (`below`: the owner died before it had deleted a chunk that's wholly below the new start.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn records_after_a_deleted_part_of_a_batch_are_kept() {
+    let cases = [("delete", true, false), ("delete", false, false), ("compact,delete", true, false), ("compact,delete", false, false), ("delete", true, true), ("delete", false, true)];
+    let all = futures::future::join_all(cases.map(|(policy, more, below)| tokio::spawn(deleted_within_a_batch(policy, more, below)))).await;
+    let failed: Vec<_> = cases.iter().zip(all).filter(|(_, r)| r.is_err()).map(|(c, _)| c).collect();
+    assert!(failed.is_empty(), "(policy, batches after it, a chunk below the start): {failed:?}");
+}
+
+async fn deleted_within_a_batch(policy: &str, more: bool, below: bool) {
+    let mut f = Fleet::new(Kind::Memory, &format!("deleted-{policy}-{more}-{below}")).unwrap();
+    let first = [("a", Some("0")), ("b", Some("1")), ("c", Some("2")), ("d", Some("3"))];
+    let mut a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    create_topic(&a, "out", serde_json::json!({ "cleanup.policy": policy })).await;
+    f.lazy_uploads = true;
+    if below {
+        assert_eq!(append(&a, "out", &first).await, 3);
+        uploaded(&a, &id, "out", 3).await;
+        a = replace(&f, a, "a2", &id).await;
+    } else {
+        a = replace(&f, a, "a2", &id).await;
+        assert_eq!(append(&a, "out", &first).await, 3);
+    }
+    assert_eq!(append(&a, "out", &[("e", Some("4")), ("f", Some("5")), ("g", Some("6")), ("h", Some("7"))]).await, 7);
+    let mut want = vec![6, 7];
+    if more {
+        assert_eq!(append(&a, "out", &[("i", Some("8"))]).await, 8);
+        want.push(8);
+    }
+    let s = a.broker.stream(&id).unwrap();
+    let t = s.topic("out").unwrap();
+    if below {
+        a.broker.store.set_log_start(&id, a.broker.store.tenure(&id), &t.id, 0, 6).unwrap();
+    } else {
+        assert_eq!(a.broker.clean_partition(&s, &t, &t.partition(0).unwrap(), Some(6)).await.unwrap(), 6);
+    }
+    assert_eq!(chunks(&a, &id, "out").len(), below as usize);
+    let b = replace(&f, a, "b", &id).await;
+    assert_eq!(consume(&b, "out", want.len()).await, want);
+    let next = 7 + more as i64 + 1;
+    assert_eq!(append(&b, "out", &[("z", Some("9"))]).await, next);
+    want.push(9);
+    // And once more, from chunks.
+    f.lazy_uploads = false;
+    let c = replace(&f, b, "c", &id).await;
+    uploaded(&c, &id, "out", next).await;
+    let d = replace(&f, c, "d", &id).await;
+    assert_eq!(consume(&d, "out", want.len()).await, want);
+}

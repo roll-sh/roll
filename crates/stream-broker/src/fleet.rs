@@ -635,17 +635,21 @@ impl Broker {
     }
 
     /// Compacted chunks may end before the first batch replayed, or within it: what came after them is
-    /// gone, and an empty batch has its offsets. Any other gap means that something is missing, and is
-    /// an error.
+    /// gone, and an empty batch has its offsets. The log's own start may be within it as well, then the
+    /// log begins with the whole batch ([`stream_log::Log::replay`]). Any other gap means that something
+    /// is missing, and is an error.
     async fn bridge(self: &Arc<Self>, t: &Topic, p: &Partition, log: &stream_log::Log, batch: &Bytes) -> anyhow::Result<()> {
         let (from, h) = (log.log_end(), stream_log::batch::parse_header(batch)?);
         let to = if h.base_offset < from { h.next_offset() } else { h.base_offset };
         if to <= from || from != log.uploaded_end() {
             return Ok(());
         }
-        let (b, id, index) = (self.clone(), t.id, p.index);
-        let compacted = match blocking(move || b.store.chunks(&id, index)).await?.last() {
+        let (b, id, index, start) = (self.clone(), t.id, p.index, log.log_start());
+        // (Those below the start are gone, though their rows may still be there.)
+        let last = blocking(move || b.store.chunks(&id, index)).await?.pop().filter(|c| c.last >= start);
+        let compacted = match last {
             Some(c) => crate::config::is_compacted_key(&c.key),
+            None if h.base_offset < from => return Ok(()),
             // Retention took them since.
             None => from > 0 && t.effective().compact,
         };
