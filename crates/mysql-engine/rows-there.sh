@@ -1,0 +1,5 @@
+set -e; P=/tmp/part.rs; cp crates/mysql-engine/rv_rows.part $P
+make() { { sed '/^#\[tokio::test/,$d' crates/mysql-engine/tests/waiting.rs; cat $P; } > crates/mysql-engine/tests/rv_rows.rs; cargo test --release --locked -p mysql-engine --test rv_rows --no-run; cp $(ls -t target/release/deps/rv_rows-* | grep -v '\.d$' | head -1) $1; rm target/release/deps/rv_rows-*; }
+make /tmp/after; git fetch -q --depth 1 origin 42bbdf409588d4381e08b9bf68803f630e7eabb7; rm crates/mysql-engine/tests/rv_rows.rs; git checkout -q -f FETCH_HEAD; make /tmp/base; sha256sum /tmp/after /tmp/base
+cd crates/mysql-engine; for i in 1 2 3; do for q in $2; do for r in main final; do b=/tmp/after; [ $r = main ] && b=/tmp/base; t=; [ $q = one ] && t='taskset -c 0'; [ $q = quarter ] && t='sudo systemd-run --scope -q -p CPUQuota=25%'
+$t env RV_ROWS="$1 25" timeout 200 $b --exact rows --nocapture > /tmp/out 2>&1 || echo "ROW $r-$q $1 rc=$?"; grep -ao 'LOOK .*\|.*panicked.*' /tmp/out | sed "s/^LOOK/ROW $r-$q/" || true; done; done; done
