@@ -525,7 +525,11 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     vec![Vec::new()]
                 }
             } else {
-                crate::plpgsql::call_function_coll(ctx, func, vals, coll.as_deref())?
+                // (A PL/pgSQL function is compiled at the call. 18.6 has heard by then that another session replaced it where the
+                // statement writes, or the function's SET clauses had it looked up; else it runs the one it knew.)
+                let heard = || ctx.sess.anew_writes.get() || !func.config.is_empty();
+                let now = (func.language == "plpgsql" && ctx.sess.bodies_anew.get() && heard()).then(|| ctx.with_catalog(|cat| cat.functions.get(&func.oid).cloned())).flatten();
+                crate::plpgsql::call_function_coll(ctx, now.as_ref().unwrap_or(func), vals, coll.as_deref())?
             };
             // (An empty row: a NULL result.)
             use crate::sql::plan::CallRow;
@@ -595,33 +599,39 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             let run = || {
                 ctx.sess.framed(frame.clone(), |_| {
                     let _frame = crate::stack::FnFrame::enter(pg_frame)?;
+                    let again = |now: &ExecCtx, c: &crate::sql::plan::SqlFnCustom| -> Result<(Arc<Plan>, Arc<crate::sql::binder::perms::Perms>)> {
+                        let (p, o) = crate::plpgsql::sql_fn_again(now, ctx, c)?;
+                        // (The calling statement is planned for the columns there were: more
+                        // after those are left out, others can't be read.)
+                        let types = crate::sql::paths::analyzejoins::col_types;
+                        let (was, is) = (types(input), types(&p));
+                        if !is.starts_with(&was) {
+                            return Err(Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent schema change"));
+                        }
+                        let p = match is.len() > was.len() {
+                            true => Arc::new(Plan::Project { input: p, exprs: was.into_iter().enumerate().map(|(i, t)| Expr::Col(i, t)).collect() }),
+                            false => p,
+                        };
+                        Ok((p, Arc::new(o)))
+                    };
                     // (Planned per call: a custom plan, or the generic one bound here.)
                     let planned = match custom {
-                        Some(c) => crate::plpgsql::sql_fn_context_plan(ctx, c, input)?,
+                        // (`SessionState::bodies_anew`: the function as it was, what its body names as that is now.)
+                        // (Not of one that 18.6 has folded into the plan.)
+                        Some(c) if ctx.sess.bodies_anew.get() && !(c.func.volatility == 'i' && !c.func.returns_set && c.arg_types.is_empty()) && perms.as_ref().is_none_or(|p| !p.over_this(ctx)) => {
+                            Some(if ctx.names_stale() { again(&ctx.resynced(), c)? } else { again(ctx, c)? })
+                        }
+                        Some(c) => crate::plpgsql::sql_fn_context_plan(ctx, c, input)?.map(|(plan, own)| (plan, Arc::new(own))),
                         None => None,
                     };
                     let (plan, own) = match planned {
-                        Some((plan, own)) => (plan, Some(Arc::new(own))),
+                        Some((plan, own)) => (plan, Some(own)),
                         None => (input.clone(), perms.clone()),
                     };
                     let plan = match own {
                         Some(own) => {
                             let made = crate::sql::binder::perms::locked(ctx, (plan, own), |m| &m.1, |now| match custom {
-                                Some(c) => {
-                                    let (p, o) = crate::plpgsql::sql_fn_again(now, ctx, c)?;
-                                    // (The calling statement is planned for the columns there were: more
-                                    // after those are left out, others can't be read.)
-                                    let types = crate::sql::paths::analyzejoins::col_types;
-                                    let (was, is) = (types(input), types(&p));
-                                    if !is.starts_with(&was) {
-                                        return Err(Error::new(code::SERIALIZATION_FAILURE, "could not serialize access due to concurrent schema change"));
-                                    }
-                                    let p = match is.len() > was.len() {
-                                        true => Arc::new(Plan::Project { input: p, exprs: was.into_iter().enumerate().map(|(i, t)| Expr::Col(i, t)).collect() }),
-                                        false => p,
-                                    };
-                                    Ok((p, Arc::new(o)))
-                                }
+                                Some(c) => again(now, c),
                                 // (A body run when called has no relations of its own.)
                                 None => Err(crate::error::internal("a function's statement that can't be bound again")),
                             })?;
