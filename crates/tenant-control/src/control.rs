@@ -42,8 +42,9 @@ pub trait Engine: Send + Sync + 'static {
     fn wake<'a>(&'a self, d: &'a Database) -> Fut<'a, Result<()>>;
     /// What database `id` may do from now on, if it's open here. One that is opened asks [`Control::room`].
     fn room(&self, _id: &str, _room: Room) {}
-    /// How large database `id` is now, if it's open here, with a history of `keeps`: without asking storage.
-    fn size_now(&self, _id: &str, _keeps: Duration) -> Option<SizeNow> {
+    /// How large `tenant` is now, with a history of `keeps`, if it's what database `id` has open here, and nobody else may have
+    /// written to it since that was opened: without asking storage.
+    fn size_now(&self, _id: &str, _tenant: &str, _keeps: Duration) -> Option<SizeNow> {
         None
     }
     /// Delete the product's own rows of a database that is gone for good (tokens, users).
@@ -274,7 +275,7 @@ impl Control {
     /// are limits, and they grow no more once their account has all it may.
     fn used(&self, ids: &[String]) -> Result<()> {
         let used = self.catalog.sizes(ids)?;
-        let open: Vec<_> = used.iter().filter_map(|d| Some((d, self.engine.size_now(&d.id, d.keeps)?))).collect();
+        let open: Vec<_> = used.iter().filter_map(|d| Some((d, self.engine.size_now(&d.id, &d.tenant, d.keeps)?))).collect();
         self.catalog.grow(&open)?;
         if self.allowances.get().is_none() {
             return Ok(());
@@ -463,13 +464,8 @@ impl Control {
         {
             tracing::warn!(id, error = %e, "taking over what a database was before its restore failed");
         }
-        // (That close said what the old data takes, under the id it had.)
+        // (That close said what the old data takes: whoever asks for it now sees it.)
         self.usage.flush().await;
-        if matches!(swapped, Ok(true))
-            && let Err(e) = self.catalog.restored(&d.id, &copy.id)
-        {
-            tracing::warn!(id, error = %e, "moving what a database stored before its restore to the deleted one's bill failed");
-        }
         // (What was too much may be in the trash now.)
         self.rooms.lock().clear();
         if !swapped? {

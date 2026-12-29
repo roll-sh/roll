@@ -294,13 +294,13 @@ impl Catalog {
         let mut all = Vec::with_capacity(ids.len());
         for part in ids.chunks(PART) {
             let sql = format!(
-                "SELECT d.id, d.account, d.history_days, d.history_ms, d.size_bytes, u.day, COALESCE(u.stored_bytes, 0), COALESCE(u.growing_bytes, 0)
+                "SELECT d.id, d.tenant, d.account, d.history_days, d.history_ms, d.size_bytes, u.day, COALESCE(u.stored_bytes, 0), COALESCE(u.growing_bytes, 0)
                  FROM databases d LEFT JOIN usage_days u ON u.id = d.id AND u.day = (SELECT MAX(l.day) FROM usage_days l WHERE l.id = d.id)
                  WHERE d.id IN ({})",
-                each(self.sql().backend())
+                each(self.sql().backend(), 1)
             );
             all.extend(self.sql().query(&sql, [json(part)], |r| {
-                Ok(Sizes { id: r.get(0)?, account: r.get(1)?, keeps: keeps(r.get(2)?, r.get(3)?), size: r.get(4)?, day: r.get(5)?, stored: r.get(6)?, growing: r.get(7)? })
+                Ok(Sizes { id: r.get(0)?, tenant: r.get(1)?, account: r.get(2)?, keeps: keeps(r.get(3)?, r.get(4)?), size: r.get(5)?, day: r.get(6)?, stored: r.get(7)?, growing: r.get(8)? })
             })?);
         }
         Ok(all)
@@ -310,19 +310,22 @@ impl Catalog {
     /// needs for the history it is to keep, or with its data as it is now where that is more (some of it is only in memory). So
     /// it may be less than when it last closed, and never goes back to that. (Its day has begun: it did something.)
     ///
-    /// Three statements for each [`PART`] of those that changed. What was written about one since [`Catalog::sizes`] stays.
+    /// Three statements for each [`PART`] of those that changed. What was written about one since [`Catalog::sizes`] stays, and
+    /// one that was given other data since is left out.
     pub(crate) fn grow(&self, open: &[(&Sizes, SizeNow)]) -> Result<()> {
         let now = table(self.sql().backend(), &["day", "was_size", "was_stored", "was_growing", "size", "stored", "growing"]);
-        let mut changed: Vec<_> = open.iter().filter_map(|(was, now)| was.grown(*now)).collect();
+        let mut changed: Vec<_> = open.iter().filter_map(|(was, now)| Some((was.grown(*now)?, was.tenant.as_str()))).collect();
         changed.sort_unstable();
         for part in changed.chunks(PART) {
             batch::write(self.sql(), |c| {
-                lock(c, &part.iter().map(|d| d.0).collect::<Vec<_>>())?;
-                c.execute(&format!("{now} UPDATE databases SET size_bytes = n.size FROM n WHERE databases.id = n.id AND databases.size_bytes = n.was_size"), [json(part)])?;
+                let there = lock(c, &part.iter().map(|d| d.0.0).collect::<Vec<_>>(), &[])?;
+                let same = |id: &str, tenant| there.binary_search_by(|t| t.0.as_str().cmp(id)).is_ok_and(|i| there[i].1 == tenant);
+                let rows: Vec<_> = part.iter().filter(|d| same(d.0.0, d.1)).map(|d| d.0).collect();
+                c.execute(&format!("{now} UPDATE databases SET size_bytes = n.size FROM n WHERE databases.id = n.id AND databases.size_bytes = n.was_size"), [json(&rows)])?;
                 c.execute(
                     &format!("{now} UPDATE usage_days SET stored_bytes = n.stored, growing_bytes = n.growing FROM n
                               WHERE usage_days.id = n.id AND usage_days.day = n.day AND usage_days.stored_bytes = n.was_stored AND usage_days.growing_bytes = n.was_growing"),
-                    [json(part)],
+                    [json(&rows)],
                 )
             })?;
         }
@@ -339,6 +342,7 @@ impl Catalog {
 /// What the catalog has of a database that did something.
 pub(crate) struct Sizes {
     pub id: String,
+    pub tenant: String,
     pub account: Option<String>,
     /// What it is to keep, not what it still has: one that may not write lets go of nothing while it's open.
     pub keeps: std::time::Duration,
@@ -441,13 +445,13 @@ mod tests {
         };
         c.sql().write(|c| ids[1..].iter().try_for_each(|id| crate::catalog::insert(c, &row(id)))).unwrap();
         let did = |ids: &[String], u: crate::Used| {
-            let used: std::collections::BTreeMap<_, _> = ids.iter().map(|id| (id.clone(), u)).collect();
+            let used: std::collections::BTreeMap<_, _> = ids.iter().map(|id| (id.clone(), u.clone())).collect();
             used.into_iter().collect::<Vec<_>>().chunks(PART).for_each(|part| c.record("node", now_ms(), part).unwrap());
         };
         did(&ids, crate::Used { queries: 1, ..Default::default() });
         let then = c.sizes(&ids).unwrap();
         assert_eq!(then.len(), ids.len() - 1);
-        did(&ids[1..2], crate::Used { size_bytes: Some(7), stored_bytes: Some(9), ..Default::default() });
+        did(&ids[1..2], crate::Used { closed: vec![crate::Closed { tenant: format!("sqlite/{}", ids[1]), size_bytes: Some(7), stored_bytes: Some(9) }], ..Default::default() });
         let n = |id: &str| id[3..].parse::<i64>().unwrap() + 1_000;
         c.grow(&then.iter().map(|s| (s, SizeNow { size: n(&s.id), grown: n(&s.id), own: None })).collect::<Vec<_>>()).unwrap();
         for s in c.sizes(&ids).unwrap() {

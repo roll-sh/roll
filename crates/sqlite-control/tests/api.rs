@@ -353,7 +353,7 @@ async fn a_database_that_never_closes_shows_what_it_stores() {
         let stored = n.ok("GET", &format!("{one}/usage"), Value::Null).await["storage_bytes"].as_i64().unwrap();
         assert!(stored > written, "{stored} of {written}");
     }
-    assert!(n.sqlite.engine.size_now(id, std::time::Duration::ZERO).is_some(), "it closed meanwhile");
+    assert!(n.sqlite.engine.size_now(id, &format!("sqlite/{id}"), std::time::Duration::ZERO).is_some(), "it closed meanwhile");
 }
 
 /// A restore whose last step was done and not confirmed (the control plane's own database went away just then), and one that took
@@ -461,6 +461,39 @@ async fn a_restore_that_cant_close_the_old_data_loses_nothing_of_its_bill() {
     let was = n.ok("POST", &format!("{one}/restore"), json!({ "at_ms": now_ms() })).await["previous"].as_str().unwrap().to_string();
     shared.storage.away(false);
     assert_eq!((stored(id).await, stored(&was).await), (0, grown));
+}
+
+/// A client asks for the restored database before anybody closed the old data, which says only then how large it is: that is on
+/// the old data's bill and never on the restored one's. What data stores that no database has any more is on nobody's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_size_belongs_to_the_data_and_not_to_who_had_it() {
+    let n = Node::start().await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let id = d["id"].as_str().unwrap();
+    let one = format!("/v1/sqlite/databases/{id}");
+    let c = &n.sqlite.control;
+    let sql = async |sql: &str| n.ok("POST", &format!("{one}/query"), json!({ "sql": sql })).await;
+    let stored = async |id: &str| {
+        c.usage.flush().await;
+        n.ok("GET", &format!("/v1/sqlite/databases/{id}/usage"), Value::Null).await["storage_bytes"].as_i64().unwrap()
+    };
+    sql("CREATE TABLE t (a)").await;
+    let small = n.ok("POST", &format!("{one}/branches"), json!({ "token": false })).await["id"].as_str().unwrap().to_string();
+    sql("INSERT INTO t VALUES (randomblob(1000000))").await;
+    assert!(stored(id).await > 1_000_000);
+    sql("INSERT INTO t VALUES (randomblob(1000000))").await;
+
+    // (A restore as far as this, with nobody who closes the old data.)
+    n.ok("DELETE", &format!("/v1/sqlite/databases/{small}"), Value::Null).await;
+    assert!(c.catalog.swap(&c.catalog.live(id).unwrap(), &c.catalog.find(&small).unwrap().unwrap()).unwrap());
+    assert_eq!(sql("SELECT COUNT(*) FROM t").await["results"][0]["rows"], json!([[0]]));
+    // (Both have closed before either's size is written.)
+    n.sqlite.engine.close(id).await.unwrap();
+    let (new, old) = (stored(id).await, stored(&small).await);
+    assert!(new < 100_000 && old > 2_000_000, "{new} and {old}");
+    let gone = tenant_control::Closed { tenant: "sqlite/sq-gone".into(), size_bytes: Some(9_000_000), stored_bytes: Some(9_000_000) };
+    c.usage.add(id, tenant_control::Used { closed: vec![gone], ..Default::default() });
+    assert_eq!((stored(id).await, stored(&small).await), (new, old));
 }
 
 /// What the collection of garbage holds back is told, with the time since when, until somebody has put it right

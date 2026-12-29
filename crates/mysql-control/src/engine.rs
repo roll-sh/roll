@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
-use tenant_control::{Catalog, Database, Error, Fut, Payer, Result, Room, SizeNow, Usage, Used, count, lease_key};
+use tenant_control::{Catalog, Closed, Database, Error, Fut, Payer, Result, Room, SizeNow, Usage, Used, count, lease_key};
 use tenant_log::{At, Log};
 
 /// A database's connections on one node.
@@ -42,8 +42,22 @@ type Leases = Arc<OnceLock<Arc<Cluster>>>;
 /// What an account's databases may do, asked when one is opened.
 type Rooms = Arc<OnceLock<Box<dyn Fn(&str) -> Room + Send + Sync>>>;
 
-/// The databases that are open here, each with its size when it was opened.
-type Opened = Arc<Mutex<HashMap<String, (Weak<mysql_engine::Engine>, i64)>>>;
+/// The databases that are open here.
+type Opened = Arc<Mutex<HashMap<String, Here>>>;
+
+struct Here {
+    db: Weak<mysql_engine::Engine>,
+    /// Its size when it was opened.
+    was: i64,
+    tenant: String,
+    /// The [`stay`] in which it was opened.
+    stay: Option<u64>,
+}
+
+/// The number of the stay on this node that database `id`'s lease is in; `None`: it has none. Always 0 on a node of its own.
+fn stay(cluster: &Leases, id: &str) -> Option<u64> {
+    cluster.get().map_or(Some(0), |c| c.tenure(&lease_key(PRODUCT, id)))
+}
 
 /// How a database's payer is found, once there is a [`Control`](tenant_control::Control).
 type Pays = Arc<OnceLock<Box<dyn Fn(&str) -> Payer + Send + Sync>>>;
@@ -71,10 +85,10 @@ impl Engine {
         let _ = self.cluster.set(cluster);
     }
 
-    fn opened(&self, id: &str) -> Option<(Arc<mysql_engine::Engine>, i64)> {
+    fn opened<T>(&self, id: &str, what: impl FnOnce(&Here, Arc<mysql_engine::Engine>) -> Option<T>) -> Option<T> {
         let opened = self.opened.lock();
-        let (db, was) = opened.get(id)?;
-        Some((db.upgrade()?, *was))
+        let here = opened.get(id)?;
+        what(here, here.db.upgrade()?)
     }
 }
 
@@ -140,7 +154,8 @@ impl mysql_server::Engine for Stored {
         if let (Some(pays), Some(rooms)) = (self.pays.get(), self.rooms.get()) {
             tell(&served.0, rooms(&pays(id).account));
         }
-        self.opened.lock().insert(id.to_string(), (Arc::downgrade(&served.0), served.0.size_now() as i64));
+        let here = Here { db: Arc::downgrade(&served.0), was: served.0.size_now() as i64, tenant: tenant.clone(), stay: stay.map_or(Some(0), |s| s.1) };
+        self.opened.lock().insert(id.to_string(), here);
         self.usage.add(id, Used { wakes: 1, ..Default::default() });
         Ok(Open { served, id: id.to_string(), tenant, catalog: self.catalog.clone(), usage: self.usage.clone(), opened: self.opened.clone(), closed: AtomicBool::new(false), cluster: self.cluster.clone() })
     }
@@ -181,7 +196,7 @@ impl Drop for Open {
         }
         let mut opened = self.opened.lock();
         // (It may have been opened again already.)
-        if opened.get(&self.id).is_some_and(|o| o.0.as_ptr() == Arc::as_ptr(&self.served.0)) {
+        if opened.get(&self.id).is_some_and(|o| o.db.as_ptr() == Arc::as_ptr(&self.served.0)) {
             opened.remove(&self.id);
         }
         if opened.is_empty() {
@@ -209,7 +224,8 @@ impl mysql_server::Database for Open {
         self.closed.store(true, Ordering::Release);
         // How large it is, and what of what it needs, its history too, is its own.
         let stored_bytes = self.served.0.stored_bytes().map(|(own, _)| own as i64);
-        self.usage.add(&self.id, Used { size_bytes: Some(self.served.0.size_now() as i64), stored_bytes, ..Default::default() });
+        let closed = Closed { tenant: self.tenant.clone(), size_bytes: Some(self.served.0.size_now() as i64), stored_bytes };
+        self.usage.add(&self.id, Used { closed: vec![closed], ..Default::default() });
         Ok(())
     }
 
@@ -341,13 +357,14 @@ impl tenant_control::Engine for Engine {
     }
 
     fn room(&self, id: &str, room: Room) {
-        if let Some((db, _)) = self.opened(id) {
+        if let Some(db) = self.opened(id, |_, db| Some(db)) {
             tell(&db, room);
         }
     }
 
-    fn size_now(&self, id: &str, keeps: Duration) -> Option<SizeNow> {
-        let (db, was) = self.opened(id)?;
+    fn size_now(&self, id: &str, tenant: &str, keeps: Duration) -> Option<SizeNow> {
+        let now = stay(&self.cluster, id)?;
+        let (db, was) = self.opened(id, |o, db| (o.stay == Some(now) && o.tenant == tenant).then_some((db, o.was)))?;
         let size = db.size_now() as i64;
         Some(SizeNow { size, grown: size - was, own: db.own_now(keeps).map(count) })
     }

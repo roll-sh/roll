@@ -11,8 +11,9 @@ use std::time::Duration;
 
 const FLUSH_EVERY: Duration = Duration::from_secs(60);
 
-/// What a database did since it was last counted.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What a database did since it was last counted. What its clients did stays its own when a restore gives it other data: how
+/// large data is goes with the data.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Used {
     pub queries: i64,
     pub rows_read: i64,
@@ -24,7 +25,16 @@ pub struct Used {
     /// for one that failed, was stopped, or whose client left. No waiting is in it (for a lock, storage, the client, a turn), and
     /// nothing that roll does by itself: opening and closing, merges, uploads.
     pub work_us: i64,
-    /// Its data now, when it's known.
+    /// Data that was closed: each tenant's as it was last.
+    pub closed: Vec<Closed>,
+}
+
+/// How large a tenant's data is. It counts for the database that has that data when it's written, whichever that is then: after
+/// a restore it's the one in the trash, which is on a bill until it's purged. Where none has it any more it counts for nobody.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Closed {
+    /// [`Database::tenant`](crate::Database::tenant).
+    pub tenant: String,
     pub size_bytes: Option<i64>,
     /// What it stores that no other database shares (its history too), when it's known.
     pub stored_bytes: Option<i64>,
@@ -51,8 +61,12 @@ impl Used {
         ] {
             *mine = mine.saturating_add(more).clamp(0, MOST);
         }
-        self.size_bytes = o.size_bytes.or(self.size_bytes);
-        self.stored_bytes = o.stored_bytes.or(self.stored_bytes);
+        for c in o.closed {
+            match self.closed.iter_mut().find(|m| m.tenant == c.tenant) {
+                Some(mine) => (mine.size_bytes, mine.stored_bytes) = (c.size_bytes.or(mine.size_bytes), c.stored_bytes.or(mine.stored_bytes)),
+                None => self.closed.push(c),
+            }
+        }
     }
 }
 
@@ -191,9 +205,9 @@ impl Usage {
         let mut p = self.pending.lock();
         for (id, u) in used {
             // Counted since: the sizes there are newer.
-            let mut u = *u;
-            if let Some(newer) = p.used.get(id) {
-                u.add(*newer);
+            let mut u = u.clone();
+            if let Some(newer) = p.used.remove(id) {
+                u.add(newer);
             }
             p.used.insert(id.clone(), u);
         }

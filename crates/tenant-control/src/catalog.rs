@@ -2,9 +2,10 @@
 //! database, in the product's own schema, in a cluster).
 
 use crate::batch::{self, PART, json, lock, table};
-use crate::{DAY_MS, Day, Error, Product, RECOVER_DAYS, Result, Used};
+use crate::{Closed, DAY_MS, Day, Error, Product, RECOVER_DAYS, Result, Used};
 use code_sql::{Db, OptionalExtension, Row, now_ms, params};
 use serde::Serialize;
+use std::collections::HashMap;
 use tenant_log::Kept;
 
 /// A database, as every node knows it.
@@ -61,6 +62,7 @@ CREATE TABLE IF NOT EXISTS databases (
 CREATE INDEX IF NOT EXISTS databases_created ON databases (created_ms, id);
 CREATE INDEX IF NOT EXISTS databases_parent ON databases (parent_id, created_ms);
 CREATE INDEX IF NOT EXISTS databases_purge ON databases (purge_ms);
+CREATE INDEX IF NOT EXISTS databases_tenant ON databases (tenant);
 CREATE TABLE IF NOT EXISTS usage_days (
   id TEXT NOT NULL, day INTEGER NOT NULL, queries INTEGER NOT NULL, rows_read INTEGER NOT NULL,
   rows_written INTEGER NOT NULL, commits INTEGER NOT NULL, wakes INTEGER NOT NULL, stored_bytes INTEGER NOT NULL,
@@ -271,12 +273,6 @@ impl Catalog {
         })?)
     }
 
-    /// After a restore of `id`, once its old data was closed: that said for `id` what `was` stores.
-    pub(crate) fn restored(&self, id: &str, was: &str) -> Result<()> {
-        self.db.write(|c| move_bill(c, id, was))?;
-        Ok(())
-    }
-
     /// Deleted databases whose days in the trash are over.
     pub fn due(&self, limit: usize) -> Result<Vec<Database>> {
         Ok(self.db.query(&format!("SELECT {COLS} FROM databases WHERE purge_ms <= ?1 ORDER BY purge_ms LIMIT {limit}"), [now_ms()], database)?)
@@ -317,17 +313,25 @@ impl Catalog {
     pub(crate) fn record(&self, by: &str, nth: i64, used: &[(String, Used)]) -> code_sql::Result<()> {
         debug_assert!(used.len() <= PART && used.is_sorted_by(|a, b| a.0 < b.0));
         let ids: Vec<&str> = used.iter().map(|u| u.0.as_str()).collect();
-        let now = now_ms();
-        let sizes: Vec<_> = used.iter().map(|(id, u)| (id, u.size_bytes)).collect();
+        let closed: HashMap<&str, &Closed> = used.iter().flat_map(|u| &u.1.closed).map(|c| (c.tenant.as_str(), c)).collect();
+        let tenants: Vec<&str> = closed.keys().copied().collect();
+        let (now, none) = (now_ms(), Used::default());
         batch::write(&self.db, |c| {
             let news = "INSERT INTO jobs (name, at_ms) VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET at_ms = excluded.at_ms WHERE jobs.at_ms < excluded.at_ms";
             if c.execute(news, params![format!("{COUNTED}{by}"), nth])? == 0 {
                 return Ok(());
             }
-            let there = lock(c, &ids)?;
+            let mut there = lock(c, &ids, &tenants)?;
+            // (A restore that ended while this waited gave it to a database that wasn't asked for. Or none has it any more.)
+            if tenants.iter().any(|t| !there.iter().any(|d| d.1 == *t)) {
+                there = lock(c, &ids, &tenants)?;
+            }
+            let size = |tenant: &String| closed.get(tenant.as_str());
+            let sizes: Vec<_> = there.iter().map(|(id, t)| (id, size(t).and_then(|c| c.size_bytes))).collect();
             let n = table(c.backend(), &["size"]);
             c.execute(&format!("{n} UPDATE databases SET last_used_ms = ?2, size_bytes = COALESCE(n.size, databases.size_bytes) FROM n WHERE databases.id = n.id"), params![json(&sizes), now])?;
-            add(c, used.iter().filter(|u| there.binary_search(&u.0).is_ok()).map(|(id, u)| (id.as_str(), *u)))
+            let did = |id: &String| used.binary_search_by(|u| u.0.cmp(id)).map_or(&none, |i| &used[i].1);
+            add(c, there.iter().map(|(id, t)| (id.as_str(), did(id), size(t).and_then(|c| c.stored_bytes))))
         })
     }
 
@@ -461,7 +465,8 @@ impl Catalog {
 
 }
 
-/// What `id` stored is `was`'s from now on: `id` was restored, and has nothing of its own yet.
+/// What `id` stored is `was`'s from now on: `id` was restored, and has nothing of its own yet. (Until the old data closes, and
+/// [says so itself](crate::Closed).)
 fn move_bill(c: &code_sql::Conn<'_>, id: &str, was: &str) -> code_sql::Result<()> {
     let stored = c.query_row("SELECT stored_bytes + growing_bytes FROM usage_days WHERE id = ?1 ORDER BY day DESC LIMIT 1", [id], |r| r.get::<_, i64>(0)).optional()?;
     if let Some(stored) = stored.filter(|b| *b > 0) {
@@ -487,14 +492,14 @@ pub(crate) fn undelete(c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<boo
 /// [grown by](Catalog::grow) since), and pays for what is [kept](Catalog::keep) for its tenant. Whoever pays for it
 /// has the whole day on their bill.
 pub(crate) fn stores(c: &code_sql::Conn<'_>, id: &str, own: Option<i64>) -> code_sql::Result<()> {
-    lock(c, &[id])?;
-    add(c, [(id, Used { stored_bytes: own, ..Default::default() })])
+    lock(c, &[id], &[])?;
+    add(c, [(id, &Used::default(), own)])
 }
 
 /// Add these to today, by id: what they did, and what they store as [`stores`] says. They are [`lock`]ed.
-fn add<'a>(c: &code_sql::Conn<'_>, used: impl IntoIterator<Item = (&'a str, Used)>) -> code_sql::Result<()> {
+fn add<'a>(c: &code_sql::Conn<'_>, used: impl IntoIterator<Item = (&'a str, &'a Used, Option<i64>)>) -> code_sql::Result<()> {
     let day = now_ms().div_euclid(DAY_MS);
-    let row = |(id, u): (&'a str, Used)| (id, day, u.queries, u.rows_read, u.rows_written, u.commits, u.wakes, u.work_us, u.stored_bytes);
+    let row = |(id, u, own): (&'a str, &'a Used, Option<i64>)| (id, day, u.queries, u.rows_read, u.rows_written, u.commits, u.wakes, u.work_us, own);
     let rows: Vec<_> = used.into_iter().map(row).collect();
     let n = table(c.backend(), &["day", "queries", "rows_read", "rows_written", "commits", "wakes", "work_us", "stored"]);
     // (`u` is its last day, today's too.)
