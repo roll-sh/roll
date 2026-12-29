@@ -401,7 +401,8 @@ pub(crate) struct Stream {
     /// Bytes appended since the active segment started (`x-stream-max-segment-size-bytes`).
     since_roll: u64,
     deleted: bool,
-    stopped: bool,
+    /// Who asked it to stop.
+    stopped: Option<oneshot::Sender<()>>,
 }
 
 pub async fn spawn(meta: QueueMeta, config: QueueConfig, log: Arc<dyn Log>, host: Arc<dyn super::engine::QueueHost>) -> anyhow::Result<QueueRef> {
@@ -432,7 +433,7 @@ pub async fn spawn(meta: QueueMeta, config: QueueConfig, log: Arc<dyn Log>, host
         appended: false,
         since_roll: 0,
         deleted: false,
-        stopped: false,
+        stopped: None,
     };
     s.recover().await?;
     s.publish_stats();
@@ -539,14 +540,14 @@ impl Stream {
                 }
             }
             let mut n = 0;
-            while n < 512 && !self.deleted && !self.stopped {
+            while n < 512 && !self.deleted && self.stopped.is_none() {
                 let mut any = false;
                 if let Ok(c) = rx.try_recv() {
                     self.handle(c).await;
                     any = true;
                 }
                 if !self.deleted
-                    && !self.stopped
+                    && self.stopped.is_none()
                     && let Ok(c) = srx.try_recv()
                 {
                     self.handle_stream(c).await;
@@ -558,7 +559,7 @@ impl Stream {
                 n += 1;
             }
             self.flush().await;
-            if self.deleted || self.stopped {
+            if self.deleted || self.stopped.is_some() {
                 break;
             }
             self.deliver().await;
@@ -571,6 +572,26 @@ impl Stream {
                 self.retention().await;
             }
             self.publish_stats();
+        }
+        if let Some(asked) = self.stopped.take() {
+            // Publishes that were handed over by now are stored too, whichever way they came. Later ones
+            // are told that the stream isn't here.
+            rx.close();
+            srx.close();
+            while let Some(c) = rx.recv().await {
+                if matches!(c, QueueCmd::Publish { .. }) {
+                    self.handle(c).await;
+                    self.flush_if_many().await;
+                }
+            }
+            while let Some(c) = srx.recv().await {
+                if matches!(c, StreamCmd::Publish(_)) {
+                    self.handle_stream(c).await;
+                    self.flush_if_many().await;
+                }
+            }
+            self.flush().await;
+            let _ = asked.send(());
         }
     }
 
@@ -675,8 +696,7 @@ impl Stream {
                 for c in self.chunk_consumers.drain(..) {
                     c.sub.sink.cancelled();
                 }
-                self.stopped = true;
-                let _ = reply.send(());
+                self.stopped = Some(reply);
             }
         }
     }
@@ -794,6 +814,13 @@ impl Stream {
                 warn!(queue = %self.meta.name, error = %e, "stream read failed");
                 vec![]
             }
+        }
+    }
+
+    /// Writes stay as large as they are while the stream runs.
+    async fn flush_if_many(&mut self) {
+        if self.pending.len().max(self.pending_confirms.len()) >= 512 {
+            self.flush().await;
         }
     }
 
@@ -1074,5 +1101,77 @@ mod tests {
         assert_eq!((&m.body[..], m.routing_key.as_str(), m.props.content_type.as_deref()), (&b"hello"[..], "s", Some("text/plain")));
         let m2 = Message::new("x", "k", Properties::default(), Bytes::from_static(b"b"));
         assert!(matches!(Entry::decode(encode(&m2)).unwrap(), Entry::Msg(_)));
+    }
+
+    /// A log in memory that takes nothing while its gate is shut.
+    struct Gated(crate::log::MemLog, tokio::sync::watch::Receiver<bool>);
+
+    #[async_trait::async_trait]
+    impl Log for Gated {
+        async fn append(&self, entries: Vec<Bytes>) -> anyhow::Result<u64> {
+            let _ = self.1.clone().wait_for(|open| *open).await;
+            self.0.append(entries).await
+        }
+        async fn read(&self, from: u64, max: usize, max_bytes: usize) -> anyhow::Result<Vec<(u64, Bytes)>> {
+            self.0.read(from, max, max_bytes).await
+        }
+        fn bounds(&self) -> (u64, u64) {
+            self.0.bounds()
+        }
+        async fn truncate_prefix(&self, before: u64) -> anyhow::Result<u64> {
+            self.0.truncate_prefix(before).await
+        }
+        fn bytes(&self) -> u64 {
+            self.0.bytes()
+        }
+        async fn destroy(&self) -> anyhow::Result<()> {
+            self.0.destroy().await
+        }
+    }
+
+    struct NoHost;
+    impl crate::queue::engine::QueueHost for NoHost {
+        fn hand_over(&self, _: String, _: Vec<crate::queue::letters::Handed>, _: String, _: crate::gate::Pass) {}
+        fn queue_removed(&self, _: &str) {}
+    }
+
+    /// What a stream accepted before it stops is stored, though the stream is busy when it's asked to,
+    /// and whichever protocol it came by. Later it says that it's gone.
+    #[tokio::test]
+    async fn a_stream_that_stops_stores_what_it_accepted() {
+        let (gate, open) = tokio::sync::watch::channel(false);
+        let log = Arc::new(Gated(crate::log::MemLog::new(4096), open));
+        let meta = QueueMeta { name: "s".into(), vhost: "/".into(), durable: true, auto_delete: false, exclusive_owner: None, arguments: FieldTable::default(), created_at: 0, generation: String::new() };
+        let q = spawn(meta, QueueConfig::default(), log.clone(), Arc::new(NoHost)).await.unwrap();
+        let confirms = |told: &mpsc::UnboundedSender<bool>| {
+            let told = told.clone();
+            ConfirmTicket::new(move |ok| {
+                let _ = told.send(ok);
+            })
+        };
+        let (told, mut hears) = mpsc::unbounded_channel();
+        let native = |id| {
+            let view = NativeView { exchange: "", routing_key: "s", props_raw: &[], body: NativeBody::Slice { offset: 0, len: 1 } };
+            let mut b = BytesMut::new();
+            encode_native(&mut b, 1, None, None, &view, b"x");
+            NativePublish { writer: None, entries: vec![(id, b.freeze())], confirm: confirms(&told) }
+        };
+        // In the middle of a write it's asked to stop, and then gets two more.
+        q.stream_publish(native(1)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let stops = tokio::spawn({
+            let q = q.clone();
+            async move { q.stop().await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        q.stream_publish(native(2)).await.unwrap();
+        q.publish(Arc::new(Message::new("", "s", Properties::default(), Bytes::from_static(b"y"))), Some(confirms(&told))).await.unwrap();
+        gate.send_replace(true);
+        stops.await.unwrap();
+        assert_eq!(log.bounds(), (0, 3), "stored by the time it has stopped");
+        for _ in 0..3 {
+            assert_eq!(hears.recv().await, Some(true));
+        }
+        assert!(q.stream_publish(native(3)).await.is_err());
     }
 }
