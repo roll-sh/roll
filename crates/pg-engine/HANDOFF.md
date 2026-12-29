@@ -50815,7 +50815,7 @@ PostgreSQL reads a literal in parse analysis and keeps the analysed tree of a pr
 - `PLANS` and `FN_PLANS` are the thread's, any session's: a plan with such literals is kept under what they say, and one found without that has none.
 - A SQL function's literals are kept once it ran (`sql_fn_pinned`: a call bound as it runs), and read again as its call is bound for a volatile one alone: any other may be inlined, in FROM as well. Open, as before: a volatile function without arguments is bound with its caller and reads them
   each time that is planned; 18.6 keeps those of its first run. So is a kept statement whose type was renamed since: it is bound from its text, and 18.6 has the type's oid.
-- Open: a call of an IMMUTABLE function with a SET clause over constants runs as a view of it is made or a statement with it prepared, and so keeps its literals from then; 18.6 runs it with the first statement. And where 18.6 refuses a renamed label (22P02) because it reads a body once to see whether it can be inlined, this answers.
+- An immutable function of constants in FROM runs as its statement is planned for a run, not as it is prepared or stored (cand/a374-17): it kept its literals from then. Golden `immutable_from_runs_when_planned`. Open: where 18.6 refuses a renamed label (22P02) because it reads a body once to see whether it can be inlined, this answers.
 - An enum's literal is kept as its label's oid: a renamed one is followed. Not kept: a composite literal that has a label beside a date; xml, tsquery, reg*. A conversion at run time (`x::text::date`) is not this: cand/a374-13.
 Golden `kept_statement_dates`.
 
