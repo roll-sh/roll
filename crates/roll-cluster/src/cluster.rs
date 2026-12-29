@@ -1644,8 +1644,9 @@ impl Cluster {
 
     /// Test hook: stall all of the cluster layer's threads, the fencing watchdog too, as a suspended machine
     /// would. What runs on this node meanwhile and after it has nothing but [`Cluster::owns`] and
-    /// [`Cluster::tenure`] to tell it that a lease ran out: nothing says `Lost`, and no guard ends. (Not there
-    /// in a release build.)
+    /// [`Cluster::tenure`] to tell it that a lease ran out: nothing says `Lost`, and no guard ends. (It stops
+    /// those threads, not calls: [`Cluster::acquire`] and [`Cluster::route`] still reach the backend, which a suspended
+    /// machine's wouldn't. Not there in a release build.)
     #[cfg(debug_assertions)]
     #[doc(hidden)]
     pub fn fault_suspend(&self, on: bool) {

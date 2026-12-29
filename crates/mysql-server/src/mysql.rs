@@ -4,9 +4,8 @@
 use crate::engine::{self, Database, Field, Interrupt, Sent, Settings, SqlError, Start};
 use crate::peers::Connections;
 use crate::results::{Gone, Results};
-use crate::socket::Link;
 use futures::future::BoxFuture;
-use mysql_engine::{Access, Asleep, Change, ClientOptions, Column, ColumnFlags, Directory, Done, Login, Options, Param, Process, Room, Sink, Sleepers, Status};
+use mysql_engine::{Access, Asleep, Change, ClientOptions, Column, ColumnFlags, Directory, Done, Login, Options, Param, Process, Room, Sink, Sleepers, Status, Sure};
 use mysql_proto::response::{self, Column as WireColumn};
 use mysql_proto::{Value as Wire, cap, status, ty, value};
 use mysql_types::{Charset, Collation, DateTime, Decimal, Error, Kind, Time, Type, Value, Zone};
@@ -140,7 +139,7 @@ impl Database for Served {
             },
             attributes: start.attributes.to_vec(),
         };
-        Ok(Session::of(self.0.connect(login).await?, start.link))
+        Ok(Session::of(self.0.connect(login).await?, &start))
     }
 
     async fn wake(&self, start: Start<'_>, state: &[u8]) -> Result<Session, SqlError> {
@@ -149,7 +148,7 @@ impl Database for Served {
             tracing::error!(error = %e, "mysql: a sleeping session can't be read");
             internal("the session couldn't be woken")
         })?;
-        Ok(Session::of(self.0.wake(asleep, access(&start)).await?, start.link))
+        Ok(Session::of(self.0.wake(asleep, access(&start)).await?, &start))
     }
 
     async fn close(&self) -> anyhow::Result<()> {
@@ -168,9 +167,10 @@ fn internal(what: &str) -> SqlError {
 pub struct Session(mysql_engine::Session);
 
 impl Session {
-    fn of(session: mysql_engine::Session, link: &Link) -> Session {
-        let link = link.clone();
+    fn of(session: mysql_engine::Session, start: &Start<'_>) -> Session {
+        let link = start.link.clone();
         session.killer().ask(move || link.has_closed());
+        session.killer().computes(start.runs.clone());
         Session(session)
     }
 
@@ -425,15 +425,9 @@ fn gone(_: Gone) -> Error {
     Error::new(1158, "Got an error reading communication packets")
 }
 
-#[async_trait::async_trait]
-impl Sink for ToClient<'_, '_> {
-    async fn columns(&mut self, columns: &[Column]) -> mysql_types::Result<()> {
-        self.columns = columns.iter().map(|c| c.ty.clone()).collect();
-        self.out.columns(&columns.iter().map(wire_column).collect::<Vec<_>>(), self.status);
-        Ok(())
-    }
-
-    async fn rows(&mut self, rows: &[Vec<Value>]) -> mysql_types::Result<()> {
+impl ToClient<'_, '_> {
+    /// `sure`: before any of them goes, it is.
+    async fn send(&mut self, rows: &[Vec<Value>], sure: Option<Sure<'_>>) -> mysql_types::Result<()> {
         self.out.given(rows.iter().flatten().map(Value::heap_size).sum());
         for row in rows {
             // A TIMESTAMP comes as a date and time in the session's zone.
@@ -448,10 +442,33 @@ impl Sink for ToClient<'_, '_> {
                 }
                 if fits { Ok(()) } else { Err(Error::new(1105, "Unknown error: a row doesn't fit its columns")) }
             })?;
+            if let Some(sure) = &sure && self.out.goes() && !sure.is() {
+                if self.out.keeps().map_err(gone)? {
+                    continue;
+                }
+                sure.wait().await?;
+            }
             self.out.room().await.map_err(gone)?;
         }
         self.out.given(0);
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl Sink for ToClient<'_, '_> {
+    async fn columns(&mut self, columns: &[Column]) -> mysql_types::Result<()> {
+        self.columns = columns.iter().map(|c| c.ty.clone()).collect();
+        self.out.columns(&columns.iter().map(wire_column).collect::<Vec<_>>(), self.status);
+        Ok(())
+    }
+
+    async fn rows(&mut self, rows: &[Vec<Value>]) -> mysql_types::Result<()> {
+        self.send(rows, None).await
+    }
+
+    async fn rows_of(&mut self, rows: &[Vec<Value>], sure: Sure<'_>) -> mysql_types::Result<()> {
+        self.send(rows, Some(sure)).await
     }
 
     async fn done(&mut self, done: &Done) -> mysql_types::Result<()> {

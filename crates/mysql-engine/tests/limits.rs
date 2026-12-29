@@ -115,6 +115,22 @@ async fn run(s: &mut Session, sql: &str) -> String {
     }
 }
 
+/// What the store does beside the statements is counted for whoever is measured meanwhile. It writes out what is in its memory
+/// now, and its merges are over when the memory stands still.
+async fn settled(n: &Node) {
+    n.engine.stored().flush().await.unwrap();
+    let (mut last, mut still) = (LIVE.load(Relaxed), 0);
+    for _ in 0..400 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let now = LIVE.load(Relaxed);
+        still = if (now - last).abs() < 256 << 10 { still + 1 } else { 0 };
+        if still == 8 {
+            return;
+        }
+        last = now;
+    }
+}
+
 /// Its answer, how many MB more there were at a time, and how long it took.
 async fn cost(s: &mut Session, sql: &str) -> (String, isize, Duration) {
     let (before, began) = (LIVE.load(Relaxed), Instant::now());
@@ -149,6 +165,7 @@ async fn a_short_statement_costs_no_more_than_its_database_has() {
     a_dump_of_flags(&n).await;
     a_file_in_a_row(&n).await;
     many_at_once(&n).await;
+    large_rows_at_once(&n).await;
     what_is_bound_for_each_row(&n).await;
     many_plans(&n).await;
     // Nothing of it is still counted.
@@ -336,6 +353,63 @@ async fn words(n: &Node) {
     assert!(mb < 200, "{mb} MB");
 }
 
+/// Each reads its large row, changes it and stores it. What doesn't fit beside the others waits before it is read.
+async fn large_rows_at_once(n: &Node) {
+    const N: usize = 10;
+    let mut s = n.session(Some("test")).await;
+    run(&mut s, "CREATE TABLE docs (id INT PRIMARY KEY, n INT, b LONGTEXT)").await;
+    let mut x = 88172645463325252u64;
+    let some: String = (0..1 << 20).map(|_| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        char::from(b'0' + (x >> 40) as u8 % 64)
+    }).collect();
+    let some = some.replace('\\', "z");
+    for id in 0..N {
+        assert_eq!(run(&mut s, &format!("INSERT INTO docs VALUES ({id}, 0, REPEAT('{some}', 20))")).await, "");
+    }
+    for (what, want) in [("UPDATE docs SET n = n + 1 WHERE id = ", ""), ("UPDATE docs SET b = CONCAT(b, 'x') WHERE id = ", ""), ("SELECT LENGTH(b) FROM docs WHERE id = ", "20971521\n")] {
+        let mut all = Vec::new();
+        for id in 0..N {
+            all.push((n.session(Some("test")).await, format!("{what}{id}")));
+        }
+        settled(n).await;
+        let before = LIVE.load(Relaxed);
+        PEAK.store(before, Relaxed);
+        let asked: Vec<_> = all.into_iter().map(|(mut s, sql)| tokio::spawn(async move { run(&mut s, &sql).await })).collect();
+        for a in asked {
+            assert_eq!(a.await.unwrap(), want, "{what}");
+        }
+        let mb = (PEAK.load(Relaxed) - before) >> 20;
+        println!("{mb:>5} MB for {N} at once  {what}");
+        // Beside what the database may have: what the store packs for a commit.
+        assert!(mb < (SHARE as isize >> 20) + 45, "{mb} MB: {what}");
+    }
+    // Sorted they are a run each on disk, and together twice what the database may have: a merge has the keys of all
+    // and one row.
+    let (said, mb, _) = cost(&mut s, "SELECT CAST(SUM(LENGTH(b)) AS UNSIGNED) FROM (SELECT b FROM docs ORDER BY LEFT(b, 4) DESC, id LIMIT 9) x").await;
+    assert_eq!(said, "188743689\n");
+    assert!(mb < SHARE as isize >> 20, "{mb} MB");
+    // In a transaction an UPDATE compares the row with its snapshot's: that is once more, and no more than that.
+    assert_eq!(run(&mut s, &format!("CREATE TABLE seen (id INT PRIMARY KEY, n INT, b LONGTEXT, KEY n (n)); INSERT INTO seen VALUES (0, 0, REPEAT('{some}', 30))")).await, "");
+    settled(n).await;
+    let (said, mb, _) = cost(&mut s, "START TRANSACTION; SELECT n FROM seen; UPDATE seen SET n = n + 1 WHERE id = 0; COMMIT; SELECT n, LENGTH(b) FROM seen").await;
+    assert_eq!(said, "0\n1\t31457280\n");
+    assert!(mb < SHARE as isize >> 20, "{mb} MB");
+    // Whoever keeps a short text of each has the text, and not all of its row.
+    run(&mut s, "CREATE TABLE named (id INT PRIMARY KEY, name VARCHAR(50), KEY name (name), b LONGTEXT)").await;
+    for id in 0..40 {
+        assert_eq!(run(&mut s, &format!("INSERT INTO named VALUES ({id}, CONCAT('n', {id}), REPEAT('{some}', 5))")).await, "");
+    }
+    settled(n).await;
+    for sql in ["SELECT name FROM named IGNORE INDEX (name) ORDER BY RIGHT(name, 1), id", "SELECT name, COUNT(*) FROM named IGNORE INDEX (name) GROUP BY name ORDER BY name", "SELECT a.name FROM named a IGNORE INDEX (name) JOIN named b IGNORE INDEX (name) ON a.name = b.name"] {
+        let (said, mb, _) = cost(&mut s, sql).await;
+        assert_eq!(said.lines().count(), 40, "{said}");
+        assert!(mb < 40, "{mb} MB: {sql}");
+    }
+}
+
 /// Each fits by itself and all of them together don't: every one is answered, and a change is made once. What
 /// doesn't fit alone is refused however long it waits, and so at once.
 async fn many_at_once(n: &Node) {
@@ -346,6 +420,7 @@ async fn many_at_once(n: &Node) {
     }
     let read = "SET group_concat_max_len = 100000000; SELECT LENGTH(GROUP_CONCAT(b ORDER BY b, id)) FROM text_of";
     let write = "SET group_concat_max_len = 100000000; INSERT INTO copies (n, b) SELECT COUNT(*), GROUP_CONCAT(b ORDER BY b, id) FROM text_of WHERE id < 12";
+    settled(n).await;
     let (alone, mb, _) = cost(&mut s, read).await;
     assert_eq!(alone, "20000039\n");
     assert!(mb * 12 > (SHARE >> 20) as isize, "{mb} MB: all of them fit");

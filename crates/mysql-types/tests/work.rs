@@ -134,6 +134,45 @@ fn nothing_large_is_built_that_there_is_no_memory_for() {
     }
 }
 
+/// A call that goes through a megabyte in one piece lets others have its thread before it begins, whatever it is.
+#[test]
+fn others_have_the_thread_before_a_long_text() {
+    /// If there is room, and in any case.
+    #[derive(Default)]
+    struct Aside([AtomicUsize; 2]);
+    impl Host for Aside {
+        fn take(&self, _: usize) -> Result<()> {
+            Ok(())
+        }
+        fn give(&self, _: usize) {}
+        fn taken(&self) -> usize {
+            0
+        }
+        fn tick(&self) -> Result<()> {
+            Ok(())
+        }
+        fn aside_if_there_is_room(&self) -> Result<()> {
+            self.0[0].fetch_add(1, Relaxed);
+            Ok(())
+        }
+        fn aside(&self) -> Result<()> {
+            self.0[1].fetch_add(1, Relaxed);
+            Ok(())
+        }
+    }
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    for (bytes, times) in [(MB / 2, [0, 0]), (MB, [1, 0]), (16 * MB, [0, 1])] {
+        let host = Arc::new(Aside::default());
+        let mut env = Env { work: Work::on(host.clone()), max_allowed_packet: 1 << 30, ..Env::default() };
+        call("quote", &[text("'".repeat(bytes))], &mut env).unwrap();
+        let seen = || host.0.each_ref().map(|n| n.swap(0, Relaxed));
+        assert_eq!(seen(), times, "QUOTE of {bytes}");
+        let from = Type::varchar(bytes as u32, Collation::DEFAULT);
+        mysql_types::cast::convert_lossy(&text("x".repeat(bytes)), &from, Collation::by_name("latin1_swedish_ci").unwrap(), &mut env).unwrap();
+        assert_eq!(seen(), times, "CONVERT of {bytes}");
+    }
+}
+
 #[test]
 fn a_value_holds_its_memory_until_its_last_copy_is_gone() {
     let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -146,6 +185,14 @@ fn a_value_holds_its_memory_until_its_last_copy_is_gone() {
     drop(a);
     assert_eq!((held(), part.heap_size()), (2 * MB, 2 * MB - 2));
     drop(part);
+    assert_eq!(held(), 0);
+    // The smaller half of it is a text of its own, and counted before it's there.
+    let a = call("repeat", &[text("ab"), Value::Int(MB as i64)], &mut env).unwrap();
+    for (name, args) in [("left", vec![Value::Int(300_000)]), ("right", vec![Value::Int(300_000)]), ("substring", vec![Value::Int(3), Value::Int(300_000)])] {
+        let part = call(name, &[&[a.clone()][..], &args].concat(), &mut env).unwrap();
+        assert_eq!((held(), part.heap_size()), (2 * MB + 300_000, 300_000), "{name}");
+    }
+    drop(a);
     assert_eq!(held(), 0);
     let doc = call("json_array", &[text("x".repeat(MB)), Value::Int(1)], &mut env).unwrap();
     let counted = held();

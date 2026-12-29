@@ -18,9 +18,14 @@ impl Server {
     }
 
     pub async fn with<const N: usize>(users: [(&str, &str, bool); N]) -> Server {
+        Server::on(users, Default::default()).await
+    }
+
+    /// With a store of these options: without a directory of its own it takes no transaction of more than 8 MB.
+    pub async fn on<const N: usize>(users: [(&str, &str, bool); N], store: kv_store::StoreOptions) -> Server {
         let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
         let log = tenant_log::Log::start("compat", bucket, Default::default()).await.expect("a log");
-        let store = kv_store::Store::new(log, Default::default()).expect("a store");
+        let store = kv_store::Store::new(log, store).expect("a store");
         store.create("mysql/one", Duration::from_secs(3600)).await.expect("a database");
         let config = Config { default_database: Some("one".into()), ..Config::default() };
         let users = LocalUsers::new(users);

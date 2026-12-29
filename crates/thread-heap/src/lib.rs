@@ -24,7 +24,7 @@ pub const IDLE_ROOM: i64 = i64::MAX / 4;
 
 thread_local! {
     /// [`Counting`] subtracts every allocation on this thread and adds every free back. Only `search_painless::guard` may set
-    /// it, which puts it back; everybody else uses [`Measure`].
+    /// it, which puts it back, and [`aside`], which does the same; everybody else uses [`Measure`].
     pub static ROOM: Cell<i64> = const { Cell::new(IDLE_ROOM) };
 }
 
@@ -71,6 +71,20 @@ impl Measure {
             0
         })
     }
+}
+
+/// Runs `f` for somebody else: what it allocates and frees isn't this thread's to whoever measures around it. (Something
+/// that others allocated is dropped, say, where a measure may be at work.)
+pub fn aside<T>(f: impl FnOnce() -> T) -> T {
+    /// (Also when `f` unwinds.)
+    struct Back(i64);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            ROOM.set(self.0);
+        }
+    }
+    let _back = Back(ROOM.get());
+    f()
 }
 
 /// Whether the program's allocator counts at all.
@@ -173,6 +187,22 @@ mod tests {
         // What the other thread was handed is still this one's.
         assert!(m.held() >= 700);
         drop(mine);
+    }
+
+    #[test]
+    fn what_is_done_aside_isnt_counted() {
+        let theirs = std::thread::spawn(|| vec![1u8; 10_000]).join().unwrap();
+        let (m, mine) = (Measure::begin(), vec![2u8; 700]);
+        let theirs = aside(move || (drop(theirs), vec![3u8; 50]).1);
+        assert_eq!(m.held(), 700);
+        let kept = Cell::new(None);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| aside(|| {
+            kept.set(Some(vec![4u8; 9000]));
+            std::panic::resume_unwind(Box::new(()));
+        })));
+        // (The panic's own box was made inside and is dropped outside.)
+        assert!((600..=700).contains(&m.held()), "{}", m.held());
+        drop((mine, theirs, kept));
     }
 
     /// Until a thread's very end, when its own variables are dropped.

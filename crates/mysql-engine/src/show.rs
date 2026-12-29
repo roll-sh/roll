@@ -65,7 +65,8 @@ impl Session {
                 // Counted now: it is a look at the first entries of each index.
                 // (A view has none.)
                 if !t.indexes.is_empty() {
-                    t.stats = Some(Arc::new(crate::upkeep::sample(&self.engine.db, &t, crate::upkeep::SAMPLE).await?));
+                    let reads = crate::exec::work::Budget::reads(&self.engine, &self.killer);
+                    t.stats = Some(Arc::new(crate::upkeep::sample(&self.engine.db, &t, crate::upkeep::SAMPLE, Some(reads)).await?));
                 }
                 let mut columns: Vec<Column> = [("Table", 64), ("Non_unique", 0), ("Key_name", 64), ("Seq_in_index", 0), ("Column_name", 64), ("Collation", 1), ("Cardinality", 0), ("Sub_part", 0), ("Packed", 1), ("Null", 3), ("Index_type", 11), ("Comment", 8), ("Index_comment", 2048), ("Visible", 3), ("Expression", 1024)]
                     .iter().map(|(n, w)| if *w == 0 { int_column(n) } else { text_column(n, *w) }).collect();

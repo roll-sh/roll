@@ -4,14 +4,16 @@
 //! Every change has a number. Going back to a savepoint undoes the changes with higher numbers: in
 //! memory by restoring what was there, in files by not looking at those numbers.
 
-use crate::codec::Value;
+use crate::codec::{Large, Pieces, Value, seal_to};
 use crate::db::Store;
 use crate::mem::Row;
 use crate::merge::{Head, Merge, OWN, Run};
-use crate::table::{Table, TableWriter};
+use crate::table::{Local, Table, TableWriter};
 use crate::{Error, Result, after};
 use bytes::Bytes;
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, Seek, SeekFrom, Write};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -38,6 +40,8 @@ pub struct Writes {
     /// The last savepoint's: a key changed twice since needs only one undo.
     mark: u64,
     bytes: usize,
+    /// In files, of values that are too large to be here ([`Large::local`]).
+    pub beside: u64,
     /// On disk, oldest first, with how often each was merged.
     pub runs: Vec<(u32, Run)>,
     /// Numbers that were undone, of changes that may be on disk.
@@ -53,6 +57,15 @@ pub type OwnDrop = (u64, Bytes, Bytes);
 /// Whether change `n` of `key` was dropped by the same transaction.
 pub fn dropped(drops: &[OwnDrop], key: &[u8], n: u64) -> bool {
     drops.iter().any(|(at, from, to)| n < *at && from <= key && key < &to[..])
+}
+
+/// The file of a value that is too large for memory.
+fn local(v: &Value) -> Option<&Arc<Local>> {
+    if let Value::Large(l) = v { l.local.as_ref() } else { None }
+}
+
+fn beside(v: &Value) -> u64 {
+    local(v).map_or(0, |l| l.bytes)
 }
 
 /// What a row costs beside its bytes.
@@ -72,10 +85,14 @@ impl Writes {
     pub fn put(&mut self, key: Bytes, value: Value) {
         self.n += 1;
         self.bytes += key.len() + value.size() + OVERHEAD;
+        self.beside += beside(&value);
         let before = self.map.insert(key.clone(), Slot { n: self.n, value });
         match before {
             // Its undo is there already.
-            Some(b) if b.n > self.mark => self.bytes -= key.len() + b.value.size() + OVERHEAD,
+            Some(b) if b.n > self.mark => {
+                self.bytes -= key.len() + b.value.size() + OVERHEAD;
+                self.beside -= beside(&b.value);
+            }
             before => self.undo.push(Undo { n: self.n, key, before }),
         }
     }
@@ -94,6 +111,7 @@ impl Writes {
             };
             if let Some(g) = gone {
                 self.bytes -= u.key.len() + g.value.size() + OVERHEAD;
+                self.beside -= beside(&g.value);
             }
         }
         if !self.runs.is_empty() && self.n > to {
@@ -141,8 +159,21 @@ impl Writes {
         on_disk.max(self.map.keys().next_back()).map_or_else(Bytes::new, |k| after(k))
     }
 
+    /// All it has on disk.
     pub fn disk_bytes(&self) -> u64 {
-        self.runs.iter().flat_map(|(_, r)| r.iter()).map(|t| t.meta.size).sum()
+        let locals: BTreeMap<_, _> = self.tables().flat_map(|t| &t.local).map(|l| (&l.name, l.bytes)).collect();
+        self.tables().map(|t| t.meta.size).sum::<u64>() + locals.values().sum::<u64>() + self.beside
+    }
+
+    /// Of that its tables, and the largest of the values beside them.
+    pub fn table_bytes(&self) -> (usize, usize) {
+        let here = self.map.values().filter(|_| self.beside > 0).filter_map(|s| local(&s.value));
+        let largest = self.tables().flat_map(|t| &t.local).chain(here).map(|l| l.largest).max();
+        (self.tables().map(|t| t.meta.size).sum::<u64>() as usize, largest.unwrap_or(0) as usize)
+    }
+
+    fn tables(&self) -> impl Iterator<Item = &Arc<Table>> {
+        self.runs.iter().flat_map(|(_, r)| r.iter())
     }
 
     /// Its keys in memory are in `run` now.
@@ -151,6 +182,7 @@ impl Writes {
         self.map.clear();
         self.undo.clear();
         self.bytes = 0;
+        self.beside = 0;
         self.moves += 1;
     }
 }
@@ -182,24 +214,135 @@ pub async fn on_disk_between(runs: &[(u32, Run)], from: &Bytes, to: &Bytes, last
     Ok(merge.next_all(&mut key, &mut Vec::new()).await?.then(|| key.into()))
 }
 
-/// Write [`Writes::sorted`] to a file.
+/// Write [`Writes::sorted`] to files: a table, and one of the large values that it names.
 pub async fn spill(store: Arc<Store>, rows: Vec<Row>) -> Result<Run> {
-    let bytes = rows.iter().map(|r| r.0.len() + r.2.size() + 16).sum();
     let table = tokio::task::spawn_blocking(move || {
-        let mut w = TableWriter::new(store.options.block_bytes, bytes);
+        let is_large = |v: &Value| matches!(v, Value::Put(b) if b.len() >= store.options.large_value);
+        let bytes = rows.iter().map(|r| r.0.len() + 40 + if is_large(&r.2) { 0 } else { r.2.size() }).sum();
+        let (mut w, mut values) = (TableWriter::new(store.options.block_bytes, bytes), None);
         for (key, n, value) in &rows {
-            w.add(key, *n, value)?;
+            match value {
+                Value::Put(b) if is_large(value) => {
+                    let to = match &mut values {
+                        Some(v) => v,
+                        none => none.insert(Values::new(&store)?),
+                    };
+                    w.add(key, *n, &Value::Large(to.add(std::slice::from_ref(b))?))?;
+                }
+                v => w.add(key, *n, v)?,
+            }
         }
-        to_file(&store, w)
+        let files = rows.iter().filter_map(|r| local(&r.2).cloned()).chain(values.map(|v| Arc::new(v.local)));
+        to_file(&store, w, files.collect())
     });
     Ok(Arc::new(vec![table.await.map_err(anyhow::Error::from)??]))
 }
 
-fn to_file(store: &Arc<Store>, w: TableWriter) -> Result<Arc<Table>> {
-    let path = store.spill_file().ok_or(Error::TooLarge(store.options.tx_memory as u64))?;
+/// Write one value to a file of its own.
+pub async fn spill_value(store: Arc<Store>, value: Pieces) -> Result<Value> {
+    let written = tokio::task::spawn_blocking(move || {
+        let mut to = Values::new(&store)?;
+        let l = to.add(&value.0)?;
+        Ok(Value::Large(Large { local: Some(Arc::new(to.local)), ..l }))
+    });
+    written.await.map_err(anyhow::Error::from)?
+}
+
+/// `local`: where its large values may be.
+fn to_file(store: &Arc<Store>, w: TableWriter, mut local: Vec<Arc<Local>>) -> Result<Arc<Table>> {
+    let (_, path) = store.spill_file().ok_or(Error::TooLarge(store.options.tx_memory as u64))?;
     let (bytes, meta) = w.finish()?;
-    std::fs::write(&path, &bytes).map_err(|e| anyhow::anyhow!("a transaction's changes to {}: {e}", path.display()))?;
-    Ok(Table::new(&store.cache, meta, Some(path)))
+    if let Err(e) = create(&path).and_then(|mut f| f.write_all(&bytes)) {
+        let _ = std::fs::remove_file(&path);
+        return Err(unwritten(e));
+    }
+    local.retain(|l| meta.large.contains_key(&*l.name));
+    Ok(Table::with(&store.cache, meta, Some(path), local))
+}
+
+/// A file that only this process's user may read: it is a customer's rows.
+fn create(path: &std::path::Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    File::options().write(true).create_new(true).mode(0o600).open(path)
+}
+
+fn unwritten(e: io::Error) -> Error {
+    match e.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Error::NoRoom,
+        _ => Error::Storage(anyhow::Error::new(e).context("a large transaction's changes couldn't be written to this machine's disk")),
+    }
+}
+
+/// Writes large values to a file, each sealed.
+struct Values {
+    local: Local,
+    file: File,
+    small: Vec<u8>,
+}
+
+/// Up to this size a value is packed in memory, and a larger one as it is written.
+const AT_ONCE: usize = 1 << 20;
+
+impl Values {
+    fn new(store: &Arc<Store>) -> Result<Values> {
+        let (n, path) = store.spill_file().ok_or(Error::TooLarge(store.options.tx_memory as u64))?;
+        let file = create(&path).map_err(unwritten)?;
+        Ok(Values { local: Local::new(&store.cache, n, path), file, small: Vec::new() })
+    }
+
+    fn add(&mut self, value: &[Bytes]) -> Result<Large> {
+        let (offset, raw) = (self.local.bytes, value.iter().map(Bytes::len).sum::<usize>());
+        let stored = if let [value] = value && raw <= AT_ONCE {
+            self.small.clear();
+            let n = seal_to(&mut self.small, value)?;
+            self.file.write_all(&self.small).map(|()| n as u64)
+        } else {
+            self.pack(value, raw as u64, offset)
+        };
+        let stored = stored.map_err(unwritten)?;
+        self.local.grew(stored);
+        let fits = |n: u64| u32::try_from(n).map_err(anyhow::Error::from);
+        Ok(Large { local: None, object: self.local.name.clone(), offset, stored: fits(stored)?, raw: fits(raw as u64)? })
+    }
+
+    /// As [`crate::codec::seal`] does it, but straight to the file.
+    fn pack(&mut self, value: &[Bytes], raw: u64, offset: u64) -> io::Result<u64> {
+        let mut z = zstd::stream::write::Encoder::new(Summed { file: &self.file, crc: 0, n: 0 }, 1)?;
+        z.set_pledged_src_size(Some(raw))?;
+        z.include_contentsize(true)?;
+        value.iter().try_for_each(|p| z.write_all(p))?;
+        let mut to = z.finish()?;
+        if to.n >= raw {
+            // It got no smaller: as it is, then.
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.set_len(offset)?;
+            to = Summed { file: &self.file, crc: 0, n: 0 };
+            value.iter().try_for_each(|p| to.write_all(p))?;
+        }
+        let (crc, n) = (to.crc, to.n);
+        self.file.write_all(&crc.to_le_bytes())?;
+        Ok(n + 4)
+    }
+}
+
+/// Knows the checksum of what went through it.
+struct Summed<'a> {
+    file: &'a File,
+    crc: u32,
+    n: u64,
+}
+
+impl Write for Summed<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(b)?;
+        self.crc = crc32c::crc32c_append(self.crc, &b[..n]);
+        self.n += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The runs that are to become one now, if any: the last ones, equally often merged.
@@ -210,17 +353,20 @@ pub fn to_merge(runs: &[(u32, Run)]) -> Option<(usize, u32)> {
 }
 
 /// Merge runs, keeping all that wasn't undone. Of a key that only has undone changes one stays: that
-/// it's there says that the transaction has it locked.
+/// it's there says that the transaction has it locked. Large values stay in the files they are in.
 pub async fn merge(store: &Arc<Store>, runs: &[(u32, Run)], undone: &[(u64, u64)]) -> Result<Run> {
-    let _room = store.work.files(runs.len(), false).await;
+    let _room = store.work.files(runs.len(), 0).await;
+    let mut local: Vec<Arc<Local>> = runs.iter().flat_map(|(_, r)| r.iter()).flat_map(|t| t.local.iter().cloned()).collect();
+    local.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    local.dedup_by(|a, b| a.name == b.name);
     let window = store.work.window(runs.len());
     let mut merge = Merge::new(runs.iter().map(|(_, r)| Head::whole_run(r.clone(), window)).collect(), false);
     let bytes = runs.iter().flat_map(|(_, r)| r.iter()).map(|t| t.meta.size as usize).sum::<usize>().min(store.options.table_bytes);
     let new = || TableWriter::new(store.options.block_bytes, bytes);
     let (mut key, mut versions, mut out, mut w) = (Vec::new(), Vec::new(), Vec::new(), new());
     let file = async |w: TableWriter| {
-        let store = store.clone();
-        tokio::task::spawn_blocking(move || to_file(&store, w)).await.map_err(anyhow::Error::from)?
+        let (store, local) = (store.clone(), local.clone());
+        tokio::task::spawn_blocking(move || to_file(&store, w, local)).await.map_err(anyhow::Error::from)?
     };
     let mut blocks = 0;
     while merge.next_all(&mut key, &mut versions).await? {

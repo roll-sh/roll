@@ -6,9 +6,10 @@
 //! four, shared evenly.
 
 use budget::line::{InMiddle, InQueue, Line, NEXT, Refused};
-use budget::{Budget, Full, Hold, Share, Who};
+use budget::{Budget, Full, Hold, Share, Spares, Who};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -95,6 +96,19 @@ impl Statement<'_> {
     }
 }
 
+/// Who keeps definitions that are all in use.
+struct Used;
+
+impl Spares for Used {
+    fn give_up(&self, _: usize) -> usize {
+        0
+    }
+
+    fn idle(&self) -> usize {
+        0
+    }
+}
+
 struct Random(u64);
 
 impl Random {
@@ -114,6 +128,8 @@ impl Random {
 struct Case {
     name: &'static str,
     others: (usize, f64),
+    /// What they hold is definitions that are all in use.
+    definitions: bool,
     says: &'static [(Kind, usize, usize)],
     /// Held by no statement all the while, in the first database: a compiled trigger in use, or what sessions keep.
     spare: usize,
@@ -135,9 +151,16 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
     (0..5).for_each(|_| _ = random.next());
     let node = Budget::new(Share { node: 512 << 20, owner: 128 << 20, database: 96 << 20 });
     let lines: Vec<Line> = (0..10).map(|_| Line::default()).collect();
+    let keeper: Arc<dyn Spares> = Arc::new(Used);
     let mut others: Vec<(Hold, f64)> = (0..case.others.0 / 7).map(|n| {
         let name = format!("other {n}");
-        (node.take(&Who::new(&name, &name), 7 << 20).unwrap(), case.others.1 * (0.5 + random.next() / 2.0))
+        let mut hold = node.nothing(&Who::new(&name, &name));
+        if case.definitions {
+            hold.keeps_spares(Arc::downgrade(&keeper));
+            hold = hold.spare();
+        }
+        hold.grow(7 << 20).unwrap();
+        (hold, case.others.1 * (0.5 + random.next() / 2.0))
     }).collect();
     let who = |d: usize| Who::new(&format!("d{d}"), &format!("d{d}"));
     let spare = node.take(&who(0), case.spare << 20).unwrap();
@@ -221,7 +244,7 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
                             s.is_over(false);
                             continue;
                         }
-                        let refused = Refused { wanted, text, again: s.tries > 1, all, in_use: 0 };
+                        let refused = Refused { wanted, text, again: s.tries > 1, all, in_use: s.has.spare_in_use() };
                         let asks = line.asks(refused, &s.has, theirs - before + text);
                         let room = node.nothing(&s.who);
                         let until = tokio::time::Instant::now() + Duration::from_secs_f64((IN_ALL - s.waited).min(ONE));
@@ -267,7 +290,7 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
 const NONE: (usize, f64) = (0, 0.0);
 
 const fn case(name: &'static str, others: (usize, f64), says: &'static [(Kind, usize, usize)], least: f64, within: f64) -> Case {
-    Case { name, others, says, spare: 0, again: 0.0, least, within }
+    Case { name, others, definitions: false, says, spare: 0, again: 0.0, least, within }
 }
 
 /// `least` is a little under what the rule of 28 Dec 2026 does with the first eight seeds, and `within` a fifth over it. The one
@@ -280,6 +303,9 @@ const CASES: &[Case] = &[
     case("others have 40 %: 10 small", (203, 0.0), &[(SMALL, 1, 10)], 10.0, 5.0),
     case("others have 40 %: 20 small", (203, 0.0), &[(SMALL, 1, 20)], 17.5, 10.0),
     case("others have 40 %: 40 small", (203, 0.0), &[(SMALL, 1, 40)], 21.0, 25.0),
+    // (As the two before, which it must not matter for.)
+    Case { definitions: true, ..case("others use definitions of 40 %: 20 small", (203, 0.0), &[(SMALL, 1, 20)], 17.5, 10.0) },
+    Case { definitions: true, ..case("others use definitions of 40 %: 40 small", (203, 0.0), &[(SMALL, 1, 40)], 21.0, 25.0) },
     case("others have 40 %: 40 with a trigger of 100,000", (203, 0.0), &[(SMALL_100, 1, 40)], 16.0, 14.0),
     case("others have 60 %, for 5 s: 20 small", (301, 5.0), &[(SMALL, 1, 20)], 17.0, 12.0),
     case("others have 60 %, for 20 s: 3 lists of 185,000", (301, 20.0), &[(list(185.0), 1, 3)], 3.0, 21.0),
@@ -291,15 +317,15 @@ const CASES: &[Case] = &[
     case("ten databases with a list of 185,000 each", NONE, &[(list(185.0), 10, 1)], 10.0, 7.0),
     case("ten databases with three of two large lists each", NONE, &[(TWO, 10, 3)], 24.0, 43.0),
     case("ten databases with two of two lists and two of 150,000 each", NONE, &[(MID, 10, 2), (list(150.0), 10, 2)], 38.5, 25.0),
-    Case { name: "20 whose trigger is compiled and in use", others: NONE, says: &[(COMPILED, 1, 20)], spare: 24, again: 0.0, least: 20.0, within: 2.0 },
-    Case { name: "10 lists of 60,000 beside a compiled trigger in use", others: NONE, says: &[(list(60.0), 1, 10)], spare: 24, again: 0.0, least: 10.0, within: 5.0 },
-    Case { name: "sessions keep 36 MB: 8 lists of 100,000", others: NONE, says: &[(list(100.0), 1, 8)], spare: 36, again: 0.0, least: 7.9, within: 7.0 },
-    Case { name: "again and again, sessions keep 36 MB: 8 lists of 100,000", others: NONE, says: &[(list(100.0), 1, 8)], spare: 36, again: 40.0, least: 74.0, within: 8.0 },
+    Case { name: "20 whose trigger is compiled and in use", others: NONE, definitions: false, says: &[(COMPILED, 1, 20)], spare: 24, again: 0.0, least: 20.0, within: 2.0 },
+    Case { name: "10 lists of 60,000 beside a compiled trigger in use", others: NONE, definitions: false, says: &[(list(60.0), 1, 10)], spare: 24, again: 0.0, least: 10.0, within: 5.0 },
+    Case { name: "sessions keep 36 MB: 8 lists of 100,000", others: NONE, definitions: false, says: &[(list(100.0), 1, 8)], spare: 36, again: 0.0, least: 7.9, within: 7.0 },
+    Case { name: "again and again, sessions keep 36 MB: 8 lists of 100,000", others: NONE, definitions: false, says: &[(list(100.0), 1, 8)], spare: 36, again: 40.0, least: 74.0, within: 8.0 },
     // What everybody at one moment doesn't show: whether somebody is left standing while others come and go. (The first of
     // these is worse on a server than here: there about half of the lists are refused, whatever the order in the queue, as the
     // quick ones take all room that comes free.)
-    Case { name: "again and again: 12 quick beside 12 lists of 100,000", others: NONE, says: &[(QUICK, 1, 12), (list(100.0), 1, 12)], spare: 0, again: 40.0, least: 440.0, within: 25.0 },
-    Case { name: "again and again, others have 40 %: 6 small beside 6 lists of 30,000", others: (203, 0.0), says: &[(SMALL, 1, 6), (list(30.0), 1, 6)], spare: 0, again: 40.0, least: 150.0, within: 20.0 },
+    Case { name: "again and again: 12 quick beside 12 lists of 100,000", others: NONE, definitions: false, says: &[(QUICK, 1, 12), (list(100.0), 1, 12)], spare: 0, again: 40.0, least: 440.0, within: 25.0 },
+    Case { name: "again and again, others have 40 %: 6 small beside 6 lists of 30,000", others: (203, 0.0), definitions: false, says: &[(SMALL, 1, 6), (list(30.0), 1, 6)], spare: 0, again: 40.0, least: 150.0, within: 20.0 },
 ];
 
 #[test]
