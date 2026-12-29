@@ -293,6 +293,7 @@ pub fn until(database: &Turns, node: &Turns, killer: &Killer, most: Duration, mu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
 
     /// The error it ends with. (Who is killed may be let through first, and hears of it when it asks again.)
     fn ends(database: &Turns, node: &Turns, killer: &Killer) -> u16 {
@@ -422,7 +423,7 @@ mod tests {
     /// The next place is the owner's who has the fewest, however many of another's came before; and nothing is kept of who has gone.
     #[tokio::test]
     async fn the_next_place_goes_to_who_has_the_fewest() {
-        let (places, order) = (Places::new(2), Arc::new(Mutex::new(vec![])));
+        let (places, order) = (Places::new(2, 0), Arc::new(Mutex::new(vec![])));
         let settles = async || for _ in 0..5 { tokio::task::yield_now().await };
         let come = |owner: &'static str| {
             let (places, order) = (places.clone(), order.clone());
