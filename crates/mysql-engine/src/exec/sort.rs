@@ -291,6 +291,27 @@ mod tests {
         (copied, blocks.load(Relaxed))
     }
 
+    /// What a sort computes on another thread is its statement's working time too. (Nothing else is counted here: nobody polls it as a
+    /// statement.)
+    #[tokio::test]
+    async fn a_sort_on_another_thread_is_working_time() {
+        let told = Arc::new(AtomicUsize::new(0));
+        let (killer, mine) = (Killer::default(), told.clone());
+        let runs = budget::cores::Cores::new(1).runs(&budget::Who::new("a", "a"));
+        runs.tell(&(Arc::new(move |t: std::time::Duration| _ = mine.fetch_add(t.as_micros() as usize, Relaxed)) as budget::cores::Tells));
+        killer.computes(runs);
+        // (Enough for a clock that goes in steps of 10 ms.)
+        let slow = |a: &usize, b: &usize, _: &[Order]| {
+            (0..30_000).for_each(|n| _ = std::hint::black_box(n));
+            a.cmp(b)
+        };
+        let rows = sorted((0..=8 * BATCH).rev().collect(), &[], &killer, slow).await.unwrap();
+        assert!(rows.is_sorted());
+        // The rest is told when its connection goes.
+        drop(killer);
+        assert!(told.load(Relaxed) > 0, "nobody hears of it");
+    }
+
     #[tokio::test]
     async fn texts_are_copied_where_few_of_a_block_are_kept() {
         // Each row is before all that came: none is dropped before it's taken in, and the 200 that stay are neighbours.
