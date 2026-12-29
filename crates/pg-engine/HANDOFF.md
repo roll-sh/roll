@@ -50805,3 +50805,10 @@ Golden `plpgsql_assign_parts`.
 composite variable hides has no `fn_quals`, a composite variable that a scalar hides is in `fn_records`. Assignments had it since a374-10 (`Interp::resolve`): change both together. A `record` declared with a
 value (`r record := f()`) takes its shape; it was "not assigned yet". Golden `plpgsql_names`.
 - Open: with two nested blocks of one label, `label.v.i` looks only at the inner block's `v` (42809 when that has no fields); 18.6 goes on to the outer one's. Assigning a scalar to a record that has a shape names the anonymous type in its error (0A000), 18.6 the record's own (22P02).
+For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domain (`expand_star`). For a record that may have lost one, the types are compared without domains and the values are checked, so ROW(7, ..) is stored in a column of a domain where 18.6 wants 7::the_domain. The cure is in the binder and comes on the keystone.
+
+## A literal that reads the clock belongs to its statement (agent 374, cand/a374-19, 2026-12-29)
+
+`INSERT INTO l VALUES ('now', 1)` sent again and again stored the time of an earlier one: the plan kept for the text or its template (`session::litplan`) had 'now' as a constant. The same for 'today', 'tomorrow', 'yesterday' and a time with a zone, whose offset is that of today; in simple queries and
+in Parse messages, with parameters or without. `literals::note_clock`, where date input takes the current time, marks what a binding read as `SizeRead::Data`: such a plan isn't kept. A prepared statement goes on with the time of its Parse where its plan stays, as in 18.6; bound again for a custom plan it reads
+the clock again (cand/a374-12). Test `a_literal_that_reads_the_clock_is_read_by_each_statement` (tests/kept_plans.rs).
