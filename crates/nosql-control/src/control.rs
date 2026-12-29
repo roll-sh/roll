@@ -294,9 +294,8 @@ struct StoreCatalog {
 }
 
 impl Catalog for StoreCatalog {
-    fn lookup(&self, id: &str) -> BoxFuture<'_, Option<DbSpec>> {
-        let d = self.store.db(id).ok().flatten();
-        let spec = d.and_then(|d| spec_for(&self.cfg, &d).ok());
+    fn lookup(&self, id: &str) -> BoxFuture<'_, anyhow::Result<Option<DbSpec>>> {
+        let spec = self.store.db(id).map(|d| d.and_then(|d| spec_for(&self.cfg, &d).ok()));
         Box::pin(async move { spec })
     }
 }
@@ -1407,10 +1406,11 @@ impl Control {
                 net_in: delta(cur.bytes_in, prev.bytes_in),
                 net_out: delta(cur.bytes_out, prev.bytes_out),
             };
-            seen.insert(id.clone(), cur);
+            // What isn't written is in the next sample.
             if s != (UsageSample { at, ..Default::default() }) {
                 self.store.record_usage(&id, &s)?;
             }
+            seen.insert(id.clone(), cur);
         }
         Ok(())
     }

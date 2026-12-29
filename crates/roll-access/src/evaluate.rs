@@ -633,10 +633,17 @@ async fn decide(access: Arc<Access>, mut req: Request, next: Next) -> Response {
         blocking(move || match id {
             // Narrowed to reading, as a read-only secret's grant is: roll's work for a grant only
             // reads, and never sees a credential its token could reveal.
-            Some(id) => Ok(a.store.get(&id).ok().filter(|g| g.usable(code_sql::now_ms()) && a.store.lineage_holds(g, code_sql::now_ms()).unwrap_or(false)).map(|mut g| {
-                g.read_only();
-                g
-            })),
+            Some(id) => {
+                let now = code_sql::now_ms();
+                match a.store.get(&id) {
+                    Ok(mut g) if g.usable(now) && a.store.lineage_holds(&g, now)? => {
+                        g.read_only();
+                        Ok(Some(g))
+                    }
+                    Ok(_) | Err(crate::Error::NotFound(_)) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
             None => a.store.by_secret(&t),
         })
         .await
@@ -1304,6 +1311,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     }
     // A git push: its ref updates come first; the pack after them streams on untouched.
     let mut git_commands: Option<bytes::Bytes> = None;
+    let mut default_unread = false;
     if matches!(row.act, catalog::Act::GitPush) {
         needs = catalog::UNREAD_PUSH.to_vec();
         // A compressed body isn't read: it needs everything a push can do.
@@ -1312,11 +1320,15 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             let (prefix, rest) = peek_push(body.take().unwrap_or_default()).await;
             let repo = describe(&target).unwrap_or_default();
             let a2 = access.clone();
-            let default = tokio::task::spawn_blocking(move || a2.resolvers.resolve("default-branch", &repo).map(|r| r.id)).await.ok().flatten();
+            // Which branch is the default can't be told: it needs everything a push can do.
+            let default = tokio::task::spawn_blocking(move || a2.resolvers.look("default-branch", &repo)).await.unwrap_or_else(|e| Err(e.to_string()));
             // Bound to its ref updates as parsed, never to however much of the pack came with
             // them: the same push sent again finds its approval.
             git_commands = Some(prefix.clone());
-            if let catalog::Push::Commands(updates) = catalog::git_push(&prefix, default.as_deref()) {
+            default_unread = default.is_err();
+            if let Ok(default) = default
+                && let catalog::Push::Commands(updates) = catalog::git_push(&prefix, default.map(|r| r.id).as_deref())
+            {
                 needs = updates.iter().map(|u| u.action).collect();
                 git_commands = Some(bytes::Bytes::from(json!(updates).to_string()));
                 ctx.args = Some(json!({ "updates": updates }));
@@ -1335,7 +1347,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     }
     // Something about it couldn't be read: only what's allowed whatever it is goes on. A refusal
     // that may rest on it (or a person asked) is no answer.
-    if unread(&target) && (outcome != Outcome::Allow || guard.hit().is_some()) {
+    if (default_unread || unread(&target)) && (outcome != Outcome::Allow || guard.hit().is_some()) {
         return unavailable();
     }
     if unpinned && outcome != Outcome::Deny {
@@ -3447,23 +3459,30 @@ async fn lands_public(access: &Arc<Access>, lands: crate::catalog::Lands, params
         let out_when = |what: &str, sends: crate::catalog::Makes| sends(&body).then(|| what.to_string());
         // `public-repo` answers the place in words ("public repo acme/site", or a private one's
         // way out of roll).
-        let place = |repo: Option<crate::Resolved>| repo.and_then(|repo| r.resolve("public-repo", &repo.id)).map(|p| p.id);
-        let public_repo = |repo: Option<crate::Resolved>| place(repo).map(|p| format!("a bot session on {p}"));
+        // (One that can't be looked up counts, as a bucket does.)
+        type Looked = std::result::Result<Option<crate::Resolved>, String>;
+        let unchecked = || Some("a repo roll couldn't check".to_string());
+        let place = |repo: Looked| match repo {
+            Ok(Some(repo)) => r.look("public-repo", &repo.id).map_or_else(|_| unchecked(), |p| p.map(|p| p.id)),
+            Ok(None) => None,
+            Err(_) => unchecked(),
+        };
+        let public_repo = |repo: Looked| place(repo).map(|p| format!("a bot session on {p}"));
         match lands {
             Lands::Out(what) => Some(what.to_string()),
             Lands::OutWhen(what, sends) => out_when(what, sends),
             Lands::Bucket => r.resolve("public-bucket", &bucket).map(|b| b.id),
             Lands::BucketOr(what, sends) => out_when(what, sends).or_else(|| r.resolve("public-bucket", &bucket).map(|b| b.id)),
-            Lands::Preview => place(r.resolve("preview-repo", &session)).map(|p| format!("a preview's change on {p}")),
+            Lands::Preview => place(r.look("preview-repo", &session)).map(|p| format!("a preview's change on {p}")),
             Lands::OutIf(sends) => sends(&body),
             Lands::Subject => {
                 let (kind, id) = {
                     let subject = catalog::inside(&body, &catalog::SUBJECT);
                     (subject["kind"].as_str().unwrap_or_default(), subject["id"].as_str().unwrap_or_default())
                 };
-                public_repo(matches!(kind, "change" | "work").then(|| r.resolve(kind, id)).flatten())
+                public_repo(if matches!(kind, "change" | "work") { r.look(kind, id) } else { Ok(None) })
             }
-            Lands::Session => public_repo(r.resolve("bot-session", &session)),
+            Lands::Session => public_repo(r.look("bot-session", &session)),
             Lands::BotProfile => {
                 let sets = body.as_object().is_some_and(|b| roll_auth::mcp::PUBLIC_BOT_FIELDS.iter().any(|f| b.contains_key(*f)));
                 sets.then(|| r.resolve("public-bot", &bot)).flatten().map(|b| format!("public bot {}", b.id))

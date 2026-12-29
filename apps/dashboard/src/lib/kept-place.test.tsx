@@ -158,7 +158,7 @@ test("a window made wider keeps the height its part has there, not the narrow on
 test("what somebody has seen for a second isn't pushed aside by what comes later", () => {
   vi.useFakeTimers();
   function List({ all }: { all: string }) {
-    return useInPlace(all.split("").map((key) => ({ key }))).map((t) => <li key={t.key}>{t.key}</li>);
+    return useInPlace("wants", all.split("").map((key) => ({ key }))).map((t) => <li key={t.key}>{t.key}</li>);
   }
   const { container, rerender } = render(<List all="bc" />);
   rerender(<List all="abc" />);
@@ -168,4 +168,8 @@ test("what somebody has seen for a second isn't pushed aside by what comes later
   expect(container.textContent).toBe("abc0");
   rerender(<List all="0ac" />);
   expect(container.textContent).toBe("ac0");
+  // The same after a visit elsewhere.
+  vi.advanceTimersByTime(1_000);
+  cleanup();
+  expect(render(<List all="0ac" />).container.textContent).toBe("ac0");
 });

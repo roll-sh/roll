@@ -42,6 +42,13 @@
 .sheet-side[data-slim]:not([data-open]) :is(li[data-row]:is(:has(i.bg-danger), :has(i.bg-accent), :has(.rounded-full.bg-accent)), nav a:is(:has([aria-label$="unread"]), :has([aria-label$="waiting for you"])))::after { content: ""; position: absolute; top: 4px; left: 28px; z-index: 2; box-sizing: content-box; width: 6px; height: 6px; border: 2px solid var(--bg); border-radius: 50%; background: var(--accent); pointer-events: none; }
 .sheet-side[data-slim]:not([data-open]) li[data-row]:has(i.bg-danger)::after { background: var(--danger) !important; }
 
+/* A place's row holds more than its link (whose it is), so the row is what's cut and what a dot stands on. */
+.sheet-side [data-place] { transition: clip-path var(--side-move); clip-path: inset(0 0 0 0 round 10px); }
+.sheet-side[data-slim]:not([data-open]) [data-place] { clip-path: inset(0 calc(100% - 42px) 0 0 round 10px); }
+.sheet-side [data-place] > a, .sheet-side[data-slim]:not([data-open]) [data-place] > a { position: static; clip-path: none; }
+.sheet-side[data-slim]:not([data-open]) [aria-label="Your spaces"] { opacity: 0; pointer-events: none; }
+.sheet-side [aria-label="Your spaces"] { transition: opacity 160ms; }
+
 .sheet-side [data-account] { padding-left: 10px; }
 
 /* The sheet, and what shows of the page it lies on. */

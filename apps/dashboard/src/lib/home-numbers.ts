@@ -4,6 +4,7 @@
  * owner whose usage the viewer can't read adds nothing. Money is in `home-money.ts`.
  */
 import { useEffect, useRef, useState } from "react";
+import { subscribeToken } from "./code-token";
 import { useKnown, type Heard } from "./known";
 import type { BotsDays } from "./bots-api";
 import type { TeamRow } from "./bots-team";
@@ -107,13 +108,17 @@ export interface BotDays {
   minutes: number[];
 }
 
+/** What each owner's bots did, as last heard: a Home that comes back has them in its first frame, and asks again. */
+let daysHeard: ReadonlyMap<string, BotsDays | null> = new Map();
+subscribeToken(() => (daysHeard = new Map()));
+
 /**
  * The bots in `scope` that did something in the last 30 days, the busiest first: undefined until there's an answer about
  * each, and null when there's nothing to show because it couldn't be read. `listed`: `rows` are all of them (`useRoster`'s
  * `read`). One read an owner.
  */
 export function useBotDays(rows: readonly TeamRow[], listed: boolean | null, scope: string): BotDays[] | null | undefined {
-  const [read, setRead] = useState<ReadonlyMap<string, BotsDays | null>>(new Map());
+  const [read, setRead] = useState(daysHeard);
   const [whole, setWhole] = useState<string>();
   const asked = useRef(new Set<string>());
   const owners = [...new Set(rows.map((r) => r.bot.owner))].sort();
@@ -126,7 +131,11 @@ export function useBotDays(rows: readonly TeamRow[], listed: boolean | null, sco
         .then(({ viewerBots }) => viewerBots.days(o))
         // One that can't be read is left out.
         .catch(() => null)
-        .then((d) => setRead((had) => new Map(had).set(o, d)));
+        .then((d) => {
+          // One that couldn't be read this time stands as it was heard before.
+          daysHeard = new Map(daysHeard).set(o, d ?? daysHeard.get(o) ?? null);
+          setRead(daysHeard);
+        });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);

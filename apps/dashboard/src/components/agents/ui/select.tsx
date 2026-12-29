@@ -67,11 +67,11 @@ export function SelectPopup({
   return (
     <SelectPrimitive.Portal {...layer}>
       <SelectPrimitive.Positioner className="z-[130] select-none" side={side} sideOffset={sideOffset} align={align} alignItemWithTrigger={alignItemWithTrigger}>
-        <SelectPrimitive.Popup className={cn("rounded-lg text-fg outline-none", popupMotion)}>
+        <SelectPrimitive.Popup className={cn("rounded-xl text-fg outline-none", popupMotion)}>
           <SelectPrimitive.ScrollUpArrow className="top-0 z-10 flex h-6 w-full cursor-default items-center justify-center">
             <ChevronUp className="size-3.5" />
           </SelectPrimitive.ScrollUpArrow>
-          <div className={cn("relative h-full min-w-(--anchor-width) rounded-lg", glass)}>
+          <div className={cn("relative h-full min-w-(--anchor-width) rounded-xl", glass)}>
             <SelectPrimitive.List className={mergeClass(cn("max-h-(--available-height) overflow-y-auto p-1"), className)}>{children}</SelectPrimitive.List>
           </div>
           <SelectPrimitive.ScrollDownArrow className="bottom-0 z-10 flex h-6 w-full cursor-default items-center justify-center">
