@@ -234,6 +234,7 @@ pub(crate) struct Inner {
     watchdog: OnceLock<Thread>,
     pub(crate) http: reqwest::Client,
     pub(crate) looked: crate::hop::Looked,
+    pub(crate) room: crate::keep::Room,
 }
 
 /// A request (or unit of work) in flight on a key this node owns. While any guard of a key is
@@ -1040,7 +1041,7 @@ impl Cluster {
         let cfg_held = cfg.held;
         let reg = Registration { node_id: cfg.node_id.clone(), url: cfg.advertise_url.clone(), zone: cfg.zone.clone(), draining: cfg.held };
         backend.join(&reg, Timing { node_ttl: cfg.node_ttl, lease_ttl: cfg.lease_ttl, renew_every: cfg.renew_every })?;
-        let now = clock::now();
+        let (now, room) = (clock::now(), crate::keep::Room::new(cfg.keep));
         let inner = Arc::new(Inner {
             validity: cfg.lease_validity(),
             cfg,
@@ -1067,6 +1068,7 @@ impl Cluster {
             watchdog: OnceLock::new(),
             http,
             looked: Default::default(),
+            room,
         });
         let cluster = Cluster { inner: inner.clone(), threads: Mutex::new(Vec::new()) };
         // From here on, dropping `cluster` on an error leaves cleanly.
