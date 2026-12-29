@@ -403,24 +403,207 @@ async fn nothing_is_well_with_what_was_read_of_a_commit_that_is_lost() {
     }
 }
 
-/// A locking read by itself, whose rows are too many to wait here for its end, goes on its way at once. That it is over is
-/// said only when the commit they come from is stored.
+/// A locking read by itself whose rows are too many to be kept until its end: none of them goes out before the commit they
+/// come from is stored. A plain read as long doesn't wait: it has the rows from before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_long_locking_read_ends_when_what_it_read_is_stored() {
+async fn a_long_locking_read_waits_for_what_it_read() {
     let (_w, all, id, url) = pair("mysql_long_lock").await;
     let node = &all[owner(&all, &id).await];
-    set_up(node, &url, &["CREATE TABLE IF NOT EXISTS l (a INT PRIMARY KEY, b TEXT)"]).await;
-    let (mut writes, mut reads, mut locks) = (node.node.connect(&url).await.unwrap(), node.node.connect(&url).await.unwrap(), node.node.connect(&url).await.unwrap());
+    let values: Vec<String> = (0..150).map(|n| format!("({}, REPEAT('x', 10000))", n + 100)).collect();
+    let fill = format!("REPLACE INTO l VALUES {}", values.join(", "));
+    let procedure = "CREATE PROCEDURE all_of_l() SELECT a, b FROM l FOR SHARE";
+    set_up(node, &url, &["CREATE TABLE IF NOT EXISTS l (a INT PRIMARY KEY, b TEXT)", &fill, "DROP PROCEDURE IF EXISTS all_of_l", procedure]).await;
+    let connect = async || node.node.connect(&url).await.unwrap();
+    let (mut writes, mut locks, mut plain) = (connect().await, connect().await, connect().await);
+    let reads = [connect().await, connect().await, connect().await, connect().await];
     node.bucket.hold(Some("dblog/"));
-    let values: Vec<String> = (0..20).map(|n| format!("({n}, REPEAT('x', 10000))")).collect();
-    let writes = tokio::spawn(async move { writes.query_drop(format!("INSERT INTO l VALUES {}", values.join(", "))).await });
-    begin_with_a_lock(&mut locks, "l", 20).await;
-    let reads = tokio::spawn(async move { reads.query::<(i64, String), _>("SELECT a, b FROM l FOR UPDATE").await });
-    sleep(MS * 300).await;
-    assert!(!reads.is_finished());
+    let writes = tokio::spawn(async move { writes.query_drop("INSERT INTO l VALUES (1, REPEAT('y', 10000))").await });
+    begin_with_a_lock(&mut locks, "l", 151).await;
+    drop(locks);
+    let (told, mut hears) = tokio::sync::mpsc::unbounded_channel();
+    for (n, mut c) in reads.into_iter().enumerate() {
+        let told = told.clone();
+        tokio::spawn(async move {
+            let answer = match n {
+                0 => c.query_iter("SELECT a, b FROM l FOR SHARE").await.unwrap().map(|r| told.send((n, r.len())).unwrap()).await.unwrap().len(),
+                1 => c.exec_iter("SELECT a, b FROM l WHERE a >= ? FOR SHARE", (0,)).await.unwrap().map(|r| told.send((n, r.len())).unwrap()).await.unwrap().len(),
+                2 => c.query_iter("CALL all_of_l()").await.unwrap().map(|r| told.send((n, r.len())).unwrap()).await.unwrap().len(),
+                // The same rows by way of a transaction may go: it hears how it ends.
+                _ => {
+                    c.query_drop("BEGIN").await.unwrap();
+                    c.query_iter("SELECT a, b FROM l FOR SHARE").await.unwrap().map(|r| told.send((n, r.len())).unwrap()).await.unwrap().len()
+                }
+            };
+            assert_eq!(answer, 151);
+        });
+    }
+    drop(told);
+    assert_eq!(timeout(MS * 5000, plain.query::<(i64, String), _>("SELECT a, b FROM l")).await.expect("a plain read waits for nothing").unwrap().len(), 150);
+    let mut before = [0; 4];
+    while let Ok(Some((n, _))) = timeout(MS * 700, hears.recv()).await {
+        before[n] += 1;
+    }
+    assert_eq!(before, [0, 0, 0, 151], "rows that came before their commit was stored: as text, prepared, by a procedure, in a transaction");
     node.bucket.hold(None);
-    assert_eq!(reads.await.unwrap().unwrap().len(), 20);
+    let mut after = before;
+    while let Some((n, _)) = timeout(MS * 15_000, hears.recv()).await.expect("they end") {
+        after[n] += 1;
+    }
+    assert_eq!(after, [151; 4]);
     writes.await.unwrap().unwrap();
+}
+
+/// The same when the commit is never stored, and the node is there and may still answer: it hears so from storage, and its lease
+/// goes on. The client has the error, and none of the rows that never were before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_locking_read_that_fails_has_told_no_rows() {
+    let mut wrong = Vec::new();
+    let rounds: usize = std::env::var("ROLL_NODES_ROUNDS").map_or(1, |s| s.parse().unwrap());
+    // (Of the longest, more than is kept until the end: it waits as it goes. By many rows, as a large value is stored
+    // before its commit.)
+    for (what, rows, size) in [("short", 20, 10), ("long", 20, 10_000), ("longest", 160, 10_000)].repeat(rounds) {
+        let (_w, all, id, url) = pair(&format!("mysql_untold_{what}")).await;
+        let at = owner(&all, &id).await;
+        let node = &all[at];
+        set_up(node, &url, &["CREATE TABLE IF NOT EXISTS l (a INT PRIMARY KEY, b TEXT)"]).await;
+        let connect = async || node.node.connect(&url).await.unwrap();
+        let (mut writes, mut locks) = (connect().await, connect().await);
+        let mut readers = Vec::new();
+        for _ in 0..16 {
+            readers.push(connect().await);
+        }
+        node.bucket.hold(Some("dblog/"));
+        let values: Vec<String> = (0..rows).map(|n| format!("({n}, REPEAT('x', {size}))")).collect();
+        let writes = tokio::spawn(async move { writes.query_drop(format!("INSERT INTO l VALUES {}", values.join(", "))).await });
+        begin_with_a_lock(&mut locks, "l", rows).await;
+        drop(locks);
+        // How many rows each was given, and what it heard then.
+        let reads: Vec<_> = readers
+            .into_iter()
+            .map(|mut c| {
+                tokio::spawn(async move {
+                    let mut r = c.query_iter("SELECT a, b FROM l FOR SHARE").await.map_err(|e| (0, e.to_string()))?;
+                    let mut n = 0;
+                    loop {
+                        match r.next().await {
+                            Ok(Some(_)) => n += 1,
+                            Ok(None) => return Ok(n),
+                            Err(e) => return Err((n, e.to_string())),
+                        }
+                    }
+                })
+            })
+            .collect();
+        sleep(MS * 300).await;
+        assert!(reads.iter().all(|r| !r.is_finished()));
+        // Another's claim: what this one is about to store is refused.
+        let log = all[1 - at].node.mysql.control.log.clone();
+        let tenant = all[1 - at].node.mysql.control.catalog.live(&id).unwrap().tenant;
+        all[1 - at].run(async move { log.fence(&tenant).await.unwrap() }).await;
+        node.bucket.hold(None);
+        let mut told = BTreeMap::<String, u32>::new();
+        for r in reads {
+            let r: Result<i32, (i32, String)> = timeout(MS * 15_000, r).await.expect("an answer").unwrap();
+            if !matches!(r, Err((0, _))) {
+                wrong.push(format!("{what}: {r:?}"));
+            }
+            *told.entry(format!("{r:?}")).or_default() += 1;
+        }
+        println!("{what}: {told:?}; the node has its lease: {}", node.has(&id));
+        assert!(writes.await.unwrap().is_err());
+    }
+    assert!(wrong.is_empty(), "rows that never were, and how many: {} times, {wrong:?}", wrong.len());
+}
+
+/// The same through the query route, whose answer ends before the rows do: what it has by then is no answer either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_off_answer_has_no_rows_that_never_were() {
+    let (_w, all, id, url) = pair("mysql_untold_query").await;
+    let at = owner(&all, &id).await;
+    let node = &all[at];
+    set_up(node, &url, &["CREATE TABLE IF NOT EXISTS l (a INT PRIMARY KEY, c INT, b TEXT)"]).await;
+    let (mut writes, mut locks) = (node.node.connect(&url).await.unwrap(), node.node.connect(&url).await.unwrap());
+    // (More than 8 MB.)
+    for from in (0..1000).step_by(100) {
+        let values: Vec<String> = (from..from + 100).map(|n| format!("({n}, 0, REPEAT('x', 10000))")).collect();
+        writes.query_drop(format!("INSERT INTO l VALUES {}", values.join(", "))).await.unwrap();
+    }
+    let ask = |sql: &'static str| {
+        let (node, path) = (node.node.clone(), format!("/v1/mysql/databases/{id}/query"));
+        all[at].runtime.as_ref().unwrap().spawn(async move { node.call("POST", &path, serde_json::json!({ "sql": sql })).await })
+    };
+    const READ: &str = "SELECT a, c, b FROM l FOR SHARE";
+    let first = |said: &serde_json::Value| (said["results"][0]["truncated"].clone(), said["results"][0]["rows"][0][1].clone());
+    let (status, said) = ask(READ).await.unwrap();
+    assert!(status.is_success() && first(&said) == (true.into(), 0.into()), "{status} {:?}", first(&said));
+    // (What was written is in tables by then: a transaction waits for storage before its first lock if much of it isn't.)
+    sleep(MS * 3000).await;
+    node.bucket.hold(Some("dblog/"));
+    let writes = tokio::spawn(async move { writes.query_drop("UPDATE l SET c = 1 WHERE a = 0").await });
+    let changed = async {
+        loop {
+            locks.query_drop("BEGIN").await.unwrap();
+            locks.query_drop("SELECT a FROM l WHERE a = 5000 FOR UPDATE").await.unwrap();
+            let c: Option<i64> = locks.query_first("SELECT c FROM l WHERE a = 0").await.unwrap();
+            locks.query_drop("ROLLBACK").await.unwrap_or(());
+            if c == Some(1) {
+                return;
+            }
+            sleep(MS * 20).await;
+        }
+    };
+    // (Its ROLLBACK waits for storage, so this one may not end.)
+    let _ = timeout(MS * 1000, changed).await;
+    // (It reads its 8 MB, which takes about a second here, and has to be done with that.)
+    let read = ask(READ);
+    sleep(MS * 3000).await;
+    assert!(!read.is_finished(), "it has the row that isn't stored, and waits for it");
+    let log = all[1 - at].node.mysql.control.log.clone();
+    let tenant = all[1 - at].node.mysql.control.catalog.live(&id).unwrap().tenant;
+    all[1 - at].run(async move { log.fence(&tenant).await.unwrap() }).await;
+    node.bucket.hold(None);
+    let (status, said) = timeout(MS * 15_000, read).await.expect("an answer").unwrap();
+    assert!(!status.is_success(), "{status}, and the first row has {:?}", first(&said));
+    assert!(writes.await.unwrap().is_err());
+}
+
+/// What a long locking read costs while others write: how long it takes, and how long its locks are held. (Not a test: it
+/// says what it measured. `--ignored`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn how_long_a_long_locking_read_takes() {
+    let w = World::new("mysql_long_cost", 1, Faults { latency: MS * 30, jitter: MS * 10, ..Default::default() });
+    let all = [w.start("node-a").await];
+    let (_, url) = all[0].create("d").await;
+    set_up(&all[0], &url, &["CREATE TABLE IF NOT EXISTS o (a INT PRIMARY KEY, b INT)", "REPLACE INTO o VALUES (0, 0), (1, 0), (2, 0), (3, 0)", "CREATE TABLE IF NOT EXISTS l (a INT PRIMARY KEY, b VARCHAR(100))"]).await;
+    let mut c = all[0].node.connect(&url).await.unwrap();
+    for from in (0..40_000).step_by(2000) {
+        let values: Vec<String> = (from..from + 2000).map(|n| format!("({n}, REPEAT('x', 100))")).collect();
+        c.query_drop(format!("INSERT INTO l VALUES {}", values.join(", "))).await.unwrap();
+    }
+    let over = Arc::new(AtomicBool::new(false));
+    for writers in [0, 4] {
+        for n in 0..writers {
+            let (mut c, over) = (all[0].node.connect(&url).await.unwrap(), over.clone());
+            tokio::spawn(async move {
+                while !over.load(SeqCst) {
+                    if c.query_drop(format!("UPDATE o SET b = b + 1 WHERE a = {n}")).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        for sql in ["SELECT a, b FROM l", "SELECT a, b FROM l FOR SHARE", "SELECT a, b FROM l FOR UPDATE"] {
+            let mut took = Vec::new();
+            for _ in 0..3 {
+                let began = Instant::now();
+                assert_eq!(c.query::<(i64, String), _>(sql).await.unwrap().len(), 40_000);
+                took.push(began.elapsed().as_millis());
+            }
+            println!("COST {writers} writers to another table, {sql}: {took:?} ms");
+        }
+    }
+    over.store(true, SeqCst);
 }
 
 /// What such a node still has of the database is another's to write. (Storage would refuse most of it. But

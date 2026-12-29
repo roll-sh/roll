@@ -509,6 +509,16 @@ impl Tx {
         Ok(InUse(self.0.clone()))
     }
 
+    /// Whether every commit it may know of by its locks is stored: what it read is certain then. Never waits.
+    pub fn is_certain(&self) -> bool {
+        self.0.saw.load(Acquire) <= self.0.db.visible()
+    }
+
+    /// Returns once that is so. [`Error::Gone`]: it may never be, and nothing it read may be told.
+    pub async fn certain(&self) -> Result<()> {
+        self.0.settle().await
+    }
+
     /// `innodb_lock_wait_timeout` for the locks asked for from now on.
     pub fn set_lock_wait(&self, d: Duration) {
         self.0.lock_wait_ms.store(d.as_millis() as u64, Relaxed);

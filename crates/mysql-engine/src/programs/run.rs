@@ -4,7 +4,7 @@ use super::conditions::{NO_DATA, class_of};
 use super::steps::{self, Condition, Place, Step, Steps, What};
 use super::{Body, Cursor, Entry, Frame, Handling, Program, Scope, Variable};
 use crate::access::privilege::Privileges;
-use crate::api::{Column, Done, Sink};
+use crate::api::{Column, Done, Sink, Sure};
 use crate::catalog::programs::Kind;
 use crate::catalog::shelf::Compiled;
 use crate::catalog::{Made, ParamMode, Routine};
@@ -67,6 +67,14 @@ impl Sink for Answers<'_> {
     async fn rows(&mut self, rows: &[Vec<Value>]) -> Result<()> {
         let out = match &mut self.to {
             To::Client(s) => s.rows(rows).await,
+            To::Nobody(_) => Ok(()),
+        };
+        self.sent(out)
+    }
+
+    async fn rows_of(&mut self, rows: &[Vec<Value>], sure: Sure<'_>) -> Result<()> {
+        let out = match &mut self.to {
+            To::Client(s) => s.rows_of(rows, sure).await,
             To::Nobody(_) => Ok(()),
         };
         self.sent(out)
