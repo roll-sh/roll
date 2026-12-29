@@ -271,6 +271,32 @@ mod tests {
         assert_eq!(call.tick().unwrap_err().code, 1041);
     }
 
+    /// A turn goes back whenever its statement waits. Who has waited for one in vain goes on without until it next waits, or it would wait
+    /// before each row.
+    #[tokio::test]
+    async fn a_turn_goes_back_with_the_place_and_is_waited_for_once() {
+        let (database, node, killer) = (Turns::default(), Turns::of_node(), Killer::default());
+        killer.computes(budget::cores::Cores::new(1).runs(&budget::Who::new("a", "a")));
+        // (Its transaction has locks: it waits for 2 s.)
+        killer.place().begin(true, &Default::default());
+        killer.place().long();
+        let take = async || killer.place().take_turn(&database, &node, &killer).await.unwrap();
+        assert!(take().await && killer.place().is_placed());
+        assert_eq!((database.places.available_permits(), node.places.available_permits()), (PLACES - 1, PLACES_NODE - 1));
+        killer.runs().unwrap().waits(|| assert_eq!(database.places.available_permits(), PLACES));
+        assert!(!killer.place().is_placed());
+        let others = database.places.clone().acquire_many_owned(PLACES as u32).await.unwrap();
+        for waits in [true, false, false] {
+            let began = Instant::now();
+            assert!(!take().await);
+            assert_eq!(began.elapsed() > Duration::from_secs(1), waits);
+        }
+        drop(others);
+        assert!(!take().await);
+        killer.runs().unwrap().waits(|| ());
+        assert!(take().await);
+    }
+
     /// With no room for one more, a call of some milliseconds goes on without a turn, and so do its checks. A long one ends its statement.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_short_call_is_no_error_when_too_many_wait() {

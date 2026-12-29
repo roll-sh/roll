@@ -803,8 +803,9 @@ begins again if it can, as one that finds no memory does, and waits for one of 1
 1041 if it can't, or after 30 s. A function on 1 to 16 MB of text takes milliseconds, and isn't worth an error: its statement
 begins again once, and then up to 64 of those wait on a thread, counted by themselves so that they take none from other
 databases' long calls. One more goes on without a turn. Whoever had a long call once
-takes such a place before each batch of rows, and gives it back while its client reads or it waits for a row's lock. A time
-limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
+takes such a place before functions are computed, and gives it back whenever it doesn't compute: while it waits for a lock,
+`SLEEP`, storage, memory or its client, and between two pieces of its work. (Sixteen statements that slept with a place each
+kept the other long calls of their database waiting for 30 s, and those of four databases everybody's.) A time limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
 thread's other work on before it is parsed and bound, which have nowhere to wait.
 
 | | Grows with | |
