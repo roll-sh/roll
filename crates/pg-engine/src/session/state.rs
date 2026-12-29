@@ -502,6 +502,9 @@ pub struct SessionState {
     /// The SELECTs of the other portals there are, while a statement runs: bound, run in part or to the end (their executors are
     /// open until the portal goes).
     pub portal_reads: RefCell<Vec<Arc<crate::sql::binder::BoundQuery>>>,
+    /// While a portal's statement is planned again under the settings of its Bind: the bodies of the SQL functions it calls
+    /// aren't read then but when they are called, under those there are at the Execute (`Session::planned_as_bound`).
+    pub bodies_when_called: Cell<bool>,
     /// Above 0: notices are collected, not sent as they are raised (code that looks at or
     /// drops what a step raised: `hold_notices`).
     pub notice_hold: Cell<u32>,
@@ -685,6 +688,7 @@ impl SessionState {
             system_user: None,
             in_use: RefCell::new(Vec::new()),
             portal_reads: RefCell::new(Vec::new()),
+            bodies_when_called: Cell::new(false),
             notice_hold: Cell::new(0),
             remote: RefCell::new(Default::default()),
             peer: Cell::new(None),

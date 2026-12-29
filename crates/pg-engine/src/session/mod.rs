@@ -2683,12 +2683,21 @@ impl Session {
 
     /// `planned_again` of a portal's plan: under the settings of its Bind (`under`), where another statement ran since.
     fn planned_as_bound(&mut self, p: &Prepared, stmt: &Node, params: &[Value], rounds: &mut Rounds, under: Option<&settings::Settings>) -> Result<Arc<BoundQuery>> {
-        let Some(under) = under.filter(|s| s.generation() != self.state.settings.borrow().generation()) else {
+        let Some(under) = under else {
             return self.planned_again(p, stmt, params, rounds);
         };
+        // (What is kept for the statement has such bodies in it, or was made without, for this execution alone.)
+        let drop_kept = |me: &mut Self| {
+            *p.bound.lock() = None;
+            me.forget_plans(p);
+        };
+        drop_kept(self);
         let now = self.state.settings.replace(under.clone());
+        self.state.bodies_when_called.set(true);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.planned_again(p, stmt, params, rounds)));
+        self.state.bodies_when_called.set(false);
         self.state.settings.replace(now);
+        drop_kept(self);
         r.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
@@ -2873,7 +2882,8 @@ impl Session {
         // (A simple query's template's kept plan, run with its literals' values; or the plan
         // a portal's Bind made.)
         let mut bind_took = None;
-        let under = self.portal_settings.take();
+        // (None: as they were at its Bind.)
+        let under = self.portal_settings.take().filter(|s| s.generation() != self.state.settings.borrow().generation());
         let (mut bq, mut lit_vals) = if let Some((bind, took)) = self.portal_plan.take() {
             bind_took = Some(took);
             (bind, Vec::new())
@@ -2973,7 +2983,10 @@ impl Session {
                     // Its own transaction changed the catalog since the Bind: it is bound again, or refused. And what writes finds
                     // its relations as they are now, which 18.6 looks up as it starts, at the Execute: another session may have
                     // attached a partition, for which the Bind's locks don't make it wait.
-                    if bind_took.is_some() && (bq.perms.own_since(ctx) || !bq.perms.over_this(ctx) && bq.plan.writes()) {
+                    // The body of an SQL function that isn't inlined is read when it is called: the plan with one read at the Bind
+                    // doesn't do where the settings are others now.
+                    let read_otherwise = bq.procs.bodies && under.is_some();
+                    if bind_took.is_some() && (read_otherwise || bq.perms.own_since(ctx) || !bq.perms.over_this(ctx) && bq.plan.writes()) {
                         return Ok(None);
                     }
                     // (A portal's plan is locked since its Bind, and no lock since has let in another catalog.)
