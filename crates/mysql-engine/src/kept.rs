@@ -259,7 +259,7 @@ mod tests {
         vars.insert("b".into(), text(10_000)).unwrap();
         // A part of a long text doesn't keep the text.
         let long = bytes::Bytes::from(vec![b'x'; 50_000]);
-        vars.insert("b".into(), (Value::Bytes(long.slice(..9)), Type::double())).unwrap();
+        vars.insert("b".into(), (Value::Bytes(mysql_types::Text::part_of(&long, long.slice(..9))), Type::double())).unwrap();
         assert!(long.is_unique());
         vars.insert("b".into(), text(10_000)).unwrap();
         // What woke is there already.

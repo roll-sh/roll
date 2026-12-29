@@ -416,8 +416,10 @@ one budget holds everything that clients make the node keep in memory:
 | `information_schema`'s rows | as other rows: with 32 MB they go to disk |
 
 Not counted, but bounded: the rows of one step of a scan, 256 at most. Read through a secondary index each may lie in a
-block of its own, which is 8 MB. Whoever keeps rows for longer copies their short texts out of the blocks first
-(`Charge::keep`): `mysql-engine/tests/kept.rs` compares what is kept with what is counted, for every way to keep a row.
+block of its own, which is 8 MB. A value's bytes know what they are a part of (`mysql_types::Text`), and whoever keeps a
+row counts that; if its texts are together less than half of it they are copied out first (`Charge::keep`). Whoever forgets to copy counts the
+blocks, so it goes to disk early or is refused, and never holds what nobody counted. `mysql-engine/tests/kept.rs`
+compares what is kept with what is counted, for every way to keep a row.
 
 | Budget | Node | Owner | Database | Where |
 | --- | ---: | ---: | ---: | --- |

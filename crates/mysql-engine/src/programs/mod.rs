@@ -377,7 +377,7 @@ impl Frame {
 
     fn declare(&mut self, name: &str, ty: Type, value: Value) -> Result<()> {
         let value = value.own();
-        self.charge(value.heap_size())?;
+        self.charge(value.holds())?;
         let scope = self.scopes.last_mut().expect("a program has its parameters' at least");
         scope.variables.push(Variable { name: name.into(), ty, value });
         Ok(())
@@ -392,7 +392,7 @@ impl Frame {
     }
 
     fn forget(&mut self, s: &Scope) {
-        let variables: usize = s.variables.iter().map(|v| v.value.heap_size()).sum();
+        let variables: usize = s.variables.iter().map(|v| v.value.holds()).sum();
         let cursors: usize = s.cursors.iter().flatten().map(|c| c.bytes).sum();
         self.give(variables + cursors);
     }
@@ -608,13 +608,13 @@ impl Session {
         let frame = self.programs.locals().ok_or_else(undeclared)?;
         let Some(side) = base else {
             let old = frame.variable(&name.name).ok_or_else(undeclared)?;
-            let (ty, before) = (old.ty.clone(), old.value.heap_size());
+            let (ty, before) = (old.ty.clone(), old.value.holds());
             let v = self.converted(v, from, &ty, &name.name);
             let frame = &mut self.programs.call().frame;
             frame.give(before);
             // One that can't be is NULL from here on, for whoever handles the error.
             let (v, out) = v.map_or_else(|e| (Value::Null, Err(e)), |v| (v.own(), Ok(())));
-            frame.charge(v.heap_size())?;
+            frame.charge(v.holds())?;
             let its = frame.scopes.iter_mut().rev().flat_map(|s| s.variables.iter_mut().rev()).find(|x| same_name(&x.name, &name.name));
             its.expect("it was there").value = v;
             return out;

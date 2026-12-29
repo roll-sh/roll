@@ -648,9 +648,10 @@ impl Cursor {
                     let mut row = Vec::with_capacity(exprs.len());
                     charge.add(exprs.len() * size_of::<Value>())?;
                     bytes += exprs.len() * size_of::<Value>();
+                    let mut its = work::Together::default();
                     for e in exprs {
                         let v = block.ask(cx, Ask::Value(e), &r).await?;
-                        let size = v.heap_size();
+                        let size = its.passes(&v);
                         if size > 0 {
                             charge.add(size)?;
                             bytes += size;

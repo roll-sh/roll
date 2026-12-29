@@ -136,7 +136,7 @@ async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, c
             peers = at..at + rows[at..].iter().take_while(|r| compare(&r.order, &rows[at].order, by).is_eq()).count();
         }
         let args = &rows[at].args[n].0;
-        let value = match &f.kind {
+        let mut value = match &f.kind {
             WindowKind::Aggregate(a) => {
                 let frame = frame(rows, by, n, f, at, &peers, cx)?;
                 let func = &a.func.as_ref().expect("a function").0;
@@ -179,7 +179,8 @@ async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, c
                 }
             },
         };
-        charge.add(value.heap_size())?;
+        value.keep();
+        charge.add(value.holds())?;
         out.push(value);
     }
     Ok(out)
