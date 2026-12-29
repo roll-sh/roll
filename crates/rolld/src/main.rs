@@ -884,6 +884,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // roll code emails people what their inbox says (their settings choose), through their account.
     if let Some(c) = &code {
         c.code.set_mailbox(std::sync::Arc::new(code::AccountsMail(accounts.clone())));
+        c.code.set_addresses(std::sync::Arc::new(code::AccountsAddresses(accounts.clone())));
     }
     // roll apps emails a project's owner what needs them, through their account.
     // The workspace's live feed (docs/workspace.md, "The live feed"): its streams ask roll accounts
