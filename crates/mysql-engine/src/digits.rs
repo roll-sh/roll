@@ -18,7 +18,7 @@
 //! as many digits as either shows, unless the subquery has its own from a table that is apart or from an aggregate. It is kept
 //!
 //! - for IN, `= ANY`, NOT IN and `<> ALL`, where the subquery reads nothing of the row around it and is no UNION, and
-//! - for IN and EXISTS that are a condition of WHERE by themselves, also where it does read that row, if it has no aggregate, HAVING or
+//! - for IN and EXISTS that are a condition of WHERE by themselves, also where it does read that row by `its = around` alone, if it has no aggregate, HAVING or
 //!   window function; but not where a
 //!   whole unique key of a table in it is given (`IN (SELECT a / b FROM t WHERE t.id = …)`): that is a join, and all digits count.
 //!
@@ -58,9 +58,19 @@ pub fn as_shown_beside(e: &mut Expr, other: &Type) {
     }
 }
 
-/// `EXISTS (SELECT … WHERE its = around)` is `around IN (SELECT its …)`, for each such condition of it. `both`: what is around has the
-/// digits it shows too.
-pub fn of_exists(filter: &mut [Expr], both: bool) {
+/// How MySQL finds the rows of IN or EXISTS that is a condition by itself.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Found {
+    /// It keeps what the subquery finds, as that shows.
+    Kept,
+    /// The same in a SELECT, whose own value shows its digits too ([`as_shown_beside`]).
+    Both,
+    /// A SELECT joins the two, by as many digits as the wider shows.
+    Joined,
+}
+
+/// `EXISTS (SELECT … WHERE its = around)` is `around IN (SELECT its …)`, for each such condition of it.
+pub fn of_exists(filter: &mut [Expr], found: Found) {
     let around = |e: &Expr| e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..) | ExprKind::Scalar(_) | ExprKind::Exists(_) | ExprKind::Quantified { .. }));
     for c in filter {
         let ExprKind::Compare(crate::plan::Compare::Eq, a, b, _) = &mut c.kind else { continue };
@@ -69,27 +79,47 @@ pub fn of_exists(filter: &mut [Expr], both: bool) {
             (false, true) => (b, a),
             _ => continue,
         };
-        as_shown(its);
-        if both {
-            as_shown_beside(outer, &its.ty);
+        let shows = its.ty.clone();
+        match found {
+            Found::Joined => as_shown_beside(its, &outer.ty),
+            _ => as_shown(its),
+        }
+        if found != Found::Kept {
+            as_shown_beside(outer, &shows);
         }
     }
 }
 
-/// It reads groups that have an aggregate.
-pub fn is_gathered(n: &Node) -> bool {
+/// It reads the row around it by something else than `its = around`. MySQL can't keep what it finds then. (A condition on that row alone it
+/// takes out of the subquery.)
+pub fn reads_otherwise(f: &From) -> bool {
+    let outer = |e: &Expr| e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..)));
+    let sides = |a: &Expr, b: &Expr| outer(a) && a.slots().is_empty() && !outer(b);
+    f.conditions().into_iter().any(|c| outer(c) && !c.slots().is_empty() && !matches!(&c.kind, ExprKind::Compare(crate::plan::Compare::Eq, a, b, _) if sides(a, b) || sides(b, a)))
+}
+
+/// Its slots are columns of tables, as they are stored: none is calculated.
+pub fn are_stored(n: &Node) -> bool {
     match &n.op {
-        Op::Filter { input, .. } => is_gathered(input),
-        Op::Aggregate { aggregates, .. } => aggregates.iter().any(|a| a.func.is_some()),
+        Op::Scan(_) | Op::Derived { shown: true, .. } => true,
+        Op::Filter { input, .. } => are_stored(input),
+        Op::NestedLoop { left, right, .. } | Op::HashJoin { left, right, .. } => crate::walk::deeper(|| are_stored(left) && are_stored(right)),
         _ => false,
     }
 }
 
 /// What a subquery finds that is asked anew for each row has all its digits: nothing is written down for a DISTINCT or a UNION, each
-/// row is compared by itself. (That a value comes twice makes no difference to IN.)
+/// row is compared by itself, and nothing is grouped. (That a value comes twice makes no difference to IN.)
 pub fn with_all(query: &mut Query) {
     if let Op::Distinct { input, .. } = &query.root.op {
         query.root = Node::clone(input);
+    }
+    // (Nor for groups without an aggregate, whose rows are their keys.)
+    if let Op::Project { input, .. } = &mut query.root.op {
+        let input = if let Op::Filter { input, .. } = &mut Arc::make_mut(input).op { input } else { input };
+        if let Op::Aggregate { input: rows, keys, aggregates, rollup: false, .. } = &input.op && aggregates.is_empty() {
+            *input = Arc::new(planner::project(Node::clone(rows), keys.clone()));
+        }
     }
     let Op::Set { first, rest } = &mut query.root.op else { return };
     if rest.iter().any(|(op, ..)| *op != SetOp::Union) {
@@ -102,7 +132,7 @@ pub fn with_all(query: &mut Query) {
         // An arm that is made to fit the others.
         if let Op::Project { input, exprs } = &mut arm.root.op && matches!(input.op, Op::Project { .. } | Op::Distinct { .. }) {
             for e in exprs.iter_mut().filter(|e| e.ty.kind == Kind::Decimal) {
-                if let ExprKind::Cast(its) = &e.kind && its.ty.kind == Kind::Decimal {
+                if let ExprKind::Cast(its) = &e.kind && its.ty.kind == Kind::Decimal && matches!(its.kind, ExprKind::Slot(_)) {
                     *e = Expr::clone(its);
                 }
             }

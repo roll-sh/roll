@@ -169,6 +169,17 @@ enum Stands {
     Not,
 }
 
+impl Stands {
+    /// What stands in a NOT there.
+    fn turned(self) -> Stands {
+        match self {
+            Stands::Within => Stands::Within,
+            Stands::Itself => Stands::Not,
+            Stands::Not => Stands::Itself,
+        }
+    }
+}
+
 pub struct Binder<'a> {
     settings: Settings<'a>,
     types: Typing<'a>,
@@ -318,9 +329,10 @@ struct Block {
     merged_tree: Option<crate::planner::Tree>,
     /// Its query is a table of its own where it is named: `Query::apart`. And what NO_MERGE names in it.
     apart: bool,
-    /// [`Query::by_key`], [`Query::gathers`]
+    /// [`Query::by_key`], [`Query::gathers`], [`Query::otherwise`]
     by_key: bool,
     gathers: bool,
+    otherwise: bool,
     unmerged: Vec<String>,
 }
 
