@@ -51170,3 +51170,8 @@ Found by the farm (recursive queries with SEARCH in a function). Golden a371_rec
 `'NaN'::numeric::money` (and an infinity) is 0A000, "cannot convert NaN to bigint", as 18.6's numeric_int8 says it (`cast::finite`); it was 22003. Golden a371_money_not_finite. The checked build's `re-planned "UPDATE ..."` (litplan.rs)
 came up beside concurrent index builds: the two plannings are compared only where neither the catalog nor a size they read changed since the lookup began, and the message shows where they part. (513,052 writes beside concurrent index builds: none left, one in some thousands before. A release build runs no such plan: `perms::locked` asks
 for the catalog's version once it has the locks, and binds again.) `kept plan of ..` had the same with a relation's size: it compares another two plans before it fails.
+
+### A DISTINCT that runs hashed gives no order (a371-87)
+
+An INTERSECT or EXCEPT over a join of DISTINCTs under a collation that isn't deterministic lost a row where nested loops, hash joins, sorts and hashed grouping were all disabled (rv-a371-5's nest79.py; before a371-40 too): the plan has the DISTINCT
+sorted, at run time it is judged alone and hashed, and the set operation read its rows as sorted. `same_orders` asks what the DISTINCT really does (`runs_sorted`, `pghash::distinct_order`, which the node itself goes by). Test locale a371_distinct_not_sorted.

@@ -9969,14 +9969,30 @@ fn keys_by_value(p: &Plan, keys: &[Expr], dirs: &[(bool, bool, Option<Arc<crate:
 /// The Sort a merge join has its outer side in is by the values, or by the collation it compares under (`merge_dirs`), a window's
 /// by the column's; an ORDER BY or a set operation above by either. Whoever leaves a sort out because of its input's order asks
 /// this first.
-fn same_orders(p: &Plan, keys: &[SortKey], ctx: &ExecCtx) -> bool {
-    keys.iter().all(|k| match ordered_by_value(p, &k.expr, ctx) {
+fn same_orders(p: &Arc<Plan>, keys: &[SortKey], ctx: &ExecCtx) -> bool {
+    runs_sorted(p, ctx) && keys.iter().all(|k| match ordered_by_value(p, &k.expr, ctx) {
         Some(v) => v == key_by_value(k),
         // (Not found. By the values: only certain of a column that sorts by them whoever sorts it. Else: a merge join may have
         // sorted them by the values.)
         None if key_by_value(k) => matches!(column_order(p, &k.expr, ctx), Some(None)),
         None => !over_merge(p, ctx),
     })
+}
+
+/// Whether no DISTINCT that gives `p` its order is hashed as it runs: that is decided for it alone, whatever the plan above took it to
+/// be (with sorts and hashed grouping both disabled, sorted there and hashed here).
+fn runs_sorted(p: &Arc<Plan>, ctx: &ExecCtx) -> bool {
+    match &**p {
+        Plan::Distinct { on: None, .. } => super::pghash::distinct_order(p, ctx).is_some(),
+        Plan::Project { input, .. }
+        | Plan::Filter { input, .. }
+        | Plan::Barrier { input, .. }
+        | Plan::Context { input, .. }
+        | Plan::Limit { input, .. }
+        | Plan::LockRows { input, .. }
+        | Plan::Join { left: input, .. } => runs_sorted(input, ctx),
+        _ => true,
+    }
 }
 
 /// Whether nobody can say how `p`'s output column `c` sorts.
