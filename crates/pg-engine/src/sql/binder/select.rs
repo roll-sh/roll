@@ -6064,14 +6064,23 @@ impl Binder<'_, '_> {
                     // (A PL/pgSQL call `user_call` left: one that failed, whose error the
                     // statement's planning raises, or one waiting for it.)
                     Expr::Subquery(sub) if !b.unplanned && super::fold::proc_call(&sub).is_some() => Some(Expr::Subquery(sub)),
+                    // (Planning runs it. What is only analyzed, a Parse or a PREPARE, leaves it to its first run, which
+                    // binds it again; what is stored runs nothing.)
                     Expr::Subquery(sub)
                         if sub.func == Some('i')
+                            && !b.nothing_runs
+                            && !b.skip_procs
                             && sub.params.iter().all(|p| matches!(p, Expr::Const(..))) =>
                     {
-                        let ty = sub.ty.clone();
-                        crate::sql::expr::eval_now(&Expr::Subquery(sub), &[], b.ctx)
-                            .ok()
-                            .map(|v| Expr::Const(v, ty))
+                        if b.defer_procs {
+                            b.procs.deferred = true;
+                            None
+                        } else {
+                            let ty = sub.ty.clone();
+                            crate::sql::expr::eval_now(&Expr::Subquery(sub), &[], b.ctx)
+                                .ok()
+                                .map(|v| Expr::Const(v, ty))
+                        }
                     }
                     _ => None,
                 }

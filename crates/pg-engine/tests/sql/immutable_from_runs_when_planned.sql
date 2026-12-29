@@ -1,0 +1,24 @@
+-- An immutable function of constants in FROM runs as its statement is planned: not as it is prepared, nor as a view or a function with it is made.
+CREATE FUNCTION ifr_p() RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RAISE NOTICE 'runs'; RETURN 'x'; END $$;
+CREATE FUNCTION ifr_s() RETURNS text LANGUAGE sql IMMUTABLE SET work_mem = '1MB' AS $$ SELECT ifr_p() $$;
+CREATE FUNCTION ifr_d() RETURNS text LANGUAGE sql IMMUTABLE SET work_mem = '1MB' AS $$ SELECT to_char('01/02/2026'::date, 'Mon DD') $$;
+CREATE VIEW ifr_v AS SELECT * FROM ifr_s();
+CREATE VIEW ifr_vd AS SELECT * FROM ifr_d();
+CREATE FUNCTION ifr_f() RETURNS text LANGUAGE sql AS $$ SELECT * FROM ifr_s() $$;
+CREATE FUNCTION ifr_a() RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT * FROM ifr_s(); END;
+CREATE TABLE ifr_t (a text);
+CREATE RULE ifr_r AS ON INSERT TO ifr_t DO ALSO SELECT ifr_p(), * FROM ifr_s();
+CREATE RULE ifr_w AS ON UPDATE TO ifr_t WHERE ifr_p() = 'y' DO ALSO SELECT 1 / 0;
+CREATE FUNCTION ifr_tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER ifr_g BEFORE INSERT ON ifr_t FOR EACH ROW WHEN (NEW.a = ifr_p()) EXECUTE FUNCTION ifr_tf();
+PREPARE ifr_q AS SELECT * FROM ifr_s();
+PREPARE ifr_qd AS SELECT * FROM ifr_d();
+SET datestyle = 'ISO, DMY';
+EXECUTE ifr_qd;
+SELECT * FROM ifr_vd;
+RESET datestyle;
+DEALLOCATE ALL;
+DROP TABLE ifr_t;
+DROP VIEW ifr_v, ifr_vd;
+DROP FUNCTION ifr_tf();
+DROP FUNCTION ifr_f(), ifr_a(), ifr_s(), ifr_d(), ifr_p();

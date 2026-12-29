@@ -102,7 +102,7 @@ impl Ddl<'_, '_> {
         // Parse analysis of the condition and the actions, which locks the relations they name.
         self.lock_rule_actions(s)?;
         let actions = {
-            let mut b = self.binder();
+            let mut b = self.analyzer();
             b.check_rule(
                 &table,
                 event,
@@ -246,7 +246,7 @@ impl Ddl<'_, '_> {
             return unsupported("event qualifications are not implemented for rules on SELECT");
         }
         let cols = {
-            let mut b = self.binder();
+            let mut b = self.analyzer();
             b.bind_select_stmt(sel)?.1
         };
         let bad = |m: String| Error::new(code::INVALID_OBJECT_DEFINITION, m);

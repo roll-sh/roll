@@ -1641,6 +1641,14 @@ impl<'c, 'a> Ddl<'c, 'a> {
         b
     }
 
+    /// `binder` for what is only analyzed, as parse analysis does for a definition: planning, which would run its
+    /// functions of constants, waits. (A literal is read, and asks its domain.)
+    fn analyzer(&self) -> Binder<'c, 'a> {
+        let mut b = self.binder();
+        (b.unplanned, b.skip_procs) = (true, true);
+        b
+    }
+
     fn search_path(&self) -> &crate::catalog::names::SearchPath {
         &self.ctx.search_path
     }
