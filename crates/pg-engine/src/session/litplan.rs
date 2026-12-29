@@ -344,14 +344,22 @@ impl Session {
                     true => uncounted(|| self.lit_replan(&u, &env.path)),
                     false => self.lit_replan(&u, &env.path),
                 };
-                // (Debug builds: what binding it again gives.)
+                // (Debug builds: what binding it again gives. Not where another session changed the catalog since `env`, whose analysis
+                // was planned, or a relation's size since that: a statement asks for its catalog's version again as it locks.)
                 #[cfg(debug_assertions)]
                 {
                     let again = uncounted(|| self.lit_bind(&generic, types, &env.path)).0;
-                    match (&b, again) {
-                        (Some(b), Some(again)) => assert!(same_plan(&again.bq, b, &[], &[]), "re-planned {:?}", p.sql),
-                        (None, None) => {}
-                        (b, again) => panic!("re-planned {:?}: {} where binding gives {}", p.sql, b.is_some(), again.is_some()),
+                    let now = self.lit_env();
+                    if now.as_ref() == Some(&env) && self.values_hold(&reads) {
+                        let shown = |b: Option<&BoundQuery>| b.map_or_else(|| "none".to_string(), |b| renumbered(&format!("{:?}", b.plan)));
+                        let (x, y) = (shown(b.as_ref()), shown(again.as_ref().map(|a| &a.bq)));
+                        let alike = match (&b, &again) {
+                            (Some(b), Some(again)) => same_plan(&again.bq, b, &[], &[]),
+                            (b, again) => b.is_none() && again.is_none(),
+                        };
+                        let at = x.bytes().zip(y.bytes()).take_while(|(a, b)| a == b).count().saturating_sub(80);
+                        let part = |s: &str| s.chars().skip(at).take(400).collect::<String>();
+                        assert!(alike, "re-planned {:?}, catalog {}: {} where binding gives {}", p.sql, env.version, part(&x), part(&y));
                     }
                 }
                 (b.map(|bq| Bound { bq, unplanned: Some(u) }), reads)
