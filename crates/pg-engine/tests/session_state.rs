@@ -791,6 +791,41 @@ fn a_search_structure_keeps_to_its_limit() {
     });
 }
 
+/// ATTACH PARTITION of a table, by a function that a statement writing the table calls, is refused (on purpose not as 18.6, which takes it, and where the table had
+/// an index already its statement goes on without the new one: 2 of 5 rows in it): the rows were neither in the parent's indexes nor asked
+/// whether they belong in the partition.
+#[test]
+fn a_table_isnt_attached_under_a_writer() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("CREATE FUNCTION f(q text, v int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF v = 3 THEN EXECUTE q; END IF; RETURN v; END $$").unwrap();
+        let attach = "'ALTER TABLE p ATTACH PARTITION s FOR VALUES FROM (0) TO (9)'";
+        for (s1, by) in [("s", ""), ("s1", " PARTITION BY RANGE (k); CREATE TABLE s1 PARTITION OF s DEFAULT")] {
+            for what in ["INSERT INTO {s1} SELECT f({q}, g) FROM generate_series(1, 5) g", "INSERT INTO s SELECT f({q}, g) FROM generate_series(1, 5) g", "UPDATE s SET k = f({q}, k) + 100", "DELETE FROM s WHERE f({q}, k) > 2"] {
+                s.query(&format!("DROP TABLE IF EXISTS p, s; CREATE TABLE p (k int PRIMARY KEY) PARTITION BY RANGE (k); CREATE TABLE s (k int NOT NULL){by}")).unwrap();
+                if !what.starts_with("INSERT") {
+                    s.query("INSERT INTO s SELECT generate_series(1, 5)").unwrap();
+                }
+                let sql = what.replace("{s1}", s1).replace("{q}", attach);
+                assert_eq!(s.query(&sql).unwrap_err().code, "55006", "{sql}");
+                // (A BEFORE trigger comes with rows still to be written. AFTER ones: golden a375_ddl_routed.)
+                if s1 == "s" && what.starts_with("INSERT") {
+                    s.query(&format!("CREATE FUNCTION bt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM f({attach}, new.k); RETURN new; END $$; CREATE TRIGGER t BEFORE INSERT ON s FOR EACH ROW EXECUTE FUNCTION bt()")).unwrap();
+                    assert_eq!(s.query("INSERT INTO s SELECT generate_series(1, 5)").unwrap_err().code, "55006", "BEFORE trigger, {sql}");
+                    s.query("DROP TRIGGER t ON s; DROP FUNCTION bt").unwrap();
+                }
+                // (Who only reads it is in nobody's way.)
+                s.query(&format!("DELETE FROM s; INSERT INTO s SELECT generate_series(1, 5); SELECT f({attach}, k) FROM s")).unwrap();
+                assert_eq!(s.query("INSERT INTO p VALUES (5)").unwrap_err().code, "23505", "{sql}");
+            }
+        }
+        drop(s);
+        e.shutdown();
+    });
+}
+
 /// ALTER TABLE parent ADD UNIQUE, PRIMARY KEY or EXCLUDE, by a function that a statement writing a partition calls, is refused (18.6
 /// takes the first and the last): that statement goes on without the new index, which had the first row of five, and duplicates came in.
 #[test]

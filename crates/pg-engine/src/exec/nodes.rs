@@ -7958,7 +7958,7 @@ impl Node for AppendNode {
                     // (What the ones before it had open is closed.)
                     let mut open = Vec::new();
                     crate::sql::binder::perms::plan_reads(p, true, &mut open);
-                    ctx.sess.uses(open);
+                    ctx.sess.uses(open.into_iter().map(|o| (o, crate::session::state::Use::Writes)));
                 }
                 // (ExecAppendAsyncBegin: each async member's request goes out now, one per
                 // connection: a member sharing one sends its own when its turn comes.)

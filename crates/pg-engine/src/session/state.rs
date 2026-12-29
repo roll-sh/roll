@@ -498,7 +498,7 @@ pub struct SessionState {
     pub system_user: Option<String>,
     /// The relations of the statements that are running, outermost first, and the tables whose triggers are:
     /// CheckTableNotInUse refuses DDL on them (`uses`).
-    pub in_use: RefCell<Vec<u32>>,
+    pub in_use: RefCell<Vec<(u32, Use)>>,
     /// Where in `in_use` the statement of the routine that is running begins, which isn't in its own way.
     pub in_use_from: Cell<usize>,
     /// Above 0: notices are collected, not sent as they are raised (code that looks at or
@@ -718,30 +718,57 @@ impl SessionState {
             .cursors
             .try_borrow()
             .is_ok_and(|c| c.values().any(|c| c.lazy.is_some() && c.rels.contains(&oid)));
-        if cursor || self.in_use.borrow()[..self.in_use_from.get()].contains(&oid) {
-            return Err(crate::error::Error::new(
-                crate::error::code::OBJECT_IN_USE,
-                format!(
-                    "cannot {stmt} \"{name}\" because it is being used by active queries in this session"
-                ),
-            ));
+        if cursor || self.in_use.borrow()[..self.in_use_from.get()].iter().any(|u| u.0 == oid) {
+            return Err(in_use_error(stmt, name));
         }
         Ok(())
+    }
+
+    /// `check_not_in_use`, for what is only in the way of a statement that uses the table in a way `that` says.
+    pub fn check_no_use(&self, that: impl Fn(Use) -> bool, oid: u32, stmt: &str, name: &str) -> Result<()> {
+        match self.in_use.borrow()[..self.in_use_from.get()].iter().any(|u| u.0 == oid && that(u.1)) {
+            true => Err(in_use_error(stmt, name)),
+            false => Ok(()),
+        }
+    }
+
+    /// A trigger on `t` is called, until this drops. An AFTER one comes when the rows of its statement are all written, and has only the
+    /// table open (AfterTriggerExecute): its statement may be over by COMMIT. A BEFORE one of a statement comes before the first row.
+    pub fn in_trigger(&self, t: u32, before: bool, row: bool) -> InTrigger<'_> {
+        let mut u = self.in_use.borrow_mut();
+        let len = u.len();
+        let mut writing = Vec::new();
+        if !(before && row) {
+            for (i, x) in u.iter_mut().enumerate().skip(self.in_use_from.get()).filter(|(_, x)| x.1 == Use::Writes) {
+                x.1 = if before { Use::WillWrite } else { Use::Wrote };
+                writing.push(i);
+            }
+        }
+        u.push((t, if before && row { Use::Writes } else { Use::Reads }));
+        InTrigger(self, len, writing)
     }
 
     /// A statement that reads or changes `rels` begins to run (or one of none, `[]`), and the one before it in the same
     /// routine is over.
     #[inline]
-    pub fn uses(&self, rels: impl IntoIterator<Item = u32>) {
+    pub fn uses(&self, rels: impl IntoIterator<Item = (u32, Use)>) {
         let mut u = self.in_use.borrow_mut();
         u.truncate(self.in_use_from.get());
         u.extend(rels);
     }
 
+    /// The running statement goes on to change `oid`, a partition that a row went to.
+    pub fn uses_too(&self, oid: u32) {
+        let mut u = self.in_use.borrow_mut();
+        if !u[self.in_use_from.get().min(u.len())..].contains(&(oid, Use::Writes)) {
+            u.push((oid, Use::Writes));
+        }
+    }
+
     /// The transaction ends in the middle of what runs: a loop's portal has its rows by now, and nothing is open any more
     /// (HoldPinnedPortals).
     pub fn uses_nothing(&self) {
-        self.in_use.borrow_mut().fill(0);
+        self.in_use.borrow_mut().fill((0, Use::Reads));
     }
 
     /// Until this drops, what runs is run by the current statement, whose relations are in use: a function it calls, the body
@@ -1161,6 +1188,52 @@ fn prng_seeded(mut seed: u64) -> (u64, u64) {
         (0x5851_F42D_4C95_7F2D, 0x1405_7B7E_F767_814F)
     } else {
         (s0, s1)
+    }
+}
+
+fn in_use_error(stmt: &str, name: &str) -> crate::error::Error {
+    crate::error::Error::new(
+        crate::error::code::OBJECT_IN_USE,
+        format!("cannot {stmt} \"{name}\" because it is being used by active queries in this session"),
+    )
+}
+
+/// What a running statement does with a relation (`SessionState::in_use`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+    Reads,
+    /// It is to change rows, and hasn't yet.
+    WillWrite,
+    Writes,
+    /// It has changed all that it does.
+    Wrote,
+}
+
+impl Use {
+    /// It goes on to change rows, by the indexes and the constraints that the relation had as it began.
+    pub fn goes_on(self) -> bool {
+        matches!(self, Use::WillWrite | Use::Writes)
+    }
+
+    /// It has the relation's indexes open (ExecOpenIndices).
+    pub fn has_indexes(self) -> bool {
+        matches!(self, Use::Writes | Use::Wrote)
+    }
+}
+
+/// `SessionState::in_trigger`.
+pub struct InTrigger<'a>(&'a SessionState, usize, Vec<usize>);
+
+impl Drop for InTrigger<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut u) = self.0.in_use.try_borrow_mut() {
+            u.truncate(self.1);
+            for i in &self.2 {
+                if let Some(x) = u.get_mut(*i).filter(|x| matches!(x.1, Use::WillWrite | Use::Wrote)) {
+                    x.1 = Use::Writes;
+                }
+            }
+        }
     }
 }
 

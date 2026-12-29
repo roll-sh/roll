@@ -613,6 +613,7 @@ fn lock_router(routing: &PartRouting, s: &PartRouter, planned: bool, ctx: &ExecC
         txn.lock_relation(s.table.oid, crate::txn::locks::LockMode::RowExclusive, WaitPolicy::Block, &|| s.table.name.clone())?;
         routing.over >= txn.locked_at()
     };
+    ctx.sess.uses_too(s.table.oid);
     let now = match (current, planned) {
         (true, true) => None,
         (true, false) => Some(s.clone()),
@@ -754,6 +755,8 @@ fn lock_leaf(routing: &PartRouting, i: usize, ctx: &ExecCtx) -> Result<()> {
         txn.lock_relation(table.oid, crate::txn::locks::LockMode::RowExclusive, WaitPolicy::Block, &|| table.name.clone())?;
         routing.over >= txn.locked_at()
     };
+    // (Open until the statement ends, as in ExecInitPartitionInfo: no DDL on it by a function that the statement calls.)
+    ctx.sess.uses_too(table.oid);
     if current || ctx.routes_now.borrow().as_ref().is_some_and(|n| n.leaves.contains_key(&(routing.id, i))) {
         return Ok(());
     }
