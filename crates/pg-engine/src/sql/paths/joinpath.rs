@@ -745,7 +745,7 @@ struct Search<'s, 'c, 'a> {
     /// compare under (None: not collatable, or a singleton). Clauses of another collation
     /// make no class with it (process_equivalence keeps them apart).
     ec_coll: Vec<Option<String>>,
-    /// Each group column's collation by name, when it is a table's column (`plan_col_collation`).
+    /// Each group column's collation by name; None: not known (`colls::plan_col_collation`).
     col_coll: Vec<Option<String>>,
     /// The join type of a two-leaf outer / semi / anti group (Inner: freely reordered).
     kind: JoinKind,
@@ -1145,32 +1145,6 @@ pub(crate) fn result_collation(colls: &[Option<String>], e: &Expr) -> Option<(St
         }
     }
     found
-}
-
-/// A plan's output column `c`'s collation by name when it is a table's column, through
-/// projections, filters, sorts, limits, subqueries and appends (its declared one, else its
-/// type's), or a COLLATE written there; None otherwise.
-fn plan_col_collation(p: &Plan, c: usize) -> Option<String> {
-    match p {
-        Plan::Project { input, exprs } => match exprs.get(c)? {
-            Expr::Col(j, _) => plan_col_collation(input, *j),
-            Expr::Collate(_, n, l) if *l != crate::sql::binder::IMPLICIT_COLLATE => Some(n.clone()),
-            Expr::Collate(x, n, _) => match &**x {
-                Expr::Col(j, _) => plan_col_collation(input, *j).or(Some(n.clone())),
-                _ => Some(n.clone()),
-            },
-            _ => None,
-        },
-        Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Barrier { input, .. } => {
-            plan_col_collation(input, c)
-        }
-        Plan::Append { inputs, .. } => plan_col_collation(inputs.first()?, c),
-        Plan::Scan(s) => {
-            let col = s.table.columns.get(c)?;
-            Some(col.collation.as_deref().or(col.ty.default_collation())?.to_string())
-        }
-        _ => None,
-    }
 }
 
 fn key_col(e: &Expr) -> Option<usize> {
@@ -2659,7 +2633,7 @@ impl Search<'_, '_, '_> {
             };
             let g = leaf.off + local;
             let gk = GKey {
-                ec: self.order_ec(g),
+                ec: self.value_ec(g),
                 desc: k.desc,
                 nulls_first: k.nulls_first,
             };
@@ -3140,6 +3114,22 @@ impl Search<'_, '_, '_> {
         self.ec_under(g, self.col_coll.get(g).and_then(Option::as_deref))
     }
 
+    /// Column `g`'s class for an order by its values as they are (a sort key without an operator): a class of its own where the
+    /// class is compared under a collation of another order, whatever is known of the column's.
+    fn value_ec(&self, g: usize) -> usize {
+        match self.class_by_value(self.ec[g]) {
+            true => self.order_ec(g),
+            false => self.ec.len() + g,
+        }
+    }
+
+    /// Whether class `ec`'s clauses compare strings by their bytes (or none).
+    fn class_by_value(&self, ec: usize) -> bool {
+        self.ec_coll.get(ec).and_then(Option::as_deref).is_none_or(|c| {
+            c == "C" || crate::types::collation::by_name(&self.pl.cat, c).is_some_and(|c| c.order_oid().is_none())
+        })
+    }
+
     /// Column `g`'s class for an order under collation `coll` (by name; None: not known): a
     /// class of its own when its class is equated under another collation (an order of
     /// `t` isn't one of `t COLLATE "C"`'s class, and the other way round).
@@ -3149,12 +3139,12 @@ impl Search<'_, '_, '_> {
             return self.ec.len() + g;
         }
         // (A class an expression made, `n + 0 = m`, is past the columns'.)
-        if let (Some(c), Some(o)) = (self.ec_coll.get(ec).and_then(Option::as_deref), coll)
-            && c != o
-        {
-            return self.ec.len() + g;
-        }
-        ec
+        let same = match (self.ec_coll.get(ec).and_then(Option::as_deref), coll) {
+            (Some(c), Some(o)) => c == o,
+            (Some(_), None) => self.class_by_value(ec),
+            (None, _) => true,
+        };
+        if same { ec } else { self.ec.len() + g }
     }
 
     /// A column's equivalence class has a member in another leaf than `set`'s.
@@ -7365,7 +7355,8 @@ impl Search<'_, '_, '_> {
                 o.keys
                     .iter()
                     .map(|&(g, desc, nulls_first)| GKey {
-                        ec: self.order_ec(g),
+                        // (An ORDER BY that comes here has no operator: `ordered_join`. A grouping's is under the columns' own.)
+                        ec: if o.hint { self.order_ec(g) } else { self.value_ec(g) },
                         desc,
                         nulls_first,
                     })
@@ -10366,7 +10357,7 @@ impl Planner<'_, '_> {
                 for (lp, off) in &raw_leaves {
                     for c in 0..crate::sql::binder::plan_width(lp) {
                         if let Some(x) = v.get_mut(off + c) {
-                            *x = plan_col_collation(lp, c);
+                            *x = super::colls::plan_col_collation(lp, c);
                         }
                     }
                 }

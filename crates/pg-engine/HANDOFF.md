@@ -51004,3 +51004,11 @@ doesn't help, it has to be made again.
 **Rows were lost**, in a database whose collation is ICU's: `SELECT p FROM (SELECT i.p FROM i JOIN w ON i.p = w.p FOR SHARE) a INTERSECT SELECT p FROM i` gave a and b of a, A, b, B where the join is a merge join. The set operation merged
 its sides by bytes and left out the sort of one that came in the collation's order. Since a371-40 a merge join may compare under the collation (`merge_dirs`); `same_orders` took an order it couldn't find for the values', as every merge join's
 was before. (`row_number() OVER (ORDER BY p)` that nobody reads had it before a371-40 too: a window sorts by the collation.) It is trusted only of a column that sorts by its values whoever sorts it. Test locale a371_setop_order.
+
+### A join's order is an ORDER BY's only under the key's collation (a371-79)
+
+In a database whose collation is ICU's, `SELECT x.c FROM r x FULL JOIN s y ON x.c = y.c LEFT JOIN s j ON j.c = x.c ORDER BY x.c` with `c text COLLATE "C"` gave a, B: **the wrong order, and the wrong rows under a LIMIT or DISTINCT ON**. The
+join search looked a column's collation up through a few kinds of plan only (`plan_col_collation`: no join, CTE, aggregate, window, UNION, function, VALUES), took one it didn't find for the default, merged under that, and left the
+ORDER BY's sort out. Now (1) an ORDER BY that comes to the search sorts by the values, so a class compared under a collation of another order never stands for it (`value_ec`), whatever is known of the column; (2) a collation that isn't
+known isn't the class's (`ec_under`); (3) the lookup goes through every kind of plan (paths/colls.rs), its `Some` exact, so that the merge sorts under the column's own collation as 18.6's does. A function's body says nothing of its
+columns' collation: the call does. Test locale a371_order_over_joins. **Open, only shown**: a merge join's `Sort Key: x.c` is `x.c COLLATE "C"` in 18.6's EXPLAIN.

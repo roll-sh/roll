@@ -10541,7 +10541,7 @@ impl Builder<'_, '_> {
                             })
                             .collect()
                     };
-                    cte_push(name.clone(), node.rows, cols.clone(), plan_output_order(cte, self.ctx));
+                    cte_push(name.clone(), node.rows, cols.clone(), plan_output_order(cte, self.ctx), cte_colls(cte));
                     self.ctes.insert(name.clone(), (node.rows, cols));
                     self.next_plan_id(None, self.events.len(), false);
                     node.relationship = Some("InitPlan");
@@ -10681,7 +10681,7 @@ impl Builder<'_, '_> {
                         groups: None,
                     })
                     .collect();
-                cte_push(format!("\u{1}{id}"), b.node.rows * 10.0, wcols, Vec::new());
+                cte_push(format!("\u{1}{id}"), b.node.rows * 10.0, wcols, Vec::new(), Vec::new());
                 let r = term(self, recursive);
                 pop_cte_estimates(1);
                 // cost_recursive_union: about ten iterations of the recursive term, and a
@@ -19790,7 +19790,7 @@ pub(crate) fn push_cte_estimates(ctes: &[(usize, Arc<Plan>)], names: &[String], 
     let mut n = 0;
     for ((_, cte), name) in ctes.iter().zip(names) {
         let e = CteEstimate::of(cte, ctx);
-        cte_push(name.clone(), e.rows, e.cols.clone(), e.order.clone());
+        cte_push(name.clone(), e.rows, e.cols.clone(), e.order.clone(), cte_colls(cte));
         n += 1;
         let kept = (Arc::downgrade(cte), ctx.sess.settings.borrow().generation(), std::rc::Rc::new(e));
         KEPT_CTES.with_borrow_mut(|m| {
@@ -19822,7 +19822,7 @@ pub(crate) fn push_work_estimate(id: usize, base: &Arc<Plan>, ctx: &ExecCtx) {
             groups: None,
         })
         .collect();
-    cte_push(format!("\u{1}{id}"), e.rows * 10.0, cols, Vec::new());
+    cte_push(format!("\u{1}{id}"), e.rows * 10.0, cols, Vec::new(), cte_colls(base));
 }
 
 pub(crate) fn pop_cte_estimates(n: usize) {
@@ -19897,8 +19897,8 @@ fn cte_col_width(estimated: u32, ty: &DataType) -> u32 {
     }
 }
 
-fn cte_push(name: String, rows: f64, cols: Vec<ColInfo>, order: Vec<SortKey>) {
-    CTE_ORDERS.with(|m| m.borrow_mut().push((name.clone(), order)));
+fn cte_push(name: String, rows: f64, cols: Vec<ColInfo>, order: Vec<SortKey>, colls: Vec<Option<String>>) {
+    CTE_ORDERS.with(|m| m.borrow_mut().push((name.clone(), order, colls)));
     CTE_ESTIMATES.with(|m| m.borrow_mut().push((name, rows, cols)));
 }
 
@@ -19956,6 +19956,16 @@ fn plan_output_order(p: &Arc<Plan>, ctx: &ExecCtx) -> Vec<SortKey> {
     out
 }
 
+/// The collations of a CTE's columns, by name (None: not known).
+fn cte_colls(p: &Plan) -> Vec<Option<String>> {
+    (0..super::binder::plan_width(p)).map(|c| super::paths::colls::plan_col_collation(p, c)).collect()
+}
+
+/// The collation of column `c` of the CTE `name` of the WITH being planned.
+pub(crate) fn cte_collation(name: &str, c: usize) -> Option<String> {
+    CTE_ORDERS.with(|m| m.borrow().iter().rev().find(|x| x.0 == name).and_then(|x| x.2.get(c).cloned().flatten()))
+}
+
 /// A CTE Scan's order (`plan_output_order` of its query), by the CTE's name.
 pub(crate) fn cte_order(name: &str) -> Vec<SortKey> {
     CTE_ORDERS.with(|m| m.borrow().iter().rev().find(|x| x.0 == name).map(|x| x.1.clone()).unwrap_or_default())
@@ -19967,8 +19977,8 @@ thread_local! {
     /// The CTEs of the WITH bodies being planned (`push_cte_estimates`).
     static CTE_ESTIMATES: std::cell::RefCell<Vec<(String, f64, Vec<ColInfo>)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Beside each CTE_ESTIMATES entry: the CTE's output order (its query's pathkeys, which
-    /// a CTE Scan keeps).
-    static CTE_ORDERS: std::cell::RefCell<Vec<(String, Vec<SortKey>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// a CTE Scan keeps), and its columns' collations.
+    static CTE_ORDERS: std::cell::RefCell<Vec<(String, Vec<SortKey>, Vec<Option<String>>)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Converting a filter's input that is a FROM subquery's windows.
     static FILTER_OVER_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Converting the input of a node that asks it for no exact target list (an Aggregate:
