@@ -641,7 +641,7 @@ digits its column shows, and everything else has all of them; so has it here (`d
 - ORDER BY and window functions sort by the shown digits, also in `DELETE … ORDER BY a / b LIMIT 1`: of 1/3 and 333333/1000000, which both
   show 0.333333, the next key of the order decides which goes. (A DOUBLE sorts by all its digits.)
 - What a subquery finds is such a table too: `x IN (SELECT a / b …)`, `= ANY`, NOT IN, `<> ALL` and EXISTS compare the digits it shows,
-  and those with all the digits of `x` (`tests/compat/sql/query/found_by_subqueries.sql`). Ten things differ from that:
+  and those with all the digits of `x` (`tests/compat/sql/query/found_by_subqueries.sql`). Eleven things differ from that:
   - A SELECT with IN or EXISTS as a condition of WHERE by itself compares the shown digits of both: `WHERE a / b IN (SELECT c / d …)` finds
     1/3 among 1/3, and 333333/1000000 too. (Not where the subquery has them from a derived table with a LIMIT, DISTINCT or UNION.)
   - UPDATE and DELETE with an ORDER BY or a LIMIT compare all digits of both, but those of a derived table in the subquery as they show.
@@ -662,6 +662,9 @@ digits its column shows, and everything else has all of them; so has it here (`d
     CASE hands it on beside a text, as a value and over a subquery that doesn't read the row around it. 1/2 is found, and 1/3 isn't.
     (Here not with an IF or a CASE in it that has two quotients and no text of its own, `IF(id > ?, IF(id > ?, ? / ?, ? / ?), ?)`: a change stores 1 for
     it where MySQL stores 0. Still to be repaired.)
+  - Not so here, and still to be repaired: a subquery that is a UNION with a branch that was itself sent. `DELETE FROM t WHERE ? / ? = ANY (SELECT DISTINCT
+    a / b FROM r WHERE id < ? UNION SELECT ?)`, sent 1, 3, 6 and 0.5, deletes every row in MySQL, which keeps all digits of `a / b`, and none here;
+    the same with IN, `<> ALL`, `>= ANY` and `< ANY`. With its values written out it's right.
   - `IF(id > 0, 1 / 3, 5.5) NOT IN (SELECT …)` of an UPDATE or DELETE without ORDER BY and LIMIT: a constant that IF, CASE, COALESCE or GREATEST hands
     on has the digits the choice shows, 0.3333.
 
