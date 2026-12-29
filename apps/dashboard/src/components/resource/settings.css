@@ -135,7 +135,7 @@
 .ls-folded > div { padding: 0 0 14px 20px; animation: ls-in 0.16s ease-out; }
 .ls-folded .ls-setting { padding: 12px 0; }
 
-.ls-kept { position: absolute; left: 50%; bottom: 26px; translate: -50% 0; z-index: 8; display: flex; align-items: center; gap: 8px; width: max-content; max-width: calc(100% - 32px); min-height: 36px; padding: 7px 14px 7px 12px; border-radius: 9px; font-size: 13px; background: var(--popover); border: 1px solid var(--pop-line); box-shadow: var(--shadow-pop, none); animation: ls-in 0.18s ease-out; }
+.ls-kept { position: absolute; left: 50%; bottom: 26px; translate: -50% 0; z-index: 8; display: flex; align-items: center; gap: 8px; width: max-content; max-width: calc(100% - 32px); min-height: 36px; padding: 7px 14px 7px 12px; border-radius: 9px; font-size: 13px; background: var(--popover); box-shadow: var(--shadow-pop, none); animation: ls-in 0.18s ease-out; }
 .ls-kept svg { flex: none; width: 14px; height: 14px; color: var(--ok); }
 .ls-kept button { margin-left: 6px; color: var(--accent); white-space: nowrap; cursor: pointer; }
 .ls-kept button svg { color: var(--muted); }

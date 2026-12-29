@@ -300,6 +300,18 @@ impl PgClient {
         r
     }
 
+    /// The payloads of the next `n` notifications.
+    pub fn notifications(&mut self, n: usize) -> std::io::Result<Vec<String>> {
+        let mut got = Vec::new();
+        while got.len() < n {
+            match self.read()? {
+                Message::NotificationResponse(m) => got.push(m.message()?.to_string()),
+                _ => return Err(std::io::Error::other("not a notification")),
+            }
+        }
+        Ok(got)
+    }
+
     /// Read what the server sends up to ReadyForQuery.
     pub fn results(&mut self) -> std::io::Result<Vec<Event>> {
         let copy_data = self.copy_data.take();

@@ -7,8 +7,9 @@ import { ApiError, call, callQuiet } from "./roll-api";
 /**
  * What an opened card's page last heard, by the path it asked: a page shows that in its first frame
  * and asks again behind it. In memory only, and gone with whoever it was for: signing out, another
- * person or organisation (but for what's about the person in any of them), a role taken away, or an
- * answer that says no.
+ * person, a role taken away, or an answer that says no. Another desk or organisation takes nothing away:
+ * each path names what it's about and it's the same person who may read it, so going back and forth
+ * between two loads nothing twice.
  *
  * Never for what's stored in a resource (rows, values, messages) or a password. What was opened lives
  * in the component that shows it, and an answer that also holds a password is read without it (`read`).
@@ -92,15 +93,6 @@ export function forgetKnown() {
   // Once the page is drawn for whoever looks now: what goes with it isn't asked for. A hidden tab asks when somebody comes back to it.
   if (looks.size) setTimeout(() => document.hidden || lookAgain());
 }
-/** What's about the person, whichever organisation they look at (`person`). */
-const theirs = new Set<string>();
-/** The same person looks at another organisation: all of that is dropped but what's about them, which stands until it's heard anew. */
-export function forgetScope() {
-  const kept = [...entries].filter(([path]) => theirs.has(path));
-  forgetKnown();
-  for (const [path, { value, error, at }] of kept) put(path, { value, error, at });
-}
-
 const changed = (path: string) => void changes.set(path, (changes.get(path) ?? 0) + 1);
 /** Sends a change that's shown already. What's asked for in the meantime may not know of it, and isn't shown over it: ask again after. */
 export async function saving<T>(path: string, run: () => Promise<T>): Promise<T> {
@@ -131,13 +123,10 @@ type Ask<T> = {
   still?: boolean;
   /** It may take a minute, as going through a whole log does. Else it's given up after 15 seconds without an answer. */
   long?: boolean;
-  /** It's about the person, so it stays when they look at another organisation. */
-  person?: boolean;
 };
 
 /** The answer at `path`, live while it's on screen. `null` asks nothing. */
-export function useKnown<T>(path: string | null, { every = 0, read, still, long, person }: Ask<T> = {}): Heard<T> {
-  if (path && person) theirs.add(path);
+export function useKnown<T>(path: string | null, { every = 0, read, still, long }: Ask<T> = {}): Heard<T> {
   const latest = useRef(read);
   latest.current = read;
   const subscribe = useCallback(

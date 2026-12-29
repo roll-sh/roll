@@ -5,10 +5,11 @@ import { forgetDrafts, useDraft } from "@/lib/drafts";
 import { useSiteHost } from "@/lib/site";
 import { PROJECT_NAME, type ResourceKind } from "@/lib/workspace-api";
 import { CREATABLE, KIND_BLURB, KIND_LABEL, suggestName } from "@/lib/workspace-resources";
+import { madeHere } from "@/lib/desks";
 import { useWorkspace, workspace } from "@/lib/workspace-store";
 import { useSession } from "@/lib/accounts-session";
 import { managesOrg, orgsApi, type BaseProjectRole, type Org } from "@/lib/orgs-api";
-import { addOrg, projectInScope, setScope, useOrgs, type Scope } from "@/lib/org-scope";
+import { addOrg, projectInScope, useOrgs, type Scope } from "@/lib/org-scope";
 import { validOwnerName } from "@/lib/code-api";
 import { NameHint, useOwnerName } from "../code/names";
 import { Dialog } from "../agents/ui/dialog";
@@ -100,8 +101,8 @@ function Form({ onDone }: { onDone: () => void }) {
       // Made at once, as on the canvas: one that fails says so on its card.
       for (const k of offered.filter((k) => k !== "service" && kinds.has(k))) names.add(workspace.stage(p.id, k, suggestName(k, p.name, names)).name);
       void workspace.deploy(p.id);
-      // Where it lives is the context it opens in: the org's sidebar, Home and bill.
-      setScope(owner ? (owner.id as Scope) : "personal");
+      // On the desk it's made from, or on its org's.
+      madeHere("projects", p.id, owner ? (owner.id as Scope) : "personal");
       forgetDrafts(FORM_DRAFT);
       onDone();
       // Which code is Add's to ask: it has the repositories, a link, an image and a folder.

@@ -2,17 +2,22 @@ import { useNavigate } from "@tanstack/react-router";
 import { ArrowUpToLine, ListRestart, Settings } from "lucide-react";
 import { useState } from "react";
 import { Menu, MenuItem, MenuPopup } from "@/components/agents/ui/menu";
+import { useOpening } from "@/components/agents/ui/opening";
+import { scopeOfProject } from "@/lib/desks";
+import { useOrgs } from "@/lib/org-scope";
 import type { WorkspaceProject } from "@/lib/workspace-api";
+import { OnDesks } from "../desks/on-desks";
 
 /**
- * A project row's menu (a right-click, or its "…"): its settings, and its place in the list.
+ * A project row's menu (a right-click, or its "…"): its settings, the spaces it's in, and its place in the list.
  */
 export function ProjectRowMenu({ project: p, at, onTop, onReset, onClose }: { project: WorkspaceProject; at: Element | { x: number; y: number } | null; onTop?: () => void; onReset?: () => void; onClose: () => void }) {
   const navigate = useNavigate();
+  const orgs = useOrgs();
   const [anchor] = useState(at);
   const point = anchor && !(anchor instanceof Element) ? anchor : null;
   return (
-    <Menu defaultOpen onOpenChange={(o) => o || onClose()}>
+    <Menu {...useOpening(onClose)}>
       <MenuPopup
         aria-label={`${p.name}'s actions`}
         anchor={point ? { getBoundingClientRect: () => DOMRect.fromRect({ x: point.x, y: point.y, width: 0, height: 0 }) } : ((anchor as Element | null) ?? undefined)}
@@ -24,6 +29,7 @@ export function ProjectRowMenu({ project: p, at, onTop, onReset, onClose }: { pr
           <Settings className="size-3.5" />
           Settings
         </MenuItem>
+        <OnDesks kind="projects" id={p.id} scope={scopeOfProject(p, orgs)} />
         {onTop && (
           <MenuItem onClick={onTop}>
             <ArrowUpToLine className="size-3.5" />

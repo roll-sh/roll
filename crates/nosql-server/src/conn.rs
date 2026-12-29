@@ -91,7 +91,8 @@ pub struct Accepted {
 /// and STARTUP, and the owner gets everything the client sent).
 pub async fn serve(io: Box<dyn Io>, accepted: Accepted, dir: Arc<dyn Directory>) {
     let settings = dir.settings().clone();
-    let target = dir.route_sni(accepted.sni.as_deref()).await;
+    // (The driver reconnects, as for one that moves.)
+    let Ok(target) = dir.route_sni(accepted.sni.as_deref()).await else { return };
     if let Some(t) = &target
         && dir.hands_over()
     {
@@ -698,8 +699,9 @@ impl Connection {
             // `role@<this db>` names the database the connection is already on.
             Some(t) => (t.clone(), plain.user.strip_suffix(&format!("@{}", t.id)).unwrap_or(&plain.user).to_string()),
             None => match self.dir.route_user(&plain.user).await {
-                Some(x) => x,
-                None => return Response::Error(bad_credentials(self.dialect(), &plain.user)),
+                Ok(Some(x)) => x,
+                Ok(None) => return Response::Error(bad_credentials(self.dialect(), &plain.user)),
+                Err(e) => return Response::Error(ErrorBody::server(e.to_string())),
             },
         };
         if self.target.is_none() && self.dir.hands_over() {
