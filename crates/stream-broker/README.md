@@ -215,6 +215,19 @@ acknowledgement gets `NOT_LEADER_OR_FOLLOWER`, a fetch parked on the partition g
 on the new owner. Group membership isn't carried over: consumers rejoin, from their committed
 offsets.
 
+**When a takeover fails** it's tried again, at least every 5 s. Until it succeeds none of the stream's
+topics is served: Kafka connections close, and HTTP answers 503. The log says why (`taking the stream over
+failed`):
+
+- `topic … (<id>), partition P: no chunk is left and the write-ahead log begins at offset N`: nothing before
+  N is recorded any more. If that's as it should be (compaction or retention removed it; what's still there
+  is under `streams/<stream>/<id without dashes>/P/`), let the partition begin there, and the next try serves
+  everything from N on. Only the operator may do that, straight in the catalog, and it's for good: readers
+  never see anything before N again.
+  `INSERT INTO streams.partitions (topic_id, partition, log_start) VALUES ('<id>', P, N) ON CONFLICT (topic_id, partition) DO UPDATE SET log_start = excluded.log_start`
+- `… offsets A to B are neither in chunks nor in the write-ahead log`: these are missing. Look for them first;
+  the same statement would also hide the records before A.
+
 **Per-partition ownership** (a later step) would need: a lease per partition (and per coordinator)
 instead of per stream; metadata naming a different (virtual) broker per partition, which means a
 hostname per partition owner and certificates for them, or advertising node addresses; a

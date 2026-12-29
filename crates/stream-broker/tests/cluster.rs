@@ -1270,3 +1270,97 @@ async fn deleted_within_a_batch(policy: &str, more: bool, below: bool) {
     let d = replace(&f, c, "d", &id).await;
     assert_eq!(consume(&d, "out", want.len()).await, want);
 }
+
+/// What's left of the chunks of a topic whose write-ahead log goes on some offsets later.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Left {
+    /// One that compaction shortened.
+    Compacted,
+    /// None: retention took it, and moved the start of the log.
+    Start,
+    /// None, and the log starts where it always did: compaction dropped everything.
+    Nothing,
+    /// One nobody compacted.
+    Chunk,
+}
+
+/// The chunks of a compacted topic may end before the write-ahead log goes on. Whoever takes the stream
+/// over serves it, whatever became of the chunks and the topic's policy since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_topic_is_taken_over_whatever_is_left_of_its_chunks() {
+    let cases = [(Left::Compacted, "compact"), (Left::Compacted, "delete"), (Left::Start, "compact"), (Left::Start, "delete"), (Left::Nothing, "compact")];
+    futures::future::join_all(cases.map(|(left, policy)| taken_over_with_a_gap(left, policy, true))).await;
+}
+
+/// With no such reason for a gap something is missing, and the stream isn't served as if nothing were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_stream_with_missing_records_is_not_served() {
+    futures::future::join_all([(Left::Chunk, "compact"), (Left::Chunk, "delete"), (Left::Nothing, "delete")].map(|(left, policy)| taken_over_with_a_gap(left, policy, false))).await;
+}
+
+async fn taken_over_with_a_gap(left: Left, policy: &str, served: bool) {
+    let mut f = Fleet::new(Kind::Memory, &format!("gap-{left:?}-{policy}")).unwrap();
+    f.retain = Duration::from_millis(100);
+    let a = f.nodes(&["a"]).await.remove(0);
+    let id = stream_id(&a);
+    create_topic(&a, "state", serde_json::json!({ "cleanup.policy": "compact", "min.cleanable.dirty.ratio": "1" })).await;
+    for (i, k) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        assert_eq!(append(&a, "state", &[(k, Some("1"))]).await, i as i64);
+    }
+    uploaded(&a, &id, "state", 3).await;
+    eventually("an empty write-ahead log", T, || a.broker.store.wal(&id).unwrap().is_empty()).await;
+    f.lazy_uploads = true;
+    f.retain = T;
+    let b = replace(&f, a, "b", &id).await;
+    assert_eq!(append(&b, "state", &[("e", Some("5"))]).await, 4);
+    let r = reqwest::Client::new().patch(format!("{}/v1/streams/test/topics/state", b.http)).json(&serde_json::json!({ "configs": { "cleanup.policy": policy } })).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    b.broker.halt().await;
+    let topic = b.broker.store.topics_of(&id).unwrap().remove(0).id;
+    let first = b.broker.objects.get(&chunks(&b, &id, "state")[0].key).await.unwrap().unwrap();
+    let first = first.slice(..batch::headers(&first).next().unwrap().1.size);
+    let (key, len) = (format!("streams/{id}/{}", if left == Left::Chunk { "0-0.t1.kb" } else { "0-0.c1.t1.kb" }), first.len() as i64);
+    b.broker.objects.put(&key, first).await.unwrap();
+    let db = f.db.clone();
+    blocking(move || {
+        db.write(|c| -> code_sql::Result<()> {
+            c.execute("DELETE FROM chunks", code_sql::params![])?;
+            match left {
+                Left::Compacted | Left::Chunk => c.execute(
+                    "INSERT INTO chunks (topic_id, partition, first, last, max_ts, bytes, key, created_at) VALUES (?1, 0, 0, 0, ?4, ?2, ?3, ?4)",
+                    code_sql::params![topic.to_string(), len, key, stream_broker::ids::now_ms()],
+                )?,
+                Left::Start => c.execute(
+                    "INSERT INTO partitions (topic_id, partition, log_start) VALUES (?1, 0, 1) ON CONFLICT (topic_id, partition) DO UPDATE SET log_start = 1",
+                    code_sql::params![topic.to_string()],
+                )?,
+                Left::Nothing => 0,
+            };
+            Ok(())
+        })
+        .unwrap()
+    })
+    .await;
+    f.kill(&b);
+    f.lazy_uploads = false;
+    let c = f.join("c").await;
+    if !served {
+        let until = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < until {
+            assert!(!serving(&c, &id), "served although something is missing");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if left == Left::Nothing {
+            // An operator who knows why says so (README, "When a takeover fails").
+            let db = f.db.clone();
+            blocking(move || db.write(|c| c.execute("INSERT INTO partitions (topic_id, partition, log_start) VALUES (?1, 0, 4)", code_sql::params![topic.to_string()]).map(drop)).unwrap()).await;
+            eventually("a takeover", T, || serving(&c, &id)).await;
+            assert_eq!(consume(&c, "state", 1).await, [5], "what's in the write-ahead log is there");
+        }
+        return;
+    }
+    eventually(&format!("a takeover ({left:?}, {policy})"), T, || serving(&c, &id)).await;
+    assert_eq!(append(&c, "state", &[("f", Some("6"))]).await, 5);
+    let want: &[usize] = if left == Left::Compacted { &[1, 5, 6] } else { &[5, 6] };
+    assert_eq!(consume(&c, "state", want.len()).await, want, "{left:?}, {policy}");
+}
