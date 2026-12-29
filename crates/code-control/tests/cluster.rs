@@ -572,6 +572,31 @@ async fn what_waits_for_a_repo_is_bounded() {
     drain.await.unwrap();
 }
 
+/// A repo is handed off while a request that takes long is under way there, as a push is. The handoff waits for that one, and a small
+/// request for the repo through another node waits for the handoff, longer than a lease, and is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_small_request_waits_out_a_handoff_that_waits_for_a_long_one() {
+    let net = net_with("long", 2, Arc::new(|c| c.cluster.as_mut().unwrap().handoff_timeout = Duration::from_secs(20))).await;
+    let repo_id = net.repo(0, "api").await;
+    let o = net.owner(&repo_id).unwrap();
+    let long = net.nodes[o].cluster().guard(&repo_id).expect("it's the owner's");
+    let drain = tokio::spawn({
+        let cluster = net.nodes[o].cluster().clone();
+        async move { cluster.drain(Duration::from_secs(20)).await }
+    });
+    let cfg = net.nodes[1 - o].cluster().config();
+    let holds = cfg.lease_ttl + cfg.sweep_every * 2 + Duration::from_secs(3);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (http, url) = (net.http.clone(), net.nodes[1 - o].url.clone());
+    let small = tokio::spawn(async move { req(&http, &url, "GET", "/v1/code/repos/acme/api", None).await });
+    tokio::time::sleep(holds).await;
+    assert!(!small.is_finished(), "the repo is nobody's until the long one is over");
+    drop(long);
+    let (status, body) = tokio::time::timeout(Duration::from_secs(10), small).await.expect("it goes on").unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    drain.await.unwrap();
+}
+
 /// Kill the owner while landings keep coming through the other nodes: after its lease expires
 /// another node takes the repo and serves it, and every acknowledged landing is on main once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

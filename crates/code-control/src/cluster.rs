@@ -694,9 +694,9 @@ pub(crate) fn classify(path: &str) -> Option<Target> {
 /// repo's owner. Global routes run where they arrive.
 ///
 /// The node a client reached keeps trying while the repo has no owner it can reach (being
-/// handed off, or its owner died and the lease hasn't expired), for about a lease's length, so
-/// moves and failovers don't fail requests whose body it could keep (up to 4 MiB; a streamed git
-/// push gets one try). An answer of "unavailable" means nothing ran, so trying again is safe (or a
+/// handed off, or its owner died and the lease hasn't expired), for as long as a handoff may wait for
+/// the requests under way (a long push, say) or a lease lasts, so moves and failovers don't fail
+/// requests whose body it could keep (up to 4 MiB; a streamed git push gets one try). An answer of "unavailable" means nothing ran, so trying again is safe (or a
 /// machine's command that's still waiting for it, which goes again with its id); so does a 508, which only comes from nodes that disagree for a moment about where a repo that
 /// is moving belongs (views of the live nodes converge within a heartbeat).
 pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Next) -> Response {
@@ -751,6 +751,7 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
         Keep::Once(body) => return cluster.dispatch(&key, Request::from_parts(parts, body), local(code.clone(), next)).await,
     };
     let cfg = cluster.config();
+    let rides = cfg.lease_ttl.max(cfg.handoff_timeout) + cfg.sweep_every * 2 + Duration::from_secs(1);
     // From the first "unavailable": a command may have waited for its machine long before that.
     let mut deadline = None;
     loop {
@@ -764,7 +765,7 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
             None => return resp,
         };
         let now = tokio::time::Instant::now();
-        if now + wait >= *deadline.get_or_insert(now + cfg.lease_ttl + cfg.sweep_every * 2 + Duration::from_secs(1)) {
+        if now + wait >= *deadline.get_or_insert(now + rides) {
             return resp;
         }
         tokio::time::sleep(wait.min(cfg.max_retry_wait).max(Duration::from_millis(20))).await;

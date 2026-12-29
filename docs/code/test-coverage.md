@@ -1781,6 +1781,7 @@ database, or on DynamoDB Local with `ROLL_CODE_TEST_CLUSTER_BACKEND=dynamodb`: `
 | a killed owner (port closed, connections dropped, no `leave`): another node takes the repo after the lease expires (not before), landings through the others keep going, every acknowledged one is on main once | `cluster.rs::a_dead_owners_repo_moves_and_keeps_every_acknowledged_landing` |
 | a machine's command that finds no room to be kept isn't given back in a handoff, which waits for it | `cluster.rs::a_command_without_room_stays_where_it_is` |
 | what a node keeps of the requests that wait for a repo is bounded: large ones without room are told at once to come back, small ones wait, and all that waited are answered | `cluster.rs::what_waits_for_a_repo_is_bounded` |
+| a small request for a repo waits out a handoff that waits for a long one under way, longer than a lease lasts | `cluster.rs::a_small_request_waits_out_a_handoff_that_waits_for_a_long_one` |
 | the merge queue: a dead owner's in-flight batch is recovered, tested again and landed by the new owner | `cluster.rs::the_merge_queue_continues_a_dead_owners_batch` |
 | roll's reviewer: a review running on a dead owner is queued again and run by the new owner (2 attempts) | `cluster.rs::a_running_review_runs_again_after_its_owner_dies` |
 | roll's reviewer: restarting another node (its reviewer starting again) leaves a running review alone: one model call, one attempt, metered once | `cluster.rs::restarting_a_node_doesnt_run_another_nodes_review_again` |
