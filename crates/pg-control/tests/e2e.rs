@@ -774,7 +774,7 @@ async fn slow_queries_and_activity_are_the_databases_own_roles() {
     let h = harness!();
     let db = h.project(None).await;
     let c = h.connect(&db, &db.ep.id).await;
-    let none = h.control.slow_queries(&db.ep.id).await.err().map(|e| e.to_string()).unwrap_or_default();
+    let none = h.control.slow_queries(&db.ep.id, true, true).await.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(none.contains("pg_stat_statements isn't made"), "{none}");
     assert!(h.control.create_extension(&db.ep.id, "pg_stat_statements").await.unwrap());
     let main = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
@@ -786,7 +786,7 @@ async fn slow_queries_and_activity_are_the_databases_own_roles() {
     .await
     .unwrap();
     c.batch_execute("SELECT 9191 AS operator_marker").await.unwrap();
-    let out = format!("{:?}", h.control.slow_queries(&db.ep.id).await.unwrap().rows);
+    let out = format!("{:?}", h.control.slow_queries(&db.ep.id, true, true).await.unwrap().0.rows);
     assert!(out.contains("app_marker") && out.contains("[not shown: a statement that holds a password]"), "{out}");
     for hidden in ["AS password", "uri-s3cret", "ssl-s3cret", "env-s3cret", "operator_marker"] {
         assert!(!out.contains(hidden), "{hidden}: {out}");
@@ -799,7 +799,7 @@ async fn slow_queries_and_activity_are_the_databases_own_roles() {
     let op_pid: i32 = op.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
     let running = tokio::spawn(async move { op.batch_execute("SELECT pg_sleep(30), 'op-literal-s3cret'").await });
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let (sessions, checks) = h.control.activity(&db.ep.id).await.unwrap();
+    let (sessions, checks, _) = h.control.activity(&db.ep.id, true, true).await.unwrap();
     let col = |name: &str| sessions.columns.iter().position(|c| c == name).unwrap();
     let of = |pid: i32| sessions.rows.iter().find(|r| r[col("pid")].as_deref() == Some(&pid.to_string())).cloned().unwrap_or_else(|| panic!("no session {pid}: {:?}", sessions.rows));
     assert_eq!(of(app_pid)[col("query")].as_deref(), Some("BEGIN; SELECT 'app-literal' AS seen"));
@@ -898,6 +898,95 @@ async fn a_schema_is_read_while_its_compute_sleeps() {
     assert_eq!((status, &no["code"]), (409, &json!("asleep")), "{no}");
     still(&db.ep.id);
     let (status, woken) = h.get(&format!("/v1/endpoints/{}/schema", db.ep.id)).await;
+    assert_eq!((status, &woken["as_of"]), (200, &Value::Null), "{woken}");
+}
+
+/// `GET …/advice`, `…/slow-queries` and `…/activity` with `wake=false`: a compute that sleeps isn't
+/// woken, and what was kept as it fell asleep is answered, without any value: the text of a
+/// statement that `pg_stat_statements` has as it was written isn't kept, nor what a session ran. A
+/// branch starts with its parent's, and a reset forgets what the branch had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_postgres_counted_is_read_while_its_compute_sleeps() {
+    let h = harness!();
+    let db = h.project(None).await;
+    let at = |ep: &str, what: &str| format!("/v1/endpoints/{ep}/{what}wake=false");
+    let still = |ep: &str| assert_eq!(h.control.endpoint_or_404(ep).unwrap().state, EndpointState::Suspended, "it was woken");
+    let col = |v: &Value, name: &str| v["columns"].as_array().unwrap_or_else(|| panic!("{v}")).iter().position(|c| c == name).unwrap_or_else(|| panic!("no {name}: {v}"));
+
+    // It slept without the extension that counts: that's said, and it isn't woken to say it.
+    h.control.suspend(&db.ep.id).await.unwrap();
+    let (status, none) = h.get(&at(&db.ep.id, "slow-queries?")).await;
+    assert_eq!((status, none["error"].as_str().unwrap().contains("pg_stat_statements isn't made")), (409, true), "{none}");
+    still(&db.ep.id);
+
+    assert!(h.control.create_extension(&db.ep.id, "pg_stat_statements").await.unwrap());
+    let main = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
+    let a = h.connect_as(&main.id, main.app_password.as_deref().unwrap(), &db.ep.id).await.unwrap();
+    a.batch_execute(
+        "CREATE TABLE customers (id int PRIMARY KEY); INSERT INTO customers VALUES (1);
+         CREATE TABLE orders (id serial PRIMARY KEY, customer_id int REFERENCES customers (id), note text DEFAULT 'default-s3cret');
+         INSERT INTO orders (customer_id) SELECT 1 FROM generate_series(1, 20000);
+         CREATE INDEX orders_noted ON orders (note) WHERE note <> 'index-s3cret';
+         COMMENT ON TABLE orders IS 'comment-s3cret'; ANALYZE orders;
+         SELECT count(*) AS noted FROM orders WHERE note = 'value-s3cret'; SELECT 'x' AS password;
+         BEGIN; SELECT 'session-s3cret' AS seen",
+    )
+    .await
+    .unwrap();
+
+    let (status, facts) = h.get(&at(&db.ep.id, "advice?")).await;
+    let orders = |v: &Value| v["tables"].as_array().unwrap_or_else(|| panic!("{v}")).iter().find(|t| t["name"] == "orders").unwrap().clone();
+    assert_eq!((status, &facts["as_of"], &facts["total"], &orders(&facts)["rows"]), (200, &Value::Null, &json!(2), &json!(20000)), "{facts}");
+    assert_eq!((&orders(&facts)["links"][0]["columns"], &facts["counters"][0]["last"]), (&json!(["customer_id"]), &json!("20000")), "{facts}");
+    let (_, live) = h.get(&at(&db.ep.id, "slow-queries?")).await;
+    let (query, id) = (col(&live, "query"), col(&live, "id"));
+    let named = |v: &Value, part: &str| v["rows"].as_array().unwrap().iter().find(|r| r[query].as_str().is_some_and(|q| q.contains(part))).cloned();
+    // Why not every text is kept: this one has its value in it.
+    let comment = named(&live, "comment-s3cret").unwrap_or_else(|| panic!("{live}"));
+    let noted = named(&live, "AS noted").unwrap_or_else(|| panic!("{live}"));
+    assert!(named(&live, "holds a password").is_some_and(|r| r[id].is_null()), "{live}");
+    let (_, numbers) = h.get(&at(&db.ep.id, "slow-queries?text=false&")).await;
+    assert!(numbers["text_hidden"] == true && numbers["rows"].as_array().unwrap().iter().all(|r| r[query].is_null()), "{numbers}");
+    let (_, now) = h.get(&at(&db.ep.id, "activity?")).await;
+    assert!(now["as_of"].is_null() && now["rows"].to_string().contains("session-s3cret"), "{now}");
+
+    h.control.suspend(&db.ep.id).await.unwrap();
+    let (status, kept) = h.get(&at(&db.ep.id, "advice?")).await;
+    assert_eq!((status, kept["as_of"].is_i64(), &orders(&kept)["indexes"], &orders(&kept)["links"]), (200, true, &orders(&facts)["indexes"], &orders(&facts)["links"]), "{kept}");
+    let (status, slow) = h.get(&at(&db.ep.id, "slow-queries?")).await;
+    assert_eq!((status, slow["as_of"].is_i64()), (200, true), "{slow}");
+    assert_eq!(named(&slow, "AS noted").map(|r| (r[id].clone(), r[query].clone())), Some((noted[id].clone(), noted[query].clone())), "{slow}");
+    let same = slow["rows"].as_array().unwrap().iter().find(|r| r[id] == comment[id]).unwrap();
+    assert!(same[query].is_null(), "its numbers are kept, not its text: {same}");
+    let (status, sessions) = h.get(&at(&db.ep.id, "activity?")).await;
+    let left = sessions["rows"].as_array().unwrap().iter().find(|r| r[col(&sessions, "state")] == "idle in transaction").unwrap_or_else(|| panic!("{sessions}"));
+    assert_eq!((status, sessions["as_of"].is_i64(), &left[col(&sessions, "query")], &left[col(&sessions, "client")]), (200, true, &Value::Null, &Value::Null));
+    for what in ["advice", "slow", "sessions"] {
+        let stored = h.control.store.kept_answer(&db.branch.id, what).unwrap().unwrap().answer;
+        assert!(!stored.contains("s3cret"), "a value was kept: {stored}");
+    }
+    still(&db.ep.id);
+
+    // A branch nobody woke yet has its parent's, and has it again after a reset.
+    let dev = h.control.create_branch(&db.project.id, "dev", None, None).await.unwrap();
+    let dev_ep = h.primary(&dev).id;
+    assert_eq!(h.get(&at(&dev_ep, "advice?")).await.1, kept);
+    assert_eq!(h.get(&at(&dev_ep, "slow-queries?")).await.1, slow);
+    h.sql(&dev_ep, "CREATE TABLE dev_only (id int)").await;
+    h.control.suspend(&dev_ep).await.unwrap();
+    assert_eq!(h.get(&at(&dev_ep, "advice?")).await.1["total"], json!(3));
+    h.control.reset_branch(&db.project.id, &dev.id, false, None).await.unwrap();
+    assert_eq!(h.get(&at(&dev_ep, "advice?")).await.1, kept);
+    still(&dev_ep);
+
+    // Nothing was kept (it fell asleep before roll kept any): it says that it sleeps.
+    h.control.store.forget_known(&db.branch.id).unwrap();
+    for what in ["advice?", "slow-queries?", "activity?"] {
+        let (status, no) = h.get(&at(&db.ep.id, what)).await;
+        assert_eq!((status, &no["code"]), (409, &json!("asleep")), "{no}");
+    }
+    still(&db.ep.id);
+    let (status, woken) = h.get(&format!("/v1/endpoints/{}/slow-queries", db.ep.id)).await;
     assert_eq!((status, &woken["as_of"]), (200, &Value::Null), "{woken}");
 }
 

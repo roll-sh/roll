@@ -9,7 +9,7 @@
 //! What an author wrote into a schema (defaults, an enum's words, comments, an index's
 //! expression) can hold a value: it's only read live, for whoever may `reveal`, and never kept.
 
-use crate::control::{Control, ControlError, Result, Run, SqlAs, run_sql};
+use crate::control::{Control, ControlError, QueryResult, Result, Run, SqlAs, results_of, run_sql};
 use crate::ids::now;
 use crate::roles::NO_TRIGGERS;
 use crate::store::{Endpoint, EndpointState, KeptSchema};
@@ -17,15 +17,15 @@ use serde_json::{Value, json};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio_postgres::SimpleQueryMessage;
 use tracing::{info, warn};
 
 /// Tables listed, the largest first. `total` says how many there are.
 const MOST: usize = 1000;
-/// Kept bytes of one branch's schema. Past it only the list is kept, or nothing.
-const KEPT_BYTES: usize = 16 << 20;
+/// Kept bytes of one branch's schema. Past it only the list is kept, or nothing. The same for each
+/// of what its Postgres counted ([`crate::insights`]).
+pub(crate) const KEPT_BYTES: usize = 16 << 20;
 /// A schema is read in this long or not at all: a compute that goes to sleep waits for it.
-const TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Relations whose size would wait for a lock: something holds them, or is queued to (a
 /// migration). Later readers wait behind one that's queued too.
@@ -120,7 +120,7 @@ fn parts(words: bool) -> String {
     )
 }
 
-fn asleep(endpoint_id: &str) -> ControlError {
+pub(crate) fn asleep(endpoint_id: &str) -> ControlError {
     ControlError::Asleep(format!("endpoint {endpoint_id} is asleep; ask without wake=false to wake it"))
 }
 
@@ -137,8 +137,8 @@ impl Control {
             return Err(ControlError::Invalid("name is at most 256 bytes".into()));
         }
         let sql = format!("{}SELECT {LIST}::text", tables_cte(name));
-        if let Some(row) = self.ask(endpoint_id, &sql, wake).await? {
-            return listed(json_of(row.first().and_then(|c| c.as_deref()))?, None);
+        if let Some(out) = self.ask(endpoint_id, &sql, TIMEOUT, wake).await? {
+            return listed(json_of(first_row(out).first().and_then(|c| c.as_deref()))?, None);
         }
         let kept = self.kept(endpoint_id)?;
         let mut list = json_of(Some(&kept.tables))?;
@@ -161,8 +161,8 @@ impl Control {
         let oid: u32 = table.parse().map_err(|_| ControlError::Invalid("a table is named by its id in the schema".into()))?;
         let gone = || ControlError::NotFound(format!("table {oid}"));
         let sql = format!("WITH {HELD} SELECT {}::text FROM pg_class t WHERE t.oid = {oid} AND t.relkind IN ('r', 'p', 'v', 'm', 'f')", parts(words));
-        let (mut out, as_of) = match self.ask(endpoint_id, &sql, wake).await? {
-            Some(row) => (json_of(Some(row.first().and_then(|c| c.as_deref()).ok_or_else(gone)?))?, None),
+        let (mut out, as_of) = match self.ask(endpoint_id, &sql, TIMEOUT, wake).await? {
+            Some(out) => (json_of(Some(first_row(out).first().and_then(|c| c.as_deref()).ok_or_else(gone)?))?, None),
             None if words => return Err(asleep(endpoint_id)),
             None => {
                 let kept = self.kept(endpoint_id)?;
@@ -179,9 +179,9 @@ impl Control {
         self.store.kept_schema(&ep.branch_id)?.ok_or_else(|| asleep(endpoint_id))
     }
 
-    /// The first row of `sql` on the endpoint's compute, empty when there's none. `None`: it
-    /// sleeps, and isn't woken for this without `wake`. Asking doesn't keep it awake either.
-    async fn ask(self: &Arc<Self>, endpoint_id: &str, sql: &str, wake: bool) -> Result<Option<Vec<Option<String>>>> {
+    /// What `sql` answers on the endpoint's compute. `None`: it sleeps, and isn't woken for this
+    /// without `wake`. Asking doesn't keep it awake either.
+    pub(crate) async fn ask(self: &Arc<Self>, endpoint_id: &str, sql: &str, within: Duration, wake: bool) -> Result<Option<Vec<QueryResult>>> {
         if wake {
             self.ensure_running(endpoint_id).await?;
         }
@@ -189,8 +189,8 @@ impl Control {
         if ep.state != EndpointState::Running {
             return Ok(None);
         }
-        match self.read_catalog(&ep, sql).await {
-            Ok(row) => Ok(Some(row)),
+        match self.read_catalog(&ep, sql, within).await {
+            Ok(out) => Ok(Some(out)),
             // It fell asleep while it was asked.
             Err(_) if self.endpoint_or_404(endpoint_id)?.state != EndpointState::Running => Ok(None),
             Err(e) => Err(e),
@@ -198,14 +198,15 @@ impl Control {
     }
 
     /// `sql` as roll's own on a compute that runs, straight to it: never through what would start it.
-    async fn read_catalog(&self, ep: &Endpoint, sql: &str) -> Result<Vec<Option<String>>> {
+    /// Read `within` that long or not at all.
+    pub(crate) async fn read_catalog(&self, ep: &Endpoint, sql: &str, within: Duration) -> Result<Vec<QueryResult>> {
         let project = self.project_or_404(&ep.project_id)?;
         let port = ep.host_port.ok_or_else(|| asleep(&ep.id))?;
-        let sql = format!("{NO_TRIGGERS}SET lock_timeout = '1s'; SET statement_timeout = '4s'; {sql}");
+        let sql = format!("{NO_TRIGGERS}SET lock_timeout = '1s'; SET statement_timeout = '{}s'; {sql}", within.as_secs() - 1);
         let run = Run { first: None, sql: &sql, as_: SqlAs::Internal, app: "roll-schema", db: "main", bound: None };
         let mut notices = Vec::new();
         let busy = || ControlError::Busy("the database is busy; try again in a moment".into());
-        let out = tokio::time::timeout(TIMEOUT, run_sql(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), &project.password, project.pg_version, run, &mut notices)).await;
+        let out = tokio::time::timeout(within, run_sql(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), &project.password, project.pg_version, run, &mut notices)).await;
         for notice in &notices {
             warn!(endpoint = %ep.id, project = %project.id, "{notice}");
         }
@@ -215,57 +216,55 @@ impl Control {
             Ok(Err(ControlError::Invalid(e))) if e.starts_with("55P03") || e.starts_with("57014") => return Err(busy()),
             Ok(out) => out?,
         };
-        Ok(messages
-            .iter()
-            .rev()
-            .find_map(|m| match m {
-                SimpleQueryMessage::Row(r) => Some((0..r.len()).map(|i| r.get(i).map(str::to_string)).collect()),
-                _ => None,
-            })
-            .unwrap_or_default())
+        Ok(results_of(messages))
     }
 
-    /// Keep the schema of the branch whose primary `ep` is, while its compute still runs. Whether
-    /// it was: a compute that can't say goes to sleep all the same, and what was kept before stays.
-    pub(crate) async fn keep_schema(&self, ep: &Endpoint) -> bool {
+    /// Keep what's read of a branch while its compute sleeps, whose primary `ep` is, while that
+    /// still runs: its schema and what its Postgres counted ([`crate::insights`]).
+    pub(crate) async fn keep_known(&self, ep: &Endpoint) {
         if !ep.is_primary() || ep.state != EndpointState::Running || ep.host_port.is_none() {
-            return false;
+            return;
         }
+        tokio::join!(self.keep_schema(ep), self.keep_insights(ep));
+    }
+
+    /// A compute that can't say goes to sleep all the same, and what was kept before stays.
+    async fn keep_schema(&self, ep: &Endpoint) {
         let sql = format!("{}SELECT {LIST}::text, (SELECT json_object_agg(t.oid::text, {}) FROM most t)::text", tables_cte(None), parts(false));
         let kept = async {
-            let mut row = self.read_catalog(ep, &sql).await?.into_iter();
+            let mut row = first_row(self.read_catalog(ep, &sql, TIMEOUT).await?).into_iter();
             let tables = row.next().flatten().ok_or_else(|| anyhow::anyhow!("no answer"))?;
             let parts = row.next().flatten().unwrap_or_else(|| "{}".into());
             if tables.len() > KEPT_BYTES {
-                self.store.forget_schema(&ep.branch_id)?;
-                return Ok(false);
+                return Ok(self.store.forget_schema(&ep.branch_id)?);
             }
             let parts = (tables.len() + parts.len() <= KEPT_BYTES).then_some(parts);
-            self.store.keep_schema(&ep.branch_id, &KeptSchema { as_of: now(), tables, parts })?;
-            Ok::<_, ControlError>(true)
+            Ok::<_, ControlError>(self.store.keep_schema(&ep.branch_id, &KeptSchema { as_of: now(), tables, parts })?)
         };
-        kept.await.unwrap_or_else(|e| {
+        if let Err(e) = kept.await {
             info!(endpoint = %ep.id, error = %e, "the schema wasn't kept");
-            false
-        })
-    }
-
-    /// `branch`, just made as a copy of `parent` as it is now, starts with its schema.
-    pub(crate) async fn hand_down_schema(&self, parent: &str, branch: &str) {
-        let copied = async {
-            let from = self.store.endpoint_for_branch(parent)?;
-            // What was kept of one that runs is from before it woke.
-            if let Some(ep) = from.filter(|e| e.state != EndpointState::Suspended)
-                && !self.keep_schema(&ep).await
-            {
-                return Ok(());
-            }
-            self.store.copy_schema(parent, branch)
-        };
-        if let Err(e) = copied.await {
-            info!(branch, error = %e, "the parent's schema wasn't handed down");
         }
     }
+
+    /// `branch`, just made as a copy of `parent` as it is now, starts with what's known of it.
+    pub(crate) async fn hand_down_known(&self, parent: &str, branch: &str) {
+        let copied = async {
+            // What was kept of one that runs is from before it woke: only what it says now is.
+            let mut since = 0;
+            if let Some(ep) = self.store.endpoint_for_branch(parent)?.filter(|e| e.state != EndpointState::Suspended) {
+                since = now();
+                self.keep_known(&ep).await;
+            }
+            self.store.copy_known(parent, branch, since)
+        };
+        if let Err(e) = copied.await {
+            info!(branch, error = %e, "what's known of the parent wasn't handed down");
+        }
+    }
+}
+
+fn first_row(mut out: Vec<QueryResult>) -> Vec<Option<String>> {
+    out.pop().and_then(|r| r.rows.into_iter().next()).unwrap_or_default()
 }
 
 /// The list as it's answered. `as_of`: when it was kept, null for a live one.

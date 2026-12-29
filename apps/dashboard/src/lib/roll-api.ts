@@ -329,12 +329,15 @@ export const api = {
   /** `bound`: at most so many rows and bytes of the answer are kept (`cut` says so), and it's cancelled past `ms`. */
   query: (endpoint: string, sql: string, opts?: { read_only?: true; bound?: { rows: number; bytes: number; ms: number } }) =>
     call<QueryOutput>("POST", `/v1/endpoints/${endpoint}/query`, { sql, ...opts }),
-  // A page asks these four by itself, so none wakes a compute: one that sleeps answers 409 `asleep`. One that's
-  // too busy to say answers 503 `busy`, after ten seconds or two behind a lock.
+  // A page asks these five by itself, so none wakes a compute: one that sleeps answers what was kept as it
+  // fell asleep (`as_of`), or 409 `asleep` where nothing was. One that's too busy to say answers 503 `busy`, after
+  // ten seconds or two behind a lock.
   /** Its tables and views, the largest first: names, types, keys and sizes, never a row. `name`: those whose name has that in it, also past where the list ends. */
   schema: (endpoint: string, name = "") => call<{ tables: PgSchemaTable[]; total: number; more: boolean } & PgAsOf>("GET", `/v1/endpoints/${endpoint}/schema?wake=false${name && `&name=${encodeURIComponent(name)}`}`),
   /** What one is made of. With `definitions` also what its author wrote, for whoever may `reveal`, and only while it's awake. */
   schemaTable: (endpoint: string, table: string, definitions: boolean) => call<PgTableParts>("GET", `/v1/endpoints/${endpoint}/schema/${encodeURIComponent(table)}?wake=false&definitions=${definitions}`),
+  /** What its Advice is judged from: names, sizes and counts, never a value. */
+  advice: <Facts>(endpoint: string) => call<Facts & PgAsOf>("GET", `/v1/endpoints/${endpoint}/advice?wake=false`),
   /** What its own roles ran, slowest first, values as `$1`. 409 until `pg_stat_statements` is made. */
   slowQueries: (endpoint: string, text: boolean) => call<PgStatements>("GET", `/v1/endpoints/${endpoint}/slow-queries?wake=false&text=${text}`),
   /** Its sessions now, blocked ones first. With `text`, what they run as it was sent, for whoever may `reveal`: recorded as opened. */
@@ -343,8 +346,8 @@ export const api = {
   createExtension: (endpoint: string, name: string) => call<{ created: boolean }>("POST", `/v1/endpoints/${endpoint}/extensions`, { name }),
 };
 
-/** Rows about statements. `query` is null in each of them when `text_hidden`. */
-export type PgStatements = Pick<QueryResult, "columns" | "rows"> & { text_hidden: boolean };
+/** Rows about statements. `query` is null in each of them when `text_hidden`, and in one that sleeps wherever it could hold a value. */
+export type PgStatements = Pick<QueryResult, "columns" | "rows"> & { text_hidden: boolean } & PgAsOf;
 /** When it was read (unix seconds), as its compute fell asleep. Null: just now, from one that's awake. */
 export type PgAsOf = { as_of: number | null };
 export interface PgSchemaTable {

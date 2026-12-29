@@ -185,6 +185,13 @@ pub struct KeptSchema {
     pub parts: Option<String>,
 }
 
+/// What a branch's Postgres counted, as of its compute's last sleep (`insights.rs`): JSON.
+pub struct KeptAnswer {
+    /// Unix seconds.
+    pub as_of: i64,
+    pub answer: String,
+}
+
 pub struct Store {
     db: Db,
 }
@@ -231,6 +238,11 @@ CREATE INDEX IF NOT EXISTS base_images_branch ON base_images (branch_id, created
 CREATE TABLE IF NOT EXISTS branch_schemas (
   branch_id TEXT PRIMARY KEY REFERENCES branches(id) ON DELETE CASCADE, as_of INTEGER NOT NULL,
   tables TEXT NOT NULL, parts TEXT
+);
+-- What its Postgres counted, the same way (`KeptAnswer`).
+CREATE TABLE IF NOT EXISTS branch_insights (
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE, what TEXT NOT NULL, as_of INTEGER NOT NULL,
+  answer TEXT NOT NULL, PRIMARY KEY (branch_id, what)
 );
 -- Decoy roles (roll secrets' Postgres decoys): refused by the proxy on every endpoint of the
 -- project, keyed for the one read each login makes.
@@ -396,7 +408,7 @@ impl Store {
             for table in ["compute_segments", "storage_samples"] {
                 c.execute(&format!("DELETE FROM {table} WHERE project_id = ?1"), [id])?;
             }
-            for table in ["wal_positions", "lsn_index", "base_images", "branch_schemas"] {
+            for table in ["wal_positions", "lsn_index", "base_images", "branch_schemas", "branch_insights"] {
                 c.execute(
                     &format!("DELETE FROM {table} WHERE branch_id IN (SELECT id FROM branches WHERE project_id = ?1)"),
                     [id],
@@ -603,14 +615,14 @@ impl Store {
 
     pub fn delete_branch(&self, id: &str) -> anyhow::Result<()> {
         self.write(|c| {
-            for table in ["storage_samples", "wal_positions", "lsn_index", "base_images", "branch_schemas"] {
+            for table in ["storage_samples", "wal_positions", "lsn_index", "base_images", "branch_schemas", "branch_insights"] {
                 c.execute(&format!("DELETE FROM {table} WHERE branch_id = ?1"), [id])?;
             }
             c.execute("DELETE FROM branches WHERE id = ?1", [id]).map(drop)
         })
     }
 
-    // ── kept schemas ──
+    // ── what's known of a branch that sleeps ──
 
     pub fn keep_schema(&self, branch_id: &str, s: &KeptSchema) -> anyhow::Result<()> {
         self.write(|c| {
@@ -632,19 +644,55 @@ impl Store {
         })
     }
 
-    pub fn copy_schema(&self, from: &str, to: &str) -> anyhow::Result<()> {
+    pub fn forget_schema(&self, branch_id: &str) -> anyhow::Result<()> {
+        self.write(|c| c.execute("DELETE FROM branch_schemas WHERE branch_id = ?1", [branch_id]).map(drop))
+    }
+
+    pub fn keep_answer(&self, branch_id: &str, what: &str, a: &KeptAnswer) -> anyhow::Result<()> {
         self.write(|c| {
             c.execute(
-                "INSERT INTO branch_schemas (branch_id, as_of, tables, parts) SELECT ?2, s.as_of, s.tables, s.parts FROM branch_schemas s WHERE s.branch_id = ?1 \
-                 ON CONFLICT (branch_id) DO UPDATE SET as_of = excluded.as_of, tables = excluded.tables, parts = excluded.parts",
-                [from, to],
+                "INSERT INTO branch_insights (branch_id, what, as_of, answer) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT (branch_id, what) DO UPDATE SET as_of = excluded.as_of, answer = excluded.answer",
+                params![branch_id, what, a.as_of, a.answer],
             )
             .map(drop)
         })
     }
 
-    pub fn forget_schema(&self, branch_id: &str) -> anyhow::Result<()> {
-        self.write(|c| c.execute("DELETE FROM branch_schemas WHERE branch_id = ?1", [branch_id]).map(drop))
+    pub fn kept_answer(&self, branch_id: &str, what: &str) -> anyhow::Result<Option<KeptAnswer>> {
+        self.read(|c| {
+            c.query_row("SELECT as_of, answer FROM branch_insights WHERE branch_id = ?1 AND what = ?2", [branch_id, what], |r| Ok(KeptAnswer { as_of: r.get(0)?, answer: r.get(1)? }))
+                .optional()
+        })
+    }
+
+    pub fn forget_answer(&self, branch_id: &str, what: &str) -> anyhow::Result<()> {
+        self.write(|c| c.execute("DELETE FROM branch_insights WHERE branch_id = ?1 AND what = ?2", [branch_id, what]).map(drop))
+    }
+
+    /// What was kept of `from` at `since` (unix seconds) or later is `to`'s too.
+    pub fn copy_known(&self, from: &str, to: &str, since: i64) -> anyhow::Result<()> {
+        self.write(|c| {
+            c.execute(
+                "INSERT INTO branch_schemas (branch_id, as_of, tables, parts) SELECT ?2, s.as_of, s.tables, s.parts FROM branch_schemas s WHERE s.branch_id = ?1 AND s.as_of >= ?3 \
+                 ON CONFLICT (branch_id) DO UPDATE SET as_of = excluded.as_of, tables = excluded.tables, parts = excluded.parts",
+                params![from, to, since],
+            )?;
+            c.execute(
+                "INSERT INTO branch_insights (branch_id, what, as_of, answer) SELECT ?2, s.what, s.as_of, s.answer FROM branch_insights s WHERE s.branch_id = ?1 AND s.as_of >= ?3 \
+                 ON CONFLICT (branch_id, what) DO UPDATE SET as_of = excluded.as_of, answer = excluded.answer",
+                params![from, to, since],
+            )
+            .map(drop)
+        })
+    }
+
+    /// What replaces a branch's data forgets what was kept of it.
+    pub fn forget_known(&self, branch_id: &str) -> anyhow::Result<()> {
+        self.write(|c| {
+            c.execute("DELETE FROM branch_schemas WHERE branch_id = ?1", [branch_id])?;
+            c.execute("DELETE FROM branch_insights WHERE branch_id = ?1", [branch_id]).map(drop)
+        })
     }
 
     // ── endpoints ──
