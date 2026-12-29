@@ -51037,3 +51037,8 @@ the call's already; `bind_user_range_function` takes it now too. Golden a371_fun
 
 `k::numeric(5,1) = 1.1 AND k::int = 1.1` raised an overflow 18.6 doesn't reach: the filter's order (`optimize::qual_cost`) counted any cast as one function. `costs::cast_calls` is the rule for both now: a length coercion is one more, a
 conversion through text two, a cast to a length of a string's own type one. Golden a371_filter_order.
+
+### A foreign key's columns still go together after ALTER COLUMN TYPE (a371-83)
+
+`ALTER TABLE c ALTER a TYPE text COLLATE "C"`, a in a foreign key to a column under a collation that isn't deterministic, was accepted: a child row could be left without a parent, and a dump's `ADD CONSTRAINT` failed. 42P21 now, from the rule that
+ADD FOREIGN KEY has (`fk_columns_fit`), for either side of the key and before a row is converted; an ALTER TABLE with several ALTER COLUMN TYPE looked at neither types nor collations (`fks_still_fit` in `combined_rewrite`). Golden a371_fk_collation.

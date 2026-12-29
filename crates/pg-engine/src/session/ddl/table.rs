@@ -3384,40 +3384,7 @@ impl Ddl<'_, '_> {
             None => self.constraint_name(t, &colnames, "fkey"),
         };
         for (c, r) in f.cols.iter().zip(&ref_cols) {
-            let (a, b) = (&t.columns[*c].ty, &parent.columns[*r].ty);
-            let compatible = fk_types_compatible(a, b);
-            if !compatible {
-                return Err(Error::new(code::DATATYPE_MISMATCH, format!("foreign key constraint \"{name}\" cannot be implemented")).detail(format!(
-                    "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table are of incompatible types: {} and {}.",
-                    t.columns[*c].name,
-                    parent.columns[*r].name,
-                    // (format_type_be: no typmod.)
-                    a.without_typmod().display(),
-                    b.without_typmod().display()
-                )));
-            }
-            // Different collations only when both are deterministic: the keys need one
-            // notion of equality.
-            if a.collatable() && b.collatable() {
-                let coll = |col: &crate::catalog::Column| {
-                    col.collation.clone().unwrap_or_else(|| {
-                        col.ty.default_collation().unwrap_or("default").to_string()
-                    })
-                };
-                let (fc, pc) = (coll(&t.columns[*c]), coll(&parent.columns[*r]));
-                let det = |n: &str| {
-                    crate::types::collation::by_name(&self.cat, n).is_none_or(|k| k.deterministic)
-                };
-                if fc != pc && (!det(&fc) || !det(&pc)) {
-                    return Err(Error::new(code::COLLATION_MISMATCH, format!("foreign key constraint \"{name}\" cannot be implemented")).detail(format!(
-                        "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table have incompatible collations: \"{}\" and \"{}\".  If either collation is nondeterministic, then both collations have to be the same.",
-                        t.columns[*c].name,
-                        parent.columns[*r].name,
-                        crate::types::collation::plain_name(&self.cat, &fc),
-                        crate::types::collation::plain_name(&self.cat, &pc),
-                    )));
-                }
-            }
+            self.fk_columns_fit(&name, t, *c, &parent, *r)?;
         }
         if matches!(f.on_delete, FkAction::SetNull) || matches!(f.on_update, FkAction::SetNull) {
             for c in &f.cols {
@@ -7580,64 +7547,76 @@ impl Ddl<'_, '_> {
             return Ok(t);
         }
         self.store_reprints(&mut t)?;
-        // Foreign keys must stay type-compatible: re-check by rebuilding them.
+        self.fks_still_fit(&t, &[idx])?;
         if !self.stored_alike(&old, &t, &[idx]) {
             self.rewrite_column(&old, &t, Some((idx, &conv)), |mut r| {
                 r[idx] = eval(&conv, &r, self.ctx)?;
                 Ok(r)
             })?;
         }
-        // Foreign keys over the column are made anew (ATPostAlterTypeCleanup): their
-        // types must still go together.
-        let fk_mismatch = |name: &str, ca: &str, cb: &str, a: &DataType, b: &DataType| {
-            Error::new(
-                code::DATATYPE_MISMATCH,
-                format!("foreign key constraint \"{name}\" cannot be implemented"),
-            )
-            .detail(format!(
-                "Key columns \"{ca}\" of the referencing table and \"{cb}\" of the referenced table are of incompatible types: {} and {}.",
-                a.without_typmod().display(),
-                b.without_typmod().display()
-            ))
-        };
-        for c in &t.constraints {
-            if let ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. } = &c.kind
-                && (columns.contains(&idx) || *ref_table == t.oid && ref_columns.contains(&idx))
-            {
-                let parent = if *ref_table == t.oid {
-                    Some(Arc::new(t.clone()))
-                } else {
-                    self.cat.tables.get(ref_table).cloned()
-                };
-                if let Some(p) = parent {
-                    for (a, r) in columns.iter().zip(ref_columns) {
-                        let (ta, tb) = (&t.columns[*a].ty, &p.columns[*r].ty);
-                        if !fk_types_compatible(ta, tb) {
-                            return Err(fk_mismatch(&c.name, &t.columns[*a].name, &p.columns[*r].name, ta, tb));
-                        }
-                    }
-                }
-            }
-        }
-        for (child, con) in self.cat.referencing_fks(t.oid) {
-            if child.oid == t.oid {
-                continue;
-            }
-            if let ConstraintKind::ForeignKey { columns, ref_columns, .. } = &con.kind
-                && ref_columns.contains(&idx)
-            {
-                for (a, r) in columns.iter().zip(ref_columns) {
-                    let (ta, tb) = (&child.columns[*a].ty, &t.columns[*r].ty);
-                    if !fk_types_compatible(ta, tb) {
-                        return Err(fk_mismatch(&con.name, &child.columns[*a].name, &t.columns[*r].name, ta, tb));
-                    }
-                }
-            }
-        }
         // Re-validate constraints with the new type (made anew from their text: errors
         // carry no position).
         self.check_rewritten_rows(&t)?;
         Ok(t)
+    }
+
+    /// The foreign keys from and to `t`'s columns `changed`, which have new types or collations: made anew
+    /// (ATPostAlterTypeCleanup), before a row is converted, so their columns must still go together.
+    fn fks_still_fit(&self, t: &Table, changed: &[usize]) -> Result<()> {
+        for c in &t.constraints {
+            if let ConstraintKind::ForeignKey { columns, ref_table, ref_columns, .. } = &c.kind {
+                let own = *ref_table == t.oid;
+                if !(columns.iter().any(|i| changed.contains(i)) || own && ref_columns.iter().any(|i| changed.contains(i))) {
+                    continue;
+                }
+                let there = if own { None } else { self.cat.tables.get(ref_table).cloned() };
+                let Some(parent) = (if own { Some(t) } else { there.as_deref() }) else { continue };
+                for (a, r) in columns.iter().zip(ref_columns) {
+                    self.fk_columns_fit(&c.name, t, *a, parent, *r)?;
+                }
+            }
+        }
+        for (child, con) in self.cat.referencing_fks(t.oid) {
+            if child.oid != t.oid
+                && let ConstraintKind::ForeignKey { columns, ref_columns, .. } = &con.kind
+                && ref_columns.iter().any(|i| changed.contains(i))
+            {
+                for (a, r) in columns.iter().zip(ref_columns) {
+                    self.fk_columns_fit(&con.name, &child, *a, t, *r)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether column `c` of `t` can reference column `r` of `parent` in foreign key `name` (ATAddForeignKeyConstraint): an equality
+    /// of their types, and one notion of what is equal.
+    fn fk_columns_fit(&self, name: &str, t: &Table, c: usize, parent: &Table, r: usize) -> Result<()> {
+        let (from, to) = (&t.columns[c], &parent.columns[r]);
+        let refused = |code, detail: String| {
+            let columns = format!("Key columns \"{}\" of the referencing table and \"{}\" of the referenced table", from.name, to.name);
+            Err(Error::new(code, format!("foreign key constraint \"{name}\" cannot be implemented")).detail(format!("{columns} {detail}")))
+        };
+        if !fk_types_compatible(&from.ty, &to.ty) {
+            // (format_type_be: no typmod.)
+            let (a, b) = (from.ty.without_typmod().display(), to.ty.without_typmod().display());
+            return refused(code::DATATYPE_MISMATCH, format!("are of incompatible types: {a} and {b}."));
+        }
+        // Different collations only when both are deterministic: the keys need one
+        // notion of equality.
+        if from.ty.collatable() && to.ty.collatable() {
+            let coll = |col: &crate::catalog::Column| col.collation.clone().unwrap_or_else(|| col.ty.default_collation().unwrap_or("default").to_string());
+            let (a, b) = (coll(from), coll(to));
+            let det = |n: &str| crate::types::collation::by_name(&self.cat, n).is_none_or(|k| k.deterministic);
+            if a != b && (!det(&a) || !det(&b)) {
+                let (a, b) = (crate::types::collation::plain_name(&self.cat, &a), crate::types::collation::plain_name(&self.cat, &b));
+                return refused(
+                    code::COLLATION_MISMATCH,
+                    format!("have incompatible collations: \"{a}\" and \"{b}\".  If either collation is nondeterministic, then both collations have to be the same."),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// The one rewrite of an ALTER TABLE with several ALTER COLUMN TYPEs: each converted
@@ -7650,6 +7629,7 @@ impl Ddl<'_, '_> {
         convs: &[(usize, Expr)],
     ) -> Result<()> {
         let columns: Vec<usize> = convs.iter().map(|(i, _)| *i).collect();
+        self.fks_still_fit(t, &columns)?;
         if !self.stored_alike(from, t, &columns) {
             self.rewrite(from, t, |r| {
                 let mut out = r.clone();
