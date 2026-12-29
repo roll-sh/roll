@@ -420,7 +420,6 @@ mod tests {
                         killer.place().take_turn(&database, &node, &killer).await.unwrap();
                         longest = longest.max(began.elapsed());
                         std::thread::sleep(Duration::from_millis(2));
-                        tokio::task::yield_now().await;
                     }
                 });
                 budget::cores::Timed::new(&runs, None, work).await;
