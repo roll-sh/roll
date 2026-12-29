@@ -1854,3 +1854,97 @@ s1: DROP SCHEMA o CASCADE
 s1: DROP TABLE beside
   s1 <- ok
 F22= 1|1 ; 7|7
+== a function's body that isn't inlined goes by the search_path of its call, one that is by that of the Bind
+s1: CREATE SCHEMA o
+  s1 <- ok
+s1: CREATE TABLE o.t(id int PRIMARY KEY, a int)
+  s1 <- ok
+s1: INSERT INTO o.t VALUES (5,5)
+  s1 <- ok
+s1: CREATE FUNCTION public.one() RETURNS int LANGUAGE sql STABLE AS 'SELECT id FROM t LIMIT 1'
+  s1 <- ok
+s1: CREATE FUNCTION public.ids() RETURNS SETOF int LANGUAGE sql STABLE AS 'SELECT id FROM t'
+  s1 <- ok
+s1: CREATE FUNCTION public.vids() RETURNS SETOF int LANGUAGE sql VOLATILE AS 'SELECT id FROM t'
+  s1 <- ok
+s1: CREATE FUNCTION public.tag() RETURNS text LANGUAGE sql STABLE AS 'SELECT ''public'''
+  s1 <- ok
+s1: CREATE FUNCTION o.tag() RETURNS text LANGUAGE sql STABLE AS 'SELECT ''o'''
+  s1 <- ok
+s1: CREATE FUNCTION public.tagged() RETURNS text LANGUAGE sql STABLE AS 'SELECT tag()'
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: \parse a SELECT public.one(), public.tagged()
+  s1 <- ok
+s1: \parse b SELECT * FROM public.one() x, public.ids() y
+  s1 <- ok
+s1: \parse c SELECT * FROM public.vids()
+  s1 <- ok
+s1: \parse d INSERT INTO t SELECT public.one()+10, y FROM public.ids() y
+  s1 <- ok
+s1: \bind a pa
+  s1 <- ok
+s1: \bind b pb
+  s1 <- ok
+s1: \bind c pc
+  s1 <- ok
+s1: \bind d pd
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: SET LOCAL search_path=o
+  s1 <- ok
+s1: \execute pa
+  s1 <- 5|public
+s1: \execute pb
+  s1 <- 5|1
+s1: \sync
+  s1 <- ok
+s1: CREATE TABLE o.mine(a int)
+  s1 <- ok
+s1: \execute pc
+  s1 <- 5
+s1: \execute pd
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: SELECT * FROM public.t ORDER BY 1
+  s1 <- 1|1 ; 15|1
+s1: SELECT * FROM o.t ORDER BY 1
+  s1 <- 5|5
+s1: ROLLBACK
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: \bind a pa
+  s1 <- ok
+s1: \bind b pb
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: CREATE TABLE o.mine(a int)
+  s1 <- ok
+s1: SET LOCAL search_path=o
+  s1 <- ok
+s1: \execute pa
+  s1 <- 5|public
+s1: \execute pb
+  s1 <- 5|1
+s1: \sync
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+s1: \bind a
+  s1 <- ok
+s1: \execute
+  s1 <- 1|public
+s1: \sync
+  s1 <- ok
+s1: DROP SCHEMA o CASCADE
+  s1 <- ok
+s1: DROP FUNCTION public.one, public.ids, public.vids, public.tag, public.tagged
+  s1 <- ok
+s1: DROP TABLE IF EXISTS mine
+  s1 <- ok
+F1
