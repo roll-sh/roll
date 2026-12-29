@@ -183,8 +183,8 @@ async fn what_is_larger_than_its_part_and_what_is_replayed() {
     assert_eq!(two.stats().unflushed_bytes, 0);
 }
 
-/// Storage takes nothing of the log either. What is appended waits until it's stored, however long; who comes after that
-/// is told that nothing was committed, and that is so.
+/// Storage takes nothing of the log either. What is appended waits until it's stored, however long. Who comes after that
+/// is refused: their locks are free then, and they are told, once what they saw is stored, that nothing was committed.
 #[tokio::test(start_paused = true)]
 async fn a_log_that_is_behind_refuses_before_it_appends_and_never_after() {
     let bucket = Bucket::new(1, Faults::default());
@@ -194,15 +194,26 @@ async fn a_log_that_is_behind_refuses_before_it_appends_and_never_after() {
     bucket.hold(Some("dblog/"));
     let appended: Vec<_> = (0..3).map(|n| { let db = db.clone(); tokio::spawn(async move { commit(&db, 100 + n, 600 * KB).await }) }).collect();
     sleep(SECOND).await;
-    let began = Instant::now();
-    let late = commit(&db, 200, KB).await;
-    assert!(matches!(late, Err(Error::Behind)), "{late:?}");
-    // Before its first lock and at its commit.
-    assert!((SECOND * 19..SECOND * 22).contains(&began.elapsed()), "{:?}", began.elapsed());
-    assert!(timeout(SECOND, begin(&db).get_locked(&index(), &key(1200), LockMode::Exclusive, OnLocked::Wait)).await.is_err(), "it waits for the log before its lock too");
-    sleep(SECOND * 60).await;
+    let late = { let db = db.clone(); tokio::spawn(async move { commit(&db, 200, KB).await }) };
+    // Ten seconds before its first lock, and ten at its commit with it.
+    let tx = begin(&db);
+    let lock = async |on| tx.get_locked(&index(), &key(1200), LockMode::Exclusive, on).await;
+    sleep(SECOND * 5).await;
+    assert!(lock(OnLocked::NoWait).await.unwrap().is_none(), "it has its lock already");
+    drop(tx);
+    let tx = begin(&db);
+    let lock = async |on| tx.get_locked(&index(), &key(1200), LockMode::Exclusive, on).await;
+    sleep(SECOND * 10).await;
+    assert!(matches!(lock(OnLocked::NoWait).await, Err(Error::NoWait)), "it has no lock at its commit");
+    sleep(SECOND * 7).await;
+    assert!(lock(OnLocked::NoWait).await.unwrap().is_none(), "it was refused, and has its lock still");
+    drop(tx);
+    assert!(!late.is_finished(), "it answers before what it saw is stored");
+    sleep(SECOND * 30).await;
     assert!(appended.iter().filter(|a| !a.is_finished()).count() >= 2, "a commit that is in the log was given up");
     bucket.hold(None);
+    let late = late.await.unwrap();
+    assert!(matches!(late, Err(Error::Behind)), "{late:?}");
     let mut there = 0;
     for a in appended {
         match a.await.unwrap() {
