@@ -7799,7 +7799,7 @@ impl Binder<'_, '_> {
     }
 }
 
-fn const_srf(e: Expr) -> SrfCall {
+pub(crate) fn const_srf(e: Expr) -> SrfCall {
     let ty = e.ty();
     let def = Arc::new(FuncDef {
         closed: false,

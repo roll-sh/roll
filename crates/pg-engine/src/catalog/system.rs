@@ -12,7 +12,7 @@ use crate::exec::{ExecCtx, Row};
 use crate::sql::func::system::index_def;
 use crate::sql::binder::place::Place;
 use crate::sql::nodetree::{def_node_list, def_node_tree};
-use crate::sql::ruleutils::{def_shown, def_tree};
+use crate::sql::ruleutils::def_tree;
 use crate::types::{DataType, Value};
 use std::sync::{Arc, OnceLock};
 
@@ -1919,7 +1919,8 @@ thread_local! {
 /// The rows of a view `sql_views` defines, as its columns' types.
 fn sql_view_rows(table: SysTable, sql: &str, ctx: &ExecCtx) -> Result<Vec<Row>> {
     let cols = table.columns();
-    let (rows, out) = crate::plpgsql::system_query(ctx, sql)?;
+    // (Its definition asks pg_get_viewdef and its kin, which warn, for every object: `def_shown`.)
+    let (rows, out) = ctx.unheard(|| crate::plpgsql::system_query(ctx, sql))?;
     let fmt = ctx.fmt();
     rows.into_iter()
         .map(|row| {
@@ -2063,6 +2064,17 @@ impl Drop for GenerateClaim<'_> {
 /// How many generated catalogs a database keeps: every cacheable catalog under a couple of
 /// keys (sessions of other roles, paths or settings).
 const SYS_ROWS_CACHED: usize = 32;
+
+/// `ruleutils::def_shown` for a catalog's row. What can't be printed is no news to whoever reads the catalog, which is of every
+/// object, others' too: pg_get_expr and its kin warn, asked for the one.
+fn def_shown(ctx: &ExecCtx, place: Place, d: &super::Def, pretty: bool) -> String {
+    crate::sql::ruleutils::def_text(ctx, place, d, pretty).unwrap_or_else(|_| ctx.unheard(|| crate::sql::ruleutils::def_shown(ctx, place, d, pretty)))
+}
+
+/// `ruleutils::view_text` for a catalog's row, as `def_shown`.
+fn view_shown(ctx: &ExecCtx, v: &super::ViewDef) -> Result<String> {
+    ctx.unheard(|| crate::sql::ruleutils::view_text(ctx, v, false, 0))
+}
 
 /// The catalogs whose rows are a function of the catalog, the roles, the search path and
 /// the settings alone (no data, activity statistics, locks, other databases or large
@@ -5462,7 +5474,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                 // The rule's action as Postgres stores it (printed when that isn't modelled).
                 let names: Vec<String> = v.columns.iter().map(|c| c.0.clone()).collect();
                 let action = crate::sql::nodetree::view_rule_tree(ctx, &arc, &v.query, &names)
-                    .unwrap_or_else(|| crate::sql::ruleutils::view_text(ctx, v, false, 0).unwrap_or_default());
+                    .unwrap_or_else(|| view_shown(ctx, v).unwrap_or_default());
                 out.push(vec![
                     o(v.rule_oid()),
                     nm("_RETURN"),
@@ -5476,7 +5488,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
             }
             // CREATE RULE rules (their condition and actions as SQL text).
             for r in cat.rules.values() {
-                let (qual, actions) = crate::sql::ruleutils::rule_parts(ctx, r);
+                let (qual, actions) = ctx.unheard(|| crate::sql::ruleutils::rule_parts(ctx, r));
                 out.push(vec![
                     o(r.oid),
                     nm(&r.name),
@@ -6328,7 +6340,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     nm(&v.name),
                     nm(role_name(v.owner)),
                     nm(crate::sql::scs::session_literals(
-                        &crate::sql::ruleutils::view_text(ctx, v, false, 0).unwrap_or_else(|e| e.message.to_string()),
+                        &view_shown(ctx, v).unwrap_or_else(|e| e.message.to_string()),
                     )),
                 ]);
             }
@@ -6343,7 +6355,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     b(v.storage.as_ref().is_some_and(|t| !t.indexes.is_empty())),
                     b(v.populated),
                     nm(crate::sql::scs::session_literals(
-                        &crate::sql::ruleutils::view_text(ctx, v, false, 0).unwrap_or_else(|e| e.message.to_string()),
+                        &view_shown(ctx, v).unwrap_or_else(|e| e.message.to_string()),
                     )),
                 ]);
             }
@@ -6803,7 +6815,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                     nm(cat.schema_name(v.schema)),
                     nm(&v.name),
                     nm(crate::sql::scs::session_literals(
-                        &crate::sql::ruleutils::view_text(ctx, v, false, 0).unwrap_or_else(|e| e.message.to_string()),
+                        &view_shown(ctx, v).unwrap_or_else(|e| e.message.to_string()),
                     )),
                     nm(v.check_option
                         .as_deref()
