@@ -730,7 +730,7 @@ impl Groups {
             return b.store.offset_groups(stream).ok()?.contains(&group_id.to_string()).then(|| GroupInfo {
                 group_id: group_id.into(),
                 state: State::Empty.name(),
-                protocol_type: b.store.group(stream, group_id).ok().flatten().map(|(p, _)| p).unwrap_or_else(|| "consumer".into()),
+                protocol_type: b.store.group(stream, group_id).ok().flatten().map(|(p, _)| p).filter(|p| !p.is_empty()).unwrap_or_else(|| "consumer".into()),
                 protocol: String::new(),
                 generation: 0,
                 leader: None,
@@ -825,24 +825,33 @@ impl Groups {
         self.get(stream, group_id).is_some_and(|g| !code_sql::lock(&g).members.is_empty())
     }
 
-    /// Expire offsets of empty groups. After a restart, a takeover or a deploy of its own a group's
-    /// members come back within the longest session there can be: only then is it empty.
+    /// Expire offsets of empty groups, counted from when they became empty. After a restart, a takeover
+    /// or a deploy of its own a group's members come back within the longest session there can be: only
+    /// then is it empty. If they don't, nobody saw it become empty, but when it was in use is recorded
+    /// every now and then.
     pub fn expire_offsets(&self, b: &Broker) {
-        let cutoff = now() - b.config.groups.offsets_retention_ms / 1000;
+        let recorded = now() - b.config.groups.in_use_every().as_secs() as i64;
+        let cutoff = recorded - b.config.groups.offsets_retention_ms / 1000;
         let back = Duration::from_millis(b.config.groups.max_session_timeout_ms.max(0) as u64);
         for s in b.served_streams() {
             let tenure = b.store.tenure(&s.id);
             let Ok(groups) = b.store.offset_groups(&s.id) else { continue };
+            let (active, groups): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| self.is_active(&s.id, g));
+            if !active.is_empty()
+                && let Err(e) = b.store.groups_in_use(&s.id, tenure, &active, recorded, now())
+            {
+                debug!(stream = %s.id, error = %e, "recording which groups are in use");
+            }
             let idle: Vec<String> = {
                 let mut all = code_sql::lock(&self.idle);
                 let was = all.remove(&s.id).filter(|(t, _)| *t == tenure).map(|(_, idle)| idle).unwrap_or_default();
                 let since = |g: String| (was.get(&g).copied().unwrap_or_else(Instant::now), g);
-                let idle: HashMap<_, _> = groups.into_iter().filter(|g| !self.is_active(&s.id, g)).map(since).map(|(t, g)| (g, t)).collect();
+                let idle: HashMap<_, _> = groups.into_iter().map(since).map(|(t, g)| (g, t)).collect();
                 let empty = idle.iter().filter(|(_, t)| t.elapsed() >= back).map(|(g, _)| g.clone()).collect();
                 all.insert(s.id.clone(), (tenure, idle));
                 empty
             };
-            if let Ok(n) = b.store.expire_offsets(&s.id, &idle, cutoff)
+            if let Ok(n) = b.store.expire_offsets(&s.id, tenure, &idle, cutoff)
                 && n > 0
             {
                 debug!(stream = %s.id, offsets = n, "expired committed offsets");

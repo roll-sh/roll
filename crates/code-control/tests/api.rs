@@ -906,6 +906,91 @@ async fn people() -> (common::App, std::collections::HashMap<&'static str, Strin
     (a, tokens)
 }
 
+/// roll accounts as [`code_control::authors::Addresses`]: (address, owner id).
+struct Known(Vec<(&'static str, String)>);
+
+impl code_control::authors::Addresses for Known {
+    fn owners(&self, emails: &[String]) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        Ok(self.0.iter().filter(|(e, _)| emails.iter().any(|x| x == e)).map(|(e, o)| (e.to_string(), o.clone())).collect())
+    }
+    fn of(&self, owner_id: &str) -> anyhow::Result<Vec<String>> {
+        Ok(self.0.iter().filter(|(_, o)| o == owner_id).map(|(e, _)| e.to_string()).collect())
+    }
+}
+
+/// roll's admin (this owner id) in roll's own org (this one), as rolld answers for them: no member of
+/// it, and its owner only where roll's admin counts.
+struct RollsOwn(String, String);
+
+impl code_control::OrgReach for RollsOwn {
+    fn orgs(&self, _: &str) -> Result<code_control::Orgs, String> {
+        Ok(code_control::Orgs::default())
+    }
+    fn bot_orgs_of_owner(&self, owner: &str) -> Result<code_control::Orgs, String> {
+        let own = code_control::OrgAccess { repos: Some(code_control::RepoPermission::Admin), manages: true };
+        Ok(code_control::Orgs(std::sync::Arc::new((owner == self.0).then(|| (self.1.clone(), own)).into_iter().collect())))
+    }
+}
+
+/// A commit's author is the roll person whose address it is, everywhere a commit is read, and the
+/// log finds them by it; a stranger to the repo is never named, whatever address a commit says.
+#[tokio::test]
+async fn a_commits_author_is_the_person_whose_address_it_is() {
+    let (a, t) = people().await;
+    let ada = Some(t["ada"].as_str());
+    let id = |name: &str| a.code.db.owner(name).unwrap().unwrap().id;
+    a.code.set_addresses(std::sync::Arc::new(Known(vec![("ada@home.dev", id("ada")), ("bob@home.dev", id("bob"))])));
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "ada", "name": "app", "visibility": "public" })), ada).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let p = "/v1/code/repos/ada/app";
+    let mut landed = Vec::new();
+    for (name, email) in [("Ada Lovelace", "ada@home.dev"), ("Bob B", "bob@home.dev"), ("bob", "bob@users.roll.sh"), ("Eve", "eve@else.dev"), ("acme", "acme@users.roll.sh")] {
+        let file = email.replace('@', "-");
+        let (s, v) = a.req("POST", &format!("{p}/land"), Some(json!({ "message": email, "author": { "name": name, "email": email }, "files": { file: { "content": "x\n" } } })), ada).await;
+        assert_eq!((s, v["status"].as_str()), (StatusCode::OK, Some("landed")), "{v}");
+        landed.push(v["changeset"].as_str().unwrap().to_string());
+    }
+    let handles = |v: &serde_json::Value| v.as_array().unwrap().iter().rev().map(|i| i["author"]["handle"].as_str().unwrap_or("-").to_string()).collect::<Vec<_>>();
+    let log = |q: &'static str| {
+        let a = &a;
+        async move { a.req("GET", &format!("{p}/log{q}"), None, None).await.1["items"].clone() }
+    };
+
+    // bob has nothing to do with the repo yet: a commit saying his address tells nobody it's him.
+    assert_eq!(handles(&log("").await), ["ada", "-", "-", "-", "-"]);
+    assert_eq!(log("?author=ada").await.as_array().unwrap().len(), 1);
+
+    let signed_in = |who: &'static str, method: &'static str, path: String| {
+        let mut req = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from("{}")).unwrap();
+        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who.into(), admin: false, code_owner: Some(id(who)), fresh_until: 0, session: format!("ses_{who}") });
+        a.send(req)
+    };
+    assert!(signed_in("ada", "PUT", format!("{p}/collaborators/bob")).await.status().is_success());
+    assert_eq!(handles(&log("").await)[1], "-", "invited, but not in it");
+    assert!(signed_in("bob", "POST", format!("{p}/collaborators/bob/accept")).await.status().is_success());
+    let all = log("").await;
+    assert_eq!(handles(&all), ["ada", "bob", "bob", "-", "-"], "and an organisation is no author");
+    assert_eq!(all[4]["author"]["name"], "Ada Lovelace", "what git wrote stays");
+
+    let cs = a.req("GET", &format!("{p}/changesets/{}", landed[1]), None, None).await.1;
+    assert_eq!(cs["author"]["handle"], "bob", "{cs}");
+    let cmp = a.req("GET", &format!("{p}/compare/{}...main", landed[0]), None, None).await.1;
+    assert_eq!(handles(&cmp["changesets"]), ["bob", "bob", "-", "-"]);
+    let blame = a.req("GET", &format!("{p}/blame/main/ada-home.dev"), None, None).await.1;
+    assert_eq!(blame["ranges"][0]["author"]["handle"], "ada", "{blame}");
+
+    // roll's own org has no members: its admin works there all the same, and bob doesn't.
+    a.code.set_org_reach(std::sync::Arc::new(RollsOwn(id("ada"), id("acme"))));
+    let admin = Some(PROFILE_ADMIN);
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "site", "visibility": "public" })), admin).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    for email in ["ada@home.dev", "bob@home.dev"] {
+        let (s, v) = a.req("POST", "/v1/code/repos/acme/site/land", Some(json!({ "message": email, "author": { "name": "Someone", "email": email }, "files": { email: { "content": "x\n" } } })), admin).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    assert_eq!(handles(&a.req("GET", "/v1/code/repos/acme/site/log", None, None).await.1["items"]), ["ada", "-"]);
+}
+
 /// A person follows people and orgs, once each; the counts and lists are public, newest first;
 /// only a person follows (not the admin, an org's token or an agent's), and nobody themselves.
 #[tokio::test]

@@ -102,6 +102,8 @@ pub struct LogQuery {
     pub cursor: Option<ChangesetId>,
     /// Only changesets whose author's name or email holds this, in any case.
     pub author: Option<String>,
+    /// With `author`: also those whose author's email is one of these (a person's addresses).
+    pub author_emails: Vec<String>,
     /// Only changesets whose message holds this, in any case.
     pub text: Option<String>,
     /// Only changesets authored at or after / before this time (unix seconds).
@@ -447,7 +449,10 @@ impl Store {
             }
             let Some(info) = self.info(repo, &id)? else { continue };
             let t = info.author.time();
-            let matches = author.as_ref().is_none_or(|a| info.author.name().to_lowercase().contains(a) || info.author.email().to_lowercase().contains(a))
+            let matches = author.as_ref().is_none_or(|a| {
+                let email = info.author.email();
+                info.author.name().to_lowercase().contains(a) || email.to_lowercase().contains(a) || q.author_emails.iter().any(|e| e.eq_ignore_ascii_case(&email))
+            })
                 && text.as_ref().is_none_or(|w| info.message.to_lowercase().contains(w))
                 && q.since.is_none_or(|s| t >= s)
                 && q.until.is_none_or(|u| t < u);

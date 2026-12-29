@@ -1249,6 +1249,66 @@ async fn a_revert_restores_the_parent_and_keeps_later_work() {
     assert!(a.code.revert(&r, &first, None, "", false).await.is_err());
 }
 
+/// A push sent again: what the first did is done once, and what it hadn't come to is done now. A pushed branch opens its
+/// change, a commit that landed rebased lands no second time, and the change it's opened as can be reverted, and opened and landed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_sent_again_finishes_what_the_first_began() {
+    use code_git::{GitBackend, ObjectId, ReceiveRequest, RefUpdate};
+    let a = app(None);
+    a.repo("acme", "api").await;
+    let init = a.ok("POST", &format!("{P}/land"), Some(json!({ "message": "init", "files": { "a.txt": { "content": "a\n" } } }))).await;
+    a.ok("POST", &format!("{P}/land"), Some(json!({ "message": "other", "files": { "b.txt": { "content": "b\n" } } }))).await;
+    let r = a.code.find_repo("acme", "api").unwrap();
+    let root = a.code.store.resolve(&r.id, init["changeset"].as_str().unwrap()).unwrap().unwrap();
+    let edit = |to: &str| (code_store::RepoPath::new("a.txt").unwrap(), code_store::Edit::Write { content: to.to_string().into(), mode: code_store::Mode::Regular });
+    let made = async |message: &str, to: &str| {
+        let author = code_store::Signature::new("Ana", "ana@roll.sh", 1_760_000_000, 0);
+        let new = code_store::NewChangeset { base: Some(root), other_parents: vec![], author, committer: None, message: message.to_string(), edits: vec![edit(to)] };
+        a.code.store.create_changeset(&r.id, new).await.unwrap()
+    };
+    let git = code_control::git::GitAdapter::new(a.code.clone());
+    let oid = |cs: &code_store::ChangesetId| ObjectId(a.code.store.derive_git(&r.id, cs).unwrap().0.0);
+    let push = async |name: &str, old: Option<ObjectId>, new: ObjectId| {
+        let updates = vec![RefUpdate { name: name.into(), old: old.unwrap_or(ObjectId([0; 20])), new }];
+        let out = git.receive("acme/api", ReceiveRequest { updates, objects: vec![], atomic: false, options: vec![], pusher: None, credentials: None }).await.unwrap();
+        assert!(out.refs[0].result.is_ok(), "{:?}", out.refs[0].result);
+        out.messages.join("\n")
+    };
+    let changes = async || a.ok("GET", &format!("{P}/changes"), None).await.as_array().unwrap().clone();
+
+    // The branch is there, its change isn't yet.
+    let feature = made("feature", "feature\n").await;
+    a.code.store.update_ref(&r.id, "refs/heads/feature", code_store::Expect::Absent, Some(feature)).await.unwrap();
+    for _ in 0..2 {
+        push("refs/heads/feature", None, oid(&feature)).await;
+        assert_eq!(changes().await.len(), 1);
+    }
+
+    // By a client that knows of the branch's first landing only.
+    let fix = made("fix", "fixed\n").await;
+    let first = push("refs/heads/main", Some(oid(&root)), oid(&fix)).await;
+    let again = push("refs/heads/main", Some(oid(&root)), oid(&fix)).await;
+    assert!(first.contains("landed 1 commit as") && again.starts_with(&first) && again.contains("landed before"), "{first}\n{again}");
+    let log = async || a.ok("GET", &format!("{P}/log"), None).await["items"].as_array().unwrap().iter().filter(|i| i["message"] == "fix").count();
+    assert_eq!(log().await, 1);
+
+    // Opened as a change too, it has landed already, and its button takes it back.
+    let landed = async || {
+        let c = a.ok("POST", &format!("{P}/changes"), Some(json!({ "title": "fix", "changeset": code_control::cs_id(&fix) }))).await;
+        let v = a.ok("POST", &format!("/v1/code/changes/{}/land", c["id"].as_str().unwrap()), Some(json!({}))).await;
+        assert_eq!(v["status"], "landed", "{v}");
+        c["id"].as_str().unwrap().to_string()
+    };
+    let id = landed().await;
+    assert_eq!(log().await, 1);
+    let revert = a.ok("POST", &format!("/v1/code/changes/{id}/revert"), None).await;
+    a.ok("POST", &format!("/v1/code/changes/{}/land", revert["id"].as_str().unwrap()), Some(json!({}))).await;
+    assert_eq!(file(&a, "a.txt").await.as_deref(), Some("a\n"));
+    // Opened again from the same commit, it's meant.
+    landed().await;
+    assert_eq!(file(&a, "a.txt").await.as_deref(), Some("fixed\n"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revert_on_a_queue_repo_jumps_the_line() {
     let a = queue_app("[queue]\nbatch_size = 1\n", Arc::new(QueueRunner::default())).await;

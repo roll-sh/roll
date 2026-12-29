@@ -8,7 +8,7 @@ use roll_cluster::{Cluster, Ownership, Route, placement};
 use common::*;
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 fn rt() -> tokio::runtime::Runtime {
@@ -402,6 +402,41 @@ fn a_connection_to_a_node_that_is_gone_ends() {
         to_c.read_exact(&mut one).await.unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(300), to_c.read(&mut one)).await.is_err(), "c is there");
         drop(c);
+    });
+}
+
+/// A node that is no member and leaves one question unanswered isn't gone: its machine may be busy for a moment. One that answers
+/// none any more is.
+#[test]
+fn one_question_without_an_answer_doesnt_make_a_node_gone() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = Env::new(Kind::Memory, "one_question").unwrap();
+    let a = env.join("a");
+    rt().block_on(async {
+        let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", door.local_addr().unwrap());
+        let (asked, silent) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        tokio::spawn({
+            let (asked, silent) = (asked.clone(), silent.clone());
+            async move {
+                let mut held = vec![];
+                while let Ok((mut s, _)) = door.accept().await {
+                    if asked.fetch_add(1, Ordering::SeqCst) == 0 || silent.load(Ordering::SeqCst) {
+                        held.push(s);
+                        continue;
+                    }
+                    let _ = s.read(&mut [0; 4096]).await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+                }
+            }
+        });
+        let (io, _other_end) = tokio::io::duplex(64);
+        let mut io = a.attach(&url, io);
+        let mut one = [0];
+        assert!(tokio::time::timeout(Duration::from_secs(4), io.read(&mut one)).await.is_err(), "it answered again");
+        assert!(asked.load(Ordering::SeqCst) > 2, "it was asked");
+        silent.store(true, Ordering::SeqCst);
+        assert!(tokio::time::timeout(Duration::from_secs(20), io.read(&mut one)).await.expect("it ends").is_err());
     });
 }
 
