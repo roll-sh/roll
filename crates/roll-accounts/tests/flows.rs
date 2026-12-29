@@ -695,6 +695,18 @@ async fn github_and_google_sign_in() {
     let me = env.call(&mut b, Method::GET, "/v1/accounts/me", None).await;
     assert_eq!(me.json["identities"][0]["login"].as_str(), Some("Ada-New"), "{}", me.json);
 
+    // An address in a commit is theirs by their account's and by GitHub's private one (its id, 42,
+    // whatever login it says); a login alone could be anyone's by now.
+    let asked = ["Ada@Example.com", "42+ada-l@users.noreply.github.com", "43+ada-l@users.noreply.github.com", "ada-l@users.noreply.github.com", "eve@example.com", ""].map(String::from);
+    let mut found: Vec<_> = env.accounts.code_owners_by_email(&asked).unwrap().into_iter().collect();
+    found.sort();
+    let theirs = |e: &str| (e.to_string(), "own_ada-l".to_string());
+    assert_eq!(found, [theirs("42+ada-l@users.noreply.github.com"), theirs("Ada@Example.com")]);
+    let mut emails = env.accounts.emails_of_code_owner("own_ada-l").unwrap();
+    emails.sort();
+    emails.dedup();
+    assert_eq!(emails, ["42+Ada-New@users.noreply.github.com", "ada@example.com"]);
+
     // No invite, no account: refused.
     let a = env.oauth(&mut Browser::default(), "google", json!({})).await;
     assert_eq!(location(&a), "https://roll.test/signin?error=not_invited");

@@ -27,6 +27,10 @@ it("a pull request that landed as several commits is one landing, and a push sta
   ]);
 });
 
+it("a push by a roll person is theirs, whatever name git wrote", () => {
+  expect(landingsOf([cs(3, "typo", "Maya M", 80, { author: { name: "Maya M", email: "", time: 80, handle: "maya" } })], []).map((l) => l.who)).toEqual(["maya"]);
+});
+
 it("a push written days ago still stands after what was there, and its time isn't told", () => {
   const all = landingsOf([cs(5, "Squashed (#9)", "maya", 100), cs(4, "typo", "jonas", 20), cs(3, "Squashed (#7)", "lee", 10)], [pull(9, "cs_5", 500), pull(7, "cs_3", 300)]);
   expect(all.map((l) => [l.at, l.exact])).toEqual([

@@ -288,7 +288,7 @@ async fn children(m: &Member, index: usize, prefix: Vec<u8>, cx: &mut Cx<'_>) ->
         };
         let mut row = vec![Value::Null; m.rows.types.len()];
         m.rows.decode(&stored, &all, &mut row)?;
-        charge.row(&row)?;
+        charge.keep(&mut row)?;
         out.push((row, key));
     }
     Ok((out, charge))

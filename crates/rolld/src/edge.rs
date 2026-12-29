@@ -505,18 +505,20 @@ static STOPPING: std::sync::OnceLock<(Drain, Duration)> = std::sync::OnceLock::n
 /// Run `products` (the products' drains) as the stop with the edge orders it (`roll_edge::drain`):
 /// `/healthz` fails at once, the public listeners keep accepting while the NLB takes this node
 /// out, then stop accepting; `products` runs (each product closing its own connections as it hands
-/// its tenants off); then the edge closes the connections left. Without the edge, `products` just
+/// its tenants off), and requests under way are answered meanwhile, until `timeout` after the signal (at a
+/// handover [`crate::SWITCH_WAIT`] at most, else as long as the products always get); then the edge closes the connections left. Without the edge, `products` just
 /// runs. Whether the edge was on.
 ///
 /// `handover`: the process taking over from this one (`rolld supervise`) shares the listeners and
 /// already accepts on them, and the load balancer keeps sending to the instance: stop accepting at
 /// once, with no delay.
-pub async fn stopping(products: impl std::future::Future<Output = ()>, handover: bool) -> bool {
+pub async fn stopping(products: impl std::future::Future<Output = ()>, handover: bool, timeout: Duration) -> bool {
     let Some((drain, delay)) = STOPPING.get() else {
         products.await;
         return false;
     };
     let delay = if handover { Duration::ZERO } else { *delay };
+    let most = if handover { timeout.min(crate::SWITCH_WAIT) } else { timeout.max(delay + Duration::from_secs(30)) };
     match handover {
         true => {
             drain.set_relieved();
@@ -525,7 +527,7 @@ pub async fn stopping(products: impl std::future::Future<Output = ()>, handover:
         false => info!(delay_s = delay.as_secs(), "edge: draining; health checks fail, listeners keep accepting until the NLB lets go"),
     }
     drain
-        .stop(delay, async {
+        .stop(delay, most, async {
             info!("edge: listeners stop accepting; products hand their tenants off");
             products.await
         })

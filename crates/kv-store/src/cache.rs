@@ -7,6 +7,7 @@
 //!   memory: whether one is there is asked of the file system. Objects never change, so the
 //!   files stay good over a restart. Over the budget the files unused longest go.
 
+use crate::codec::{Large, Unpack};
 use crate::table::{Block, Filter, Index, Place};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -16,7 +17,7 @@ use pg_storage::Objects;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, SystemTime};
 use tokio::sync::OnceCell;
 use xxhash_rust::xxh3::xxh3_128;
@@ -118,14 +119,19 @@ pub struct Cache {
     disk_reads: AtomicU64,
     /// Bytes of files of transactions under way.
     pub spilled: AtomicU64,
+    /// Where they are.
+    spill_dir: Option<PathBuf>,
 }
 
+/// What the objects are called that are files of a transaction under way. (A key in object storage begins with `dblog/`.)
+const LOCAL: &str = "local:";
+
 impl Cache {
-    pub fn new(objects: Objects, bytes: usize, disk: Option<(PathBuf, u64)>) -> Result<Arc<Self>> {
+    pub fn new(objects: Objects, bytes: usize, disk: Option<(PathBuf, u64)>, spill_dir: Option<PathBuf>) -> Result<Arc<Self>> {
         let disk = match disk {
             Some((dir, budget)) => {
                 std::fs::create_dir_all(&dir).with_context(|| format!("the disk cache at {}", dir.display()))?;
-                let d = Arc::new(Disk { dir, budget, used: AtomicU64::new(0), tidying: AtomicBool::new(false) });
+                let d = Arc::new(Disk { dir, budget, used: AtomicU64::new(0), tidying: AtomicBool::new(false), behind: AtomicUsize::new(0) });
                 // What the last process left counts.
                 d.tidy();
                 Some(d)
@@ -142,6 +148,7 @@ impl Cache {
             get_bytes: AtomicU64::new(0),
             disk_reads: AtomicU64::new(0),
             spilled: AtomicU64::new(0),
+            spill_dir,
         }))
     }
 
@@ -268,6 +275,14 @@ impl Cache {
             }
         }
         let got = futures::future::try_join_all(runs.iter().map(|r| self.fetch(key, r.start * CHUNK..(r.end * CHUNK).min(size)))).await?;
+        for (r, bytes) in runs.iter().zip(&got) {
+            let (name, first, all) = (Disk::name(key), r.start, bytes.clone());
+            disk.write_behind(bytes.len(), move |d| {
+                for (n, chunk) in all.chunks(CHUNK as usize).enumerate() {
+                    d.write(&name, first + n as u64, chunk);
+                }
+            });
+        }
         let mut out = Vec::with_capacity(if found.len() > 1 { (range.end - range.start) as usize } else { 0 });
         for (c, b) in found.iter() {
             let want = part(*c, &range);
@@ -276,11 +291,7 @@ impl Cache {
                 None => {
                     let i = runs.iter().position(|r| r.contains(c)).expect("every chunk was read or fetched");
                     let at = (c - runs[i].start) * CHUNK;
-                    let chunk = got[i].slice(at as usize..((at + CHUNK) as usize).min(got[i].len()));
-                    let piece = chunk.slice(want.start as usize..want.end as usize);
-                    let (d, name, c) = (disk.clone(), Disk::name(key), *c);
-                    tokio::task::spawn_blocking(move || d.write(&name, c, &chunk));
-                    piece
+                    got[i].slice((at + want.start) as usize..(at + want.end) as usize)
                 }
             };
             if found.len() == 1 {
@@ -291,8 +302,25 @@ impl Cache {
         Ok(out.into())
     }
 
+    pub fn local_name(n: u64) -> String {
+        format!("{LOCAL}{n}")
+    }
+
+    pub fn is_local(object: &str) -> bool {
+        object.starts_with(LOCAL)
+    }
+
+    /// The `n`th file of a transaction.
+    pub fn spill_file(&self, n: u64) -> Option<PathBuf> {
+        Some(self.spill_dir.as_ref()?.join(format!("{n}.kvspill")))
+    }
+
     /// A large value: kept on disk whole, unless it is very large.
     pub async fn read_large(&self, object: &str, range: Range<u64>) -> Result<Bytes> {
+        if let Some(n) = object.strip_prefix(LOCAL) {
+            let path = self.spill_file(n.parse()?).context("a transaction's file, and there is no directory for them")?;
+            return tokio::task::spawn_blocking(move || read_file(&path, range).context("a transaction's large value")).await?;
+        }
         let n = range.end - range.start;
         let Some(disk) = self.disk.as_ref().filter(|_| n <= 64 * CHUNK) else { return self.fetch(object, range).await };
         let name = Disk::name(&format!("{object}@{}", range.start));
@@ -305,9 +333,36 @@ impl Cache {
             return Ok(b);
         }
         let b = self.fetch(object, range).await?;
-        let (d, copy) = (disk.clone(), b.clone());
-        tokio::task::spawn_blocking(move || d.write(&name, 0, &copy));
+        let copy = b.clone();
+        disk.write_behind(b.len(), move |d| d.write(&name, 0, &copy));
         Ok(b)
+    }
+
+    /// A large value unpacked piece by piece: what is stored of it is never here as a whole.
+    pub async fn unpack_large(&self, object: &str, range: Range<u64>, raw: usize) -> Result<Bytes> {
+        let mut to = Unpack::new((range.end - range.start) as usize, raw)?;
+        if let Some(n) = object.strip_prefix(LOCAL) {
+            let path = self.spill_file(n.parse()?).context("a transaction's file, and there is no directory for them")?;
+            let read = move || {
+                use std::os::unix::fs::FileExt;
+                let (f, mut b, mut at) = (std::fs::File::open(path)?, vec![0; CHUNK as usize], range.start);
+                while at < range.end {
+                    let n = CHUNK.min(range.end - at) as usize;
+                    f.read_exact_at(&mut b[..n], at)?;
+                    to.add(&b[..n])?;
+                    at += n as u64;
+                }
+                to.finish()
+            };
+            return tokio::task::spawn_blocking(move || read().context("a transaction's large value")).await?;
+        }
+        let mut at = range.start;
+        while at < range.end {
+            let to_here = range.end.min(at + u64::from(Large::WHOLE));
+            to.add(&self.fetch(object, at..to_here).await?)?;
+            at = to_here;
+        }
+        to.finish()
     }
 
     async fn fetch(&self, key: &str, range: Range<u64>) -> Result<Bytes> {
@@ -353,7 +408,12 @@ struct Disk {
     budget: u64,
     used: AtomicU64,
     tidying: AtomicBool,
+    /// Bytes in memory for no other reason than that they aren't written yet.
+    behind: AtomicUsize,
 }
+
+/// So many of those there may be, for all databases together. (Nothing else counts them.)
+const BEHIND: usize = 16 << 20;
 
 impl Disk {
     fn name(key: &str) -> String {
@@ -374,6 +434,25 @@ impl Disk {
             let _ = f.set_modified(SystemTime::now());
         }
         Some(b)
+    }
+
+    /// `write` what somebody read, `bytes` of it, behind their back. A disk that is slower than object storage doesn't get
+    /// all: what finds too much before it isn't cached.
+    fn write_behind(self: &Arc<Self>, bytes: usize, write: impl FnOnce(&Arc<Disk>) + Send + 'static) {
+        struct Behind(Arc<Disk>, usize);
+        impl Drop for Behind {
+            fn drop(&mut self) {
+                self.0.behind.fetch_sub(self.1, Relaxed);
+            }
+        }
+        // (However small they are, they don't take all of the process's threads for this.)
+        let bytes = bytes.max(CHUNK as usize);
+        let before = self.behind.fetch_add(bytes, Relaxed);
+        let its = Behind(self.clone(), bytes);
+        // (One larger than that goes alone.)
+        if before == 0 || before + bytes <= BEHIND {
+            tokio::task::spawn_blocking(move || write(&its.0));
+        }
     }
 
     fn write(self: &Arc<Self>, name: &str, chunk: u64, bytes: &[u8]) {

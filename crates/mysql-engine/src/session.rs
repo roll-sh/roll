@@ -357,7 +357,7 @@ impl Session {
     }
 
     /// `kept` had no room: a place is kept for it, unless it is part of a program's statement.
-    async fn waits_for_room(&self, kept: &mut Kept, tries: u32) -> Result<bool> {
+    pub(crate) async fn waits_for_room(&self, kept: &mut Kept, tries: u32) -> Result<bool> {
         let wanted = kept.give_up();
         if wanted == 0 || self.programs.nested.is_some() {
             return Ok(false);
@@ -937,6 +937,7 @@ impl Session {
             lock_wait: Duration::from_secs(self.vars.number("innodb_lock_wait_timeout")),
             tally: self.tally.clone(),
             grow: Some(self.grow()),
+            reads: Some(crate::exec::work::Budget::reads(&self.engine, &self.killer)),
         };
         let tx = self.engine.db.begin(options).map_err(from_store)?;
         self.transaction.in_use = Some(tx.in_use().map_err(from_store)?);

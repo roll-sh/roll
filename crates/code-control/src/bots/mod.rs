@@ -735,7 +735,8 @@ impl Code {
     }
 
     /// [`Code::person_caller`] as a bot's rights cap it (§4.1): roll's admin also owns roll's own
-    /// orgs ([`Code::bot_orgs_of_owner`]). Only a bot's repo access reads it.
+    /// orgs ([`Code::bot_orgs_of_owner`]). Only a bot's repo access reads it, and whose
+    /// commits are named (`authors.rs`), which lets nobody do anything.
     pub(crate) fn bot_person(&self, owner_id: &str) -> Result<Option<Caller>> {
         self.person_with(owner_id, Self::bot_orgs_of_owner)
     }
