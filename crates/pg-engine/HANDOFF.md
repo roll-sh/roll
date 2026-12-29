@@ -50617,7 +50617,7 @@ Still the type further on, until cand/a375-17 mends the lookup itself after the 
 
 **A table has one primary key, of either kind** (agent 375, cand/a375-27c, 2026-12-29; found by rv-a375-27 and a371). One WITHOUT OVERLAPS is kept as an exclusion constraint, and whoever asked for `ConstraintKind::PrimaryKey` alone didn't see it: a partition got a second one, by ADD PRIMARY KEY on its parent and by ATTACH, either kind over the other, and so did a table by LIKE ...
 INCLUDING INDEXES and by ADD PRIMARY KEY USING INDEX. Such a database doesn't restore from its own dump. **Ask `partition::is_primary`.** Detection: `SELECT conrelid::regclass FROM pg_constraint WHERE contype = 'p' GROUP BY 1 HAVING count(*) > 1`; drop the one that isn't meant. ALTER INDEX ... ATTACH PARTITION took a plain EXCLUDE's index for one WITHOUT OVERLAPS, which refuses
-empty ranges too. Golden `a375_partitioned_exclude`.
+empty ranges too. Golden `a375_partitioned_exclude`. Unlike 18.6: a row that breaks a partition's own EXCLUDE and its parent's plain PRIMARY KEY or UNIQUE at once is refused by the latter's name (23505), 18.6 names the EXCLUDE (23P01).
 
 **A foreign key's triggers as a partition is detached and attached** (agent 375, cand/a375-7b, 2026-12-28; rows deleted that were referred to, rows without a parent let in, valid rows refused; rv-a375-6 found the shared oids, rv-a375-7 what the first version did). A foreign key's internal
 triggers aren't stored: their oids are made up from the constraint's (`ri_triggers`: its action triggers at +1 and +2, its check triggers at +3 and +4 or after `ri_check`; a partition's copy has check triggers alone, at +1 and +2). So **an oid of theirs says nothing once DDL has changed what the key acts for**:
