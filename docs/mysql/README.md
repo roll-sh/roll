@@ -667,6 +667,9 @@ in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always
 - A row that shows the same digits as the row just before it gets that row's answer there (NOT IN, OR, the select list, groups in the subquery).
 - A window function in the subquery of an UPDATE or DELETE with an ORDER BY or a LIMIT is refused there (1235). Here it is done.
 - `optimizer_switch` and hints such as `NO_MERGE` in a DELETE with a join change it there, and nothing here.
+- With 1 and 3 sent as whole numbers and '5.5' as a text, `UPDATE t SET z = IF(? = ?, ? / ?, ?) IN (SELECT a / b FROM r WHERE id < ?)` and the same with
+  NOT IN both set 1 in MySQL, and `IF(t.id > ?, …)` finds 0.3333 there or not by whether the subquery has a `?` too. The value it shows and stores
+  is 0.3333, and here it's compared as that (the same with CASE).
 - MySQL contradicts itself, and that isn't copied: `1 / 3 = ALL (SELECT a / b FROM r GROUP BY a / b HAVING COUNT(*) > 0)` and the same with `<> ANY` are
   both false there, and so over `SELECT DISTINCT MAX(a / b) OVER ()`. Of `DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT a / b FROM r)` and the
   same with NOT IN neither deletes a row where 1/3 is in r and `a` and `b` are whole numbers; so it is here too.

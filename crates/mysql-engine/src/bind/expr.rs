@@ -793,10 +793,12 @@ impl Binder<'_> {
             Compare::Eq | Compare::Ne => is_found && itself && !is_union && !row_by_row,
             _ => by_extreme,
         };
+        let exact = Type::decimal(65, 30);
         let mut types = columns.iter().map(|c| &c.ty);
         let mut left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
             (Some(e), _) => Ok(e),
-            (None, Some(ty)) if by_column && !self.is_prepared_anew(w) => self.expr_as(w, ty),
+            // (Prepared anew it is a DECIMAL beside any number.)
+            (None, Some(ty)) if by_column => self.expr_as(w, if ty.is_numeric() && self.is_prepared_anew(w) { &exact } else { ty }),
             (None, Some(ty)) => self.expr_as_sent(w, ty),
             (None, None) => self.expr(w),
         }).collect::<Bound<Vec<_>>>()?;

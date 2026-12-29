@@ -7252,13 +7252,156 @@
   ok 0 Statement prepared
 >>> e0cf6857 s1 EXECUTE p USING @t1, @t3
   ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> fbd8fd22 s1 SET @tc = '5.5', @d0 = '0.1', @i0 = 0
+  ok 0
+>>> e1cd9643 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE IF(? = ?, ? / ?, ?) IN (SELECT e FROM r)'
+  ok 0 Statement prepared
+>>> 0df5348c s1 EXECUTE p USING @i1, @i1, @i1, @i3, @tc
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 46f86a1e s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE IF(? = ?, ? / ?, ?) IN (SELECT d FROM r)'
+  ok 0 Statement prepared
+>>> 0ef5361f s1 EXECUTE p USING @i1, @i1, @i1, @i3, @tc
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 993725b8 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE IF(? = ?, ? / ?, ?) IN (SELECT n / k FROM r)'
+  ok 0 Statement prepared
+>>> 0ff537b2 s1 EXECUTE p USING @i1, @i1, @i1, @i3, @tc
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 0f1eb24e s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE IF(? = ?, ? / ?, ?) NOT IN (SELECT e FROM r)'
+  ok 0 Statement prepared
+>>> 10f53945 s1 EXECUTE p USING @i1, @i1, @i1, @i3, @tc
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> cfdc0ee5 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE IF(? = ?, ? / ?, ?) IN (SELECT e FROM r) ORDER BY id'
+  ok 0 Statement prepared
+>>> 09f52e40 s1 EXECUTE p USING @i1, @i1, @i1, @i3, @tc
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 92435d5f s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE IF(? = ?, ? / ?, ?) NOT IN (SELECT ROUND(e, 4) FROM r)'
+  ok 0 Statement prepared
+>>> 0af52fd3 s1 EXECUTE p USING @i1, @i1, @i1, @i3, @tc
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> de30007a s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE IF(? = ?, ? / ?, ?) IN (SELECT ROUND(e, 4) FROM r) OR z
+  ok 0 Statement prepared
+>>> 0bf53166 s1 EXECUTE p USING @i1, @i1, @i1, @i3, @tc
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 16ca45de s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT e FROM
+  ok 0 Statement prepared
+>>> 0cf532f9 s1 EXECUTE p USING @i1, @i1, @i1, @i3, @tc
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> c5268603 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT d FROM
+  ok 0 Statement prepared
+>>> 15f54124 s1 EXECUTE p USING @i1, @i1, @i1, @i3, @tc
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e1810495 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT n / k 
+  ok 0 Statement prepared
+>>> 16f542b7 s1 EXECUTE p USING @i1, @i1, @i1, @i3, @tc
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 1bbbc7ff s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT e 
+  ok 0 Statement prepared
+>>> bb044bfd s1 EXECUTE p USING @i1, @i1, @i1, @i3, @tc
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 1271bee8 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT e FROM
+  ok 0 Statement prepared
+>>> ba044a6a s1 EXECUTE p USING @i1, @i1, @i1, @i3, @tc
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 95c0410a s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT RO
+  ok 0 Statement prepared
+>>> b90448d7 s1 EXECUTE p USING @i1, @i1, @i1, @i3, @tc
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2d67d197 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT ROUND(
+  ok 0 Statement prepared
+>>> b8044744 s1 EXECUTE p USING @i1, @i1, @i1, @i3, @tc
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> a8a9156c s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE COALESCE(? / ?, ?) IN (SELECT e FROM r)'
+  ok 0 Statement prepared
+>>> b4759fec s1 EXECUTE p USING @i1, @i3, @tc
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 7a0d9e99 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE COALESCE(? / ?, ?) IN (SELECT d FROM r)'
+  ok 0 Statement prepared
+>>> b575a17f s1 EXECUTE p USING @i1, @i3, @tc
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> ecd3cd4f s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE COALESCE(? / ?, ?) IN (SELECT n / k FROM r)'
+  ok 0 Statement prepared
+>>> b675a312 s1 EXECUTE p USING @i1, @i3, @tc
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> f8764be5 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE COALESCE(? / ?, ?) NOT IN (SELECT e FROM r)'
+  ok 0 Statement prepared
+>>> b775a4a5 s1 EXECUTE p USING @i1, @i3, @tc
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 5377208e s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE COALESCE(? / ?, ?) IN (SELECT e FROM r) ORDER BY id'
+  ok 0 Statement prepared
+>>> b07599a0 s1 EXECUTE p USING @i1, @i3, @tc
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c3774cac s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE COALESCE(? / ?, ?) NOT IN (SELECT ROUND(e, 4) FROM r)'
+  ok 0 Statement prepared
+>>> b1759b33 s1 EXECUTE p USING @i1, @i3, @tc
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 463b9bed s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE COALESCE(? / ?, ?) IN (SELECT ROUND(e, 4) FROM r) OR z 
+  ok 0 Statement prepared
+>>> b2759cc6 s1 EXECUTE p USING @i1, @i3, @tc
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 7d33ab10 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE GREATEST(? / ?, ?) IN (SELECT e FROM r)'
+  ok 0 Statement prepared
+>>> 3c05e4ad s1 EXECUTE p USING @i1, @i3, @d0
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 6930bf9d s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE GREATEST(? / ?, ?) IN (SELECT d FROM r)'
+  ok 0 Statement prepared
+>>> 3b05e31a s1 EXECUTE p USING @i1, @i3, @d0
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 30c3829b s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE GREATEST(? / ?, ?) IN (SELECT n / k FROM r)'
+  ok 0 Statement prepared
+>>> 3a05e187 s1 EXECUTE p USING @i1, @i3, @d0
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> b3541c11 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE GREATEST(? / ?, ?) NOT IN (SELECT e FROM r)'
+  ok 0 Statement prepared
+>>> 3905dff4 s1 EXECUTE p USING @i1, @i3, @d0
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> fa90fe92 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE GREATEST(? / ?, ?) IN (SELECT e FROM r) ORDER BY id'
+  ok 0 Statement prepared
+>>> 3805de61 s1 EXECUTE p USING @i1, @i3, @d0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d68d99c8 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE GREATEST(? / ?, ?) NOT IN (SELECT ROUND(e, 4) FROM r)'
+  ok 0 Statement prepared
+>>> 3705dcce s1 EXECUTE p USING @i1, @i3, @d0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b74b4621 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE GREATEST(? / ?, ?) IN (SELECT ROUND(e, 4) FROM r) OR z 
+  ok 0 Statement prepared
+>>> 3605db3b s1 EXECUTE p USING @i1, @i3, @d0
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 5e2f2d4f s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE IF(u.id > ?, ? / ?, ?) IN (SELECT e FROM r)'
+  ok 0 Statement prepared
+>>> a6d9fedd s1 EXECUTE p USING @i0, @i1, @i3, @tc
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> aa08069a s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE IF(u.id > ?, ? / ?, ?) IN (SELECT d FROM r)'
+  ok 0 Statement prepared
+>>> a5d9fd4a s1 EXECUTE p USING @i0, @i1, @i3, @tc
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 8b8e6dfc s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE IF(u.id > ?, ? / ?, ?) IN (SELECT n / k FROM r)'
+  ok 0 Statement prepared
+>>> a4d9fbb7 s1 EXECUTE p USING @i0, @i1, @i3, @tc
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 4617f0a2 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE IF(u.id > ?, ? / ?, ?) NOT IN (SELECT e FROM r)'
+  ok 0 Statement prepared
+>>> a3d9fa24 s1 EXECUTE p USING @i0, @i1, @i3, @tc
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
+>>> 870223b1 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE IF(u.id > ?, ? / ?, ?) IN (SELECT e FROM r) ORDER BY id
+  ok 0 Statement prepared
+>>> a2d9f891 s1 EXECUTE p USING @i0, @i1, @i3, @tc
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3f2c1673 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE IF(u.id > ?, ? / ?, ?) NOT IN (SELECT ROUND(e, 4) FROM 
+  ok 0 Statement prepared
+>>> a1d9f6fe s1 EXECUTE p USING @i0, @i1, @i3, @tc
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2c985a96 s1 PREPARE p FROM 'UPDATE u SET z = z + 1 WHERE IF(u.id > ?, ? / ?, ?) IN (SELECT ROUND(e, 4) FROM r) O
+  ok 0 Statement prepared
+>>> a0d9f56b s1 EXECUTE p USING @i0, @i1, @i3, @tc
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 0
 >>> 5492613b s1 SELECT * FROM u ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.u
 # z long(11) charset 63 from test.u
   = id | z
-  1 | 122
-  2 | 113
-  3 | 105
+  1 | 144
+  2 | 135
+  3 | 127
   rows 3
 >>> 22b6faf2 s1 DROP TABLE r, u
   ok 0
