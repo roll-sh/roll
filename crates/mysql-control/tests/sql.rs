@@ -271,12 +271,12 @@ async fn an_account_that_rewrites_without_end_is_stopped() {
     middle.query_drop("INSERT INTO u VALUES (1)").await.unwrap();
     let mut refused = None;
     for _ in 0..400 {
-        let r = w.query_drop("UPDATE t SET a = RANDOM_BYTES(1000)").await;
-        c.usage.flush().await;
-        if let Err(e) = r {
+        // (What it has is looked at as it was when this was refused: a merge may end just then, and it has less.)
+        if let Err(e) = w.query_drop("UPDATE t SET a = RANDOM_BYTES(1000)").await {
             refused = Some(e);
             break;
         }
+        c.usage.flush().await;
     }
     let no = refused.unwrap_or_else(|| panic!("nothing stops it: {:?}", c.catalog.held("usr_a")));
     assert!(matches!(&no, mysql_async::Error::Server(e) if e.code == 1290 && e.message.contains("eep a shorter history")), "{no}");
