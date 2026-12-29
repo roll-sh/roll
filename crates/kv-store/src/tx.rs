@@ -4,7 +4,7 @@ use crate::codec::{Large, Pieces, Value};
 use crate::db::DbInner;
 use crate::locks::{Answer, Ask, Cut, Free, TxId, Verdict};
 use crate::merge::{Head, Merge, NEWEST, Step};
-use crate::room::{Counted, Ends, Grow, Reads};
+use crate::room::{Counted, Ends, Grow, Reads, Wanted};
 use crate::tree::{Commit, read_large};
 use crate::writes::{self, Writes};
 use crate::*;
@@ -59,7 +59,7 @@ struct TxState {
 }
 
 pub(crate) struct TxInner {
-    db: Arc<DbInner>,
+    pub db: Arc<DbInner>,
     id: TxId,
     isolation: Isolation,
     lock_wait_ms: AtomicU64,
@@ -76,6 +76,7 @@ pub(crate) struct TxInner {
     tally: Arc<Tally>,
     grow: Option<Grow>,
     ends: Option<Ends>,
+    wanted: Option<Wanted>,
     reads: OnceLock<Reads>,
     /// It has locks or changes, or had its chance to wait before them.
     writes_began: AtomicBool,
@@ -155,6 +156,7 @@ impl TxInner {
             tally: o.tally,
             grow: o.grow,
             ends: o.ends,
+            wanted: o.wanted,
             reads: o.reads.map_or_else(OnceLock::new, OnceLock::from),
             writes_began: AtomicBool::new(false),
             db,
@@ -231,8 +233,13 @@ impl TxInner {
         Ok(())
     }
 
+    /// Whether somebody waits for a lock of its, or for something else that its session has.
+    pub fn holds_somebody_up(&self) -> bool {
+        self.db.locks.lock().is_wanted(self.id) || self.wanted.as_ref().is_some_and(|w| (w.0)())
+    }
+
     /// Its statement is to end while it waits, and with what.
-    async fn ended(&self) -> Box<dyn std::error::Error + Send + Sync> {
+    pub async fn ended(&self) -> Box<dyn std::error::Error + Send + Sync> {
         match &self.ends {
             Some(ends) => (ends.0)().await,
             None => std::future::pending().await,
@@ -961,14 +968,15 @@ impl Tx {
             tx.settle().await?;
             return Ok(db.visible());
         }
-        db.ready().await?;
+        let began = tokio::time::Instant::now();
+        tx.log_to_commit(began).await?;
         // What goes into the log goes into memory too. (A large one is in tables from the start.)
         let bytes = {
             let st = tx.state.lock();
             (st.writes.runs.is_empty() && st.writes.beside == 0).then(|| st.writes.bytes())
         };
         let room = match bytes {
-            Some(n) => Some(db.room_to_commit(n, || self.is_wanted()).await?),
+            Some(n) => Some(tx.room_to_commit(n, began).await?),
             None => None,
         };
         let mut counters = std::mem::take(&mut *tx.counters.lock());

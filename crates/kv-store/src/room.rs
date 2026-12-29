@@ -42,6 +42,16 @@ impl std::fmt::Debug for Ends {
     }
 }
 
+/// Whether somebody waits for what the transaction's session has besides its locks here: the names of its tables, for one.
+#[derive(Clone)]
+pub struct Wanted(pub Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for Wanted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wanted")
+    }
+}
+
 /// It is taken in steps of so much, so that most rows cost no look at the budget.
 const STEP: usize = 64 << 10;
 

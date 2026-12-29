@@ -4,9 +4,9 @@
 //! - **Where a transaction waits**: before its first lock or change, when nobody waits for it, as long as storage is behind
 //!   and up to [`BEFORE`]. That slows down whoever writes faster than storage takes it. At its commit it has locks: it waits
 //!   for [`AT_COMMIT`], or for [`WANTED`] when somebody waits for one of them, and is refused then ([`Error::NotCommitted`]).
-//!   Nothing was appended until there.
+//!   KILL ends it too. Nothing was appended until there.
 //! - **The log** has a bound of its own on what isn't stored (`max_pending_bytes`): that is waited for at the same two
-//!   places, at the commit for [`FOR_THE_LOG`] ([`Error::Behind`]). Once a commit is in the log it waits until it's stored
+//!   places, at the commit for [`FOR_THE_LOG`] ([`Error::Behind`]), or no longer than [`WANTED`] again. Once a commit is in the log it waits until it's stored
 //!   or the database is lost, and nobody says that it was rolled back.
 //! - **What it waits for** is a flush, which needs neither locks nor room here: what a flush adds itself is counted without
 //!   being asked for.
@@ -15,6 +15,7 @@
 //!   last quarter is for those who hold next to nothing, who don't stand behind anybody's large commit.
 
 use crate::db::DbInner;
+use crate::tx::TxInner;
 use crate::*;
 use budget::{Budget, Hold, Share, Who};
 use hashbrown::HashSet;
@@ -25,7 +26,7 @@ use tokio::time::Instant;
 /// So long a commit waits for room, with its locks. (Refused it would have to do all its work again, and nobody gains by that who
 /// doesn't want one of them. With 40 owners that commit 8 MB each at once, on a node of 8 GB, the last got theirs after 14 s.)
 const AT_COMMIT: Duration = Duration::from_secs(30);
-/// But no longer than this once somebody waits for one of them.
+/// But no longer than this, all in all, once somebody waits for one of them or for what else its session has.
 const WANTED: Duration = Duration::from_secs(2);
 /// And so long for the log, which is all databases' together.
 pub const FOR_THE_LOG: Duration = Duration::from_secs(10);
@@ -45,12 +46,8 @@ fn next_to_nothing(share: Share) -> usize {
 }
 
 impl DbInner {
-    /// Room for a commit of about `bytes`, in the order they come. `is_wanted`: whether somebody waits for a lock of its.
-    pub async fn room_to_commit(self: &Arc<Self>, bytes: usize, is_wanted: impl Fn() -> bool) -> Result<Hold> {
-        // One that is larger than all its database may have comes when there is nothing else.
-        let bytes = bytes.min(self.store.unflushed.share().database);
-        let began = Instant::now();
-        let until = began + AT_COMMIT;
+    /// Room for a commit of about `bytes`, in the order they come.
+    async fn room(self: &Arc<Self>, bytes: usize, until: Instant) -> Result<Hold> {
         loop {
             let who = self.whose();
             // (On the heap: a commit's future is part of every statement's.)
@@ -60,13 +57,7 @@ impl DbInner {
                 tokio::select! {
                     biased;
                     got = &mut got => break got,
-                    () = self.closing() => return Err(self.gone_error()),
                     () = tokio::time::sleep(pause) => {}
-                }
-                if began.elapsed() >= WANTED && is_wanted() {
-                    // Now or not at all: whose room is lacking is said there.
-                    drop(got);
-                    return self.store.unflushed.wait(&who, bytes, Instant::now()).await.map_err(Error::NotCommitted);
                 }
                 self.make_room(&who);
                 pause = LOOKS;
@@ -130,6 +121,44 @@ impl DbInner {
         }
         if short {
             self.store.write_out(owner);
+        }
+    }
+}
+
+/// What a commit waits for that `began` then, with its locks. Nothing of it was appended yet: whoever goes is rolled back.
+impl TxInner {
+    /// The log takes more.
+    pub async fn log_to_commit(&self, began: Instant) -> Result<()> {
+        self.or_goes(began, self.db.ready()).await?.ok_or(Error::Behind)
+    }
+
+    /// Room for about `bytes`.
+    pub async fn room_to_commit(&self, bytes: usize, began: Instant) -> Result<Hold> {
+        // One that is larger than all its database may have comes when there is nothing else.
+        let bytes = bytes.min(self.db.store.unflushed.share().database);
+        match self.or_goes(began, self.db.room(bytes, began + AT_COMMIT)).await? {
+            Some(room) => Ok(room),
+            // Now or not at all: whose room is lacking is said there.
+            None => self.db.store.unflushed.wait(&self.db.whose(), bytes, Instant::now()).await.map_err(Error::NotCommitted),
+        }
+    }
+
+    /// `None`: somebody waits for what the transaction has, and it isn't to wait any longer. It also goes when its statement ends
+    /// or the database does, whatever it waits for.
+    async fn or_goes<T>(&self, began: Instant, got: impl Future<Output = Result<T>>) -> Result<Option<T>> {
+        let is_wanted = async {
+            tokio::time::sleep_until(began + WANTED).await;
+            while !self.holds_somebody_up() {
+                tokio::time::sleep(LOOKS).await;
+            }
+        };
+        let (got, is_wanted) = (Box::pin(got), Box::pin(is_wanted));
+        tokio::select! {
+            biased;
+            r = got => r.map(Some),
+            () = self.db.closing() => Err(self.db.gone_error()),
+            why = self.ended() => Err(Error::Statement(why)),
+            () = is_wanted => Ok(None),
         }
     }
 }

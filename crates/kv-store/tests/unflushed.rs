@@ -5,11 +5,13 @@ use budget::Who;
 use common::*;
 use kv_store::*;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
 
 const KB: usize = 1 << 10;
 const MB: usize = 1 << 20;
+const MS: Duration = Duration::from_millis(1);
 const SECOND: Duration = Duration::from_secs(1);
 
 /// A node that has 16 MB for them, an owner of it 2 MB, and next to nothing is 128 KB.
@@ -232,6 +234,54 @@ async fn whose_locks_are_wanted_waits_no_longer_than_two_seconds() {
     assert!(!commits.is_finished());
     bucket.hold(None);
     commits.await.unwrap().unwrap();
+}
+
+/// A commit also goes when somebody waits for what else its session has, or when its statement is to end. Both are heard however
+/// many wait before it.
+#[tokio::test(start_paused = true)]
+async fn a_commit_that_waits_hears_its_session() {
+    let bucket = Bucket::new(1, Faults::default());
+    let (_, store) = node(&bucket, options()).await;
+    let db = open(&store, "mysql/a", "a").await;
+    bucket.hold(Some("mysql/a/o/"));
+    fills(&db, 300 * KB).await;
+    let row = value(1, 300 * KB);
+    let mut line = Vec::new();
+    for many in [0, 210] {
+        for n in line.len() as u32..many {
+            let (db, row) = (db.clone(), row.clone());
+            line.push(tokio::spawn(async move {
+                let tx = begin(&db);
+                tx.insert(&index(), key(20_000 + n), row, ROW).await?;
+                tx.commit().await
+            }));
+        }
+        for killed in [false, true] {
+            let now = Arc::new(AtomicBool::new(false));
+            let (wanted, ends) = (now.clone(), now.clone());
+            let ends = Ends(Arc::new(move || {
+                let now = ends.clone();
+                Box::pin(async move {
+                    while !now.load(Relaxed) {
+                        sleep(MS * 10).await;
+                    }
+                    "killed".into()
+                })
+            }));
+            let o = if killed { TxOptions { ends: Some(ends), ..TxOptions::default() } } else { TxOptions { wanted: Some(Wanted(Arc::new(move || wanted.load(Relaxed)))), ..TxOptions::default() } };
+            let tx = db.begin(o).unwrap();
+            // (Before that lock it waits ten seconds, as the others did: they are in line now.)
+            tx.insert(&index(), key(9000), row.clone(), ROW).await.unwrap();
+            let commits = tokio::spawn(tx.commit());
+            sleep(SECOND * 5).await;
+            assert!(!commits.is_finished());
+            now.store(true, Relaxed);
+            let said = timeout(MS * 300, commits).await.expect("it goes at once").unwrap();
+            assert!(if killed { matches!(said, Err(Error::Statement(_))) } else { matches!(said, Err(Error::NotCommitted(_))) }, "{said:?}");
+            assert_eq!(begin(&db).get(&key(9000)).await.unwrap(), None);
+        }
+        assert!(line.iter().all(|l| !l.is_finished()) || many == 0);
+    }
 }
 
 /// The one database there is commits more than it may have at once, and a node that wakes one counts what it replays.

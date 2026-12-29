@@ -61,7 +61,7 @@ pub enum Error {
     #[error("the database is closed here, and what was being committed may or may not be stored: {0}")]
     Gone(String),
     /// What the statement itself answered: there is no memory for what it reads ([`TxOptions::reads`]), or it was to end while it
-    /// waited for a lock ([`TxOptions::ends`]). It is to be rolled back.
+    /// waited ([`TxOptions::ends`]). It is to be rolled back; of a commit, the transaction was.
     #[error(transparent)]
     Statement(Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
@@ -84,9 +84,8 @@ pub struct StoreOptions {
     /// A database writes its memory out once it holds this much.
     pub memtable_bytes: usize,
     /// All databases' unflushed memory: over it, the largest is written out. There is never more than twice as much
-    /// (`unflushed.rs`): a commit takes its room before it is made, waits for it, and is refused after two seconds. One
-    /// owner's databases have at most a quarter of that, so those whose tables storage doesn't take hold up only
-    /// themselves. (Such uploads end with the storage client's own timeouts, 30 seconds for the log and manifests and
+    /// (`unflushed.rs`): a commit takes its room before it is made, and waits for it. One owner's databases have at most
+    /// an eighth of that, so those whose tables storage doesn't take hold up only themselves. (Such uploads end with the storage client's own timeouts, 30 seconds for the log and manifests and
     /// three minutes for tables, and are tried again.)
     pub memtables_bytes: usize,
     /// Memory for whatever writes tables, of all databases together: a quarter for flushes, a quarter for
@@ -166,13 +165,15 @@ pub struct TxOptions {
     pub grow: Option<crate::room::Grow>,
     /// Asked before large values are read, for the memory they take until they are handed over.
     pub reads: Option<crate::room::Reads>,
-    /// Asked while it waits for a lock, of whatever kind, and for room before its first.
+    /// Asked while it waits for a lock, of whatever kind, for room before its first, and at its commit.
     pub ends: Option<crate::room::Ends>,
+    /// Asked while its commit waits, which goes soon when somebody waits for what it has.
+    pub wanted: Option<crate::room::Wanted>,
 }
 
 impl Default for TxOptions {
     fn default() -> Self {
-        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50), tally: Arc::default(), grow: None, reads: None, ends: None }
+        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50), tally: Arc::default(), grow: None, reads: None, ends: None, wanted: None }
     }
 }
 
