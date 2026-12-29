@@ -51150,6 +51150,11 @@ doesn't help, it has to be made again.
 **Rows were lost**, in a database whose collation is ICU's: `SELECT p FROM (SELECT i.p FROM i JOIN w ON i.p = w.p FOR SHARE) a INTERSECT SELECT p FROM i` gave a and b of a, A, b, B where the join is a merge join. The set operation merged
 its sides by bytes and left out the sort of one that came in the collation's order. Since a371-40 a merge join may compare under the collation (`merge_dirs`); `same_orders` took an order it couldn't find for the values', as every merge join's
 was before. (`row_number() OVER (ORDER BY p)` that nobody reads had it before a371-40 too: a window sorts by the collation.) It is trusted only of a column that sorts by its values whoever sorts it. Test locale a371_setop_order.
+**Which collation, not only that it is one**: `same_orders` took two orders for the same when neither was the values', and one it didn't find (a DISTINCT, a grouping, a set operation) for whichever was asked for, so INTERSECT, EXCEPT and UNION over
+a column of another collation and a DISTINCT or GROUP BY read in its index's order lost rows and invented some, at the default settings too (700,000 rows: 254,550 of 700,000 found). It compares the orders themselves now (`By`: the values, a collation by its oid, an
+operator), found at the node that makes them (`order_of`) and not at the top, where a COLLATE above says another. The planner no longer counts such an arm as sorted either (`arm_in_order`): EXPLAIN has the Sort over it, as 18.6 has.
+**Open**, the plan only: such a UNION is a Merge Append of sorted arms where 18.6 sorts their Append, and an arm over a column of an ICU collation with an index is a Sort over a Seq Scan where 18.6 reads the index.
+Test locale a371_setop_two_orders.
 
 ### A join's order is an ORDER BY's only under the key's collation (a371-79)
 

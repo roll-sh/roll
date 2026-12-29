@@ -5232,6 +5232,23 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// Whether an arm of a set operation over `arms` comes in the order that one compares by: `order`, the arm's own, starts with
+    /// `names`, its columns under the collations the arms have in common. A column's name without a collation (`plain`) is its order
+    /// under the arm's own (`arm`; None: one of them, not known which), so it counts only where that is the common one.
+    fn arm_in_order(&self, order: &[String], names: &[String], plain: &[String], arm: Option<&Arc<Plan>>, arms: &[&Arc<Plan>]) -> bool {
+        use crate::sql::binder::optimize::arms_collation;
+        let own = |j: usize| {
+            let common = arms_collation(arms, j);
+            // (`arms_collation` says nothing of an arm under the default.)
+            let differs = |a: &Arc<Plan>| crate::sql::paths::colls::run_col_collation(a, j, self.ctx).is_some_and(|c| common.as_ref().is_some_and(|n| *n != c));
+            match arm {
+                Some(a) => !differs(a),
+                None => !arms.iter().any(|a| differs(a)),
+            }
+        };
+        order.len() >= names.len() && (0..names.len()).all(|j| if names[j] == plain[j] { order[j] == plain[j] } else { order[j] == names[j] || (order[j] == plain[j] && own(j)) })
+    }
+
     /// A sort's keys as shown: a column by the first entry of its input's target list
     /// (`exported`) that is in its equivalence class, where the joins under `input` wrote
     /// the class's equalities (prepare_sort_from_pathkeys takes the first tlist item found
@@ -9983,12 +10000,11 @@ impl Builder<'_, '_> {
                     if kids_in.len() > 1 && app.node.node_type == "Append" && !names.is_empty() && !unmerged {
                         let mut kids = Vec::new();
                         let (mut startup, mut total, mut rows) = (0.0, 0.0, 0.0);
-                        for k in kids_in {
+                        let each = kids_in.len() == arms.len();
+                        for (i, k) in kids_in.into_iter().enumerate() {
                             let plain: Vec<String> = k.out_names.clone();
                             let kn: Vec<String> = plain.iter().enumerate().map(|(j, x)| self.sort_collated_arms(&arms, x, j)).collect();
-                            let presorted = !kn.is_empty()
-                                && k.order.len() >= kn.len()
-                                && (k.order[..kn.len()] == kn[..] || k.order[..kn.len()] == plain[..]);
+                            let presorted = !kn.is_empty() && self.arm_in_order(&k.order, &kn, &plain, each.then(|| arms[i]), &arms);
                             let kid = if presorted {
                                 k
                             } else {
@@ -10090,9 +10106,11 @@ impl Builder<'_, '_> {
                 // (A Sort over an input: the executor counts it as the input's plan node's
                 // address + 1, `SortedSetOpNode::sorted`.)
                 let (mut lkey, mut rkey) = (addr(left) + 1, addr(right) + 1);
+                let (mut larm, mut rarm) = (left, right);
                 if *kind == SetOpKind::Intersect && lgroups > rgroups {
                     std::mem::swap(&mut l, &mut r);
                     std::mem::swap(&mut lkey, &mut rkey);
+                    std::mem::swap(&mut larm, &mut rarm);
                     groups = rgroups;
                 }
                 n.rows = match (kind, all) {
@@ -10126,13 +10144,11 @@ impl Builder<'_, '_> {
                 let can_sort = types.iter().all(setop_sortable);
                 let entry = ((n.width as f64 / 8.0).ceil() * 8.0) + 16.0;
                 n.disabled = !g.hashagg || entry * groups > g.work_mem * g.hash_mem_multiplier * 1024.0;
-                let sorted_in = |b: &mut Self, c: &Built, key: usize, sides: &[&Arc<Plan>]| -> ExNode {
+                let sorted_in = |b: &mut Self, c: &Built, key: usize, arm: &Arc<Plan>, sides: &[&Arc<Plan>]| -> ExNode {
                     let plain: Vec<String> = c.exported.iter().map(|k| b.pick(k, Cx::Upper)).collect();
                     // (Each column under its collation.)
                     let names: Vec<String> = plain.iter().enumerate().map(|(j, k)| b.sort_collated_arms(sides, k, j)).collect();
-                    if c.node.order.len() >= names.len()
-                        && (c.node.order[..names.len()] == names[..] || c.node.order[..names.len()] == plain[..])
-                    {
+                    if b.arm_in_order(&c.node.order, &names, &plain, Some(arm), sides) {
                         return c.node.clone();
                     }
                     let mut sn = ExNode::new("Sort");
@@ -10148,8 +10164,8 @@ impl Builder<'_, '_> {
                     sn.children.push(c.node.clone().child("Outer"));
                     sn
                 };
-                let sl = sorted_in(self, &l, lkey, &[left, right]);
-                let sr = sorted_in(self, &r, rkey, &[left, right]);
+                let sl = sorted_in(self, &l, lkey, larm, &[left, right]);
+                let sr = sorted_in(self, &r, rkey, rarm, &[left, right]);
                 let mut so = n.clone();
                 so.strategy = Some("Sorted");
                 so.title = format!("SetOp {cmd}");
