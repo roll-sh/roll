@@ -1398,7 +1398,7 @@ impl Ddl<'_, '_> {
         let cat = Arc::new(self.cat.clone());
         let nctx = self.names_over(self.ctx, &cat);
         let mut b = crate::sql::binder::Binder::new(&nctx, self.params.clone());
-        b.cat = cat;
+        (b.cat, b.no_params) = (cat, self.no_params());
         // cookDefault doesn't simplify the expression: what fails folding fails when used.
         b.unplanned = true;
         let ex = b.bind_scalar(e, Clause::Default).map_err(default_error)?;
@@ -1461,7 +1461,7 @@ impl Ddl<'_, '_> {
         let cat = Arc::new(self.cat.clone());
         let nctx = self.names_over(self.ctx, &cat);
         let mut b = crate::sql::binder::Binder::new(&nctx, self.params.clone());
-        b.cat = cat;
+        (b.cat, b.no_params) = (cat, self.no_params());
         let ta = Arc::new(t.clone());
         let e = b.bind_over_table(&ta, n, Clause::Generated).map_err(|e| {
             if at_stmt { e } else { e.without_position() }

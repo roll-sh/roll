@@ -1,0 +1,110 @@
+> create table ut(a int)
+-- CREATE TABLE
+
+> create table ut1 as select $1 a with no data
+ERROR 42P02: there is no parameter $1 (at 28)
+
+> create table ut1 as select $1 a
+ERROR 42P02: there is no parameter $1 (at 28)
+
+> create view utv as select $1 a
+ERROR 42P02: there is no parameter $1 (at 27)
+
+> create materialized view utm as select $1::int a with no data
+ERROR 42P02: there is no parameter $1 (at 40)
+
+> create table ut1 as select 1 a where $1 is null with no data
+ERROR 42P02: there is no parameter $1 (at 38)
+
+> create table if not exists ut as select $1 a
+ERROR 42P02: there is no parameter $1 (at 41)
+
+> explain create table ut1 as select $1 a
+ERROR 42P02: there is no parameter $1 (at 36)
+
+> create rule utr as on delete to ut do also select $1
+ERROR 42P02: there is no parameter $1 (at 51)
+
+> alter table ut add check (a > $1)
+ERROR 42P02: there is no parameter $1
+
+> create index on ut ((a + $1))
+ERROR 42P02: there is no parameter $1 (at 26)
+
+> create policy utp on ut using (a = $1)
+ERROR 42P02: there is no parameter $1
+
+> alter table ut alter a set default $1
+ERROR 42P02: there is no parameter $1
+
+> create view utv as select 1 a
+-- CREATE VIEW
+
+> alter view utv alter a set default $1
+ERROR 42P02: there is no parameter $1
+
+> create statistics uts on (a + $1), a from ut
+ERROR 42P02: there is no parameter $1 (at 31)
+
+> create table ut2(a int default $1)
+ERROR 42P02: there is no parameter $1 (at 32)
+
+> create table ut2(a int, b int generated always as (a + $1) stored)
+ERROR 42P02: there is no parameter $1 (at 56)
+
+> alter table ut add b int default $1
+ERROR 42P02: there is no parameter $1
+
+> alter table ut add b int generated always as ($1) virtual
+ERROR 42P02: there is no parameter $1
+
+> create domain utd as int check (value > $1)
+ERROR 42P02: there is no parameter $1
+
+> create function utf(int) returns int language sql return $1 + 1
+-- CREATE FUNCTION
+
+> create function utg(int) returns int language sql return $2
+ERROR 42P02: there is no parameter $2 (at 58)
+
+> select utf(1)
+utf:int4
+2
+-- SELECT 1
+
+> prepare utq(int) as select $1 a
+-- PREPARE
+
+> create table ut3 as execute utq(4)
+-- SELECT 1
+
+> select * from ut3
+a:int4
+4
+-- SELECT 1
+
+> do $$ begin execute 'create table ut5 as select $1 a' using 6; end $$
+-- DO
+
+> select * from ut5
+a:int4
+6
+-- SELECT 1
+
+> deallocate utq
+-- DEALLOCATE
+
+> drop table ut cascade
+-- DROP TABLE
+
+> drop table if exists ut3, ut4, ut5
+NOTICE 00000: table "ut4" does not exist, skipping
+-- DROP TABLE
+
+> drop view if exists utv
+-- DROP VIEW
+
+> drop function if exists utf, utg
+NOTICE 00000: function utg() does not exist, skipping
+-- DROP FUNCTION
+

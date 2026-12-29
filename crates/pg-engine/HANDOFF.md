@@ -51063,7 +51063,6 @@ Found by the farm's area types: pg_lsn + and - NaN are 0A000, overlay of a bit s
 
 ### The engine's own sessions take no backend slot (a371-70)
 
-A database that closes when idle has a session of the engine's own since a371-26, which reads the last commits into the GIN models it keeps (`keep_models`). It took a client's slot (`procs`), so the next clients' virtual
 transaction ids and temporary schemas were two numbers further than PostgreSQL's: wire::virtual_transaction_ids failed. `proc_of(0)` gives such a session one of the slots outside the server's.
 
 ### A command that only analyzes a query runs no function for an estimate (a371-74)
@@ -51095,3 +51094,10 @@ that one mustn't be raised there (the parts of a statement 18.6 never plans: an 
 - **One makes a structure, the others wait for it.** Searches that waited while one was given up or piled up found another in its place, or none, and each built its own: twenty at once took the server down. The place is taken by who saw what is in it now
   (`Watch::replace`), the others look again (`structure`). A builder that is cancelled leaves nothing registered, so that the next one makes it. The size models of GIN and GiST indexes go the same way (`amkeep`): after a VACUUM each waiting planner made one.
 - The log a table's structures follow (`txn/watch.rs`) has a limit in bytes too (128 MB), and a structure that was given up reads none of it: it kept up to 262,144 rows for one that never came.
+
+A database that closes when idle has a session of the engine's own since a371-54, which reads the last commits into the GIN models it keeps (`keep_models`). It took a client's slot (`procs`), so the next clients' virtual
+
+### A parameter where there are none (a371-75)
+
+`CREATE VIEW v AS SELECT $1` was accepted, `CREATE TABLE t AS SELECT $1` too: `there is no parameter $1` now, as for a SELECT (`Ddl::binder`). Golden a371_no_parameters. **Open, only shown**: pg_get_partition_constraintdef
+leaves out the COLLATE of a bound's value (`z = 'a'::text COLLATE ci`), and the key's cast beside it (~/.cache/a371/wr/partcon.sql).
