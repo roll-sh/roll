@@ -589,6 +589,45 @@ fn a_queue_is_served_while_its_owner_is_asked_for() {
     });
 }
 
+/// An owner loses a queue's lease and goes on living: whoever listens to the queue through it hears of that,
+/// and finds the next owner as soon as the lease store answers again.
+#[test]
+fn an_owner_that_loses_its_lease_says_so() {
+    let env = Env::memory();
+    let (a, b, c) = (Node::start(&env, "a"), Node::start(&env, "b"), Node::start(&env, "c"));
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        let (_ca, cha) = channel(&a.url).await;
+        // One that runs on b, and on c without b.
+        let key = |q: &str| mq_cluster::queue_key("/", q, 0);
+        wait_until("all see each other", Duration::from_secs(5), async || [&a, &b, &c].iter().all(|n| n.nodes.nodes().len() == 3)).await;
+        let q = (0..).map(|i| format!("q{i}")).find(|q| {
+            let first = |of: &[&str]| roll_cluster::placement::rendezvous(&key(q), of.iter().copied()).map(String::from);
+            first(&["a", "b", "c"]).as_deref() == Some("b") && first(&["a", "c"]).as_deref() == Some("c")
+        });
+        let q = q.unwrap();
+        declare(&cha, &q).await;
+        wait_until("it runs on b", Duration::from_secs(10), async || b.owns(&q)).await;
+        known_on(&c, &q).await;
+        let mut reads = cha.basic_consume(q.as_str().into(), "".into(), BasicConsumeOptions::default(), FieldTable::default()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // b's leases run out, and nothing but the queue's own look at it tells it. a can ask nobody meanwhile.
+        a.nodes.fault_db_silent(Duration::from_millis(20));
+        b.nodes.fault_suspend(true);
+        wait_until("b's lease has run out", Duration::from_secs(5), async || !b.nodes.owns(&key(&q))).await;
+        b.cluster.fault_look_again(&key(&q));
+        // (Between two looks at the owner's figures, which come less and less often: after 4 s and after 8.)
+        tokio::time::sleep(Duration::from_millis(4600)).await;
+        a.nodes.fault_db(false);
+        wait_until("it runs on c", Duration::from_secs(5), async || c.owns(&q)).await;
+        let (_cc, chc) = channel(&c.url).await;
+        chc.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        assert_eq!(publish_confirmed(&chc, &q, 0..1).await.len(), 1);
+        tokio::time::timeout(Duration::from_secs(2), reads.next()).await.expect("a's reader has found c").unwrap().unwrap();
+    });
+}
+
 /// A queue whose log is slow answers a new consumer late, and a stream a new subscription. What a
 /// consumer of another queue held on the same node goes back to that queue at once all the same.
 #[test]
