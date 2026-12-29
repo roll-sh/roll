@@ -2920,7 +2920,7 @@ impl Ddl<'_, '_> {
 }
 
 /// `<name>_<i>`, cut to fit a name.
-fn derived_name(base: &str, i: usize) -> String {
+pub(super) fn derived_name(base: &str, i: usize) -> String {
     let suffix = format!("_{i}");
     let mut b = base.to_string();
     while b.len() + suffix.len() > 63 {
@@ -2930,7 +2930,7 @@ fn derived_name(base: &str, i: usize) -> String {
 }
 
 /// Remove the constraints derived (on the same table) from constraint `oid`, transitively.
-fn drop_constraint_family(t: &mut Table, oid: u32) {
+pub(super) fn drop_constraint_family(t: &mut Table, oid: u32) {
     let mut gone = vec![oid];
     loop {
         let more: Vec<u32> = t
