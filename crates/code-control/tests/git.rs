@@ -59,6 +59,16 @@ async fn git_clone_push_land_and_conflict() {
     let main = String::from_utf8(main).unwrap();
     assert!(main.contains("line one\n") && main.contains("line eighteen\n"), "{main}");
 
+    // The same push once more, as git's HTTP library sends it when no answer came: it's told the same, and lands once.
+    let landed = |err: &str| err.lines().find(|l| l.contains("landed 1 commit as")).map(|l| l.split("landed").nth(1).unwrap().trim().to_string());
+    let first = landed(&err).expect("what it landed as");
+    let out = git_raw(home, &wb, &["push", "origin", "HEAD:refs/land/main"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(landed(&err), Some(first), "{err}");
+    let log = a.ok("GET", "/v1/code/repos/acme/web/log", None).await;
+    assert_eq!(log.to_string().matches("\"b edit").count(), 1, "{log}");
+
     // Same line again, from b's stale base: rejected with the path in git's output.
     write(&wb, "notes.txt", &notes.replace("line 1\n", "line uno\n"));
     git(home, &wb, &["commit", "-qam", "b conflicting"]);
