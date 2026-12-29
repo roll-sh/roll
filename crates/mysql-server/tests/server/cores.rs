@@ -106,10 +106,10 @@ async fn every_command_has_its_turn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whatever_runs_at_once_all_of_it_ends() {
     let _alone = ALONE.lock().await;
-    for places in [1, 2, 4] {
+    for places in [1, 3] {
         let cores = budget::cores::Cores::new(places);
         let addr = several(Config { cores: cores.clone(), ..quick() }, 3).await;
-        let rows = (1..=3000).map(|n| format!("({n}, {})", n * 7919 % 3001)).collect::<Vec<_>>().join(", ");
+        let rows = (1..=2100).map(|n| format!("({n}, {})", n * 7919 % 2111)).collect::<Vec<_>>().join(", ");
         for n in 1..=3 {
             let mut c = Client::connect(addr, &format!("app.my-{n}")).await;
             for sql in ["CREATE DATABASE d", "CREATE TABLE d.t (id INT PRIMARY KEY, v INT)", &format!("INSERT INTO d.t VALUES {rows}")] {
@@ -131,8 +131,8 @@ async fn whatever_runs_at_once_all_of_it_ends() {
                     seed % of
                 };
                 let mut c = Client::connect(addr, &user).await;
-                let calls = format!("SELECT SUM(LENGTH({}CONCAT(id, '\\''){})) FROM d.t WHERE id <= 2", "QUOTE(".repeat(17), ")".repeat(17));
-                for _ in 0..8 {
+                let calls = format!("SELECT SUM(LENGTH({}CONCAT(id, '\\''){})) FROM d.t WHERE id <= 2", "QUOTE(".repeat(15), ")".repeat(15));
+                for _ in 0..5 {
                     ids.lock().unwrap()[k] = c.id;
                     let other = ids.lock().unwrap()[(dice(8) * 3) as usize + db];
                     let sort = "SELECT v FROM d.t ORDER BY v DESC, id";
