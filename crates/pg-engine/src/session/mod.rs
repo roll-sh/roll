@@ -2788,15 +2788,20 @@ impl Session {
             let env = self.lit_env();
             match self.lit_plan_for(p, params) {
                 Some(kept) => {
-                    // (Debug builds: the kept plan is the one the query plans to, unless another session's
-                    // DDL is in between.)
+                    // (Debug builds: the kept plan is the one the query plans to, unless another session's DDL is in between. One's writes
+                    // may be, which change a relation's size: then of two others, made after that.)
                     #[cfg(debug_assertions)]
                     {
-                        let own = crate::sql::literals::uncounted(|| self.planned(p, own(p)?, params))?.0;
-                        // (Nor its tables' sizes, which another session's VACUUM or INSERT changes: it is kept still.)
-                        let same = litplan::same_plan(&own, &kept.0, &kept.0.params, &kept.1) || self.lit_env() != env;
-                        let stays = |s: &mut Self| s.lit_plan_for(p, params).is_some_and(|k| Arc::ptr_eq(&k.0, &kept.0));
-                        assert!(same || !stays(self), "kept plan of {:?}: {:?}, planned now: {:?}", p.sql, kept.0.plan, own.plan);
+                        let mut two = Some(kept.clone());
+                        for tried in 1.. {
+                            let own = crate::sql::literals::uncounted(|| self.planned(p, own(p)?, params))?.0;
+                            let alike = two.as_ref().is_none_or(|k| litplan::same_plan(&own, &k.0, &k.0.params, &k.1));
+                            if alike || self.lit_env() != env {
+                                break;
+                            }
+                            assert!(tried < 5, "kept plan of {:?}", p.sql);
+                            two = crate::sql::literals::uncounted(|| self.lit_plan_for(p, params));
+                        }
                     }
                     kept
                 }

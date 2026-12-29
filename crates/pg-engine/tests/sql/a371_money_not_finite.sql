@@ -1,0 +1,2 @@
+-- a numeric that isn't finite is no money
+select 'NaN'::numeric::money; select 'inf'::numeric::money; select '-inf'::numeric::money; select 1e30::money; select 92233720368547758.07::money; select 92233720368547758.08::money; select 9223372036854775807::int8::money; select 'NaN'::numeric::int8; select 'inf'::numeric::int8; select money(1.005::numeric); select (-1.005)::numeric::money; select money('NaN'::numeric); select 'NaN'::float8::numeric::money;
