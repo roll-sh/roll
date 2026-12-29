@@ -1602,6 +1602,7 @@ impl Ddl<'_, '_> {
                                     // Checked as the column's type takes it.
                                     let ty = nv.columns[i].1.clone();
                                     let mut b = self.binder();
+                                    b.unplanned = true;
                                     // (Cooked without the statement's text: errors carry no position.)
                                     let e = b.bind_scalar(d, crate::sql::binder::Clause::Default);
                                     let e = e.map_err(|e| super::table::default_error(e).without_position())?;
@@ -3463,6 +3464,7 @@ impl Ddl<'_, '_> {
         }
         for (cname, e) in pending_checks {
             // (Parsed without the statement's text: errors carry no position.)
+            b.unplanned = true;
             b.bind_domain_check(&e, &base, d.over()).map_err(|e| e.without_position())?;
             d.checks.push((cname, self.store_at(Place::Domain(&base, d.over()), &e)?));
         }
@@ -3762,7 +3764,9 @@ impl Ddl<'_, '_> {
                     }
                     match fp.defexpr.as_deref() {
                         Some(d) => {
+                            // (A default isn't simplified until a call uses it.)
                             let mut b = self.binder();
+                            b.unplanned = true;
                             let e = b.bind_scalar(d, Clause::Default)?;
                             b.coerce_assign(e, &ty, &fp.name)?;
                             // Kept as Postgres prints the stored expression (coerced to the

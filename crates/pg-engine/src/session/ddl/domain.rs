@@ -256,8 +256,9 @@ impl Ddl<'_, '_> {
                             .as_deref()
                             .ok_or_else(|| crate::error::internal("domain check"))?;
                         // (Parsed without the statement's text: errors carry no position.)
-                        self.binder()
-                            .bind_domain_check(e, &d.base, d.over())
+                        let mut b = self.binder();
+                        b.unplanned = true;
+                        b.bind_domain_check(e, &d.base, d.over())
                             .map_err(|e| e.without_position())?;
                         if !c.skip_validation {
                             nd = self.domain_locked(&d)?;
