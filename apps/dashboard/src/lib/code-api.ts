@@ -498,6 +498,8 @@ export interface Signature {
   email: string;
   /** Unix seconds. */
   time: number;
+  /** The roll person whose address it is, where they have a hand in the repo. Who the commit says it's by, never proof. */
+  handle?: string;
 }
 
 export interface ChangesetSummary {
@@ -2139,7 +2141,7 @@ export interface BlameRange {
   end: number;
   changeset: string;
   git_commit: string | null;
-  author: { name: string; email: string; time: number };
+  author: Signature;
   time: number;
   /** First line of the message. */
   message: string;

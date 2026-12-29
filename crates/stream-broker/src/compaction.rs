@@ -208,7 +208,12 @@ impl Broker {
         let mut held: Vec<Option<Bytes>> = Vec::with_capacity(plan.chunks.len());
         let mut held_bytes = 0;
         for c in &plan.chunks {
-            let data = self.chunk_uncached(stream, c).await?;
+            let data = match self.chunk_uncached(stream, c).await {
+                Ok(data) => data,
+                // The next pass has its replacement.
+                Err(e) if self.chunk_replaced(topic, p, log, c, &e).await => return Ok(None),
+                Err(e) => return Err(e),
+            };
             index(&data, plan.log_start, &plan.aborted, &mut map)?;
             held_bytes += data.len() as u64;
             held.push((held_bytes <= HOLD_BYTES).then_some(data));

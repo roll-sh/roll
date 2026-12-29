@@ -3,6 +3,7 @@ import { CalendarDays, FileCode, GitBranch, Tag, X } from "lucide-react";
 import { useRef, useState } from "react";
 import { Popover, PopoverPopup, PopoverTrigger } from "@/components/agents/ui/popover";
 import { Link } from "@/components/link";
+import { Author } from "@/components/repo/author";
 import { Portrait } from "@/components/repo/avatar";
 import { KeysTarget } from "@/components/repo/finder";
 import { listFind, listHead, listRow } from "@/components/repo/list-look";
@@ -11,7 +12,7 @@ import { MessageTitle } from "@/components/repo/message-text";
 import { RefPicker } from "@/components/repo/ref-picker";
 import { TableSkeleton } from "@/components/repo/table-skeleton";
 import type { HistoryPage } from "@/lib/code-api";
-import { firstLine, shortGit, shortId } from "@/lib/code-names";
+import { authorName, firstLine, shortGit, shortId } from "@/lib/code-names";
 import { repoHead } from "@/lib/code-meta";
 import { or404 } from "@/lib/public-pages";
 import { ago, formatDate } from "@/lib/time";
@@ -90,7 +91,7 @@ function Commits() {
               {items.map((c) => (
                 <li key={c.id} className={`${listRow} text-[12.5px] text-muted max-sm:py-2`}>
                   <span title={c.author.name} className="flex">
-                    <Portrait name={c.author.name} size={20} />
+                    <Portrait name={authorName(c.author)} size={20} />
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="flex min-w-0 items-center gap-2 max-sm:flex-wrap max-sm:gap-y-1">
@@ -103,10 +104,10 @@ function Commits() {
                       </p>
                     )}
                     <p className="mt-0.5 truncate sm:hidden">
-                      {c.author.name}, {ago(c.author.time, now)}
+                      {authorName(c.author)}, {ago(c.author.time, now)}
                     </p>
                   </div>
-                  <span className="w-24 shrink-0 truncate max-md:hidden">{c.author.name}</span>
+                  <Author by={c.author} className="w-24 shrink-0 truncate max-md:hidden" />
                   <span className="w-28 shrink-0 text-right tabular-nums max-md:hidden">
                     {c.parents.length > 1 && "merge, "}
                     {c.files_changed} file{c.files_changed === 1 ? "" : "s"}

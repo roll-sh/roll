@@ -24,8 +24,12 @@ impl KafkaError {
     pub fn internal(e: impl std::fmt::Display) -> Self {
         Self::new(ResponseError::UnknownServerError, e.to_string())
     }
-    /// What the catalog answered. When it didn't: something to try again, on Kafka's wire too.
+    /// What the catalog answered. When it didn't, or the stream has another owner: something to try
+    /// again, on Kafka's wire too.
     pub fn stored(e: anyhow::Error) -> Self {
+        if crate::store::is_fenced(&e) {
+            return Self::code(ResponseError::NotLeaderOrFollower);
+        }
         match code_sql::unavailable(&e) {
             true => Self::storage(e),
             false => Self::internal(e),
@@ -49,7 +53,8 @@ impl KafkaError {
         match self.code {
             ResourceNotFound | UnknownTopicOrPartition | UnknownTopicId | GroupIdNotFound => 404,
             TopicAlreadyExists | DuplicateResource | NonEmptyGroup => 409,
-            KafkaStorageError | CoordinatorNotAvailable => 503,
+            // The stream moved, or something it needs is away: the same request is good in a moment.
+            NotLeaderOrFollower | NotCoordinator | CoordinatorNotAvailable | CoordinatorLoadInProgress | KafkaStorageError => 503,
             UnknownServerError => 500,
             _ => 400,
         }

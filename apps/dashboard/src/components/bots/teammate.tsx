@@ -10,7 +10,9 @@ import { sameHome, viewerBots, type BotRow, type SessionSummary } from "@/lib/bo
 import { blockerOf, type Blocker } from "@/lib/bot-blocker";
 import { colorVars, useBotColor } from "@/lib/bot-color";
 import { activeTurn, modelLabel, planOf, sessionLine, subjectLine } from "@/lib/bot-state";
+import { hasJob, whenItWorks } from "@/lib/bot-templates";
 import { routineWhen } from "@/lib/bot-together";
+import { localZone } from "@/lib/automations-ui";
 import { usePollWhenDown, useBotStream } from "@/lib/bots-live";
 import { useInbox } from "@/lib/bots-inbox";
 import { botAppHref, sessionHref, type PanelPane } from "@/lib/bots-panel";
@@ -435,7 +437,7 @@ export function Conversation({ bot: b, ctx, c, form, landing, onAccess }: { bot:
         onChanged: () => void c.reload(),
       }
     : null;
-  const empty = <Hello bot={b} off={off} onPick={(text) => setFill({ text, at: Date.now() })} />;
+  const empty = <Hello bot={b} off={off} manage={!!ctx?.options?.manage} onPick={(text) => setFill({ text, at: Date.now() })} />;
   // Markdown links are ordinary anchors. Keep this bot's access link in the current chat.
   const followAccess = (e: MouseEvent) => {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || !(e.target instanceof Element)) return;
@@ -500,27 +502,37 @@ export function Conversation({ bot: b, ctx, c, form, landing, onAccess }: { bot:
   );
 }
 
-/** An empty chat's first line: the bot saying hello in roll's words (not a recorded message), and a few things to ask. */
-function Hello({ bot: b, off, onPick }: { bot: BotRow; off: boolean; onPick: (text: string) => void }) {
+/**
+ * An empty chat's first line: the bot saying hello in roll's words (not a recorded message), and a few
+ * things to ask. One with a job and no routine yet asks when to do it, of whoever may make its
+ * routines: they settle that here, with the bot.
+ */
+function Hello({ bot: b, off, manage, onPick }: { bot: BotRow; off: boolean; manage: boolean; onPick: (text: string) => void }) {
+  const unset = useLoad(
+    manage && !off ? async () => hasJob((await viewerBots.instructions(b.owner, b.handle))?.text ?? "") && (await viewerBots.schedules(b.owner, b.handle))?.length === 0 : null,
+    [b.owner, b.handle],
+  );
+  const asks = unset.data ? whenItWorks(localZone()) : suggestions(b).map((q) => ({ label: q, text: q }));
   return (
     <div className="bot-arrive space-y-3">
       <div className="flex items-start gap-3">
         <BotAvatar owner={b.owner} handle={b.handle} avatar={b.avatar} size={36} asleep={off} look />
         <div className="min-w-0 pt-0.5">
           <p className="text-[14px] font-semibold tracking-[-0.02em]">Hi, I&apos;m {b.display_name}.</p>
-          <p className="mt-0.5 text-[13px] leading-relaxed text-muted">{b.role ? `${b.role.replace(/\.$/, "")}. Ask me anything.` : "Ask me anything."}</p>
+          <p className="mt-0.5 text-[13px] leading-relaxed text-muted">{unset.data ? "When should I do my job on my own? You can also just message me when you need me." : b.role ? `${b.role.replace(/\.$/, "")}. Ask me anything.` : "Ask me anything."}</p>
         </div>
       </div>
-      {!off && (
+      {/* Which ones is still being read: none yet, so none changes under a click. */}
+      {!off && !(manage && unset.status === "loading") && (
         <div className="flex flex-wrap gap-1.5 pl-12">
-          {suggestions(b).map((q) => (
+          {asks.map((q) => (
             <button
-              key={q}
+              key={q.label}
               type="button"
-              onClick={() => onPick(q)}
+              onClick={() => onPick(q.text)}
               className="rounded-full border border-line-2 px-3 py-1.5 text-[12.5px] text-muted transition-colors duration-150 hover:border-line-3 hover:bg-fg/[0.04] hover:text-fg outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
             >
-              {q}
+              {q.label}
             </button>
           ))}
         </div>
