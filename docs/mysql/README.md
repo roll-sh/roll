@@ -660,6 +660,8 @@ digits its column shows, and everything else has all of them; so has it here (`d
     with an ORDER BY or a LIMIT.
   - `SET z = IF(id > ?, ? / ?, ?) IN (SELECT …)`, sent 1, 3 and '5.5': a quotient that has more digits than it shows is nowhere among numbers, where IF or
     CASE hands it on beside a text, as a value and over a subquery that doesn't read the row around it. 1/2 is found, and 1/3 isn't.
+    (Here not with an IF or a CASE in it that has two quotients and no text of its own, `IF(id > ?, IF(id > ?, ? / ?, ? / ?), ?)`: a change stores 1 for
+    it where MySQL stores 0. Still to be repaired.)
   - `IF(id > 0, 1 / 3, 5.5) NOT IN (SELECT …)` of an UPDATE or DELETE without ORDER BY and LIMIT: a constant that IF, CASE, COALESCE or GREATEST hands
     on has the digits the choice shows, 0.3333.
 
