@@ -159,6 +159,8 @@ pub(crate) struct Faults {
     #[cfg(debug_assertions)]
     pub suspend: AtomicBool,
     pub fail_db: AtomicBool,
+    /// Each of its calls takes this long before it fails.
+    pub fail_after_ms: AtomicU64,
 }
 
 #[derive(Default)]
@@ -183,6 +185,7 @@ pub(crate) struct Inner {
     tick: OnceLock<Thread>,
     watchdog: OnceLock<Thread>,
     pub(crate) http: reqwest::Client,
+    pub(crate) looked: crate::hop::Looked,
 }
 
 /// A request (or unit of work) in flight on a key this node owns. While any guard of a key is
@@ -291,6 +294,7 @@ impl Inner {
     /// The backend, unless a test made it unreachable.
     fn backend(&self) -> Result<&dyn Backend> {
         if self.faults.fail_db.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(self.faults.fail_after_ms.load(Ordering::SeqCst)));
             return Err(Error::Fault("the cluster backend is unreachable from this node (test fault)"));
         }
         Ok(&*self.backend)
@@ -388,6 +392,10 @@ impl Inner {
         for k in keys {
             self.drop_held(&mut st, &k, "this node id was taken over by another process");
         }
+    }
+
+    pub(crate) fn has_member(&self, url: &str) -> bool {
+        self.state.lock().nodes.iter().any(|n| n.node.url == url)
     }
 
     pub(crate) fn refresh_nodes(&self) -> Result<()> {
@@ -967,6 +975,7 @@ impl Cluster {
             tick: OnceLock::new(),
             watchdog: OnceLock::new(),
             http,
+            looked: Default::default(),
         });
         let cluster = Cluster { inner: inner.clone(), threads: Mutex::new(Vec::new()) };
         // From here on, dropping `cluster` on an error leaves cleanly.
@@ -1063,7 +1072,7 @@ impl Cluster {
     /// Whether the node at `url` was alive when the members were last read (every heartbeat); one that
     /// drains is. It asks nobody: a node that stopped is missed for up to `node_ttl` and a heartbeat.
     pub fn is_alive(&self, url: &str) -> bool {
-        self.inner.state.lock().nodes.iter().any(|n| n.node.url == url)
+        self.inner.has_member(url)
     }
 
     /// The node `key` belongs on: rendezvous hashing over the live, non-draining nodes.
@@ -1448,6 +1457,13 @@ impl Cluster {
     #[doc(hidden)]
     pub fn fault_db(&self, on: bool) {
         self.inner.faults.fail_db.store(on, Ordering::SeqCst);
+    }
+
+    /// Test hook: every backend call of this node gets no answer, and fails after `wait`.
+    #[doc(hidden)]
+    pub fn fault_db_silent(&self, wait: Duration) {
+        self.inner.faults.fail_after_ms.store(wait.as_millis() as u64, Ordering::SeqCst);
+        self.fault_db(true);
     }
 
     /// Test hook: die without cleaning up (no `Lost`, no releases, the row stays), like a

@@ -12,16 +12,44 @@ let count = 0;
 // When the newest row that isn't done changed (unix ms): it moves for a new reply on a row that
 // was unread already, which the count doesn't show.
 let latest = 0;
+let counted = false;
 let readers = 0;
 const listeners = new Set<() => void>();
 
-export function refreshInboxCount() {
+/** An unread row, as much as says which space it's in. */
+export interface UnreadRow {
+  id: string;
+  repo: string;
+  subject: { id: string };
+}
+/** The newest hundred unread, read only while a space shows its own (`useUnread`). */
+let unread: UnreadRow[] | null = null;
+let unreadFor = "";
+let wanted = 0;
+function readUnread() {
+  const now = `${count} ${latest}`;
+  if (!wanted || !counted || unreadFor === now) return;
+  unreadFor = now;
+  const got = (rows: UnreadRow[]) => {
+    if (unreadFor !== now) return;
+    unread = rows;
+    for (const l of listeners) l();
+  };
+  if (!count) return got([]);
+  callQuiet<UnreadRow[]>("/v1/code/inbox?unread=true&limit=100").then(got, () => void (unreadFor === now && (unreadFor = "")));
+}
+
+/** `marked`: rows were marked here, so which ones are unread changed though their number may not have. */
+export function refreshInboxCount(marked = false) {
   void callQuiet<{ unread: number; latest?: number }>("/v1/code/inbox/count").then(
     (c) => {
-      if (c.unread === count && (c.latest ?? 0) === latest) return;
+      counted = true;
+      if (marked) unreadFor = "";
+      if (c.unread === count && (c.latest ?? 0) === latest) return readUnread();
       count = c.unread;
       latest = c.latest ?? 0;
       for (const l of listeners) l();
+      readUnread();
     },
     () => {},
   );
@@ -50,4 +78,15 @@ export function useInboxCount(): number {
 /** The inbox reads this alongside `useInboxCount`, which already polls for both values. */
 export function useInboxLatest(): number {
   return useSyncExternalStore(subscribe, () => latest, () => 0);
+}
+
+/** What's unread, to tell which space it's in (`null`: not read yet, or not `want`ed). */
+export function useUnread(want: boolean): UnreadRow[] | null {
+  useEffect(() => {
+    if (!want) return;
+    wanted++;
+    readUnread();
+    return () => void wanted--;
+  }, [want]);
+  return useSyncExternalStore(subscribe, () => (want ? unread : null), () => null);
 }

@@ -125,7 +125,8 @@ async fn a_stream_doesnt_outlive_its_databases_lease() {
 }
 
 /// A node that lost its lease can't know whether the next owner saw what it just did. So it says
-/// neither that it's done nor that it isn't, also if the lease is its own again by then.
+/// neither that it's done nor that it isn't, also if the lease is its own again by then. Nor does it say how large what it
+/// still has open is: that would replace what the next owner wrote.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nothing_is_answered_for_a_lease_that_was_lost_meanwhile() {
     let (shared, store) = (Shared::new("sqlite_lost"), MemoryStore::new());
@@ -154,6 +155,9 @@ async fn nothing_is_answered_for_a_lease_that_was_lost_meanwhile() {
         other.release_if_idle(&key, Duration::ZERO, || true);
         cluster.acquire(&key).is_ok_and(|e| e.is_some()) && cluster.owns(&key)
     };
+    let size = || a.sqlite.engine.size_now(&id, &format!("sqlite/{id}"), Duration::ZERO);
+    a.ok("POST", &format!("/v1/sqlite/databases/{id}/query"), json!({ "sql": "CREATE TABLE t (a)" })).await;
+    assert!(size().is_some());
     // What each request does while it runs.
     for (what, lost) in [("nothing", false), ("loses it", true), ("has it back", true)] {
         let ask = Request::post("/").body(Body::empty()).unwrap();
@@ -161,7 +165,11 @@ async fn nothing_is_answered_for_a_lease_that_was_lost_meanwhile() {
             assert!(cluster.owns(&key));
             if lost {
                 cluster.fault_db(true);
-                until("lost", &|| !cluster.owns(&key)).await;
+                // (At that moment, before what is open is let go for it.)
+                while cluster.owns(&key) {
+                    tokio::time::sleep(Duration::from_micros(200)).await;
+                }
+                assert!(size().is_none());
             }
             if what == "has it back" {
                 until("b takes it", &|| other.acquire(&key).unwrap().is_some()).await;
@@ -288,9 +296,21 @@ async fn a_database_whose_worker_stands_still_moves_as_any_other() {
             let a = a.clone();
             tokio::spawn(async move { a.data(&t, endless).await })
         }).collect();
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let still = workers(&mark).into_iter().filter(|w| stopped(*w)).count();
-        assert!(if places == 1 { (3..=6).contains(&still) } else { still == 0 }, "{still}");
+        // (One without a statement stands still too, and they take turns while they are looked at one by one: so this waits for a look
+        // at all six that shows it.)
+        let mut saw = (0, 0);
+        let seen = async {
+            loop {
+                let all = workers(&mark);
+                saw = (all.len(), all.iter().filter(|w| stopped(**w)).count());
+                if saw.0 == 6 && if places == 1 { saw.1 >= 3 } else { saw.1 == 0 } {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let seen = tokio::time::timeout(Duration::from_secs(10), seen).await;
+        assert!(seen.is_ok(), "{places} places: at the last look {} of {} workers stood still", saw.1, saw.0);
         // (It's its own that stands still at this moment.)
         while places == 1 && !stopped(worker) {
             tokio::time::sleep(Duration::from_millis(1)).await;

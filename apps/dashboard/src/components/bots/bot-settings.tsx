@@ -37,9 +37,9 @@ export type SettingsGroup = (typeof SETTINGS_GROUPS)[number];
  * A bot's profile (docs/code/bots.md §10.2), the sheet that slides over its chat: who it is (a large
  * living head, its name edited in place, its handle and the "bot" chip), its look (faces as real
  * heads and the ten colours, applied at once), what it does in one line, and everything else folded
- * to one line that says its current value: Instructions, Memory, Model, Who pays, Access, Routines,
+ * to one line that says its current value: Job description, Memory, Model, Who pays, Access, Routines,
  * Activity, Advanced. Changes apply at once with a quiet "Saved" (Undo where it's cheap); only the
- * instructions, a document, have a Save.
+ * job description, a document, has a Save.
  */
 export function ProfileBody({ bot: b, ctx, viewer, onChanged, open: first = null, visible = true }: { bot: BotRow; ctx: OwnerContext | null; viewer: string | null; onChanged: (b: BotRow) => void; open?: SettingsGroup | null; visible?: boolean }) {
   const [open, setOpen] = useState<SettingsGroup | null>(first === "look" ? null : first);
@@ -63,7 +63,7 @@ export function ProfileBody({ bot: b, ctx, viewer, onChanged, open: first = null
     <div className="pb-8">
       <Identity bot={b} onChanged={onChanged} />
       <div className="divide-y divide-line border-t border-line">
-        {g("work", "Instructions", `Version ${b.instructions_rev}`, <InstructionsEditor owner={b.owner} handle={b.handle} onSaved={(rev) => onChanged({ ...b, instructions_rev: rev })} />)}
+        {g("work", "Job description", `Version ${b.instructions_rev}`, <InstructionsEditor owner={b.owner} handle={b.handle} onSaved={(rev) => onChanged({ ...b, instructions_rev: rev })} />)}
         {g("memory", "Memory", "What it remembers", <MemoryList owner={b.owner} handle={b.handle} />)}
         {g("model", "Model", `${modelLabel(b, ctx?.options?.homes)}${b.effort ? `, ${b.effort}` : ""} · ${b.home.label}`, <ModelForm bot={b} ctx={ctx} onSave={patch} />)}
         {g("pays", "Who pays", decision?.kind === "run" ? upper(runsOn(decision.credential, null).replace(/^runs on /, "")) : "Nothing yet", ctx ? <RunsOnForm bot={b} ctx={ctx} onSave={patch} /> : <Rows n={3} />)}
@@ -936,7 +936,7 @@ export function auditLine(a: AuditEntry, owner = false): string {
   if (!owner || !BOT_ACTIONS.has(a.action)) return line;
   const who = a.bot ? (a.bot.startsWith("@") ? a.bot : `@${a.bot}`) : "a bot";
   const whose = a.bot ? `${who}'s` : "a bot's";
-  if (a.action === "instructions") return line.replace("instructions", `${whose} instructions,`);
+  if (a.action === "instructions") return line.replace("the job description", `${whose} job description`);
   if (a.action === "turn.credential" || a.action === "turn.refused") return line.replace("a turn", `a turn of ${who}`).replace(/\bit (was|had|has|can't)\b/, `${a.bot ? who : "the bot"} $1`);
   if (a.action.startsWith("schedule.")) return line.replace("a schedule", `a schedule of ${who}`);
   return line.replace(/\bits\b/g, whose).replace(/\bit\b/g, who);
@@ -961,7 +961,7 @@ function auditWords(a: AuditEntry): string {
       return `set what it may touch: ${named}${repos.length > 3 ? ` and ${repos.length - 3} more` : ""}`;
     }
     case "instructions":
-      return `saved instructions version ${s("rev")}`;
+      return `saved the job description, version ${s("rev")}`;
     case "memory.add":
       return "added to its memory";
     case "memory.edit":

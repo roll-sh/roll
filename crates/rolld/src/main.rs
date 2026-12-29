@@ -173,6 +173,9 @@ struct Args {
     /// roll mysql is being tried out: the same.
     #[arg(long, env = "ROLL_MYSQL_TRIAL", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true", default_value = "false")]
     mysql_trial: bool,
+    /// roll apps is being tried out: the same. What an admin's service serves is everybody's to visit.
+    #[arg(long, env = "ROLL_APPS_TRIAL", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true", default_value = "false")]
+    apps_trial: bool,
     /// This node's name in object storage (unique per host).
     #[arg(long, env = "ROLL_NODE", default_value = "local")]
     node: String,
@@ -489,7 +492,7 @@ impl Args {
 
     /// The products that only roll's admins have yet (`roll_access::Config::trial`).
     fn trial(&self) -> Products {
-        [(self.sqlite_trial, Product::Sqlite), (self.mysql_trial, Product::Mysql)].into_iter().filter(|(on, _)| *on).map(|(_, p)| p).collect()
+        [(self.sqlite_trial, Product::Sqlite), (self.mysql_trial, Product::Mysql), (self.apps_trial, Product::Apps)].into_iter().filter(|(on, _)| *on).map(|(_, p)| p).collect()
     }
 }
 
@@ -700,6 +703,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     if let Some(p) = &postgres {
         p.join(&cluster)?;
     }
+    if args.code.cluster.system_database.as_deref().is_some_and(|u| !u.is_empty()) {
+        logs::watch_system_database(cluster.node_id().to_string());
+    }
     // roll sqlite and roll mysql: one log between them, on the node's cluster.
     let mut databases = databases::Databases::start(&args, &home, &storage, &cluster, on).await?;
     if let Some(d) = &databases {
@@ -868,6 +874,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     auth.sessions(sessions.clone(), &accounts.config().api_url);
     // Billing asks whether an account is an admin's (roll's own, billed nothing).
     billing_orgs.set_accounts(accounts.clone());
+    // (Once it's known who is roll's own.)
+    if let Some(a) = &apps {
+        a.apps.set_payers(std::sync::Arc::new(apps::Payers { workspace: workspace.clone(), orgs: billing_orgs.clone() }));
+    }
     if let Some(d) = &databases {
         d.mailed_by(&workspace, &accounts, &args.web_url);
     }
@@ -1619,14 +1629,17 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
 
     // Everything that serves until it fails; any of them ending ends the process.
     type Serving<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + 'a>>;
-    let mut serving: Vec<Serving<'_>> = vec![Box::pin(edge::serve(edge))];
+    // They're polled by one task, this one, which accepts most products' connections. So whatever does more than that has a task
+    // of its own (`apart`).
+    let mut serving: Vec<Serving<'_>> = vec![Box::pin(apart(edge::serve(edge)))];
     if let Some(p) = &postgres {
         let (proxy, addr) = (p.proxy.clone(), args.proxy);
         serving.push(Box::pin(async move { proxy.serve_listener(listen::bind(addr)?).await }));
-        serving.push(Box::pin(async {
-            reconciler::run(p.control.clone()).await;
+        let control = p.control.clone();
+        serving.push(Box::pin(apart(async move {
+            reconciler::run(control).await;
             Ok(())
-        }));
+        })));
     }
     let redis_listeners = redis.as_mut().and_then(|r| r.listeners.take());
     if let (Some(r), Some((resp, http))) = (&redis, redis_listeners) {
@@ -1644,10 +1657,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     let kafka = streams.as_mut().and_then(|s| s.kafka.take());
     if let (Some(s), Some(kafka)) = (&streams, kafka) {
         serving.push(Box::pin(stream_broker::server::serve_on(s.broker.clone(), kafka)));
-        serving.push(Box::pin(async {
-            s.broker.clone().run().await;
+        let broker = s.broker.clone();
+        serving.push(Box::pin(apart(async move {
+            broker.run().await;
             Ok(())
-        }));
+        })));
     }
     if let Some(st) = storage_svc.as_mut() {
         let serve = st.serve();
@@ -1716,10 +1730,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         }
     };
     // Both listeners until both are done: the shared one may stop long before the other.
-    let api = async move {
+    let api = apart(async move {
         let (a, b) = tokio::join!(shared, own);
         a.and(b)
-    };
+    });
     tokio::pin!(api);
     // Written once the branches above it have been polled: every listener is bound by then. Under
     // the supervisor, once the edge has a certificate to serve, this process says it's ready
@@ -1806,8 +1820,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     last_flush::end_process_after(limit);
     if let Err(e) = &ended {
         tracing::error!(error = format!("{e:#}"), "stopping: serving failed");
-        // Clients mustn't go on writing to a product that has stored its rest.
+        // Clients mustn't go on writing to a product that has stored its rest, nor other nodes for theirs.
         edge::close();
+        let _ = close.send(true);
     }
     type Flushes = Vec<(&'static str, futures::future::BoxFuture<'static, anyhow::Result<()>>)>;
     // The two that confirm writes before they're stored come first, and again as the last step.
@@ -2262,6 +2277,14 @@ impl StopSignals {
             Signal::Stop
         }
     }
+}
+
+/// `work` on a task of its own, for as long as this is polled: what waits there keeps nothing waiting here, nor the other way round.
+async fn apart<T: Send + 'static, E: From<tokio::task::JoinError> + Send + 'static>(work: impl std::future::Future<Output = Result<T, E>> + Send + 'static) -> Result<T, E> {
+    let mut task = tokio::task::JoinSet::new();
+    task.spawn(work);
+    // (Dropped with this, it ends the task.)
+    task.join_next().await.expect("one task")?
 }
 
 /// The control API on `listener` until `stop` resolves, then its requests in flight. `stop` says

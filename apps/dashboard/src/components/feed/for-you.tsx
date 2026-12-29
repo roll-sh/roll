@@ -146,7 +146,7 @@ const Note = ({ children }: { children: string }) => <p className="border-y bord
  * at once and tells the API to keep what it's about out.
  */
 export function ForYou({ now }: { now: number }) {
-  const first = useKnown<Feed>(FEED_PATH, { person: true });
+  const first = useKnown<Feed>(FEED_PATH);
   // The pages read so far. Once there's a second one the list is its own: a new first page would move what's being read.
   const [read, setRead] = useState<Feed | null>(null);
   const [more, setMore] = useState(false);
@@ -209,7 +209,7 @@ export function ForYou({ now }: { now: number }) {
 
 /** Who a person might follow next: nothing when there's nobody, or it can't be said. */
 export function SuggestedPeople() {
-  const found = useKnown<Suggestions>(SUGGESTIONS_PATH, { person: true }).value;
+  const found = useKnown<Suggestions>(SUGGESTIONS_PATH).value;
   if (!found?.people.length) return null;
   return (
     <section>

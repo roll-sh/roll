@@ -69,7 +69,7 @@ export function ConfirmedPage({ error }: { error?: string }) {
   return (
     <main className="grid min-h-svh place-items-center bg-bg px-4 text-center">
       <div className="arrive max-w-[24rem]">
-        <ProofMark name={user?.name || user?.handle || "you"} by={<HorizonMark size={26} />} state={error ? "still" : "done"} />
+        <ProofMark name={user?.handle || user?.name || "you"} by={<HorizonMark size={26} />} state={error ? "still" : "done"} />
         <h1 className="mt-6 text-[2rem] leading-[1.05] font-semibold tracking-[-0.045em]">{error ? "Not confirmed" : "It's you"}</h1>
         <p role={error ? "alert" : undefined} className="mt-3 text-[14px] leading-relaxed text-muted">
           {error ? (ERRORS[error] ?? "That didn't work. Try again.") : "roll goes on where you left it."} You can close this window.

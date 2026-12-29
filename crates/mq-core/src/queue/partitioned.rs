@@ -58,7 +58,7 @@ fn partition_for(msg: &Message, n: usize, rr: &mut usize) -> usize {
 }
 
 /// Start the logical queue over already-running partitions.
-pub fn spawn(meta: QueueMeta, kind: QueueType, parts: Vec<QueueRef>) -> QueueRef {
+pub fn spawn(meta: QueueMeta, kind: QueueType, parts: Vec<QueueRef>, host: Arc<dyn engine::QueueHost>) -> QueueRef {
     let (tx, mut rx) = mpsc::channel(4096);
     let shared = Arc::new(QueueShared::default());
     let me = Arc::new(QueueHandle::new(meta, kind, shared.clone(), tx));
@@ -221,14 +221,19 @@ pub fn spawn(meta: QueueMeta, kind: QueueType, parts: Vec<QueueRef>) -> QueueRef
                         let _ = reply.send(Err(AmqpError::precondition(format!("queue '{}' in vhost '{}' is not empty", me.meta.name, me.meta.vhost))));
                         continue;
                     }
-                    shared.deleted.store(true, Ordering::Release);
                     let mut total = 0;
                     for p in parts.iter() {
                         let (r, rx) = oneshot::channel();
-                        if p.send(QueueCmd::Delete { if_unused: false, if_empty: false, reply: r }).await.is_ok() {
-                            total += rx.await.ok().and_then(|r| r.ok()).unwrap_or(0);
+                        let _ = p.send(QueueCmd::Delete { if_unused: false, if_empty: false, reply: r }).await;
+                        match rx.await {
+                            Ok(Ok(n)) => total += n,
+                            _ => tracing::warn!(vhost = %me.meta.vhost, queue = %me.meta.name, "a part of a queue couldn't be deleted; its log stays in storage"),
                         }
                     }
+                    // Only now: once its row is gone the other nodes let go of their parts, and those
+                    // not deleted by then never would be.
+                    shared.deleted.store(true, Ordering::Release);
+                    host.queue_removed(&me.meta.name);
                     let _ = reply.send(Ok(total));
                     break;
                 }

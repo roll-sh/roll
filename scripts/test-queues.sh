@@ -11,7 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 MQ=($(ls -d crates/mq-* 2>/dev/null))
-PATHS=("${MQ[@]}" crates/rolld crates/roll-cli tests/queues deploy/queues Cargo.toml Cargo.lock
+PATHS=("${MQ[@]}" crates/rolld crates/roll-cli tests/queues tests/support deploy/queues Cargo.toml Cargo.lock
        scripts/test-queues.sh scripts/test-queues-clients.sh .github/workflows/queues.yml)
 STAMP=target/.test-queues.hash
 

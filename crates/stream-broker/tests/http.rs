@@ -125,6 +125,8 @@ async fn produce_formats_and_partitioning() {
     let tb = TestBroker::start("http-produce").await;
     let (c, base) = (client(), format!("{}/v1/streams/test", tb.http));
     create_topic(&c, &tb.http, "test", "events", 4).await;
+    // (The first record is from 2023: retention would take it at any time.)
+    ok(c.patch(format!("{base}/topics/events")).json(&json!({ "configs": { "retention.ms": "-1" } }))).await;
     let url = format!("{base}/topics/events/records");
 
     // One JSON record, with a key, headers and a timestamp.
@@ -190,6 +192,8 @@ async fn stateless_reads_offsets_timestamps_long_poll() {
     let tb = TestBroker::start("http-read").await;
     let (c, base) = (client(), format!("{}/v1/streams/test", tb.http));
     create_topic(&c, &tb.http, "test", "log", 1).await;
+    // (Its records are from 1970: retention would take them at any time.)
+    ok(c.patch(format!("{base}/topics/log")).json(&json!({ "configs": { "retention.ms": "-1" } }))).await;
     let url = format!("{base}/topics/log/records");
     let recs: Vec<Value> = (0..100).map(|i| json!({ "value": i, "timestamp": 1_000_000 + i * 1000 })).collect();
     ok(c.post(&url).json(&recs)).await;

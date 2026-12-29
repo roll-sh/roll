@@ -59,6 +59,30 @@ pub fn as_shown_beside(e: &mut Expr, other: &Type) {
     }
 }
 
+/// A choice whose constants have the digits that it shows itself; anything else as it is.
+pub fn as_chosen(e: &mut Expr) {
+    if e.ty.kind == Kind::Decimal && e.ty.scale != NOT_FIXED {
+        cut_constants(e, e.ty.scale);
+    }
+}
+
+fn cut_constants(e: &mut Expr, scale: u8) {
+    let of = |e: &mut Expr| match &mut e.kind {
+        ExprKind::Const(Value::Decimal(d)) if d.scale() > scale => *d = d.round(scale).unwrap_or(*d),
+        _ => crate::walk::deeper(|| cut_constants(e, scale)),
+    };
+    match &mut e.kind {
+        ExprKind::Call { function, args } => match function.0.name() {
+            "if" => args.iter_mut().skip(1).for_each(of),
+            "coalesce" | "ifnull" | "greatest" | "least" => args.iter_mut().for_each(of),
+            _ => {}
+        },
+        ExprKind::Case { whens, otherwise } => whens.iter_mut().map(|w| &mut w.1).chain(otherwise.as_deref_mut()).for_each(of),
+        ExprKind::Switch { whens, otherwise, .. } => whens.iter_mut().map(|w| &mut w.2).chain(otherwise.as_deref_mut()).for_each(of),
+        _ => {}
+    }
+}
+
 /// How MySQL finds the rows of IN or EXISTS that is a condition by itself.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Found {
@@ -121,12 +145,16 @@ pub fn with_all(query: &mut Query, further: bool) {
         let input = if let Op::Filter { input, .. } = &mut Arc::make_mut(input).op { input } else { input };
         if let Op::Aggregate { input: rows, keys, aggregates, rollup: false, .. } = &input.op && aggregates.is_empty() {
             *input = Arc::new(planner::project(Node::clone(rows), keys.clone()));
+        } else if let Op::Aggregate { aggregates, rollup: false, shown, .. } = &mut Arc::make_mut(input).op && aggregates.iter().all(|a| a.func.is_none()) {
+            // (Its columns beside the keys, one row's of each group.)
+            *shown = false;
         }
     }
     if further && let Op::Project { input, exprs } = &mut query.root.op && matches!(exprs[0].kind, ExprKind::Slot(_)) {
         let input = if let Op::Filter { input, .. } = &mut Arc::make_mut(input).op { input } else { input };
-        if let Op::Derived { query, shown, .. } = &mut Arc::make_mut(input).op && !query.apart {
+        if let Op::Derived { query, shown, .. } = &mut Arc::make_mut(input).op && (!query.apart || takes_conditions(query)) {
             *shown = false;
+            crate::walk::deeper(|| with_all(Arc::make_mut(query), true));
         }
     }
     let Op::Set { first, rest } = &mut query.root.op else { return };
@@ -146,6 +174,25 @@ pub fn with_all(query: &mut Query, further: bool) {
             }
         }
         arm.columns.iter_mut().filter(|c| c.ty.kind == Kind::Decimal).for_each(|c| c.ty.scale = NOT_FIXED);
+    }
+}
+
+/// MySQL asks `constant = column` inside this derived table, before anything of it is written down: not where that would find other rows, with a
+/// LIMIT, over a window or of a group's aggregate, and not of a UNION whose arms aren't all DECIMALs.
+fn takes_conditions(query: &Query) -> bool {
+    let root = if let Op::Distinct { input, .. } = &query.root.op { input } else { &query.root };
+    match &root.op {
+        Op::Project { input, exprs } => {
+            let of_decimals = !matches!(&exprs[0].kind, ExprKind::Cast(its) if its.ty.kind != Kind::Decimal);
+            let input = if let Op::Filter { input, .. } = &input.op { input } else { input };
+            of_decimals && match &input.op {
+                Op::Aggregate { keys, aggregates, .. } => keys.is_empty() || aggregates.iter().all(|a| a.func.is_none()),
+                Op::Window { .. } | Op::Limit { .. } | Op::Sort { .. } => false,
+                _ => true,
+            }
+        }
+        Op::Set { first, rest } => rest.iter().all(|(op, _, q)| *op == SetOp::Union && crate::walk::deeper(|| takes_conditions(q))) && takes_conditions(first),
+        _ => false,
     }
 }
 

@@ -79,6 +79,10 @@ pub trait ConsumerSink: Send + Sync {
     fn deliver(&self, d: Delivery);
     /// The broker cancelled the consumer (queue deleted, moved, or failed over).
     fn cancelled(&self, tag: &str);
+    /// Of what it was handed, what its client hasn't got as far as is known here: that isn't a delivery yet.
+    fn unseen(&self) -> Vec<u64> {
+        Vec::new()
+    }
     /// Single active consumer: this consumer became (in)active.
     fn activated(&self, _tag: &str, _active: bool) {}
     /// A delivery wasn't acknowledged within the consumer timeout.
@@ -236,11 +240,19 @@ pub struct QueueShared {
     pub settles: SettleLane,
     /// It's asked to stop: what takes long in its log breaks off ([`cut`]).
     pub(crate) stopping: watch::Sender<bool>,
+    /// Set once it's deleted here: whether its row is, too.
+    pub(crate) row_gone: watch::Sender<Option<bool>>,
     /// Declared, but its log can't be opened yet ([`unopened`]).
     pub(crate) unopened: AtomicBool,
 }
 
 impl QueueShared {
+    /// It's deleted, and so is its row: by its owner, on another node.
+    pub fn gone(&self) {
+        self.row_gone.send_replace(Some(true));
+        self.deleted.store(true, Ordering::Release);
+    }
+
     /// Whoever looks for the queue's owner stops looking.
     pub fn give_up(&self) {
         self.stopping.send_replace(true);

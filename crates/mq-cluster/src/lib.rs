@@ -364,14 +364,17 @@ impl Cluster {
         // A store that says when something changed (Postgres' notifications) is read then, and
         // every `SAFETY` besides in case one was missed; others every `config.follow`.
         const SAFETY: Duration = Duration::from_secs(5);
+        // After something failed.
+        const AGAIN: Duration = Duration::from_secs(1);
         let mut changed = self.meta.changed();
         loop {
             let mut gone = false;
+            let Some(missed) = self.broker().map(|b| b.picture.has_missed()) else { return };
             match changed.as_mut() {
                 Some(rx) => {
                     tokio::select! {
                         r = rx.changed() => gone = r.is_err(),
-                        _ = tokio::time::sleep(SAFETY) => {}
+                        _ = tokio::time::sleep(if missed { AGAIN } else { SAFETY }) => {}
                     }
                     // A burst of writes (a client declaring its topology) is read as one batch.
                     tokio::time::sleep(self.config.follow.min(Duration::from_millis(20))).await;
@@ -385,25 +388,24 @@ impl Cluster {
                 return;
             }
             let from = self.version.load(Ordering::Acquire) as i64;
-            let (changes, latest) = match self.meta.changes_since(from).await {
+            let read = self.meta.changes_since(from).await;
+            let Some(broker) = self.broker() else { return };
+            broker.picture.read(read.is_ok());
+            let (changes, latest) = match read {
                 Ok(c) => c,
                 Err(e) => {
                     warn!(error = %e, "change feed read failed");
+                    tokio::time::sleep(AGAIN).await;
                     continue;
                 }
             };
-            let Some(broker) = self.broker() else { return };
-            let mut seen = HashSet::new();
-            for ch in changes {
-                // Reconcile each key once per batch; it reads the current value anyway.
-                if seen.insert((ch.kind.clone(), ch.key.clone()))
-                    && let Err(e) = broker.apply_change(&ch.kind, &ch.key).await
-                {
-                    warn!(kind = %ch.kind, key = %ch.key, error = %e, "failed to apply metadata change");
-                }
-                if ch.kind == mq_core::meta::kind::QUEUE {
-                    self.keep_log(&ch.key).await;
-                }
+            let queues: Vec<String> = changes.iter().filter(|ch| ch.kind == mq_core::meta::kind::QUEUE).map(|ch| ch.key.clone()).collect();
+            // Those that fail stay with the broker, which tries them again the next time.
+            if missed || !changes.is_empty() {
+                broker.apply_changes(changes.into_iter().map(|ch| (ch.kind, ch.key)).collect()).await;
+            }
+            for row in queues {
+                self.keep_log(&row).await;
             }
             self.version.store(latest.max(from) as u64, Ordering::Release);
         }
@@ -559,10 +561,18 @@ impl Cluster {
         self.conns.lock().retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), Arc::as_ptr(&conn)));
     }
 
+    /// Whether `queue` is still the one that runs here for `key`.
+    fn runs(&self, key: &str, queue: &Arc<OwnedQueue>) -> bool {
+        self.owned.read().get(key).is_some_and(|q| Arc::ptr_eq(q, queue))
+    }
+
+    /// One request after the other, whatever queue it's for. So nothing in here waits for a queue to
+    /// answer: a request takes its place among the queue's, and a task sees to the answer.
     async fn handle(self: &Arc<Self>, conn: &Arc<ServerConn>, id: u64, req: Req, blobs: Vec<Bytes>) {
         let key = match &req {
             Req::Credit { sub, n } => {
                 if let Some(s) = conn.subs.lock().get(sub) {
+                    s.sink.grant(*n);
                     s.sink.credit.fetch_add(*n, Ordering::AcqRel);
                     s.queue.wake();
                 } else if let Some(s) = conn.chunk_subs.lock().get(sub) {
@@ -656,17 +666,41 @@ impl Cluster {
             }
             Req::Consume { sub, channel, conn: cid, tag, no_ack, exclusive, priority, credit, .. } => {
                 let args = blobs.into_iter().next().and_then(|mut b| FieldTable::decode(&mut b).ok()).unwrap_or_default();
-                let sink = Arc::new(RemoteSink { sub, tx: conn.tx.clone(), credit: AtomicU32::new(credit), paused: owned.paused.clone() });
+                let sink = Arc::new(RemoteSink { sub, tx: conn.tx.clone(), credit: AtomicU32::new(credit), paused: owned.paused.clone(), sent: Default::default() });
                 let spec = ConsumerSpec { tag: Arc::from(tag.as_str()), channel, conn: cid, no_ack, exclusive, priority, args, sink: sink.clone() };
                 conn.channels.lock().insert((key.clone(), channel));
-                match q.consume(spec).await {
-                    Ok(()) => {
-                        conn.subs.lock().insert(sub, ServerSub { key, channel, queue: q.clone(), sink });
-                        conn.reply(rpc::ok_frame(id, Value::Null, vec![]));
-                        q.wake();
-                    }
-                    Err(e) => conn.reply(rpc::err_frame(id, &e)),
+                // (Before it delivers: credit for that may come before the queue's answer is sent.)
+                conn.subs.lock().insert(sub, ServerSub { key: key.clone(), channel, queue: q.clone(), sink });
+                // A queue that's handed over is taken out of `owned` first, and then who subscribed is
+                // told: so either they are, or it's seen here.
+                if !self.runs(&key, &owned) {
+                    conn.subs.lock().remove(&sub);
+                    conn.reply(rpc::moved_frame(id));
+                    return;
                 }
+                let (tx, rx) = oneshot::channel();
+                let sent = q.send(QueueCmd::Consume { spec: Box::new(spec), reply: tx }).await;
+                // A queue that waits for its log doesn't answer, and what this connection says about
+                // other queues mustn't wait for that.
+                tokio::spawn(async move {
+                    let answer = match sent {
+                        Ok(()) => rx.await.ok(),
+                        Err(_) => None,
+                    };
+                    let refused = match answer {
+                        Some(Ok(())) => {
+                            reply.reply(rpc::ok_frame(id, Value::Null, vec![]));
+                            q.wake();
+                            return;
+                        }
+                        Some(Err(e)) => rpc::err_frame(id, &e),
+                        // It stopped without an answer. An error would end the consumer, and the queue
+                        // may only have moved.
+                        None => rpc::moved_frame(id),
+                    };
+                    reply.subs.lock().remove(&sub);
+                    reply.reply(refused);
+                });
             }
             Req::Cancel { sub, channel, tag, .. } => {
                 conn.subs.lock().remove(&sub);
@@ -723,11 +757,18 @@ impl Cluster {
                 });
             }
             Req::Delete { if_unused, if_empty, .. } => {
+                let here = parse_key(&key).and_then(|(vhost, name, _)| self.broker()?.vhost(&vhost).and_then(|vh| Some((vh.queue(&name)?, vh))));
                 tokio::spawn(async move {
                     let (tx, rx) = oneshot::channel();
                     let r = match q.send(QueueCmd::Delete { if_unused, if_empty, reply: tx }).await {
                         Ok(()) => rx.await.unwrap_or_else(|_| Err(AmqpError::not_found("queue gone"))),
                         Err(e) => Err(e),
+                    };
+                    // One node sees to the row: this one. (That of a queue in parts goes after the last
+                    // of them, and whoever deletes them sees to it.)
+                    let r = match (r, here) {
+                        (Ok(n), Some((q, vh))) if q.is_deleted() => vh.row_gone(&q).await.map(|()| n),
+                        (r, _) => r,
                     };
                     match r {
                         Ok(n) => reply.reply(rpc::ok_frame(id, json!(n), vec![])),
@@ -796,14 +837,30 @@ impl Cluster {
                 let reg = broker.next_id();
                 let sink = Arc::new(RemoteChunkSink { sub, tx: conn.tx.clone(), credit: AtomicU32::new(credit), max_bytes, paused: owned.paused.clone() });
                 let cs = ChunkSubscription { id: reg, conn: cid, tag: Arc::from(tag.as_str()), offset: offset.into(), filters, match_unfiltered, properties, sink: sink.clone() };
-                match q.stream_subscribe(cs).await {
-                    Ok(next) => {
-                        conn.chunk_subs.lock().insert(sub, ChunkServerSub { key, queue: q.clone(), reg, sink });
-                        conn.reply(rpc::ok_frame(id, json!({ "next": next }), vec![]));
-                        q.wake();
-                    }
-                    Err(_) => conn.reply(rpc::moved_frame(id)),
+                // As with a consumer above.
+                conn.chunk_subs.lock().insert(sub, ChunkServerSub { key: key.clone(), queue: q.clone(), reg, sink });
+                if !self.runs(&key, &owned) {
+                    conn.chunk_subs.lock().remove(&sub);
+                    conn.reply(rpc::moved_frame(id));
+                    return;
                 }
+                let sent = q.stream_subscribing(cs).await;
+                tokio::spawn(async move {
+                    let next = match sent {
+                        Ok(rx) => rx.await.ok(),
+                        Err(_) => None,
+                    };
+                    match next {
+                        Some(next) => {
+                            reply.reply(rpc::ok_frame(id, json!({ "next": next }), vec![]));
+                            q.wake();
+                        }
+                        None => {
+                            reply.chunk_subs.lock().remove(&sub);
+                            reply.reply(rpc::moved_frame(id));
+                        }
+                    }
+                });
             }
             Req::StreamResolve { offset, .. } => {
                 tokio::spawn(async move {

@@ -519,7 +519,7 @@ async fn a_stop_waits_for_the_answers_under_way() {
 
 #[tokio::test]
 async fn a_spliced_connection_reaches_the_owner_with_its_first_bytes() {
-    use roll_edge::splice::{Handlers, Hop, Signer, splice};
+    use roll_edge::splice::{Handlers, Hop, Signer, connect};
     let signer = Signer::new("cluster-secret-0123456789").unwrap();
     let handlers = Handlers::default();
     // The owner's product: everything it reads, said back with what it was told.
@@ -538,19 +538,49 @@ async fn a_spliced_connection_reaches_the_owner_with_its_first_bytes() {
     let owner = format!("http://{}", spawn_router(roll_edge::splice::router(signer.clone(), handlers)).await);
     let hop = Hop { product: "echo".into(), tenant: "t1".into(), client: "203.0.113.9:5000".parse().unwrap(), sni: Some("t1.redis.r1.roll.test".into()), login: None, hops: 0 };
 
-    let (mut client, here) = tokio::io::duplex(1 << 16);
-    let (o, s, h) = (owner.clone(), signer.clone(), hop.clone());
-    let spliced = tokio::spawn(async move { splice(here, &o, &s, &h, b"AUTH t1\r\n").await });
-    client.write_all(b"PING\r\n").await.unwrap();
-    client.shutdown().await.unwrap();
+    let mut there = connect(&owner, &signer, &hop).await.unwrap();
+    there.write_all(b"AUTH t1\r\n").await.unwrap();
+    there.write_all(b"PING\r\n").await.unwrap();
+    there.shutdown().await.unwrap();
     let mut got = String::new();
-    client.read_to_string(&mut got).await.unwrap();
+    there.read_to_string(&mut got).await.unwrap();
     assert_eq!(got, "t1 203.0.113.9:5000 Some(\"t1.redis.r1.roll.test\"): AUTH t1\r\nPING\r\n");
-    spliced.await.unwrap().unwrap();
 
     // A hop signed with another secret, or for a product the owner doesn't serve, is refused.
     let wrong = Signer::new("another-secret-0123456789").unwrap();
-    assert!(roll_edge::splice::connect(&owner, &wrong, &hop).await.unwrap_err().to_string().contains("403"));
+    assert!(connect(&owner, &wrong, &hop).await.unwrap_err().to_string().contains("403"));
     let unknown = Hop { product: "nope".into(), ..hop };
-    assert!(roll_edge::splice::connect(&owner, &signer, &unknown).await.unwrap_err().to_string().contains("404"));
+    assert!(connect(&owner, &signer, &unknown).await.unwrap_err().to_string().contains("404"));
+}
+
+/// A machine that is gone says nothing: neither to a connection attempt, nor to a hop on a connection it still took.
+/// Whoever has the client hears that soon, and can ask for the owner again.
+#[tokio::test]
+async fn an_owner_that_doesnt_answer_is_waited_for_only_shortly() {
+    use roll_edge::splice::{Hop, Signer, connect};
+    let signer = Signer::new("cluster-secret-0123456789").unwrap();
+    let hop = Hop { product: "echo".into(), tenant: "t1".into(), client: "203.0.113.9:5000".parse().unwrap(), sni: None, login: None, hops: 0 };
+    let waits = async |to: std::net::SocketAddr| {
+        let began = std::time::Instant::now();
+        let e = connect(&format!("http://{to}"), &signer, &hop).await.unwrap_err();
+        (e.kind(), began.elapsed())
+    };
+
+    // Nobody accepts here, and its queue is full: from then on it doesn't answer.
+    let full = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    full.bind(&"127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
+    full.listen(0).unwrap();
+    let to = full.local_addr().unwrap().as_socket().unwrap();
+    let mut queue = vec![];
+    while let Ok(c) = tokio::time::timeout(Duration::from_millis(300), tokio::net::TcpStream::connect(to)).await {
+        queue.push(c.unwrap());
+        assert!(queue.len() < 5000, "its queue is never full");
+    }
+    let (kind, took) = waits(to).await;
+    assert!(kind == std::io::ErrorKind::TimedOut && took < Duration::from_secs(2), "{kind:?} after {took:?}");
+
+    // This one is connected to, and says nothing.
+    let mute = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (kind, took) = waits(mute.local_addr().unwrap()).await;
+    assert!(kind == std::io::ErrorKind::TimedOut && took < Duration::from_secs(7), "{kind:?} after {took:?}");
 }

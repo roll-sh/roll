@@ -12,7 +12,10 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
   - The same mark is used in the header, sidebar, favicon, avatar and every other place where the logo appears. Don't invent variants.
   - It has to be recognisable at 16px.
 - **The dot globe (`RollMark`) is a hero/status visual, not the logo.** Use it big: hero sections, loading screens and status. Never put it in a header.
-- **A bot's avatar is a face in a hexagon** (`BotAvatar`, `apps/dashboard/src/lib/bot-face.ts`), never a field of dots like a person's or an org's, and it always has the "bot" chip beside its name.
+- **A bot's avatar is a face in a hexagon** (`BotAvatar`, `apps/dashboard/src/lib/bot-face.ts`), never blocks like a person's or an org's, and it always has the "bot" chip beside its name.
+- **A person's or an org's default picture is blocks** (at the user's request; `Portrait`, `apps/dashboard/src/lib/portrait.ts`):
+  one solid mirrored figure on a 5×5 grid, in one of ten colours, both from the name. A person's is
+  round, an org's a rounded square. It's the same everywhere and at every size: never a letter or an icon instead, never grey.
 - Geometry lives in `packages/brand/src/geometry.ts`.
   - Never redraw the mark by hand.
   - For static output, use `horizonSvg`, `avatarSvg` and `markSvg`.
@@ -53,10 +56,10 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
 - Icons are `lucide-react` at 14–16px with a 1.5 stroke.
 - Spacing is generous. Panels are flat (`bg-panel`, 1px border, radius 8–12) with no drop shadows.
 - **Exception: what floats** (at the user's request). A menu, a picker, a hover card or a tooltip
-  anywhere is `pop` (globals.css): near black (`--popover`), told from the panels under it by a firm
-  edge (`--pop-line`, `border-pop`), a top highlight and a soft deep shadow, never by a greyer fill, arriving from its trigger with `pop-in`. Never a floating panel
-  in `bg-panel` with a plain border: over a panel it reads as part of it. Rows inside one hover
-  with `bg-fg/[0.06]`, not `bg-panel-2`.
+  anywhere is `pop` (globals.css): no border, a fill a clear step lighter than every panel (`--popover`), a top
+  highlight and a soft deep shadow. It grows out of its trigger: `pop-in` where it's mounted to open, `pop-fold` where it's
+  always there and `inert` while closed, `Pop` or Base UI's (`popupMotion`) in agents. Never a floating panel
+  in `bg-panel`, nor one with a line around it. Rows inside one hover with `bg-fg/[0.06]`, not `bg-panel-2`.
 - **Exception: the agents surface and the dashboard's frame** (`/dashboard/agents`, desktop
   Agents window; the dashboard shell, its projects sidebar and Bots section, the teammate panel and the project canvas). At the user's
   request they have layered surfaces, soft shadows on floating things, glass popovers and
@@ -290,8 +293,9 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     `lib/bots-team.ts`; docs/code/bots.md §10.2), its head moving with what it's doing
     (`lib/bot-motion.ts`; still under reduced motion): a link to a bot opens the panel;
     `/dashboard/bots/…` are the panel expanded (the chat, and beside it a live canvas of the bot's agents:
-    `components/bots/bot-canvas.tsx`), the addresses links from outside use. No picker of what the
-    sidebar shows and nothing hidden in it (the user's request): everything is there and drags into order. Keep it simple (the
+    `components/bots/bot-canvas.tsx`), the addresses links from outside use. What the
+    sidebar shows is the desk's (docs/desks.md, the user's request: swiped between, `lib/desks.ts`), and
+    nothing on the desk is hidden in it: everything is there and drags into order. Keep it simple (the
     user's request): a messenger. The panel is one ongoing chat per person per bot (no chat list
     or history; Start fresh is a marker), the sidebar's rows are a face and a name (a number only
     when it has something for the viewer; keep the whole sidebar that bare), and everything else is behind the header's "…" and the profile

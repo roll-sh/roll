@@ -836,7 +836,7 @@ async fn commit(State(api): S, Path((s, g)): Path<(String, String)>, headers: Ca
         }
         rows.push(crate::store::OffsetRow { topic: o.topic, partition: o.partition, offset: o.offset, leader_epoch: -1, metadata: o.metadata, committed_at: crate::ids::now() });
     }
-    api.b.store.commit_offsets(&stream.id, &g, &rows).map_err(KafkaError::internal)?;
+    api.b.store.commit_offsets(&stream.id, &g, &rows).map_err(KafkaError::stored)?;
     api.leases.committed(&stream.id, &g, body.consumer.as_deref(), &rows);
     Ok(Json(json!({ "group": g, "committed": rows.len() })))
 }
@@ -846,7 +846,7 @@ async fn leave(State(api): S, Path((s, g, c)): Path<(String, String, String)>, h
     let stream = data_stream(&api, &headers, &s)?;
     let rows = api.leases.leave(&stream.id, &g, &c);
     if !rows.is_empty() {
-        api.b.store.commit_offsets(&stream.id, &g, &rows).map_err(KafkaError::internal)?;
+        api.b.store.commit_offsets(&stream.id, &g, &rows).map_err(KafkaError::stored)?;
     }
     Ok(StatusCode::NO_CONTENT)
 }

@@ -80,6 +80,7 @@ import { Route as DashboardRedisIdRouteImport } from './routes/dashboard/redis/$
 import { Route as DashboardSearchIndexRouteImport } from './routes/dashboard/search/index'
 import { Route as DashboardSearchIdRouteImport } from './routes/dashboard/search/$id'
 import { Route as DashboardSettingsPageRouteImport } from './routes/dashboard/settings/$page'
+import { Route as DashboardSpacesIdRouteImport } from './routes/dashboard/spaces/$id'
 import { Route as DashboardSqliteIndexRouteImport } from './routes/dashboard/sqlite/index'
 import { Route as DashboardStorageIndexRouteImport } from './routes/dashboard/storage/index'
 import { Route as DashboardStorageBucketRouteImport } from './routes/dashboard/storage/$bucket'
@@ -481,6 +482,11 @@ const DashboardSettingsPageRoute = DashboardSettingsPageRouteImport.update({
   path: '/dashboard/settings/$page',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DashboardSpacesIdRoute = DashboardSpacesIdRouteImport.update({
+  id: '/dashboard/spaces/$id',
+  path: '/dashboard/spaces/$id',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DashboardSqliteIndexRoute = DashboardSqliteIndexRouteImport.update({
   id: '/dashboard/sqlite/',
   path: '/dashboard/sqlite/',
@@ -776,6 +782,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/redis/$id': typeof DashboardRedisIdRoute
   '/dashboard/search/$id': typeof DashboardSearchIdRoute
   '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
+  '/dashboard/spaces/$id': typeof DashboardSpacesIdRoute
   '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
@@ -891,6 +898,7 @@ export interface FileRoutesByTo {
   '/dashboard/redis/$id': typeof DashboardRedisIdRoute
   '/dashboard/search/$id': typeof DashboardSearchIdRoute
   '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
+  '/dashboard/spaces/$id': typeof DashboardSpacesIdRoute
   '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo': typeof OwnerRepoIndexRoute
@@ -1008,6 +1016,7 @@ export interface FileRoutesById {
   '/dashboard/redis/$id': typeof DashboardRedisIdRoute
   '/dashboard/search/$id': typeof DashboardSearchIdRoute
   '/dashboard/settings/$page': typeof DashboardSettingsPageRoute
+  '/dashboard/spaces/$id': typeof DashboardSpacesIdRoute
   '/dashboard/storage/$bucket': typeof DashboardStorageBucketRoute
   '/packages/$owner/$': typeof PackagesOwnerSplatRoute
   '/$owner/$repo/': typeof OwnerRepoIndexRoute
@@ -1126,6 +1135,7 @@ export interface FileRouteTypes {
     | '/dashboard/redis/$id'
     | '/dashboard/search/$id'
     | '/dashboard/settings/$page'
+    | '/dashboard/spaces/$id'
     | '/dashboard/storage/$bucket'
     | '/packages/$owner/$'
     | '/$owner/$repo/'
@@ -1241,6 +1251,7 @@ export interface FileRouteTypes {
     | '/dashboard/redis/$id'
     | '/dashboard/search/$id'
     | '/dashboard/settings/$page'
+    | '/dashboard/spaces/$id'
     | '/dashboard/storage/$bucket'
     | '/packages/$owner/$'
     | '/$owner/$repo'
@@ -1357,6 +1368,7 @@ export interface FileRouteTypes {
     | '/dashboard/redis/$id'
     | '/dashboard/search/$id'
     | '/dashboard/settings/$page'
+    | '/dashboard/spaces/$id'
     | '/dashboard/storage/$bucket'
     | '/packages/$owner/$'
     | '/$owner/$repo/'
@@ -1466,6 +1478,7 @@ export interface RootRouteChildren {
   DashboardRedisIdRoute: typeof DashboardRedisIdRoute
   DashboardSearchIdRoute: typeof DashboardSearchIdRoute
   DashboardSettingsPageRoute: typeof DashboardSettingsPageRoute
+  DashboardSpacesIdRoute: typeof DashboardSpacesIdRoute
   DashboardStorageBucketRoute: typeof DashboardStorageBucketRoute
   PackagesOwnerSplatRoute: typeof PackagesOwnerSplatRoute
   OwnerAtChar123handleChar125IndexRoute: typeof OwnerAtChar123handleChar125IndexRoute
@@ -1998,6 +2011,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardSettingsPageRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/dashboard/spaces/$id': {
+      id: '/dashboard/spaces/$id'
+      path: '/dashboard/spaces/$id'
+      fullPath: '/dashboard/spaces/$id'
+      preLoaderRoute: typeof DashboardSpacesIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/dashboard/sqlite/': {
       id: '/dashboard/sqlite/'
       path: '/dashboard/sqlite'
@@ -2459,6 +2479,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardRedisIdRoute: DashboardRedisIdRoute,
   DashboardSearchIdRoute: DashboardSearchIdRoute,
   DashboardSettingsPageRoute: DashboardSettingsPageRoute,
+  DashboardSpacesIdRoute: DashboardSpacesIdRoute,
   DashboardStorageBucketRoute: DashboardStorageBucketRoute,
   PackagesOwnerSplatRoute: PackagesOwnerSplatRoute,
   OwnerAtChar123handleChar125IndexRoute: OwnerAtChar123handleChar125IndexRoute,

@@ -56,7 +56,10 @@ impl Code {
         if pending.is_empty() {
             return None;
         }
-        let head = self.store.resolve(&r.id, &c.head).ok().flatten()?;
+        let head = match self.store.resolve(&r.id, &c.head) {
+            Ok(head) => head?,
+            Err(_) => return Some(crate::review::unread("its head")),
+        };
         let path = self.strict_path(r, &head, settings)?;
         Some(Blocker::new(STRICT, format!("{}: every check must pass on it before it lands. Not passed: {}", touches(&path), pending.join(", "))))
     }

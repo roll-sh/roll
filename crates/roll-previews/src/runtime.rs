@@ -289,16 +289,15 @@ impl Default for RuntimeConfig {
     }
 }
 
-/// How long the bases of projects' own preview domains are kept before they're read again.
+/// How often the bases of projects' own preview domains are read.
 const DOMAINS_FOR: Duration = Duration::from_secs(10);
 
 pub struct Runtime {
     cfg: RuntimeConfig,
     /// Services swapped for a laptop's process (`roll preview swap`), by preview and service.
     swaps: Mutex<HashMap<(String, String), crate::ports::Laptop>>,
-    /// Projects' own preview domains' bases, and when they were read (every request is matched
-    /// against them, so the store is read at most every [`DOMAINS_FOR`]).
-    domains: Mutex<(Option<std::time::Instant>, Arc<std::collections::HashSet<String>>)>,
+    /// Projects' own preview domains' bases, read every [`DOMAINS_FOR`] by a task of their own: every request is matched against them.
+    domains: Mutex<Arc<std::collections::HashSet<String>>>,
     iso: Arc<dyn Isolation>,
     trees: Arc<dyn Trees>,
     store: Arc<Store>,
@@ -585,7 +584,7 @@ impl Runtime {
             usage_every: Duration::from_secs(10),
         });
         Arc::new_cyclic(|me| Runtime {
-            domains: Mutex::new((None, Arc::new(std::collections::HashSet::new()))),
+            domains: Mutex::default(),
             image_builders,
             cfg,
             iso,
@@ -616,9 +615,19 @@ impl Runtime {
         })
     }
 
-    /// Connect to the engine (which builds services' environments) and start the idle reaper.
+    /// Connect to the engine (which builds services' environments), read the projects' own domains from here on, and start the idle
+    /// reaper.
     pub fn attach(self: &Arc<Self>, engine: &Arc<Engine>) {
         let _ = self.engine.set(Arc::downgrade(engine));
+        self.read_domains();
+        let this = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(DOMAINS_FOR).await;
+                let Some(rt) = this.upgrade() else { return };
+                let _ = tokio::task::spawn_blocking(move || rt.read_domains()).await;
+            }
+        });
         let this = Arc::downgrade(self);
         tokio::spawn(async move {
             // What a previous process left of kept builds (a crash, a preview deleted meanwhile)
@@ -1844,34 +1853,39 @@ impl Runtime {
     }
 
     /// The preview and service a request's host names, if it's a preview host.
-    pub fn service_for_host(&self, host: &str) -> Option<(String, String)> {
+    pub fn service_for_host(&self, host: &str) -> crate::Result<Option<(String, String)>> {
         let host = host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(h, _)| h);
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         if let Some(label) = host.strip_suffix(&self.cfg.domain).and_then(|h| h.strip_suffix('.')) {
             if label.contains('.') || label.is_empty() {
-                return None;
+                return Ok(None);
             }
-            return self.store.service_for_host(label).ok().flatten();
+            return self.store.service_for_host(label);
         }
         // Under a project's own preview domain (`<label>.preview.acme.dev`): only that
         // project's previews.
-        let (label, base) = host.split_once('.')?;
+        let Some((label, base)) = host.split_once('.') else { return Ok(None) };
         if label.is_empty() || !self.domain_bases().contains(base) {
-            return None;
+            return Ok(None);
         }
-        self.store.service_for_domain_host(label, base).ok().flatten()
+        self.store.service_for_domain_host(label, base)
     }
 
-    /// The bases of projects' own preview domains, read again after [`DOMAINS_FOR`].
+    /// The bases of projects' own preview domains as they were read last. No request reads them itself, or waits for whoever does.
     fn domain_bases(&self) -> Arc<std::collections::HashSet<String>> {
-        let mut d = self.domains.lock();
-        if d.0.is_none_or(|at| at.elapsed() > DOMAINS_FOR) {
-            if let Ok(bases) = self.store.domain_bases() {
-                d.1 = Arc::new(bases.into_iter().collect());
+        self.domains.lock().clone()
+    }
+
+    /// Read them. What was known before stays if that fails. A domain that is new meanwhile isn't served yet; one that is gone, or
+    /// another project's now, serves nothing: which preview a host names is asked for each request.
+    fn read_domains(&self) {
+        match self.store.domain_bases() {
+            Ok(bases) => {
+                let bases = Arc::new(bases.into_iter().collect());
+                *self.domains.lock() = bases;
             }
-            d.0 = Some(std::time::Instant::now());
+            Err(e) => warn!(error = %e, "previews: reading the projects' own domains"),
         }
-        d.1.clone()
     }
 
     /// The notes left on `path` of the preview's pages, as JSON (the latest 50; for whoever has
@@ -2495,7 +2509,7 @@ impl Runtime {
             .chain(pinned)
             .filter_map(|(name, url)| {
                 let origin = origin_of(&url)?;
-                let served = self.service_for_host(origin.split_once("://")?.1)?;
+                let served = self.service_for_host(origin.split_once("://")?.1).ok()??;
                 (served.0 == preview && served.1 == name).then_some((name, origin))
             })
             .collect()
@@ -5526,8 +5540,9 @@ pub async fn route(State(rt): State<Arc<Runtime>>, req: Request, next: Next) -> 
         return oauth_callback(&rt, &label, &req);
     }
     match named(&rt, &req) {
-        Some((preview, service)) => serve_named(rt, preview, service, req).await,
-        None => match gone_host(&rt, &req) {
+        Ok(Some((preview, service))) => serve_named(rt, preview, service, req).await,
+        Err(e) => unread_host(&e),
+        Ok(None) => match gone_host(&rt, &req) {
             Some(g) => gone(&rt, g, req).await,
             None => next.run(req).await,
         },
@@ -5676,8 +5691,9 @@ async fn gone(rt: &Arc<Runtime>, g: crate::store::GonePush, mut req: Request) ->
 /// `pv-` environment holds): the preview service it names, or a 404.
 pub async fn serve_host(rt: Arc<Runtime>, req: Request) -> Response {
     match named(&rt, &req) {
-        Some((preview, service)) => serve_named(rt, preview, service, req).await,
-        None => match gone_host(&rt, &req) {
+        Ok(Some((preview, service))) => serve_named(rt, preview, service, req).await,
+        Err(e) => unread_host(&e),
+        Ok(None) => match gone_host(&rt, &req) {
             Some(g) => gone(&rt, g, req).await,
             None => no_preview(),
         },
@@ -5685,9 +5701,18 @@ pub async fn serve_host(rt: Arc<Runtime>, req: Request) -> Response {
 }
 
 /// The preview and service a request's Host names.
-fn named(rt: &Runtime, req: &Request) -> Option<(String, String)> {
+fn named(rt: &Runtime, req: &Request) -> crate::Result<Option<(String, String)>> {
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).or_else(|| req.uri().host().map(str::to_string));
-    host.and_then(|h| rt.service_for_host(&h))
+    Ok(host.map(|h| rt.service_for_host(&h)).transpose()?.flatten())
+}
+
+/// What a host names can't be told just now.
+fn unread_host(e: &crate::Error) -> Response {
+    tracing::warn!(error = %e, "looking a preview's host up");
+    let mut r = roll_page(StatusCode::SERVICE_UNAVAILABLE, "Try again in a moment", "<p>roll can't look this preview up just now.</p>");
+    r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("3"));
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
 }
 
 async fn serve_named(rt: Arc<Runtime>, preview: String, service: String, req: Request) -> Response {
@@ -5719,8 +5744,11 @@ async fn serve_named(rt: Arc<Runtime>, preview: String, service: String, req: Re
 /// pages run as they did; a policy of the page's own still applies too (a browser keeps both).
 /// A navigation away isn't something a policy can stop.
 fn fork_policy(rt: &Runtime, preview: &str) -> Option<HeaderValue> {
-    if rt.store.row(preview).ok()?.trusted {
-        return None;
+    match rt.store.row(preview) {
+        Ok(r) if r.trusted => return None,
+        Err(crate::Error::NotFound(_)) => return None,
+        // (Whose it is can't be told: as a fork's.)
+        Ok(_) | Err(_) => {}
     }
     let own = rt.service_origins(preview).join(" ");
     HeaderValue::from_str(&format!("default-src 'self' {own} 'unsafe-inline' 'unsafe-eval' data: blob:; form-action 'self' {own}; base-uri 'self'")).ok()
