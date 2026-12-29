@@ -22280,7 +22280,7 @@ pub fn plan_observable(p: &Plan) -> bool {
             Plan::PlCall { .. } | Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_) => true,
             // (A volatile SQL function: its body sees what the statement around it has changed since.)
             Plan::Join { meta, .. } if meta.from_call.as_ref().is_some_and(|c| c.def.volatility == 'v') => true,
-            _ => plan_inputs(p).iter().any(|c| plan(c)),
+            _ => plan_children(p).iter().any(|c| plan(c)),
         }
     }
     plan(p)
@@ -22348,7 +22348,8 @@ fn plan_volatile_by(p: &Plan, vol: &dyn Fn(&Expr) -> bool) -> bool {
         Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_) => return true,
         _ => {}
     }
-    plan_inputs(p).iter().any(|c| plan_volatile_by(c, vol))
+    // (A WITH's queries too.)
+    plan_children(p).iter().any(|c| plan_volatile_by(c, vol))
 }
 
 /// A hashed INTERSECT / EXCEPT as the planner arranges it: whether the inputs swap
