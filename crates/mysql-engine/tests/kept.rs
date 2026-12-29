@@ -50,9 +50,10 @@ const KEEPS: [(&str, &str); 19] = [
     ("a UNION", "SELECT name FROM t WHERE id % 10 = 0 UNION SELECT 'x'"),
     ("a window", "SELECT name, ROW_NUMBER() OVER (ORDER BY name), FIRST_VALUE(name) OVER (ORDER BY id) FROM t WHERE id % 10 = 0"),
     ("INSERT … SELECT", "INSERT INTO other SELECT id, name FROM t WHERE id % 10 = 0"),
-    ("UPDATE", "UPDATE t SET n = n + 1 WHERE id % 10 = 0"),
     ("binary values in a group's document", "SELECT JSON_LENGTH(JSON_ARRAYAGG(bin)) FROM t WHERE id % 10 = 0"),
     ("documents of binary values, sorted", "SELECT JSON_ARRAY(bin) FROM t WHERE id % 10 = 0 ORDER BY n + 0"),
+    // (From here on the kept rows lie beside each other, ten to a block.)
+    ("UPDATE", "UPDATE t SET n = n + 1 WHERE id % 10 = 0"),
     ("a part of a large text", "SELECT LEFT(body, 10000), RIGHT(body, 9000), SUBSTRING(body, 5, 9000), TRIM(LEADING 'x' FROM SUBSTRING_INDEX(body, 'y', 1)) FROM docs ORDER BY n + 0"),
     ("the children of a row that goes", "DELETE FROM parents WHERE id = 0; SELECT ROW_COUNT(), COUNT(*) FROM kids WHERE parent = 1"),
 ];
