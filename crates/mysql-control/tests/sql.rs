@@ -224,6 +224,28 @@ async fn an_account_has_what_its_plan_gives() {
     tokio::time::timeout(std::time::Duration::from_secs(20), again).await.expect("there is room again");
 }
 
+/// A client that never lets a database close: what it stores counts all the same, also where nobody set limits or pays for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_that_never_closes_shows_what_it_stores() {
+    let shared = Shared::new("mysql_never_closes");
+    let n = shared.node("a", None).await;
+    let (id, url) = n.create("a").await;
+    let mut w = n.connect(&url).await.unwrap();
+    w.query_drop("CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, a VARBINARY(1000))").await.unwrap();
+    // (It keeps the database open.)
+    let mut middle = n.connect(&url).await.unwrap();
+    middle.query_drop("BEGIN").await.unwrap();
+    middle.query_drop("SELECT * FROM t").await.unwrap();
+    for written in [300_000, 600_000] {
+        w.query_drop("INSERT INTO t (a) WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) SELECT RANDOM_BYTES(1000) FROM n").await.unwrap();
+        // (As every minute.)
+        n.mysql.control.usage.flush().await;
+        let stored = n.ok("GET", &format!("/v1/mysql/databases/{id}/usage"), Value::Null).await["storage_bytes"].as_i64().unwrap();
+        assert!(stored > written && stored < 3 * written, "{stored} of {written}");
+    }
+    assert!(n.engine.node.is_loaded(&id));
+}
+
 /// An account whose database is written over and over, and never closes, fills no more than so many times what it may store:
 /// then nothing is written until there is room.
 #[tokio::test(flavor = "multi_thread")]
@@ -249,12 +271,12 @@ async fn an_account_that_rewrites_without_end_is_stopped() {
     middle.query_drop("INSERT INTO u VALUES (1)").await.unwrap();
     let mut refused = None;
     for _ in 0..400 {
-        let r = w.query_drop("UPDATE t SET a = RANDOM_BYTES(1000)").await;
-        c.usage.flush().await;
-        if let Err(e) = r {
+        // (What it has is looked at as it was when this was refused: a merge may end just then, and it has less.)
+        if let Err(e) = w.query_drop("UPDATE t SET a = RANDOM_BYTES(1000)").await {
             refused = Some(e);
             break;
         }
+        c.usage.flush().await;
     }
     let no = refused.unwrap_or_else(|| panic!("nothing stops it: {:?}", c.catalog.held("usr_a")));
     assert!(matches!(&no, mysql_async::Error::Server(e) if e.code == 1290 && e.message.contains("eep a shorter history")), "{no}");
