@@ -51012,3 +51012,10 @@ join search looked a column's collation up through a few kinds of plan only (`pl
 ORDER BY's sort out. Now (1) an ORDER BY that comes to the search sorts by the values, so a class compared under a collation of another order never stands for it (`value_ec`), whatever is known of the column; (2) a collation that isn't
 known isn't the class's (`ec_under`); (3) the lookup goes through every kind of plan (paths/colls.rs), its `Some` exact, so that the merge sorts under the column's own collation as 18.6's does. A function's body says nothing of its
 columns' collation: the call does. Test locale a371_order_over_joins. **Open, only shown**: a merge join's `Sort Key: x.c` is `x.c COLLATE "C"` in 18.6's EXPLAIN.
+
+### The query of a command in a function (a371-76)
+
+`CREATE TABLE t AS SELECT x` with x a PL/pgSQL variable failed ("column x does not exist"), and where a column had the name too it was taken silently, where 18.6 says it is ambiguous or, under `#variable_conflict use_variable`, takes the
+variable. EXPLAIN in a FOR loop and a SQL function's CREATE TABLE AS over its parameters were the same: the command was bound as if nobody ran it. PostgreSQL analyzes such a query with the function's parser hooks; `ExecCtx::caller_vars` has
+what they know, the values as the constants of a custom plan, and `Binder::of_caller` is a binder with them (`Ddl::query_binder`, explain_spi). A materialized view refuses them. Golden a371_command_in_a_function. **Open**: PREPARE in PL/pgSQL.
+The planner's own fault (a371-73) is looked at in a simple expression's sub-selects too (`bind_simple`).

@@ -724,6 +724,21 @@ pub(crate) struct SelectState {
     pub group_srfs: usize,
 }
 
+/// The variables of the function a command runs in, for the query the command has: CREATE TABLE AS, EXPLAIN (transformCreateTableAsStmt
+/// and transformExplainStmt analyze it with the function's parser hooks). As they are now, their values constants, as in a custom plan.
+#[derive(Clone, Debug)]
+pub struct CallerVars {
+    /// `Level::fn_args`, `params` (a constant each), `param_colls`, `pl_vars`, `fn_name`, `fn_quals`, `fn_aliases` and `var_conflict`.
+    pub args: Vec<(Option<String>, DataType)>,
+    pub values: Vec<Expr>,
+    pub param_colls: Option<Vec<Option<String>>>,
+    pub pl_vars: Vec<(Option<String>, Option<u32>)>,
+    pub fn_name: String,
+    pub quals: Vec<(String, String, usize)>,
+    pub aliases: Vec<(String, usize)>,
+    pub conflict: Option<VarConflict>,
+}
+
 pub(crate) struct Level {
     pub scope: Scope,
     pub params: Vec<Expr>,
@@ -1182,6 +1197,8 @@ pub struct Binder<'b, 'a> {
     /// A function argument or PL/pgSQL variable was referenced (the statement has
     /// parameters: plpgsql's `paramnos`, which custom plans need).
     pub fn_args_used: bool,
+    /// A variable of the function the command runs in is used (`of_caller`).
+    pub caller_vars_used: bool,
     /// The next SQL function body bound is inlined in place of its call (`in_sql_fn`).
     pub(crate) inline_body: bool,
     /// The level whose expression is being bound (`bind_expr_unmarked`): a
@@ -1466,6 +1483,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             user_fn_loc: None,
             fold_args: false,
             fn_args_used: false,
+            caller_vars_used: false,
             inline_body: false,
             expr_top: usize::MAX,
             inlining: Vec::new(),
@@ -2105,6 +2123,24 @@ impl<'b, 'a> Binder<'b, 'a> {
     /// As a statement of the trigger function being run: with its transition tables.
     pub(crate) fn of_trigger(mut self) -> Self {
         self.transitions = Transitions::Seen;
+        self
+    }
+
+    /// For the query of a command that runs in a function: with the function's variables (`ExecCtx::caller_vars`).
+    pub(crate) fn of_caller(mut self) -> Self {
+        let Some(v) = self.ctx.caller_vars.clone() else { return self };
+        let lvl = &mut self.levels[0];
+        lvl.fn_args = Some(v.args.clone());
+        lvl.params = v.values.clone();
+        lvl.inline_args = true;
+        lvl.param_colls = v.param_colls.clone();
+        lvl.pl_vars = v.pl_vars.clone();
+        lvl.fn_name = v.fn_name.clone();
+        lvl.fn_quals = v.quals.clone();
+        lvl.fn_aliases = v.aliases.clone();
+        lvl.var_conflict = v.conflict;
+        lvl.barrier = true;
+        self.fn_levels.push(0);
         self
     }
 

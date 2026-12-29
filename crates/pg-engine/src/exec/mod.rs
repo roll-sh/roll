@@ -761,6 +761,9 @@ pub struct ExecCtx<'a> {
     /// The first fault of the planner's own (`fail_estimate`): a plan it made is wrong, and nobody may run it. Apart from
     /// `est_error`, which says nothing of the plan: a function's error is the statement's only where 18.6 plans that part too.
     plan_fault: RefCell<Option<Error>>,
+    /// The variables of the function that runs a command, for the command's query (`Binder::of_caller`). A context made for
+    /// anything else hasn't them.
+    pub caller_vars: Option<Rc<crate::sql::binder::CallerVars>>,
     /// The tree made for the plan this statement runs, for what its nodes ask of it
     /// (`explain::KeptLevel`).
     pub(crate) kept_level: RefCell<Option<crate::sql::explain::KeptLevel>>,
@@ -1467,6 +1470,7 @@ impl<'a> ExecCtx<'a> {
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
             plan_fault: RefCell::new(None),
+            caller_vars: None,
             subquery_estimates: Default::default(),
             kept_level: Default::default(),
             est_defer: Default::default(),
@@ -1695,6 +1699,7 @@ impl<'a> ExecCtx<'a> {
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
             plan_fault: RefCell::new(None),
+            caller_vars: None,
             subquery_estimates: Default::default(),
             kept_level: Default::default(),
             est_defer: Default::default(),
