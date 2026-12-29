@@ -236,9 +236,10 @@ impl Turns {
         Turns::of(PLACES_NODE, KEPT)
     }
 
-    /// Whether there is much room for calls without a place, too.
+    /// Whether there is much room for calls without a place, too: in a database if there are fewer than a third of the most, on a node
+    /// than a quarter.
     pub fn has_room(&self) -> bool {
-        self.waiting.all() < WAITING
+        self.waiting.all() < if self.keeps { WAITING_NODE / 2 } else { WAITING }
     }
 
     /// Whether somebody waits for a place.

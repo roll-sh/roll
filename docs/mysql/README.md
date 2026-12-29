@@ -807,9 +807,11 @@ begins again if it can, as one that finds no memory does, and waits for one of 1
 begins again once, and then up to 64 of those wait on a thread, counted by themselves so that they take none from other
 databases' long calls. One more goes on without a turn. Whoever had a long call once
 takes such a place before functions are computed, and gives it back whenever it doesn't compute: while it waits for a lock,
-`SLEEP`, storage, memory or its client, and between two long calls. The next one goes to the owner who has the fewest. Who has
-had one waits for the next as long as it takes, and is never told that there are too many for having given it back; a
-transaction keeps its locks meanwhile. (Before that, sixteen statements that slept with a place each kept the other long calls of
+`SLEEP`, storage, memory or its client, and between two long calls. The next one goes to the owner who has the fewest, and
+of theirs to the database that has the fewest. A call of minutes keeps its place for as long, so the last 16 of the node's are
+for owners who have fewer than two, and a quarter of the threads for calls without one for those who have fewer than eight there.
+Who has had a place and waits for the next in vain goes on without one while there is much room for that, and waits on otherwise,
+rather than hear 1041 for having given it back; a transaction keeps its locks meanwhile. (Before that, sixteen statements that slept with a place each kept the other long calls of
 their database waiting for 30 s, and those of four databases everybody's.) Beside 160 statements of one owner who only compute,
 another owner's with five calls of 60 ms takes 0.4 to 0.9 s on arm64 and 0.5 to 1.2 s on x86-64 (four processors, optimised,
 29 December 2026). A time limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
