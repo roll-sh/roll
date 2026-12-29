@@ -381,10 +381,15 @@ fn def_refs(ctx: &ExecCtx, cat: &Arc<Catalog>, place: Place, d: &super::Def) -> 
 /// The attribute numbers a CHECK of `t` reads, in the order it does (StoreRelCheck's conkey: 0 a whole
 /// row, negative a system column).
 pub fn check_columns(ctx: &ExecCtx, t: &Arc<Table>, d: &super::Def) -> Vec<i16> {
+    columns_at(Binder::new(ctx, Vec::new()), Place::Check(t), d)
+}
+
+/// `check_columns` of a definition of `place`, as `b` binds it.
+pub fn columns_at(mut b: Binder, place: Place, d: &super::Def) -> Vec<i16> {
     const WHOLE: usize = usize::MAX;
-    let mut b = Binder::new(ctx, Vec::new());
+    let Some(t) = place.table() else { return Vec::new() };
     b.deparse = true;
-    let Ok(e) = b.bind_def_at(Place::Check(t), d) else { return Vec::new() };
+    let Ok(e) = b.bind_def_at(place, d) else { return Vec::new() };
     // (A field of it, `secret(t)` too, is the column.)
     let fields: Vec<usize> = t.live_columns().map(|(i, _)| i).collect();
     let e = e.transform(&mut |x| {
