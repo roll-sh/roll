@@ -1059,13 +1059,38 @@ impl Store {
         self.read(|c| c.query("SELECT seq, key, ends, bytes, created_at FROM wal WHERE stream_id = ?1 ORDER BY seq", [stream], wal_row))
     }
 
-    pub fn delete_wal(&self, stream: &str, seqs: &[i64]) -> anyhow::Result<()> {
-        self.fenced(stream, |c| {
-            for s in seqs {
-                c.execute("DELETE FROM wal WHERE stream_id = ?1 AND seq = ?2", params![stream, s])?;
-            }
-            Ok(())
-        })
+    /// Up to `limit` of its rows after `seq`, oldest first.
+    pub fn wal_after(&self, stream: &str, seq: i64, limit: usize) -> anyhow::Result<Vec<WalRow>> {
+        self.read(|c| c.query("SELECT seq, key, ends, bytes, created_at FROM wal WHERE stream_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3", params![stream, seq, limit as i64], wal_row))
+    }
+
+    /// When the newest object was recorded.
+    pub fn newest_wal(&self, stream: &str) -> anyhow::Result<Option<i64>> {
+        self.read(|c| c.query_row("SELECT created_at FROM wal WHERE stream_id = ?1 ORDER BY seq DESC LIMIT 1", [stream], |r| r.get(0)).optional())
+    }
+
+    /// Up to where each partition of a stream needs no write-ahead log: its chunks go there, or it
+    /// starts there.
+    pub fn stored_ends(&self, stream: &str) -> anyhow::Result<HashMap<(Uuid, i32), i64>> {
+        let rows: Vec<(Uuid, i32, i64)> = self.read(|c| {
+            c.query(
+                "SELECT c.topic_id, c.partition, MAX(c.last) + 1 FROM chunks c JOIN topics t ON t.id = c.topic_id WHERE t.stream_id = ?1 GROUP BY c.topic_id, c.partition
+                 UNION ALL SELECT p.topic_id, p.partition, p.log_start FROM partitions p JOIN topics t ON t.id = p.topic_id WHERE t.stream_id = ?1",
+                [stream],
+                |r| Ok((uuid_col(r, 0)?, r.get(1)?, r.get(2)?)),
+            )
+        })?;
+        let mut ends = HashMap::new();
+        for (topic, partition, end) in rows {
+            let e = ends.entry((topic, partition)).or_insert(end);
+            *e = end.max(*e);
+        }
+        Ok(ends)
+    }
+
+    /// Delete its rows up to `seq`.
+    pub fn delete_wal(&self, stream: &str, seq: i64) -> anyhow::Result<()> {
+        self.fenced(stream, |c| c.execute("DELETE FROM wal WHERE stream_id = ?1 AND seq <= ?2", params![stream, seq]).map(drop))
     }
 
     // ── usage ──

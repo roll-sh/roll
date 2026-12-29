@@ -166,8 +166,9 @@ watermark moves only when what's below it is in object storage. Every
 object with what all of the stream's partitions appended since the last one (records not decoded:
 the batches as written, framed by partition), `streams/<stream>/wal/<generation>-<seq>.wal`,
 records it in the catalog, and only then moves the high watermarks. Chunks are uploaded as on one
-node (8 MB / 10 s), and hold what the write-ahead log has by then; a log object is deleted once
-chunks cover it, a minute has passed and no open transaction needs it.
+node (8 MB / 10 s), and hold what the write-ahead log has by then; a log object is deleted, oldest
+first, once chunks cover it (or its records are before their log's start), a minute has passed and
+no open transaction needs it. Later appends that aren't in chunks yet don't keep it.
 
 | `acks` | answered | survives losing the owner |
 | --- | --- | --- |
@@ -192,13 +193,14 @@ hands its lease on.
 
 **Takeover** (after a crash, or a handoff): the new owner claims the stream, drops whatever it has
 of it locally (a stale cache), reads the stream's topics and the chunk index, replays the
-write-ahead log after what the chunks hold (this also rebuilds idempotent-producer and open
-transaction state, so a producer's retry of a batch whose acknowledgement the move cut off is
-recognised as a duplicate), loads the transaction coordinator's state, and serves; transactions
+write-ahead log from the first object the last owner had to keep (judged by the catalog alone; the
+minute counts back from the newest object), reading up to 32 objects or 64 MB at a time, and appends
+what's after the chunks (this also rebuilds idempotent-producer and open transaction state, so a
+producer's retry of a batch whose acknowledgement the move cut off is recognised as a duplicate), loads the transaction coordinator's state, and serves; transactions
 the last owner left mid-commit get their markers right after. Offsets committed in an open
 transaction are in the catalog (`txn_offsets`) from the moment they're acknowledged, and become the
 group's in the write that completes it, so a transaction ends the same wherever it ends. Taking over costs a few catalog
-reads and a GET per log object, whatever the size of the stream.
+reads and a GET per log object it has to read, whatever the size of the stream.
 
 **Handoff** (a drain, rebalancing): the stream's connections close at random moments over up to a
 second (so its clients don't all reconnect at once) while the owner keeps serving; requests in
@@ -391,7 +393,9 @@ These are planned work, not design limits:
   catalog. The fleet has neither limit.
 - **Producer state across a close.** Idempotent-producer state is rebuilt from local segments when a
   partition opens (on the fleet, also from the write-ahead log on a takeover). So a retry of a batch
-  sent before the partition closed (after 10 idle minutes) isn't recognised as a duplicate. Open
+  sent before the partition closed (after 10 idle minutes), or over a minute before a stream's last
+  append when it moves to another node, isn't recognised as a duplicate. A producer nothing is known of goes on
+  with whatever sequence number comes next. Open
   transactions keep their segments local (and their write-ahead log objects), so their state is
   always rebuilt. Snapshotting producer state to object storage would close this gap.
 - **Orphaned objects.** An owner fenced in the middle of an upload leaves a chunk object nothing

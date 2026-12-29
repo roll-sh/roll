@@ -2022,6 +2022,27 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Replaying starts anywhere in the write-ahead log: a producer it has only a marker of goes on
+    /// with whatever comes next, and from there in order.
+    #[test]
+    fn a_producer_of_whom_only_a_marker_is_left_goes_on() {
+        let remote = || LogConfig { remote: true, ..cfg() };
+        let (dir, dir2) = (tmp("remote-marker"), tmp("remote-marker-new"));
+        let log = Log::open(&dir, remote(), Recovered::default(), 0).unwrap();
+        log.append(&[idem(8, 0, 4, TRANSACTIONAL)], AppendOptions::at(0)).unwrap();
+        log.append_marker(8, 0, true, 0, 0).unwrap();
+        let w = log.take_wal().unwrap();
+        let chunk = Chunk { first: 0, last: 3, max_timestamp: 0, bytes: w.batches[0].len() as u64, key: "c".into() };
+        let new = Log::open(&dir2, remote(), Recovered { log_start: 0, chunks: vec![chunk], aborted: vec![] }, 0).unwrap();
+        assert!(new.replay(w.batches[1].clone(), 0).unwrap());
+        assert!(matches!(new.append(&[idem(8, 4, 1, 0)], AppendOptions::at(0)), Ok(a) if a.base_offset == 5));
+        assert!(new.append(&[idem(8, 4, 1, 0)], AppendOptions::at(0)).unwrap().duplicate);
+        assert!(matches!(new.append(&[idem(8, 7, 1, 0)], AppendOptions::at(0)), Err(AppendError::OutOfOrder)));
+        for d in [dir, dir2] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
     /// Offsets of which nothing is left stay given out, also once the log is opened again.
     #[test]
     fn an_empty_batch_has_the_offsets_in_between() {
