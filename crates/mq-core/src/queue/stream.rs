@@ -316,9 +316,15 @@ impl QueueHandle {
 
     /// Start a chunk subscription; returns the offset delivery starts at.
     pub async fn stream_subscribe(&self, sub: ChunkSubscription) -> Result<u64> {
+        self.stream_subscribing(sub).await?.await.map_err(|_| self.gone())
+    }
+
+    /// [`QueueHandle::stream_subscribe`], but the answer is left to be waited for. The subscription has
+    /// its place before whatever is sent next.
+    pub async fn stream_subscribing(&self, sub: ChunkSubscription) -> Result<oneshot::Receiver<u64>> {
         let (reply, rx) = oneshot::channel();
         self.stream_send(StreamCmd::Subscribe { sub, reply }).await?;
-        rx.await.map_err(|_| self.gone())
+        Ok(rx)
     }
 
     pub async fn stream_unsubscribe(&self, id: ChannelId) {

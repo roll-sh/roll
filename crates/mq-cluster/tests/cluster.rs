@@ -12,7 +12,7 @@ use lapin::options::*;
 use lapin::types::{AMQPValue, FieldTable};
 use lapin::{BasicProperties, Channel, Connection, ConnectionProperties};
 use mq_cluster::{Cluster, ClusterConfig};
-use mq_core::log::LogStore;
+use mq_core::log::{Log, LogStore};
 use mq_core::meta::{MemMeta, MetaStore};
 use mq_core::{Broker, BrokerConfig};
 use roll_cluster::{Backend, DynamoDb, DynamoDbConfig, Memory, MemoryStore};
@@ -35,12 +35,14 @@ struct Env {
     leases: Leases,
     meta: Arc<dyn MetaStore>,
     objects: Arc<dyn object_store::ObjectStore>,
+    /// Instead of a node's own on `objects`.
+    logs: Option<Arc<dyn LogStore>>,
 }
 
 impl Env {
     fn memory() -> Env {
         logs_on();
-        Env { leases: Leases::Memory(MemoryStore::new()), meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()) }
+        Env { leases: Leases::Memory(MemoryStore::new()), meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None }
     }
 
     /// On DynamoDB Local, or `None` (with a message) when it isn't available.
@@ -48,7 +50,7 @@ impl Env {
         logs_on();
         let endpoint = dynamodb_endpoint()?;
         let table = format!("q-{name}-{:x}", mq_core::rand_u64());
-        Some(Env { leases: Leases::Dynamo { endpoint, table }, meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()) })
+        Some(Env { leases: Leases::Dynamo { endpoint, table }, meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None })
     }
 
     fn backend(&self) -> Box<dyn Backend> {
@@ -75,6 +77,9 @@ impl Env {
 
     /// A node's own object log on the shared bucket, as a separate process would have.
     fn logs(&self) -> Arc<dyn LogStore> {
+        if let Some(l) = &self.logs {
+            return l.clone();
+        }
         let cfg = mq_storage::ExpressConfig { group: Some(mq_storage::GroupConfig::default()), ..mq_storage::ExpressConfig::new(self.objects.clone(), "logs") };
         mq_storage::S3ExpressStore::new(cfg)
     }
@@ -312,6 +317,127 @@ fn queues_are_reachable_from_every_node() {
         .await;
         let key = mq_cluster::queue_key("/", "orders", 0);
         wait_until("the lease given up", Duration::from_secs(5), async || a.nodes.lease_record(&key).unwrap().is_none()).await;
+    });
+}
+
+/// Logs in memory. Those of queues named `slow…` take nothing while it's `stuck`.
+struct Sticky {
+    logs: Arc<mq_core::log::MemStore>,
+    stuck: tokio::sync::watch::Sender<bool>,
+}
+
+struct StickyLog(Arc<dyn Log>, tokio::sync::watch::Receiver<bool>);
+
+#[async_trait::async_trait]
+impl LogStore for Sticky {
+    async fn open(&self, key: &str, epoch: u64) -> anyhow::Result<Arc<dyn Log>> {
+        let log = self.logs.open(key, epoch).await?;
+        Ok(if key.contains("/slow") { Arc::new(StickyLog(log, self.stuck.subscribe())) } else { log })
+    }
+    fn describe(&self) -> String {
+        "sticky".into()
+    }
+}
+
+#[async_trait::async_trait]
+impl Log for StickyLog {
+    async fn append(&self, entries: Vec<bytes::Bytes>) -> anyhow::Result<u64> {
+        let _ = self.1.clone().wait_for(|stuck| !*stuck).await;
+        self.0.append(entries).await
+    }
+    async fn read(&self, from: u64, max: usize, max_bytes: usize) -> anyhow::Result<Vec<(u64, bytes::Bytes)>> {
+        self.0.read(from, max, max_bytes).await
+    }
+    fn bounds(&self) -> (u64, u64) {
+        self.0.bounds()
+    }
+    async fn truncate_prefix(&self, before: u64) -> anyhow::Result<u64> {
+        self.0.truncate_prefix(before).await
+    }
+    fn bytes(&self) -> u64 {
+        self.0.bytes()
+    }
+    async fn destroy(&self) -> anyhow::Result<()> {
+        self.0.destroy().await
+    }
+}
+
+/// A queue whose log is slow answers a new consumer late, and a stream a new subscription. What a
+/// consumer of another queue held on the same node goes back to that queue at once all the same.
+#[test]
+fn a_slow_queue_holds_up_no_other() {
+    struct Nobody;
+    impl mq_core::queue::stream::ChunkSink for Nobody {
+        fn has_credit(&self) -> bool {
+            false
+        }
+        fn max_bytes(&self) -> usize {
+            0
+        }
+        fn deliver(&self, _: mq_core::queue::stream::Chunk) {}
+        fn cancelled(&self) {}
+    }
+    let (stuck, _) = tokio::sync::watch::channel(false);
+    let sticky = Arc::new(Sticky { logs: mq_core::log::MemStore::new(), stuck });
+    let env = Env { logs: Some(sticky.clone()), ..Env::memory() };
+    let (a, b) = (Node::start(&env, "a"), Node::start(&env, "b"));
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        let (_ca, cha) = channel(&a.url).await;
+        cha.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        let mut stream = FieldTable::default();
+        stream.insert("x-queue-type".into(), AMQPValue::LongString("stream".into()));
+        for i in 0..8 {
+            declare(&cha, &format!("slow{i}")).await;
+            declare(&cha, &format!("quick{i}")).await;
+            cha.queue_declare(format!("slow-stream{i}").as_str().into(), QueueDeclareOptions { durable: true, ..Default::default() }, stream.clone()).await.unwrap();
+        }
+        let of_a = |kind: &str| (0..8).map(|i| format!("{kind}{i}")).find(|q| a.owns(q));
+        // Where placement puts them, so that none moves in the middle of it.
+        let settled = |q: String| a.nodes.preferred(&mq_cluster::queue_key("/", &q, 0)).is_some_and(|n| (n.id == a.nodes.node_id()) == a.owns(&q) && a.owns(&q) != b.owns(&q));
+        wait_until("each on its node", Duration::from_secs(10), async || ["slow", "quick", "slow-stream"].iter().all(|k| (0..8).all(|i| settled(format!("{k}{i}"))) && of_a(k).is_some())).await;
+        let quick = of_a("quick").unwrap();
+        known_on(&b, &quick).await;
+        for slow in [of_a("slow").unwrap(), of_a("slow-stream").unwrap()] {
+            known_on(&b, &slow).await;
+            assert_eq!(publish_confirmed(&cha, &quick, 0..5).await.len(), 5);
+            // On the other node somebody reads and doesn't answer.
+            let (_cb, holds) = channel(&b.url).await;
+            let mut held = holds.basic_consume(quick.as_str().into(), "".into(), BasicConsumeOptions::default(), FieldTable::default()).await.unwrap();
+            for _ in 0..5 {
+                tokio::time::timeout(Duration::from_secs(5), held.next()).await.unwrap().unwrap().unwrap();
+            }
+            // The slow one is in the middle of a write when a reader comes to it from there.
+            sticky.stuck.send_replace(true);
+            let props = BasicProperties::default().with_delivery_mode(2);
+            let written = cha.basic_publish("".into(), slow.as_str().into(), BasicPublishOptions::default(), b"0", props).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let comes = if slow.starts_with("slow-stream") {
+                let q = b.broker.vhost("/").unwrap().queue(&slow).unwrap();
+                let sub = mq_core::queue::stream::ChunkSubscription {
+                    id: b.broker.next_id(),
+                    conn: b.broker.next_id(),
+                    tag: "reads".into(),
+                    offset: mq_core::queue::StreamOffset::First,
+                    filters: None,
+                    match_unfiltered: false,
+                    properties: Default::default(),
+                    sink: Arc::new(Nobody),
+                };
+                tokio::spawn(async move { q.stream_subscribe(sub).await.unwrap() as usize })
+            } else {
+                let (url, slow) = (b.url.clone(), slow.clone());
+                tokio::spawn(async move { 1 - consume_ids(&url, &slow, 1, Duration::from_secs(20)).await.len() })
+            };
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // The reader goes.
+            holds.close(200, "bye".into()).await.unwrap();
+            assert_eq!(consume_ids(&a.url, &quick, 5, Duration::from_secs(3)).await.len(), 5, "beside {slow}");
+            assert!(!comes.is_finished() && a.owns(&slow));
+            sticky.stuck.send_replace(false);
+            assert_eq!(comes.await.unwrap(), 0);
+            assert!(written.await.unwrap().is_ack());
+        }
     });
 }
 
