@@ -438,15 +438,17 @@ mod tests {
                 longest
             }
         };
-        let mut others = vec![];
+        let (began, mut others) = (Instant::now(), vec![]);
         for _ in 0..10 {
             let database = Arc::new(Turns::default());
             others.extend((0..16).map(|_| tokio::spawn(statement("a", &database, usize::MAX))));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
         let longest = tokio::time::timeout(Duration::from_secs(20), statement("b", &Default::default(), 50)).await;
+        let whole = began.elapsed();
         others.iter().for_each(|o| o.abort());
         assert!(longest.as_ref().is_ok_and(|l| *l < Duration::from_secs(1)), "{longest:?}");
+        assert!(whole < Duration::from_secs(8), "nothing else ran for {whole:?}");
     }
 
     /// A turn goes back whenever its statement waits. Who has had one waits for the next as long as it takes. Who has waited for the

@@ -144,10 +144,10 @@ async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, c
                     Some((r, s)) if r.start == frame.start && r.end <= frame.end => (r.end, s),
                     _ => (frame.start, func.state()),
                 };
+                cx.turn().await?;
                 for r in &rows[seen..frame.end] {
                     state.add(func, &r.args[n].0, cx.env)?;
                 }
-                cx.turn().await?;
                 let v = state.finish(func, cx.env)?;
                 running = Some((frame, state));
                 v
