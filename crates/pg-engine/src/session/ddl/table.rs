@@ -9855,6 +9855,15 @@ impl Ddl<'_, '_> {
             };
             if recurse && recurses {
                 self.lock_inheritors(t.oid, level)?;
+                if new_index(c) {
+                    // (18.6 doesn't ask. Its executor finds an index made meanwhile; here a statement that is writing the
+                    // partition doesn't, and the index had only the rows from before. A check that waits for COMMIT is in nobody's way.)
+                    for o in self.cat.inheritors(t.oid).into_iter().skip(1) {
+                        if let Some(x) = self.cat.table(o) {
+                            self.ctx.sess.check_not_in_use(o, "ALTER TABLE", &x.name)?;
+                        }
+                    }
+                }
                 let mine = self.cat.schema_unchecked("pg_temp").map(|s| s.oid);
                 let theirs = |c: &u32| self.cat.table(*c).is_some_and(|c| c.temporary && Some(c.schema) != mine);
                 if self.cat.inheritors(t.oid).iter().skip(1).any(theirs) {
@@ -12579,6 +12588,13 @@ impl Ddl<'_, '_> {
         };
         oids.windows(2).any(|w| w[0] == w[1]) || oids.last().is_some_and(|o| *o >= self.cat.next_oid) || oids.iter().any(anothers)
     }
+}
+
+/// Whether an ALTER TABLE subcommand adds a constraint with an index: UNIQUE, PRIMARY KEY or EXCLUDE.
+fn new_index(c: &pb::AlterTableCmd) -> bool {
+    use pb::ConstrType as K;
+    let Some(NodeEnum::Constraint(k)) = c.def.as_deref().and_then(inner) else { return false };
+    matches!(K::try_from(k.contype), Ok(K::ConstrUnique | K::ConstrPrimary | K::ConstrExclusion))
 }
 
 /// Whether an expression computes or produces a value of a user-defined type.
