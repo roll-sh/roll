@@ -157,7 +157,8 @@ async fn headers_timestamps_and_null_values() {
     let tb = TestBroker::start("rdk-headers").await;
     let addr = tb.addr.clone();
     blocking(move || {
-        create_topic(&addr, "h", 1, &[]);
+        // (The first record is from 2023.)
+        create_topic(&addr, "h", 1, &[("retention.ms", "-1")]);
         let p = producer(&addr, &[]);
         let headers = OwnedHeaders::new().insert(Header { key: "a", value: Some("1") }).insert(Header { key: "b", value: None::<&str> });
         p.send(BaseRecord::to("h").key("k").payload("v").headers(headers).timestamp(1_700_000_000_000)).map_err(|e| e.0).unwrap();
