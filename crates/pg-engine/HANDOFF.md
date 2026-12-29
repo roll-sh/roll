@@ -50749,3 +50749,15 @@ sub-select, a UNION or a WITH, whose levels are planned as they are bound (`Step
 - Tests: `sql/paths/wrong_plan_tests.rs` calls a level wrong by its table's name, as no statement known makes one.
 - The functions' errors stay dropped there: the levels include some 18.6 never plans (golden `a368_planned_unread`; taking them all failed 7 of its statements and CREATE VIEW). **Open**: `SELECT count(*) FROM t WHERE id < 0 AND x > boom() AND EXISTS (..)`, boom() STABLE and raising, answers 0 where 18.6 raises.
 - **Open, older**: `CREATE VIEW v AS SELECT count(*) FROM t WHERE x > boom()` raises here (a view's query without a sub-select is planned when it is made); 18.6 creates it.
+
+## Nothing reads a table under row security but by a scan whose conditions were looked at (agent 368, cand/a368-48b, 2026-12-29)
+
+`check_security_order` (every policy's condition is there, none that can leak comes before it) ran in builds with assertions only. What it guards against, a hidden row that shows by an error or by what a function does with it, or that is changed, leaves no sign in a plain build. It is asked in every build now, twice (`sql/vet.rs`):
+- **Of the finished plan, before anything runs** (`vet`): its WITH queries, sub-selects wherever they are, functions' bodies, what a DML statement reads and checks its rows by, the other trees of its joins (`JoinMeta::{fdw_alt, par_alt, ord_alt, ord_alt_start}`). Every field of the write plans is named there: a new one doesn't compile until it has its place.
+  Asked wherever a plan is made that runs: `Analyzed::planned`, `Analyzed::rechosen`, a SQL function's statement, its body, a call's custom plan (`custom_sql_fn`), an expression by itself (`bind_scalar`, PL/pgSQL's), a partition's rules bound as rows come (`router_now`).
+- **Of the scan, as a run opens it** (`scanned`), once a plan (`ScanPlan::vetted`; a copy is another plan), whoever made it: nothing is read past it. What reads a table without opening its scan (a join by its inner side's index) comes by `opened`, from the node above.
+- **With debug assertions a scan that opens without a `vet` having seen it is an error**: a place that makes plans and forgets to ask shows in any test that goes there.
+- **A policy's condition with a sub-select has to be there too.** It was let pass when it wasn't found as it was given; `same_clause` knows it by what it asks. It is never a hash key (`exists_hashed_from`).
+- The error names the table alone; the condition only with debug assertions: what a policy asks isn't told to who is held by it.
+- Not looked at: a security_barrier view that is read: its conditions are below a `Barrier` and the statement's own stay above it (those of one written through are in the scan's levels, and are looked at); the order inside a `Filter` above a join; a scan whose `secured` list was lost.
+- Tests: `sql/vet_tests.rs` gives the check scans as a fault of the planner would leave them.

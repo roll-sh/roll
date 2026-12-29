@@ -1343,7 +1343,7 @@ impl Session {
     }
 
     /// Run `f` with an execution context over the current transaction.
-    fn with_ctx<T>(
+    pub(crate) fn with_ctx<T>(
         &mut self,
         params: &[Value],
         f: impl FnOnce(&ExecCtx) -> Result<T>,

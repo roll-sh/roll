@@ -2676,6 +2676,7 @@ impl Binder<'_, '_> {
                     rtindex: crate::sql::plan::RtIndex(self.add_rte()),
                     est: Default::default(),
                     probed: Default::default(),
+                    vetted: Default::default(),
                 };
                 let mut scan = scan;
                 if self.dml_inh {
@@ -3005,6 +3006,7 @@ impl Binder<'_, '_> {
                     rtindex: Default::default(),
                     est: Default::default(),
                     probed: Default::default(),
+                    vetted: Default::default(),
                 };
                 if inh {
                     // (Through a view: its relation's name in the view, not the MERGE's

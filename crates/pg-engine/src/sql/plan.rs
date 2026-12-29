@@ -246,6 +246,29 @@ pub struct ScanPlan {
     pub est: ScanEst,
     /// The columns' actual ends the planner read planning it (`ProbedEnds`).
     pub probed: ProbedEnds,
+    /// What was found of it, under row security (`vet`).
+    pub vetted: Vetted,
+}
+
+/// `ScanPlan::vetted`: whether this very plan was looked at. A copy that is changed is another plan. Not part of its Debug text.
+#[derive(Default)]
+pub struct Vetted {
+    /// As it was opened (`vet::opened`): its conditions stand as they should.
+    pub sound: std::sync::atomic::AtomicBool,
+    /// With its statement's plan, before that ran (`vet::vet`), it or what it is a copy of.
+    pub seen: std::sync::atomic::AtomicBool,
+}
+
+impl Clone for Vetted {
+    fn clone(&self) -> Self {
+        Vetted { sound: Default::default(), seen: self.seen.load(std::sync::atomic::Ordering::Relaxed).into() }
+    }
+}
+
+impl std::fmt::Debug for Vetted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("_")
+    }
 }
 
 /// The columns' actual ends (get_actual_variable_range) the planner read when it planned a

@@ -374,6 +374,7 @@ impl Analyzed {
         {
             return Err(e);
         }
+        crate::sql::vet::vet(&plan, ctx)?;
         Ok((plan, hidden_rtes))
     }
 }
@@ -1766,6 +1767,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         {
             return Err(e);
         }
+        crate::sql::vet::vet(&plan, self.ctx)?;
         Ok((plan, cols))
     }
 
@@ -2026,9 +2028,12 @@ impl<'b, 'a> Binder<'b, 'a> {
     }
 
     /// Bind a scalar expression with no FROM (defaults, CALL arguments).
+    /// (To be run by itself: its sub-selects' plans are judged and looked at as a statement's are.)
     pub fn bind_scalar(&mut self, n: &pb::Node, clause: Clause) -> Result<Expr> {
         let ctx = self.ctx;
-        ctx.planning(|| self.in_clause(clause, |b| b.bind_expr(n)))
+        let e = ctx.planning(|| self.in_clause(clause, |b| b.bind_expr(n)))?;
+        crate::sql::vet::exprs([&e], ctx)?;
+        Ok(e)
     }
 
     /// A table's virtual generated columns read as their expressions over its row (as the

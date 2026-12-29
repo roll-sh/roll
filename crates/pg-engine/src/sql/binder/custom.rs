@@ -250,6 +250,8 @@ impl Analyzed {
         // in the placed scan would go unread.)
         let placed = self.placed(site, &Subst { vals, ctx }, false).ok()?;
         let plan = Arc::new(scan_swapped(&kept.plan, |old| choice.rechoose(old, placed, false, ctx))?);
+        // (Planned the usual way it may be right; if it isn't, that fails the statement.)
+        crate::sql::vet::vet(&plan, ctx).ok()?;
         // (Still costed by its scan's path alone, no Gather over it: the cost and the Gathers
         // the custom plan's costing (`Session::plan_cost`) would find for it.)
         let total = crate::sql::paths::planned_total(&plan, ctx, true)?;

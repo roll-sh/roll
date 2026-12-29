@@ -10198,6 +10198,7 @@ impl Binder<'_, '_> {
         {
             return Err(e);
         }
+        crate::sql::vet::vet(&plan, ctx)?;
         b.perms.add_plan_locks(&plan, &b.cat, b.expanded);
         Ok((plan, b.hidden_rtes, b.perms))
     }

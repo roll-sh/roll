@@ -22092,6 +22092,10 @@ pub(crate) fn exists_hashed_from(
         if sub || q.is_volatile() {
             return None;
         }
+        // (What a policy asks is asked of each row, before the statement's own conditions: it is no key.)
+        if outer(&q) && sc.secured.as_ref().is_some_and(|l| l.iter().flatten().any(|f| f.same_as(&q))) {
+            return None;
+        }
         if !outer(&q) {
             rest.push(q);
             continue;

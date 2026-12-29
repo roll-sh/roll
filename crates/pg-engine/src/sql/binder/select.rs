@@ -5234,6 +5234,7 @@ impl Binder<'_, '_> {
                     rtindex: crate::sql::plan::RtIndex(self.cur_rtindex),
                     est: Default::default(),
                     probed: Default::default(),
+                    vetted: Default::default(),
                 };
                 let mut scan = scan;
                 if !colnames.is_empty() {
@@ -5353,6 +5354,7 @@ impl Binder<'_, '_> {
                             rtindex: Default::default(),
                             est: Default::default(),
                             probed: Default::default(),
+                            vetted: Default::default(),
                         }))
                     }
                     None if self.deparse || self.view_stack.contains(&v.oid) => {

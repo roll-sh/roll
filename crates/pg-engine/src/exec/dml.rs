@@ -620,6 +620,7 @@ fn router_now(routing: &PartRouting, oid: u32, ctx: &ExecCtx) -> Result<PartRout
     let root = &routing.router.table;
     let mut leaves = Vec::new();
     let mut r = ctx.planning(|| b.router(root, &table, &mut leaves))?;
+    leaves.iter().try_for_each(|l| crate::sql::vet::rules(&l.rules, ctx))?;
     let mut now = ctx.routes_now.borrow_mut();
     let found = now.get_or_insert_default().found.entry(routing.id).or_default();
     let to: Vec<usize> = (leaves.into_iter())
@@ -741,6 +742,7 @@ fn lock_leaf(routing: &PartRouting, i: usize, ctx: &ExecCtx) -> Result<()> {
     let mut b = crate::sql::binder::Binder::new(newer.as_ref().unwrap_or(ctx), Vec::new());
     let now = b.cat.table(table.oid).cloned().ok_or_else(|| crate::error::internal(format!("could not open relation with OID {}", table.oid)))?;
     let mut leaf = ctx.planning(|| b.part_leaf(&routing.router.table, &now))?;
+    crate::sql::vet::rules(&leaf.rules, ctx)?;
     routing.extra.put(&mut leaf, &routing.router.table);
     ctx.routes_now.borrow_mut().get_or_insert_default().leaves.insert((routing.id, i), std::rc::Rc::new(leaf));
     Ok(())
