@@ -104,6 +104,8 @@ struct Reg {
     /// Remote subscriptions: deliveries waiting for channel credit, and where to grant more.
     buf: Mutex<VecDeque<Delivery>>,
     sub: Mutex<Option<(u64, Weak<Peer>)>>,
+    /// The client doesn't want any more: what still comes stays in `buf`, and goes back.
+    cancelled: AtomicBool,
     ctl: mpsc::UnboundedSender<Ctl>,
 }
 
@@ -114,7 +116,7 @@ impl Reg {
     fn drain(&self) {
         let mut n = 0;
         loop {
-            if !self.spec.sink.has_credit() {
+            if self.cancelled.load(Ordering::Acquire) || !self.spec.sink.has_credit() {
                 break;
             }
             let Some(d) = self.buf.lock().pop_front() else { break };
@@ -845,7 +847,7 @@ impl Router {
                 }
             }
             (_, QueueCmd::Consume { spec, reply }) => {
-                let reg = Arc::new(Reg { spec: (*spec).clone(), me: self.me.clone(), buf: Mutex::default(), sub: Mutex::default(), ctl: self.ctl_tx.clone() });
+                let reg = Arc::new(Reg { spec: (*spec).clone(), me: self.me.clone(), buf: Mutex::default(), sub: Mutex::default(), cancelled: AtomicBool::new(false), ctl: self.ctl_tx.clone() });
                 let r = self.register(&reg).await;
                 if r.is_ok() {
                     self.regs.insert((spec.channel, spec.tag.clone()), reg);
@@ -863,9 +865,20 @@ impl Router {
                     }
                     Target::Remote(peer) => {
                         let sub = reg.as_ref().and_then(|r| r.sub.lock().take()).map(|s| s.0).unwrap_or(0);
-                        peer.unsubscribe(sub);
-                        let req = Req::Cancel { q: self.key.clone(), sub, channel: c.ns(channel), tag: tag.to_string() };
+                        if let Some(r) = &reg {
+                            r.cancelled.store(true, Ordering::Release);
+                        }
+                        let (q, channel, owner) = (self.key.clone(), c.ns(channel), peer.clone());
+                        let req = Req::Cancel { q: q.clone(), sub, channel, tag: tag.to_string() };
                         let fut = self.remote(&peer, req, vec![], move |rep| {
+                            // What the owner had sent before it heard of this is here now. It counts as
+                            // handed out there, and the client's channel doesn't know of it: this
+                            // node gives it back.
+                            owner.unsubscribe(sub);
+                            let seqs: Vec<u64> = reg.map(|r| r.buf.lock().drain(..).map(|d| d.seq).collect()).unwrap_or_default();
+                            if !seqs.is_empty() {
+                                owner.send(&Req::Release { q, channel, seqs });
+                            }
                             if let Some(reply) = reply {
                                 let _ = reply.send(matches!(rep, Reply::Ok(..)));
                             }

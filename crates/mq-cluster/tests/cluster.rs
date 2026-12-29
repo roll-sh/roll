@@ -315,6 +315,86 @@ fn queues_are_reachable_from_every_node() {
     });
 }
 
+/// A consumer on another node than its queue leaves while messages are on their way to it. Those its
+/// client never got are handed out again at once, in order, though its channel knows nothing of them;
+/// and those it got, when its channel closes.
+#[test]
+fn a_consumer_that_leaves_gives_back_what_was_on_its_way() {
+    use mq_core::queue::{ConsumerSink, ConsumerSpec, Delivery};
+    /// A client that takes `most` messages, and no more.
+    struct Slow(usize, parking_lot::Mutex<Vec<u64>>);
+    impl ConsumerSink for Slow {
+        fn has_credit(&self) -> bool {
+            self.1.lock().len() < self.0
+        }
+        fn deliver(&self, d: Delivery) {
+            self.1.lock().push(d.seq);
+        }
+        fn cancelled(&self, _: &str) {}
+    }
+    /// Everything `queue` hands out within a second: ids, and whether it was handed out before.
+    async fn rest(url: &str, queue: &str) -> Vec<(u32, bool)> {
+        let (_c, ch) = channel(url).await;
+        let mut c = ch.basic_consume(queue.into(), "".into(), BasicConsumeOptions::default(), FieldTable::default()).await.unwrap();
+        let (mut got, until) = (Vec::new(), tokio::time::Instant::now() + Duration::from_secs(1));
+        while let Ok(Some(Ok(d))) = tokio::time::timeout_at(until, c.next()).await {
+            got.push((std::str::from_utf8(&d.data).unwrap().parse().unwrap(), d.redelivered));
+            d.ack(BasicAckOptions::default()).await.unwrap();
+        }
+        got
+    }
+    let env = Env::memory();
+    let (a, b) = (Node::start(&env, "a"), Node::start(&env, "b"));
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        let (_ca, cha) = channel(&a.url).await;
+        cha.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        for i in 0..8 {
+            declare(&cha, &format!("leave{i}")).await;
+        }
+        let settled = |q: &str| a.nodes.preferred(&mq_cluster::queue_key("/", q, 0)).is_some_and(|n| n.id == "a") && a.owns(q);
+        let of_a = || (0..8).map(|i| format!("leave{i}")).find(|q| settled(q));
+        wait_until("a queue on a", Duration::from_secs(10), async || of_a().is_some()).await;
+        let queue = of_a().unwrap();
+        known_on(&b, &queue).await;
+        let q = b.broker.vhost("/").unwrap().queue(&queue).unwrap();
+        // How every protocol does it: `cancel`, `channel_closed`, or one after the other.
+        for (takes, cancels, closes) in [(0, true, false), (0, false, true), (5, true, false), (5, false, true), (5, true, true)] {
+            let at = format!("takes {takes}, cancels: {cancels}, closes: {closes}");
+            assert_eq!(publish_confirmed(&cha, &queue, 0..100).await.len(), 100);
+            let (id, sink) = (b.broker.next_id(), Arc::new(Slow(takes, Default::default())));
+            let spec = ConsumerSpec { tag: "t".into(), channel: id, conn: b.broker.next_id(), no_ack: false, exclusive: false, priority: 0, args: Default::default(), sink: sink.clone() };
+            let on = q.clone();
+            b.spawn(async move { on.consume(spec).await }).await.unwrap().unwrap();
+            // At once: what the owner hands out is on its way, or waits here for the client.
+            wait_until("the client has its messages", Duration::from_secs(5), async || sink.1.lock().len() == takes).await;
+            let on = q.clone();
+            b.spawn(async move {
+                if cancels {
+                    assert!(on.cancel(id, "t".into()).await);
+                }
+                if closes {
+                    on.channel_closed(id).await;
+                }
+            })
+            .await
+            .unwrap();
+            let got = rest(&a.url, &queue).await;
+            let first = if closes { 0 } else { takes as u32 };
+            assert_eq!(got.iter().map(|(i, _)| *i).collect::<Vec<_>>(), (first..100).collect::<Vec<_>>(), "{at}");
+            // Marked are those that had been handed out, and none behind them: 64 are on their way at most.
+            let marked = got.iter().filter(|(_, again)| *again).count();
+            assert!(got[..marked].iter().all(|(_, again)| *again) && marked <= 64 + takes, "{at}: {got:?}");
+            assert!(!closes || marked >= takes, "{at}: {got:?}");
+            if !closes {
+                let on = q.clone();
+                b.spawn(async move { on.channel_closed(id).await }).await.unwrap();
+                assert_eq!(rest(&a.url, &queue).await, (0..first).map(|i| (i, true)).collect::<Vec<_>>(), "{at}, then its channel closes");
+            }
+        }
+    });
+}
+
 /// A deleted user's connections close on every node, whichever one it was deleted on: a consumer
 /// that already reads would go on getting messages otherwise. Everybody else's stay.
 #[test]
