@@ -3529,11 +3529,6 @@ fn fk_parent_action(
                             continue;
                         }
                     }
-                    let keys = ctx.with_catalog(|cat| super::scan::any_key_column(&leaf, cat, |i| crow.get(i) != nrow.get(i)));
-                    super::sizing::note_update_keys(keys);
-                    if keys {
-                        super::scan::lock_row_key(&leaf, &dkey, ctx)?;
-                    }
                     if let Some(routing) = &routing {
                         for (i, g) in rules.generated.iter().enumerate() {
                             if let Some(e) = g {
@@ -4007,6 +4002,15 @@ pub fn update_row_rls(
     refuse_unbuilt(rules, Some(old), &new, ctx)?;
     if t.foreign.is_some() && crate::ext::postgres_fdw::scan::is_postgres_fdw(&ctx.catalog(), t) {
         return crate::ext::postgres_fdw::modify::update(t, dkey, old, new, ctx);
+    }
+    // heap_update: changing a key column takes the row FOR UPDATE (what FOR KEY SHARE lockers,
+    // foreign key checks among them, conflict with), whatever statement changes it: a MERGE, an
+    // ON CONFLICT, a BEFORE trigger, a generated column computed anew.
+    let keys = ctx.with_catalog(|cat| super::scan::any_key_column(t, cat, |i| old.get(i) != new.get(i)));
+    // (What the heap model's xmax for it says: HEAP_KEYS_UPDATED.)
+    super::sizing::note_update_keys(keys);
+    if keys {
+        super::scan::lock_row_key(t, dkey, ctx)?;
     }
     ssi_change(t, &rules.indexes, dkey, old, Some(&new), ctx)?;
     // heap_update sets the old version's xmax: writers of its unique keys wait for us now.
@@ -7271,14 +7275,6 @@ impl Node for UpdateNode {
                 SelfModified::No => {}
                 SelfModified::ByThis => continue,
                 SelfModified::ByLater => return Err(triggered_change("updated")),
-            }
-            // heap_update: changing a key column takes the row FOR UPDATE (what FOR KEY
-            // SHARE lockers, foreign key checks among them, conflict with).
-            let keys = ctx.with_catalog(|cat| crate::exec::scan::any_key_column(&t, cat, |i| old.get(i) != new.get(i)));
-            // (What the heap model's xmax for it says: HEAP_KEYS_UPDATED.)
-            super::sizing::note_update_keys(keys);
-            if keys {
-                super::scan::lock_row_key(&t, &dkey, ctx)?;
             }
             // A row leaving its partition moves through the partitioned table updated. (Not
             // a foreign partition's: the remote server updates it in place, ExecForeignUpdate.)
