@@ -1,0 +1,38 @@
+-- The values of several rows are computed as they are written, each row from left to right, and put together after that: elements and
+-- fields of a column (or of columns of a view that are one) written among other values take the ones they were given.
+CREATE SCHEMA a365_rw; SET search_path = a365_rw;
+CREATE sequence s;
+CREATE table t(k int, a int[], b int, c int[]);
+insert into t(a[1], b, a[2]) values (nextval('s'), nextval('s'), nextval('s')), (nextval('s'), nextval('s'), nextval('s')) returning *;
+insert into t(a[2], c[1], a[1], c[2]) values (nextval('s'), nextval('s'), nextval('s'), nextval('s')), (nextval('s'), nextval('s'), 0, nextval('s')) returning *;
+insert into t(a[1], b, a[2]) values (nextval('s'), nextval('s'), nextval('s')) returning *;
+insert into t(a[1], b, a[2]) select nextval('s'), nextval('s'), nextval('s') from generate_series(1,2) returning *;
+CREATE view v as select a as x, b, a as y, k from t;
+insert into v(y[1], x[2]) values (nextval('s'), nextval('s')), (nextval('s'), nextval('s')) returning *;
+insert into v(y[1], b, x[2]) values (nextval('s'), nextval('s'), nextval('s')) returning *;
+insert into v(y[1], x[1]) values (nextval('s'), nextval('s')), (nextval('s'), nextval('s')) returning *;
+insert into v(y[1], x[1]) select nextval('s'), nextval('s') from generate_series(1,2) returning *;
+CREATE view w as select y as p, x as q, b from v;
+insert into w(q[1], p[1]) values (nextval('s'), nextval('s')), (nextval('s'), nextval('s')) returning *;
+insert into w(q[1], p[1]) values (nextval('s'), nextval('s')) returning *;
+CREATE table l(n serial, x int[], y int[]);
+CREATE view u as select x, y, x as z, n from l;
+CREATE RULE r as on insert to u do instead insert into l(x, y) values (new.x, new.y) returning x, y, x, n;
+CREATE view uu as select z as c1, x as c2, y as c3 from u;
+insert into uu(c2[1], c3[1]) values (1, 2), (3, 4) returning *;
+CREATE view w1 as select x, y from u;
+CREATE view w2 as select x as d1, x as d2, y as d3 from u;
+insert into w2(d2[1], d1[1]) values (10, 20) returning *;
+insert into w2(d2[1], d1[1]) values (10, 20), (30, 40) returning *;
+insert into w2(d2[1], d1[1]) select 50, 60 returning *;
+insert into w2(d2[1], d3[1], d1[1]) values (nextval('s'), nextval('s'), nextval('s')), (nextval('s'), nextval('s'), nextval('s')) returning *;
+CREATE table j(k int, d jsonb, e text);
+insert into j(d['a'], e, d['b']) values (to_jsonb(nextval('s')), nextval('s'), to_jsonb(nextval('s'))), (to_jsonb(nextval('s')), nextval('s'), '7') returning *;
+CREATE TYPE co as (f int, g text);
+CREATE table cc(k co, n int, m co[]);
+insert into cc(k.f, n, k.g, m[1].g, m[1].f) values (nextval('s'), nextval('s'), nextval('s'), nextval('s'), nextval('s')), (nextval('s'), nextval('s'), nextval('s'), null, nextval('s')) returning *;
+insert into cc(k.f, n, k.g) values (nextval('s'), default, nextval('s')), (null, nextval('s'), 'x') returning *;
+explain (verbose, costs off) insert into t(a[1], b, a[2]) values (nextval('s'), nextval('s'), nextval('s')), (1, 2, 3);
+CREATE RULE up as on update to u do instead update l set x = new.x, y = new.y where n = old.n returning x, y, x, n;
+update w2 set d2[1] = 7, d1[1] = 8 where d3 is null;
+select * from l order by n;

@@ -1,0 +1,173 @@
+> CREATE SCHEMA a365_rw
+-- CREATE SCHEMA
+
+> SET search_path = a365_rw
+-- SET
+
+> CREATE sequence s
+-- CREATE SEQUENCE
+
+> CREATE table t(k int, a int[], b int, c int[])
+-- CREATE TABLE
+
+> insert into t(a[1], b, a[2]) values (nextval('s'), nextval('s'), nextval('s')), (nextval('s'), nextval('s'), nextval('s')) returning *
+k:int4 | a:int4[] | b:int4 | c:int4[]
+NULL | {1,3} | 2 | NULL
+NULL | {4,6} | 5 | NULL
+-- INSERT 0 2
+
+> insert into t(a[2], c[1], a[1], c[2]) values (nextval('s'), nextval('s'), nextval('s'), nextval('s')), (nextval('s'), nextval('s'), 0, nextval('s')) returning *
+k:int4 | a:int4[] | b:int4 | c:int4[]
+NULL | {0,11} | NULL | {12,13}
+NULL | {9,7} | NULL | {8,10}
+-- INSERT 0 2
+
+> insert into t(a[1], b, a[2]) values (nextval('s'), nextval('s'), nextval('s')) returning *
+k:int4 | a:int4[] | b:int4 | c:int4[]
+NULL | {14,15} | 16 | NULL
+-- INSERT 0 1
+
+> insert into t(a[1], b, a[2]) select nextval('s'), nextval('s'), nextval('s') from generate_series(1,2) returning *
+k:int4 | a:int4[] | b:int4 | c:int4[]
+NULL | {17,19} | 18 | NULL
+NULL | {20,22} | 21 | NULL
+-- INSERT 0 2
+
+> CREATE view v as select a as x, b, a as y, k from t
+-- CREATE VIEW
+
+> insert into v(y[1], x[2]) values (nextval('s'), nextval('s')), (nextval('s'), nextval('s')) returning *
+x:int4[] | b:int4 | y:int4[] | k:int4
+{23,24} | NULL | {23,24} | NULL
+{25,26} | NULL | {25,26} | NULL
+-- INSERT 0 2
+
+> insert into v(y[1], b, x[2]) values (nextval('s'), nextval('s'), nextval('s')) returning *
+x:int4[] | b:int4 | y:int4[] | k:int4
+{28,27} | 29 | {28,27} | NULL
+-- INSERT 0 1
+
+> insert into v(y[1], x[1]) values (nextval('s'), nextval('s')), (nextval('s'), nextval('s')) returning *
+x:int4[] | b:int4 | y:int4[] | k:int4
+{30} | NULL | {30} | NULL
+{32} | NULL | {32} | NULL
+-- INSERT 0 2
+
+> insert into v(y[1], x[1]) select nextval('s'), nextval('s') from generate_series(1,2) returning *
+x:int4[] | b:int4 | y:int4[] | k:int4
+{34} | NULL | {34} | NULL
+{36} | NULL | {36} | NULL
+-- INSERT 0 2
+
+> CREATE view w as select y as p, x as q, b from v
+-- CREATE VIEW
+
+> insert into w(q[1], p[1]) values (nextval('s'), nextval('s')), (nextval('s'), nextval('s')) returning *
+p:int4[] | q:int4[] | b:int4
+{39} | {39} | NULL
+{41} | {41} | NULL
+-- INSERT 0 2
+
+> insert into w(q[1], p[1]) values (nextval('s'), nextval('s')) returning *
+p:int4[] | q:int4[] | b:int4
+{43} | {43} | NULL
+-- INSERT 0 1
+
+> CREATE table l(n serial, x int[], y int[])
+-- CREATE TABLE
+
+> CREATE view u as select x, y, x as z, n from l
+-- CREATE VIEW
+
+> CREATE RULE r as on insert to u do instead insert into l(x, y) values (new.x, new.y) returning x, y, x, n
+-- CREATE RULE
+
+> CREATE view uu as select z as c1, x as c2, y as c3 from u
+-- CREATE VIEW
+
+> insert into uu(c2[1], c3[1]) values (1, 2), (3, 4) returning *
+c1:int4[] | c2:int4[] | c3:int4[]
+{1} | {1} | {2}
+{3} | {3} | {4}
+-- INSERT 0 2
+
+> CREATE view w1 as select x, y from u
+-- CREATE VIEW
+
+> CREATE view w2 as select x as d1, x as d2, y as d3 from u
+-- CREATE VIEW
+
+> insert into w2(d2[1], d1[1]) values (10, 20) returning *
+d1:int4[] | d2:int4[] | d3:int4[]
+{10} | {10} | NULL
+-- INSERT 0 1
+
+> insert into w2(d2[1], d1[1]) values (10, 20), (30, 40) returning *
+d1:int4[] | d2:int4[] | d3:int4[]
+{10} | {10} | NULL
+{30} | {30} | NULL
+-- INSERT 0 2
+
+> insert into w2(d2[1], d1[1]) select 50, 60 returning *
+d1:int4[] | d2:int4[] | d3:int4[]
+{50} | {50} | NULL
+-- INSERT 0 1
+
+> insert into w2(d2[1], d3[1], d1[1]) values (nextval('s'), nextval('s'), nextval('s')), (nextval('s'), nextval('s'), nextval('s')) returning *
+d1:int4[] | d2:int4[] | d3:int4[]
+{44} | {44} | {45}
+{47} | {47} | {48}
+-- INSERT 0 2
+
+> CREATE table j(k int, d jsonb, e text)
+-- CREATE TABLE
+
+> insert into j(d['a'], e, d['b']) values (to_jsonb(nextval('s')), nextval('s'), to_jsonb(nextval('s'))), (to_jsonb(nextval('s')), nextval('s'), '7') returning *
+k:int4 | d:jsonb | e:text
+NULL | {"a": 50, "b": 52} | 51
+NULL | {"a": 53, "b": 7} | 54
+-- INSERT 0 2
+
+> CREATE TYPE co as (f int, g text)
+-- CREATE TYPE
+
+> CREATE table cc(k co, n int, m co[])
+-- CREATE TABLE
+
+> insert into cc(k.f, n, k.g, m[1].g, m[1].f) values (nextval('s'), nextval('s'), nextval('s'), nextval('s'), nextval('s')), (nextval('s'), nextval('s'), nextval('s'), null, nextval('s')) returning *
+k:user | n:int4 | m:user
+(55,57) | 56 | {"(59,58)"}
+(60,62) | 61 | {"(63,)"}
+-- INSERT 0 2
+
+> insert into cc(k.f, n, k.g) values (nextval('s'), default, nextval('s')), (null, nextval('s'), 'x') returning *
+k:user | n:int4 | m:user
+(,x) | 66 | NULL
+(64,65) | NULL | NULL
+-- INSERT 0 2
+
+> explain (verbose, costs off) insert into t(a[1], b, a[2]) values (nextval('s'), nextval('s'), nextval('s')), (1, 2, 3)
+QUERY PLAN:text
+Insert on a365_rw.t
+  ->  Values Scan on "*VALUES*"
+        Output: NULL::integer, ((NULL::integer[])[1] := "*VALUES*".column1)[2] := "*VALUES*".column3, "*VALUES*".column2, NULL::integer[]
+-- EXPLAIN
+
+> CREATE RULE up as on update to u do instead update l set x = new.x, y = new.y where n = old.n returning x, y, x, n
+-- CREATE RULE
+
+> update w2 set d2[1] = 7, d1[1] = 8 where d3 is null
+-- UPDATE 4
+
+> select * from l order by n
+n:int4 | x:int4[] | y:int4[]
+1 | {1} | {2}
+2 | {3} | {4}
+3 | {7} | NULL
+4 | {7} | NULL
+5 | {7} | NULL
+6 | {7} | NULL
+7 | {44} | {45}
+8 | {47} | {48}
+-- SELECT 8
+

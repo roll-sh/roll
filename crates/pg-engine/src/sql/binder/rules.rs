@@ -1435,6 +1435,17 @@ impl Binder<'_, '_> {
         let is_default = |n: &Node| matches!(inner(n), Some(NodeEnum::SetToDefault(_)));
         // A SET list: its columns those under the view's, their values too. Whether each has one.
         let assigned = |list: &mut Vec<Node>| -> Result<bool> {
+            let of = |t: &Node| match inner(t) {
+                Some(NodeEnum::ResTarget(rt)) => v.columns.iter().position(|c| c.0 == rt.name),
+                _ => None,
+            };
+            let several = |t: &Node| matches!(inner(t), Some(NodeEnum::ResTarget(rt)) if matches!(rt.val.as_deref().and_then(inner), Some(NodeEnum::MultiAssignRef(_))));
+            let cols: Vec<Option<usize>> = list.iter().map(of).collect();
+            let below = |k: &Option<usize>| k.and_then(|k| under(&v.columns[k].0));
+            let one = |i: usize| cols[..i].iter().any(|c| c != &cols[i] && below(c).is_some() && below(c) == below(&cols[i]));
+            if (1..cols.len()).any(one) && !list.iter().any(several) {
+                list.sort_by_key(of);
+            }
             for t in list {
                 let Some(NodeEnum::ResTarget(rt)) = t.node.as_mut() else { continue };
                 let Some(u) = under(&rt.name) else { return Ok(false) };
@@ -1539,6 +1550,11 @@ impl Binder<'_, '_> {
                 }
                 through.defaults = below;
                 let mut cols: Vec<Node> = Vec::new();
+                let column = |k: &usize| v.columns.iter().position(|c| c.0 == names[*k].0);
+                if through.order.len() != names.len() {
+                    through.order = (0..names.len()).collect();
+                }
+                through.order.sort_by_key(column);
                 let mut taken: Vec<(String, &str, bool)> = Vec::new();
                 for (name, path) in &names {
                     let Some(u) = under(name) else {
@@ -2224,6 +2240,7 @@ impl Binder<'_, '_> {
         let mut rows: Vec<Vec<Expr>> = Vec::new();
         let mut merged: Vec<usize> = Vec::new();
         let mut width = None;
+        let parts = sel.values_lists.len() > 1 && paths.iter().any(|p| !p.0.is_empty());
         for l in &sel.values_lists {
             let Some(NodeEnum::List(items)) = inner(l) else {
                 continue;
@@ -2292,6 +2309,10 @@ impl Binder<'_, '_> {
             self.level().scope = saved;
             let row = row?;
             let tgt = &target[..row.len().min(target.len())];
+            if parts {
+                rows.push(self.row_as_written(row, tgt, paths, t, rules, over)?);
+                continue;
+            }
             let (row, cols) = self.insert_row(row, tgt, paths, t, rules, over.0, over.1)?;
             merged = cols;
             rows.push(row);
@@ -2303,7 +2324,16 @@ impl Binder<'_, '_> {
         // Several rows: each of them for each source row.
         let types = rs.types();
         let w = types.len();
-        let ncols = merged.len();
+        let made = match parts {
+            true => {
+                let n = rows.first().map_or(0, Vec::len).min(target.len());
+                let (exprs, cols) = self.rows_put_together(&rows, w, &target[..n], paths, t)?;
+                merged = cols;
+                Some(exprs)
+            }
+            false => None,
+        };
+        let ncols = rows.first().map_or(0, Vec::len);
         let outer = |e: Expr| {
             e.transform(&mut |x| {
                 Ok(match x {
@@ -2332,9 +2362,7 @@ impl Binder<'_, '_> {
             nright: ncols,
             meta: Default::default(),
         };
-        let exprs = (0..ncols)
-            .map(|j| Expr::Col(w + j, t.columns[merged[j]].ty.clone()))
-            .collect();
+        let exprs = made.unwrap_or_else(|| (0..ncols).map(|j| Expr::Col(w + j, t.columns[merged[j]].ty.clone())).collect());
         Ok((super::optimize::project(join, exprs), merged))
     }
 
@@ -2589,6 +2617,8 @@ pub(crate) struct WrittenThrough {
     checks: Vec<(String, Node)>,
     /// Their defaults for columns of the relation written now that an INSERT has nothing for.
     pub defaults: Vec<(String, Node)>,
+    /// Which of an INSERT's targets are assigned first, by the columns of these views (rewriteTargetListIU at each).
+    pub order: Vec<usize>,
     /// One of them has WITH CASCADED CHECK OPTION: the views under it are checked too.
     pub cascaded: bool,
 }

@@ -49,6 +49,22 @@ fn no_arbiter() -> Error {
 /// An INSERT target's subscripts and field names, their position, and which of the row's values goes there.
 pub(crate) type Placed = (Vec<Node>, i32, usize);
 
+/// Where the value for the `k`th target of an INSERT goes in its column, and which of the row's it is.
+fn placed(paths: &[Placed], k: usize) -> (&[Node], i32, usize) {
+    paths.get(k).map_or((&[], 0, k), |(path, loc, of)| (path.as_slice(), *loc, *of))
+}
+
+/// What is written into a part of a column by `e` (`Binder::assign_path`).
+fn value_written(mut e: Expr) -> Expr {
+    loop {
+        e = match e {
+            Expr::Assign { value, .. } => *value,
+            Expr::Call(d, mut args, _) if d.name == "subscript" && d.oid == 0 && args.len() == 3 => args.swap_remove(2),
+            e => return e,
+        }
+    }
+}
+
 /// process_matched_tle's refusal.
 pub(super) fn assigned_twice(col: &str) -> Error {
     Error::new(code::SYNTAX_ERROR, format!("multiple assignments to same column \"{col}\""))
@@ -1053,6 +1069,7 @@ impl Binder<'_, '_> {
                 let mut width = None;
                 let mut merged = None;
                 let mut srfs = Vec::new();
+                let parts = sel.values_lists.len() > 1 && paths.iter().any(|p| !p.0.is_empty());
                 for l in &sel.values_lists {
                     let Some(NodeEnum::List(items)) = inner(l) else {
                         continue;
@@ -1100,15 +1117,23 @@ impl Binder<'_, '_> {
                     }
                     srfs = found;
                     self.insert_locs = locs.clone();
-                    let r = self.insert_row(row, &target, &paths, &t, &rules, over_system, over_user);
+                    let r = match parts {
+                        true => self.row_as_written(row, &target, &paths, &t, &rules, (over_system, over_user)).map(|row| (row, None)),
+                        false => self.insert_row(row, &target, &paths, &t, &rules, over_system, over_user).map(|(row, cols)| (row, Some(cols))),
+                    };
                     self.insert_locs.clear();
                     self.insert_domains.clear();
                     let (row, cols) = r?;
-                    merged = Some(cols);
+                    merged = cols;
                     rows.push(row);
                 }
                 let w = width.unwrap_or(0);
                 target.truncate(w);
+                let mut made = None;
+                if parts {
+                    let (exprs, cols) = self.rows_put_together(&rows, 0, &target, &paths, &t)?;
+                    (made, merged) = (Some(exprs), Some(cols));
+                }
                 if let Some(cols) = merged {
                     target = cols;
                 }
@@ -1116,7 +1141,9 @@ impl Binder<'_, '_> {
                     named = Some(target.clone());
                     in_column_order(&t, &rules.defaults, &mut target, row);
                 }
-                if srfs.is_empty() {
+                if let Some(exprs) = made {
+                    super::optimize::project(Plan::Values { rows, ncols: w, rti: Default::default() }, exprs)
+                } else if srfs.is_empty() {
                     Plan::Values {
                         rows,
                         ncols: target.len(),
@@ -1571,19 +1598,6 @@ impl Binder<'_, '_> {
                     view_cols.push(k);
                     paths.push((rt.indirection.clone(), rt.location, paths.len()));
                 }
-                // (Elements of one column by several of the view's: assigned in these columns' order.)
-                for (p, b) in target.iter().enumerate() {
-                    let of: Vec<usize> = (p..target.len()).filter(|&i| target[i] == *b).collect();
-                    if target[..p].contains(b) || of.iter().all(|&i| view_cols[i] == view_cols[p]) {
-                        continue;
-                    }
-                    let by: Vec<usize> = of.iter().map(|&i| view_cols[i]).collect();
-                    let order = v.in_columns_order(&by, &paths[p].0).map_err(|col| assigned_twice(&col))?;
-                    let was: Vec<Placed> = of.iter().map(|&i| paths[i].clone()).collect();
-                    for (at, from) in of.iter().zip(order) {
-                        paths[*at] = was[from].clone();
-                    }
-                }
             }
         } else if cols.is_empty() {
             target = t.live_columns().map(|(i, _)| i).collect();
@@ -1630,6 +1644,31 @@ impl Binder<'_, '_> {
                 }
                 target.push(i);
                 paths.push((rt.indirection.clone(), rt.location, paths.len()));
+            }
+        }
+        // (Elements of one column by several of a view's are assigned in the order of these columns: of the views the
+        // statement was rewritten through first, `written_through`, then of this one.)
+        let above = std::mem::take(&mut self.written_through.order);
+        let above = Some(above).filter(|a| a.len() == paths.len());
+        for (p, b) in target.iter().enumerate().take(paths.len()) {
+            let at: Vec<usize> = (p..paths.len()).filter(|&i| target[i] == *b).collect();
+            if target[..p].contains(b) || at.len() < 2 {
+                continue;
+            }
+            let mut of = at.clone();
+            if let Some(above) = &above {
+                of.sort_by_key(|i| above.iter().position(|a| a == i));
+            }
+            if let Some(v) = view
+                && of.iter().any(|&i| view_cols[i] != view_cols[p])
+            {
+                let by: Vec<usize> = of.iter().map(|&i| view_cols[i]).collect();
+                let order = v.in_columns_order(&by, &paths[p].0).map_err(|col| assigned_twice(&col))?;
+                of = order.into_iter().map(|i| of[i]).collect();
+            }
+            let was: Vec<Placed> = of.iter().map(|&i| paths[i].clone()).collect();
+            for (at, was) in at.into_iter().zip(was) {
+                paths[at] = was;
             }
         }
         Ok((target, paths, view_cols))
@@ -2474,30 +2513,27 @@ impl Binder<'_, '_> {
         over_system: bool,
         over_user: bool,
     ) -> Result<(Vec<Expr>, Vec<usize>)> {
+        self.put_together(vals, target, paths, t, &mut |b, k, e| b.whole_value(e, k, target[k], t, rules, (over_system, over_user)))
+    }
+
+    /// The values of a new row, `vals`, by column: each the `whole` one of a column, or a part of one that `paths` says,
+    /// written into what the column has so far.
+    fn put_together(
+        &mut self,
+        vals: Vec<Expr>,
+        target: &[usize],
+        paths: &[Placed],
+        t: &Arc<Table>,
+        whole: &mut dyn FnMut(&mut Self, usize, Expr) -> Result<Expr>,
+    ) -> Result<(Vec<Expr>, Vec<usize>)> {
         let mut cols: Vec<usize> = Vec::with_capacity(vals.len());
         let mut out: Vec<Expr> = Vec::with_capacity(vals.len());
         let mut vals: Vec<Option<Expr>> = vals.into_iter().map(Some).collect();
         for (k, &col) in target.iter().enumerate().take(vals.len()) {
-            let (path, loc, of) = paths.get(k).map_or((&[][..], 0, k), |(p, l, of)| (p.as_slice(), *l, *of));
+            let (path, loc, of) = placed(paths, k);
             let Some(e) = vals.get_mut(of).and_then(Option::take) else { continue };
             if path.is_empty() {
-                let at = self.insert_locs.get(k).copied().unwrap_or(-1);
-                let c = &t.columns[col];
-                let is = self.insert_domains.get(k).copied().flatten().or_else(|| self.domain_of(&e));
-                if c.domain.is_some() && c.domain != is && !matches!(e, Expr::Default(_)) {
-                    self.depend_on_type(&c.ty, c.domain);
-                }
-                let v = self
-                    .insert_value(e, t, rules, col, over_system, over_user)
-                    .map_err(|err| {
-                        if err.position.is_none() && matches!(err.code, code::DATATYPE_MISMATCH | code::CANNOT_COERCE) && at >= 0
-                        {
-                            with_pos(err, at)
-                        } else {
-                            err
-                        }
-                    })?;
-                out.push(v);
+                out.push(whole(self, k, e)?);
                 cols.push(col);
                 continue;
             }
@@ -2517,6 +2553,49 @@ impl Binder<'_, '_> {
             }
         }
         Ok((out, cols))
+    }
+
+    /// The `k`th value of a new row, `e`, for the whole of column `col`.
+    fn whole_value(&mut self, e: Expr, k: usize, col: usize, t: &Arc<Table>, rules: &TableRules, over: (bool, bool)) -> Result<Expr> {
+        let at = self.insert_locs.get(k).copied().unwrap_or(-1);
+        let c = &t.columns[col];
+        let is = self.insert_domains.get(k).copied().flatten().or_else(|| self.domain_of(&e));
+        if c.domain.is_some() && c.domain != is && !matches!(e, Expr::Default(_)) {
+            self.depend_on_type(&c.ty, c.domain);
+        }
+        self.insert_value(e, t, rules, col, over.0, over.1).map_err(|err| {
+            if err.position.is_none() && matches!(err.code, code::DATATYPE_MISMATCH | code::CANNOT_COERCE) && at >= 0 {
+                with_pos(err, at)
+            } else {
+                err
+            }
+        })
+    }
+
+    /// One of several rows of VALUES, some of them written to parts of columns (`paths`): the values as they are written,
+    /// each made what it is written to takes. A row is computed as a whole, from left to right (it is a range table entry's),
+    /// before any of it is put together (`rows_put_together`).
+    pub(super) fn row_as_written(&mut self, vals: Vec<Expr>, target: &[usize], paths: &[Placed], t: &Arc<Table>, rules: &TableRules, over: (bool, bool)) -> Result<Vec<Expr>> {
+        let mut vals: Vec<Option<Expr>> = vals.into_iter().map(Some).collect();
+        for (k, &col) in target.iter().enumerate().take(vals.len()) {
+            let (path, loc, of) = placed(paths, k);
+            let Some(e) = vals.get_mut(of).and_then(Option::take) else { continue };
+            vals[of] = Some(if path.is_empty() {
+                self.whole_value(e, k, col, t, rules, over)?
+            } else {
+                let c = &t.columns[col];
+                value_written(self.assign_path(Expr::null(c.ty.clone()), path, e, &c.name, loc)?)
+            });
+        }
+        Ok(vals.into_iter().flatten().collect())
+    }
+
+    /// The new row of each of `rows` (`row_as_written`), whose values are at column `at` and on.
+    pub(super) fn rows_put_together(&mut self, rows: &[Vec<Expr>], at: usize, target: &[usize], paths: &[Placed], t: &Arc<Table>) -> Result<(Vec<Expr>, Vec<usize>)> {
+        let Some(first) = rows.first() else { return Ok(Default::default()) };
+        let whole = |k: usize| target.get(k).filter(|_| placed(paths, k).0.is_empty()).map(|c| t.columns[*c].ty.clone());
+        let vals = first.iter().enumerate().map(|(k, e)| Expr::Col(at + k, whole(k).unwrap_or_else(|| e.ty()))).collect();
+        self.put_together(vals, target, paths, t, &mut |_, _, e| Ok(e))
     }
 
     /// A subscript of a jsonb target: an integer or text, an unknown literal as text.
