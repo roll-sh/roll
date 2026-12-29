@@ -2501,9 +2501,25 @@ pub fn cast_immutable(from: &DataType, to: &DataType) -> bool {
             T::Text | T::Varchar(_) | T::Bpchar(_) | T::Name | T::Char
         )
     };
-    // Types whose output (`out`) or input function is stable.
-    let stable_out = |t: &DataType| {
+    // Types whose output (`out`) or input function is stable. (The names of objects go by search_path.)
+    let object = |t: &DataType| {
         matches!(
+            t,
+            T::Regclass
+                | T::Regtype
+                | T::Regproc
+                | T::Regprocedure
+                | T::Regoper
+                | T::Regoperator
+                | T::Regnamespace
+                | T::Regrole
+                | T::Regconfig
+                | T::Regdictionary
+                | T::Regcollation
+        )
+    };
+    let stable_out = |t: &DataType| {
+        object(t) || matches!(
             t,
             T::Date
                 | T::Timestamp(_)
@@ -2519,7 +2535,7 @@ pub fn cast_immutable(from: &DataType, to: &DataType) -> bool {
         )
     };
     let stable_in = |t: &DataType| {
-        stable_out(t) || matches!(t, T::Time(_) | T::Timetz(_) | T::Xml | T::Regclass)
+        stable_out(t) || matches!(t, T::Time(_) | T::Timetz(_) | T::Xml)
     };
     match (from, to) {
         (T::Array(a), T::Array(b)) => cast_immutable(a, b),

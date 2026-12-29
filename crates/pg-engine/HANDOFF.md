@@ -50844,3 +50844,8 @@ For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domai
 `pull_up_consts` and `simplify_consts` evaluated whatever wasn't volatile, and the plan is kept. `fold_immutable` (paths/pullup.rs) folds the immutable parts, as eval_const_expressions does, and decides COALESCE, CASE, AND and OR; the rest runs.
 Open, as before: `WHERE NULL::int = 1 / (x - 1)` over such an item, where 18.6 raises 22012 as it plans, has no rows here: the call runs, and a strict one stops at its NULL.
 Golden `stable_over_one_row`.
+
+## An object's name as text, and a text as an object, go by search_path (agent 374, cand/a374-18, 2026-12-29)
+
+`cast_immutable` took regclass, regtype, regproc and the other reg* types' conversions to and from text as immutable (only text to regclass wasn't), so `'t'::regclass::text` was folded as its statement was bound. Their input and output functions are stable; the rest of the list agrees with 18.6's
+pg_cast and pg_proc for the built-in types. An index's or a generated column's expression with one is refused (42P17), as in 18.6; one made before stays. Golden `object_names_run`.

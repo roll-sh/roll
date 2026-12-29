@@ -1,0 +1,78 @@
+> CREATE SCHEMA onr
+-- CREATE SCHEMA
+
+> CREATE TABLE onr.t (a int)
+-- CREATE TABLE
+
+> CREATE FUNCTION onr.f(int) RETURNS int LANGUAGE sql AS 'SELECT $1'
+-- CREATE FUNCTION
+
+> CREATE TYPE onr.e AS ENUM ('a')
+-- CREATE TYPE
+
+> SET search_path = onr, public
+-- SET
+
+> PREPARE onr_p AS SELECT 't'::regclass::text, 'e'::regtype::text, 'f'::regproc::text, 'f(int)'::regprocedure::text, ARRAY['t'::regclass]::text
+-- PREPARE
+
+> PREPARE onr_i AS SELECT 'pg_class'::text::regclass::oid = 1259, 'onr.t'::text::regclass::text
+-- PREPARE
+
+> EXECUTE onr_p
+text:text | text:text | text:text | text:text | array:text
+t | e | f | f(integer) | {t}
+-- SELECT 1
+
+> EXECUTE onr_i
+?column?:bool | text:text
+t | t
+-- SELECT 1
+
+> SET search_path = public
+-- SET
+
+> EXECUTE onr_i
+?column?:bool | text:text
+t | onr.t
+-- SELECT 1
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT 'onr.t'::regclass::text, 'int4'::text::regtype, 'postgres'::regrole::text, 'pg_catalog'::regnamespace::text, 'simple'::regconfig::text, 'onr.t'::regclass::oid IS NULL
+QUERY PLAN:text
+Result
+  Output: ('onr.t'::regclass)::text, ('int4'::cstring)::regtype, ('postgres'::regrole)::text, ('pg_catalog'::regnamespace)::text, ('simple'::regconfig)::text, false
+-- EXPLAIN
+
+> CREATE TABLE onr.x (c regclass, n text)
+-- CREATE TABLE
+
+> CREATE INDEX ON onr.x ((c::text))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> CREATE INDEX ON onr.x ((n::regtype))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> CREATE INDEX ON onr.x ((c::oid))
+-- CREATE INDEX
+
+> ALTER TABLE onr.x ADD g text GENERATED ALWAYS AS (c::text) STORED
+ERROR 42P17: generation expression is not immutable
+
+> RESET search_path
+-- RESET
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> DROP TABLE onr.t, onr.x
+-- DROP TABLE
+
+> DROP FUNCTION onr.f(int)
+-- DROP FUNCTION
+
+> DROP TYPE onr.e
+-- DROP TYPE
+
+> DROP SCHEMA onr
+-- DROP SCHEMA
+
