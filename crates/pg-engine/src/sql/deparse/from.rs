@@ -415,7 +415,13 @@ impl D {
             | E::CoalesceExpr(_)
             | E::MinMaxExpr(_)
             | E::XmlExpr(_)
-            | E::XmlSerialize(_)) => self.func_expr(e, Ctx::None),
+            | E::XmlSerialize(_)
+            | E::JsonObjectConstructor(_)
+            | E::JsonArrayConstructor(_)
+            | E::JsonArrayQueryConstructor(_)) => self.func_expr(e, Ctx::None),
+            // (libpg_query's prints nothing for these.)
+            E::JsonParseExpr(_) | E::JsonScalarExpr(_) | E::JsonSerializeExpr(_) | E::JsonFuncExpr(_) => self.expr(n, Ctx::None),
+            E::AExpr(a) if en::<pb::AExprKind>(a.kind) == pb::AExprKind::AexprNullif => self.expr(n, Ctx::None),
             _ => Err(Unhandled),
         }
     }

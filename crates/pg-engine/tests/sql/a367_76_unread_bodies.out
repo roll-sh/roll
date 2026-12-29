@@ -1,0 +1,318 @@
+> create table t(a int, b text)
+-- CREATE TABLE
+
+> insert into t values (1, 'x'), (2, 'y')
+-- INSERT 0 2
+
+> create table log(a int, b text)
+-- CREATE TABLE
+
+> create function r6(int) returns setof record language sql as 'select a, b from t order by a'
+-- CREATE FUNCTION
+
+> create function one() returns record language sql as 'select a, b from t order by a limit 1'
+-- CREATE FUNCTION
+
+> create function st(int) returns setof t language sql stable as 'select * from t order by a'
+-- CREATE FUNCTION
+
+> create function row1() returns t language sql stable as 'select * from t order by a limit 1'
+-- CREATE FUNCTION
+
+> create function sc(int) returns int language sql stable as 'select max(a) + $1 from t'
+-- CREATE FUNCTION
+
+> create function ss(int) returns setof int language sql stable as 'select a + $1 from t order by a'
+-- CREATE FUNCTION
+
+> create function tb(int) returns table(m int, n text) language sql stable as 'select a, b from t order by a'
+-- CREATE FUNCTION
+
+> select set_config('search_path', '', false)
+set_config:text
+
+-- SELECT 1
+
+> create view public.v_record as select * from public.r6(1) as (a int, b text)
+-- CREATE VIEW
+
+> create view public.v_one as select * from public.one() as (a int, b text)
+-- CREATE VIEW
+
+> create view public.v_rows as select * from rows from (public.r6(1) as (a int, b text), public.tb(1)) with ordinality
+-- CREATE VIEW
+
+> create view public.v_setof as select x.b, x.a from public.st(1) x
+-- CREATE VIEW
+
+> create view public.v_row as select * from public.row1()
+-- CREATE VIEW
+
+> create view public.v_row_field as select (public.row1()).b
+-- CREATE VIEW
+
+> create view public.v_scalar as select public.sc(3) as s
+-- CREATE VIEW
+
+> create view public.v_scalar_from as select * from public.sc(3)
+-- CREATE VIEW
+
+> create view public.v_set as select * from public.ss(10) with ordinality
+-- CREATE VIEW
+
+> create view public.v_set_list as select public.ss(10) as s, public.st(1) as r
+-- CREATE VIEW
+
+> create view public.v_table as select n, m from public.tb(1) where m > 1
+-- CREATE VIEW
+
+> create view public.v_lateral as select l.a, z.* from public.t l, lateral public.tb(l.a) z
+-- CREATE VIEW
+
+> create view public.v_after as select z.n, l.b from public.tb(1) z join public.t l on l.a = z.m where l.b < 'y'
+-- CREATE VIEW
+
+> create materialized view public.m_table as select * from public.tb(1) with no data
+-- CREATE MATERIALIZED VIEW
+
+> create table public.c_table as select * from public.tb(1) with no data
+-- CREATE TABLE AS
+
+> create function public.f_atomic() returns bigint language sql stable begin atomic select count(*) + public.sc(0) from public.tb(1); end
+-- CREATE FUNCTION
+
+> create rule r_scalar as on insert to public.t do also insert into public.log values (public.sc(0), 'scalar')
+-- CREATE RULE
+
+> create rule r_from as on update to public.t do also insert into public.log select m, n from public.tb(1) where m = new.a
+-- CREATE RULE
+
+> create rule r_where as on delete to public.t where public.sc(0) > 100 do instead nothing
+-- CREATE RULE
+
+> select * from public.v_table
+ERROR 42P01: relation "t" does not exist
+QUERY: select a, b from t order by a (at 18)
+CONTEXT: SQL function "tb" during inlining
+
+> select * from public.v_set_list
+ERROR 42P01: relation "t" does not exist
+QUERY: select a + $1 from t order by a (at 20)
+CONTEXT: SQL function "ss" statement 1
+
+> select public.f_atomic()
+ERROR 42P01: relation "t" does not exist
+QUERY: select a, b from t order by a (at 18)
+CONTEXT: SQL function "tb" during inlining
+CONTEXT: SQL function "f_atomic" statement 1
+
+> refresh materialized view public.m_table
+ERROR 42P01: relation "t" does not exist
+QUERY: select a, b from t order by a (at 18)
+CONTEXT: SQL function "tb" during inlining
+
+> insert into public.t values (3, 'z')
+ERROR 42P01: relation "t" does not exist
+QUERY: select max(a) + $1 from t (at 25)
+CONTEXT: SQL function "sc" during inlining
+
+> create table public.c_filled as select * from public.tb(1)
+ERROR 42P01: relation "t" does not exist
+QUERY: select a, b from t order by a (at 18)
+CONTEXT: SQL function "tb" during inlining
+
+> select viewname, definition from pg_catalog.pg_views where schemaname = 'public' order by 1
+viewname:name | definition:text
+v_after |  SELECT z.n,
+    l.b
+   FROM (public.tb(1) z(m, n)
+     JOIN public.t l ON ((l.a = z.m)))
+  WHERE (l.b < 'y'::text);
+v_lateral |  SELECT l.a,
+    z.m,
+    z.n
+   FROM public.t l,
+    LATERAL public.tb(l.a) z(m, n);
+v_one |  SELECT a,
+    b
+   FROM public.one() one(a integer, b text);
+v_record |  SELECT a,
+    b
+   FROM public.r6(1) r6(a integer, b text);
+v_row |  SELECT a,
+    b
+   FROM public.row1() row1(a, b);
+v_row_field |  SELECT (public.row1()).b AS b;
+v_rows |  SELECT a,
+    b,
+    m,
+    n,
+    ordinality
+   FROM ROWS FROM(public.r6(1) AS (a integer, b text), public.tb(1)) WITH ORDINALITY r6(a, b, m, n, ordinality);
+v_scalar |  SELECT public.sc(3) AS s;
+v_scalar_from |  SELECT sc
+   FROM public.sc(3) sc(sc);
+v_set |  SELECT ss,
+    ordinality
+   FROM public.ss(10) WITH ORDINALITY ss(ss, ordinality);
+v_set_list |  SELECT public.ss(10) AS s,
+    public.st(1) AS r;
+v_setof |  SELECT b,
+    a
+   FROM public.st(1) x(a, b);
+v_table |  SELECT n,
+    m
+   FROM public.tb(1) tb(m, n)
+  WHERE (m > 1);
+-- SELECT 13
+
+> select rulename, definition from pg_catalog.pg_rules where schemaname = 'public' order by 1
+rulename:name | definition:text
+r_from | CREATE RULE r_from AS
+    ON UPDATE TO public.t DO  INSERT INTO public.log (a, b)  SELECT tb.m,
+            tb.n
+           FROM public.tb(1) tb(m, n)
+          WHERE (tb.m = new.a);
+r_scalar | CREATE RULE r_scalar AS
+    ON INSERT TO public.t DO  INSERT INTO public.log (a, b)
+  VALUES (public.sc(0), 'scalar'::text);
+r_where | CREATE RULE r_where AS
+    ON DELETE TO public.t
+   WHERE (public.sc(0) > 100) DO INSTEAD NOTHING;
+-- SELECT 3
+
+> select set_config('search_path', 'public', false)
+set_config:text
+public
+-- SELECT 1
+
+> select * from v_record
+a:int4 | b:text
+1 | x
+2 | y
+-- SELECT 2
+
+> select * from v_one
+a:int4 | b:text
+1 | x
+-- SELECT 1
+
+> select * from v_rows
+a:int4 | b:text | m:int4 | n:text | ordinality:int8
+1 | x | 1 | x | 1
+2 | y | 2 | y | 2
+-- SELECT 2
+
+> select * from v_setof
+b:text | a:int4
+x | 1
+y | 2
+-- SELECT 2
+
+> select * from v_row
+a:int4 | b:text
+1 | x
+-- SELECT 1
+
+> select * from v_row_field
+b:text
+x
+-- SELECT 1
+
+> select * from v_scalar
+s:int4
+5
+-- SELECT 1
+
+> select * from v_scalar_from
+sc:int4
+5
+-- SELECT 1
+
+> select * from v_set
+ss:int4 | ordinality:int8
+11 | 1
+12 | 2
+-- SELECT 2
+
+> select * from v_set_list
+s:int4 | r:user
+11 | (1,x)
+12 | (2,y)
+-- SELECT 2
+
+> select * from v_table
+n:text | m:int4
+y | 2
+-- SELECT 1
+
+> select * from v_lateral order by a, m
+a:int4 | m:int4 | n:text
+1 | 1 | x
+1 | 2 | y
+2 | 1 | x
+2 | 2 | y
+-- SELECT 4
+
+> select * from v_after
+n:text | b:text
+x | x
+-- SELECT 1
+
+> refresh materialized view m_table
+ERROR 42P01: relation "t" does not exist
+QUERY: select a, b from t order by a (at 18)
+CONTEXT: SQL function "tb" during inlining
+
+> select * from m_table
+ERROR 55000: materialized view "m_table" has not been populated
+HINT: Use the REFRESH MATERIALIZED VIEW command.
+
+> select f_atomic()
+f_atomic:int8
+4
+-- SELECT 1
+
+> insert into t values (3, 'z')
+-- INSERT 0 1
+
+> update t set b = 'w' where a = 1
+-- UPDATE 1
+
+> delete from t where a = 3
+-- DELETE 1
+
+> select * from log order by 1, 2
+a:int4 | b:text
+1 | x
+3 | scalar
+-- SELECT 2
+
+> set check_function_bodies = off
+-- SET
+
+> create function wrong() returns int language sql stable as 'select nowhere from t'
+-- CREATE FUNCTION
+
+> create view v_wrong as select wrong() as w
+-- CREATE VIEW
+
+> create view v_wrong_from as select * from wrong()
+-- CREATE VIEW
+
+> select * from v_wrong
+ERROR 42703: column "nowhere" does not exist
+QUERY: select nowhere from t (at 8)
+CONTEXT: SQL function "wrong" during inlining
+
+> select * from v_wrong_from
+ERROR 42703: column "nowhere" does not exist
+QUERY: select nowhere from t (at 8)
+CONTEXT: SQL function "wrong" during inlining
+
+> create view v_own as select nowhere from tb(1)
+ERROR 42703: column "nowhere" does not exist (at 29)
+
+> create view v_own_list as select * from r6(1)
+ERROR 42601: a column definition list is required for functions returning "record" (at 41)
+

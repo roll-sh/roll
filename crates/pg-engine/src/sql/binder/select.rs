@@ -5825,6 +5825,14 @@ impl Binder<'_, '_> {
         if rf.ordinality {
             cols.push(OutCol::new("ordinality", DataType::Int8));
         }
+        // (After a rename they keep the names they have here: `stored::call_names`. The columns there were when it was made.)
+        if rf.functions.len() > 1 && alias.is_none() {
+            let at = rf.functions.iter().find_map(ast::function_at).unwrap_or(-1);
+            let names = cols.iter().filter(|c| !c.name.starts_with(super::LATER)).map(|c| c.name.clone()).collect();
+            if let Some(log) = self.ref_log() {
+                log.calls.push((at, names));
+            }
+        }
         // Single scalar function without column aliases: the column is named after its OUT
         // parameter, else the alias, else the function (chooseScalarFunctionAlias).
         let name = alias.map(|a| a.aliasname.clone()).unwrap_or_else(|| {
@@ -5857,6 +5865,15 @@ impl Binder<'_, '_> {
             }
         }
         let results: Vec<(DataType, usize)> = calls.iter().map(|c| (c.ty.clone(), c.ncols)).collect();
+        // (The alias that several get when one is renamed, `stored::call_names`, asks what these are: so does the text without it,
+        // for the two to ask the same.)
+        if calls.len() > 1 && alias.is_none() {
+            for (ty, _) in &results {
+                if let DataType::Row(r) = ty {
+                    self.known_fields(r)?;
+                }
+            }
+        }
         let colnames = self.aliases_now(&results, colnames)?;
         if colnames.len() > cols.len() {
             return Err(Error::new(
@@ -6116,8 +6133,10 @@ impl Binder<'_, '_> {
             // OUT parameters returned as one row value: expanded (and checked) outside the
             // function, as the scan reads its result.
             let mut expand: Option<Vec<OutCol>> = None;
-            let (body, mut cols) =
-                b.in_sql_fn(&fdef, at, |b| b.range_fn_body(&fdef, &args, &name, &mut expand))?;
+            let (body, mut cols) = b.or_when_called(&fdef, |b| {
+                expand = None;
+                b.in_sql_fn(&fdef, at, |b| b.range_fn_body(&fdef, &args, &name, &mut expand))
+            })?;
             let mut body = b.sql_fn_plan(&fdef, at, body, Some((crate::sql::plan::SqlFnPlace::From { name: name.clone() }, &args)));
             mark_scan(&mut body);
             if let Some(outs) = expand {
@@ -6703,8 +6722,10 @@ impl Binder<'_, '_> {
         // function, as the scan reads its result.
         let mut expand: Option<Vec<OutCol>> = None;
         let place = crate::sql::plan::SqlFnPlace::FromCols { cols: cols.clone(), record };
-        let (body, mut cols) =
-            self.in_sql_fn(fdef, at, |b| b.coldef_fn_body(fdef, &args, cols, record, &mut expand))?;
+        let (body, mut cols) = self.or_when_called(fdef, |b| {
+            expand = None;
+            b.in_sql_fn(fdef, at, |b| b.coldef_fn_body(fdef, &args, cols.clone(), record, &mut expand))
+        })?;
         let mut body = self.sql_fn_plan(fdef, at, body, Some((place, &args)));
         if let Some(outs) = expand {
             let mut e = Expr::Col(0, cols[0].ty.clone());

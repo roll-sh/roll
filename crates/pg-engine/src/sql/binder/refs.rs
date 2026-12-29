@@ -110,6 +110,8 @@ pub struct RefLog {
     pub starred: Vec<(u32, i16)>,
     /// Joins (`JoinRec`).
     pub joins: Vec<JoinRec>,
+    /// ROWS FROM of several functions without an alias (`ast::function_at` of the first): the columns' names.
+    pub calls: Vec<(i32, Vec<String>)>,
     /// NATURAL joins (`ast::join_place`) and the columns they join on.
     pub naturals: Vec<((i32, i32), Vec<String>)>,
 }
@@ -149,6 +151,7 @@ impl RefLog {
             j.usings.iter_mut().for_each(|u| { src(&mut u.1.0); src(&mut u.2.0) });
             (!j.members.is_empty()).then_some(())
         });
+        more(&mut self.calls, |x| set(&mut x.0));
         more(&mut self.naturals, |x| { set(&mut x.0.0)?; set(&mut x.0.1) });
     }
 }
