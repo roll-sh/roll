@@ -280,6 +280,11 @@ fn waited_out(schema: &str, waited: Duration) -> Error {
     Error::PoolTimeout(waited)
 }
 
+/// How long a schema step waits for a lock before it lets go of those it has (writers wait behind it meanwhile; it pauses for twice as
+/// long), and how long it goes on trying.
+const LOCK_WAIT: Duration = Duration::from_millis(500);
+const SCHEMA_WAIT: Duration = Duration::from_secs(60);
+
 impl Pool {
     pub(crate) fn connect(url: &str, schema: &str, opts: PgOptions, membership: bool, read_only: bool) -> Result<Pool> {
         let (mut config, tls) = pg_config(url, opts.ca.as_deref())?;
@@ -628,13 +633,48 @@ impl Pool {
         })
     }
 
+    /// Run `statements`, but for those that make a table or an index `IF NOT EXISTS` and find it there: Postgres would wait for every
+    /// open write on an index's table first, and let nobody else write to it meanwhile. As a rule a start finds everything there.
+    ///
+    /// The others run in order, in one transaction, one node at a time. They wait only shortly for a lock, and then let go of all they
+    /// have and try again: whoever writes to those tables goes on in between, and so does who else needs the connection. (So a step
+    /// never drops or renames what it makes `IF NOT EXISTS` further on: that would be there still when it's looked up. A migration does.)
     pub(crate) fn ensure_schema(&self, statements: &[String]) -> Result<()> {
-        self.locked(|c| {
-            for s in statements {
-                c.batch(s)?;
+        let made = |s: &String| translate::made_if_missing(s);
+        let there: std::collections::HashSet<(bool, String)> = match statements.iter().any(|s| made(s).is_some()) {
+            true => self
+                .read::<_, Error>(|c| {
+                    c.query(
+                        "SELECT c.relkind IN ('i', 'I'), CAST(c.relname AS TEXT) FROM pg_catalog.pg_class c
+                         LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+                         WHERE c.relnamespace = CAST(current_schema() AS regnamespace) AND c.relkind IN ('r', 'p', 'i', 'I') AND i.indisvalid IS NOT FALSE",
+                        &[],
+                    )
+                })?
+                .iter()
+                .map(|r| (r.get(0), r.get(1)))
+                .collect(),
+            false => Default::default(),
+        };
+        let missing: Vec<&String> = statements.iter().filter(|s| made(s).is_none_or(|m| !there.contains(&m))).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let (key, until) = (schema_lock_key(&self.inner.schema), Instant::now() + SCHEMA_WAIT);
+        loop {
+            let done = self.write(Isolation::ReadCommitted, |c| {
+                c.batch(&format!("SET LOCAL lock_timeout = {}", LOCK_WAIT.as_millis()))?;
+                c.execute("SELECT pg_advisory_xact_lock(?)", &[ValueRef::Int(key)])?;
+                missing.iter().try_for_each(|s| c.batch(s))
+            });
+            match done {
+                Err(Error::Postgres(e)) if e.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) && Instant::now() < until => {
+                    tracing::info!(schema = %self.inner.schema, "its tables are in use: what's missing in the schema is made in a moment");
+                    blocking(|| std::thread::sleep(LOCK_WAIT * 2));
+                }
+                done => return done,
             }
-            Ok(())
-        })
+        }
     }
 
     pub(crate) fn worker(&self, queue: &str) -> tokio::sync::watch::Receiver<u64> {
