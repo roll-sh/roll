@@ -72,7 +72,8 @@ pub struct Secret {
 }
 
 pub trait Catalog: Send + Sync + 'static {
-    fn lookup(&self, db: &str) -> BoxFuture<'_, Option<DbSpec>>;
+    /// `None`: there is no such database. An error: that can't be told just now.
+    fn lookup(&self, db: &str) -> BoxFuture<'_, anyhow::Result<Option<DbSpec>>>;
 }
 
 /// A fixed set of databases (local development, tests, single-tenant deployments).
@@ -86,9 +87,9 @@ impl StaticCatalog {
 }
 
 impl Catalog for StaticCatalog {
-    fn lookup(&self, db: &str) -> BoxFuture<'_, Option<DbSpec>> {
+    fn lookup(&self, db: &str) -> BoxFuture<'_, anyhow::Result<Option<DbSpec>>> {
         let spec = self.0.lock().get(db).cloned();
-        Box::pin(async move { spec })
+        Box::pin(async move { Ok(spec) })
     }
 }
 
@@ -720,7 +721,12 @@ impl Directory for Node {
     fn authenticate<'a>(&'a self, req: AuthRequest<'a>) -> BoxFuture<'a, Result<Session, AuthError>> {
         Box::pin(async move {
             let (db, user, secret) = route(&req, self.cfg.domain.as_deref()).ok_or(AuthError::WrongPass)?;
-            let spec = self.catalog.lookup(&db).await.ok_or(AuthError::WrongPass)?;
+            // (Clients take WRONGPASS for final, and LOADING for a moment.)
+            let spec = self.catalog.lookup(&db).await.map_err(|e| {
+                tracing::debug!(db, error = %format!("{e:#}"), "looking up a database");
+                AuthError::Unavailable("the database can't be looked up just now, try again".into())
+            })?;
+            let spec = spec.ok_or(AuthError::WrongPass)?;
             let full = req.password;
             let platform = spec.secrets.iter().any(|s| ct_eq(s.value.as_bytes(), secret) || ct_eq(s.value.as_bytes(), full));
             let is_default = user.as_deref().is_none_or(|u| u == "default");

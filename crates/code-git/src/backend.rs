@@ -188,6 +188,9 @@ pub enum GitError {
     Forbidden(String),
     #[error("{0}")]
     Invalid(String),
+    /// It can't be told just now, whoever asks: git's credential helpers forget a login that is refused, and this isn't that.
+    #[error("{0}")]
+    Unavailable(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }

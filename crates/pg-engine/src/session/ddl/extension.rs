@@ -767,20 +767,11 @@ impl Ddl<'_, '_> {
                 let Some(NodeEnum::TypeName(tn)) = inner(node) else {
                     return Err(unsupported());
                 };
-                // (A shell type, by its name only; or any type there is, a built-in one too.)
-                let named = |d: &Self, tn: &pb::TypeName| match d.type_oid(&tn.names) {
-                    Ok(o) if tn.array_bounds.is_empty() => Ok(o),
-                    r => d.type_name_oid(tn).map_err(|e| r.err().unwrap_or(e).without_position()),
-                };
-                let oid = named(self, tn)?;
+                let oid = self.type_named(tn)?;
                 if kind == O::ObjectDomain && !self.cat.domains.contains_key(&oid) {
                     return Err(crate::catalog::wrong_kind(&names(&tn.names).join("."), "domain"));
                 }
-                // (An array type is its element type's owner's, and that one is named.)
-                let mut element = tn.clone();
-                element.array_bounds.clear();
-                let element = named(self, &element)?;
-                (TYPE, oid, self.object_right(kind, element, &shown)?)
+                (TYPE, oid, self.object_right(kind, oid, &shown)?)
             }
             O::ObjectFunction | O::ObjectProcedure | O::ObjectRoutine | O::ObjectAggregate | O::ObjectOperator => {
                 let Some(NodeEnum::ObjectWithArgs(owa)) = inner(node) else {

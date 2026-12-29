@@ -119,7 +119,13 @@ every queue and its logs are local.
   serving for the load balancer, it closes its client connections spread over the rest of the
   drain (5–10 s), so they reconnect through the edge to the other nodes, not all at once.
 - **Metadata store.** The system database (`ROLL_SYSTEM_DATABASE`), schema `mq`; one connection
-  per node, re-established if it drops. TLS follows the URL's `sslmode` and always verifies the
+  per node, re-established if it drops, or if it doesn't answer within 10 s (30 s for many rows, and
+  for a write). A change a node reads of but can't apply is tried again until it can, first after a
+  second and then at most every 30 s, and holds up no others; a node that can't read or apply the
+  changes logs an error once a minute (`this node may not know every queue`). A declaration, a binding
+  or a deletion the metadata doesn't take fails and changes nothing on the node. The exception is a
+  queue's deletion: its messages are gone by then, so it stays as an empty queue and the client gets
+  an error (of a queue in parts, the other nodes refuse messages until its parts have moved). TLS follows the URL's `sslmode` and always verifies the
   server, against the system roots plus `ROLL_QUEUES_DATABASE_CA` (the image ships the RDS CA
   bundle). A metadata database from before (tables in `public`, with `mq_node` and `mq_owner`
   rows) is moved into the schema once and those rows are dropped: roll-cluster has them now.

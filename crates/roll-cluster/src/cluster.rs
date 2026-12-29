@@ -183,6 +183,7 @@ pub(crate) struct Inner {
     tick: OnceLock<Thread>,
     watchdog: OnceLock<Thread>,
     pub(crate) http: reqwest::Client,
+    pub(crate) looked: crate::hop::Looked,
 }
 
 /// A request (or unit of work) in flight on a key this node owns. While any guard of a key is
@@ -388,6 +389,10 @@ impl Inner {
         for k in keys {
             self.drop_held(&mut st, &k, "this node id was taken over by another process");
         }
+    }
+
+    pub(crate) fn has_member(&self, url: &str) -> bool {
+        self.state.lock().nodes.iter().any(|n| n.node.url == url)
     }
 
     pub(crate) fn refresh_nodes(&self) -> Result<()> {
@@ -967,6 +972,7 @@ impl Cluster {
             tick: OnceLock::new(),
             watchdog: OnceLock::new(),
             http,
+            looked: Default::default(),
         });
         let cluster = Cluster { inner: inner.clone(), threads: Mutex::new(Vec::new()) };
         // From here on, dropping `cluster` on an error leaves cleanly.
@@ -1063,7 +1069,7 @@ impl Cluster {
     /// Whether the node at `url` was alive when the members were last read (every heartbeat); one that
     /// drains is. It asks nobody: a node that stopped is missed for up to `node_ttl` and a heartbeat.
     pub fn is_alive(&self, url: &str) -> bool {
-        self.inner.state.lock().nodes.iter().any(|n| n.node.url == url)
+        self.inner.has_member(url)
     }
 
     /// The node `key` belongs on: rendezvous hashing over the live, non-draining nodes.

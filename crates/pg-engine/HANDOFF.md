@@ -593,7 +593,7 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
     the slot) all read it. Statement lines carry the new transaction's id, duration lines of a
     finished one N/0, errors the transaction they failed in. A crashed server's temporary
     objects left in a reused pg_temp_N are dropped by the next session in that slot before it
-    starts (InitTempTableNamespace's RemoveTempRelations; `Database::temp_leftovers`).
+    starts (InitTempTableNamespace's RemoveTempRelations; `session::temp`).
     log_duration's parse and bind lines (exec_parse_message / exec_bind_message) were missing.
   - Parallel workers seen by others (`exec/parallel_part.rs` `start` / `Launched`): a plan
     whose Gathers plan workers registers them for the statement (the plan's Gathers as
@@ -4829,7 +4829,7 @@ Earlier snapshot at `e890fb0` (2026-10-21), plus server-side files and rounds 13
 - **Catalog round 9, third batch** (round 24, agent 146; BENCH.md "Catalog round 9, third
   batch"):
   - The first connection's parse of every table at 100,000 tables was `Database::open`'s
-    `temp_leftovers` (d22006b9), a scan of every table for a temporary one. The tables
+    look for a crashed server's temporary tables (d22006b9), a scan of every table for one. The tables
     map's index counts them now (`RelRows::temporary`, in the header; a header from before
     it reads -1 and is counted once at the open and stored again, `persist::header_writes`).
     `PMap::contains_key` doesn't parse a chunk (pgstat's first prune after an open asks it of
@@ -42346,6 +42346,12 @@ Golden a365_with_fails.
   DROP, TRUNCATE and ALTER of a table a body read half still scans go through (18.6: 55006).
 Golden a365_set_functions.
 
+## Where a PlaceHolderVar over another one is computed (agent 365, cand/a365-71, 2026-12-29)
+
+- An expression that isn't NULL for NULL, in a sub-select an outer join nulls, is a PlaceHolderVar: computed at the lowest join of what it reads, but not below an outer join of its own sub-select that nulls that (`force` in `outerjoins.rs`' `walk`, its varnullingrels). That was looked at for a table's columns only. Where it read another PlaceHolderVar, a constant or a computed column of a sub-select further in, it was computed where that one is, below the join: `coalesce(y.v, 5)`, y the nullable side of a LEFT JOIN with `1 AS v`, came out NULL. The item it stands for is where the other is evaluated (`phv_eval_at`, `leaves_of`).
+- Random sub-selects with outer joins in each other, two to four deep, with such expressions at every level: 28 of 14,400 gave other rows than 18.6, none now.
+Golden a365_nulled_columns.
+
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
 
 **A volatile key compared with another value of itself; a function that writes called once for each outer row.** Two halves of one question, what 18.6 evaluates once:
@@ -47487,9 +47493,8 @@ way, both PostgreSQL's order:
   PostgreSQL's socket). Checked: 300 rounds of create a temp table, Terminate, read to EOF, then
   another session's `pg_class` (relpersistence 't') and `pg_stat_activity` counts: 0 of 300
   found either.
-- A session whose temporary objects outlast its 20 cleanup tries now sets the database's
-  `temp_leftovers`, so the next session in its slot drops them before it uses pg_temp_N
-  (InitTempTableNamespace's RemoveTempRelations); they were that session's own tables before.
+- (What a session couldn't remove was left to the next one in its slot, by a DROP that could fail for the same reason: see "Nobody has
+  another session's temporary objects".)
 - `tools/quick-check.sh` keeps a failing regress run's report and engine log
   (`$QC_DIR/kept/regress-<time>/`), so the next once-only difference keeps its error text.
 
@@ -50431,10 +50436,103 @@ its length statistics are made without one, as for a type that has none. Golden 
 
 **A volatile SQL function in FROM of a sub-select runs once** (a373-15a, 2026-12-27; wrong rows): `DELETE FROM b WHERE EXISTS (SELECT 1 FROM f() v WHERE v = b.x)`, f reading b, deleted 10 rows for 18.6's 20: f was run again for each row, without the rows already gone. A FunctionScan reads its tuplestore again (`exec/kept.rs` keeps a node whose run can be seen, `plan_observable`); a call of an SQL function is a join with `from_call`, whose volatility nothing asked. Golden `a373_function_once`.
 
+**Nothing a session does once it is terminated is committed** (agent 375, cand/a375-10, 2026-12-28; found by rv-a375-9 and by asking 18.6 95 cases: rows kept that 18.6 rolls back). `exec::client_end()` says whether this thread's session is over: terminated, or a notice of it couldn't be sent.
+- A simple query sent the rows of INSERT .. RETURNING, of a SELECT with a data-modifying WITH and of EXECUTE after its commit. They go before (`simple_batch`), so a termination while they do rolls it back, and so does the client's end unless it is the last row that fails: 18.6 looks before the next one.
+- A notice that can't be sent sets the session's cancel flag (`Wire::say`): the next look for it ends the statement, and a commit looks once more (`finish_txn`), as a deferred trigger's notice may be the last thing before it. Those are sent as they are raised now, at the last commit of a query string and at Sync too (`server::end_batch`).
+- No PL/pgSQL handler catches it, whatever the error says: a wait for a lock says 57014 when the session is terminated, and WHEN query_canceled went on and committed. (That without anything sent: it was so for every statement.)
+- RAISE looks for a cancel after its notice, a SELECT and COPY TO after their last row: one very wide row went out whole, and the cancel meanwhile was lost.
+**A test of a client that is gone needs a connection reset** (SO_LINGER 0, or a close with input unread), and 18.6 without Docker's port proxy (`--network host`): the proxy closes its end in order, and 18.6 then answers otherwise.
+**Who notifies doesn't wait for a listener's client** (same candidate). `Wire::offer` sends what the socket takes, the rest is `owed`: a thread of its own sends it (`roll-notify`, one while there is any), or the session before it sends anything itself. `Wire::writing` is held for each message.
+Open, older: what a listener that never reads is owed has no limit (18.6's queue has one, 8 GB: "too many notifications"). NOTIFY compares with each one queued in the transaction (18.6 hashes them): 3,000 long ones with the same start take 4.6 s. `lock_timeout` set in a function holds from the next statement on, 18.6's from the next lock.
+Tests: `what_the_client_was_not_sent_is_not_committed`, `a_notifier_does_not_wait_for_a_listeners_client` (tests/backend_lifecycle.rs), `owed_notifications_go_first` (server.rs).
+
+**A session whose client doesn't read ends when it is terminated** (agent 375, cand/a375-9, 2026-12-28). It waited in the kernel for the socket, and pg_terminate_backend, DROP DATABASE .. (FORCE) and the server's fast stop waited for it, for good. All that goes to a client goes through `server::Wire` now: the socket has a
+send timeout (`SEND_LOOK`, 100 ms, set once), after which a send looks whether its session was terminated, and goes on waiting if not. As in 18.6 (ProcessClientWriteInterrupt) a cancel or a statement_timeout doesn't end the wait, and after a send was given up nothing more goes out, the FATAL neither: the client has
+part of a message. Test: `a_client_that_does_not_read_holds_its_session_until_a_termination` (tests/backend_lifecycle.rs).
+
+**lock_timeout and transaction_timeout set inside a statement count at once** (agent 375, cand/a375-13, 2026-12-28). A transaction copied both, and deadlock_timeout, when a statement started: a DO block's or function's `SET LOCAL lock_timeout`,
+`set_config` and a function's `SET lock_timeout` clause were for the next statement, so a migration written that way waited for its locks without a limit, and one that lifted the limit for a step still ran into it. The session's settings and its open
+transaction now share one `txn::limits::Limits`, which every assignment writes (`Settings::assigned`: SET, RESET, a SET clause, what a savepoint, an exception block or a function's end puts back, a reload), and each wait reads. A copy of the settings has
+its own, a procedure's next transaction gets a new one once the settings of the old are undone, a prepared transaction has none. statement_timeout stays the one there
+was when the statement started, as in 18.6.
+transaction_timeout's clock starts at BEGIN (it started at the first statement that read or locked something: `Session::ensure_txn`) and is then assign_transaction_timeout's: a SET starts it unless it runs, whatever length it was started with (raising or lowering it in a transaction changes nothing), 0 stops it, what a savepoint puts back does neither, and an error
+the session reports stops it for the rest of the transaction (PostgresMain's disable_all_timeouts), so a failed block isn't ended by it. A transaction of the server's own that wants other limits gets its own `Limits`; don't write the session's.
+Tests: `changed_limit_cases` and the fourth deadlock in tests/wire_waits.rs, recorded from 18.6.
+Open, older: `UPDATE pg_settings SET setting = ..` is 42501; 18.6's rule makes it a set_config.
+
+**DROP TYPE t[] dropped t** (agent 375, cand/a375-15, 2026-12-28; DATA LOSS). DROP TYPE and DROP DOMAIN looked the type up by its name alone (`type_oid`), without the brackets: with CASCADE the element type went, and with it the columns of everybody's tables
+that used it, without CASCADE a type nothing used. Now they take the type that is named (`type_named`: any there is, a built-in, an array, multirange or row type too) and `drop_objects` refuses what goes only with another object, whose dependencies had these types all along.
+So DROP TYPE of a table's row type is 2BP01 (it was 42704, and nothing at all with IF EXISTS), and a built-in type's too. A command on types uses `type_named`; `type_oid` is for names that can't be an array. An array type's owner is its element's (`type_owner`): CREATE and DROP CAST on
+en[] by the owner of en were 42501. Golden a375_type_names.
+Open, older: `_t`, the array type of table t by its name, isn't found (42704), here or in a query. COMMENT ON TYPE t[] comments t (next).
+
+**DROP TYPE dropped a type further on in the search path** (agent 375, cand/a375-18, 2026-12-28; DATA LOSS, found by rv-a375-15b). `type_by_name` knows user types only and passes over a schema where the name is a relation's row type, an array type or a built-in one: with a table app.status before an enum public.status, DROP TYPE status CASCADE took
+the enum and the columns that used it, and ALTER TYPE .. DROP ATTRIBUTE another type's data (any relation of the name hides that one). This stops the damage only: `Ddl::type_named` (DROP TYPE and DOMAIN, ALTER EXTENSION) finds the type that is meant, which refuses; `type_oid` (ALTER TYPE .. VALUE, COMMENT) refuses; `Ddl::composite` ends its walk there. Golden a375_shadowed_drops.
+Still the type further on, until cand/a375-17 mends the lookup itself after the keystone: ALTER TYPE and DOMAIN RENAME, OWNER, SET SCHEMA, ALTER DOMAIN's constraints, GRANT, and the type of a new column, argument or cast. `shadowing` and `shadowing_named` go then.
+
 **A table's row type is its owner's** (a375-3, 2026-12-27). `obj_owner` knows no row types and gave the initial superuser: the table's owner was told "must be owner of type t" by ALTER EXTENSION ... ADD TYPE, CREATE and DROP CAST and CREATE TRANSFORM. `Ddl::type_owner` asks the
 relation now. (Not `obj_owner` itself: USAGE on types and GRANT read it.) A row type can be a member, with its array type, and stays one through other DDL (`member_exists`). The extension then needs the table, as in 18.6: DROP EXTENSION and DROP TABLE refuse without
 CASCADE. A table that is a member has no row type listed beside it here, so letting only its type go says "is not a member"; 18.6 does it.
-So does whatever the server drops with CASCADE by itself: a temporary table's row type took the extension along at the session's end, and that the columns of its types in everybody's tables, silently (rv-a364, before it landed). `drop_temp_objects`
-(a session's end, DISCARD, what a killed server left) leaves extensions alone (`ddl::keeping_extensions`, PERFORM_DELETION_SKIP_EXTENSIONS), and a temporary object that is a member goes without being refused (DISCARD TEMP was 2BP01). ON COMMIT DROP does
+So does whatever the server drops with CASCADE by itself: a temporary table's row type took the extension along at the session's end, and that the columns of its types in everybody's tables, silently (rv-a364, before it landed). `ddl::temp`
+(a session's end, DISCARD, what a killed server left) leaves extensions alone (PERFORM_DELETION_SKIP_EXTENSIONS), and a temporary object that is a member goes without being refused (DISCARD TEMP was 2BP01). ON COMMIT DROP does
 take the extension, in 18.6 too. A new DROP of the server's own has to choose. Built-in operators are found, and refused with 42501 (a superuser: 0A000). "cannot add schema .. because the schema contains the extension" is 55000. An upgrade back to a build before this forgets row types as members, nothing else.
 Open, older: the owner of an enum isn't taken for its array type's (CREATE CAST (en[] AS ..) is 42501; 18.6 takes it). DROP TYPE and COMMENT ON TYPE don't find a table's row type (42704), nor COMMENT ON OPERATOR a built-in one. ALTER EXTENSION ... SET SCHEMA was 0A000 with a table and row types as members (18.6 moves them). Golden a375_extension_rowtype; tests/data/object_rights.sql; `a_sessions_end_leaves_the_extension_its_temporary_objects_are_in` (tests/ddl_merge.rs).
+**A merge join over sub-selects an index sorts** (a370-44c, 2026-12-28). The join compares its keys by the values' own order (`merge_sort_keys` has no `using`) and stops the outer side past the inner's last key, but took every index scan's rows as sorted so (`comes_sorted`). An index under an ICU collation, on an enum, on a composite or an array of either has another order:
+`(select t from u order by t limit 15000) x join (.. the same ..) y using (t)` gave 2,500 rows of 15,000, two materialized CTEs none, with an enum in any database. The matches are found by a hash table, so the order only matters for the stop: it is now made by the leading keys the outer rows do come by the values of (`keys_by_value`; an index on (int, text) still stops a join on both by the int), and the greatest inner key is looked for where the inner side isn't so sorted.
+The outer rows are never put in another order: a join hands them on in the one they came in, and an Incremental Sort, a grouping, a window or a join above counts on that (a370-44 sorted them by value and broke `order by t, n` above the join). Where a grouping below has to be sorted for the join, it is by the column's collation or enum (`column_order`), for the same reason.
+The Sort the planner puts under a merge join has no `using` either, by the values, while EXPLAIN shows the collation and the ORDER BY above took it as that: `order by t, n, z` over a merge join of two plain tables by (t, n) came out of order, with a LIMIT other rows. A set operation merged such an input with one in the collation's order: a UNION with rows twice, an INTERSECT without most of its rows.
+Whoever leaves a sort out because of its input's order asks `same_orders` first (both Incremental Sorts, `SortedSetOp::input`, the arms of `union_merged`): what orders the rows below must go by the values just when the reader does, and an order that isn't found above a merge join isn't trusted. (a370-44d: `over_merge` names every kind of plan node; the first version took DISTINCT, a window, a row lock and WITH for no join, and a set operation above one lost rows.) **A new reader of a presorted input has to ask it too**; the debug builds' `widths::in_order` names them.
+18.6 merges by the collation and stops there too; ours reads such an outer side to its end. To stop as early, `merge_sort_keys` would need the collation's `<`, for the stop and for `mergesim`.
+Locale test `a370_order_of_a_subselect`; ~/.cache/a370/r7/all44.sh asks an engine some 5,000 such questions beside 18.6, above.py 2,700 of every kind of node above a merge join.
+**An index on (v, n) under a nondeterministic collation, read for one v** (a370-46, 2026-12-28; found through a question of rv-a370-1b's). `where v = 'w7' order by n limit 3` gave other rows than the first three: `collation_equal_run` took all that the condition finds for one run of equal keys and put it in heap order, whatever columns the index has after v. That was for indexes that couldn't be searched by the collation, before index key format 2. text and text[] under such a collation, bpchar[] under any. Only an index of one column is read so now. Locale test `a370_equal_run`; r7/eqn.py asks it of 16 types.
+
+## PL/pgSQL assignments convert as exec_cast_value does (agent 374, cand/a374-7, 2026-12-27)
+
+A constant too long for a varchar(n), char(n), bit(n) or varbit(n) variable was cut without an error, also in a trigger's NEW: a failed assignment cast was tried again as an explicit one.
+- Only an assignment binds its conversion into the expression (`coerce_pl`; `Compiled::Query::through_text` where the types have no assignment cast). A DEFAULT, a condition, a loop bound, RETURN and a composite value are evaluated in their own type and converted then
+  (`eval_as`, `Interp::cast`, `exec_cast_value`): through text where there is no assignment cast, read without the type's modifier, which is applied after (5 is `00:00:05` for an interval, nothing for an `interval day`).
+- A condition's name catches every code it has (`string_data_right_truncation` is 22001 and 01004) and names errors alone, as plerrcodes.h does. For a release note: a stored function with `WHEN no_data` or `WHEN warning` fails when it is called (42704), as in 18.6; it was accepted.
+- cand/a365-47 and -54 change the same struct (`Compiled::Query`: `one_snapshot`, `cols` as an Arc) and the functions around it. Whoever lands second type-checks on the first.
+Golden `plpgsql_values_that_do_not_fit`.
+
+## The server's own drops of temporary objects aren't commands (agent 375, cand/a375-4, 2026-12-28)
+
+**What was wrong.** A session's temporary objects went by `DROP ... CASCADE` texts, run and committed one after the other. So event triggers fired, and one that refuses drops left the session's tables there after it (rv-a364). The same trigger failed the COMMIT of
+any transaction with an ON COMMIT DROP table, and the rest of that transaction with it. Kinds nobody had written a DROP for stayed for good: composite types, ranges, shell and base types, operators and their classes, collations, conversions, statistics,
+text search objects; enums and domains too where nothing else was there (rv-a364). `default_transaction_read_only` kept everything. DISCARD TEMP in a string of statements committed those before it.
+**Now** `ddl::temp::drop_temporary` deletes as RemoveTempRelations and PreCommit_on_commit_actions do: `drop_objects_as` with `Deletion::Internal`, of all of `depend::temporary_objects` at once, in the transaction there is. No event trigger, no notice, no
+right asked, and a read-only transaction may (the flag is put back after). `depend::temporary_objects` lists each kind that has a schema: **a new kind has to be added there** (the test makes one of each). Extensions stay but for ON COMMIT DROP.
+Test: `temporary_objects_go_whatever_their_kind_and_whatever_event_triggers_say` (tests/ddl_merge.rs).
+
+**Nobody has another session's temporary objects** (a374 found it and made the guard, cand/a374-9; folded into a375-4 2026-12-28). A session's temporary schema is its proc array slot's, `pg_temp_N`, and every lookup finds it by that name. What a session couldn't
+remove was the next one's: `SELECT * FROM secret` read the rows of an ended session's table (same role, or a superuser; table rights hold). A role's `default_transaction_read_only`, `lock_timeout` or `statement_timeout` was enough, or somebody's lock.
+- `Session::own_schema_is_empty` (session/temp.rs): no session goes on in a slot whose schema isn't known to be empty. It is emptied if nobody has a lock there, else the session takes another slot (`Engine::settle_slot`), before the role's settings and the first message. Both ways to
+  a session do it, `connect` and `internal_session` (which removes nothing). 18.6 empties the schema at a session's first temporary object, and doesn't know `pg_temp` before.
+- `Database::temp_slots`: a slot is `Held` (a session has it, or is emptying it), `EmptyAt` a catalog version, or not there: not known. "Empty" holds only for that version: after any DDL, whoever's, it is looked at again. So a superuser's function made in `pg_temp_5` isn't slot 5's next session's.
+- The database's last session empties what nobody holds, and holds it meanwhile. (It took all `pg_temp_*` when it counted itself alone: a session that connected just then lost its own.)
+- The removal has a transaction with its own options and waits (`empty_slots_once`: `Limits` of its own, not the ones the settings write; a transaction's first statement arms statement_timeout, `waits_armed`). It waits for a lock as long as it takes, as 18.6; logins wait for the first three tries only (`temp_cleanups`).
+  A cancel or pg_terminate_backend wakes it and it waits again (rv-a375-4: it gave up); only the server's own end stops it. Nothing else may end `empty_slots` early.
+- DISCARD TEMP of a relation marks the transaction (`temp_used`): PREPARE TRANSACTION refuses it, or the prepared one had the session's schema. Of types and functions alone it doesn't, in 18.6 either: the session's end then waits for the prepared transaction.
+- COMMIT holds or closes its cursors, then runs the ON COMMIT actions (`finish_txn`, PreCommit_Portals first): beside a cursor that was open on such a table it failed, and the transaction was lost.
+- What is kept with a temporary schema's name in it is kept by the slot, not by the backend's pid (`SessionState::path_memo`, `Settings::session_search_path`): a session may change its slot as it connects. The server lets the refused one go (`server.rs`), or `pg_locks` has two for one backend.
+- ON COMMIT DELETE ROWS too goes in a read-only transaction: it failed at its COMMIT.
+Tests: tests/temp_objects.rs (a374's five and two more), `session::temp::tests`, `a_sessions_end_is_not_stopped_while_it_waits` and `commit_and_prepare_beside_temporary_tables` (tests/ddl_merge.rs).
+Open, older: DROP EXTENSION .. CASCADE (any DROP that reaches it) beside the removal of a function or a type that is its member is 40001 "concurrent schema change", 18.6 waits for the object's lock (AcquireDeletionLock of each object found; ours locks relations only).
+Nothing is lost, and the removal at a session's end tries again. DISCARD in a function is 0A000.
+
+### Triggers on a table that lost a column (agent 374, cand/a374-7t, 2026-12-28)
+
+`table%ROWTYPE`, NEW and OLD are of the table's own row type, without the columns it lost (`run_trigger` takes a stored row's places for them out and puts them back). They go together: with one of them of another width, `v := NEW; NEW := v` stored the values after the lost column one place off. That was so before the conversion through text for some ways through a variable, and with it for more of them, which had raised 42846 or 42804.
+Rows stored that way stay as they are: for a release note. Golden `plpgsql_lost_column`.
+
+The row a trigger returns is compared with the table's types, column by column (`row_mismatch`, as for a function that returns a composite type). Only the number of columns was: `RETURN ROW('x'::text, 5)` put text into an integer column, and a value too long into a varchar(n), on any table.
+For a release note: such a trigger fails now with 42804, as in 18.6, also for a bigint in an integer column or a varchar without its length.
+Open, older: `r := NEW` where there is no NEW (a DELETE, a statement's trigger), then `r.a := 1`: 55000 in 18.6, nothing here. Golden `plpgsql_trigger_returns`.
+In a trigger a composite variable that was never set counts as NULL, by whatever variables it goes (`Interp::unset`: the very row it started as): `RETURN v` and `NEW := v; RETURN NEW` leave the row alone; they overwrote it with NULLs. cand/a374-8 makes it so everywhere and replaces this.
+A field of NEW after `NEW := NULL` is 55000, as is one of a record that was assigned a NULL.
+A function's `record` says nothing of its fields' types: each value must be such as the column holds (`fits_type`). A value of another type that looks the same there (text in a varchar(4) it fits) is stored, where 18.6 refuses the row.
+`NEW := ROW(1, 2)` for a table of three columns can't be returned (`Interp::misshapen`): NEW takes the row's shape there. One of as many columns, but other types, is converted here and stored; 18.6 refuses it. A named variable is padded with NULLs in both.
+Open: a composite OUT or INOUT parameter that was never set is still a row of NULLs; `FOR v IN` a query without rows, then `RETURN v`, leaves the row alone here and stores NULLs in 18.6 (cand/a374-8 for both). An oidvector or int2vector in a function's `record` is refused, and so may be a CASE of two ROW(..) of different types.
+On purpose: `SELECT NEW.* INTO v; RETURN v` in a session that ran the trigger before the table's columns changed stores the right values; 18.6 goes by the old columns.
+Open: a field READ of a record that was assigned a NULL row (`r := OLD` in an INSERT, then `RETURN ROW(r.a, r.b)`) is NULL here and 55000 there: a row of NULLs is stored.
+For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domain (`expand_star`). For a record that may have lost one, the types are compared without domains and the values are checked, so ROW(7, ..) is stored in a column of a domain where 18.6 wants 7::the_domain. The cure is in the binder and comes on the keystone.

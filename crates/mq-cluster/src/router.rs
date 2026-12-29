@@ -1031,7 +1031,7 @@ impl Router {
                 let name = self.start.meta.name.clone();
                 let fut = self.remote(peer, Req::Delete { q, if_unused, if_empty }, vec![], move |rep| match rep {
                     Reply::Ok(v, _) => {
-                        shared.deleted.store(true, Ordering::Release);
+                        shared.gone();
                         host.queue_removed(&name);
                         let _ = reply.send(Ok(v.as_u64().unwrap_or(0)));
                         None
