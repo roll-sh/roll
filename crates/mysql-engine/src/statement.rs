@@ -9,6 +9,7 @@ use crate::catalog::{Relation, Table};
 use crate::dml::{self, Changed, OnDuplicate};
 use crate::error::from_store;
 use crate::exec::eval::{Scope, Stop};
+use crate::exec::place::WANTED;
 use crate::exec::{Cx, Run};
 use crate::family::{Family, Member, name_of, parent_of};
 use crate::kept::{ENTRY, Kept, LONG_WORK};
@@ -823,6 +824,13 @@ impl Session {
         Ok(())
     }
 
+    /// Whether somebody waits for a lock that this session has now: a row's, or a table's or another name that its transaction uses, or
+    /// one of GET_LOCK's. (Asked only of a transaction that has changed or locked rows: [`WANTED`].)
+    fn is_wanted(&self) -> bool {
+        let me = self.login.connection_id;
+        self.transaction.tx.as_ref().is_some_and(|tx| tx.is_wanted()) || self.engine.names.is_wanted(me) || self.engine.user_locks.is_wanted(me)
+    }
+
     /// A place for more than `wanted` beside what it holds: 1041 if there can't be one, or not in time.
     pub(crate) async fn larger_place(&self, wanted: usize, tries: u32) -> Result<()> {
         let place = self.killer.place();
@@ -862,8 +870,15 @@ impl Session {
             loop {
                 match tokio::time::timeout(budget::line::NEXT, &mut got).await {
                     Ok(got) => return got,
-                    Err(_) if waits.goes(&hold, statements(), std::time::Instant::now()) => return Err(budget::Full::Database),
-                    Err(_) => {}
+                    Err(_) => {
+                        if waits.goes(&hold, statements(), std::time::Instant::now()) {
+                            return Err(budget::Full::Database);
+                        }
+                        // Now or not at all: whose room is lacking is said there.
+                        if place.has_locks() && began.elapsed() > WANTED && self.is_wanted() {
+                            return hold.wait_for_place(n, tokio::time::Instant::now()).await;
+                        }
+                    }
                 }
             }
         };

@@ -539,7 +539,7 @@ impl TasksNode {
                 Some(w) => w,
                 // Two nodes disagreeing for a moment about where the cell belongs.
                 None if resp.status() == StatusCode::LOOP_DETECTED => {
-                    self.cluster.forget(KEY);
+                    self.cluster.forget_now(KEY);
                     Duration::from_millis(50)
                 }
                 None => return resp,
@@ -567,7 +567,7 @@ impl TasksNode {
         {
             // Never back where it came from: the two nodes disagree right now, and the first
             // one tries again shortly.
-            self.cluster.forget(KEY);
+            self.cluster.forget_now(KEY);
             return roll_cluster::unavailable(Duration::from_millis(50));
         }
         self.dispatch(req).await

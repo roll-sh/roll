@@ -23,7 +23,8 @@
 //! as long as somebody tries it looks as if help were coming, and nobody ever goes.
 //!
 //! Row locks aren't seen here. If who has the memory waits for a row that somebody in the middle has locked, only the time ends
-//! that, and whoever wants such a row waits so much longer.
+//! that, and whoever wants such a row waits so much longer. Whoever stands in the queue with a lock that others want has to go
+//! soon by themselves: `tests/waiting.rs` does as roll mysql does.
 
 use crate::{Hold, InUse, Stays};
 use parking_lot::Mutex;
