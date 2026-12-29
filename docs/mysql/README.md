@@ -177,6 +177,9 @@ and as the value it becomes. It isn't copied again to be in its row: from 8 MB o
 and its commit takes one packed value at a time to object storage. To change a row takes it as it was and as it is, so one
 of more than about 40 MB can be put in and not be changed any more. With 96 MB for a database a value can have 40 MB, as a string or as a prepared statement's parameter; as hex
 (`--hex-blob`), which takes twice the text, 20 MB. A larger one is error 1041.
+Large rows take turns, also those of several databases: 40 databases that each changed two rows of 30 MB at the same moment were
+through after 3 to 7 s on four processors. With a quarter of one processor more than half were refused (1041, the node is busy), an
+`ALTER … ALGORITHM=COPY` or a change in a transaction after 10 s, an `UPDATE` by itself after 30. (GitHub's machines, 30 December 2026.)
 
 **A dump with one row in each `INSERT`** (`--skip-extended-insert`) waits for object storage after every row, 50 ms or
 more. Load it in one transaction for each table: `(echo "SET autocommit = 0;"; cat dump.sql; echo "COMMIT;") | mysql …`.
@@ -449,12 +452,13 @@ counts for both, down to 32 MB, which any database has.
     place in the queue, and 40 s for all places a statement needs, however often it is parsed again. In a transaction that
     has changed or locked rows it's 0.7 s for each wait in the middle and 2 s for all of them, and for places 10 s in all of its
     statements. When others want a lock of its session (a row, a table that the transaction has used, or one of GET_LOCK), it is
-    refused after about 1 s in the queue: whoever has the memory may be waiting for just that lock. `KILL` ends that, and
+    refused after about 1 s in the queue: whoever has the memory may be waiting for just that lock. A
+    transaction that has only read is refused after about 5 s in the queue when an `ALTER TABLE` or the like waits for a table that it
+    has used, as everybody who comes to that table then waits behind it. `KILL` ends that, and
     `max_execution_time` for a query that had begun. `SHOW PROCESSLIST` says `Waiting for memory`.
   - **What isn't seen:** row locks, and what sessions and open transactions keep in other databases. Somebody in the middle
     keeps their row locks while they wait, so whoever wants such a row waits longer, by up to 10 s each time; and if who has the memory
-    waits for such a row, only the time ends it. When it's the row of one in the queue, that takes a little over 1 s. A
-    transaction that has only read keeps an `ALTER TABLE` of its tables waiting as long as it waits itself, up to 40 s.
+    waits for such a row, only the time ends it. When it's the row of one in the queue, that takes a little over 1 s.
   - **Who is starved:** when small statements whose triggers need much come again and again, they use up what comes free, and
     a large one in the queue may never find its place. Measured with 12 connections that insert without a pause, with a
     trigger of 20,000 numbers, beside 12 that ask with lists of 100,000: about half of the large ones were refused, after 30
