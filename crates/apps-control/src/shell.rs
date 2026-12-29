@@ -64,9 +64,7 @@ impl Apps {
     /// one too), made now and gone with the target.
     pub async fn console_target(self: &Arc<Self>, service: &str, env: &str, ask: ConsoleAsk) -> Result<Target> {
         ask.check()?;
-        if self.capped(service) {
-            return Err(Error::Refused(Code::SpendLimit, "this project reached its spending limit for the month".into()));
-        }
+        self.refuse_capped(service)?;
         let live = self.load_live(service, env).await?;
         if live.paused() {
             return Err(Error::Refused(Code::Paused, "this environment is paused: resume it to open a console".into()));
