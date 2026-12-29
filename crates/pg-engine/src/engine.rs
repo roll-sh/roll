@@ -2065,16 +2065,20 @@ impl Engine {
     }
 
     /// Whether a function's result may have another collation since the upgrade from format `from` (format 7), so that what compares it
-    /// inside an expression, or in another function's body, compares otherwise: one that orders unlike the database's default is written
-    /// down somewhere, a domain's, a column's, in a function or an index. (Without any, every result has the default as before.)
+    /// inside an expression, or in another function's body, compares otherwise. Always where the default doesn't sort by bytes: a `name`
+    /// brings "C" with it, which nobody has to write down. Else where one that doesn't is written down somewhere, a domain's, a
+    /// column's, in a function, a view or an index. (Without any, every result compares as before.)
     fn results_recollated(cat: &Catalog, from: u32) -> bool {
-        let bytes = cat.db_locale.as_ref().is_none_or(|d| d.collation.bytewise());
-        let other = |c: &str| c != "default" && !(bytes && matches!(c, "C" | "POSIX" | "ucs_basic"));
+        let other = |c: &str| !matches!(c, "default" | "C" | "POSIX" | "ucs_basic");
         let of = |c: &Option<String>| c.as_deref().is_some_and(other);
         let named = |s: &str| s.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"collate"));
         from < 7
-            && (cat.domains.values().any(|d| of(&d.collation))
-                || cat.functions.values().any(|f| of(&f.ret_domain.and_then(|d| cat.typcollation(d))) || named(&f.body))
+            && (cat.db_locale.as_ref().is_some_and(|d| !d.collation.bytewise())
+                || cat.domains.values().any(|d| of(&d.collation))
+                || cat.functions.values().any(|f| {
+                    of(&f.ret_domain.and_then(|d| cat.typcollation(d))) || named(&f.body) || f.defaults.iter().flatten().any(|d| named(d.text()))
+                })
+                || cat.views.values().any(|v| named(v.query.text()))
                 || cat.composites.values().any(|c| c.collations.values().any(|c| other(c)))
                 || cat.tables.values().any(|t| t.columns.iter().any(|c| of(&c.collation)))
                 || cat.indexes.values().any(|ix| Self::computes(ix).any(|d| named(d.text()))))
