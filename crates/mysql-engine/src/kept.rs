@@ -58,6 +58,25 @@ impl Kept {
         k
     }
 
+    /// What is counted here is somebody's who shares it with others: the statement holds it no longer, and it can go when
+    /// nobody uses it.
+    pub(crate) fn shared(mut self) -> Option<Hold> {
+        self.bytes = 0;
+        let hold = self.hold.take()?;
+        let n = hold.size();
+        // In this order: whoever looks between the two mustn't think that it stays.
+        let hold = hold.spare();
+        if let Some((killer, all)) = &self.place {
+            killer.place().hands_on(n, all);
+        }
+        Some(hold)
+    }
+
+    /// What there was no room for, if that is why it failed.
+    pub(crate) fn refused(&self) -> usize {
+        self.refused
+    }
+
     /// There was no room for it: it holds nothing now, and wanted this.
     pub(crate) fn give_up(&mut self) -> usize {
         self.is(0);

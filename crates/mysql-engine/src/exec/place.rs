@@ -30,6 +30,9 @@ pub struct Place {
     has: AtomicUsize,
     /// What the store holds for its changes and locks. (It gives that back itself, when they go.)
     drawn: AtomicUsize,
+    /// What the programs take that it runs, and took when there was no room. They are counted for everybody.
+    uses: AtomicUsize,
+    used: AtomicUsize,
     /// A statement is in it.
     taken: AtomicBool,
     all: OnceLock<All>,
@@ -124,7 +127,7 @@ impl Place {
     /// only a turn for its long calls.
     pub fn begins_again(&self) -> Option<usize> {
         let crowded = self.crowded.load(Relaxed).then_some(0);
-        self.wanted().or(crowded).filter(|_| self.can_begin_again())
+        self.wanted().map(|n| n + self.used.load(Relaxed)).or(crowded).filter(|_| self.can_begin_again())
     }
 
     /// It failed for want of what others have, in the middle of a statement that can't begin again: how much it lacks.
@@ -230,7 +233,7 @@ impl Place {
         let wanted = self.holds() + n;
         // Nobody passes those who wait, or they would wait for ever.
         if kept.is_none() && self.can_begin_again() && hold.goes_past(wanted) {
-            self.wanted.store(wanted, Relaxed);
+            self.refused(wanted);
             return Err(Full::Database);
         }
         let part = kept.as_mut().map(|k| k.hold.split(n));
@@ -243,7 +246,7 @@ impl Place {
             if let (Some(k), Some(part)) = (&mut *kept, part) {
                 k.hold.join(part);
             }
-            self.wanted.store(wanted, Relaxed);
+            self.refused(wanted);
             return Err(full);
         }
         if let Some(part) = part {
@@ -251,6 +254,11 @@ impl Place {
         }
         self.wanted.store(0, Relaxed);
         Ok(())
+    }
+
+    fn refused(&self, wanted: usize) {
+        self.used.store(self.uses.load(Relaxed), Relaxed);
+        self.wanted.store(wanted, Relaxed);
     }
 
     /// `n` of `hold` aren't needed any more: they stay the statement's when a place was kept for it.
@@ -264,6 +272,22 @@ impl Place {
             }
         }
         self.has.fetch_sub(n, Relaxed);
+    }
+
+    /// `n` of what it holds is no statement's any more.
+    pub fn hands_on(&self, n: usize, all: &All) {
+        all.fetch_sub(n, Relaxed);
+        self.has.fetch_sub(n, Relaxed);
+    }
+
+    /// It runs a program that takes so much, which isn't counted as the statement's: it begins again only where there is room
+    /// for both.
+    pub fn uses(&self, n: usize) {
+        self.uses.fetch_add(n, Relaxed);
+    }
+
+    pub fn uses_no_more(&self, n: usize) {
+        self.uses.fetch_sub(n, Relaxed);
     }
 }
 

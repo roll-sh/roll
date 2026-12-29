@@ -521,3 +521,76 @@ async fn who_waits_for_a_lock_holds_up_nobody_in_the_queue() {
     assert_eq!(waits.await.unwrap(), "");
     assert_eq!(holds.await.unwrap(), "1\n");
 }
+
+/// A table whose trigger takes much to be compiled and next to nothing to run, on a database where nobody has compiled it.
+async fn fresh(share: usize) -> Node {
+    let n = Node::with(share).await;
+    let made = format!("CREATE TABLE fires (id INT PRIMARY KEY, s INT); CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW IF NEW.id < 0 THEN SET NEW.s = NEW.id IN ({}); END IF", list(30_000));
+    assert_eq!(run(&mut n.session(Some("test")).await, &made).await, "");
+    n
+}
+
+/// There is room for one who compiles it, and not for two: one does, and the others wait for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_compiles_a_trigger_for_all_who_come() {
+    // (If each compiles it that shows in one of three.)
+    for _ in 0..5 {
+        let n = fresh(16 << 20).await;
+        let (said, took) = n.at_once(40, |i| format!("INSERT INTO fires VALUES ({i}, 0)")).await;
+        println!("40 that fire a trigger nobody has compiled: {took:.1?}");
+        assert!(said.iter().all(String::is_empty), "{said:?} after {took:?}");
+    }
+}
+
+/// Whoever compiles it is killed: another one does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn when_the_one_who_compiles_is_killed_the_others_go_on() {
+    let n = fresh(16 << 20).await;
+    let (mut first, mut kills) = (n.session(Some("test")).await, n.session(None).await);
+    let id = run(&mut first, "SELECT CONNECTION_ID()").await;
+    let first = tokio::spawn(async move { run(&mut first, "INSERT INTO fires VALUES (100, 0)").await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let killed = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        run(&mut kills, &format!("KILL QUERY {}", id.trim())).await
+    });
+    let (said, took) = n.at_once(8, |i| format!("INSERT INTO fires VALUES ({i}, 0)")).await;
+    assert_eq!(killed.await.unwrap(), "");
+    let first = first.await.unwrap();
+    println!("the first: {first:?}, the others after {took:.1?}");
+    assert!(first.is_empty() || first.starts_with("1317 "), "{first}");
+    assert!(said.iter().all(String::is_empty), "{said:?} after {took:?}");
+}
+
+/// Functions that call each other, each with a list of 20,000 numbers that is only compiled.
+async fn nested(share: usize, functions: usize) -> Node {
+    let n = Node::with(share).await;
+    let mut s = n.session(Some("test")).await;
+    for i in 0..functions {
+        let inner = if i == 0 { "n".to_string() } else { format!("f{}(n)", i - 1) };
+        let sql = format!("CREATE FUNCTION f{i}(n INT) RETURNS INT DETERMINISTIC RETURN IF(n < 0, n IN ({}), {inner})", list(20_000));
+        assert_eq!(run(&mut s, &sql).await, "");
+    }
+    n
+}
+
+/// Some begin with another function than others do, and there isn't room for all to compile at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_compile_functions_in_one_another_dont_wait_for_each_other() {
+    // The largest fits alone.
+    let share = 48 << 20;
+    assert_eq!(run(&mut nested(share, 4).await.session(Some("test")).await, "SELECT f3(1)").await, "1\n");
+    let n = nested(share, 4).await;
+    let (said, took) = n.at_once(8, |i| format!("SELECT f{}({i})", i % 4)).await;
+    println!("8 that call functions in one another: {took:.1?}");
+    assert_eq!(said, (0..8).map(|i| format!("{i}\n")).collect::<Vec<_>>(), "after {took:?}");
+}
+
+/// What a statement runs itself isn't there for it a second time, however often it begins again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_whose_functions_never_fit_is_told_so() {
+    let n = nested(20 << 20, 10).await;
+    let said = run(&mut n.session(Some("test")).await, "SELECT f9(1)").await;
+    assert!(said.starts_with("1041") && said.contains("too large"), "{said}");
+    assert_eq!(run(&mut n.session(Some("test")).await, "SELECT f1(1)").await, "1\n");
+}

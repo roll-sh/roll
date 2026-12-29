@@ -26,6 +26,7 @@ pub(crate) use define::names_of;
 
 use crate::access::privilege::Privileges;
 use crate::access::rights::Rights;
+use crate::api::Killer;
 use crate::catalog::programs::Kind;
 use crate::catalog::shelf::Compiled;
 use crate::catalog::{Made, Routine, Table, same_name};
@@ -55,18 +56,37 @@ pub struct Program {
     pub source: Vec<u8>,
     /// How high its highest tree is, about.
     height: u32,
-    /// What it takes in memory, and how that is counted for as long as anybody has it.
+    /// What it takes in memory. That is counted once, for as long as anybody has it: it is kept for the next call, and can go
+    /// when nobody runs it ([`Shelf`](crate::catalog::shelf::Shelf)).
     pub bytes: usize,
-    _counted: Counted,
+    _hold: Option<budget::Hold>,
 }
 
-/// (Nobody reads what is in it: it counts until it is dropped.)
-#[expect(dead_code)]
-enum Counted {
-    /// It is kept for the next call, and can go ([`Shelf`](crate::catalog::shelf::Shelf)).
-    Kept(Option<budget::Hold>),
-    /// There was no room for that: it's a part of what its statement holds, and goes with it.
-    Statement(Kept),
+/// A program that a statement has at hand.
+struct AtHand {
+    of: Compiled,
+    program: Arc<Program>,
+    killer: Killer,
+}
+
+impl AtHand {
+    fn new(of: &Compiled, program: &Arc<Program>, killer: &Killer) -> AtHand {
+        killer.place().uses(program.in_use());
+        AtHand { of: of.clone(), program: program.clone(), killer: killer.clone() }
+    }
+}
+
+impl Drop for AtHand {
+    fn drop(&mut self) {
+        self.killer.place().uses_no_more(self.program.in_use());
+    }
+}
+
+impl Program {
+    /// What stays in memory as long as it runs: itself and its definition, which is its text once more.
+    fn in_use(&self) -> usize {
+        self.bytes + self.source.len()
+    }
 }
 
 impl Drop for Program {
@@ -87,7 +107,7 @@ pub struct State {
     pub dynamic: bool,
     /// What the statement around a nested session has called: it stays until that is over, or a statement that calls
     /// something for each row might compile it for each. Not very many: they can't go meanwhile.
-    at_hand: Vec<(Compiled, Arc<Program>)>,
+    at_hand: Vec<AtHand>,
     /// The variables of `EXECUTE … USING`, for the OUT parameters of the CALL it runs.
     pub using: Option<Vec<Ident>>,
     /// Relations of the statement that was bound last, when it may run programs.
@@ -250,9 +270,26 @@ impl Session {
         }
         let mut tree = Kept::of(&self.engine, &self.killer);
         let (mut tries, began, mut waits) = (0, std::time::Instant::now(), self.engine.turns.line.middle());
-        let (steps, height, bytes) = loop {
+        loop {
+            // One at a time: the others take what it makes. Whoever has the turn computes, and waits for nothing with it.
+            let mut turn = self.killer.wait("Waiting for a program to be compiled", std::pin::pin!(b.compiled().turn())).await?;
+            if let Some(p) = self.engine.catalog.kept.body(b.compiled()) {
+                if tries > 0 {
+                    self.has_room_enough();
+                }
+                return Ok(p);
+            }
             tries += 1;
-            match compile(b, &source, &mut tree) {
+            // Where there is no room for what the last one was refused nobody needs to find that out again.
+            let made = tree.set(*turn).and_then(|()| {
+                tree.is(0);
+                compile(b, &source, &mut tree)
+            });
+            if made.is_err() {
+                *turn = tree.refused().max(*turn);
+                drop(turn);
+            }
+            match made {
                 // A statement that this is a part of doesn't wait here, holding what it has: it gives everything back, waits
                 // for a place for all of it, and begins again. (Binding one compiles a function when tables are locked.)
                 Err(e) if e.code == 1041 && tries <= 3 && !self.killer.place().is_taken() && self.waits_for_room(&mut tree, tries).await? => {}
@@ -262,44 +299,26 @@ impl Session {
                     tries -= 1;
                     self.waits_where_it_is(&mut waits, began, tree.why().unwrap_or(e)).await?;
                 }
-                out => break out?,
-            }
-            // Somebody else may have compiled it meanwhile.
-            if let Some(p) = self.engine.catalog.kept.body(b.compiled()) {
-                if tries > 0 {
-                    self.has_room_enough();
+                out => {
+                    let (steps, height, bytes) = out?;
+                    let bytes = bytes + source.capacity();
+                    // From here on it is counted as large as it is, and for everybody.
+                    tree.set(bytes)?;
+                    let program = Arc::new(Program { steps, source, height, bytes, _hold: tree.shared() });
+                    if tries > 1 {
+                        self.has_room_enough();
+                    }
+                    return Ok(self.engine.catalog.kept.put_body(b.compiled(), program));
                 }
-                return Ok(p);
             }
-        };
-        let bytes = bytes + source.capacity();
-        // From here on it is counted as large as it is: for itself if there is room, or else as the statement's.
-        if bytes < tree.bytes() {
-            tree.is(bytes);
         }
-        if tries > 1 {
-            self.has_room_enough();
-        }
-        let shelf = &self.engine.catalog.kept;
-        let hold = shelf.room_for(bytes);
-        let program = |counted| Arc::new(Program { steps, source, height, bytes, _counted: counted });
-        Ok(match hold {
-            Some(hold) => {
-                drop(tree);
-                shelf.put_body(b.compiled(), program(Counted::Kept(hold)))
-            }
-            None => {
-                tree.set(bytes)?;
-                program(Counted::Statement(tree))
-            }
-        })
     }
 
     /// The same for what a statement calls, maybe for each of its rows.
     pub(super) async fn called(&mut self, b: &impl Body) -> Result<Arc<Program>> {
         let hand = &self.programs.at_hand;
-        if let Some((_, p)) = hand.iter().find(|h| h.0.is(b.compiled())) {
-            return Ok(p.clone());
+        if let Some(h) = hand.iter().find(|h| h.of.is(b.compiled())) {
+            return Ok(h.program.clone());
         }
         let mut found = self.compiled(b).await;
         if matches!(&found, Err(e) if e.code == 1041) && !self.programs.at_hand.is_empty() {
@@ -312,7 +331,7 @@ impl Session {
         if hand.len() == AT_HAND {
             hand.remove(0);
         }
-        hand.push((b.compiled().clone(), p.clone()));
+        hand.push(AtHand::new(b.compiled(), &p, &self.killer));
         Ok(p)
     }
 }

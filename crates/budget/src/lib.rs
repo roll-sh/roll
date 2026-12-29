@@ -182,7 +182,14 @@ impl Counts {
 impl Held {
     fn count(&mut self, who: &Who, n: usize, spare: bool) {
         self.all.count(who, n);
-        if spare && n > 0 {
+        if spare {
+            self.can_go(who, n);
+        }
+    }
+
+    /// `n` of what is counted can go from now on.
+    fn can_go(&mut self, who: &Who, n: usize) {
+        if n > 0 {
             self.spare.count(who, n);
             *self.spared.entry(who.owner.clone()).or_default().entry(who.database.clone()).or_default() += n;
         }
@@ -649,10 +656,13 @@ pub struct Hold {
 }
 
 impl Hold {
-    /// The same of the same budget, for something that can go when its place is needed: `spares` is asked for it then.
+    /// The same, for something that can go when its place is needed: `spares` is asked for it then.
     pub fn spare(mut self) -> Hold {
-        debug_assert_eq!(self.size(), 0, "what is held already stays");
+        if !self.spare {
+            self.budget.held.lock().can_go(&self.who, self.n);
+        }
         self.spare = true;
+        self.and = self.and.take().map(|and| Box::new(and.spare()));
         self
     }
 
@@ -912,6 +922,22 @@ mod tests {
         its.grow(70).unwrap();
         assert_eq!(shelf.has(), [6]);
         drop((theirs, its, shelf));
+        assert!(nothing_is_left(&b));
+    }
+
+    /// What is held already can go from a moment on: it is counted once all the while, joined holds too.
+    #[test]
+    fn what_is_held_can_become_something_that_can_go() {
+        let b = Budget::make(Share { node: 200, owner: 80, database: 50 }, 1, 50, (10, 10));
+        let (mut hold, mut other) = (b.nothing(&Who::new("a", "1")), b.nothing(&Who::new("a", "2")));
+        hold.grow(30).unwrap();
+        other.grow(10).unwrap();
+        hold.join(other);
+        assert_eq!((b.held(), b.spare()), (40, 0));
+        let hold = hold.spare().spare();
+        assert_eq!((b.held(), b.spare(), hold.size()), (40, 40, 40));
+        assert_eq!((hold.of_database().1, b.left(&Who::new("a", "2"))), (0, 50));
+        drop(hold);
         assert!(nothing_is_left(&b));
     }
 

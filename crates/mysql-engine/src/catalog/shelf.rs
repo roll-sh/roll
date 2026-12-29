@@ -43,6 +43,8 @@ pub struct Compiled(Arc<Slot>);
 #[derive(Default)]
 struct Slot {
     program: Mutex<Option<Arc<Program>>>,
+    /// Whoever compiles it, one at a time; and how much the last one found no room for.
+    turn: tokio::sync::Mutex<usize>,
     /// When it was used last ([`Shelf::now`]).
     used: AtomicU64,
     /// It is among [`Shelf::bodies`].
@@ -53,6 +55,11 @@ impl Compiled {
     /// They are of one definition.
     pub fn is(&self, o: &Compiled) -> bool {
         Arc::ptr_eq(&self.0, &o.0)
+    }
+
+    /// To be had by whoever compiles it, for as long as that computes and no longer: others hold memory while they wait for it.
+    pub async fn turn(&self) -> tokio::sync::MutexGuard<'_, usize> {
+        self.0.turn.lock().await
     }
 }
 
@@ -95,21 +102,16 @@ impl Shelf {
         self.began.elapsed().as_millis() as u64
     }
 
-    /// Room for something that can go, or `None`: there is none even when all else has gone that can.
-    pub fn room_for(&self, bytes: usize) -> Option<Option<Hold>> {
-        let Some(room) = &self.room else { return Some(None) };
-        let mut hold = room.hold().spare();
-        hold.grow(bytes).ok().map(|()| Some(hold))
-    }
-
-    /// The same for a definition, which somebody is about to use: it's counted whether there is room or not, and goes as
-    /// soon as nobody uses it any more and the room is wanted.
+    /// For a definition that somebody is about to use: it's counted whether there is room or not, and goes as soon as nobody
+    /// uses it any more and the room is wanted.
     fn shelve<T>(&self, it: Arc<T>, bytes: usize) -> Shelved<T> {
         let bytes = bytes + ENTRY + size_of::<Shelved<T>>();
-        let hold = self.room_for(bytes).unwrap_or_else(|| {
-            let mut hold = self.room.as_ref()?.hold().spare();
-            hold.must_grow(bytes);
-            Some(hold)
+        let hold = self.room.as_ref().map(|room| {
+            let mut hold = room.hold().spare();
+            if hold.grow(bytes).is_err() {
+                hold.must_grow(bytes);
+            }
+            hold
         });
         Shelved { it, bytes, used: AtomicU64::new(self.now()), _hold: hold }
     }
