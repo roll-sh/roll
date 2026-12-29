@@ -102,6 +102,25 @@ nobody. Besides, at most 256 calls wait at a time, and a statement is waited for
 The log says when it begins and when it's over, and `SystemDatabaseAway` counts it ("Metrics"). `ROLL_SYSTEM_DB_SUSPECT_MS`, `_CHECK_MS`,
 `_AGAIN_MS`, `_WAITING` and `_BEYOND_MS` change these numbers.
 
+A login or a name that couldn't be looked up is never answered as a wrong one, nor let in: HTTP gets the 503, and every wire
+protocol its own "try again". Usage that couldn't be written is in the next sample (roll apps' isn't kept: docs/apps/README.md,
+"Observability and cost").
+
+**What each product needs the system database for**, on an ordinary read or write:
+
+| product | asks it for | what doesn't ask it |
+| --- | --- | --- |
+| redis, nosql | each login (over HTTP that is each request) | connections that are logged in |
+| postgres | each new connection through the proxy, waking a compute | open connections |
+| mysql | each login, and waking after a sleep | open connections of a database that is awake |
+| sqlite | the token, on every request | nothing |
+| search | waking a cluster | a cluster that is awake |
+| streams | each acknowledged write (the row of its write-ahead log object), committed offsets, a group's first member, transactions, logins | fetching on open connections |
+| queues | declaring and changing queues, users and bindings | publishing and consuming |
+| tasks | the list of Tasks servers | everything else |
+| storage | the gate, for `/v1/storage` | S3 |
+| code, packages, and the API's gate for everyone | every request: who asks is looked up each time, never remembered | `/healthz`, `/v1/info` |
+
 `DbBudget` sets per-pool ceilings. Either code pool may borrow a second session for an
 independent request while a query is slow. All pools compete for the same remaining slots.
 Use the direct Postgres endpoint. LISTEN, session advisory locks on write retries, schema
