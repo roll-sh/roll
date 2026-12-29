@@ -49882,7 +49882,8 @@ the statement's row has them, `check_view_options` reads those of the row as sto
 (`virtual_reads_tableoid`). **Whoever reads a member's row by the parent's expression maps it with `to_child`; whoever binds an expression over a table
 with members gives the scope a `sys_col`, or `tableoid` is a constant.** `Binder::want_sys` is of the text being bound alone: `leave_statement` puts it
 aside, and **who binds a stored text calls `names_sys` with it**, or its sub-selects' scans have none; what a relation needs for itself (a policy, a virtual
-column, the views it is written through) is its scan's own `sys`. Deparsing (`Binder::deparse`) every scan has them and `column_names` names them. Tests: sql/a364_member_tableoid.sql, a364_sys_in_texts.sql. OPEN: WHEN (OLD.ctid ..) of a trigger and OLD.tableoid in a
+column, the views it is written through) is its scan's own `sys`. Every place that binds a stored text calls `names_sys` once it is `apart`. A virtual
+column read from rows that have them is bound at `Place::Virtual`, not `Place::Generated`. What prints a definition sets the flag once, for all of it. Tests: sql/a364_member_tableoid.sql, a364_sys_in_texts.sql. OPEN: WHEN (OLD.ctid ..) of a trigger and OLD.tableoid in a
 rule are refused (18.6 takes them); xmin and xmax of a row routed to a partition are answered in a policy or check option (18.6: 0A000); FOR UPDATE beside
 VALUES costs 16% more in a prepared `t LEFT JOIN (VALUES ..) .. WHERE t.id = $1` (a custom plan is a new object each time, `KeptCopies` never finds it). WHERE CURRENT OF on a
 partitioned table (24000), ALTER TYPE .. USING ctid. A system catalog's tableoid, ctid .. in a view are shown as the values they are ('1259'::oid). A stored MERGE
