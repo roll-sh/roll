@@ -35,7 +35,7 @@ const MB: isize = 1 << 20;
 /// Kept rows, of ten times as many: each in a block of its own.
 const KEPT: usize = 3277;
 
-const KEEPS: [(&str, &str); 15] = [
+const KEEPS: [(&str, &str); 16] = [
     ("a sort", "SELECT name FROM t WHERE id % 10 = 0 ORDER BY name"),
     ("a sort that keeps few", "SELECT name FROM t WHERE id % 10 = 0 ORDER BY name LIMIT 3000"),
     ("groups by the text", "SELECT name, COUNT(*) FROM t WHERE id % 10 = 0 GROUP BY name"),
@@ -51,6 +51,7 @@ const KEEPS: [(&str, &str); 15] = [
     ("a window", "SELECT name, ROW_NUMBER() OVER (ORDER BY name), FIRST_VALUE(name) OVER (ORDER BY id) FROM t WHERE id % 10 = 0"),
     ("INSERT … SELECT", "INSERT INTO other SELECT id, name FROM t WHERE id % 10 = 0"),
     ("UPDATE", "UPDATE t SET n = n + 1 WHERE id % 10 = 0"),
+    ("the children of a row that goes", "DELETE FROM parents WHERE id = 0; SELECT ROW_COUNT(), COUNT(*) FROM kids WHERE parent = 1"),
 ];
 
 struct Of(Arc<Budget>);
@@ -108,6 +109,11 @@ async fn what_is_kept_is_what_is_counted() {
     run(&mut s, "SET cte_max_recursion_depth = 100000, group_concat_max_len = 1000000").await;
     let rows = KEPT * 10;
     run(&mut s, &format!("INSERT INTO t WITH RECURSIVE c AS (SELECT 0 AS i UNION ALL SELECT i + 1 FROM c WHERE i < {}) SELECT i, i, CONCAT('name ', LPAD(i, 8, '0')), REPEAT(MD5(i), 100) FROM c", rows - 1)).await;
+
+    // (The children of each are every tenth row.)
+    run(&mut s, "CREATE TABLE parents (id INT PRIMARY KEY); INSERT INTO parents VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)").await;
+    run(&mut s, "CREATE TABLE kids (id INT PRIMARY KEY, parent INT, name VARCHAR(40), pad VARCHAR(4000), FOREIGN KEY (parent) REFERENCES parents (id) ON DELETE CASCADE)").await;
+    run(&mut s, "INSERT INTO kids SELECT id, id % 10, name, pad FROM t").await;
 
     let mut wrong = Vec::new();
     for (what, sql) in KEEPS {
