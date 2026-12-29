@@ -3628,39 +3628,11 @@ impl Planner<'_, '_> {
         let (mut startup, mut per_tuple) = (0.0, 0.0);
         for q in quals {
             per_tuple += costs::qual_cost(q);
-            startup += costs::qual_startup(q);
-            q.walk(&mut |e| {
-                let Expr::Subquery(s) = e else { return };
-                // (A function call is costed as one: its procost.)
-                if s.call.is_some() {
-                    return;
-                }
-                use crate::sql::expr::SubqueryKind as K;
-                // (Correlated: its parameters read the scanned row. One reading only values
-                // of enclosing query levels is an InitPlan of this level (SS_process_sublinks:
-                // no Var of it), its Param free to read, charged once where it is attached.)
-                let correlated = s.params.iter().any(|p| !p.columns().is_empty());
-                let hashed =
-                    !correlated && s.kind == K::Any && s.ops.iter().all(|o| o.name == "=");
-                let ops = s.ops.len() as f64 * CPU_OPERATOR_COST;
-                if hashed {
-                    let est = crate::sql::explain::estimate_subquery(&s.plan, self.ctx);
-                    startup += CPU_OPERATOR_COST.pg_mul_add(est.rows, est.total);
-                    per_tuple += ops;
-                } else if correlated {
-                    let est = crate::sql::explain::estimate_subquery(&s.plan, self.ctx);
-                    let run = est.total - est.startup;
-                    per_tuple += ops
-                        + match s.kind {
-                            K::Exists => run / costs::clamp_rows(est.rows),
-                            K::Any | K::All => {
-                                0.5 * run + 0.5 * est.rows * CPU_OPERATOR_COST
-                            }
-                            _ => run,
-                        }
-                        + est.startup;
-                }
-            });
+            // (With the sub-selects': correlated ones run for the scanned row, their parameters. One that
+            // takes only values of the queries around is an InitPlan of this level, its Param free to read.)
+            let (once, each) = crate::sql::explain::subplan_costs(std::slice::from_ref(q), &|_| false, self.ctx);
+            startup += once;
+            per_tuple += each;
         }
         (startup, per_tuple)
     }

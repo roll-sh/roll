@@ -5903,7 +5903,7 @@ impl Builder<'_, '_> {
                 rows: node.rows,
                 width: node.width,
                 startup_cost: node.startup_cost,
-                total_cost: node.total_cost + node.rows * 0.0125,
+                total_cost: node.total_cost + 2.0 * costs::CPU_OPERATOR_COST * node.rows,
                 ..ExNode::new("Materialize")
             };
             m.initplans = std::mem::take(&mut node.initplans);
@@ -15017,21 +15017,26 @@ impl Builder<'_, '_> {
                     user: None,
                     same_rel: scan_like,
                 };
-                let qc: f64 = quals.iter().map(costs::qual_cost).sum();
+                // (Its sub-selects run for each row, or hashed once: cost_qual_eval's SubPlans.)
+                let (sp_startup, sp_per) = subplan_costs(&quals, &|d| self.own_row(d), self.ctx);
+                let qc = quals.iter().map(costs::qual_cost).sum::<f64>() + sp_per;
                 let sel = est.clauses(&quals);
                 // (A join checks them with its other quals, on the tuples those are checked
                 // on: final_cost_*join's qp_qual_cost.)
                 let tuples = c.node.qual_tuples.filter(|_| c.node.is_join()).unwrap_or(c.node.rows);
-                c.node.total_cost += tuples * qc;
+                c.node.startup_cost += sp_startup;
+                c.node.total_cost += sp_startup + tuples * qc;
                 c.node.rows = costs::clamp_rows(c.node.rows * sel);
                 if let Some(sa) = &mut c.node.safe_alt {
-                    sa.total_cost += sa.rows * qc;
+                    sa.startup_cost += sp_startup;
+                    sa.total_cost += sp_startup + sa.rows * qc;
                     sa.rows = costs::clamp_rows(sa.rows * sel);
                 }
                 if having {
                     let mut other = c.node.alt.as_deref_mut();
                     while let Some(a) = other {
-                        a.total_cost += a.rows * qc;
+                        a.startup_cost += sp_startup;
+                        a.total_cost += sp_startup + a.rows * qc;
                         a.rows = costs::clamp_rows(a.rows * sel);
                         other = a.alt.as_deref_mut();
                     }
@@ -15102,6 +15107,8 @@ impl Builder<'_, '_> {
                     };
                     (est.clauses(&est_quals), quals.iter().map(costs::qual_cost).sum::<f64>())
                 };
+                let (sp_startup, sp_per) = subplan_costs(&quals, &|d| self.own_row(d), self.ctx);
+                let qc = qc + sp_per;
                 if subscan {
                     // (Its scan computes it: the quals go on it, and on the scans of the
                     // subquery's other paths kept beside it (`ExNode::alt`), one of which
@@ -15118,7 +15125,8 @@ impl Builder<'_, '_> {
                         ));
                         n.key = Some(key);
                         n.rows = costs::clamp_rows(below * sel);
-                        n.total_cost += below * qc;
+                        n.startup_cost += sp_startup;
+                        n.total_cost += sp_startup + below * qc;
                     };
                     let n = &mut c.node;
                     on(n);
@@ -15144,8 +15152,8 @@ impl Builder<'_, '_> {
                 n.key = Some(key);
                 n.rows = costs::clamp_rows(c.node.rows * sel);
                 n.width = c.node.width;
-                n.startup_cost = c.node.startup_cost;
-                n.total_cost = c.node.total_cost + c.node.rows * (costs::CPU_TUPLE_COST + qc);
+                n.startup_cost = c.node.startup_cost + sp_startup;
+                n.total_cost = c.node.total_cost + sp_startup + c.node.rows * (costs::CPU_TUPLE_COST + qc);
                 n.subplans.append(&mut self.pending);
                 let child = std::mem::take(&mut c.node);
                 n.children.push(child.child("Subquery"));

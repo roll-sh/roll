@@ -1,0 +1,167 @@
+> CREATE TABLE a365sc_a(k int, v int)
+-- CREATE TABLE
+
+> CREATE TABLE a365sc_b(k int, v int)
+-- CREATE TABLE
+
+> INSERT INTO a365sc_a SELECT g, g % 5 FROM generate_series(1, 2000) g
+-- INSERT 0 2000
+
+> INSERT INTO a365sc_b SELECT g, g % 3 FROM generate_series(1, 300) g
+-- INSERT 0 300
+
+> ANALYZE a365sc_a, a365sc_b
+-- ANALYZE
+
+> EXPLAIN WITH w AS MATERIALIZED (SELECT * FROM a365sc_a) SELECT * FROM w WHERE k NOT IN (SELECT v FROM a365sc_b)
+QUERY PLAN:text
+CTE Scan on w  (cost=34.75..79.75 rows=1000 width=8)
+  Filter: (NOT (ANY (k = (hashed SubPlan 2).col1)))
+  CTE w
+    ->  Seq Scan on a365sc_a  (cost=0.00..29.00 rows=2000 width=8)
+  SubPlan 2
+    ->  Seq Scan on a365sc_b  (cost=0.00..5.00 rows=300 width=4)
+-- EXPLAIN
+
+> EXPLAIN WITH w AS MATERIALIZED (SELECT * FROM a365sc_a) SELECT * FROM w JOIN a365sc_b y ON y.k = w.k WHERE w.k NOT IN (SELECT v FROM a365sc_b)
+QUERY PLAN:text
+Hash Join  (cost=43.50..93.75 rows=150 width=16)
+  Hash Cond: (w.k = y.k)
+  CTE w
+    ->  Seq Scan on a365sc_a  (cost=0.00..29.00 rows=2000 width=8)
+  ->  CTE Scan on w  (cost=5.75..50.75 rows=1000 width=8)
+        Filter: (NOT (ANY (k = (hashed SubPlan 2).col1)))
+        SubPlan 2
+          ->  Seq Scan on a365sc_b  (cost=0.00..5.00 rows=300 width=4)
+  ->  Hash  (cost=5.00..5.00 rows=300 width=8)
+        ->  Seq Scan on a365sc_b y  (cost=0.00..5.00 rows=300 width=8)
+-- EXPLAIN
+
+> EXPLAIN WITH w AS MATERIALIZED (SELECT * FROM a365sc_a) SELECT * FROM w JOIN a365sc_b y ON y.k = w.k WHERE w.v > (SELECT count(*) FROM a365sc_b z WHERE z.k = w.k)
+QUERY PLAN:text
+Hash Join  (cost=37.75..11611.25 rows=100 width=16)
+  Hash Cond: (w.k = y.k)
+  CTE w
+    ->  Seq Scan on a365sc_a  (cost=0.00..29.00 rows=2000 width=8)
+  ->  CTE Scan on w  (cost=0.00..11570.00 rows=667 width=8)
+        Filter: (v > (SubPlan 2))
+        SubPlan 2
+          ->  Aggregate  (cost=5.75..5.76 rows=1 width=8)
+                ->  Seq Scan on a365sc_b z  (cost=0.00..5.75 rows=1 width=0)
+                      Filter: (k = w.k)
+  ->  Hash  (cost=5.00..5.00 rows=300 width=8)
+        ->  Seq Scan on a365sc_b y  (cost=0.00..5.00 rows=300 width=8)
+-- EXPLAIN
+
+> EXPLAIN WITH w AS MATERIALIZED (SELECT * FROM a365sc_a) SELECT * FROM w JOIN a365sc_b y ON y.k = w.k WHERE w.v > (SELECT count(*) FROM a365sc_b z)
+QUERY PLAN:text
+Hash Join  (cost=43.51..92.01 rows=100 width=16)
+  Hash Cond: (w.k = y.k)
+  CTE w
+    ->  Seq Scan on a365sc_a  (cost=0.00..29.00 rows=2000 width=8)
+  InitPlan 2
+    ->  Aggregate  (cost=5.75..5.76 rows=1 width=8)
+          ->  Seq Scan on a365sc_b z  (cost=0.00..5.00 rows=300 width=0)
+  ->  CTE Scan on w  (cost=0.00..45.00 rows=667 width=8)
+        Filter: (v > (InitPlan 2).col1)
+  ->  Hash  (cost=5.00..5.00 rows=300 width=8)
+        ->  Seq Scan on a365sc_b y  (cost=0.00..5.00 rows=300 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM a365sc_a w JOIN a365sc_b y ON y.k = w.k WHERE w.k NOT IN (SELECT v FROM a365sc_b)
+QUERY PLAN:text
+Hash Join  (cost=14.50..53.75 rows=150 width=16)
+  Hash Cond: (w.k = y.k)
+  ->  Seq Scan on a365sc_a w  (cost=5.75..39.75 rows=1000 width=8)
+        Filter: (NOT (ANY (k = (hashed SubPlan 1).col1)))
+        SubPlan 1
+          ->  Seq Scan on a365sc_b  (cost=0.00..5.00 rows=300 width=4)
+  ->  Hash  (cost=5.00..5.00 rows=300 width=8)
+        ->  Seq Scan on a365sc_b y  (cost=0.00..5.00 rows=300 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM generate_series(1, 2000) w(k) JOIN a365sc_b y ON y.k = w.k WHERE w.k NOT IN (SELECT v FROM a365sc_b)
+QUERY PLAN:text
+Hash Join  (cost=14.50..53.25 rows=1000 width=12)
+  Hash Cond: (w.k = y.k)
+  ->  Function Scan on generate_series w  (cost=5.75..30.75 rows=1000 width=4)
+        Filter: (NOT (ANY (k = (hashed SubPlan 1).col1)))
+        SubPlan 1
+          ->  Seq Scan on a365sc_b  (cost=0.00..5.00 rows=300 width=4)
+  ->  Hash  (cost=5.00..5.00 rows=300 width=8)
+        ->  Seq Scan on a365sc_b y  (cost=0.00..5.00 rows=300 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM (VALUES (1), (2), (3), (4)) w(k) JOIN a365sc_b y ON y.k = w.k WHERE w.k NOT IN (SELECT v FROM a365sc_b)
+QUERY PLAN:text
+Hash Join  (cost=5.83..11.98 rows=2 width=12)
+  Hash Cond: (y.k = "*VALUES*".column1)
+  ->  Seq Scan on a365sc_b y  (cost=0.00..5.00 rows=300 width=8)
+  ->  Hash  (cost=5.81..5.81 rows=2 width=4)
+        ->  Values Scan on "*VALUES*"  (cost=5.75..5.81 rows=2 width=4)
+              Filter: (NOT (ANY (column1 = (hashed SubPlan 1).col1)))
+              SubPlan 1
+                ->  Seq Scan on a365sc_b  (cost=0.00..5.00 rows=300 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT * FROM (SELECT * FROM a365sc_a OFFSET 0) w JOIN a365sc_b y ON y.k = w.k WHERE w.k NOT IN (SELECT v FROM a365sc_b)
+QUERY PLAN:text
+Hash Join  (cost=14.50..73.75 rows=150 width=16)
+  Hash Cond: (w.k = y.k)
+  ->  Subquery Scan on w  (cost=5.75..59.75 rows=1000 width=8)
+        Filter: (NOT (ANY (w.k = (hashed SubPlan 1).col1)))
+        ->  Seq Scan on a365sc_a  (cost=0.00..29.00 rows=2000 width=8)
+        SubPlan 1
+          ->  Seq Scan on a365sc_b  (cost=0.00..5.00 rows=300 width=4)
+  ->  Hash  (cost=5.00..5.00 rows=300 width=8)
+        ->  Seq Scan on a365sc_b y  (cost=0.00..5.00 rows=300 width=8)
+-- EXPLAIN
+
+> EXPLAIN SELECT k FROM a365sc_a x WHERE v <> ALL (SELECT v FROM a365sc_b WHERE v < 1)
+QUERY PLAN:text
+Seq Scan on a365sc_a x  (cost=0.00..6534.00 rows=1000 width=4)
+  Filter: (ALL (v <> (SubPlan 1).col1))
+  SubPlan 1
+    ->  Materialize  (cost=0.00..6.25 rows=100 width=4)
+          ->  Seq Scan on a365sc_b  (cost=0.00..5.75 rows=100 width=4)
+                Filter: (v < 1)
+-- EXPLAIN
+
+> EXPLAIN SELECT k FROM a365sc_a x WHERE v < ANY (SELECT v FROM a365sc_b)
+QUERY PLAN:text
+Nested Loop Semi Join  (cost=0.00..6053.19 rows=667 width=4)
+  Join Filter: (x.v < a365sc_b.v)
+  ->  Seq Scan on a365sc_a x  (cost=0.00..29.00 rows=2000 width=8)
+  ->  Materialize  (cost=0.00..6.50 rows=300 width=4)
+        ->  Seq Scan on a365sc_b  (cost=0.00..5.00 rows=300 width=4)
+-- EXPLAIN
+
+> EXPLAIN WITH w AS MATERIALIZED (SELECT * FROM a365sc_a) SELECT k FROM w WHERE v <> ALL (SELECT v FROM a365sc_b)
+QUERY PLAN:text
+CTE Scan on w  (cost=29.00..7324.00 rows=1000 width=4)
+  Filter: (ALL (v <> (SubPlan 2).col1))
+  CTE w
+    ->  Seq Scan on a365sc_a  (cost=0.00..29.00 rows=2000 width=8)
+  SubPlan 2
+    ->  Materialize  (cost=0.00..6.50 rows=300 width=4)
+          ->  Seq Scan on a365sc_b  (cost=0.00..5.00 rows=300 width=4)
+-- EXPLAIN
+
+> EXPLAIN SELECT x.k, x.v FROM (SELECT * FROM a365sc_a OFFSET 0) x JOIN a365sc_a y ON y.k = x.k WHERE x.v >= (SELECT max(v) FROM a365sc_b z WHERE z.k = x.k)
+QUERY PLAN:text
+Hash Join  (cost=54.00..11642.17 rows=667 width=8)
+  Hash Cond: (x.k = y.k)
+  ->  Subquery Scan on x  (cost=0.00..11579.00 rows=667 width=8)
+        Filter: (x.v >= (SubPlan 1))
+        ->  Seq Scan on a365sc_a  (cost=0.00..29.00 rows=2000 width=8)
+        SubPlan 1
+          ->  Aggregate  (cost=5.75..5.76 rows=1 width=4)
+                ->  Seq Scan on a365sc_b z  (cost=0.00..5.75 rows=1 width=4)
+                      Filter: (k = x.k)
+  ->  Hash  (cost=29.00..29.00 rows=2000 width=4)
+        ->  Seq Scan on a365sc_a y  (cost=0.00..29.00 rows=2000 width=4)
+-- EXPLAIN
+
+> DROP TABLE a365sc_a, a365sc_b
+-- DROP TABLE
+

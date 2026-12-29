@@ -50536,3 +50536,12 @@ Open: a composite OUT or INOUT parameter that was never set is still a row of NU
 On purpose: `SELECT NEW.* INTO v; RETURN v` in a session that ran the trigger before the table's columns changed stores the right values; 18.6 goes by the old columns.
 Open: a field READ of a record that was assigned a NULL row (`r := OLD` in an INSERT, then `RETURN ROW(r.a, r.b)`) is NULL here and 55000 there: a row of NULLs is stored.
 For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domain (`expand_star`). For a record that may have lost one, the types are compared without domains and the values are checked, so ROW(7, ..) is stored in a column of a domain where 18.6 wants 7::the_domain. The cure is in the binder and comes on the keystone.
+
+## A sub-select in a filter costs the scan that checks it (agent 365, cand/a365-87, 2026-12-29)
+
+cost_qual_eval counts a clause's SubPlans: a hashed one's table once, a correlated one's run for each row, half the kept rows of a `<> ALL` for each row. Here only a table's scan did, and of an uncorrelated one that can't be hashed nothing (18.6 552,859, here 309, for 20,000 rows). A WITH's, a function's, a VALUES' or a sub-select's scan, a grouping's HAVING and a join's filter counted the operators alone: 45 for 11,570. So such a scan was taken for the cheap side of a join, or read first.
+
+- `explain::subplan_costs` is the one place that knows; `fold_filter_own` (what isn't a table's scan) and `Planner::quals_cost` (a table's) both ask it. A new kind of node that checks clauses has to ask it as well.
+- A SubPlan's Materialize costs two operators a row, as cost_material's.
+- Open, older: a filter over a grouped sub-select stays in the grouping where 18.6 has a Subquery Scan above it; the width shown for such a scan counts the columns its filter reads.
+Golden a365_subplan_costs.
