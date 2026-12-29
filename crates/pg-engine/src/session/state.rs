@@ -496,9 +496,11 @@ pub struct SessionState {
     pub frames: RefCell<Vec<crate::error::Frame>>,
     /// SYSTEM_USER: `auth_method:identity` when the client authenticated (None: trusted).
     pub system_user: Option<String>,
-    /// Tables whose triggers are running (the statement firing them has them open):
-    /// CheckTableNotInUse refuses DDL on them.
+    /// The relations of the statements that are running, outermost first, and the tables whose triggers are:
+    /// CheckTableNotInUse refuses DDL on them (`uses`).
     pub in_use: RefCell<Vec<u32>>,
+    /// Where in `in_use` the statement of the routine that is running begins, which isn't in its own way.
+    pub in_use_from: Cell<usize>,
     /// Above 0: notices are collected, not sent as they are raised (code that looks at or
     /// drops what a step raised: `hold_notices`).
     pub notice_hold: Cell<u32>,
@@ -681,6 +683,7 @@ impl SessionState {
             frames: RefCell::new(Vec::new()),
             system_user: None,
             in_use: RefCell::new(Vec::new()),
+            in_use_from: Cell::new(0),
             notice_hold: Cell::new(0),
             remote: RefCell::new(Default::default()),
             peer: Cell::new(None),
@@ -715,7 +718,7 @@ impl SessionState {
             .cursors
             .try_borrow()
             .is_ok_and(|c| c.values().any(|c| c.lazy.is_some() && c.rels.contains(&oid)));
-        if cursor || self.in_use.borrow().contains(&oid) {
+        if cursor || self.in_use.borrow()[..self.in_use_from.get()].contains(&oid) {
             return Err(crate::error::Error::new(
                 crate::error::code::OBJECT_IN_USE,
                 format!(
@@ -724,6 +727,21 @@ impl SessionState {
             ));
         }
         Ok(())
+    }
+
+    /// A statement that reads or changes `rels` begins to run (or one of none, `[]`), and the one before it in the same
+    /// routine is over.
+    #[inline]
+    pub fn uses(&self, rels: impl IntoIterator<Item = u32>) {
+        let mut u = self.in_use.borrow_mut();
+        u.truncate(self.in_use_from.get());
+        u.extend(rels);
+    }
+
+    /// Until this drops, what runs is run by the current statement, whose relations are in use: a function it calls, the body
+    /// of a loop over its rows.
+    pub fn still_uses(&self) -> StillUses<'_> {
+        StillUses(self, self.in_use_from.replace(self.in_use.borrow().len()))
     }
 
     /// Run `f` inside `frame`: an error leaving it gets the CONTEXT lines of every frame
@@ -762,6 +780,7 @@ impl SessionState {
         self.settings.borrow_mut().clear_restricted();
         self.frames.borrow_mut().clear();
         self.in_use.borrow_mut().clear();
+        self.in_use_from.set(0);
         *self.copy_progress.borrow_mut() = None;
         self.in_vacuum.set(false);
         self.index_progress.set(1);
@@ -777,7 +796,7 @@ impl SessionState {
             ("rls_unforced", self.rls_unforced.get()),
             ("sro", self.sro.get() != 0),
             ("frames", !self.frames.borrow().is_empty()),
-            ("in_use", !self.in_use.borrow().is_empty()),
+            ("in_use", self.in_use_from.get() != 0),
             ("copy_progress", self.copy_progress.borrow().is_some()),
             ("in_vacuum", self.in_vacuum.get()),
             ("index_progress", self.index_progress.get() != 1),
@@ -1143,5 +1162,21 @@ fn prng_seeded(mut seed: u64) -> (u64, u64) {
         (0x5851_F42D_4C95_7F2D, 0x1405_7B7E_F767_814F)
     } else {
         (s0, s1)
+    }
+}
+
+/// `SessionState::still_uses`.
+pub struct StillUses<'a>(&'a SessionState, usize);
+
+impl Drop for StillUses<'_> {
+    fn drop(&mut self) {
+        // (Not when what ran in it was thrown away, `clear_running`.)
+        let from = self.0.in_use_from.get();
+        if from >= self.1 {
+            if let Ok(mut u) = self.0.in_use.try_borrow_mut() {
+                u.truncate(from);
+            }
+            self.0.in_use_from.set(self.1);
+        }
     }
 }

@@ -593,6 +593,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             let mut ran = None;
             let mut snap = None;
             let run = || {
+                let _caller = ctx.sess.still_uses();
                 ctx.sess.framed(frame.clone(), |_| {
                     let _frame = crate::stack::FnFrame::enter(pg_frame)?;
                     // (Planned per call: a custom plan, or the generic one bound here.)
@@ -12276,6 +12277,7 @@ impl ContextNode {
         let frame = &self.frame;
         let pg_frame = self.pg_frame;
         let mut run = || {
+            let _caller = ctx.sess.still_uses();
             ctx.sess.framed(frame.clone(), |_| {
                 let _frame = crate::stack::FnFrame::enter(pg_frame)?;
                 input.next(ctx)

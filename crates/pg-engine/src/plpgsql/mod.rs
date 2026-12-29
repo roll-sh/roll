@@ -646,6 +646,7 @@ pub fn run_do(ctx: &ExecCtx, body: &str, atomic: bool) -> Result<()> {
     mark_loaded(ctx);
     let _g = DepthGuard::enter()?;
     let _own = crate::exec::NoTransitions::enter(ctx);
+    let _caller = ctx.sess.still_uses();
     let block = parsed(body, "inline_code_block")?;
     ctx.sess.framed(
         Frame::Pl {
@@ -1108,6 +1109,7 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>) -> Result<Vec<Row>> {
             let off = crate::sql::parse::stmt_offset(&f.body, raw);
             let at = crate::error::SqlFnAt::Statement(i + 1);
             let final_stmt = i + 1 == stmts.len();
+            ctx.sess.uses([]);
             let r = ctx.sess.framed(sql_fn_frame(f, at), |_| {
                 let r = (|| -> Result<Option<Vec<Row>>> {
                     let _frame = crate::stack::FnFrame::enter(crate::stack::PG_SQL_FN_FRAME)?;
@@ -2028,6 +2030,7 @@ pub fn call_event_trigger(ctx: &ExecCtx, f: &Function, event: &str, tag: &str) -
     mark_loaded(ctx);
     let _depth = TriggerDepth::enter();
     let _own = crate::exec::NoTransitions::enter(ctx);
+    let _caller = ctx.sess.still_uses();
     with_config(ctx, f, |ctx, f| {
         let _g = DepthGuard::enter()?;
         let _d = DefinerGuard::enter(ctx, f);
@@ -3735,6 +3738,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         self.cx()
             .sess
             .set_frame(self.frame, PlAt::Stmt(s.line, stmt_kind(&s.kind)));
+        self.cx().sess.uses([]);
         let r = self.stmt_inner(s);
         // A failed statement stays the one errors are reported at.
         if r.is_ok() {
@@ -3930,6 +3934,9 @@ impl<'c, 'a> Interp<'c, 'a> {
                     }
                 };
                 let any = !rows.is_empty();
+                // (The portal is open until the loop ends.)
+                let sess = self.cx().sess;
+                let _portal = sess.still_uses();
                 for row in rows {
                     self.assign_row(targets, Some(row), &cols)?;
                     let f = self.stmts(body)?;
@@ -5194,6 +5201,8 @@ impl<'c, 'a> Interp<'c, 'a> {
             }
         };
         c.subxact = self.cx().txn.borrow().subtxn_depth();
+        let sess = self.cx().sess;
+        c.rels = sess.in_use.borrow()[sess.in_use_from.get()..].to_vec();
         self.cx().sess.cursors.borrow_mut().insert(name.clone(), c);
         self.vars[slot].value = Value::Text(name.as_str().into());
         Ok(name)
@@ -5767,6 +5776,7 @@ type Signature = (
 /// ts_rewrite): its rows and columns. Only a query that returns rows can be opened.
 /// `read_only`: SPI's, under which the query may not lock rows or write in its WITH.
 pub fn spi_query(ctx: &ExecCtx, sql: &str, read_only: bool) -> Result<(Vec<Row>, Vec<OutCol>)> {
+    let _caller = ctx.sess.still_uses();
     let stmts = parse_spi(ctx, sql)?;
     if stmts.len() > 1 {
         return Err(Error::new(
