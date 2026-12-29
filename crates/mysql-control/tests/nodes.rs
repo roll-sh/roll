@@ -457,8 +457,9 @@ async fn a_long_locking_read_waits_for_what_it_read() {
 async fn a_locking_read_that_fails_has_told_no_rows() {
     let mut wrong = Vec::new();
     let rounds: usize = std::env::var("ROLL_NODES_ROUNDS").map_or(1, |s| s.parse().unwrap());
-    // (Of the longest, more than is kept until the end: it waits as it goes.)
-    for (what, size) in [("short", 10), ("long", 10_000), ("longest", 80_000)].repeat(rounds) {
+    // (Of the longest, more than is kept until the end: it waits as it goes. By many rows, as a large value is stored
+    // before its commit.)
+    for (what, rows, size) in [("short", 20, 10), ("long", 20, 10_000), ("longest", 160, 10_000)].repeat(rounds) {
         let (_w, all, id, url) = pair(&format!("mysql_untold_{what}")).await;
         let at = owner(&all, &id).await;
         let node = &all[at];
@@ -470,9 +471,9 @@ async fn a_locking_read_that_fails_has_told_no_rows() {
             readers.push(connect().await);
         }
         node.bucket.hold(Some("dblog/"));
-        let values: Vec<String> = (0..20).map(|n| format!("({n}, REPEAT('x', {size}))")).collect();
+        let values: Vec<String> = (0..rows).map(|n| format!("({n}, REPEAT('x', {size}))")).collect();
         let writes = tokio::spawn(async move { writes.query_drop(format!("INSERT INTO l VALUES {}", values.join(", "))).await });
-        begin_with_a_lock(&mut locks, "l", 20).await;
+        begin_with_a_lock(&mut locks, "l", rows).await;
         drop(locks);
         // How many rows each was given, and what it heard then.
         let reads: Vec<_> = readers
@@ -510,6 +511,58 @@ async fn a_locking_read_that_fails_has_told_no_rows() {
         assert!(writes.await.unwrap().is_err());
     }
     assert!(wrong.is_empty(), "rows that never were, and how many: {} times, {wrong:?}", wrong.len());
+}
+
+/// The same through the query route, whose answer ends before the rows do: what it has by then is no answer either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_off_answer_has_no_rows_that_never_were() {
+    let (_w, all, id, url) = pair("mysql_untold_query").await;
+    let at = owner(&all, &id).await;
+    let node = &all[at];
+    set_up(node, &url, &["CREATE TABLE IF NOT EXISTS l (a INT PRIMARY KEY, c INT, b TEXT)"]).await;
+    let (mut writes, mut locks) = (node.node.connect(&url).await.unwrap(), node.node.connect(&url).await.unwrap());
+    // (More than 8 MB.)
+    for from in (0..1000).step_by(100) {
+        let values: Vec<String> = (from..from + 100).map(|n| format!("({n}, 0, REPEAT('x', 10000))")).collect();
+        writes.query_drop(format!("INSERT INTO l VALUES {}", values.join(", "))).await.unwrap();
+    }
+    let ask = |sql: &'static str| {
+        let (node, path) = (node.node.clone(), format!("/v1/mysql/databases/{id}/query"));
+        all[at].runtime.as_ref().unwrap().spawn(async move { node.call("POST", &path, serde_json::json!({ "sql": sql })).await })
+    };
+    const READ: &str = "SELECT a, c, b FROM l FOR SHARE";
+    let first = |said: &serde_json::Value| (said["results"][0]["truncated"].clone(), said["results"][0]["rows"][0][1].clone());
+    let (status, said) = ask(READ).await.unwrap();
+    assert!(status.is_success() && first(&said) == (true.into(), 0.into()), "{status} {:?}", first(&said));
+    // (What was written is in tables by then: a transaction waits for storage before its first lock if much of it isn't.)
+    sleep(MS * 3000).await;
+    node.bucket.hold(Some("dblog/"));
+    let writes = tokio::spawn(async move { writes.query_drop("UPDATE l SET c = 1 WHERE a = 0").await });
+    let changed = async {
+        loop {
+            locks.query_drop("BEGIN").await.unwrap();
+            locks.query_drop("SELECT a FROM l WHERE a = 5000 FOR UPDATE").await.unwrap();
+            let c: Option<i64> = locks.query_first("SELECT c FROM l WHERE a = 0").await.unwrap();
+            locks.query_drop("ROLLBACK").await.unwrap_or(());
+            if c == Some(1) {
+                return;
+            }
+            sleep(MS * 20).await;
+        }
+    };
+    // (Its ROLLBACK waits for storage, so this one may not end.)
+    let _ = timeout(MS * 1000, changed).await;
+    // (It reads its 8 MB, which takes about a second here, and has to be done with that.)
+    let read = ask(READ);
+    sleep(MS * 3000).await;
+    assert!(!read.is_finished(), "it has the row that isn't stored, and waits for it");
+    let log = all[1 - at].node.mysql.control.log.clone();
+    let tenant = all[1 - at].node.mysql.control.catalog.live(&id).unwrap().tenant;
+    all[1 - at].run(async move { log.fence(&tenant).await.unwrap() }).await;
+    node.bucket.hold(None);
+    let (status, said) = timeout(MS * 15_000, read).await.expect("an answer").unwrap();
+    assert!(!status.is_success(), "{status}, and the first row has {:?}", first(&said));
+    assert!(writes.await.unwrap().is_err());
 }
 
 /// What a long locking read costs while others write: how long it takes, and how long its locks are held. (Not a test: it
