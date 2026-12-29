@@ -296,11 +296,12 @@ pub(crate) struct Evaluation {
     turns: Arc<Turns>,
     /// When others last had the thread.
     given: Mutex<Instant>,
-    /// When the last call began that isn't worth an error.
-    short: Mutex<Option<Instant>>,
+    /// What has been done since the last call began that isn't worth an error.
+    short: Mutex<Option<Duration>>,
 }
 
-/// So long such a call is a short one, however often it gives its thread to others meanwhile. (16 MB take a function up to a second.)
+/// With so much done such a call isn't a short one any more. What it waited doesn't count: beside many others that's more than it works.
+/// (16 MB take a function up to a second.)
 pub(super) const SHORT_CALL: Duration = Duration::from_secs(1);
 
 impl Evaluation {
@@ -361,8 +362,13 @@ impl Host for Evaluation {
         self.killer.check()?;
         let held = self.given.lock().unwrap().elapsed();
         if held < turns::HOLD {
-            Ok(())
-        } else if self.killer.place().is_without() || self.short.lock().unwrap().is_some_and(|began| began.elapsed() < SHORT_CALL) {
+            return Ok(());
+        }
+        let is_short = self.short.lock().unwrap().as_mut().is_some_and(|done| {
+            *done += held;
+            *done < SHORT_CALL
+        });
+        if is_short || self.killer.place().is_without() {
             self.give_way_if_there_is_room()
         } else {
             self.give_way()
@@ -370,7 +376,7 @@ impl Host for Evaluation {
     }
 
     fn aside_if_there_is_room(&self) -> Result<()> {
-        *self.short.lock().unwrap() = Some(Instant::now());
+        *self.short.lock().unwrap() = Some(Duration::ZERO);
         self.give_way_if_there_is_room()
     }
 
@@ -480,7 +486,7 @@ mod tests {
         assert_eq!((all.load(Relaxed), room.hold().of_database().1), (0, 0));
     }
 
-    /// Review: one has a turn for its long calls and waits for memory in the middle of its work. Another has that memory, and waits for
+    /// One has a turn for its long calls and waits for memory in the middle of its work. Another has that memory, and waits for
     /// a turn. (The database's fifteen other turns are taken by who computes for long.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn who_waits_for_memory_keeps_no_turn_from_who_has_it() {
@@ -489,12 +495,14 @@ mod tests {
         let work = Work::new(WorkOptions::new(dir.path())).unwrap();
         let room: Arc<dyn Room> = Arc::new(Of(budget::Budget::new(Share { node: 2048 * MB, owner: 512 * MB, database: 300 * MB }), Who::new("a", "a")));
         let (all, turns, node) = (All::default(), Arc::new(Turns::default()), Turns::of_node());
+        let cores = budget::cores::Cores::new(4);
         let mut others = vec![];
         for _ in 0..15 {
             others.push(crate::exec::turns::place(&turns, &node, Duration::from_secs(1)).await.unwrap());
         }
         let statement = |mb: usize| {
             let killer = Killer::default();
+            killer.computes(cores.runs(&Who::new("a", "a")));
             let budget = Budget::with(work.clone(), Some(room.clone()), killer.clone(), Some((all.clone(), turns.clone())));
             killer.place().begin(false, &all);
             killer.place().long();
@@ -520,8 +528,7 @@ mod tests {
         drop(b);
         of_b.place().over();
         let (got, took) = waits.await.unwrap();
-        println!("TURN the one who has the memory had a turn ({turn}) after {had:.1?}; the one who waited for memory: {got:?} after {took:.1?}");
-        assert!(got.is_ok() && took < Duration::from_secs(3), "{got:?} after {took:?}");
+        assert!(got.is_ok() && took < Duration::from_secs(3), "the one who has the memory had a turn ({turn}) after {had:?}, and the one who waited for it: {got:?} after {took:?}");
     }
 
     #[test]

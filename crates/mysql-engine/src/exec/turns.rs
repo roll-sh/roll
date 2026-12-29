@@ -6,7 +6,8 @@
 //! node's cores (`budget::cores`): there others wait too, whatever they do. It keeps a thread of
 //! the runtime's pool while it waits, so that there is a bound on those. A statement that finds it reached
 //! begins again when it can ([`super::place`]), and waits for a place of its own without a thread. One that
-//! had a long call once asks for such a place before each batch ([`place`]).
+//! had a long call once asks for such a place before its functions are computed ([`place`]), and gives it back whenever it waits
+//! for anything, or lets others have the thread: sixteen that sleep would keep everybody else's calls waiting.
 
 use crate::api::Killer;
 use mysql_types::{Error, Result};
@@ -239,7 +240,16 @@ mod tests {
         killer.computes(cores.runs(&who));
         let call = Evaluation::new(Budget::new(work, None), killer.clone(), turns.clone());
         killer.place().begin(true, &Default::default());
+        // It waits for its turn for longer than a short call takes.
+        let before = Killer::default();
+        before.computes(cores.runs(&budget::Who::new("b", "b")));
+        next(&Turns::default(), &Turns::default(), &before).unwrap();
+        let goes = std::thread::spawn(move || {
+            std::thread::sleep(super::super::work::SHORT_CALL + HOLD);
+            drop(before);
+        });
         call.aside_if_there_is_room().unwrap();
+        goes.join().unwrap();
         // Others come, and one of them has the core.
         turns.waiting.store(WAITING * MORE, Relaxed);
         turns.short.store(SHORT, Relaxed);
@@ -255,10 +265,36 @@ mod tests {
         std::thread::sleep(HOLD + Duration::from_millis(5));
         call.tick().unwrap();
         waits.join().unwrap().unwrap();
-        // A second later it isn't a short one any more.
+        // After a second of work it isn't a short one any more.
         std::thread::sleep(super::super::work::SHORT_CALL + HOLD);
         killer.place().is_short(false);
         assert_eq!(call.tick().unwrap_err().code, 1041);
+    }
+
+    /// A turn goes back whenever its statement waits. Who has waited for one in vain goes on without until it next waits, or it would wait
+    /// before each row.
+    #[tokio::test]
+    async fn a_turn_goes_back_with_the_place_and_is_waited_for_once() {
+        let (database, node, killer) = (Turns::default(), Turns::of_node(), Killer::default());
+        killer.computes(budget::cores::Cores::new(1).runs(&budget::Who::new("a", "a")));
+        // (Its transaction has locks: it waits for 2 s.)
+        killer.place().begin(true, &Default::default());
+        killer.place().long();
+        let take = async || killer.place().take_turn(&database, &node, &killer).await.unwrap();
+        assert!(take().await && killer.place().is_placed());
+        assert_eq!((database.places.available_permits(), node.places.available_permits()), (PLACES - 1, PLACES_NODE - 1));
+        killer.runs().unwrap().waits(|| assert_eq!(database.places.available_permits(), PLACES));
+        assert!(!killer.place().is_placed());
+        let others = database.places.clone().acquire_many_owned(PLACES as u32).await.unwrap();
+        for waits in [true, false, false] {
+            let began = Instant::now();
+            assert!(!take().await);
+            assert_eq!(began.elapsed() > Duration::from_secs(1), waits);
+        }
+        drop(others);
+        assert!(!take().await);
+        killer.runs().unwrap().waits(|| ());
+        assert!(take().await);
     }
 
     /// With no room for one more, a call of some milliseconds goes on without a turn, and so do its checks. A long one ends its statement.

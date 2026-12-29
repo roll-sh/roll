@@ -1505,7 +1505,6 @@ async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: O
                 shown(v, &o.ty, results, cx.env);
             }
         }
-        cx.killer.place().rest();
         let sends = if alone { sink.rows_of(&rows, Sure(cx.tx)) } else { sink.rows(&rows) };
         cx.killer.guard(std::pin::pin!(sends)).await??;
     }

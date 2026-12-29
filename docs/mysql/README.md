@@ -570,9 +570,9 @@ functions as many as before. One customer alone gets nearly twice as many of tho
 before. 99% of the calls take less than 0.5 s with eight at once and 2 s with thirty-two, where it was 2.4 to 7.7 s (two processors,
 29 December 2026, medians of eight runs).
 
-**Where a machine has far too much to do, answers take longer than without all this**: about a quarter, for clients in long calls of
-functions with three such nodes on one machine of four processors (a debug build, x86-64 and arm64, 29 December 2026; half under
-19 s where it was 15.6 on x86-64, and 13.9 where it was 11.6 on arm64). Nobody stands still there: while somebody waited, the
+**Where a machine has far too much to do, answers take longer than without all this**: by a fifth on arm64 and a quarter on x86-64, for
+clients in long calls of functions with three such nodes on one machine of four processors (a debug build, 29 December 2026; half
+under 13.9 s where it was 11.6 on arm64, and 19 where it was 15.6 on x86-64). Nobody stands still there: while somebody waited, the
 next was let in after 3 s at most, when all places were in long calls.
 
 Beside customers whose statements are long calls of functions, with pieces of 60 to 300 ms (`QUOTE` 18 times in one another), a
@@ -585,6 +585,14 @@ pieces that somebody waited for lately, each counted as 150 ms at most. Who uses
 is paid beside pieces near a second, which large sorts have and functions on many megabytes of text: there a customer with short pieces on one connection has about
 0.8 of their share, and beside customers of a smaller plan less, as a piece counts for more there: 0.5 beside pro, 0.3 beside
 free. Up to 150 ms nobody loses anything, with any plan (measured with places held by sleeping, two of them).
+
+**What a node full of long calls gets done depends on the processor.** 24 connections of three customers in long calls of
+functions for 18 s, an ordinary client of a fourth beside them, two processors for the node: on arm64, which the fleet has, 14
+to 22% more calls than without places, and each is through sooner (99% within 1.7 to 1.9 s instead of 5 s). On x86-64 it was
+between 8% more and 2% fewer on an EPYC 9V74 and 9V45 and a Xeon 6975P, but 13% fewer on a Xeon 8370C and 24 to 27% fewer on an
+EPYC 7763, where the ordinary client got more done than before; without that client 15% fewer on a Xeon 8573C. Why isn't known:
+the processors are busy all the time, and on the EPYC 7763 one client alone is as quick in these calls as before. To be looked
+into before a node runs on x86-64 (29 December 2026).
 
 **Before larger nodes** this is to be measured again. With four places the same join had 0.32 of a processor beside six such
 customers, where 0.57 is fair, and 0.08 beside thirty, where 0.13 is; but there the clients had the same four processors as
@@ -795,8 +803,9 @@ begins again if it can, as one that finds no memory does, and waits for one of 1
 1041 if it can't, or after 30 s. A function on 1 to 16 MB of text takes milliseconds, and isn't worth an error: its statement
 begins again once, and then up to 64 of those wait on a thread, counted by themselves so that they take none from other
 databases' long calls. One more goes on without a turn. Whoever had a long call once
-takes such a place before each batch of rows, and gives it back while its client reads or it waits for a row's lock. A time
-limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
+takes such a place before functions are computed, and gives it back whenever it doesn't compute: while it waits for a lock,
+`SLEEP`, storage, memory or its client, and between two pieces of its work. (Sixteen statements that slept with a place each
+kept the other long calls of their database waiting for 30 s, and those of four databases everybody's.) A time limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
 thread's other work on before it is parsed and bound, which have nowhere to wait.
 
 | | Grows with | |

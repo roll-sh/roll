@@ -106,10 +106,6 @@ impl<'a> Cx<'a> {
         self.killer.check()?;
         if self.since.elapsed() >= SLICE {
             tokio::task::yield_now().await;
-            let place = self.killer.place();
-            if place.is_long() {
-                place.take_turn(&self.turns, self.budget.work.turns(), self.killer).await?;
-            }
             self.since = Instant::now();
             self.env.work.rested();
         }
@@ -246,6 +242,11 @@ impl Block {
         }
         let mut done = Vec::new();
         loop {
+            // (Whatever it waited for since the row before, it has no turn since then.)
+            let place = cx.killer.place();
+            if place.is_long() {
+                place.take_turn(&cx.turns, cx.budget.work.turns(), cx.killer).await?;
+            }
             // What is evaluated again warns again.
             let warned = (cx.env.warnings.kept.len(), cx.env.warnings.count);
             let mut scope = Scope { env: &mut *cx.env, user_vars: &mut *cx.user_vars, outer: &cx.outer, answers: &self.answers, subqueries: &self.subqueries, searches: &cx.searches, done: &mut done, met: 0, shows: false };

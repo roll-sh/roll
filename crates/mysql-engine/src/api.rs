@@ -298,6 +298,9 @@ impl Killer {
 
     /// Whoever polls the session's statements does it in a [`budget::cores::Timed`] of these.
     pub fn computes(&self, runs: Arc<budget::cores::Runs>) {
+        // Its turn for long calls goes back whenever it waits for anything.
+        let me = Arc::downgrade(&self.0);
+        runs.with_its_place(move || if let Some(me) = me.upgrade() { me.place.rest() });
         let _ = self.0.runs.set(runs);
     }
 
