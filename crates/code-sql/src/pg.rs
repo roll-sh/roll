@@ -11,6 +11,7 @@ use parking_lot::{Condvar, Mutex};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_postgres::config::SslMode;
@@ -244,6 +245,46 @@ pub fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     }
 }
 
+/// How long a process may take to start before a caller that waits for a connection gives up. All products' starts go through what
+/// connections it may have then, which are few beside a process that still serves, and one that gives up ends the whole start. For the
+/// start as a whole, and less than the supervisor gives it (`ROLL_SWAP_READY_TIMEOUT`, 180 s), which only says that it took too long.
+const STARTS_WITHIN: Duration = Duration::from_secs(150);
+
+static STARTING: AtomicBool = AtomicBool::new(false);
+static STARTED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether the process is starting: until it's ready, its callers wait longer for a connection ([`PgOptions::acquire_timeout`] is for
+/// those that somebody waits for).
+pub fn starting(yes: bool) {
+    *STARTED.lock() = yes.then(Instant::now);
+    STARTING.store(yes, Ordering::Release);
+}
+
+/// How long a caller that comes now waits for a connection: `most`, and while the process starts for what the start has left, if that's more.
+fn waits_for(most: Duration) -> Duration {
+    if !STARTING.load(Ordering::Acquire) {
+        return most;
+    }
+    STARTED.lock().map_or(most, |at| within_start(at.elapsed(), most))
+}
+
+fn within_start(gone: Duration, most: Duration) -> Duration {
+    STARTS_WITHIN.saturating_sub(gone).max(most)
+}
+
+/// Nobody got a connection within `waited`: said here if it's the start that ends with it, as whose it was.
+fn waited_out(schema: &str, waited: Duration) -> Error {
+    if STARTING.load(Ordering::Acquire) {
+        tracing::warn!(schema, waited_s = waited.as_secs(), "no database connection was free while the process starts");
+    }
+    Error::PoolTimeout(waited)
+}
+
+/// How long a schema step waits for a lock before it lets go of those it has (writers wait behind it meanwhile; it pauses for twice as
+/// long), and how long it goes on trying.
+const LOCK_WAIT: Duration = Duration::from_millis(500);
+const SCHEMA_WAIT: Duration = Duration::from_secs(60);
+
 impl Pool {
     pub(crate) fn connect(url: &str, schema: &str, opts: PgOptions, membership: bool, read_only: bool) -> Result<Pool> {
         let (mut config, tls) = pg_config(url, opts.ca.as_deref())?;
@@ -311,7 +352,8 @@ impl Pool {
 
     fn get(&self) -> Result<Lease<'_>> {
         let inner = &*self.inner;
-        let deadline = Instant::now() + inner.opts.acquire_timeout;
+        let most = waits_for(inner.opts.acquire_timeout);
+        let deadline = Instant::now() + most;
         inner.here()?;
         let mut st = inner.state.lock();
         loop {
@@ -341,7 +383,7 @@ impl Pool {
                 return Err(e);
             }
             if inner.freed.wait_until(&mut st, deadline).timed_out() {
-                return Err(Error::PoolTimeout(inner.opts.acquire_timeout));
+                return Err(waited_out(&inner.schema, most));
             }
         }
     }
@@ -591,13 +633,48 @@ impl Pool {
         })
     }
 
+    /// Run `statements`, but for those that make a table or an index `IF NOT EXISTS` and find it there: Postgres would wait for every
+    /// open write on an index's table first, and let nobody else write to it meanwhile. As a rule a start finds everything there.
+    ///
+    /// The others run in order, in one transaction, one node at a time. They wait only shortly for a lock, and then let go of all they
+    /// have and try again: whoever writes to those tables goes on in between, and so does who else needs the connection. (So a step
+    /// never drops or renames what it makes `IF NOT EXISTS` further on: that would be there still when it's looked up. A migration does.)
     pub(crate) fn ensure_schema(&self, statements: &[String]) -> Result<()> {
-        self.locked(|c| {
-            for s in statements {
-                c.batch(s)?;
+        let made = |s: &String| translate::made_if_missing(s);
+        let there: std::collections::HashSet<(bool, String)> = match statements.iter().any(|s| made(s).is_some()) {
+            true => self
+                .read::<_, Error>(|c| {
+                    c.query(
+                        "SELECT c.relkind IN ('i', 'I'), CAST(c.relname AS TEXT) FROM pg_catalog.pg_class c
+                         LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid
+                         WHERE c.relnamespace = CAST(current_schema() AS regnamespace) AND c.relkind IN ('r', 'p', 'i', 'I') AND i.indisvalid IS NOT FALSE",
+                        &[],
+                    )
+                })?
+                .iter()
+                .map(|r| (r.get(0), r.get(1)))
+                .collect(),
+            false => Default::default(),
+        };
+        let missing: Vec<&String> = statements.iter().filter(|s| made(s).is_none_or(|m| !there.contains(&m))).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let (key, until) = (schema_lock_key(&self.inner.schema), Instant::now() + SCHEMA_WAIT);
+        loop {
+            let done = self.write(Isolation::ReadCommitted, |c| {
+                c.batch(&format!("SET LOCAL lock_timeout = {}", LOCK_WAIT.as_millis()))?;
+                c.execute("SELECT pg_advisory_xact_lock(?)", &[ValueRef::Int(key)])?;
+                missing.iter().try_for_each(|s| c.batch(s))
+            });
+            match done {
+                Err(Error::Postgres(e)) if e.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) && Instant::now() < until => {
+                    tracing::info!(schema = %self.inner.schema, "its tables are in use: what's missing in the schema is made in a moment");
+                    blocking(|| std::thread::sleep(LOCK_WAIT * 2));
+                }
+                done => return done,
             }
-            Ok(())
-        })
+        }
     }
 
     pub(crate) fn worker(&self, queue: &str) -> tokio::sync::watch::Receiver<u64> {
@@ -811,7 +888,10 @@ impl PoolInner {
 
     fn open_conn(&self, pooled: bool, generation: u64) -> Result<PgConn> {
         let slot = match &self.cap {
-            Some(cap) => Some(cap.slot(self.opts.acquire_timeout, (!self.membership).then_some(&self.server))?),
+            Some(cap) => Some(cap.slot(waits_for(self.opts.acquire_timeout), (!self.membership).then_some(&self.server)).map_err(|e| match e {
+                Error::PoolTimeout(waited) => waited_out(&self.schema, waited),
+                e => e,
+            })?),
             None => None,
         };
         let (config, tls) = (self.config.clone(), self.tls.clone());
@@ -1453,6 +1533,12 @@ fn numeric_from_i64(i: i64, out: &mut BytesMut) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_has_so_long_as_a_whole() {
+        let after = |s| within_start(Duration::from_secs(s), Duration::from_secs(30)).as_secs();
+        assert_eq!([after(0), after(100), after(119), after(149), after(400)], [150, 50, 31, 30, 30]);
+    }
 
     #[test]
     fn numerics_round_trip() {
