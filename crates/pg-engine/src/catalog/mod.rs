@@ -3465,7 +3465,7 @@ impl Catalog {
         if visible == Some(o.schema) {
             o.name.clone()
         } else {
-            format!("{}.{}", self.schema_name(o.schema), o.name)
+            format!("{}.{}", quote_ident(self.schema_name(o.schema)), o.name)
         }
     }
 
