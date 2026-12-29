@@ -3,22 +3,110 @@
 //!
 //! `Some` is exact, "default" too. What isn't found is None, never taken for the default: a
 //! join under another collation than its column's would leave out a Sort it needs.
+use crate::exec::ExecCtx;
 use crate::sql::expr::Expr;
 use crate::sql::plan::{Plan, SrfCall};
+use crate::types::DataType;
 
 /// A collation's name, and whether a COLLATE written in a set operation's arm gives it
 /// (select_common_collation prefers that one). None: not known.
 type Found = Option<(String, bool)>;
 
-/// The WITH lists around a plan, innermost first.
-struct Ctes<'a> {
-    ctes: &'a [(usize, std::sync::Arc<Plan>)],
-    around: Option<&'a Ctes<'a>>,
+/// What is around a plan.
+#[derive(Clone, Copy)]
+enum Around<'a, 'c> {
+    /// The statement being planned, whose CTEs `cte_collation` knows.
+    Planned,
+    /// The statement being run, whose CTEs are in its context.
+    Run(&'a ExecCtx<'c>),
+    /// A WITH.
+    With(&'a [(usize, std::sync::Arc<Plan>)], &'a Around<'a, 'c>),
 }
 
-/// The collation of `p`'s output column `c`.
+/// The collation of `p`'s output column `c`, as it is planned.
 pub(crate) fn plan_col_collation(p: &Plan, c: usize) -> Option<String> {
-    column(p, c, None).map(|f| f.0)
+    column(p, c, Around::Planned).map(|f| f.0)
+}
+
+/// `plan_col_collation` as `p` is run.
+pub(crate) fn run_col_collation(p: &Plan, c: usize, ctx: &ExecCtx) -> Option<String> {
+    column(p, c, Around::Run(ctx)).map(|f| f.0)
+}
+
+/// The collation `e` over `p`'s rows derives, as they are run.
+pub(crate) fn run_expr_collation(p: &Plan, e: &Expr, ctx: &ExecCtx) -> Option<String> {
+    expr(e, &|c| column(p, c, Around::Run(ctx)), Around::Run(ctx)).map(|f| f.0)
+}
+
+/// The types of `p`'s output columns as it is run: `col_types`, and through what that doesn't look (a CTE's scan, a window, a
+/// set-returning select list, a function); else Unknown.
+pub(crate) fn run_types(p: &Plan, ctx: &ExecCtx) -> Vec<DataType> {
+    let mut types = super::analyzejoins::row_types(p);
+    for (c, t) in types.iter_mut().enumerate().filter(|(_, t)| **t == DataType::Unknown) {
+        *t = ty_of(p, c, Around::Run(ctx)).unwrap_or(DataType::Unknown);
+    }
+    types
+}
+
+/// What `f` finds in CTE `id`'s query (None: the statement is being planned, its CTEs aren't here).
+fn in_cte<T>(id: usize, around: Around, f: impl FnOnce(&Plan, Around) -> Option<T>) -> Option<Option<T>> {
+    let mut at = around;
+    loop {
+        match at {
+            Around::With(ctes, out) => match ctes.iter().find(|x| x.0 == id) {
+                Some((_, p)) => return Some(f(p, *out)),
+                None => at = *out,
+            },
+            Around::Planned => return None,
+            Around::Run(ctx) => {
+                let p = ctx.cte_plans.borrow().get(&id).cloned();
+                return Some(p.and_then(|p| f(p.plan(), at)));
+            }
+        }
+    }
+}
+
+fn ty_of(p: &Plan, c: usize, around: Around) -> Option<DataType> {
+    let below = |p: &Plan, c: usize| crate::stack::grow(|| ty_of(p, c, around));
+    let of = |input: &Plan, e: &Expr| match (e.ty(), e) {
+        (DataType::Unknown, Expr::Col(j, _)) => below(input, *j),
+        (t, _) => Some(t),
+    };
+    match p {
+        Plan::Project { input, exprs } | Plan::ProjectSet { input, exprs, .. } => of(input, exprs.get(c)?),
+        Plan::Filter { input, .. }
+        | Plan::Sort { input, .. }
+        | Plan::Limit { input, .. }
+        | Plan::LockRows { input, .. }
+        | Plan::Barrier { input, .. }
+        | Plan::Context { input, .. }
+        | Plan::Distinct { input, .. } => below(input, c),
+        Plan::SetOp { left, right, .. } => below(left, c).or_else(|| below(right, c)),
+        Plan::Append { inputs, .. } => inputs.iter().find_map(|i| below(i, c)),
+        Plan::Recursive { base, .. } => below(base, c),
+        Plan::With { ctes, body, .. } => ty_of(body, c, Around::With(ctes, &around)),
+        Plan::CteScan { id, .. } => in_cte(*id, around, |p, around| ty_of(p, c, around)).flatten(),
+        Plan::Join { left, right, nleft, .. } => match c.checked_sub(*nleft) {
+            None => below(left, c),
+            Some(c) => below(right, c),
+        },
+        Plan::Agg { input, groups, aggs, .. } => match c.checked_sub(groups.len()) {
+            None => of(input, &groups[c]),
+            Some(a) => Some(aggs.get(a)?.ty.clone()),
+        },
+        Plan::Window { input, calls } => match c.checked_sub(crate::sql::binder::plan_width(input)) {
+            None => below(input, c),
+            Some(w) => Some(calls.get(w)?.ty.clone()),
+        },
+        Plan::Scan(s) => Some(s.table.columns.get(c)?.ty.clone()),
+        Plan::Values { rows, .. } => rows.iter().find_map(|r| r.get(c).map(Expr::ty).filter(|t| *t != DataType::Unknown)),
+        Plan::FunctionScan { calls, .. } => match calls.as_slice() {
+            [SrfCall { ncols: 1, ty, .. }] if c == 0 => Some(ty.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+    .filter(|t| *t != DataType::Unknown)
 }
 
 /// select_common_collation, and what assign_collations_walker makes of a node's inputs: a written one, else the first that
@@ -39,7 +127,7 @@ fn common(all: impl Iterator<Item = Found>, ty: &str) -> Found {
     sure.then(|| found.unwrap_or_else(|| (ty.to_string(), false)))
 }
 
-fn column(p: &Plan, c: usize, around: Option<&Ctes>) -> Found {
+fn column(p: &Plan, c: usize, around: Around) -> Found {
     let below = |p: &Plan, c: usize| crate::stack::grow(|| column(p, c, around));
     let of = |input: &Plan, e: &Expr| expr(e, &|c| below(input, c), around);
     match p {
@@ -59,17 +147,11 @@ fn column(p: &Plan, c: usize, around: Option<&Ctes>) -> Found {
         // (Its children's columns have their parent's: MergeAttributes.)
         Plan::Append { inputs, .. } => below(inputs.first()?, c),
         Plan::Recursive { base, .. } => below(base, c),
-        Plan::With { ctes, body, .. } => column(body, c, Some(&Ctes { ctes, around })),
-        Plan::CteScan { id, name, .. } => {
-            let mut list = around;
-            while let Some(l) = list {
-                if let Some((_, p)) = l.ctes.iter().find(|x| x.0 == *id) {
-                    return column(p, c, l.around).map(|f| (f.0, false));
-                }
-                list = l.around;
-            }
-            crate::sql::explain::cte_collation(name, c).map(|n| (n, false))
-        }
+        Plan::With { ctes, body, .. } => column(body, c, Around::With(ctes, &around)),
+        Plan::CteScan { id, name, .. } => match in_cte(*id, around, |p, around| column(p, c, around)) {
+            Some(f) => f.map(|f| (f.0, false)),
+            None => crate::sql::explain::cte_collation(name, c).map(|n| (n, false)),
+        },
         Plan::WorkScan { id, .. } => crate::sql::explain::cte_collation(&format!("\u{1}{id}"), c).map(|n| (n, false)),
         Plan::Join { left, right, nleft, .. } => match c.checked_sub(*nleft) {
             None => below(left, c),
@@ -100,20 +182,24 @@ fn column(p: &Plan, c: usize, around: Option<&Ctes>) -> Found {
             [SrfCall { ncols: 1, args, ty, .. }] if c == 0 => result(ty, args.iter().collect(), &|_| None, around),
             _ => None,
         },
-        // (A function's body: its columns have the call's collation, not the body's. The others: not looked into.)
+        // (A catalog's: a name, or text under "C".)
+        Plan::SysScan { .. } if matches!(around, Around::Run(_)) => Some(("C".into(), false)),
+        // (A function's body gives its rows in its own columns' order.)
+        Plan::Context { input, .. } if matches!(around, Around::Run(_)) => below(input, c),
+        // (As it is planned, a function's body: its columns have the call's collation, not the body's. The others: not looked into.)
         _ => None,
     }
     .filter(|f| !f.0.is_empty())
 }
 
 /// The collation of a value of type `ty` made of `made_of`.
-fn result(ty: &crate::types::DataType, made_of: Vec<&Expr>, col: &dyn Fn(usize) -> Found, around: Option<&Ctes>) -> Found {
+fn result(ty: &DataType, made_of: Vec<&Expr>, col: &dyn Fn(usize) -> Found, around: Around) -> Found {
     let own = ty.default_collation()?;
     common(made_of.into_iter().filter(|x| x.ty().collatable()).map(|x| expr(x, col, around)), own)
 }
 
 /// The collation `e` derives (assign_collations_walker), over columns of the collations `col` says.
-fn expr(e: &Expr, col: &dyn Fn(usize) -> Found, around: Option<&Ctes>) -> Found {
+fn expr(e: &Expr, col: &dyn Fn(usize) -> Found, around: Around) -> Found {
     let ty = e.ty();
     ty.default_collation()?;
     crate::stack::grow(|| match e {
