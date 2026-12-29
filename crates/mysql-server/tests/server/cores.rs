@@ -253,7 +253,7 @@ async fn who_computes_for_long_keeps_no_turn_either() {
     let cfg = Config { cores: budget::cores::Cores::new(4), memory, sleep_after: Duration::from_secs(600), ..quick() };
     let addr = databases_of(cfg, 5, |db| if db == "my-5" { "b" } else { "a" }.to_string()).await;
     let connect = async |n: usize| Client::connect(addr, &format!("app.my-{n}")).await;
-    let long = format!("LENGTH({}CONCAT(a.n + b.n, '\\''){}) > 0", "QUOTE(".repeat(18), ")".repeat(18));
+    let long = format!("LENGTH({}CONCAT(a.n + b.n, '\\''){}) > 0", "QUOTE(".repeat(19), ")".repeat(19));
     let mut all = vec![];
     for n in 1..=5 {
         let mut c = connect(n).await;
@@ -266,13 +266,14 @@ async fn who_computes_for_long_keeps_no_turn_either() {
     }
     let (c, looks) = (connect(5).await, connect(5).await);
     // (Between two arms each asks for a turn, and has it from then on if it keeps it.)
-    let computes = format!("SELECT COUNT(*) FROM ({}) x", vec![format!("SELECT {long} FROM d.s a JOIN d.s b WHERE a.n = 1 AND b.n < 2"); 200].join(" UNION ALL "));
+    let calls = |n: usize| format!("SELECT COUNT(*) FROM ({}) x", vec![format!("SELECT {long} FROM d.s a JOIN d.s b WHERE a.n = 1 AND b.n < 2"); n].join(" UNION ALL "));
+    let computes = calls(200);
     for c in &mut all {
         c.command(&[b"\x03", computes.as_bytes()].concat()).await;
     }
     // (They share the cores, so all are through with their first call at about the same time.)
     tokio::time::sleep(Duration::from_secs(25)).await;
-    let (answer, without) = without_a_turn(c, looks, format!("SELECT COUNT(*) FROM d.s a STRAIGHT_JOIN d.s b ON b.n < 2 AND {long} WHERE a.n < 6")).await;
+    let (answer, without) = without_a_turn(c, looks, calls(5)).await;
     println!("beside 64 who compute: {answer:?}, without a turn for {without:.1?} at most");
     for c in &all {
         let answered = tokio::time::timeout(Duration::from_millis(1), c.io.peek(&mut [0; 1])).await;
