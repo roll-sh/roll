@@ -260,7 +260,7 @@ impl Binder<'_> {
             out = self.select_in(s, order, limit, locking, true);
             b = self.blocks.pop().unwrap();
         }
-        out.map(|(root, columns, plain)| (Query { plain, indexed: b.indexed, apart: b.apart, by_key: b.by_key, gathers: b.gathers, ..Query::new(root, b.width, columns, b.subqueries.into()) }, b.reads))
+        out.map(|(root, columns, plain)| (Query { plain, indexed: b.indexed, apart: b.apart, by_key: b.by_key, gathers: b.gathers, otherwise: b.otherwise, ..Query::new(root, b.width, columns, b.subqueries.into()) }, b.reads))
     }
 
     fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking], grouped: bool) -> Bound<(Node, Vec<Output>, Option<Arc<Plain>>)> {
@@ -417,6 +417,7 @@ impl Binder<'_> {
         // Everything that reads a row of the join: what stands over groups reads theirs.
         let grown = self.settings.grown;
         let merged = planner::merge(&mut from, &b.lent, &|nodes| grown.copies(nodes))?;
+        b.otherwise = exists == Stands::Within && exprs[..width].iter().any(|e| e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..))));
         b.gathers = aggregates.iter().any(|a| a.func.is_some()) || s.having.is_some() || !windows.is_empty();
         let mut over: Vec<&mut Expr> = keys.iter_mut().chain(aggregates.iter_mut().flat_map(|a| a.exprs_mut())).collect();
         if !groups {
@@ -426,8 +427,17 @@ impl Binder<'_> {
         over.iter_mut().for_each(|e| planner::put(e, &merged));
         put_parts(&mut from, &parts, types);
         b.by_key = digits::is_by_key(&from);
+        b.otherwise |= digits::reads_otherwise(&from);
         if !b.gathers && (exists == Stands::Not || exists == Stands::Itself && !b.by_key) {
-            digits::of_exists(&mut from.filter, exists == Stands::Itself && reads_only);
+            let found = match (b.otherwise, reads_only) {
+                (true, true) => Some(digits::Found::Joined),
+                (true, false) => None,
+                (false, true) if exists == Stands::Itself => Some(digits::Found::Both),
+                (false, _) => Some(digits::Found::Kept),
+            };
+            if let Some(found) = found {
+                digits::of_exists(&mut from.filter, found);
+            }
         }
         planner::unnest(&mut from, &b.subqueries);
         from.used = over.iter().map(|e| &**e).chain(from.conditions()).flat_map(|e| e.slots()).chain(b.lent.iter().copied()).filter(|s| *s < from.width).collect();
@@ -754,7 +764,13 @@ impl Binder<'_> {
                     }
                     Some(JoinOn::On(e)) => {
                         let hidden = self.hide(0..start);
-                        let bound = self.during("on clause", Phase::Input, |b| b.truth(e));
+                        let bound = self.during("on clause", Phase::Input, |b| {
+                            // (An inner join's is as good as in WHERE.)
+                            if j.kind == JoinKind::Inner {
+                                b.stands = Stands::Itself;
+                            }
+                            b.truth(e)
+                        });
                         self.show(hidden);
                         conjuncts(bound?, &mut on);
                         vec![]

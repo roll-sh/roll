@@ -601,12 +601,14 @@ digits its column shows, and everything else has all of them; so has it here (`d
 - ORDER BY and window functions sort by the shown digits, also in `DELETE … ORDER BY a / b LIMIT 1`: of 1/3 and 333333/1000000, which both
   show 0.333333, the next key of the order decides which goes. (A DOUBLE sorts by all its digits.)
 - What a subquery finds is such a table too: `x IN (SELECT a / b …)`, `= ANY`, NOT IN, `<> ALL` and EXISTS compare the digits it shows,
-  and those with all the digits of `x` (`tests/compat/sql/query/found_by_subqueries.sql`). Four things differ from that:
+  and those with all the digits of `x` (`tests/compat/sql/query/found_by_subqueries.sql`). Five things differ from that:
   - A SELECT with IN or EXISTS as a condition of WHERE by itself compares the shown digits of both: `WHERE a / b IN (SELECT c / d …)` finds
     1/3 among 1/3, and 333333/1000000 too. (Not where the subquery has them from a derived table with a LIMIT, DISTINCT or UNION.)
   - UPDATE and DELETE with an ORDER BY or a LIMIT compare all digits of both, but those of a derived table in the subquery as they show.
   - So does every statement where the subquery is a UNION (one inside a derived table counts as it shows), and where it reads the row
     around it and stands in NOT IN, beside OR or in the select list.
+  - Where the subquery reads the row around it by something else than `its = around` or a condition on that row alone (`r.g <> t.id`, BETWEEN, OR), an UPDATE or DELETE
+    compares all digits of both, and a SELECT as many as the wider of the two shows. (IN, EXISTS and NOT EXISTS by themselves in WHERE.)
   - Where the subquery's WHERE gives a whole unique key of a table in it, by constants or the row around it, it is joined: `WHERE a / b IN
     (SELECT c / d FROM r WHERE r.id = t.r)` compares all digits of both, in every statement. (Not with NOT IN and NOT EXISTS.)
 
@@ -617,6 +619,7 @@ in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always
   0.3333 and 0.333333333 in `c` deletes the second there, and the first here and in larger tables.
 - In a SELECT it compares all digits of the left side once the subquery has as many rows as the table, and then finds fewer.
 - A row that shows the same digits as the row just before it gets that row's answer there (NOT IN, OR, the select list, groups in the subquery).
+- A window function in the subquery of an UPDATE or DELETE with an ORDER BY or a LIMIT is refused there (1235). Here it is done.
 - `optimizer_switch` and hints such as `NO_MERGE` in a DELETE with a join change it there, and nothing here.
 
 **An ENUM or a SET beside the numbers of a subquery**, `e IN (SELECT i …)`, is the number of its member, as in `e + 0`. Where the list above has

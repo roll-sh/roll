@@ -462,7 +462,7 @@ pub fn unnest(f: &mut From, subqueries: &[crate::plan::Subquery]) {
             _ => crate::exec::hashes(by, &a.ty, &to.ty),
         };
         // (A table of the different values has them as they show.)
-        let calculated = !s.shown && to.ty.kind == Kind::Decimal && !matches!(&s.query.root.op, Op::Project { input, exprs } if matches!(exprs[0].kind, ExprKind::Slot(_)) && !digits::is_gathered(input));
+        let calculated = !s.shown && to.ty.kind == Kind::Decimal && !matches!(&s.query.root.op, Op::Project { input, exprs } if matches!(exprs[0].kind, ExprKind::Slot(_)) && digits::are_stored(input));
         if !s.once || !s.free || !movable(a) || a.slots().is_empty() || !same || calculated {
             rest.push(c);
             continue;
