@@ -51011,9 +51011,8 @@ In a database whose collation is ICU's, `SELECT x.c FROM r x FULL JOIN s y ON x.
 join search looked a column's collation up through a few kinds of plan only (`plan_col_collation`: no join, CTE, aggregate, window, UNION, function, VALUES), took one it didn't find for the default, merged under that, and left the
 ORDER BY's sort out. Now (1) an ORDER BY that comes to the search sorts by the values, so a class compared under a collation of another order never stands for it (`value_ec`), whatever is known of the column; (2) a collation that isn't
 known isn't the class's (`ec_under`); (3) the lookup goes through every kind of plan (paths/colls.rs), its `Some` exact, so that the merge sorts under the column's own collation as 18.6's does. A function's body says nothing of its
-columns' collation: the call does. Test locale a371_order_over_joins. **Open, only shown**: a merge join's `Sort Key: x.c` is `x.c COLLATE "C"` in 18.6's EXPLAIN.
 columns' collation: the call does. Test locale a371_order_over_joins.
-(4) The `=` made again from a join's keys (`remember_equalities`) had the database's collation, bound without its columns: every merge join sorted under that, whatever its columns' was, and needed a Sort over it.
+(4) The `=` made again from a join's keys (`remember_equalities`) had the database's collation, bound without its columns: every merge join sorted under that, whatever its columns' was, and needed a Sort over it. **Open, only shown**: `Merge Cond: (((x.d)::text) = (y.d)::text)` over a written COLLATE has a pair of parentheses more than 18.6's.
 
 ### The query of a command in a function (a371-76)
 
@@ -51044,28 +51043,3 @@ conversion through text two, a cast to a length of a string's own type one. Gold
 
 `ALTER TABLE c ALTER a TYPE text COLLATE "C"`, a in a foreign key to a column under a collation that isn't deterministic, was accepted: a child row could be left without a parent, and a dump's `ADD CONSTRAINT` failed. 42P21 now, from the rule that
 ADD FOREIGN KEY has (`fk_columns_fit`), for either side of the key and before a row is converted; an ALTER TABLE with several ALTER COLUMN TYPE looked at neither types nor collations (`fks_still_fit` in `combined_rewrite`). Golden a371_fk_collation.
-
-### The query of a command in a function (a371-76)
-
-`CREATE TABLE t AS SELECT x` with x a PL/pgSQL variable failed ("column x does not exist"), and where a column had the name too it was taken silently, where 18.6 says it is ambiguous or, under `#variable_conflict use_variable`, takes the
-variable. EXPLAIN in a FOR loop and a SQL function's CREATE TABLE AS over its parameters were the same: the command was bound as if nobody ran it. PostgreSQL analyzes such a query with the function's parser hooks; `ExecCtx::caller_vars` has
-what they know, the values as the constants of a custom plan, and `Binder::of_caller` is a binder with them (`Ddl::query_binder`, explain_spi). A materialized view refuses them. Golden a371_command_in_a_function. **Open**: PREPARE in PL/pgSQL.
-The planner's own fault (a371-73) is looked at in a simple expression's sub-selects too (`bind_simple`).
-
-### The order of a grouping whose key's collation isn't found is nobody's (a371-81)
-
-**Rows were lost and doubled**, in a database whose collation is ICU's (before a371-40 too): `SELECT k FROM (SELECT DISTINCT k, n FROM (SELECT e k, n FROM p OFFSET 0) a) l INTERSECT SELECT e FROM q`, e under a collation and p
-partitioned, gave A and B of a, A, b, B. The DISTINCT sorted by bytes, as it didn't find its column's collation through a partitioned table (nor through a set-returning select list), and the set operation took what it couldn't name for its own
-order. Now a grouping's sort, a merge's and `same_orders` ask one lookup (paths/colls.rs, `Around::Run` with the statement's CTEs), and a grouping's order nobody can name (`blind`) is sorted again. Test locale a371_order_over_joins.
-
-**Known, not cured**: 18.6 sorts by a set-returning SQL function's body's collation once it's inlined, we by the call's.
-
-### A function's column in FROM has its call's collation (a371-82)
-
-`SELECT x.c FROM f('x' COLLATE "C") x(c) ORDER BY x.c`, f in PL/pgSQL (or a SQL function that isn't inlined), sorted and compared under the database's collation, `=` under a nondeterministic one by bytes. `WITH ORDINALITY`, `ROWS FROM` and a built-in had
-the call's already; `bind_user_range_function` takes it now too. Golden a371_function_collation. **Left**: a set-returning SQL function that is inlined compares under its body's column's collation, 18.6 under the call's (and sorts by the body's).
-
-### A filter's conditions in 18.6's order, casts counted (a371-80)
-
-`k::numeric(5,1) = 1.1 AND k::int = 1.1` raised an overflow 18.6 doesn't reach: the filter's order (`optimize::qual_cost`) counted any cast as one function. `costs::cast_calls` is the rule for both now: a length coercion is one more, a
-conversion through text two, a cast to a length of a string's own type one. Golden a371_filter_order.
