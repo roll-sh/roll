@@ -10265,6 +10265,9 @@ impl Binder<'_, '_> {
         let bound = self.in_sql_fn(f, at, &mut run)?;
         let worse = self.called > volatility(f.volatility) || f.volatility == 'i' && crate::sql::expr::body_immutable(&bound.0) == Some(false);
         self.called = around.max(volatility(f.volatility));
+        let in_place = !worse && at.is_some_and(|c| matches!(c.at, SqlFnAt::Inlining));
+        // (One with SET clauses isn't read here at all, but by the call.)
+        self.procs.from_volatile |= f.volatility == 'v' && f.language == "sql" && f.sql_body.is_none() && f.config.is_empty() && !in_place;
         match at {
             Some(c) if worse && !f.returns_set && matches!(c.at, SqlFnAt::Inlining) && f.language == "sql" && f.sql_body.is_none() => {
                 self.procs.bodies = true;
