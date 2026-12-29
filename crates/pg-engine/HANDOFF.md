@@ -51167,4 +51167,10 @@ The planner's own fault (a371-73) is looked at in a simple expression's sub-sele
 **Rows were lost and doubled**, in a database whose collation is ICU's (before a371-40 too): `SELECT k FROM (SELECT DISTINCT k, n FROM (SELECT e k, n FROM p OFFSET 0) a) l INTERSECT SELECT e FROM q`, e under a collation and p
 partitioned, gave A and B of a, A, b, B. The DISTINCT sorted by bytes, as it didn't find its column's collation through a partitioned table (nor through a set-returning select list), and the set operation took what it couldn't name for its own
 order. Now a grouping's sort, a merge's and `same_orders` ask one lookup (paths/colls.rs, `Around::Run` with the statement's CTEs), and a grouping's order nobody can name (`blind`) is sorted again. Test locale a371_order_over_joins.
-**Known, not cured**: 18.6 sorts by a set-returning SQL function's body's collation once it's inlined, we by the call's; a PL/pgSQL function's column in FROM ignores the collation it is called with (`pg_collation_for`).
+
+**Known, not cured**: 18.6 sorts by a set-returning SQL function's body's collation once it's inlined, we by the call's.
+
+### A function's column in FROM has its call's collation (a371-82)
+
+`SELECT x.c FROM f('x' COLLATE "C") x(c) ORDER BY x.c`, f in PL/pgSQL (or a SQL function that isn't inlined), sorted and compared under the database's collation, `=` under a nondeterministic one by bytes. `WITH ORDINALITY`, `ROWS FROM` and a built-in had
+the call's already; `bind_user_range_function` takes it now too. Golden a371_function_collation. **Left**: a set-returning SQL function that is inlined compares under its body's column's collation, 18.6 under the call's (and sorts by the body's).
