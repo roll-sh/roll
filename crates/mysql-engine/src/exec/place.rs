@@ -95,9 +95,12 @@ impl Place {
     }
 
     /// It waits where it is, with what it has taken: what is kept for it beside that is for others. (It was given twice what it
-    /// had wanted, and many who wait would keep all of the memory from each other.)
+    /// had wanted, and many who wait would keep all of the memory from each other.) So is its turn for long calls: whoever has
+    /// the memory may be waiting for one. It asks for another before its next batch, and may hold memory then: whoever has a turn
+    /// waits for no memory, so they come free.
     pub fn keeps_no_more(&self) {
         *self.kept.lock().unwrap() = None;
+        self.rest();
     }
 
     /// Everything that it has goes back.
