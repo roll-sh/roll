@@ -875,7 +875,10 @@ impl Session {
                             return Err(budget::Full::Database);
                         }
                         // Now or not at all: whose room is lacking is said there.
-                        if place.has_locks() && began.elapsed() > WANTED && self.is_wanted() {
+                        static RULE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                        let reads = *RULE.get_or_init(|| std::env::var("RV_READS").map_or(1_000_000, |s| s.parse().unwrap()));
+                        let goes = if place.has_locks() { began.elapsed() > WANTED && self.is_wanted() } else { began.elapsed() > std::time::Duration::from_millis(reads) && self.engine.names.is_wanted(self.login.connection_id) };
+                        if goes {
                             return hold.wait_for_place(n, tokio::time::Instant::now()).await;
                         }
                     }

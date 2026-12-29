@@ -1,0 +1,3 @@
+set -e; { sed '/^#\[tokio::test/,$d' crates/mysql-engine/tests/waiting.rs; cat crates/mysql-engine/rv_rows.part; } > crates/mysql-engine/tests/rv_rows.rs; cargo test --release --locked -p mysql-engine --test rv_rows --no-run; B=$PWD/$(ls -t target/release/deps/rv_rows-* | grep -v '\.d$' | head -1)
+cd crates/mysql-engine; for i in 1 2 3; do for q in $2; do for r in 1000000 5000 3000; do t=; [ $q = one ] && t='taskset -c 0'; [ $q = quarter ] && t='sudo systemd-run --scope -q -p CPUQuota=25%'
+$t env RV_READS=$r RV_ROWS="$1 25" timeout 200 $B --exact rows --nocapture > /tmp/out 2>&1 || echo "ROW $r-$q $1 rc=$?"; grep -ao 'LOOK .*\|.*panicked.*' /tmp/out | sed "s/^LOOK/ROW r$r-$q/" || true; done; done; done
