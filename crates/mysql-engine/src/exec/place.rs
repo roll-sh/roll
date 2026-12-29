@@ -21,6 +21,9 @@ use std::time::Duration;
 pub const LONG: Duration = Duration::from_secs(30);
 const IN_ALL: Duration = Duration::from_secs(40);
 pub const BRIEF: Duration = Duration::from_secs(2);
+/// For places such a one waits as long as its database goes on giving some ([`budget::line::MOVES`]), and so long in all the
+/// statements of its transaction that came with locks.
+const BRIEF_IN_ALL: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub struct Place {
@@ -48,6 +51,8 @@ pub struct Place {
     turn: Mutex<Option<Placed>>,
     /// So many milliseconds the statement has waited for a larger place, in all: to be parsed, and to run, maybe more than once.
     waited: AtomicU64,
+    /// The same of all statements of its transaction since that has locks.
+    waited_with_locks: AtomicU64,
     /// And in the middle of its work.
     waited_midway: AtomicU64,
 }
@@ -78,7 +83,7 @@ impl Place {
         self.taken.store(true, Relaxed);
         self.wanted.store(0, Relaxed);
         self.again.store(true, Relaxed);
-        self.brief.store(brief, Relaxed);
+        self.is_brief(brief);
         self.crowded.store(false, Relaxed);
     }
 
@@ -186,6 +191,9 @@ impl Place {
     /// Its transaction has locks: it doesn't wait for long.
     pub fn is_brief(&self, brief: bool) {
         self.brief.store(brief, Relaxed);
+        if !brief {
+            self.waited_with_locks.store(0, Relaxed);
+        }
     }
 
     /// How long it may wait for a place.
@@ -195,7 +203,13 @@ impl Place {
 
     /// The same, if so much is left after what it has waited for the places before this one.
     pub fn patience_left(&self) -> Duration {
-        self.in_all().saturating_sub(Duration::from_millis(self.waited.load(Relaxed))).min(self.patience())
+        let (one, all, waited) = if self.has_locks() { (BRIEF_IN_ALL, BRIEF_IN_ALL, &self.waited_with_locks) } else { (LONG, IN_ALL, &self.waited) };
+        all.saturating_sub(Duration::from_millis(waited.load(Relaxed))).min(one)
+    }
+
+    /// Its transaction has some from before this statement ([`Place::is_brief`]).
+    pub fn has_locks(&self) -> bool {
+        self.brief.load(Relaxed)
     }
 
     fn in_all(&self) -> Duration {
@@ -213,6 +227,9 @@ impl Place {
 
     pub fn has_waited(&self, long: Duration) {
         self.waited.fetch_add(long.as_millis() as u64, Relaxed);
+        if self.has_locks() {
+            self.waited_with_locks.fetch_add(long.as_millis() as u64, Relaxed);
+        }
     }
 
     /// `n` more in `hold`: of what is kept, and then of what everybody has.
@@ -294,5 +311,33 @@ impl Place {
 fn count(all: Option<&All>, f: impl Fn(&AtomicUsize) -> usize) {
     if let Some(a) = all {
         f(a);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Its locks are held all along, so what the statements of a transaction wait counts together.
+    #[test]
+    fn a_transaction_with_locks_waits_ten_seconds_for_places_in_all() {
+        let (place, all, s) = (Place::default(), All::default(), Duration::from_secs);
+        place.begin(false, &all);
+        assert_eq!(place.patience_left(), s(30));
+        place.has_waited(s(25));
+        assert_eq!(place.patience_left(), s(15));
+        // What it waited before it had locks doesn't count.
+        for (left, waits) in [(10, 4), (6, 5), (1, 3), (0, 0)] {
+            place.over();
+            place.begin(true, &all);
+            assert_eq!(place.patience_left(), s(left));
+            place.has_waited(s(waits));
+        }
+        // The next transaction.
+        place.over();
+        place.begin(false, &all);
+        assert_eq!(place.patience_left(), s(30));
+        place.begin(true, &all);
+        assert_eq!(place.patience_left(), s(10));
     }
 }
