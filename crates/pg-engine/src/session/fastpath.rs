@@ -255,6 +255,7 @@ impl Session {
         args: Vec<Option<Vec<u8>>>,
         rformat: i16,
     ) -> Result<Option<Vec<u8>>> {
+        self.hold_settings();
         let r = self.fastpath_call_inner(f, formats, args, rformat);
         if r.is_err() {
             self.on_error();
