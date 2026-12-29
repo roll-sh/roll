@@ -23,6 +23,10 @@
 --   old order  a table partitioned by an enum or another type whose order index key format 5 put right:
 --              its rows are where the order before put them. Every partition is read. Its rows can be
 --              loaded only through it: pg_dump --load-via-partition-root (18's does so by itself).
+--   old place  a table partitioned by an expression over strings, made before cand/a371-67: its rows lie where the
+--              database's default collation puts them, 18.6 puts them by the one the expression derives. Every query finds
+--              them. A dump of it is loaded with --load-via-partition-root, and FROM .. TO bounds may be refused then. (Or a new
+--              table whose key derives the default one beside a column that has another: nothing is wrong with that.)
 --   values     a column holds values that aren't of its type: it was moved to the end, and the columns
 --              after it one to the left. (A column of any text type takes any value, so it is its
 --              neighbours that show it.) Or the ON UPDATE CASCADE of a foreign key between two types
@@ -203,7 +207,13 @@ FROM pg_index JOIN pg_class ON oid = indexrelid
 WHERE 0 = ANY(indclass::oid[]) AND relkind IN ('i', 'I') AND oid >= 16384
 UNION ALL
 SELECT 'old order', partrelid::regclass, NULL, 'left in the order, or hashed, as builds before had it'
-FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts;
+FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts
+UNION ALL
+SELECT 'old place', partrelid::regclass, NULL, 'placed under the default collation: ' || pg_get_partkeydef(partrelid)
+FROM pg_partitioned_table, pg_get_expr(partexprs, partrelid) e
+WHERE EXISTS (SELECT FROM generate_series(0, partnatts - 1) i WHERE partattrs[i] = 0 AND partcollation[i] = 'pg_catalog."default"'::regcollation)
+  AND (e ~* '\mcollate\M' OR EXISTS (SELECT FROM pg_attribute WHERE attrelid = partrelid AND attnum > 0 AND NOT attisdropped
+                                       AND attcollation NOT IN (0, 'pg_catalog."default"'::regcollation) AND strpos(e, quote_ident(attname)) > 0));
 
 DO $$
 DECLARE c record; n bigint; path text := 'pg_catalog, pg_temp';
