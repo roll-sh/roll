@@ -1,0 +1,1276 @@
+>>> 93210326 s1 SET cte_max_recursion_depth = 5000
+  ok 0
+>>> b6b2e337 s1 CREATE TABLE blue (id INT PRIMARY KEY, v VARCHAR(20), z INT)
+  ok 0
+>>> a92e4b19 s1 INSERT INTO blue VALUES (1,'1',0),(2,'blue',0)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> be212b5d s1 CREATE TABLE x99 (id INT PRIMARY KEY, v VARCHAR(20), z INT)
+  ok 0
+>>> 0f097c95 s1 INSERT INTO x99 VALUES (1,'1',0),(2,'99x',0)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 68d641e5 s1 CREATE TABLE x2 (id INT PRIMARY KEY, v VARCHAR(20), z INT)
+  ok 0
+>>> e32fe5f9 s1 INSERT INTO x2 VALUES (1,'1',0),(2,'2x',0)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 436e9421 s1 CREATE TABLE emp (id INT PRIMARY KEY, v VARCHAR(20), z INT)
+  ok 0
+>>> c77327b1 s1 INSERT INTO emp VALUES (1,'1',0),(2,'',0)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 6bb9af3b s1 CREATE TABLE frac (id INT PRIMARY KEY, v VARCHAR(20), z INT)
+  ok 0
+>>> b15b4810 s1 INSERT INTO frac VALUES (1,'1',0),(2,'2.5',0)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 10a91f52 s1 CREATE TABLE nul (id INT PRIMARY KEY, v VARCHAR(20), z INT)
+  ok 0
+>>> a628da21 s1 INSERT INTO nul VALUES (1,'1',0),(2,NULL,0)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 764424aa s1 CREATE TABLE sp (id INT PRIMARY KEY, v VARCHAR(20), z INT)
+  ok 0
+>>> 52106fc8 s1 INSERT INTO sp VALUES (1,'1',0),(2,' 2',0)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 9873e98f s1 CREATE TABLE lots (id INT PRIMARY KEY, v VARCHAR(20), z INT)
+  ok 0
+>>> a7aad703 s1 INSERT INTO lots SELECT n, IF(n = 700, 'blue', n), 0 FROM (WITH RECURSIVE s AS (SELECT 1 n UNION ALL
+  ok 1500 Records: 1500  Duplicates: 0  Warnings: 0
+>>> 16639c0d s1 CREATE TABLE p (k INT PRIMARY KEY, x INT)
+  ok 0
+>>> d558901d s1 INSERT INTO p VALUES (1,1),(2,2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 6cd3c707 s1 CREATE TABLE p0 LIKE p
+  ok 0
+>>> 5c733d50 s1 INSERT INTO p0 VALUES (0,0),(1,1),(2,2)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> d80873aa s1 CREATE TABLE pe LIKE p
+  ok 0
+>>> 9eeb8270 s1 CREATE TABLE q (k INT, x INT, KEY (k))
+  ok 0
+>>> c27d43a4 s1 INSERT INTO q SELECT * FROM p
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> a32df45f s1 CREATE TABLE u (k BIGINT UNSIGNED, x INT, UNIQUE (k))
+  ok 0
+>>> de711a98 s1 INSERT INTO u SELECT * FROM p
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 0cb3fb0b s1 CREATE TABLE f (k DOUBLE, x INT, KEY (k))
+  ok 0
+>>> 73f2be95 s1 INSERT INTO f SELECT * FROM p
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f6fd725b s1 CREATE TABLE w (k INT, x INT)
+  ok 0
+>>> ff3aa132 s1 INSERT INTO w SELECT * FROM p
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 4a48ddcb s1 CREATE TABLE d (k DECIMAL(10,2), x INT, KEY (k))
+  ok 0
+>>> 7fbdc28b s1 INSERT INTO d SELECT * FROM p
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> aab0e1cc s1 ANALYZE TABLE lots, p, p0, pe, q, u, f, w, d, blue, x99, x2, emp, frac, nul, sp
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.lots | analyze | status | OK
+  test.p | analyze | status | OK
+  test.p0 | analyze | status | OK
+  test.pe | analyze | status | OK
+  test.q | analyze | status | OK
+  test.u | analyze | status | OK
+  test.f | analyze | status | OK
+  test.w | analyze | status | OK
+  test.d | analyze | status | OK
+  test.blue | analyze | status | OK
+  test.x99 | analyze | status | OK
+  test.x2 | analyze | status | OK
+  test.emp | analyze | status | OK
+  test.frac | analyze | status | OK
+  test.nul | analyze | status | OK
+  test.sp | analyze | status | OK
+  rows 16
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> f5019fa3 s1 DELETE blue FROM blue LEFT JOIN p o ON o.k = blue.v WHERE o.k IS NULL
+  ok 1
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 8b3b71ed s1 UPDATE blue LEFT JOIN p o ON blue.v = o.k SET blue.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> 009ca368 s1 UPDATE blue JOIN p o ON o.k = blue.v SET blue.z = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> df529696 s1 ROLLBACK
+  ok 0
+>>> 359f1438 s1 BEGIN
+  ok 0
+>>> 2b92cd08 s1 DELETE FROM blue WHERE NOT EXISTS (SELECT 1 FROM p o WHERE o.k = blue.v)
+  ok 1
+>>> e0529829 s1 ROLLBACK
+  ok 0
+>>> 3c9f1f3d s1 BEGIN
+  ok 0
+>>> 814d4d0d s1 DELETE FROM blue WHERE EXISTS (SELECT 1 FROM p o WHERE o.k = blue.v)
+  ok 1
+>>> e15299bc s1 ROLLBACK
+  ok 0
+>>> 3b9f1daa s1 BEGIN
+  ok 0
+>>> e204f2c8 s1 DELETE FROM blue WHERE v NOT IN (SELECT k FROM p)
+  ok 1
+>>> e2529b4f s1 ROLLBACK
+  ok 0
+>>> 3a9f1c17 s1 BEGIN
+  ok 0
+>>> 1a988907 s1 DELETE FROM blue WHERE v IN (SELECT k FROM p)
+  ok 1
+>>> e3529ce2 s1 ROLLBACK
+  ok 0
+>>> 399f1a84 s1 BEGIN
+  ok 0
+>>> 2eac0566 s1 UPDATE blue SET z = (SELECT x FROM p o WHERE o.k = blue.v)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> e4529e75 s1 ROLLBACK
+  ok 0
+>>> 309f0c59 s1 BEGIN
+  ok 0
+>>> b094cd47 s1 DELETE blue FROM blue LEFT JOIN p0 o ON o.k = blue.v WHERE o.k IS NULL
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> e552a008 s1 ROLLBACK
+  ok 0
+>>> 2f9f0ac6 s1 BEGIN
+  ok 0
+>>> 59a0b0e5 s1 UPDATE blue LEFT JOIN p0 o ON blue.v = o.k SET blue.z = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> e652a19b s1 ROLLBACK
+  ok 0
+>>> fd71e22a s1 BEGIN
+  ok 0
+>>> 2e402812 s1 UPDATE blue JOIN p0 o ON o.k = blue.v SET blue.z = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 2f00df49 s1 ROLLBACK
+  ok 0
+>>> fe71e3bd s1 BEGIN
+  ok 0
+>>> fd78d0d0 s1 DELETE FROM blue WHERE NOT EXISTS (SELECT 1 FROM p0 o WHERE o.k = blue.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 2e00ddb6 s1 ROLLBACK
+  ok 0
+>>> fb71df04 s1 BEGIN
+  ok 0
+>>> 11570d83 s1 DELETE FROM blue WHERE EXISTS (SELECT 1 FROM p0 o WHERE o.k = blue.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 2d00dc23 s1 ROLLBACK
+  ok 0
+>>> fc71e097 s1 BEGIN
+  ok 0
+>>> 501e5c5e s1 DELETE FROM blue WHERE v NOT IN (SELECT k FROM p0)
+  ok 0
+>>> 2c00da90 s1 ROLLBACK
+  ok 0
+>>> f971dbde s1 BEGIN
+  ok 0
+>>> 9e6fb8ef s1 DELETE FROM blue WHERE v IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 3300e595 s1 ROLLBACK
+  ok 0
+>>> fa71dd71 s1 BEGIN
+  ok 0
+>>> 53ce9862 s1 UPDATE blue SET z = (SELECT x FROM p0 o WHERE o.k = blue.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 3200e402 s1 ROLLBACK
+  ok 0
+>>> f771d8b8 s1 BEGIN
+  ok 0
+>>> 1d309e8f s1 DELETE x99 FROM x99 LEFT JOIN p o ON o.k = x99.v WHERE o.k IS NULL
+  ok 1
+>>> 3100e26f s1 ROLLBACK
+  ok 0
+>>> f871da4b s1 BEGIN
+  ok 0
+>>> cda54e2f s1 UPDATE x99 LEFT JOIN p o ON x99.v = o.k SET x99.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 3000e0dc s1 ROLLBACK
+  ok 0
+>>> f571d592 s1 BEGIN
+  ok 0
+>>> 5f1b1304 s1 UPDATE x99 JOIN p o ON o.k = x99.v SET x99.z = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3700ebe1 s1 ROLLBACK
+  ok 0
+>>> f671d725 s1 BEGIN
+  ok 0
+>>> 61b7c000 s1 DELETE FROM x99 WHERE NOT EXISTS (SELECT 1 FROM p o WHERE o.k = x99.v)
+  ok 1
+>>> 3600ea4e s1 ROLLBACK
+  ok 0
+>>> f76f9a21 s1 BEGIN
+  ok 0
+>>> 9cb220df s1 DELETE FROM x99 WHERE EXISTS (SELECT 1 FROM p o WHERE o.k = x99.v)
+  ok 1
+>>> 35032752 s1 ROLLBACK
+  ok 0
+>>> f66f988e s1 BEGIN
+  ok 0
+>>> aeb22f54 s1 DELETE FROM x99 WHERE v NOT IN (SELECT k FROM p)
+  ok 1
+>>> 360328e5 s1 ROLLBACK
+  ok 0
+>>> f56f96fb s1 BEGIN
+  ok 0
+>>> c484fefb s1 DELETE FROM x99 WHERE v IN (SELECT k FROM p)
+  ok 1
+>>> 3303242c s1 ROLLBACK
+  ok 0
+>>> f46f9568 s1 BEGIN
+  ok 0
+>>> 57c323ae s1 UPDATE x99 SET z = (SELECT x FROM p o WHERE o.k = x99.v)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 340325bf s1 ROLLBACK
+  ok 0
+>>> fb6fa06d s1 BEGIN
+  ok 0
+>>> 9c946f93 s1 DELETE x99 FROM x99 LEFT JOIN p0 o ON o.k = x99.v WHERE o.k IS NULL
+  ok 1
+>>> 31032106 s1 ROLLBACK
+  ok 0
+>>> fa6f9eda s1 BEGIN
+  ok 0
+>>> 77d284df s1 UPDATE x99 LEFT JOIN p0 o ON x99.v = o.k SET x99.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 32032299 s1 ROLLBACK
+  ok 0
+>>> f96f9d47 s1 BEGIN
+  ok 0
+>>> b896face s1 UPDATE x99 JOIN p0 o ON o.k = x99.v SET x99.z = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 2f031de0 s1 ROLLBACK
+  ok 0
+>>> f86f9bb4 s1 BEGIN
+  ok 0
+>>> af2cbc20 s1 DELETE FROM x99 WHERE NOT EXISTS (SELECT 1 FROM p0 o WHERE o.k = x99.v)
+  ok 1
+>>> 30031f73 s1 ROLLBACK
+  ok 0
+>>> ef6f8d89 s1 BEGIN
+  ok 0
+>>> 1a8e23ad s1 DELETE FROM x99 WHERE EXISTS (SELECT 1 FROM p0 o WHERE o.k = x99.v)
+  ok 1
+>>> 3d0333ea s1 ROLLBACK
+  ok 0
+>>> ee6f8bf6 s1 BEGIN
+  ok 0
+>>> e81e0b12 s1 DELETE FROM x99 WHERE v NOT IN (SELECT k FROM p0)
+  ok 1
+>>> 3e03357d s1 ROLLBACK
+  ok 0
+>>> 716c8898 s1 BEGIN
+  ok 0
+>>> e341ce9b s1 DELETE FROM x99 WHERE v IN (SELECT k FROM p0)
+  ok 1
+>>> 3b056f5b s1 ROLLBACK
+  ok 0
+>>> 726c8a2b s1 BEGIN
+  ok 0
+>>> 3179fa82 s1 UPDATE x99 SET z = (SELECT x FROM p0 o WHERE o.k = x99.v)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 3a056dc8 s1 ROLLBACK
+  ok 0
+>>> 736c8bbe s1 BEGIN
+  ok 0
+>>> afa583fd s1 DELETE x2 FROM x2 LEFT JOIN p o ON o.k = x2.v WHERE o.k IS NULL
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 3d057281 s1 ROLLBACK
+  ok 0
+>>> 746c8d51 s1 BEGIN
+  ok 0
+>>> 52b1ba23 s1 UPDATE x2 LEFT JOIN p o ON x2.v = o.k SET x2.z = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 3c0570ee s1 ROLLBACK
+  ok 0
+>>> 756c8ee4 s1 BEGIN
+  ok 0
+>>> ad623f9a s1 UPDATE x2 JOIN p o ON o.k = x2.v SET x2.z = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 3f0575a7 s1 ROLLBACK
+  ok 0
+>>> 766c9077 s1 BEGIN
+  ok 0
+>>> da1606f0 s1 DELETE FROM x2 WHERE NOT EXISTS (SELECT 1 FROM p o WHERE o.k = x2.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 3e057414 s1 ROLLBACK
+  ok 0
+>>> 776c920a s1 BEGIN
+  ok 0
+>>> 753eba55 s1 DELETE FROM x2 WHERE EXISTS (SELECT 1 FROM p o WHERE o.k = x2.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 410578cd s1 ROLLBACK
+  ok 0
+>>> 786c939d s1 BEGIN
+  ok 0
+>>> 5b51542e s1 DELETE FROM x2 WHERE v NOT IN (SELECT k FROM p)
+  ok 0
+>>> 4005773a s1 ROLLBACK
+  ok 0
+>>> 696c7c00 s1 BEGIN
+  ok 0
+>>> dcd88a55 s1 DELETE FROM x2 WHERE v IN (SELECT k FROM p)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 330562c3 s1 ROLLBACK
+  ok 0
+>>> 6a6c7d93 s1 BEGIN
+  ok 0
+>>> 9b553ad2 s1 UPDATE x2 SET z = (SELECT x FROM p o WHERE o.k = x2.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 32056130 s1 ROLLBACK
+  ok 0
+>>> 7b7de177 s1 BEGIN
+  ok 0
+>>> 7e17e171 s1 DELETE x2 FROM x2 LEFT JOIN p0 o ON o.k = x2.v WHERE o.k IS NULL
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 4107b764 s1 ROLLBACK
+  ok 0
+>>> 7a7ddfe4 s1 BEGIN
+  ok 0
+>>> a546e6d7 s1 UPDATE x2 LEFT JOIN p0 o ON x2.v = o.k SET x2.z = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 4207b8f7 s1 ROLLBACK
+  ok 0
+>>> 7d7de49d s1 BEGIN
+  ok 0
+>>> 0fd2e030 s1 UPDATE x2 JOIN p0 o ON o.k = x2.v SET x2.z = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 4307ba8a s1 ROLLBACK
+  ok 0
+>>> 7c7de30a s1 BEGIN
+  ok 0
+>>> 1348fcdc s1 DELETE FROM x2 WHERE NOT EXISTS (SELECT 1 FROM p0 o WHERE o.k = x2.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 4407bc1d s1 ROLLBACK
+  ok 0
+>>> 777ddb2b s1 BEGIN
+  ok 0
+>>> e1e7e20f s1 DELETE FROM x2 WHERE EXISTS (SELECT 1 FROM p0 o WHERE o.k = x2.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 3d07b118 s1 ROLLBACK
+  ok 0
+>>> 767dd998 s1 BEGIN
+  ok 0
+>>> b5689920 s1 DELETE FROM x2 WHERE v NOT IN (SELECT k FROM p0)
+  ok 0
+>>> 3e07b2ab s1 ROLLBACK
+  ok 0
+>>> 797dde51 s1 BEGIN
+  ok 0
+>>> 3b5f3869 s1 DELETE FROM x2 WHERE v IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 3f07b43e s1 ROLLBACK
+  ok 0
+>>> 787ddcbe s1 BEGIN
+  ok 0
+>>> 4c906b32 s1 UPDATE x2 SET z = (SELECT x FROM p0 o WHERE o.k = x2.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 4007b5d1 s1 ROLLBACK
+  ok 0
+>>> 737dd4df s1 BEGIN
+  ok 0
+>>> de13d913 s1 DELETE emp FROM emp LEFT JOIN p o ON o.k = emp.v WHERE o.k IS NULL
+  ok 1
+>>> 3907aacc s1 ROLLBACK
+  ok 0
+>>> 727dd34c s1 BEGIN
+  ok 0
+>>> 149bbd8b s1 UPDATE emp LEFT JOIN p o ON emp.v = o.k SET emp.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 3a07ac5f s1 ROLLBACK
+  ok 0
+>>> 757b996e s1 BEGIN
+  ok 0
+>>> 05bf6d10 s1 UPDATE emp JOIN p o ON o.k = emp.v SET emp.z = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c70ac8ed s1 ROLLBACK
+  ok 0
+>>> 767b9b01 s1 BEGIN
+  ok 0
+>>> 6fb8d3b0 s1 DELETE FROM emp WHERE NOT EXISTS (SELECT 1 FROM p o WHERE o.k = emp.v)
+  ok 1
+>>> c60ac75a s1 ROLLBACK
+  ok 0
+>>> 737b9648 s1 BEGIN
+  ok 0
+>>> 23d713af s1 DELETE FROM emp WHERE EXISTS (SELECT 1 FROM p o WHERE o.k = emp.v)
+  ok 1
+>>> c50ac5c7 s1 ROLLBACK
+  ok 0
+>>> 747b97db s1 BEGIN
+  ok 0
+>>> 05848318 s1 DELETE FROM emp WHERE v NOT IN (SELECT k FROM p)
+  ok 1
+>>> c40ac434 s1 ROLLBACK
+  ok 0
+>>> 797b9fba s1 BEGIN
+  ok 0
+>>> 667619b7 s1 DELETE FROM emp WHERE v IN (SELECT k FROM p)
+  ok 1
+>>> c30ac2a1 s1 ROLLBACK
+  ok 0
+>>> 7a7ba14d s1 BEGIN
+  ok 0
+>>> f6f73f66 s1 UPDATE emp SET z = (SELECT x FROM p o WHERE o.k = emp.v)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> c20ac10e s1 ROLLBACK
+  ok 0
+>>> 777b9c94 s1 BEGIN
+  ok 0
+>>> 0807ad57 s1 DELETE emp FROM emp LEFT JOIN p0 o ON o.k = emp.v WHERE o.k IS NULL
+  ok 0
+>>> c10abf7b s1 ROLLBACK
+  ok 0
+>>> 787b9e27 s1 BEGIN
+  ok 0
+>>> ee7322e3 s1 UPDATE emp LEFT JOIN p0 o ON emp.v = o.k SET emp.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> c00abde8 s1 ROLLBACK
+  ok 0
+>>> 6d7b8cd6 s1 BEGIN
+  ok 0
+>>> d32174c2 s1 UPDATE emp JOIN p0 o ON o.k = emp.v SET emp.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> bf0abc55 s1 ROLLBACK
+  ok 0
+>>> 6e7b8e69 s1 BEGIN
+  ok 0
+>>> 0ef796e8 s1 DELETE FROM emp WHERE NOT EXISTS (SELECT 1 FROM p0 o WHERE o.k = emp.v)
+  ok 0
+>>> be0abac2 s1 ROLLBACK
+  ok 0
+>>> 6f795165 s1 BEGIN
+  ok 0
+>>> 80ade495 s1 DELETE FROM emp WHERE EXISTS (SELECT 1 FROM p0 o WHERE o.k = emp.v)
+  ok 2
+>>> ad0cde96 s1 ROLLBACK
+  ok 0
+>>> 6e794fd2 s1 BEGIN
+  ok 0
+>>> 1cb5c2ee s1 DELETE FROM emp WHERE v NOT IN (SELECT k FROM p0)
+  ok 0
+>>> ae0ce029 s1 ROLLBACK
+  ok 0
+>>> 6d794e3f s1 BEGIN
+  ok 0
+>>> ddf3195f s1 DELETE FROM emp WHERE v IN (SELECT k FROM p0)
+  ok 2
+>>> ab0cdb70 s1 ROLLBACK
+  ok 0
+>>> 6c794cac s1 BEGIN
+  ok 0
+>>> faca3142 s1 UPDATE emp SET z = (SELECT x FROM p0 o WHERE o.k = emp.v)
+  ok 1 Rows matched: 2  Changed: 1  Warnings: 0
+>>> ac0cdd03 s1 ROLLBACK
+  ok 0
+>>> 6b794b19 s1 BEGIN
+  ok 0
+>>> 34ffa99f s1 DELETE frac FROM frac LEFT JOIN p o ON o.k = frac.v WHERE o.k IS NULL
+  ok 1
+>>> b10ce4e2 s1 ROLLBACK
+  ok 0
+>>> 6a794986 s1 BEGIN
+  ok 0
+>>> 2fc5ca19 s1 UPDATE frac LEFT JOIN p o ON frac.v = o.k SET frac.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> b20ce675 s1 ROLLBACK
+  ok 0
+>>> 697947f3 s1 BEGIN
+  ok 0
+>>> 60905afc s1 UPDATE frac JOIN p o ON o.k = frac.v SET frac.z = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> af0ce1bc s1 ROLLBACK
+  ok 0
+>>> 68794660 s1 BEGIN
+  ok 0
+>>> 83287f40 s1 DELETE FROM frac WHERE NOT EXISTS (SELECT 1 FROM p o WHERE o.k = frac.v)
+  ok 1
+>>> b00ce34f s1 ROLLBACK
+  ok 0
+>>> 77795dfd s1 BEGIN
+  ok 0
+>>> b3c9f7a5 s1 DELETE FROM frac WHERE EXISTS (SELECT 1 FROM p o WHERE o.k = frac.v)
+  ok 1
+>>> b50ceb2e s1 ROLLBACK
+  ok 0
+>>> 76795c6a s1 BEGIN
+  ok 0
+>>> e165a364 s1 DELETE FROM frac WHERE v NOT IN (SELECT k FROM p)
+  ok 1
+>>> b60cecc1 s1 ROLLBACK
+  ok 0
+>>> 6977095c s1 BEGIN
+  ok 0
+>>> 53efba6b s1 DELETE FROM frac WHERE v IN (SELECT k FROM p)
+  ok 1
+>>> b30f269f s1 ROLLBACK
+  ok 0
+>>> 6a770aef s1 BEGIN
+  ok 0
+>>> d85289ce s1 UPDATE frac SET z = (SELECT x FROM p o WHERE o.k = frac.v)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> b20f250c s1 ROLLBACK
+  ok 0
+>>> 6b770c82 s1 BEGIN
+  ok 0
+>>> f7183c43 s1 DELETE frac FROM frac LEFT JOIN p0 o ON o.k = frac.v WHERE o.k IS NULL
+  ok 1
+>>> b50f29c5 s1 ROLLBACK
+  ok 0
+>>> 6c770e15 s1 BEGIN
+  ok 0
+>>> 0cfab949 s1 UPDATE frac LEFT JOIN p0 o ON frac.v = o.k SET frac.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> b40f2832 s1 ROLLBACK
+  ok 0
+>>> 65770310 s1 BEGIN
+  ok 0
+>>> 16bbad8e s1 UPDATE frac JOIN p0 o ON o.k = frac.v SET frac.z = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> af0f2053 s1 ROLLBACK
+  ok 0
+>>> 667704a3 s1 BEGIN
+  ok 0
+>>> 025bc820 s1 DELETE FROM frac WHERE NOT EXISTS (SELECT 1 FROM p0 o WHERE o.k = frac.v)
+  ok 1
+>>> ae0f1ec0 s1 ROLLBACK
+  ok 0
+>>> 67770636 s1 BEGIN
+  ok 0
+>>> e0d001e3 s1 DELETE FROM frac WHERE EXISTS (SELECT 1 FROM p0 o WHERE o.k = frac.v)
+  ok 1
+>>> b10f2379 s1 ROLLBACK
+  ok 0
+>>> 687707c9 s1 BEGIN
+  ok 0
+>>> 1d11cba2 s1 DELETE FROM frac WHERE v NOT IN (SELECT k FROM p0)
+  ok 1
+>>> b00f21e6 s1 ROLLBACK
+  ok 0
+>>> 717715f4 s1 BEGIN
+  ok 0
+>>> f44bb1cb s1 DELETE FROM frac WHERE v IN (SELECT k FROM p0)
+  ok 1
+>>> bb0f3337 s1 ROLLBACK
+  ok 0
+>>> 72771787 s1 BEGIN
+  ok 0
+>>> df48a342 s1 UPDATE frac SET z = (SELECT x FROM p0 o WHERE o.k = frac.v)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> ba0f31a4 s1 ROLLBACK
+  ok 0
+>>> f360894b s1 BEGIN
+  ok 0
+>>> 8a1e6114 s1 DELETE nul FROM nul LEFT JOIN p o ON o.k = nul.v WHERE o.k IS NULL
+  ok 1
+>>> 39123828 s1 ROLLBACK
+  ok 0
+>>> f26087b8 s1 BEGIN
+  ok 0
+>>> 057316a8 s1 UPDATE nul LEFT JOIN p o ON nul.v = o.k SET nul.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 3a1239bb s1 ROLLBACK
+  ok 0
+>>> f5608c71 s1 BEGIN
+  ok 0
+>>> e3e78c2d s1 UPDATE nul JOIN p o ON o.k = nul.v SET nul.z = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3b123b4e s1 ROLLBACK
+  ok 0
+>>> f4608ade s1 BEGIN
+  ok 0
+>>> 7ed3bde0 s1 DELETE FROM nul WHERE NOT EXISTS (SELECT 1 FROM p o WHERE o.k = nul.v)
+  ok 1
+>>> 3c123ce1 s1 ROLLBACK
+  ok 0
+>>> f7608f97 s1 BEGIN
+  ok 0
+>>> a307e15b s1 DELETE FROM nul WHERE EXISTS (SELECT 1 FROM p o WHERE o.k = nul.v)
+  ok 1
+>>> 3d123e74 s1 ROLLBACK
+  ok 0
+>>> f6608e04 s1 BEGIN
+  ok 0
+>>> 77a4761f s1 DELETE FROM nul WHERE v NOT IN (SELECT k FROM p)
+  ok 0
+>>> 3e124007 s1 ROLLBACK
+  ok 0
+>>> f96092bd s1 BEGIN
+  ok 0
+>>> 5cfb43a4 s1 DELETE FROM nul WHERE v IN (SELECT k FROM p)
+  ok 1
+>>> 3f12419a s1 ROLLBACK
+  ok 0
+>>> f860912a s1 BEGIN
+  ok 0
+>>> 689b1a1c s1 UPDATE nul SET z = (SELECT x FROM p o WHERE o.k = nul.v)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 4012432d s1 ROLLBACK
+  ok 0
+>>> eb607cb3 s1 BEGIN
+  ok 0
+>>> a088839c s1 DELETE nul FROM nul LEFT JOIN p0 o ON o.k = nul.v WHERE o.k IS NULL
+  ok 1
+>>> 31122b90 s1 ROLLBACK
+  ok 0
+>>> ea607b20 s1 BEGIN
+  ok 0
+>>> 7e718582 s1 UPDATE nul LEFT JOIN p0 o ON nul.v = o.k SET nul.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 32122d23 s1 ROLLBACK
+  ok 0
+>>> ed5e4142 s1 BEGIN
+  ok 0
+>>> 501a1399 s1 UPDATE nul JOIN p0 o ON o.k = nul.v SET nul.z = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 3f148031 s1 ROLLBACK
+  ok 0
+>>> ee5e42d5 s1 BEGIN
+  ok 0
+>>> 5e29fdc2 s1 DELETE FROM nul WHERE NOT EXISTS (SELECT 1 FROM p0 o WHERE o.k = nul.v)
+  ok 1
+>>> 3e147e9e s1 ROLLBACK
+  ok 0
+>>> eb5e3e1c s1 BEGIN
+  ok 0
+>>> 6d064db3 s1 DELETE FROM nul WHERE EXISTS (SELECT 1 FROM p0 o WHERE o.k = nul.v)
+  ok 1
+>>> 3d147d0b s1 ROLLBACK
+  ok 0
+>>> ec5e3faf s1 BEGIN
+  ok 0
+>>> a092ba77 s1 DELETE FROM nul WHERE v NOT IN (SELECT k FROM p0)
+  ok 0
+>>> 3c147b78 s1 ROLLBACK
+  ok 0
+>>> e95e3af6 s1 BEGIN
+  ok 0
+>>> e99d1062 s1 DELETE FROM nul WHERE v IN (SELECT k FROM p0)
+  ok 1
+>>> 4314867d s1 ROLLBACK
+  ok 0
+>>> ea5e3c89 s1 BEGIN
+  ok 0
+>>> 6cce21e6 s1 UPDATE nul SET z = (SELECT x FROM p0 o WHERE o.k = nul.v)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 421484ea s1 ROLLBACK
+  ok 0
+>>> e75e37d0 s1 BEGIN
+  ok 0
+>>> 43ab52bc s1 DELETE sp FROM sp LEFT JOIN p o ON o.k = sp.v WHERE o.k IS NULL
+  ok 0
+>>> 41148357 s1 ROLLBACK
+  ok 0
+>>> e85e3963 s1 BEGIN
+  ok 0
+>>> d7fec42a s1 UPDATE sp LEFT JOIN p o ON sp.v = o.k SET sp.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 401481c4 s1 ROLLBACK
+  ok 0
+>>> f55e4dda s1 BEGIN
+  ok 0
+>>> 607758f9 s1 UPDATE sp JOIN p o ON o.k = sp.v SET sp.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 37147399 s1 ROLLBACK
+  ok 0
+>>> f65e4f6d s1 BEGIN
+  ok 0
+>>> 4b5c464e s1 DELETE FROM sp WHERE NOT EXISTS (SELECT 1 FROM p o WHERE o.k = sp.v)
+  ok 0
+>>> 36147206 s1 ROLLBACK
+  ok 0
+>>> 1446eeee s1 BEGIN
+  ok 0
+>>> a4df6cbf s1 DELETE FROM sp WHERE EXISTS (SELECT 1 FROM p o WHERE o.k = sp.v)
+  ok 2
+>>> 775fcb7b s1 ROLLBACK
+  ok 0
+>>> 1546f081 s1 BEGIN
+  ok 0
+>>> a929df1d s1 DELETE FROM sp WHERE v NOT IN (SELECT k FROM p)
+  ok 0
+>>> 765fc9e8 s1 ROLLBACK
+  ok 0
+>>> 1246ebc8 s1 BEGIN
+  ok 0
+>>> e5c74112 s1 DELETE FROM sp WHERE v IN (SELECT k FROM p)
+  ok 2
+>>> 795fcea1 s1 ROLLBACK
+  ok 0
+>>> 1346ed5b s1 BEGIN
+  ok 0
+>>> b87e9736 s1 UPDATE sp SET z = (SELECT x FROM p o WHERE o.k = sp.v)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 785fcd0e s1 ROLLBACK
+  ok 0
+>>> 1846f53a s1 BEGIN
+  ok 0
+>>> 8b7938a8 s1 DELETE sp FROM sp LEFT JOIN p0 o ON o.k = sp.v WHERE o.k IS NULL
+  ok 0
+>>> 7b5fd1c7 s1 ROLLBACK
+  ok 0
+>>> 1946f6cd s1 BEGIN
+  ok 0
+>>> a06d0b38 s1 UPDATE sp LEFT JOIN p0 o ON sp.v = o.k SET sp.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 7a5fd034 s1 ROLLBACK
+  ok 0
+>>> 1646f214 s1 BEGIN
+  ok 0
+>>> 3cbf4531 s1 UPDATE sp JOIN p0 o ON o.k = sp.v SET sp.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 7d5fd4ed s1 ROLLBACK
+  ok 0
+>>> 1746f3a7 s1 BEGIN
+  ok 0
+>>> 12b09f38 s1 DELETE FROM sp WHERE NOT EXISTS (SELECT 1 FROM p0 o WHERE o.k = sp.v)
+  ok 0
+>>> 7c5fd35a s1 ROLLBACK
+  ok 0
+>>> 0c46e256 s1 BEGIN
+  ok 0
+>>> bec6c5ab s1 DELETE FROM sp WHERE EXISTS (SELECT 1 FROM p0 o WHERE o.k = sp.v)
+  ok 2
+>>> 6f5fbee3 s1 ROLLBACK
+  ok 0
+>>> 0d46e3e9 s1 BEGIN
+  ok 0
+>>> 7c0fb8c1 s1 DELETE FROM sp WHERE v NOT IN (SELECT k FROM p0)
+  ok 0
+>>> 6e5fbd50 s1 ROLLBACK
+  ok 0
+>>> 1a4936f7 s1 BEGIN
+  ok 0
+>>> f217103c s1 DELETE FROM sp WHERE v IN (SELECT k FROM p0)
+  ok 2
+>>> f15cb9f2 s1 ROLLBACK
+  ok 0
+>>> 19493564 s1 BEGIN
+  ok 0
+>>> abd17970 s1 UPDATE sp SET z = (SELECT x FROM p0 o WHERE o.k = sp.v)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> f25cbb85 s1 ROLLBACK
+  ok 0
+>>> 1c493a1d s1 BEGIN
+  ok 0
+>>> 01e4ba30 s1 DELETE blue FROM blue LEFT JOIN pe o ON o.k = blue.v WHERE o.k IS NULL
+  ok 2
+>>> ef5cb6cc s1 ROLLBACK
+  ok 0
+>>> 1b49388a s1 BEGIN
+  ok 0
+>>> 858f6f88 s1 UPDATE blue LEFT JOIN pe o ON blue.v = o.k SET blue.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> f05cb85f s1 ROLLBACK
+  ok 0
+>>> 164930ab s1 BEGIN
+  ok 0
+>>> ac0b760f s1 UPDATE blue JOIN pe o ON o.k = blue.v SET blue.z = 1
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ed5cb3a6 s1 ROLLBACK
+  ok 0
+>>> 15492f18 s1 BEGIN
+  ok 0
+>>> 6aaa278f s1 DELETE FROM blue WHERE NOT EXISTS (SELECT 1 FROM pe o WHERE o.k = blue.v)
+  ok 2
+>>> ee5cb539 s1 ROLLBACK
+  ok 0
+>>> 184933d1 s1 BEGIN
+  ok 0
+>>> 0482c0cc s1 DELETE FROM blue WHERE EXISTS (SELECT 1 FROM pe o WHERE o.k = blue.v)
+  ok 0
+>>> eb5cb080 s1 ROLLBACK
+  ok 0
+>>> 1749323e s1 BEGIN
+  ok 0
+>>> 77b2b6c7 s1 DELETE FROM blue WHERE v NOT IN (SELECT k FROM pe)
+  ok 2
+>>> ec5cb213 s1 ROLLBACK
+  ok 0
+>>> 12492a5f s1 BEGIN
+  ok 0
+>>> 4e29e5c6 s1 DELETE FROM blue WHERE v IN (SELECT k FROM pe)
+  ok 0
+>>> f95cc68a s1 ROLLBACK
+  ok 0
+>>> 114928cc s1 BEGIN
+  ok 0
+>>> 4ab92b09 s1 UPDATE blue SET z = (SELECT x FROM pe o WHERE o.k = blue.v)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> fa5cc81d s1 ROLLBACK
+  ok 0
+>>> 08425edc s1 BEGIN
+  ok 0
+>>> aba0bd80 s1 DELETE blue FROM blue LEFT JOIN q o ON o.k = blue.v WHERE o.k IS NULL
+  ok 1
+>>> eb5a71e9 s1 ROLLBACK
+  ok 0
+>>> 0942606f s1 BEGIN
+  ok 0
+>>> 51597e34 s1 UPDATE blue LEFT JOIN q o ON blue.v = o.k SET blue.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> ea5a7056 s1 ROLLBACK
+  ok 0
+>>> 0a426202 s1 BEGIN
+  ok 0
+>>> 091749b1 s1 UPDATE blue JOIN q o ON o.k = blue.v SET blue.z = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e95a6ec3 s1 ROLLBACK
+  ok 0
+>>> 0b426395 s1 BEGIN
+  ok 0
+>>> 8c97ad03 s1 DELETE FROM blue WHERE NOT EXISTS (SELECT 1 FROM q o WHERE o.k = blue.v)
+  ok 1
+>>> e85a6d30 s1 ROLLBACK
+  ok 0
+>>> 04425890 s1 BEGIN
+  ok 0
+>>> 5137931a s1 DELETE FROM blue WHERE EXISTS (SELECT 1 FROM q o WHERE o.k = blue.v)
+  ok 1
+>>> ef5a7835 s1 ROLLBACK
+  ok 0
+>>> 05425a23 s1 BEGIN
+  ok 0
+>>> 7a49507d s1 DELETE FROM blue WHERE v NOT IN (SELECT k FROM q)
+  ok 1
+>>> ee5a76a2 s1 ROLLBACK
+  ok 0
+>>> 06425bb6 s1 BEGIN
+  ok 0
+>>> 6d95fbc2 s1 DELETE FROM blue WHERE v IN (SELECT k FROM q)
+  ok 1
+>>> ed5a750f s1 ROLLBACK
+  ok 0
+>>> 07425d49 s1 BEGIN
+  ok 0
+>>> a010dd69 s1 UPDATE blue SET z = (SELECT x FROM q o WHERE o.k = blue.v)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> ec5a737c s1 ROLLBACK
+  ok 0
+>>> 10426b74 s1 BEGIN
+  ok 0
+>>> 1a7f47f4 s1 DELETE blue FROM blue LEFT JOIN u o ON o.k = blue.v WHERE o.k IS NULL
+  ok 1
+>>> f35a7e81 s1 ROLLBACK
+  ok 0
+>>> 11426d07 s1 BEGIN
+  ok 0
+>>> ac7063c0 s1 UPDATE blue LEFT JOIN u o ON blue.v = o.k SET blue.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> f25a7cee s1 ROLLBACK
+  ok 0
+>>> 0e44a6e5 s1 BEGIN
+  ok 0
+>>> a8ee14bd s1 UPDATE blue JOIN u o ON o.k = blue.v SET blue.z = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> e55829e0 s1 ROLLBACK
+  ok 0
+>>> 0d44a552 s1 BEGIN
+  ok 0
+>>> a8e8eb97 s1 DELETE FROM blue WHERE NOT EXISTS (SELECT 1 FROM u o WHERE o.k = blue.v)
+  ok 1
+>>> e6582b73 s1 ROLLBACK
+  ok 0
+>>> 0c44a3bf s1 BEGIN
+  ok 0
+>>> 0c84a30e s1 DELETE FROM blue WHERE EXISTS (SELECT 1 FROM u o WHERE o.k = blue.v)
+  ok 1
+>>> e7582d06 s1 ROLLBACK
+  ok 0
+>>> 0b44a22c s1 BEGIN
+  ok 0
+>>> 5b991961 s1 DELETE FROM blue WHERE v NOT IN (SELECT k FROM u)
+  ok 1
+>>> e8582e99 s1 ROLLBACK
+  ok 0
+>>> 0a44a099 s1 BEGIN
+  ok 0
+>>> db4fcf6e s1 DELETE FROM blue WHERE v IN (SELECT k FROM u)
+  ok 1
+>>> e958302c s1 ROLLBACK
+  ok 0
+>>> 09449f06 s1 BEGIN
+  ok 0
+>>> f4f46165 s1 UPDATE blue SET z = (SELECT x FROM u o WHERE o.k = blue.v)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> ea5831bf s1 ROLLBACK
+  ok 0
+>>> 08449d73 s1 BEGIN
+  ok 0
+>>> 0e59f761 s1 DELETE blue FROM blue LEFT JOIN f o ON o.k = blue.v WHERE o.k IS NULL
+  ok 1
+>>> eb583352 s1 ROLLBACK
+  ok 0
+>>> 07449be0 s1 BEGIN
+  ok 0
+>>> 784c20ff s1 UPDATE blue LEFT JOIN f o ON blue.v = o.k SET blue.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> ec5834e5 s1 ROLLBACK
+  ok 0
+>>> 1644b37d s1 BEGIN
+  ok 0
+>>> 61dee44e s1 UPDATE blue JOIN f o ON o.k = blue.v SET blue.z = 1
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> ed583678 s1 ROLLBACK
+  ok 0
+>>> 1544b1ea s1 BEGIN
+  ok 0
+>>> 91cd2c3e s1 DELETE FROM blue WHERE NOT EXISTS (SELECT 1 FROM f o WHERE o.k = blue.v)
+  ok 1
+>>> ee58380b s1 ROLLBACK
+  ok 0
+>>> 9c3d37aa s1 BEGIN
+  ok 0
+>>> 45854807 s1 DELETE FROM blue WHERE EXISTS (SELECT 1 FROM f o WHERE o.k = blue.v)
+  ok 1
+>>> ef6982bf s1 ROLLBACK
+  ok 0
+>>> 9d3d393d s1 BEGIN
+  ok 0
+>>> 7946b75a s1 DELETE FROM blue WHERE v NOT IN (SELECT k FROM f)
+  ok 1
+>>> ee69812c s1 ROLLBACK
+  ok 0
+>>> 9a3d3484 s1 BEGIN
+  ok 0
+>>> 0b6e9985 s1 DELETE FROM blue WHERE v IN (SELECT k FROM f)
+  ok 1
+>>> f16985e5 s1 ROLLBACK
+  ok 0
+>>> 9b3d3617 s1 BEGIN
+  ok 0
+>>> e5c27310 s1 UPDATE blue SET z = (SELECT x FROM f o WHERE o.k = blue.v)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> f0698452 s1 ROLLBACK
+  ok 0
+>>> 983d315e s1 BEGIN
+  ok 0
+>>> f9fe94c6 s1 DELETE blue FROM blue LEFT JOIN w o ON o.k = blue.v WHERE o.k IS NULL
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> eb697c73 s1 ROLLBACK
+  ok 0
+>>> 993d32f1 s1 BEGIN
+  ok 0
+>>> 919ff06e s1 UPDATE blue LEFT JOIN w o ON blue.v = o.k SET blue.z = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> ea697ae0 s1 ROLLBACK
+  ok 0
+>>> 963d2e38 s1 BEGIN
+  ok 0
+>>> e0fba2ff s1 UPDATE blue JOIN w o ON o.k = blue.v SET blue.z = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> ed697f99 s1 ROLLBACK
+  ok 0
+>>> 973d2fcb s1 BEGIN
+  ok 0
+>>> 21aa8291 s1 DELETE FROM blue WHERE NOT EXISTS (SELECT 1 FROM w o WHERE o.k = blue.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> ec697e06 s1 ROLLBACK
+  ok 0
+>>> 943d2b12 s1 BEGIN
+  ok 0
+>>> 2155315c s1 DELETE FROM blue WHERE EXISTS (SELECT 1 FROM w o WHERE o.k = blue.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> f7698f57 s1 ROLLBACK
+  ok 0
+>>> 953d2ca5 s1 BEGIN
+  ok 0
+>>> 6f6062ef s1 DELETE FROM blue WHERE v NOT IN (SELECT k FROM w)
+  ok 1
+>>> f6698dc4 s1 ROLLBACK
+  ok 0
+>>> 823f4d53 s1 BEGIN
+  ok 0
+>>> 32f17980 s1 DELETE FROM blue WHERE v IN (SELECT k FROM w)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> e9673ab6 s1 ROLLBACK
+  ok 0
+>>> 813f4bc0 s1 BEGIN
+  ok 0
+>>> f60834db s1 UPDATE blue SET z = (SELECT x FROM w o WHERE o.k = blue.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> ea673c49 s1 ROLLBACK
+  ok 0
+>>> 843f5079 s1 BEGIN
+  ok 0
+>>> 51f7c9b7 s1 DELETE blue FROM blue LEFT JOIN d o ON o.k = blue.v WHERE o.k IS NULL
+  error 1366 HY000 Incorrect decimal value: 'blue' for column 'k' at row 1
+>>> e7673790 s1 ROLLBACK
+  ok 0
+>>> 833f4ee6 s1 BEGIN
+  ok 0
+>>> 8b29bad9 s1 UPDATE blue LEFT JOIN d o ON blue.v = o.k SET blue.z = 1
+  error 1366 HY000 Incorrect decimal value: 'blue' for column 'k' at row 2
+>>> e8673923 s1 ROLLBACK
+  ok 0
+>>> 863f539f s1 BEGIN
+  ok 0
+>>> 03736a64 s1 UPDATE blue JOIN d o ON o.k = blue.v SET blue.z = 1
+  error 1366 HY000 Incorrect decimal value: 'blue' for column 'k' at row 2
+>>> ed674102 s1 ROLLBACK
+  ok 0
+>>> 853f520c s1 BEGIN
+  ok 0
+>>> bee7500c s1 DELETE FROM blue WHERE NOT EXISTS (SELECT 1 FROM d o WHERE o.k = blue.v)
+  error 1366 HY000 Incorrect decimal value: 'blue' for column 'k' at row 1
+>>> ee674295 s1 ROLLBACK
+  ok 0
+>>> 883f56c5 s1 BEGIN
+  ok 0
+>>> 5bd15281 s1 DELETE FROM blue WHERE EXISTS (SELECT 1 FROM d o WHERE o.k = blue.v)
+  error 1366 HY000 Incorrect decimal value: 'blue' for column 'k' at row 1
+>>> eb673ddc s1 ROLLBACK
+  ok 0
+>>> 873f5532 s1 BEGIN
+  ok 0
+>>> d0e8616c s1 DELETE FROM blue WHERE v NOT IN (SELECT k FROM d)
+  error 1366 HY000 Incorrect decimal value: 'blue' for column 'k' at row 1
+>>> ec673f6f s1 ROLLBACK
+  ok 0
+>>> 8a3f59eb s1 BEGIN
+  ok 0
+>>> 52081543 s1 DELETE FROM blue WHERE v IN (SELECT k FROM d)
+  error 1366 HY000 Incorrect decimal value: 'blue' for column 'k' at row 1
+>>> f167474e s1 ROLLBACK
+  ok 0
+>>> 893f5858 s1 BEGIN
+  ok 0
+>>> 2794bb82 s1 UPDATE blue SET z = (SELECT x FROM d o WHERE o.k = blue.v)
+  error 1366 HY000 Incorrect decimal value: 'blue' for column 'k' at row 1
+>>> f26748e1 s1 ROLLBACK
+  ok 0
+>>> 1037de18 s1 BEGIN
+  ok 0
+>>> 7d16e7a3 s1 UPDATE blue LEFT JOIN p o ON o.k = blue.v AND o.x > 0 SET blue.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 83645b8d s1 ROLLBACK
+  ok 0
+>>> 1137dfab s1 BEGIN
+  ok 0
+>>> c6a012fd s1 UPDATE blue LEFT JOIN p o ON o.k >= blue.v SET blue.z = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 826459fa s1 ROLLBACK
+  ok 0
+>>> 1237e13e s1 BEGIN
+  ok 0
+>>> 87b1e096 s1 UPDATE blue LEFT JOIN p o ON o.k + 0 = blue.v SET blue.z = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 81645867 s1 ROLLBACK
+  ok 0
+>>> 1337e2d1 s1 BEGIN
+  ok 0
+>>> 504131e0 s1 UPDATE blue LEFT JOIN p o ON o.k = blue.v OR o.k = 5 SET blue.z = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 806456d4 s1 ROLLBACK
+  ok 0
+>>> 1437e464 s1 BEGIN
+  ok 0
+>>> c4ee87a2 s1 UPDATE p o LEFT JOIN blue ON o.k = blue.v SET o.x = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 7f645541 s1 ROLLBACK
+  ok 0
+>>> 1537e5f7 s1 BEGIN
+  ok 0
+>>> 1270c722 s1 DELETE FROM p WHERE k NOT IN (SELECT v FROM blue)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 7e6453ae s1 ROLLBACK
+  ok 0
+>>> 1637e78a s1 BEGIN
+  ok 0
+>>> 74c466f6 s1 DELETE FROM p WHERE NOT EXISTS (SELECT 1 FROM blue WHERE blue.v = p.k)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 7d64521b s1 ROLLBACK
+  ok 0
+>>> 1737e91d s1 BEGIN
+  ok 0
+>>> ca2c8c53 s1 INSERT INTO pe SELECT m.id, 1 FROM blue m LEFT JOIN p o ON o.k = m.v WHERE o.k IS NULL
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7c645088 s1 ROLLBACK
+  ok 0
+>>> 0837d180 s1 BEGIN
+  ok 0
+>>> 46cd04c5 s1 DELETE FROM blue WHERE id = 1 AND v NOT IN (SELECT k FROM p) OR id = 2 AND v IN (SELECT k FROM p)
+  ok 0
+>>> 7b644ef5 s1 ROLLBACK
+  ok 0
+>>> 0937d313 s1 BEGIN
+  ok 0
+>>> b40b5fdf s1 UPDATE x99 LEFT JOIN p o ON o.k = x99.v AND o.x > 0 SET x99.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 7a644d62 s1 ROLLBACK
+  ok 0
+>>> 963aefa1 s1 BEGIN
+  ok 0
+>>> 5fe28b79 s1 UPDATE x99 LEFT JOIN p o ON o.k >= x99.v SET x99.z = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '99x'
+>>> 7d621384 s1 ROLLBACK
+  ok 0
+>>> 953aee0e s1 BEGIN
+  ok 0
+>>> e445e112 s1 UPDATE x99 LEFT JOIN p o ON o.k + 0 = x99.v SET x99.z = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '99x'
+>>> 7e621517 s1 ROLLBACK
+  ok 0
+>>> 943aec7b s1 BEGIN
+  ok 0
+>>> 898d56e2 s1 UPDATE x99 LEFT JOIN p o ON o.k = x99.v OR o.k = 5 SET x99.z = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '99x'
+>>> 7f6216aa s1 ROLLBACK
+  ok 0
+>>> 933aeae8 s1 BEGIN
+  ok 0
+>>> 5b970cba s1 UPDATE p o LEFT JOIN x99 ON o.k = x99.v SET o.x = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '99x'
+>>> 8062183d s1 ROLLBACK
+  ok 0
+>>> 9a3af5ed s1 BEGIN
+  ok 0
+>>> 66764516 s1 DELETE FROM p WHERE k NOT IN (SELECT v FROM x99)
+  error 1292 22007 Truncated incorrect DOUBLE value: '99x'
+>>> 79620d38 s1 ROLLBACK
+  ok 0
+>>> 993af45a s1 BEGIN
+  ok 0
+>>> 71850e68 s1 DELETE FROM p WHERE NOT EXISTS (SELECT 1 FROM x99 WHERE x99.v = p.k)
+  error 1292 22007 Truncated incorrect DOUBLE value: '99x'
+>>> 7a620ecb s1 ROLLBACK
+  ok 0
+>>> 983af2c7 s1 BEGIN
+  ok 0
+>>> 67d9a5df s1 INSERT INTO pe SELECT m.id, 1 FROM x99 m LEFT JOIN p o ON o.k = m.v WHERE o.k IS NULL
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 7b62105e s1 ROLLBACK
+  ok 0
+>>> 973af134 s1 BEGIN
+  ok 0
+>>> 5ef01271 s1 DELETE FROM x99 WHERE id = 1 AND v NOT IN (SELECT k FROM p) OR id = 2 AND v IN (SELECT k FROM p)
+  ok 0
+>>> 7c6211f1 s1 ROLLBACK
+  ok 0
+>>> 8e3ae309 s1 BEGIN
+  ok 0
+>>> cff16b93 s1 DELETE lots FROM lots LEFT JOIN p o ON o.k = lots.v WHERE o.k IS NULL
+  ok 1498
+>>> 756206ec s1 ROLLBACK
+  ok 0
+>>> 8d3ae176 s1 BEGIN
+  ok 0
+>>> dccb5045 s1 UPDATE lots LEFT JOIN p o ON lots.v = o.k SET lots.z = 1
+  ok 1500 Rows matched: 1500  Changed: 1500  Warnings: 0
+>>> 7662087f s1 ROLLBACK
+  ok 0
+>>> 04334e06 s1 BEGIN
+  ok 0
+>>> 1a6ebc50 s1 UPDATE lots JOIN p o ON o.k = lots.v SET lots.z = 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 67733a03 s1 ROLLBACK
+  ok 0
+>>> 05334f99 s1 BEGIN
+  ok 0
+>>> 36744f7c s1 DELETE FROM lots WHERE NOT EXISTS (SELECT 1 FROM p o WHERE o.k = lots.v)
+  ok 1498
+>>> 66733870 s1 ROLLBACK
+  ok 0
+>>> 02334ae0 s1 BEGIN
+  ok 0
+>>> 7a2b1621 s1 DELETE FROM lots WHERE EXISTS (SELECT 1 FROM p o WHERE o.k = lots.v)
+  ok 2
+>>> 69733d29 s1 ROLLBACK
+  ok 0
+>>> 03334c73 s1 BEGIN
+  ok 0
+>>> f4c9bb40 s1 DELETE FROM lots WHERE v NOT IN (SELECT k FROM p)
+  ok 1498
+>>> 68733b96 s1 ROLLBACK
+  ok 0
+>>> 08335452 s1 BEGIN
+  ok 0
+>>> 308122ff s1 DELETE FROM lots WHERE v IN (SELECT k FROM p)
+  ok 2
+>>> 6b73404f s1 ROLLBACK
+  ok 0
+>>> 093355e5 s1 BEGIN
+  ok 0
+>>> 174bdc46 s1 UPDATE lots SET z = (SELECT x FROM p o WHERE o.k = lots.v)
+  ok 1500 Rows matched: 1500  Changed: 1500  Warnings: 0
+>>> 6a733ebc s1 ROLLBACK
+  ok 0
+>>> 0633512c s1 BEGIN
+  ok 0
+>>> 00403590 s1 DELETE lots FROM lots LEFT JOIN q o ON o.k = lots.v WHERE o.k IS NULL
+  ok 1498
+>>> 6d734375 s1 ROLLBACK
+  ok 0
+>>> 073352bf s1 BEGIN
+  ok 0
+>>> c7d2ed30 s1 UPDATE lots LEFT JOIN q o ON lots.v = o.k SET lots.z = 1
+  ok 1500 Rows matched: 1500  Changed: 1500  Warnings: 0
+>>> 6c7341e2 s1 ROLLBACK
+  ok 0
+>>> 0c335a9e s1 BEGIN
+  ok 0
+>>> 31ac9285 s1 UPDATE lots JOIN q o ON o.k = lots.v SET lots.z = 1
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 6f73469b s1 ROLLBACK
+  ok 0
+>>> 0d335c31 s1 BEGIN
+  ok 0
+>>> 24289583 s1 DELETE FROM lots WHERE NOT EXISTS (SELECT 1 FROM q o WHERE o.k = lots.v)
+  ok 1498
+>>> 6e734508 s1 ROLLBACK
+  ok 0
+>>> 0a35960f s1 BEGIN
+  ok 0
+>>> 0822f02a s1 DELETE FROM lots WHERE EXISTS (SELECT 1 FROM q o WHERE o.k = lots.v)
+  ok 2
+>>> 8171245a s1 ROLLBACK
+  ok 0
+>>> 0935947c s1 BEGIN
+  ok 0
+>>> f17548d5 s1 DELETE FROM lots WHERE v NOT IN (SELECT k FROM q)
+  ok 1498
+>>> 827125ed s1 ROLLBACK
+  ok 0
+>>> 0c359935 s1 BEGIN
+  ok 0
+>>> 22e02dda s1 DELETE FROM lots WHERE v IN (SELECT k FROM q)
+  ok 2
+>>> 7f712134 s1 ROLLBACK
+  ok 0
+>>> 0b3597a2 s1 BEGIN
+  ok 0
+>>> eef8ab2d s1 UPDATE lots SET z = (SELECT x FROM q o WHERE o.k = lots.v)
+  ok 1500 Rows matched: 1500  Changed: 1500  Warnings: 0
+>>> 807122c7 s1 ROLLBACK
+  ok 0
+>>> f03bca64 s1 SELECT m.id, o.k FROM blue m LEFT JOIN p0 o ON o.k = m.v ORDER BY 1, 2
+# id long(11) charset 63 not_null no_default_value from test.m (blue.id)
+# k long(11) charset 63 no_default_value from test.o (p0.k)
+  = id | k
+  1 | 1
+  2 | 0
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: 'blue'
+>>> 11687ff8 s1 SELECT id FROM blue WHERE v NOT IN (SELECT k FROM p) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.blue
+  = id
+  2
+  rows 1
+>>> 632fc905 s1 SELECT id FROM x2 WHERE v IN (SELECT k FROM p) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.x2
+  = id
+  1
+  2
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> fd715d98 s1 SELECT id FROM frac WHERE v IN (SELECT k FROM w) ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.frac
+  = id
+  1
+  rows 1

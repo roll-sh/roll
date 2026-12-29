@@ -5,7 +5,7 @@
 //! ```text
 //! ROLL_COMPAT=record ROLL_COMPAT_URL=mysql://root@127.0.0.1:3307   the real server: writes the records
 //! ROLL_COMPAT=verify ROLL_COMPAT_URL=…    the real server again: every answer as recorded
-//! ROLL_COMPAT=check                       roll mysql, in this process: right, or in pending.txt
+//! ROLL_COMPAT=check                       roll mysql, in this process: right, or in pending.txt. The same as saying nothing
 //! ROLL_COMPAT=accept                      the same, then writes pending.txt and STATUS.md
 //! ROLL_COMPAT=params ROLL_COMPAT_URL=…    both servers, each statement prepared and its literals as parameters
 //! ROLL_COMPAT_NUMBERS=doubles             how those send numbers: typed as Go and Java, texts as PHP, doubles as Node's
@@ -405,7 +405,8 @@ impl Wrong {
 /// Plays every script at `ROLL_COMPAT_URL`.
 #[tokio::test(flavor = "multi_thread")]
 async fn answers_are_the_real_servers() {
-    let Ok(mode) = std::env::var("ROLL_COMPAT") else { return };
+    // (Unless somebody says otherwise it is checked, so that a gate can't be green with a difference that nobody looked at.)
+    let mode = std::env::var("ROLL_COMPAT").unwrap_or_else(|_| "check".into());
     assert!(["record", "verify", "check", "accept", "params"].contains(&mode.as_str()), "ROLL_COMPAT={mode}");
     let url = std::env::var("ROLL_COMPAT_URL").ok();
     assert!(url.is_some() || mode == "check" || mode == "accept", "ROLL_COMPAT_URL: the real server");

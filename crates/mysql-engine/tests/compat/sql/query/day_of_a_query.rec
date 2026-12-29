@@ -1,0 +1,347 @@
+>>> c6e8b1a6 s1 CREATE TABLE a (id INT PRIMARY KEY, d DATE, t DATETIME, z INT DEFAULT 0, KEY (d), KEY (t))
+  ok 0
+>>> 6ca0c23a s1 INSERT INTO a VALUES (1, '2024-02-29', '2024-02-29 10:00:00', 0), (2, '1999-12-31', '1999-12-31 23:5
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 6e219b60 s1 CREATE TABLE b (id INT PRIMARY KEY, y YEAR, i INT, k INT)
+  ok 0
+>>> 93e20c6f s1 INSERT INTO b VALUES (1, 2024, 20240229, 1), (2, 1999, 5, 2), (3, NULL, NULL, 3), (4, 2024, 20240101
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> a0a54da1 s1 UPDATE a SET z = z + 1 WHERE d = (SELECT y FROM b WHERE id = 1)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 2
+>>> 39ae785a s1 SELECT id FROM a WHERE d = (SELECT y FROM b WHERE id = 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 2
+>>> e077ab4a s1 UPDATE a SET z = z + 1 WHERE d = (SELECT y FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect date value: '1999' for column 'd' at row 2
+>>> d90e7575 s1 SELECT id FROM a WHERE d = (SELECT y FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '1999' for column 'd' at row 2
+  warning 1292 Incorrect date value: '1999' for column 'd' at row 2
+  warning 1292 Incorrect date value: '1999' for column 'd' at row 2
+>>> ceacadb2 s1 UPDATE a SET z = z + 1 WHERE d <=> (SELECT y FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect date value: '1999' for column 'd' at row 2
+>>> c2674439 s1 SELECT id FROM a WHERE d <=> (SELECT y FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '1999' for column 'd' at row 2
+  warning 1292 Incorrect date value: '1999' for column 'd' at row 2
+>>> 2ab2fc0c s1 UPDATE a SET z = z + 1 WHERE d = (SELECT y FROM b WHERE b.id = a.id)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 96ce229d s1 SELECT id FROM a WHERE d = (SELECT y FROM b WHERE b.id = a.id) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> fd24fca4 s1 UPDATE a SET z = z + 1 WHERE d = (SELECT MAX(y) FROM b)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 2
+>>> 326f0f7b s1 SELECT id FROM a WHERE d = (SELECT MAX(y) FROM b) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2024' for column 'd' at row 2
+>>> 58a472a7 s1 UPDATE a SET z = z + 1 WHERE d < (SELECT y FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect date value: '1999' for column 'd' at row 2
+>>> ca246818 s1 SELECT id FROM a WHERE d < (SELECT y FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '1999' for column 'd' at row 2
+>>> ec57b344 s1 UPDATE b SET k = k + 1 WHERE EXISTS (SELECT 1 FROM a WHERE a.d = b.y)
+  error 1292 22007 Incorrect date value: '2024' for column 'd' at row 1
+>>> b7d7f59d s1 UPDATE a JOIN b ON a.d = b.y SET a.z = a.z + 1
+  error 1292 22007 Incorrect date value: '2024' for column 'd' at row 1
+>>> ea42c311 s1 UPDATE a SET z = z + 1 WHERE d = (SELECT i FROM b WHERE id = 1)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 0a6e160a s1 SELECT id FROM a WHERE d = (SELECT i FROM b WHERE id = 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> f069177a s1 UPDATE a SET z = z + 1 WHERE d = (SELECT i FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+>>> 1b8a9d25 s1 SELECT id FROM a WHERE d = (SELECT i FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+>>> f1768fc2 s1 UPDATE a SET z = z + 1 WHERE d <=> (SELECT i FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+>>> 6d91b7e9 s1 SELECT id FROM a WHERE d <=> (SELECT i FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+>>> 9f0b6b7c s1 UPDATE a SET z = z + 1 WHERE d = (SELECT i FROM b WHERE b.id = a.id)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> e3db97cd s1 SELECT id FROM a WHERE d = (SELECT i FROM b WHERE b.id = a.id) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  4
+  rows 2
+>>> b8006fb4 s1 UPDATE a SET z = z + 1 WHERE d = (SELECT MAX(i) FROM b)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 16f8e06b s1 SELECT id FROM a WHERE d = (SELECT MAX(i) FROM b) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 935a7c37 s1 UPDATE a SET z = z + 1 WHERE d < (SELECT i FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+>>> d73eb168 s1 SELECT id FROM a WHERE d < (SELECT i FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+>>> 83406294 s1 UPDATE b SET k = k + 1 WHERE EXISTS (SELECT 1 FROM a WHERE a.d = b.i)
+  error 1292 22007 Incorrect date value: '5' for column 'd' at row 2
+>>> 71ad906d s1 UPDATE a JOIN b ON a.d = b.i SET a.z = a.z + 1
+  error 1292 22007 Incorrect date value: '5' for column 'd' at row 2
+>>> 68983086 s1 UPDATE a SET z = z + 1 WHERE d = (SELECT i + 0 FROM b WHERE id = 1)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 7b41a799 s1 SELECT id FROM a WHERE d = (SELECT i + 0 FROM b WHERE id = 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 1691a3cd s1 UPDATE a SET z = z + 1 WHERE d = (SELECT i + 0 FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+>>> 94498d9e s1 SELECT id FROM a WHERE d = (SELECT i + 0 FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+>>> fe2e6265 s1 UPDATE a SET z = z + 1 WHERE d <=> (SELECT i + 0 FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+>>> 879879b2 s1 SELECT id FROM a WHERE d <=> (SELECT i + 0 FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+>>> 8fbde7d1 s1 UPDATE a SET z = z + 1 WHERE d = (SELECT i + 0 FROM b WHERE b.id = a.id)
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 6ffaea74 s1 SELECT id FROM a WHERE d = (SELECT i + 0 FROM b WHERE b.id = a.id) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  4
+  rows 2
+>>> ab9f371f s1 UPDATE a SET z = z + 1 WHERE d = (SELECT MAX(i + 0) FROM b)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 9da4ab44 s1 SELECT id FROM a WHERE d = (SELECT MAX(i + 0) FROM b) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> cdcfe018 s1 UPDATE a SET z = z + 1 WHERE d < (SELECT i + 0 FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+>>> 9d364973 s1 SELECT id FROM a WHERE d < (SELECT i + 0 FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '5' for column 'd' at row 2
+>>> 18ed1f67 s1 UPDATE b SET k = k + 1 WHERE EXISTS (SELECT 1 FROM a WHERE a.d = b.i + 0)
+  error 1292 22007 Incorrect date value: '5' for column 'd' at row 2
+>>> 5d47688c s1 UPDATE a JOIN b ON a.d = b.i + 0 SET a.z = a.z + 1
+  error 1292 22007 Incorrect date value: '5' for column 'd' at row 2
+>>> 15912e91 s1 UPDATE a SET z = z + 1 WHERE t = (SELECT y FROM b WHERE id = 1)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 2
+>>> 5c222b4a s1 SELECT id FROM a WHERE t = (SELECT y FROM b WHERE id = 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 2
+>>> 1bb782fa s1 UPDATE a SET z = z + 1 WHERE t = (SELECT y FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '1999' for column 't' at row 2
+>>> 4658d465 s1 SELECT id FROM a WHERE t = (SELECT y FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '1999' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '1999' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '1999' for column 't' at row 2
+>>> 3a5d1fe2 s1 UPDATE a SET z = z + 1 WHERE t <=> (SELECT y FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '1999' for column 't' at row 2
+>>> 36bc88e9 s1 SELECT id FROM a WHERE t <=> (SELECT y FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '1999' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '1999' for column 't' at row 2
+>>> 7c17cdfc s1 UPDATE a SET z = z + 1 WHERE t = (SELECT y FROM b WHERE b.id = a.id)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 407c228d s1 SELECT id FROM a WHERE t = (SELECT y FROM b WHERE b.id = a.id) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 061fbc74 s1 UPDATE a SET z = z + 1 WHERE t = (SELECT MAX(y) FROM b)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 2
+>>> b327854b s1 SELECT id FROM a WHERE t = (SELECT MAX(y) FROM b) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '2024' for column 't' at row 2
+>>> 2e72e417 s1 UPDATE a SET z = z + 1 WHERE t < (SELECT y FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '1999' for column 't' at row 2
+>>> 631bc048 s1 SELECT id FROM a WHERE t < (SELECT y FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '1999' for column 't' at row 2
+>>> a4532c94 s1 UPDATE b SET k = k + 1 WHERE EXISTS (SELECT 1 FROM a WHERE a.t = b.y)
+  error 1292 22007 Incorrect datetime value: '2024' for column 't' at row 1
+>>> a1a828ed s1 UPDATE a JOIN b ON a.t = b.y SET a.z = a.z + 1
+  error 1292 22007 Incorrect datetime value: '2024' for column 't' at row 1
+>>> cbf3b921 s1 UPDATE a SET z = z + 1 WHERE t = (SELECT i FROM b WHERE id = 1)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 297d319a s1 SELECT id FROM a WHERE t = (SELECT i FROM b WHERE id = 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 0bc616ca s1 UPDATE a SET z = z + 1 WHERE t = (SELECT i FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+>>> 3b6396b5 s1 SELECT id FROM a WHERE t = (SELECT i FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+>>> e4227a52 s1 UPDATE a SET z = z + 1 WHERE t <=> (SELECT i FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+>>> 8b921539 s1 SELECT id FROM a WHERE t <=> (SELECT i FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+>>> 07bf5e8c s1 UPDATE a SET z = z + 1 WHERE t = (SELECT i FROM b WHERE b.id = a.id)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> fb48ad5d s1 SELECT id FROM a WHERE t = (SELECT i FROM b WHERE b.id = a.id) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 12693064 s1 UPDATE a SET z = z + 1 WHERE t = (SELECT MAX(i) FROM b)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f4b3dedb s1 SELECT id FROM a WHERE t = (SELECT MAX(i) FROM b) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> de0d1b07 s1 UPDATE a SET z = z + 1 WHERE t < (SELECT i FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+>>> 7e40dcf8 s1 SELECT id FROM a WHERE t < (SELECT i FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+>>> 0d6a7d44 s1 UPDATE b SET k = k + 1 WHERE EXISTS (SELECT 1 FROM a WHERE a.t = b.i)
+  error 1292 22007 Incorrect datetime value: '5' for column 't' at row 1
+>>> e7d28e1d s1 UPDATE a JOIN b ON a.t = b.i SET a.z = a.z + 1
+  error 1292 22007 Incorrect datetime value: '5' for column 't' at row 1
+>>> 61a803f6 s1 UPDATE a SET z = z + 1 WHERE t = (SELECT i + 0 FROM b WHERE id = 1)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8a5f2889 s1 SELECT id FROM a WHERE t = (SELECT i + 0 FROM b WHERE id = 1) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 48afafbd s1 UPDATE a SET z = z + 1 WHERE t = (SELECT i + 0 FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+>>> 31ba040e s1 SELECT id FROM a WHERE t = (SELECT i + 0 FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+>>> b72dc255 s1 UPDATE a SET z = z + 1 WHERE t <=> (SELECT i + 0 FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+>>> 033f9a62 s1 SELECT id FROM a WHERE t <=> (SELECT i + 0 FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+>>> 8f5a8001 s1 UPDATE a SET z = z + 1 WHERE t = (SELECT i + 0 FROM b WHERE b.id = a.id)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8f4b2de4 s1 SELECT id FROM a WHERE t = (SELECT i + 0 FROM b WHERE b.id = a.id) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> f4a6deef s1 UPDATE a SET z = z + 1 WHERE t = (SELECT MAX(i + 0) FROM b)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 26d3f494 s1 SELECT id FROM a WHERE t = (SELECT MAX(i + 0) FROM b) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 2609f408 s1 UPDATE a SET z = z + 1 WHERE t < (SELECT i + 0 FROM b WHERE id = 2)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+>>> df104863 s1 SELECT id FROM a WHERE t < (SELECT i + 0 FROM b WHERE id = 2) ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 2
+>>> 53972677 s1 UPDATE b SET k = k + 1 WHERE EXISTS (SELECT 1 FROM a WHERE a.t = b.i + 0)
+  error 1292 22007 Incorrect datetime value: '5' for column 't' at row 1
+>>> 437b335c s1 UPDATE a JOIN b ON a.t = b.i + 0 SET a.z = a.z + 1
+  error 1292 22007 Incorrect datetime value: '5' for column 't' at row 1
+>>> 5abb9d7a s1 SELECT id, z FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# z long(11) charset 63 from test.a
+  = id | z
+  1 | 6
+  2 | 0
+  3 | 0
+  4 | 2
+  5 | 0
+  rows 5
+>>> 78e6c5fe s1 SELECT id, k FROM b ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+# k long(11) charset 63 from test.b
+  = id | k
+  1 | 1
+  2 | 2
+  3 | 3
+  4 | 4
+  rows 4
+>>> 0d8d44fc s1 DROP TABLE a, b
+  ok 0

@@ -1,0 +1,28 @@
+-- A YEAR beside a text, a date and a constant year. A text that begins with a number is that number, in a change too; one that has none ends it.
+CREATE TABLE a (id INT PRIMARY KEY, d DATE, t DATETIME, h TIME, y YEAR, z INT DEFAULT 0);
+INSERT INTO a VALUES (1, '2024-02-29', '2024-02-29 10:00:00', '10:00:00', 2024, 0), (2, '1999-12-31', '1999-12-31 23:59:59', '00:00:00', 1999, 0), (3, NULL, NULL, NULL, NULL, 0);
+UPDATE a SET z = z + 1 WHERE y = '2024-01-01';
+UPDATE a SET z = z + 1 WHERE y = '2024-xx';
+UPDATE a SET z = z + 1 WHERE y <> '1999abc';
+UPDATE a SET z = z + 1 WHERE y > '1999abc';
+UPDATE a SET z = z + 1 WHERE y IN ('2024-01-01', '1999-12-31');
+UPDATE a SET z = z + 1 WHERE y NOT IN ('2x', '2024-01-01');
+UPDATE a SET z = z + 1 WHERE y BETWEEN '1999-01-01' AND '2024-01-01';
+UPDATE a SET z = z + 1 WHERE EXISTS (SELECT 1 FROM (SELECT 2024 n) q WHERE a.y = '2024-01-01');
+UPDATE a SET z = z + 1 WHERE y = '';
+UPDATE a SET z = z + 1 WHERE y = 'x';
+SELECT id, z FROM a ORDER BY id;
+UPDATE a SET z = z + 1 WHERE y = d;
+UPDATE a SET z = z + 1 WHERE y <> d;
+UPDATE a SET z = z + 1 WHERE t > y;
+UPDATE a SET z = z + 1 WHERE (d, id) = (y, id);
+DELETE FROM a WHERE y IN (d, 2);
+SELECT id, z FROM a ORDER BY id;
+SELECT id FROM a WHERE d < CAST(2024 AS YEAR) ORDER BY id;
+SELECT id FROM a WHERE d >= CAST(2024 AS YEAR) ORDER BY id;
+SELECT id FROM a WHERE d = CAST(2024 AS YEAR) ORDER BY id;
+SELECT id FROM a WHERE t < (SELECT CAST(2024 AS YEAR)) ORDER BY id;
+UPDATE a SET z = z + 1 WHERE d < CAST(2024 AS YEAR);
+SELECT id, h = y, h <> y, h < y FROM a ORDER BY id;
+SELECT id, z FROM a ORDER BY id;
+DROP TABLE a;

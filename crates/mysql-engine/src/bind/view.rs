@@ -177,8 +177,10 @@ impl Binder<'_> {
         let q = renamed(q, &names)?;
         self.settings.grown.add(size_of::<Query>() + v.query.len() + q.columns.len() * size_of::<(Output, Expr)>())?;
         let columns = q.columns.iter().map(|o| Column { source: Some(through(v, o)), ..Column::of(o) }).collect();
+        let its_name = alias.clone();
         let slots = self.add(Some(name.schema), alias, columns)?;
-        Ok(self.item(items, Item::Derived { slots, query: Arc::new(q), lateral: false }))
+        let shown = q.apart || v.algorithm == "TEMPTABLE" || self.is_unmerged(&its_name);
+        Ok(self.item(items, Item::Derived { slots, query: Arc::new(q), lateral: false, shown }))
     }
 
     /// Why a view couldn't be bound: what it names isn't loaded yet, or isn't there any more.

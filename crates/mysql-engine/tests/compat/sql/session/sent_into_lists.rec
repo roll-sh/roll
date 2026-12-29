@@ -1,0 +1,130 @@
+>>> 91ee10e9 s1 CREATE TABLE a (id INT PRIMARY KEY, y YEAR, d DATE, dt DATETIME, h TIME, w BIT(8), i INT, z INT)
+  ok 0
+>>> c8c442e8 s1 INSERT INTO a VALUES (1,2001,'2024-01-01','2024-01-01 10:00:00','10:00:00',1,1,0),(2,2002,'2024-01-0
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> c4a5d4f4 s1 SET @f='0.5', @g='1.5e0', @r=0.5, @e=5e-1, @n=NULL, @o=1, @x='x', @t='2024-01-01'
+  ok 0
+>>> 5020bd65 s1 PREPARE s FROM 'UPDATE a SET z = z WHERE y = ?'
+  ok 0 Statement prepared
+>>> 94658ad0 s1 EXECUTE s USING @f
+  error 1292 22007 Truncated incorrect INTEGER value: '0.5'
+>>> 934bd95b s1 EXECUTE s USING @g
+  error 1292 22007 Truncated incorrect INTEGER value: '1.5e0'
+>>> 9f098fcc s1 EXECUTE s USING @r
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 71b7a7d1 s1 EXECUTE s USING @e
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8b9b2528 s1 EXECUTE s USING @n
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e1ab51fc s1 PREPARE s FROM 'UPDATE a SET z = z WHERE y < ?'
+  ok 0 Statement prepared
+>>> 95658c63 s1 EXECUTE s USING @f
+  error 1292 22007 Truncated incorrect INTEGER value: '0.5'
+>>> a009915f s1 EXECUTE s USING @r
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 405b1d37 s1 PREPARE s FROM 'UPDATE a SET z = z WHERE y IN (?, ?)'
+  ok 0 Statement prepared
+>>> 3a73b529 s1 EXECUTE s USING @f, @o
+  error 1292 22007 Truncated incorrect INTEGER value: '0.5'
+>>> 2dfdf649 s1 EXECUTE s USING @o, @f
+  error 1292 22007 Truncated incorrect INTEGER value: '0.5'
+>>> f2ef1aa5 s1 EXECUTE s USING @r, @o
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 322e7c81 s1 EXECUTE s USING @n, @o
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 63890fdd s1 PREPARE s FROM 'UPDATE a SET z = z WHERE y IN (?, y)'
+  ok 0 Statement prepared
+>>> 96658df6 s1 EXECUTE s USING @f
+  error 1292 22007 Truncated incorrect INTEGER value: '0.5'
+>>> a10992f2 s1 EXECUTE s USING @r
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> 6fe9aec5 s1 PREPARE s FROM 'UPDATE a SET z = z WHERE NOT (y IN (?, -?, y))'
+  ok 0 Statement prepared
+>>> 63b89ae6 s1 EXECUTE s USING @f, @f
+  error 1292 22007 Truncated incorrect INTEGER value: '0.5'
+>>> 4ee2618c s1 PREPARE s FROM 'UPDATE a SET z = z WHERE y NOT IN (?, ?)'
+  ok 0 Statement prepared
+>>> 3973b396 s1 EXECUTE s USING @f, @o
+  error 1292 22007 Truncated incorrect INTEGER value: '0.5'
+>>> 43496544 s1 PREPARE s FROM 'UPDATE a SET z = z WHERE y BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 3873b203 s1 EXECUTE s USING @f, @o
+  error 1292 22007 Truncated incorrect INTEGER value: '0.5'
+>>> 2cfdf4b6 s1 EXECUTE s USING @o, @f
+  error 1292 22007 Truncated incorrect INTEGER value: '0.5'
+>>> e56ab9c7 s1 PREPARE s FROM 'UPDATE a SET z = z WHERE w = ?'
+  ok 0 Statement prepared
+>>> 97658f89 s1 EXECUTE s USING @f
+  error 1292 22007 Truncated incorrect INTEGER value: '0.5'
+>>> cbf6abc9 s1 PREPARE s FROM 'UPDATE a SET z = z WHERE w IN (?, w)'
+  ok 0 Statement prepared
+>>> 9865911c s1 EXECUTE s USING @f
+  error 1292 22007 Truncated incorrect INTEGER value: '0.5'
+>>> 3fafde06 s1 PREPARE s FROM 'UPDATE a SET z = z WHERE dt IN (?, 1)'
+  ok 0 Statement prepared
+>>> 8c9b26bb s1 EXECUTE s USING @n
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c09dc156 s1 EXECUTE s USING @t
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> dae0a645 s1 PREPARE s FROM 'UPDATE a SET z = z WHERE dt NOT IN (?, 1)'
+  ok 0 Statement prepared
+>>> 8d9b284e s1 EXECUTE s USING @n
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c066a7b8 s1 PREPARE s FROM 'UPDATE a SET z = z WHERE d IN (?, 1)'
+  ok 0 Statement prepared
+>>> 8e9b29e1 s1 EXECUTE s USING @n
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c19dc2e9 s1 EXECUTE s USING @t
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4efcb556 s1 PREPARE s FROM 'UPDATE a SET z = z WHERE d IN (?, ?)'
+  ok 0 Statement prepared
+>>> 312e7aee s1 EXECUTE s USING @n, @o
+  error 1292 22007 Incorrect datetime value: '1'
+>>> 11606d24 s1 PREPARE s FROM 'UPDATE a SET z = z WHERE h IN (?, 90)'
+  ok 0 Statement prepared
+>>> 8f9b2b74 s1 EXECUTE s USING @n
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> caeeeed7 s1 PREPARE s FROM 'UPDATE a SET z = z WHERE d IN (?, ''x'')'
+  ok 0 Statement prepared
+>>> 909b2d07 s1 EXECUTE s USING @n
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 9ad4d9e6 s1 PREPARE s FROM 'UPDATE a SET z = z WHERE i IN (?, ''x'')'
+  ok 0 Statement prepared
+>>> 919b2e9a s1 EXECUTE s USING @n
+  error 1292 22007 Truncated incorrect DOUBLE value: 'x'
+>>> 4c63c112 s1 UPDATE a SET z = z WHERE d IN (NULL, 1)
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> 1acc3112 s1 UPDATE a SET z = z WHERE dt IN (NULL, 1)
+  error 1292 22007 Incorrect datetime value: '1' for column 'dt' at row 1
+>>> 12bdb479 s1 UPDATE a SET z = z WHERE dt NOT IN (NULL, 1)
+  error 1292 22007 Incorrect datetime value: '1' for column 'dt' at row 1
+>>> 4211c278 s1 UPDATE a SET z = z WHERE d IN (1, NULL)
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> d5144246 s1 UPDATE a SET z = z WHERE d IN (NULL, 1, 2)
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> dbc6bd77 s1 UPDATE a SET z = z WHERE d IN (NULL, 'x')
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 18759388 s1 UPDATE a SET z = z WHERE d IN (NULL, '2024-01-01', 1)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 322bf860 s1 UPDATE a SET z = z WHERE h IN (NULL, 90)
+  error 1292 22007 Incorrect time value: '90' for column 'h' at row 1
+>>> 5355be43 s1 UPDATE a SET z = z WHERE y IN (0.5, 1)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 039a3085 s1 UPDATE a SET z = z WHERE y IN ('0.5', 1)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6892801d s1 UPDATE a SET z = z WHERE y IN ('0.5', y)
+  ok 0 Rows matched: 2  Changed: 0  Warnings: 0
+>>> fd15b435 s1 UPDATE a SET z = z WHERE y = '0.5'
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 526dfd63 s1 UPDATE a SET z = z WHERE y = 0.5
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a886873d s1 UPDATE a SET z = z WHERE d BETWEEN NULL AND 1
+  error 1292 22007 Incorrect date value: '1' for column 'd' at row 1
+>>> 4d8ad8de s1 UPDATE a SET z = z WHERE y = 1 AND z = CAST('0.5' AS SIGNED)
+  error 1292 22007 Truncated incorrect INTEGER value: '0.5'
+>>> 1a938a14 s1 UPDATE a SET z = CAST('0.5' AS SIGNED) WHERE id = 1
+  error 1292 22007 Truncated incorrect INTEGER value: '0.5'
+>>> cace87d4 s1 PREPARE s FROM 'UPDATE a SET z = CAST(? AS SIGNED) WHERE id = 1'
+  ok 0 Statement prepared
+>>> 996592af s1 EXECUTE s USING @f
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0

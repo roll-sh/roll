@@ -156,6 +156,8 @@ fn bump(c: &AtomicU64, n: usize) {
 #[derive(Default)]
 pub(crate) struct Faults {
     pub freeze: AtomicBool,
+    #[cfg(debug_assertions)]
+    pub suspend: AtomicBool,
     pub fail_db: AtomicBool,
 }
 
@@ -847,13 +849,21 @@ impl Inner {
     }
 
     fn paused(&self) -> bool {
-        self.flags.stop.load(Ordering::SeqCst) || self.flags.superseded.load(Ordering::SeqCst) || self.faults.freeze.load(Ordering::SeqCst)
+        self.flags.stop.load(Ordering::SeqCst) || self.flags.superseded.load(Ordering::SeqCst) || self.faults.freeze.load(Ordering::SeqCst) || self.suspended()
+    }
+
+    /// Only in a build with debug assertions, which no release is ([`Cluster::fault_suspend`]).
+    fn suspended(&self) -> bool {
+        #[cfg(debug_assertions)]
+        return self.faults.suspend.load(Ordering::SeqCst);
+        #[cfg(not(debug_assertions))]
+        false
     }
 
     fn watchdog_loop(self: Arc<Self>) {
         let poll = (self.cfg.lease_margin / 8).clamp(Duration::from_millis(5), Duration::from_millis(100));
         while !self.flags.stop.load(Ordering::SeqCst) {
-            let next = self.fence_expired();
+            let next = if self.suspended() { None } else { self.fence_expired() };
             let now = clock::now();
             let wait = next.map_or(poll, |d| d.saturating_sub(now).min(poll));
             std::thread::park_timeout(wait.max(Duration::from_millis(1)));
@@ -1426,6 +1436,17 @@ impl Cluster {
     #[doc(hidden)]
     pub fn fault_freeze(&self, on: bool) {
         self.inner.faults.freeze.store(on, Ordering::SeqCst);
+        self.inner.wake_tick();
+    }
+
+    /// Test hook: stall all of the cluster layer's threads, the fencing watchdog too, as a suspended machine
+    /// would. What runs on this node meanwhile and after it has nothing but [`Cluster::owns`] and
+    /// [`Cluster::tenure`] to tell it that a lease ran out: nothing says `Lost`, and no guard ends. (Not there
+    /// in a release build.)
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn fault_suspend(&self, on: bool) {
+        self.inner.faults.suspend.store(on, Ordering::SeqCst);
         self.inner.wake_tick();
     }
 
