@@ -66,7 +66,9 @@ impl Binder<'_> {
             return Err(too_deep());
         }
         self.level += 1;
-        self.exists &= q.with.is_none();
+        if q.with.is_some() {
+            self.exists = Stands::Within;
+        }
         let ctes = self.ctes.len();
         let around = (std::mem::take(&mut self.changing), std::mem::take(&mut self.optional_side));
         let out = walk::deeper(|| self.with(q));
@@ -258,13 +260,13 @@ impl Binder<'_> {
             out = self.select_in(s, order, limit, locking, true);
             b = self.blocks.pop().unwrap();
         }
-        out.map(|(root, columns, plain)| (Query { plain, indexed: b.indexed, apart: b.apart, ..Query::new(root, b.width, columns, b.subqueries.into()) }, b.reads))
+        out.map(|(root, columns, plain)| (Query { plain, indexed: b.indexed, apart: b.apart, by_key: b.by_key, gathers: b.gathers, ..Query::new(root, b.width, columns, b.subqueries.into()) }, b.reads))
     }
 
     fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking], grouped: bool) -> Bound<(Node, Vec<Output>, Option<Arc<Plain>>)> {
         let varying = self.varying;
         let kept_items = std::mem::take(&mut self.kept_items);
-        let exists = std::mem::take(&mut self.exists);
+        let (exists, unwritten) = (std::mem::take(&mut self.exists), std::mem::take(&mut self.unwritten));
         self.block().unmerged = s.hints.iter().filter_map(|h| match h {
             ast::Hint::Other { name, args } if name == "NO_MERGE" => Some(args.clone()),
             _ => None,
@@ -282,7 +284,7 @@ impl Binder<'_> {
 
         if let Some(f) = &s.filter {
             let e = self.during("where clause", Phase::Input, |b| {
-                b.by_itself = true;
+                b.stands = Stands::Itself;
                 b.truth(f)
             })?;
             self.types.constants_hold(&e)?;
@@ -395,6 +397,7 @@ impl Binder<'_> {
         self.place_keys(&mut from.items)?;
         let parts = self.part_values(&from.items)?;
         let types = self.types;
+        let reads_only = self.only_reads();
         let b = self.blocks.last_mut().unwrap();
         from.width = b.width;
         from.limit = limit.as_ref().map(wanted);
@@ -414,6 +417,7 @@ impl Binder<'_> {
         // Everything that reads a row of the join: what stands over groups reads theirs.
         let grown = self.settings.grown;
         let merged = planner::merge(&mut from, &b.lent, &|nodes| grown.copies(nodes))?;
+        b.gathers = aggregates.iter().any(|a| a.func.is_some()) || s.having.is_some() || !windows.is_empty();
         let mut over: Vec<&mut Expr> = keys.iter_mut().chain(aggregates.iter_mut().flat_map(|a| a.exprs_mut())).collect();
         if !groups {
             over.extend(exprs.iter_mut().chain(&mut having).chain(windows.iter_mut().flat_map(|w| w.exprs_mut())));
@@ -421,8 +425,9 @@ impl Binder<'_> {
         grown.copies(planner::growth(over.iter().map(|e| &**e), &merged))?;
         over.iter_mut().for_each(|e| planner::put(e, &merged));
         put_parts(&mut from, &parts, types);
-        if exists {
-            digits::of_exists(&mut from.filter);
+        b.by_key = digits::is_by_key(&from);
+        if !b.gathers && (exists == Stands::Not || exists == Stands::Itself && !b.by_key) {
+            digits::of_exists(&mut from.filter, exists == Stands::Itself && reads_only);
         }
         planner::unnest(&mut from, &b.subqueries);
         from.used = over.iter().map(|e| &**e).chain(from.conditions()).flat_map(|e| e.slots()).chain(b.lent.iter().copied()).filter(|s| *s < from.width).collect();
@@ -431,7 +436,9 @@ impl Binder<'_> {
 
         // Rows are sorted for these, not put into a table of the groups.
         let sorts = |a: &plan::Aggregate| a.distinct || a.func.as_ref().is_some_and(|f| matches!(f.0.kind, Kinds::GroupConcat | Kinds::JsonArray | Kinds::JsonObject));
-        let shown = !keys.is_empty() && !s.rollup && !s.options.big_result && !aggregates.iter().any(sorts) && !digits::in_order(&from, &keys)
+        // (GROUP BY without an aggregate says nothing to IN, and is left out where it's asked anew.)
+        let unwritten = unwritten && !aggregates.iter().any(|a| a.func.is_some());
+        let shown = !unwritten && !keys.is_empty() && !s.rollup && !s.options.big_result && !aggregates.iter().any(sorts) && !digits::in_order(&from, &keys)
             && (aggregates.iter().any(|a| a.func.is_some()) || !digits::never_twice(&from, &keys, None));
         if shown {
             digits::of_groups(&mut exprs, &mut having, keys.len(), &aggregates);

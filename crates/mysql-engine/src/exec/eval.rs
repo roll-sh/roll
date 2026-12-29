@@ -430,7 +430,9 @@ impl Scope<'_> {
                 let mut key = Vec::new();
                 key_part(&Value::Real(mysql_types::cast::parse_real(text).0), &Type::double(), by, self.env, &mut key)?;
                 let found = set.keys.contains(&key);
-                if !self.env.writing || !self.env.mode.strict || *words == Words::Compared || found && *words == Words::Found {
+                // (Nothing is said of an ENUM's text.)
+                let is_member = matches!(&a.kind, ExprKind::Cast(e) if matches!(e.ty.kind, mysql_types::Kind::Enum | mysql_types::Kind::Set));
+                if !is_member && (!self.env.writing || !self.env.mode.strict) || *words == Words::Compared || found && *words == Words::Found {
                     mysql_types::cast::to_f64(&v, &a.ty, self.env)?;
                 }
                 truth(if found { Some(true) } else if set.null { None } else { Some(false) })

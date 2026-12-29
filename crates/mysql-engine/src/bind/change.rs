@@ -345,7 +345,7 @@ impl Binder<'_> {
                 return Err(Error::new(1221, format!("Incorrect usage of UPDATE and {what}")).into());
             }
             if let Some(e) = filter {
-                self.by_itself = true;
+                self.stands = Stands::Itself;
                 let e = self.truth(e)?;
                 self.types.constants_hold(&e)?;
                 query::conjuncts(e, &mut f.filter);

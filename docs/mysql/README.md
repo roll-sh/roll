@@ -600,13 +600,30 @@ digits its column shows, and everything else has all of them; so has it here (`d
   table and whatever else, `GROUP BY id, name`, is no grouping: all digits.)
 - ORDER BY and window functions sort by the shown digits, also in `DELETE … ORDER BY a / b LIMIT 1`: of 1/3 and 333333/1000000, which both
   show 0.333333, the next key of the order decides which goes. (A DOUBLE sorts by all its digits.)
-- `c IN (SELECT a / b …)` and EXISTS compare the shown digits; in an UPDATE, a `DELETE … LIMIT` and a `DELETE t FROM …` all of them.
+- What a subquery finds is such a table too: `x IN (SELECT a / b …)`, `= ANY`, NOT IN, `<> ALL` and EXISTS compare the digits it shows,
+  and those with all the digits of `x` (`tests/compat/sql/query/found_by_subqueries.sql`). Four things differ from that:
+  - A SELECT with IN or EXISTS as a condition of WHERE by itself compares the shown digits of both: `WHERE a / b IN (SELECT c / d …)` finds
+    1/3 among 1/3, and 333333/1000000 too. (Not where the subquery has them from a derived table with a LIMIT, DISTINCT or UNION.)
+  - UPDATE and DELETE with an ORDER BY or a LIMIT compare all digits of both, but those of a derived table in the subquery as they show.
+  - So does every statement where the subquery is a UNION (one inside a derived table counts as it shows), and where it reads the row
+    around it and stands in NOT IN, beside OR or in the select list.
+  - Where the subquery's WHERE gives a whole unique key of a table in it, by constants or the row around it, it is joined: `WHERE a / b IN
+    (SELECT c / d FROM r WHERE r.id = t.r)` compares all digits of both, in every statement. (Not with NOT IN and NOT EXISTS.)
 
-MySQL itself decides the last one by its plan: the same statement finds other rows on a small table than on a large one; ours always does
-what it does on large ones. With `c` 0.3333 in one row and 0.333333333 in another, `DELETE FROM t WHERE c IN (SELECT a / b FROM r)`
-deletes the first of them here, and in MySQL from some hundred rows on or with an index; on ten rows without one MySQL deletes the second.
+**Two quotients that show the same digits but aren't equal**, 1/3 and 333333/1000000: which one matches can differ from MySQL, in a SELECT and
+in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always does the above:
+
+- On very small tables, of fewer than about 20 rows, MySQL compares all digits of both: `DELETE FROM t WHERE c IN (SELECT a / b FROM r)` with
+  0.3333 and 0.333333333 in `c` deletes the second there, and the first here and in larger tables.
+- In a SELECT it compares all digits of the left side once the subquery has as many rows as the table, and then finds fewer.
+- A row that shows the same digits as the row just before it gets that row's answer there (NOT IN, OR, the select list, groups in the subquery).
+- `optimizer_switch` and hints such as `NO_MERGE` in a DELETE with a join change it there, and nothing here.
+
+**An ENUM or a SET beside the numbers of a subquery**, `e IN (SELECT i …)`, is the number of its member, as in `e + 0`. Where the list above has
+all digits of both, it is the number that its text says ('7' is 7, 'x' is 0), and in EXISTS and beside what is found by a whole key always the member's. (With an index on a DECIMAL
+column of the subquery MySQL refuses a change of the second kind, with 1366. Here it's done.)
+
 A query that joins on a quotient, `t JOIN r ON t.c = r.a / r.b`, depends on MySQL's plan too, and here mostly compares all digits.
-`optimizer_switch` changes none of this here.
 
 **Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
 whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that. CAST of a

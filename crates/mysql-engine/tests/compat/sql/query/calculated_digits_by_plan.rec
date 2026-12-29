@@ -188,6 +188,14 @@
   rows 1
 >>> dd529370 s1 ROLLBACK
   ok 0
+>>> fb4de73d s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 379f175e s1 BEGIN
   ok 0
 >>> 5c047d45 s1 DELETE FROM c WHERE v IN (SELECT i / 3 FROM k) LIMIT 100000
@@ -200,42 +208,266 @@
   rows 1
 >>> de529503 s1 ROLLBACK
   ok 0
+>>> fa4de5aa s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 369f15cb s1 BEGIN
   ok 0
 >>> 34faa0ac s1 UPDATE c SET v = 0 WHERE v IN (SELECT i / 3 FROM k)
-  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+  ok 200 Rows matched: 200  Changed: 200  Warnings: 200
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
 >>> f97a7671 s1 SELECT SUM(id < 100000 AND id % 3 > 0 AND v > 0), SUM(id > 100000 AND v > 0) FROM c
 # SUM(id < 100000 AND id % 3 > 0 AND v > 0) newdecimal(24) charset 63 binary
 # SUM(id > 100000 AND v > 0) newdecimal(24) charset 63 binary
   = SUM(id < 100000 AND id % 3 > 0 AND v > 0) | SUM(id > 100000 AND v > 0)
-  200 | 0
+  100 | 200
   rows 1
 >>> df529696 s1 ROLLBACK
   ok 0
 >>> 359f1438 s1 BEGIN
   ok 0
 >>> ca80a19c s1 DELETE FROM c WHERE v NOT IN (SELECT i / 3 FROM k)
-  ok 200
+  ok 300
 >>> f87a74de s1 SELECT SUM(id < 100000 AND id % 3 > 0 AND v > 0), SUM(id > 100000 AND v > 0) FROM c
 # SUM(id < 100000 AND id % 3 > 0 AND v > 0) newdecimal(24) charset 63 binary
 # SUM(id > 100000 AND v > 0) newdecimal(24) charset 63 binary
   = SUM(id < 100000 AND id % 3 > 0 AND v > 0) | SUM(id > 100000 AND v > 0)
-  0 | 200
+  100 | 0
   rows 1
 >>> e0529829 s1 ROLLBACK
   ok 0
+>>> f94de417 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 3c9f1f3d s1 BEGIN
   ok 0
 >>> 56d29780 s1 DELETE FROM c WHERE EXISTS (SELECT 1 FROM k WHERE i / 3 = c.v)
-  ok 300
+  ok 200
 >>> fb7a7997 s1 SELECT SUM(id < 100000 AND id % 3 > 0 AND v > 0), SUM(id > 100000 AND v > 0) FROM c
 # SUM(id < 100000 AND id % 3 > 0 AND v > 0) newdecimal(24) charset 63 binary
 # SUM(id > 100000 AND v > 0) newdecimal(24) charset 63 binary
   = SUM(id < 100000 AND id % 3 > 0 AND v > 0) | SUM(id > 100000 AND v > 0)
-  200 | 0
+  100 | 200
   rows 1
 >>> e15299bc s1 ROLLBACK
   ok 0
+>>> f84de284 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> f6df2db8 s1 DELETE FROM o
   ok 0
 >>> 835dfec8 s1 INSERT INTO o SELECT x, x FROM (SELECT i, i / 3 x FROM k) s GROUP BY i, x ORDER BY i LIMIT 1
@@ -492,6 +724,15 @@
   rows 1
 >>> e2529b4f s1 ROLLBACK
   ok 0
+>>> ca931b32 s1 ANALYZE TABLE o, c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  test.c | analyze | status | OK
+  rows 2
 >>> 3a9f1c17 s1 BEGIN
   ok 0
 >>> 5b047bb2 s1 DELETE FROM c WHERE v IN (SELECT i / 3 FROM k) LIMIT 100000
@@ -504,42 +745,266 @@
   rows 1
 >>> e3529ce2 s1 ROLLBACK
   ok 0
+>>> f74de0f1 s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 399f1a84 s1 BEGIN
   ok 0
 >>> 35faa23f s1 UPDATE c SET v = 0 WHERE v IN (SELECT i / 3 FROM k)
-  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+  ok 200 Rows matched: 200  Changed: 200  Warnings: 200
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
+  note 1265 Data truncated for column 'i / 3' at row 1
 >>> fc7a7b2a s1 SELECT SUM(id < 100000 AND id % 3 > 0 AND v > 0), SUM(id > 100000 AND v > 0) FROM c
 # SUM(id < 100000 AND id % 3 > 0 AND v > 0) newdecimal(24) charset 63 binary
 # SUM(id > 100000 AND v > 0) newdecimal(24) charset 63 binary
   = SUM(id < 100000 AND id % 3 > 0 AND v > 0) | SUM(id > 100000 AND v > 0)
-  200 | 0
+  100 | 200
   rows 1
 >>> e4529e75 s1 ROLLBACK
   ok 0
 >>> 309f0c59 s1 BEGIN
   ok 0
 >>> cb80a32f s1 DELETE FROM c WHERE v NOT IN (SELECT i / 3 FROM k)
-  ok 200
+  ok 300
 >>> ef7a66b3 s1 SELECT SUM(id < 100000 AND id % 3 > 0 AND v > 0), SUM(id > 100000 AND v > 0) FROM c
 # SUM(id < 100000 AND id % 3 > 0 AND v > 0) newdecimal(24) charset 63 binary
 # SUM(id > 100000 AND v > 0) newdecimal(24) charset 63 binary
   = SUM(id < 100000 AND id % 3 > 0 AND v > 0) | SUM(id > 100000 AND v > 0)
-  0 | 200
+  100 | 0
   rows 1
 >>> e552a008 s1 ROLLBACK
   ok 0
+>>> f64ddf5e s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> 2f9f0ac6 s1 BEGIN
   ok 0
 >>> 57d29913 s1 DELETE FROM c WHERE EXISTS (SELECT 1 FROM k WHERE i / 3 = c.v)
-  ok 300
+  ok 200
 >>> ee7a6520 s1 SELECT SUM(id < 100000 AND id % 3 > 0 AND v > 0), SUM(id > 100000 AND v > 0) FROM c
 # SUM(id < 100000 AND id % 3 > 0 AND v > 0) newdecimal(24) charset 63 binary
 # SUM(id > 100000 AND v > 0) newdecimal(24) charset 63 binary
   = SUM(id < 100000 AND id % 3 > 0 AND v > 0) | SUM(id > 100000 AND v > 0)
-  200 | 0
+  100 | 200
   rows 1
 >>> e652a19b s1 ROLLBACK
   ok 0
+>>> f54dddcb s1 ANALYZE TABLE c
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c | analyze | status | OK
+  rows 1
 >>> fddf38bd s1 DELETE FROM o
   ok 0
 >>> 845e005b s1 INSERT INTO o SELECT x, x FROM (SELECT i, i / 3 x FROM k) s GROUP BY i, x ORDER BY i LIMIT 1
@@ -713,6 +1178,15 @@
   rows 4
 >>> 2f00df49 s1 ROLLBACK
   ok 0
+>>> d5895d72 s1 ANALYZE TABLE o, c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  test.c4 | analyze | status | OK
+  rows 2
 >>> fe71e3bd s1 BEGIN
   ok 0
 >>> d59dbf53 s1 DELETE FROM c4 WHERE v IN (SELECT i / 3 FROM k)
@@ -727,6 +1201,14 @@
   rows 4
 >>> 2e00ddb6 s1 ROLLBACK
   ok 0
+>>> 3b9b2c4b s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> fb71df04 s1 BEGIN
   ok 0
 >>> 20ad869a s1 DELETE FROM c4 WHERE v IN (SELECT x FROM (SELECT i / 3 x FROM k) t)
@@ -738,6 +1220,14 @@
   rows 1
 >>> 2d00dc23 s1 ROLLBACK
   ok 0
+>>> 3a9b2ab8 s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> fc71e097 s1 BEGIN
   ok 0
 >>> ed50195f s1 UPDATE c4 c JOIN k ON c.v = i / 3 SET c.v = 9
@@ -796,6 +1286,14 @@
   rows 4
 >>> 3300e595 s1 ROLLBACK
   ok 0
+>>> 18c9c641 s1 ANALYZE TABLE c6
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c6 | analyze | status | OK
+  rows 1
 >>> fa71dd71 s1 BEGIN
   ok 0
 >>> 4601e41d s1 DELETE FROM c6 WHERE v IN (SELECT i / 3 FROM k)
@@ -810,6 +1308,14 @@
   rows 4
 >>> 3200e402 s1 ROLLBACK
   ok 0
+>>> 17c9c4ae s1 ANALYZE TABLE c6
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c6 | analyze | status | OK
+  rows 1
 >>> f771d8b8 s1 BEGIN
   ok 0
 >>> 128fd780 s1 DELETE FROM c6 WHERE v IN (SELECT x FROM (SELECT i / 3 x FROM k) t)
@@ -823,6 +1329,14 @@
   rows 3
 >>> 3100e26f s1 ROLLBACK
   ok 0
+>>> 16c9c31b s1 ANALYZE TABLE c6
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c6 | analyze | status | OK
+  rows 1
 >>> f871da4b s1 BEGIN
   ok 0
 >>> 91786e85 s1 UPDATE c6 c JOIN k ON c.v = i / 3 SET c.v = 9
@@ -877,6 +1391,14 @@
   rows 3
 >>> 3700ebe1 s1 ROLLBACK
   ok 0
+>>> ef84e084 s1 ANALYZE TABLE c9
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c9 | analyze | status | OK
+  rows 1
 >>> f671d725 s1 BEGIN
   ok 0
 >>> d45e1652 s1 DELETE FROM c9 WHERE v IN (SELECT i / 3 FROM k)
@@ -890,6 +1412,14 @@
   rows 3
 >>> 3600ea4e s1 ROLLBACK
   ok 0
+>>> f084e217 s1 ANALYZE TABLE c9
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c9 | analyze | status | OK
+  rows 1
 >>> f76f9a21 s1 BEGIN
   ok 0
 >>> d57eb1b7 s1 DELETE FROM c9 WHERE v IN (SELECT x FROM (SELECT i / 3 x FROM k) t)
@@ -903,6 +1433,14 @@
   rows 3
 >>> 35032752 s1 ROLLBACK
   ok 0
+>>> f184e3aa s1 ANALYZE TABLE c9
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c9 | analyze | status | OK
+  rows 1
 >>> f66f988e s1 BEGIN
   ok 0
 >>> ed57aac0 s1 UPDATE c9 c JOIN k ON c.v = i / 3 SET c.v = 9
@@ -956,6 +1494,14 @@
   rows 3
 >>> 3303242c s1 ROLLBACK
   ok 0
+>>> 26dcfcbb s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> f46f9568 s1 BEGIN
   ok 0
 >>> bca6e023 s1 DELETE FROM cd WHERE v IN (SELECT i / 3 FROM k)
@@ -969,6 +1515,14 @@
   rows 3
 >>> 340325bf s1 ROLLBACK
   ok 0
+>>> 25dcfb28 s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> fb6fa06d s1 BEGIN
   ok 0
 >>> 1c5b16aa s1 DELETE FROM cd WHERE v IN (SELECT x FROM (SELECT i / 3 x FROM k) t)
@@ -982,6 +1536,14 @@
   rows 3
 >>> 31032106 s1 ROLLBACK
   ok 0
+>>> 28dcffe1 s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> fa6f9eda s1 BEGIN
   ok 0
 >>> 1af429af s1 UPDATE cd c JOIN k ON c.v = i / 3 SET c.v = 9
@@ -1035,6 +1597,14 @@
   rows 3
 >>> 2f031de0 s1 ROLLBACK
   ok 0
+>>> d2769901 s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> f86f9bb4 s1 BEGIN
   ok 0
 >>> 32f1235d s1 DELETE FROM cv WHERE v IN (SELECT i / 3 FROM k)
@@ -1048,6 +1618,14 @@
   rows 3
 >>> 30031f73 s1 ROLLBACK
   ok 0
+>>> d176976e s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> ef6f8d89 s1 BEGIN
   ok 0
 >>> 003c8040 s1 DELETE FROM cv WHERE v IN (SELECT x FROM (SELECT i / 3 x FROM k) t)
@@ -1061,6 +1639,14 @@
   rows 3
 >>> 3d0333ea s1 ROLLBACK
   ok 0
+>>> d07695db s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> ee6f8bf6 s1 BEGIN
   ok 0
 >>> 88209c45 s1 UPDATE cv c JOIN k ON c.v = i / 3 SET c.v = 9
@@ -1113,6 +1699,14 @@
   rows 4
 >>> 3b056f5b s1 ROLLBACK
   ok 0
+>>> 3d9b2f71 s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> 726c8a2b s1 BEGIN
   ok 0
 >>> 97f83ad2 s1 DELETE FROM c4 WHERE v IN (SELECT n / 3 FROM k)
@@ -1127,6 +1721,14 @@
   rows 4
 >>> 3a056dc8 s1 ROLLBACK
   ok 0
+>>> 3c9b2dde s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> 736c8bbe s1 BEGIN
   ok 0
 >>> 81e559f5 s1 DELETE FROM c4 WHERE v IN (SELECT x FROM (SELECT n / 3 x FROM k) t)
@@ -1141,6 +1743,14 @@
   rows 4
 >>> 3d057281 s1 ROLLBACK
   ok 0
+>>> 3f9b3297 s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> 746c8d51 s1 BEGIN
   ok 0
 >>> b086e57a s1 UPDATE c4 c JOIN k ON c.v = n / 3 SET c.v = 9
@@ -1199,6 +1809,14 @@
   rows 4
 >>> 3f0575a7 s1 ROLLBACK
   ok 0
+>>> 15c9c188 s1 ANALYZE TABLE c6
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c6 | analyze | status | OK
+  rows 1
 >>> 766c9077 s1 BEGIN
   ok 0
 >>> 03b72740 s1 DELETE FROM c6 WHERE v IN (SELECT n / 3 FROM k)
@@ -1213,6 +1831,14 @@
   rows 4
 >>> 3e057414 s1 ROLLBACK
   ok 0
+>>> 1cc9cc8d s1 ANALYZE TABLE c6
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c6 | analyze | status | OK
+  rows 1
 >>> 776c920a s1 BEGIN
   ok 0
 >>> b3d0fa17 s1 DELETE FROM c6 WHERE v IN (SELECT x FROM (SELECT n / 3 x FROM k) t)
@@ -1225,6 +1851,14 @@
   rows 2
 >>> 410578cd s1 ROLLBACK
   ok 0
+>>> 1bc9cafa s1 ANALYZE TABLE c6
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c6 | analyze | status | OK
+  rows 1
 >>> 786c939d s1 BEGIN
   ok 0
 >>> d88a61dc s1 UPDATE c6 c JOIN k ON c.v = n / 3 SET c.v = 9
@@ -1279,6 +1913,14 @@
   rows 3
 >>> 330562c3 s1 ROLLBACK
   ok 0
+>>> f284e53d s1 ANALYZE TABLE c9
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c9 | analyze | status | OK
+  rows 1
 >>> 6a6c7d93 s1 BEGIN
   ok 0
 >>> 12039ad3 s1 DELETE FROM c9 WHERE v IN (SELECT n / 3 FROM k)
@@ -1292,6 +1934,14 @@
   rows 3
 >>> 32056130 s1 ROLLBACK
   ok 0
+>>> eb84da38 s1 ANALYZE TABLE c9
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c9 | analyze | status | OK
+  rows 1
 >>> 7b7de177 s1 BEGIN
   ok 0
 >>> 3f3c0ba0 s1 DELETE FROM c9 WHERE v IN (SELECT x FROM (SELECT n / 3 x FROM k) t)
@@ -1305,6 +1955,14 @@
   rows 3
 >>> 4107b764 s1 ROLLBACK
   ok 0
+>>> ec84dbcb s1 ANALYZE TABLE c9
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c9 | analyze | status | OK
+  rows 1
 >>> 7a7ddfe4 s1 BEGIN
   ok 0
 >>> cc3ebb11 s1 UPDATE c9 c JOIN k ON c.v = n / 3 SET c.v = 9
@@ -1358,6 +2016,14 @@
   rows 3
 >>> 4307ba8a s1 ROLLBACK
   ok 0
+>>> 27dcfe4e s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> 7c7de30a s1 BEGIN
   ok 0
 >>> c87d1ce2 s1 DELETE FROM cd WHERE v IN (SELECT n / 3 FROM k)
@@ -1371,6 +2037,14 @@
   rows 3
 >>> 4407bc1d s1 ROLLBACK
   ok 0
+>>> 2add0307 s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> 777ddb2b s1 BEGIN
   ok 0
 >>> c5eb5105 s1 DELETE FROM cd WHERE v IN (SELECT x FROM (SELECT n / 3 x FROM k) t)
@@ -1384,6 +2058,14 @@
   rows 3
 >>> 3d07b118 s1 ROLLBACK
   ok 0
+>>> 29dd0174 s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> 767dd998 s1 BEGIN
   ok 0
 >>> f8e065ca s1 UPDATE cd c JOIN k ON c.v = n / 3 SET c.v = 9
@@ -1437,6 +2119,14 @@
   rows 3
 >>> 3f07b43e s1 ROLLBACK
   ok 0
+>>> cf769448 s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> 787ddcbe s1 BEGIN
   ok 0
 >>> 39ea4a80 s1 DELETE FROM cv WHERE v IN (SELECT n / 3 FROM k)
@@ -1450,6 +2140,14 @@
   rows 3
 >>> 4007b5d1 s1 ROLLBACK
   ok 0
+>>> d6769f4d s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> 737dd4df s1 BEGIN
   ok 0
 >>> 5d591fd7 s1 DELETE FROM cv WHERE v IN (SELECT x FROM (SELECT n / 3 x FROM k) t)
@@ -1463,6 +2161,14 @@
   rows 3
 >>> 3907aacc s1 ROLLBACK
   ok 0
+>>> d5769dba s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> 727dd34c s1 BEGIN
   ok 0
 >>> d221f59c s1 UPDATE cv c JOIN k ON c.v = n / 3 SET c.v = 9
@@ -1561,6 +2267,14 @@
   rows 4
 >>> c70ac8ed s1 ROLLBACK
   ok 0
+>>> 3e9b3104 s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> 767b9b01 s1 BEGIN
   ok 0
 >>> d49dbdc0 s1 DELETE FROM c4 WHERE v IN (SELECT i / 3 FROM k)
@@ -1572,6 +2286,14 @@
   rows 1
 >>> c60ac75a s1 ROLLBACK
   ok 0
+>>> 419b35bd s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> 737b9648 s1 BEGIN
   ok 0
 >>> 21ad882d s1 DELETE FROM c4 WHERE v IN (SELECT x FROM (SELECT i / 3 x FROM k) t)
@@ -1583,6 +2305,14 @@
   rows 1
 >>> c50ac5c7 s1 ROLLBACK
   ok 0
+>>> 409b342a s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> 747b97db s1 BEGIN
   ok 0
 >>> ec5017cc s1 UPDATE c4 c JOIN k ON c.v = i / 3 SET c.v = 9
@@ -1637,6 +2367,14 @@
   rows 4
 >>> c30ac2a1 s1 ROLLBACK
   ok 0
+>>> 1ac9c967 s1 ANALYZE TABLE c6
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c6 | analyze | status | OK
+  rows 1
 >>> 7a7ba14d s1 BEGIN
   ok 0
 >>> 4501e28a s1 DELETE FROM c6 WHERE v IN (SELECT i / 3 FROM k)
@@ -1650,6 +2388,14 @@
   rows 3
 >>> c20ac10e s1 ROLLBACK
   ok 0
+>>> 19c9c7d4 s1 ANALYZE TABLE c6
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c6 | analyze | status | OK
+  rows 1
 >>> 777b9c94 s1 BEGIN
   ok 0
 >>> 138fd913 s1 DELETE FROM c6 WHERE v IN (SELECT x FROM (SELECT i / 3 x FROM k) t)
@@ -1663,6 +2409,14 @@
   rows 3
 >>> c10abf7b s1 ROLLBACK
   ok 0
+>>> 10c9b9a9 s1 ANALYZE TABLE c6
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c6 | analyze | status | OK
+  rows 1
 >>> 787b9e27 s1 BEGIN
   ok 0
 >>> 90786cf2 s1 UPDATE c6 c JOIN k ON c.v = i / 3 SET c.v = 9
@@ -1717,6 +2471,14 @@
   rows 3
 >>> bf0abc55 s1 ROLLBACK
   ok 0
+>>> ed84dd5e s1 ANALYZE TABLE c9
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c9 | analyze | status | OK
+  rows 1
 >>> 6e7b8e69 s1 BEGIN
   ok 0
 >>> d55e17e5 s1 DELETE FROM c9 WHERE v IN (SELECT i / 3 FROM k)
@@ -1730,6 +2492,14 @@
   rows 3
 >>> be0abac2 s1 ROLLBACK
   ok 0
+>>> ee84def1 s1 ANALYZE TABLE c9
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c9 | analyze | status | OK
+  rows 1
 >>> 6f795165 s1 BEGIN
   ok 0
 >>> d47eb024 s1 DELETE FROM c9 WHERE v IN (SELECT x FROM (SELECT i / 3 x FROM k) t)
@@ -1743,6 +2513,14 @@
   rows 3
 >>> ad0cde96 s1 ROLLBACK
   ok 0
+>>> e784d3ec s1 ANALYZE TABLE c9
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c9 | analyze | status | OK
+  rows 1
 >>> 6e794fd2 s1 BEGIN
   ok 0
 >>> ee57ac53 s1 UPDATE c9 c JOIN k ON c.v = i / 3 SET c.v = 9
@@ -1796,6 +2574,14 @@
   rows 3
 >>> ab0cdb70 s1 ROLLBACK
   ok 0
+>>> 2cdd062d s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> 6c794cac s1 BEGIN
   ok 0
 >>> bba6de90 s1 DELETE FROM cd WHERE v IN (SELECT i / 3 FROM k)
@@ -1809,6 +2595,14 @@
   rows 3
 >>> ac0cdd03 s1 ROLLBACK
   ok 0
+>>> 2bdd049a s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> 6b794b19 s1 BEGIN
   ok 0
 >>> 1d5b183d s1 DELETE FROM cd WHERE v IN (SELECT x FROM (SELECT i / 3 x FROM k) t)
@@ -1822,6 +2616,14 @@
   rows 3
 >>> b10ce4e2 s1 ROLLBACK
   ok 0
+>>> 1edcf023 s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> 6a794986 s1 BEGIN
   ok 0
 >>> 19f4281c s1 UPDATE cd c JOIN k ON c.v = i / 3 SET c.v = 9
@@ -1875,6 +2677,14 @@
   rows 3
 >>> af0ce1bc s1 ROLLBACK
   ok 0
+>>> d4769c27 s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> 68794660 s1 BEGIN
   ok 0
 >>> 31f121ca s1 DELETE FROM cv WHERE v IN (SELECT i / 3 FROM k)
@@ -1888,6 +2698,14 @@
   rows 3
 >>> b00ce34f s1 ROLLBACK
   ok 0
+>>> d3769a94 s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> 77795dfd s1 BEGIN
   ok 0
 >>> 013c81d3 s1 DELETE FROM cv WHERE v IN (SELECT x FROM (SELECT i / 3 x FROM k) t)
@@ -1901,6 +2719,14 @@
   rows 3
 >>> b50ceb2e s1 ROLLBACK
   ok 0
+>>> ca768c69 s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> 76795c6a s1 BEGIN
   ok 0
 >>> 87209ab2 s1 UPDATE cv c JOIN k ON c.v = i / 3 SET c.v = 9
@@ -1953,6 +2779,14 @@
   rows 4
 >>> b30f269f s1 ROLLBACK
   ok 0
+>>> 339b1fb3 s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> 6a770aef s1 BEGIN
   ok 0
 >>> 98f83c65 s1 DELETE FROM c4 WHERE v IN (SELECT n / 3 FROM k)
@@ -1967,6 +2801,14 @@
   rows 4
 >>> b20f250c s1 ROLLBACK
   ok 0
+>>> 329b1e20 s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> 6b770c82 s1 BEGIN
   ok 0
 >>> 80e55862 s1 DELETE FROM c4 WHERE v IN (SELECT x FROM (SELECT n / 3 x FROM k) t)
@@ -1981,6 +2823,14 @@
   rows 4
 >>> b50f29c5 s1 ROLLBACK
   ok 0
+>>> ca43f418 s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> 6c770e15 s1 BEGIN
   ok 0
 >>> b186e70d s1 UPDATE c4 c JOIN k ON c.v = n / 3 SET c.v = 9
@@ -2036,20 +2886,34 @@
   rows 4
 >>> af0f2053 s1 ROLLBACK
   ok 0
+>>> 0fc9b816 s1 ANALYZE TABLE c6
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c6 | analyze | status | OK
+  rows 1
 >>> 667704a3 s1 BEGIN
   ok 0
 >>> 04b728d3 s1 DELETE FROM c6 WHERE v IN (SELECT n / 3 FROM k)
-  ok 0
+  ok 2
 >>> d8e6e25b s1 SELECT id FROM c6 ORDER BY 1
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.c6
   = id
   1
-  2
-  3
   4
-  rows 4
+  rows 2
 >>> ae0f1ec0 s1 ROLLBACK
   ok 0
+>>> 10a084ba s1 ANALYZE TABLE c6
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c6 | analyze | status | OK
+  rows 1
 >>> 67770636 s1 BEGIN
   ok 0
 >>> b2d0f884 s1 DELETE FROM c6 WHERE v IN (SELECT x FROM (SELECT n / 3 x FROM k) t)
@@ -2062,6 +2926,14 @@
   rows 2
 >>> b10f2379 s1 ROLLBACK
   ok 0
+>>> 11a0864d s1 ANALYZE TABLE c6
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c6 | analyze | status | OK
+  rows 1
 >>> 687707c9 s1 BEGIN
   ok 0
 >>> d98a636f s1 UPDATE c6 c JOIN k ON c.v = n / 3 SET c.v = 9
@@ -2101,7 +2973,7 @@
 >>> 79c914d9 s1 SELECT c.id FROM c9 c WHERE c.v IN (SELECT n / 3 FROM k) ORDER BY 1
 # id long(11) charset 63 not_null no_default_value from test.c (c9.id)
   = id
-  3
+  2
   rows 1
 >>> 717715f4 s1 BEGIN
   ok 0
@@ -2116,6 +2988,14 @@
   rows 3
 >>> bb0f3337 s1 ROLLBACK
   ok 0
+>>> e884d57f s1 ANALYZE TABLE c9
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c9 | analyze | status | OK
+  rows 1
 >>> 72771787 s1 BEGIN
   ok 0
 >>> 11039940 s1 DELETE FROM c9 WHERE v IN (SELECT n / 3 FROM k)
@@ -2124,11 +3004,19 @@
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.c9
   = id
   1
-  2
+  3
   4
   rows 3
 >>> ba0f31a4 s1 ROLLBACK
   ok 0
+>>> c8300365 s1 ANALYZE TABLE c9
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c9 | analyze | status | OK
+  rows 1
 >>> f360894b s1 BEGIN
   ok 0
 >>> 403c0d33 s1 DELETE FROM c9 WHERE v IN (SELECT x FROM (SELECT n / 3 x FROM k) t)
@@ -2142,6 +3030,14 @@
   rows 3
 >>> 39123828 s1 ROLLBACK
   ok 0
+>>> c73001d2 s1 ANALYZE TABLE c9
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c9 | analyze | status | OK
+  rows 1
 >>> f26087b8 s1 BEGIN
   ok 0
 >>> cb3eb97e s1 UPDATE c9 c JOIN k ON c.v = n / 3 SET c.v = 9
@@ -2180,7 +3076,7 @@
 >>> 2880e482 s1 SELECT c.id FROM cd c WHERE c.v IN (SELECT n / 3 FROM k) ORDER BY 1
 # id long(11) charset 63 not_null no_default_value from test.c (cd.id)
   = id
-  3
+  2
   rows 1
 >>> f5608c71 s1 BEGIN
   ok 0
@@ -2195,6 +3091,14 @@
   rows 3
 >>> 3b123b4e s1 ROLLBACK
   ok 0
+>>> 1ddcee90 s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> f4608ade s1 BEGIN
   ok 0
 >>> c97d1e75 s1 DELETE FROM cd WHERE v IN (SELECT n / 3 FROM k)
@@ -2203,11 +3107,19 @@
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.cd
   = id
   1
-  2
+  3
   4
   rows 3
 >>> 3c123ce1 s1 ROLLBACK
   ok 0
+>>> b2df46c8 s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> f7608f97 s1 BEGIN
   ok 0
 >>> c4eb4f72 s1 DELETE FROM cd WHERE v IN (SELECT x FROM (SELECT n / 3 x FROM k) t)
@@ -2221,6 +3133,14 @@
   rows 3
 >>> 3d123e74 s1 ROLLBACK
   ok 0
+>>> b3df485b s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> f6608e04 s1 BEGIN
   ok 0
 >>> f9e0675d s1 UPDATE cd c JOIN k ON c.v = n / 3 SET c.v = 9
@@ -2274,6 +3194,14 @@
   rows 3
 >>> 3f12419a s1 ROLLBACK
   ok 0
+>>> c9768ad6 s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> f860912a s1 BEGIN
   ok 0
 >>> 3aea4c13 s1 DELETE FROM cv WHERE v IN (SELECT n / 3 FROM k)
@@ -2287,6 +3215,14 @@
   rows 3
 >>> 4012432d s1 ROLLBACK
   ok 0
+>>> 1bb048fa s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> eb607cb3 s1 BEGIN
   ok 0
 >>> 5c591e44 s1 DELETE FROM cv WHERE v IN (SELECT x FROM (SELECT n / 3 x FROM k) t)
@@ -2300,6 +3236,14 @@
   rows 3
 >>> 31122b90 s1 ROLLBACK
   ok 0
+>>> 1cb04a8d s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> ea607b20 s1 BEGIN
   ok 0
 >>> d321f72f s1 UPDATE cv c JOIN k ON c.v = n / 3 SET c.v = 9
@@ -2361,6 +3305,14 @@
   rows 2
 >>> 3d147d0b s1 ROLLBACK
   ok 0
+>>> 16e8e6c9 s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> 4b649004 s1 SELECT o.id, (SELECT MAX(t.x) FROM (SELECT id, i / 3 x FROM k) t WHERE t.id = o.id) * 3 FROM o ORDER
 # id long(11) charset 63 pri_key no_default_value part_key from test.o
 # (SELECT MAX(t.x) FROM (SELECT id, i / 3 x FROM k) t WHERE t.id = o.id) * 3 newdecimal(17,4) charset 63 binary
@@ -2414,6 +3366,14 @@
   rows 2
 >>> 421484ea s1 ROLLBACK
   ok 0
+>>> 15e8e536 s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> 4d5bcc03 s1 SELECT o.id, (SELECT t.x FROM (SELECT id, i / 3 x FROM k) t WHERE t.id = o.id) * 3 FROM o ORDER BY o
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
 # (SELECT t.x FROM (SELECT id, i / 3 x FROM k) t WHERE t.id = o.id) * 3 newdecimal(17,4) charset 63 binary
@@ -2467,6 +3427,14 @@
   rows 2
 >>> 37147399 s1 ROLLBACK
   ok 0
+>>> 14e8e3a3 s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> 30520b46 s1 SELECT o.id, (SELECT t.x * 3 FROM (SELECT id, i / 3 x FROM k) t WHERE t.id = o.id) * 3 FROM o ORDER 
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
 # (SELECT t.x * 3 FROM (SELECT id, i / 3 x FROM k) t WHERE t.id = o.id) * 3 newdecimal(18,4) charset 63 binary
@@ -2531,6 +3499,14 @@
   rows 2
 >>> 795fcea1 s1 ROLLBACK
   ok 0
+>>> 13e8e210 s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> 7b60505b s1 SELECT o.id, (SELECT MAX(t.x) FROM (SELECT id, i / 3 x FROM k) t WHERE t.id = 1) * 3 FROM o ORDER BY
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
 # (SELECT MAX(t.x) FROM (SELECT id, i / 3 x FROM k) t WHERE t.id = 1) * 3 newdecimal(17,4) charset 63 binary
@@ -2595,6 +3571,14 @@
   rows 2
 >>> 7d5fd4ed s1 ROLLBACK
   ok 0
+>>> 1ae8ed15 s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> b8ec9256 s1 SELECT o.id, (SELECT t.x FROM (SELECT id, i / 3 x FROM k) t WHERE t.id = 1) * 3 FROM o ORDER BY o.id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
 # (SELECT t.x FROM (SELECT id, i / 3 x FROM k) t WHERE t.id = 1) * 3 newdecimal(17,4) charset 63 binary
@@ -2659,6 +3643,14 @@
   rows 2
 >>> f15cb9f2 s1 ROLLBACK
   ok 0
+>>> 19e8eb82 s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> 0525e511 s1 SELECT o.id, (SELECT t.x * 3 FROM (SELECT id, i / 3 x FROM k) t WHERE t.id = 1) * 3 FROM o ORDER BY 
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
 # (SELECT t.x * 3 FROM (SELECT id, i / 3 x FROM k) t WHERE t.id = 1) * 3 newdecimal(18,4) charset 63 binary
@@ -2705,6 +3697,14 @@
   rows 1
 >>> f05cb85f s1 ROLLBACK
   ok 0
+>>> 18e8e9ef s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> d4ab8fff s1 SELECT o.id, (SELECT MAX(t.x) FROM vm t WHERE t.id = o.id) * 3 FROM o ORDER BY o.id
 # id long(11) charset 63 pri_key no_default_value part_key from test.o
 # (SELECT MAX(t.x) FROM vm t WHERE t.id = o.id) * 3 newdecimal(17,4) charset 63 binary
@@ -2751,6 +3751,14 @@
   rows 1
 >>> eb5cb080 s1 ROLLBACK
   ok 0
+>>> 17e8e85c s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> 3391125e s1 SELECT o.id, (SELECT t.x FROM vm t WHERE t.id = o.id) * 3 FROM o ORDER BY o.id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
 # (SELECT t.x FROM vm t WHERE t.id = o.id) * 3 newdecimal(17,4) charset 63 binary
@@ -2797,6 +3805,14 @@
   rows 1
 >>> fa5cc81d s1 ROLLBACK
   ok 0
+>>> 1ee8f361 s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> 52d415e9 s1 SELECT o.id, (SELECT t.x * 3 FROM vm t WHERE t.id = o.id) * 3 FROM o ORDER BY o.id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
 # (SELECT t.x * 3 FROM vm t WHERE t.id = o.id) * 3 newdecimal(18,4) charset 63 binary
@@ -2855,6 +3871,14 @@
   rows 0
 >>> e85a6d30 s1 ROLLBACK
   ok 0
+>>> 1de8f1ce s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> f344d972 s1 SELECT o.id, (SELECT MAX(t.x) FROM vm t WHERE t.id = 1) * 3 FROM o ORDER BY o.id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
 # (SELECT MAX(t.x) FROM vm t WHERE t.id = 1) * 3 newdecimal(17,4) charset 63 binary
@@ -2913,6 +3937,14 @@
   rows 0
 >>> ec5a737c s1 ROLLBACK
   ok 0
+>>> 83a08872 s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> 31354a69 s1 SELECT o.id, (SELECT t.x FROM vm t WHERE t.id = 1) * 3 FROM o ORDER BY o.id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
 # (SELECT t.x FROM vm t WHERE t.id = 1) * 3 newdecimal(17,4) charset 63 binary
@@ -2971,6 +4003,14 @@
   rows 0
 >>> e6582b73 s1 ROLLBACK
   ok 0
+>>> 84a08a05 s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> 800fd400 s1 SELECT o.id, (SELECT t.x * 3 FROM vm t WHERE t.id = 1) * 3 FROM o ORDER BY o.id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
 # (SELECT t.x * 3 FROM vm t WHERE t.id = 1) * 3 newdecimal(18,4) charset 63 binary
@@ -3017,6 +4057,14 @@
   rows 1
 >>> e958302c s1 ROLLBACK
   ok 0
+>>> 81a0854c s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> 58ec2432 s1 SELECT o.id, (SELECT MAX(t.i / 3) FROM k t WHERE t.id = o.id) * 3 FROM o ORDER BY o.id
 # id long(11) charset 63 pri_key no_default_value part_key from test.o
 # (SELECT MAX(t.i / 3) FROM k t WHERE t.id = o.id) * 3 newdecimal(17,4) charset 63 binary
@@ -3063,6 +4111,14 @@
   rows 1
 >>> ec5834e5 s1 ROLLBACK
   ok 0
+>>> 82a086df s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> db9d76bf s1 SELECT o.id, (SELECT t.i / 3 FROM k t WHERE t.id = o.id) * 3 FROM o ORDER BY o.id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
 # (SELECT t.i / 3 FROM k t WHERE t.id = o.id) * 3 newdecimal(17,4) charset 63 binary
@@ -3109,6 +4165,14 @@
   rows 1
 >>> ef6982bf s1 ROLLBACK
   ok 0
+>>> 7fa08226 s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> b353ee42 s1 SELECT o.id, (SELECT t.i / 3 * 3 FROM k t WHERE t.id = o.id) * 3 FROM o ORDER BY o.id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
 # (SELECT t.i / 3 * 3 FROM k t WHERE t.id = o.id) * 3 newdecimal(18,4) charset 63 binary
@@ -3167,6 +4231,14 @@
   rows 0
 >>> eb697c73 s1 ROLLBACK
   ok 0
+>>> 80a083b9 s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> 2350bfed s1 SELECT o.id, (SELECT MAX(t.i / 3) FROM k t WHERE t.id = 1) * 3 FROM o ORDER BY o.id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
 # (SELECT MAX(t.i / 3) FROM k t WHERE t.id = 1) * 3 newdecimal(17,4) charset 63 binary
@@ -3225,6 +4297,14 @@
   rows 0
 >>> f7698f57 s1 ROLLBACK
   ok 0
+>>> 7da07f00 s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> 67d79932 s1 SELECT o.id, (SELECT t.i / 3 FROM k t WHERE t.id = 1) * 3 FROM o ORDER BY o.id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
 # (SELECT t.i / 3 FROM k t WHERE t.id = 1) * 3 newdecimal(17,4) charset 63 binary
@@ -3283,6 +4363,14 @@
   rows 0
 >>> e7673790 s1 ROLLBACK
   ok 0
+>>> 7ea08093 s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> 1afbdf3d s1 SELECT o.id, (SELECT t.i / 3 * 3 FROM k t WHERE t.id = 1) * 3 FROM o ORDER BY o.id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.o
 # (SELECT t.i / 3 * 3 FROM k t WHERE t.id = 1) * 3 newdecimal(18,4) charset 63 binary
@@ -3702,6 +4790,14 @@
   rows 1
 >>> e8673923 s1 ROLLBACK
   ok 0
+>>> 8ba0950a s1 ANALYZE TABLE o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.o | analyze | status | OK
+  rows 1
 >>> 863f539f s1 BEGIN
   ok 0
 >>> 57f780ee s1 UPDATE a SET done = 1 WHERE g < 9 ORDER BY n / k ASC, id LIMIT 1
@@ -3724,6 +4820,14 @@
   rows 1
 >>> ee674295 s1 ROLLBACK
   ok 0
+>>> 9c80b174 s1 ANALYZE TABLE a
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  rows 1
 >>> 5bd00cff s1 SELECT id FROM a ORDER BY n / k ASC, id LIMIT 1
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
   = id
@@ -3762,6 +4866,14 @@
   rows 1
 >>> f167474e s1 ROLLBACK
   ok 0
+>>> 9f80b62d s1 ANALYZE TABLE a
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  rows 1
 >>> da17c14a s1 SELECT id FROM a ORDER BY n / k ASC, id LIMIT 2
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
   = id
@@ -3801,6 +4913,14 @@
   rows 1
 >>> 826459fa s1 ROLLBACK
   ok 0
+>>> 9e80b49a s1 ANALYZE TABLE a
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  rows 1
 >>> 38fea6f5 s1 SELECT id FROM a ORDER BY n / k ASC, id LIMIT 3
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
   = id
@@ -3886,6 +5006,14 @@
   rows 1
 >>> 7f645541 s1 ROLLBACK
   ok 0
+>>> 9980acbb s1 ANALYZE TABLE a
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  rows 1
 >>> 65d6bf55 s1 SELECT id FROM a ORDER BY n / k DESC, id LIMIT 1
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
   = id
@@ -3924,6 +5052,14 @@
   rows 1
 >>> 7c645088 s1 ROLLBACK
   ok 0
+>>> 9880ab28 s1 ANALYZE TABLE a
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  rows 1
 >>> 28840b34 s1 SELECT id FROM a ORDER BY n / k DESC, id LIMIT 2
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
   = id
@@ -3963,6 +5099,14 @@
   rows 1
 >>> 7d621384 s1 ROLLBACK
   ok 0
+>>> 9b80afe1 s1 ANALYZE TABLE a
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  rows 1
 >>> 076a275f s1 SELECT id FROM a ORDER BY n / k DESC, id LIMIT 3
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
   = id
@@ -4692,7 +5836,7 @@
   ok 5 Records: 5  Duplicates: 0  Warnings: 0
 >>> 5f6edab4 s1 CREATE TABLE o (n INT, y DOUBLE, d DECIMAL(30,12))
   ok 0
->>> 9c80b174 s1 ANALYZE TABLE a
+>>> 9a80ae4e s1 ANALYZE TABLE a
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
@@ -4995,7 +6139,7 @@
   ok 5 Records: 5  Duplicates: 0  Warnings: 0
 >>> 626edf6d s1 CREATE TABLE o (n INT, y DOUBLE, d DECIMAL(30,12))
   ok 0
->>> 9f80b62d s1 ANALYZE TABLE a
+>>> 9580a66f s1 ANALYZE TABLE a
 # Table var_string(512,31) charset 255
 # Op var_string(40,31) charset 255
 # Msg_type var_string(40,31) charset 255
@@ -5208,6 +6352,14 @@
   rows 1
 >>> d7f94103 s1 ROLLBACK
   ok 0
+>>> b4df49ee s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> acad6e61 s1 BEGIN
   ok 0
 >>> 125d8a55 s1 DELETE FROM cd WHERE v IN (SELECT i / 3 FROM k) AND id > 0
@@ -5220,6 +6372,14 @@
   rows 1
 >>> d6f93f70 s1 ROLLBACK
   ok 0
+>>> b5df4b81 s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> a9ad69a8 s1 BEGIN
   ok 0
 >>> 2fb16162 s1 DELETE c FROM cd c WHERE c.v IN (SELECT i / 3 FROM k)
@@ -5228,10 +6388,18 @@
 # SUM(id < 100000) newdecimal(24) charset 63 binary
 # SUM(id > 100000) newdecimal(24) charset 63 binary
   = SUM(id < 100000) | SUM(id > 100000)
-  100 | 0
+  0 | 100
   rows 1
 >>> d9f94429 s1 ROLLBACK
   ok 0
+>>> b6df4d14 s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> aaad6b3b s1 BEGIN
   ok 0
 >>> 32a08c9c s1 DELETE c FROM cd c JOIN k ON c.v = k.i / 3
@@ -5244,6 +6412,14 @@
   rows 1
 >>> d8f94296 s1 ROLLBACK
   ok 0
+>>> b7df4ea7 s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> a7ad6682 s1 BEGIN
   ok 0
 >>> 0ca3752c s1 UPDATE cd c JOIN k ON c.v = k.i / 3 SET c.id = c.id
@@ -5292,6 +6468,14 @@
   rows 1
 >>> e2f95254 s1 ROLLBACK
   ok 0
+>>> 19b045d4 s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> 29aa6191 s1 BEGIN
   ok 0
 >>> 86aab523 s1 DELETE FROM cv WHERE v IN (SELECT i / 3 FROM k) AND id > 0
@@ -5304,6 +6488,14 @@
   rows 1
 >>> 69f1d814 s1 ROLLBACK
   ok 0
+>>> 1ab04767 s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> 28aa5ffe s1 BEGIN
   ok 0
 >>> bfc6598c s1 DELETE c FROM cv c WHERE c.v IN (SELECT i / 3 FROM k)
@@ -5312,10 +6504,18 @@
 # SUM(id < 100000) newdecimal(24) charset 63 binary
 # SUM(id > 100000) newdecimal(24) charset 63 binary
   = SUM(id < 100000) | SUM(id > 100000)
-  100 | 0
+  0 | 100
   rows 1
 >>> 6af1d9a7 s1 ROLLBACK
   ok 0
+>>> 17b042ae s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> 27aa5e6b s1 BEGIN
   ok 0
 >>> b378a2a6 s1 DELETE c FROM cv c JOIN k ON c.v = k.i / 3
@@ -5328,6 +6528,14 @@
   rows 1
 >>> 6bf1db3a s1 ROLLBACK
   ok 0
+>>> 18b04441 s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> 26aa5cd8 s1 BEGIN
   ok 0
 >>> 4afc885e s1 UPDATE cv c JOIN k ON c.v = k.i / 3 SET c.id = c.id
@@ -5376,30 +6584,54 @@
   rows 1
 >>> 65f1d1c8 s1 ROLLBACK
   ok 0
+>>> cb43f5ab s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> 2caa664a s1 BEGIN
   ok 0
 >>> 6c75bc65 s1 DELETE FROM c4 WHERE v IN (SELECT i / 3 FROM k) AND id > 0
-  ok 0
+  ok 200
 >>> feaab7e2 s1 SELECT SUM(id < 100000), SUM(id > 100000) FROM c4
 # SUM(id < 100000) newdecimal(24) charset 63 binary
 # SUM(id > 100000) newdecimal(24) charset 63 binary
   = SUM(id < 100000) | SUM(id > 100000)
-  100 | 100
+  \N | \N
   rows 1
 >>> 66f1d35b s1 ROLLBACK
   ok 0
+>>> cc43f73e s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> 2baa64b7 s1 BEGIN
   ok 0
 >>> e4a4e972 s1 DELETE c FROM c4 c WHERE c.v IN (SELECT i / 3 FROM k)
-  ok 0
+  ok 200
 >>> fdaab64f s1 SELECT SUM(id < 100000), SUM(id > 100000) FROM c4
 # SUM(id < 100000) newdecimal(24) charset 63 binary
 # SUM(id > 100000) newdecimal(24) charset 63 binary
   = SUM(id < 100000) | SUM(id > 100000)
-  100 | 100
+  \N | \N
   rows 1
 >>> 67f1d4ee s1 ROLLBACK
   ok 0
+>>> cd43f8d1 s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> 2aaa6324 s1 BEGIN
   ok 0
 >>> 4609b1cc s1 DELETE c FROM c4 c JOIN k ON c.v = k.i / 3
@@ -5412,6 +6644,14 @@
   rows 1
 >>> 68f1d681 s1 ROLLBACK
   ok 0
+>>> ce43fa64 s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> 21aa54f9 s1 BEGIN
   ok 0
 >>> 8176061c s1 UPDATE c4 c JOIN k ON c.v = k.i / 3 SET c.id = c.id
@@ -5615,6 +6855,14 @@
   rows 1
 >>> 62f1cd0f s1 ROLLBACK
   ok 0
+>>> b8df503a s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> 23a81988 s1 BEGIN
   ok 0
 >>> 115d88c2 s1 DELETE FROM cd WHERE v IN (SELECT i / 3 FROM k) AND id > 0
@@ -5627,6 +6875,14 @@
   rows 1
 >>> 6ff4201d s1 ROLLBACK
   ok 0
+>>> b9df51cd s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> 24a81b1b s1 BEGIN
   ok 0
 >>> 30b162f5 s1 DELETE c FROM cd c WHERE c.v IN (SELECT i / 3 FROM k)
@@ -5635,10 +6891,18 @@
 # SUM(id < 100000) newdecimal(24) charset 63 binary
 # SUM(id > 100000) newdecimal(24) charset 63 binary
   = SUM(id < 100000) | SUM(id > 100000)
-  100 | 0
+  0 | 100
   rows 1
 >>> 6ef41e8a s1 ROLLBACK
   ok 0
+>>> aadf3a30 s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> 25a81cae s1 BEGIN
   ok 0
 >>> 33a08e2f s1 DELETE c FROM cd c JOIN k ON c.v = k.i / 3
@@ -5651,6 +6915,14 @@
   rows 1
 >>> 6df41cf7 s1 ROLLBACK
   ok 0
+>>> abdf3bc3 s1 ANALYZE TABLE cd
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cd | analyze | status | OK
+  rows 1
 >>> 26a81e41 s1 BEGIN
   ok 0
 >>> 0da376bf s1 UPDATE cd c JOIN k ON c.v = k.i / 3 SET c.id = c.id
@@ -5699,6 +6971,14 @@
   rows 1
 >>> 6bf419d1 s1 ROLLBACK
   ok 0
+>>> 15b03f88 s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> 28a82167 s1 BEGIN
   ok 0
 >>> 85aab390 s1 DELETE FROM cv WHERE v IN (SELECT i / 3 FROM k) AND id > 0
@@ -5711,6 +6991,14 @@
   rows 1
 >>> 6af4183e s1 ROLLBACK
   ok 0
+>>> 16b0411b s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> 29a822fa s1 BEGIN
   ok 0
 >>> c0c65b1f s1 DELETE c FROM cv c WHERE c.v IN (SELECT i / 3 FROM k)
@@ -5719,10 +7007,18 @@
 # SUM(id < 100000) newdecimal(24) charset 63 binary
 # SUM(id > 100000) newdecimal(24) charset 63 binary
   = SUM(id < 100000) | SUM(id > 100000)
-  100 | 0
+  0 | 100
   rows 1
 >>> 69f416ab s1 ROLLBACK
   ok 0
+>>> 13b03c62 s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> 2aa8248d s1 BEGIN
   ok 0
 >>> b478a439 s1 DELETE c FROM cv c JOIN k ON c.v = k.i / 3
@@ -5735,6 +7031,14 @@
   rows 1
 >>> 68f41518 s1 ROLLBACK
   ok 0
+>>> 14b03df5 s1 ANALYZE TABLE cv
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.cv | analyze | status | OK
+  rows 1
 >>> 1ba80cf0 s1 BEGIN
   ok 0
 >>> 4bfc89f1 s1 UPDATE cv c JOIN k ON c.v = k.i / 3 SET c.id = c.id
@@ -5783,30 +7087,54 @@
   rows 1
 >>> 66f411f2 s1 ROLLBACK
   ok 0
+>>> cf43fbf7 s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> 2db97267 s1 BEGIN
   ok 0
 >>> 6b75bad2 s1 DELETE FROM c4 WHERE v IN (SELECT i / 3 FROM k) AND id > 0
-  ok 0
+  ok 200
 >>> f9aab003 s1 SELECT SUM(id < 100000), SUM(id > 100000) FROM c4
 # SUM(id < 100000) newdecimal(24) charset 63 binary
 # SUM(id > 100000) newdecimal(24) charset 63 binary
   = SUM(id < 100000) | SUM(id > 100000)
-  100 | 100
+  \N | \N
   rows 1
 >>> 5ded4802 s1 ROLLBACK
   ok 0
+>>> d043fd8a s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> 2cb970d4 s1 BEGIN
   ok 0
 >>> e5a4eb05 s1 DELETE c FROM c4 c WHERE c.v IN (SELECT i / 3 FROM k)
-  ok 0
+  ok 200
 >>> f8aaae70 s1 SELECT SUM(id < 100000), SUM(id > 100000) FROM c4
 # SUM(id < 100000) newdecimal(24) charset 63 binary
 # SUM(id > 100000) newdecimal(24) charset 63 binary
   = SUM(id < 100000) | SUM(id > 100000)
-  100 | 100
+  \N | \N
   rows 1
 >>> 5eed4995 s1 ROLLBACK
   ok 0
+>>> d143ff1d s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> 2fb9758d s1 BEGIN
   ok 0
 >>> 4709b35f s1 DELETE c FROM c4 c JOIN k ON c.v = k.i / 3
@@ -5819,6 +7147,14 @@
   rows 1
 >>> 5bed44dc s1 ROLLBACK
   ok 0
+>>> c243e780 s1 ANALYZE TABLE c4
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.c4 | analyze | status | OK
+  rows 1
 >>> 2eb973fa s1 BEGIN
   ok 0
 >>> 827607af s1 UPDATE c4 c JOIN k ON c.v = k.i / 3 SET c.id = c.id

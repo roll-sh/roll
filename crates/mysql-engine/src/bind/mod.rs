@@ -157,6 +157,18 @@ impl Resolved {
     }
 }
 
+/// Where an expression is in WHERE.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Stands {
+    /// In another expression, or not in WHERE at all.
+    #[default]
+    Within,
+    /// It is all of WHERE, or a part of its AND.
+    Itself,
+    /// The same with a NOT before it.
+    Not,
+}
+
 pub struct Binder<'a> {
     settings: Settings<'a>,
     types: Typing<'a>,
@@ -202,10 +214,12 @@ pub struct Binder<'a> {
     asked: usize,
     /// It has an ORDER BY or a LIMIT: what its WHERE asks a subquery is asked anew for each row ([`crate::digits`]).
     row_by_row: bool,
-    /// The next expression is all of WHERE, or a part of its AND.
-    by_itself: bool,
-    /// The next SELECT is an EXISTS's.
-    exists: bool,
+    /// How the next expression stands in WHERE.
+    stands: Stands,
+    /// The groups of the next SELECT are written nowhere: [`digits::with_all`].
+    unwritten: bool,
+    /// The next SELECT is an EXISTS's that stands so in WHERE: [`digits::of_exists`].
+    exists: Stands,
     /// What MySQL would say at prepare of each parameter.
     pub described: BTreeMap<u32, Type>,
     /// Of what was sent to be compared with a DATE, one has a time too (or is the number 0), and another one is no date. MySQL
@@ -304,6 +318,9 @@ struct Block {
     merged_tree: Option<crate::planner::Tree>,
     /// Its query is a table of its own where it is named: `Query::apart`. And what NO_MERGE names in it.
     apart: bool,
+    /// [`Query::by_key`], [`Query::gathers`]
+    by_key: bool,
+    gathers: bool,
     unmerged: Vec<String>,
 }
 
@@ -378,7 +395,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env, kept: false }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, kept_items: 0, changes: None, asked: 0, row_by_row: false, by_itself: false, exists: false, described: BTreeMap::new(), timed: false, unfit: false, anew: false, turned: false, first: None, grouped: Default::default(), assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
+        Binder { settings, types: Typing { env: settings.env, kept: false }, relations, params, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, kept_items: 0, changes: None, asked: 0, row_by_row: false, stands: Stands::Within, unwritten: false, exists: Stands::Within, described: BTreeMap::new(), timed: false, unfit: false, anew: false, turned: false, first: None, grouped: Default::default(), assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {
