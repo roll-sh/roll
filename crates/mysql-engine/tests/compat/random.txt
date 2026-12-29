@@ -1,3 +1,7 @@
+2026-12-29, engine of f2ac84b449 (seeds from 3001000, 3002000 and 3003000): 5,848 statements over random schemas, 811 of them writes, 12 differ.
+Prepared, with parameters (3006000 to 3008000): 979 statements, 126 of them writes, 8 differ. No index disagreed with its table. 300,000 rows of 40
+columns through mysqldump: loaded, summed and dumped again, all the same.
+
 2026-12-28, engine of 909cf48a7c (seeds from 191000, 192000 and 193000) and of fe6ca3e438 (199000, 200000, 201000): 16,527 statements over random
 schemas, customers' and anything the grammar allows, 2,368 of them writes. 39 differ (0.2%); 47 more aren't counted, as MySQL answers them
 differently itself. After every write all tables are compared, and each index of ours with its table: no index disagreed.
@@ -34,13 +38,48 @@ Known, and left as they are (whoever finds them again needn't report them):
     column and a whole number it is a BIGINT UNSIGNED here, and a DECIMAL(20,0) there. The values are the same.
   - How wide a chosen or calculated DOUBLE or DECIMAL is said to be, by one: a sign more there. And the flag `binary` of a UNION's columns.
   - No note 1265 where a quotient loses digits in a DECIMAL column of INSERT ... SELECT.
-  - A DOUBLE of 1e20 into a VARCHAR(4): 1e20 there, 1406 here.
+  - A DOUBLE that is too long for its text column is shortened there (1e10 in a VARCHAR(8) is 1e10). Here it's 1406 in strict mode, and cut
+    without it: 10000000, another number (docs/mysql).
   - 1e-400 into a DECIMAL: 1366 there (1292 of a CAST), 0 here.
   - A number with a word after a blank ('5 x'), or a blank alone, in a VARCHAR(60) or VARBINARY(60) beside a number, in a change: done there,
     1292 here.
   - ts IN (0, 20240301) and ts BETWEEN 0 AND 20300101 of a TIMESTAMP: 0 is before all days there; here all of them are numbers then, and
     nothing is found. ts > 20400101 finds every row there in a query, and none here.
   - UPDATE k JOIN (SELECT id j, (SELECT AVG(n) FROM k o) x FROM k) s ... SET k.v = s.x: 1093 there, done here with the right values.
+  - EXISTS and IN that compare a DECIMAL with a TEXT that holds a word, in a change (WHERE EXISTS (SELECT 1 FROM r WHERE r.n = k.x)): done here.
+    There it hangs on the plan: 1366 where MySQL keeps the sub-select in a temporary table, and the same rows changed as here where it doesn't.
+  - DELETE ... WHERE v IN (SELECT i / 3 ...): the digits that are shown count here (0.3333). MySQL itself does either: all digits on a small table
+    without an index, the shown ones on a large table or with one.
+  - Dates and times written into numbers, in a change: DATE into INT, DATE and what a function gives as a TIME (TIME(t), TIMEDIFF) into BIT, DATE and TIME into
+    YEAR, IF, IFNULL, COALESCE, LEAST and GREATEST
+    of dates or times into a number, MAX of a SET into INT: refused there (1264, 1265, 1366, 1406), stored here as what they are.
+  - Four more of these, in a change, refused there and stored here: '9999-12-31 23:59:59.999999' into a DATE by way of t + 0, CONCAT(t), NULLIF
+    or JSON (1441; here 9999-12-31, and straight from the column both refuse it); IF and LEAST of two TIMEs with other decimals into a DATE or
+    DATETIME (1292; here of today); a text '2024-02-29T10:00' into a TIME (1292; here 10:00:00); a DATETIME cast to JSON into a TIME (3156;
+    here its time of day).
+  - A quotient that a cursor fetches into a variable: 7.3333 there, 7.333333333 here, as with SELECT ... INTO on both.
+  - A quotient in a text variable, parameter or result of a stored program (DECLARE x VARCHAR(60); SET x = i / 3), and in a trigger's NEW.x of a
+    text column: 7.3333 here, 7.333333333 there. What goes on calculating with it (x * 3) has the shorter one, and so has what is stored of it.
+    Number variables have all digits. To be repaired before anyone but roll's admins uses roll mysql.
+  - SELECT ... ORDER BY born, id LIMIT 1 FOR SHARE with KEY (born DESC) locks every row here, so another connection's SKIP LOCKED finds none; there
+    5 are left. To be repaired before anyone but roll's admins uses roll mysql.
+  - An UPDATE of a row whose BEFORE UPDATE trigger deletes the row's parent, with ON DELETE CASCADE: 1452 here, done there, and the row is still
+    shown afterwards though its parent is gone.
+  - The result of a stored function weighs like a column in collations here, like a constant there: with another collation on the connection
+    f() = 'a' is 1267 there and works here, and f() = c, with a column of a third collation, the other way round. So does c LIKE @x: 1267 there.
+  - The average of a table that is asked for each row of a derived table (SELECT x FROM (SELECT (SELECT AVG(n) FROM k) x FROM k) s) into a text
+    column: 4.250000000 there, 4.250000 here.
+  - A JSON column into a YEAR: 2.5 is 2002 there and 2003 here, true is 2001 there and refused here.
+  - A quotient's digits past those that are shown (0.333333333 for 0.3333), where MySQL's plan decides whether they count. These can find other rows:
+    a join on one (t JOIN r ON t.c = r.a / r.b): mostly all digits here. A derived table that is kept, with DISTINCT, GROUP BY, UNION or LIMIT,
+    joined with one that isn't: 0.3333 = 0.333333333 is false there, true here. c IN (... UNION ...): all digits there, the shown ones here.
+    And these store or show other digits: WHERE a = 1 GROUP BY id with an index on (a, b), and INSERT ... SELECT out of the table itself whose one
+    row is found by a range (id BETWEEN 1 AND 1): all there, the shown ones here. By id = 3 both have all.
+  - IF, CASE and COALESCE in a query show each value with its own decimals there, all with the same here: IF(x > 1, 3 / x, x) is 0.4138 there
+    and 0.413793 here. Chosen beside a text, a quotient has all its digits there, the shown ones here, and compares so. A quotient of what they choose ends earlier there: COALESCE(q, 0.5) / 7 is 0.0714285710, here 0.0714285714.
+  - optimizer_switch: derived_merge and derived_condition_pushdown aren't followed.
+  - An ENUM column compared with the numbers of a sub-select (e IN (SELECT i ...), NOT IN too) finds other rows here than there, and
+    changes or deletes those. There it hangs on the plan too. To be repaired first after roll mysql is switched on.
   - 1 BETWEEN 2 AND (...): the third value is evaluated there, not here.
   - HASH (ts) of a TIMESTAMP itself, and of CURDATE(), RAND() and the like: refused on both, with other codes.
   - NULLIF(f(), x) calls f twice there when the two differ, once here.
