@@ -2592,6 +2592,8 @@ struct Lookups {
     user_types: std::sync::OnceLock<HashMap<u32, (u32, String, bool)>>,
     /// Partitions pending detach: (parent, partition).
     detach_pending: std::sync::OnceLock<Vec<(u32, u32)>>,
+    /// The versions of the views of it (`detach_view`): its version, what each leaves out, `routing_full`.
+    views: parking_lot::Mutex<Vec<(u64, Vec<(u32, u32)>, bool, u64)>>,
     /// `renamed_toasts`'s answer.
     renamed_toasts: std::sync::OnceLock<Vec<(String, u32)>>,
     /// (Role, schema): the role has USAGE on it through roles it is a member of (`names::may_use`).
@@ -4606,7 +4608,8 @@ impl Catalog {
 
     /// This catalog without the partitions `omitted` ((parent, partition) pairs) in their
     /// parents: what a query whose snapshot sees their detach marks plans with. Its version
-    /// is a new one (caches keyed by the version tell it from the catalog itself).
+    /// is a new one (caches keyed by the version tell it from the catalog itself), and the same
+    /// whenever it is made: what waits for the catalog to stand still compares versions.
     pub fn detach_view(self: &Arc<Self>, omitted: Vec<(u32, u32)>, routing_full: bool) -> Catalog {
         let mut c = (**self).clone();
         for (p, child) in &omitted {
@@ -4619,7 +4622,16 @@ impl Catalog {
             omitted,
             routing_full,
         }));
-        c.bump();
+        let mut made = self.lookups.views.lock();
+        let v = &c.view.as_ref().expect("a view").omitted;
+        match made.iter().find(|m| m.0 == self.version && m.1 == *v && m.2 == routing_full).map(|m| m.3) {
+            Some(version) => (c.version, c.plan_epoch) = (version, version),
+            None => {
+                let v = v.clone();
+                c.bump();
+                made.push((self.version, v, routing_full, c.version));
+            }
+        }
         c
     }
 

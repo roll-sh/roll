@@ -335,6 +335,9 @@ pub struct Database {
     repl: RwLock<Option<Arc<crate::repl::Repl>>>,
 }
 
+/// How many views of catalogs with a pending detach are kept (`Database::detach_views`).
+const DETACH_VIEWS: usize = 16;
+
 type DetachViewEntry = (u64, Vec<(u32, u32)>, bool, Arc<Catalog>);
 
 /// Its indexes' caches (`index_am::evict_database`) go with it: they hold its store, and an
@@ -544,15 +547,24 @@ impl Database {
             return base;
         }
         let mut views = self.detach_views.lock();
-        views.retain(|v| v.0 == base.version);
-        if let Some(v) = views.iter().find(|v| v.1 == omitted && v.2 == routing_full) {
+        if let Some(v) = views.iter().find(|v| v.0 == base.version && v.1 == omitted && v.2 == routing_full) {
             return v.3.clone();
+        }
+        // (The last few: sessions whose statements began before and after others' DDL read views of different catalogs.)
+        if views.len() == DETACH_VIEWS {
+            views.remove(0);
         }
         let mut c = base.detach_view(omitted.clone(), routing_full);
         c.freeze();
         let c = Arc::new(c);
         views.push((base.version, omitted, routing_full, c.clone()));
         c
+    }
+
+    /// The detach of partition `oid` isn't pending any more, or not marked after all.
+    pub fn unmark_detach(&self, oid: u32) {
+        self.detach_marks.lock().remove(&oid);
+        self.detach_views.lock().clear();
     }
 
     /// Allocate oids from the cluster's counter.

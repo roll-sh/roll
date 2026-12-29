@@ -50766,3 +50766,9 @@ counted as valid. Tests: goldens a364_retyped_keys, a364_exclude_forms, a364_exc
 of statements waits as in 18.6, under older snapshots, with savepoints and prepared transactions. **Where 18.6 stops with an error of its own lookup** (XX000
 or 42703, something the other session dropped or renamed while the ALTER waited) ours goes on, and ends where 18.6 does with the two one after the other.
 **Not tested:** a crash in the middle of such an ALTER, and more than two sessions that write at once.
+
+**A pending DETACH CONCURRENTLY and the catalog's version** (agent 364, cand/a364-95, 2026-12-29; found by rv-a364 as a stack overflow that took the server down). While a detach
+waits, a statement whose snapshot sees its mark reads a copy of the catalog without the partition (`Database::detach_view`). The copy had a new version each time it was made, and only
+those of one catalog were kept: with DDL beside it sessions threw out each other's, and `catalog().version` was another at every call. Whatever looks again until the version stands
+still never ended: `Ddl::drop_objects_as` called itself until the stack was full, CREATE VIEW and CREATE TABLE AS went round. The same catalog without the same partitions has the same version
+now (`Lookups::views`), and those loops look for a cancel. Tests: ddl_merge `ddl_beside_a_pending_detach_ends`, `a_catalog_without_the_same_partitions_has_the_same_version`.
