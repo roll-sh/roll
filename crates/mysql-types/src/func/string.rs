@@ -605,17 +605,27 @@ fn locate_at(c: &Call, a: &[Value], which: (usize, usize), from: Option<&Value>,
     Ok(Value::Int(c.collation.find(&hay, &needle, offset, &mut env.work)?.map_or(0, |(at, _)| cs.chars(&hay[..at]) as i64 + 1)))
 }
 
+/// A part of `s`. If it is the smaller half it is copied, and counted before: a part keeps all of the text.
+fn piece(s: &Bytes, range: impl std::ops::RangeBounds<usize>, env: &mut Env) -> Result<Value> {
+    let part = s.slice(range);
+    if part.len() >= s.len() / 2 {
+        return Ok(Value::Bytes(part));
+    }
+    env.work.build(part.len())?;
+    Ok(Value::Bytes(Bytes::copy_from_slice(&part)))
+}
+
 fn left(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let (s, n) = (text(c, a, 0, env)?, int(c, a, 1, env)?.max(0) as usize);
     let to = c.collation.charset().offset(&s, n);
-    Ok(Value::Bytes(s.slice(..to)))
+    piece(&s, ..to, env)
 }
 
 fn right(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let (s, n) = (text(c, a, 0, env)?, int(c, a, 1, env)?.max(0) as usize);
     let cs = c.collation.charset();
     let from = cs.offset(&s, cs.chars(&s).saturating_sub(n));
-    Ok(Value::Bytes(s.slice(from..)))
+    piece(&s, from.., env)
 }
 
 fn substring(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
@@ -629,7 +639,7 @@ fn substring(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     }
     let from = cs.offset(&s, start as usize);
     let to = from + cs.offset(&s[from..], usize::try_from(len).unwrap_or(usize::MAX));
-    Ok(Value::Bytes(s.slice(from..to)))
+    piece(&s, from..to, env)
 }
 
 fn pad(c: &Call, a: &[Value], env: &mut Env, front: bool) -> Result<Value> {
@@ -639,7 +649,7 @@ fn pad(c: &Call, a: &[Value], env: &mut Env, front: bool) -> Result<Value> {
     let have = cs.chars(&s);
     if n <= have {
         let to = cs.offset(&s, n);
-        return Ok(Value::Bytes(s.slice(..to)));
+        return piece(&s, ..to, env);
     }
     let each = cs.chars(&with);
     if each == 0 {
@@ -681,7 +691,7 @@ fn trim(c: &Call, a: &[Value], env: &mut Env, front: bool, back: bool) -> Result
         }
         to -= what.len();
     }
-    Ok(Value::Bytes(s.slice(from..to)))
+    piece(&s, from..to, env)
 }
 
 fn make_set(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
@@ -876,7 +886,7 @@ fn substring_index(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
             }
             left -= 1;
             if left == 0 {
-                return Ok(Value::Bytes(s.slice(..i)));
+                return piece(&s, ..i, env);
             }
             at = i + d.len();
         }
@@ -890,7 +900,7 @@ fn substring_index(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
             }
             left += 1;
             if left == 0 {
-                return Ok(Value::Bytes(s.slice(i + d.len()..)));
+                return piece(&s, i + d.len().., env);
             }
             end = i;
         }
