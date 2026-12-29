@@ -23,13 +23,20 @@ impl IntoResponse for ControlError {
         let status = match &self {
             ControlError::NotFound(_) => StatusCode::NOT_FOUND,
             ControlError::Invalid(_) => StatusCode::BAD_REQUEST,
-            ControlError::Conflict(_) => StatusCode::CONFLICT,
+            ControlError::Conflict(_) | ControlError::Asleep(_) => StatusCode::CONFLICT,
             ControlError::Forbidden(_) => StatusCode::FORBIDDEN,
-            ControlError::Elsewhere(_) => StatusCode::SERVICE_UNAVAILABLE,
+            ControlError::Elsewhere(_) | ControlError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
             ControlError::Internal(e) if code_sql::unavailable(e) => StatusCode::SERVICE_UNAVAILABLE,
             ControlError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        (status, Json(json!({ "error": self.to_string() }))).into_response()
+        let mut body = json!({ "error": self.to_string() });
+        // What the dashboard tells from any other 409 or 503.
+        match &self {
+            ControlError::Asleep(_) => body["code"] = json!("asleep"),
+            ControlError::Busy(_) => body["code"] = json!("busy"),
+            _ => {}
+        }
+        (status, Json(body)).into_response()
     }
 }
 
@@ -57,7 +64,10 @@ pub fn router(control: Arc<Control>) -> Router {
         .route("/v1/endpoints/{id}/start", post(start_endpoint))
         .route("/v1/endpoints/{id}/suspend", post(suspend_endpoint))
         .route("/v1/endpoints/{id}/query", post(query))
+        .route("/v1/endpoints/{id}/schema", get(schema))
+        .route("/v1/endpoints/{id}/schema/{table}", get(schema_table))
         .route("/v1/endpoints/{id}/extensions", post(create_extension))
+        .route("/v1/endpoints/{id}/advice", get(advice))
         .route("/v1/endpoints/{id}/slow-queries", get(slow_queries))
         .route("/v1/endpoints/{id}/activity", get(activity))
         .layer(axum::middleware::from_fn_with_state(control.clone(), crate::cluster::route))
@@ -569,6 +579,48 @@ async fn query(
     Ok(Json(answer))
 }
 
+fn yes() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct SchemaQuery {
+    /// Only tables with this in their name.
+    #[serde(default)]
+    name: Option<String>,
+    /// `false`: a compute that sleeps isn't woken. What was kept when it fell asleep is answered
+    /// (`as_of`), or a 409 with `code: "asleep"` when nothing was.
+    #[serde(default = "yes")]
+    wake: bool,
+}
+
+/// The database's tables, their columns and sizes (`Control::schema`): `read`, never a row.
+async fn schema(State(c): State<AppState>, Path(id): Path<String>, Query(q): Query<SchemaQuery>) -> ApiResult<Value> {
+    Ok(Json(c.schema(&id, q.name.as_deref().filter(|n| !n.is_empty()), q.wake).await?))
+}
+
+#[derive(Deserialize)]
+struct SchemaTableQuery {
+    #[serde(default = "yes")]
+    wake: bool,
+    /// With defaults, enum words, comments and index definitions. They can hold a value, so
+    /// they're left out (`definitions_hidden`) for a caller who may not `reveal`.
+    #[serde(default)]
+    definitions: bool,
+}
+
+/// What one table is made of (`Control::schema_table`), by its id in the schema.
+async fn schema_table(
+    State(c): State<AppState>,
+    Path((id, table)): Path<(String, String)>,
+    Query(q): Query<SchemaTableQuery>,
+    grant: Option<axum::Extension<roll_auth::Grant>>,
+    capable: Option<axum::Extension<roll_auth::Capable>>,
+) -> ApiResult<Value> {
+    let reveals = grant.is_none() || capable.is_some_and(|axum::Extension(c)| c.has(roll_auth::scope::Action::Reveal));
+    Ok(Json(c.schema_table(&id, &table, q.definitions && reveals, q.wake).await?))
+}
+
 #[derive(Deserialize)]
 struct ExtensionBody {
     name: String,
@@ -580,18 +632,43 @@ async fn create_extension(State(c): State<AppState>, Path(id): Path<String>, Jso
     Ok(Json(json!({ "extension": body.name, "created": created })))
 }
 
+#[derive(Deserialize)]
+struct WakeQuery {
+    /// As [`SchemaQuery::wake`].
+    #[serde(default = "yes")]
+    wake: bool,
+}
+
+/// What Advice is judged from (`Control::advice`): `read`, names, sizes and counts, never a value.
+async fn advice(State(c): State<AppState>, Path(id): Path<String>, Query(q): Query<WakeQuery>) -> ApiResult<Value> {
+    Ok(Json(c.advice(&id, q.wake).await?))
+}
+
+#[derive(Deserialize)]
+struct StatementsQuery {
+    /// As [`SchemaQuery::wake`].
+    #[serde(default = "yes")]
+    wake: bool,
+    /// `false`: only the numbers, `query` null in each row (`text_hidden`).
+    #[serde(default = "yes")]
+    text: bool,
+}
+
 /// The slowest statements the database's own roles ran (`Control::slow_queries`): `read`, with
 /// their text, which read-only SQL's role can't see in `pg_stat_statements`.
-async fn slow_queries(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
-    let r = c.slow_queries(&id).await?;
-    Ok(Json(json!({ "columns": r.columns, "rows": r.rows })))
+async fn slow_queries(State(c): State<AppState>, Path(id): Path<String>, Query(q): Query<StatementsQuery>) -> ApiResult<Value> {
+    let (r, as_of) = c.slow_queries(&id, q.text, q.wake).await?;
+    Ok(Json(json!({ "columns": r.columns, "rows": r.rows, "text_hidden": !q.text, "as_of": as_of })))
 }
 
 /// The database's sessions and health checks (`Control::activity`): `read`, every session's
 /// state and waits, and the text of what the database's own roles run.
-async fn activity(State(c): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
-    let (sessions, checks) = c.activity(&id).await?;
-    Ok(Json(json!({ "columns": sessions.columns, "rows": sessions.rows, "checks": { "columns": checks.columns, "rows": checks.rows } })))
+async fn activity(State(c): State<AppState>, Path(id): Path<String>, Query(q): Query<StatementsQuery>) -> ApiResult<Value> {
+    let (sessions, checks, as_of) = c.activity(&id, q.text, q.wake).await?;
+    Ok(Json(json!({
+        "columns": sessions.columns, "rows": sessions.rows, "text_hidden": !q.text, "as_of": as_of,
+        "checks": { "columns": checks.columns, "rows": checks.rows },
+    })))
 }
 
 #[derive(Deserialize)]

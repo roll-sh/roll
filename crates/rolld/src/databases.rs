@@ -161,6 +161,8 @@ impl Databases {
         let node = if clustered { cluster.node_id().to_string() } else { args.node.clone() };
         let log = Log::start(&node, pg_storage::Objects::new(storage)?, LogConfig::default()).await?;
         let room = Room::of(memory_mb.unwrap_or(16 << 10));
+        // One for both: an owner who is busy in the one has had as much less in the other.
+        let cores = budget::cores::Cores::of_machine();
         let domain = |product: &str| args.edge.enabled.then(|| args.edge.hostnames().product_domain(product));
         let region = if args.edge.enabled { args.edge.region.as_str() } else { "local" };
 
@@ -169,7 +171,7 @@ impl Databases {
             let catalog = catalog(args, &home, clustered, sqlite_control::PRODUCT)?;
             let cache = home.join("sqlite-cache");
             let store = sqlite_store::Store::start(log.clone(), sqlite_store::StoreConfig { memory_bytes: room.cache, disk: Some((cache, args.sqlite_cache_mb << 20)), ..Default::default() })?;
-            let worker = sqlite_worker::Config { workers: room.workers, memory: room.clients, ..sqlite_worker::Config::new(sqlite_worker::Program::this()?) };
+            let worker = sqlite_worker::Config { workers: room.workers, memory: room.clients, cores: cores.clone(), ..sqlite_worker::Config::new(sqlite_worker::Program::this()?) };
             let address = match domain("sqlite") {
                 Some(d) => sqlite_control::Address::Domain(d),
                 None => sqlite_control::Address::Shared(format!("http://{}:{}", args.public_host, args.sqlite.port())),
@@ -202,7 +204,7 @@ impl Databases {
                 None => mysql_control::Address::Shared { host: args.public_host.clone(), port: args.mysql.port(), tls: false },
             };
             // Behind the edge passwords and data only go over TLS.
-            let cfg = mysql_server::Config { domain: domain("mysql"), require_tls: args.edge.enabled, scratch, cursors: part(disk / 2, 8), memory: budget::Budget::for_plans(room.mysql, MYSQL_LEAST), asleep: room.mysql_asleep, ..Default::default() };
+            let cfg = mysql_server::Config { domain: domain("mysql"), require_tls: args.edge.enabled, scratch, cursors: part(disk / 2, 8), memory: budget::Budget::for_plans(room.mysql, MYSQL_LEAST), asleep: room.mysql_asleep, cores, ..Default::default() };
             let users = mysql_control::users::Users::open(catalog.clone(), address.clone())?;
             let engine = mysql_control::engine::Engine::start(log.clone(), store, work, cfg, catalog.clone(), usage.clone(), users);
             mysql_front = Some(Front::new(&engine, clustered.then(|| cluster.clone()))?);

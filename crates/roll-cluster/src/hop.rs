@@ -47,16 +47,23 @@ impl Inner {
         let (inner, its, url) = (Arc::downgrade(self), Arc::downgrade(&tell), url.to_string());
         let (every, long) = (self.cfg.heartbeat, self.cfg.lease_ttl.saturating_sub(self.cfg.node_ttl));
         tokio::spawn(async move {
-            let mut missing: Option<Instant> = None;
+            // Since when, and how many questions it left unanswered.
+            let mut missing: Option<(Instant, u32)> = None;
             loop {
                 tokio::time::sleep(every).await;
                 // (Neither is kept by this.)
                 let Some(inner) = inner.upgrade() else { return };
                 let Some(tell) = its.upgrade() else { break };
                 let asked = Instant::now();
-                if inner.has_member(&url) || inner.answers(&url).await {
+                // (It may be back among them by the time that a question has gone unanswered.)
+                if inner.has_member(&url) || inner.answers(&url).await || inner.has_member(&url) {
                     missing = None;
-                } else if missing.get_or_insert(asked).elapsed() >= long {
+                    continue;
+                }
+                let (since, questions) = missing.get_or_insert((asked, 0));
+                *questions += 1;
+                // One question alone may have met a machine that was busy for a moment.
+                if *questions > 1 && since.elapsed() >= long {
                     tracing::info!(node = url, connections = tell.receiver_count(), "a node is gone: the connections passed on to it end");
                     tell.send_replace(true);
                     break;

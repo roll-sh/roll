@@ -37,7 +37,8 @@ fn may_be_number(e: &Expr) -> bool {
 #[derive(Clone, Copy)]
 pub struct Typing<'a> {
     pub env: &'a Env,
-    /// What is bound goes straight into a text column: a call of constants alone keeps the digits it has too ([`with_its_digits`]).
+    /// What is bound goes straight into a text column, or into a quotient: it keeps the digits it has, a call of constants alone too
+    /// ([`with_its_digits`]).
     pub kept: bool,
 }
 
@@ -197,7 +198,7 @@ fn is_extreme(name: &str) -> bool {
 }
 
 /// The first argument whose digits a function hands on, if it does.
-fn hands_on_from(name: &str) -> Option<usize> {
+pub fn hands_on_from(name: &str) -> Option<usize> {
     match name {
         "coalesce" | "ifnull" | "greatest" | "least" | "nullif" | "+" | "-" | "*" | "/" | "%" | "neg" | "abs" => Some(0),
         "if" => Some(1),
@@ -268,6 +269,11 @@ impl Typing<'_> {
         // (Two that were collected have room for four, and a long sum is made of such pairs.)
         args.shrink_to_fit();
         Ok(Expr { kind: ExprKind::Call { function: Function::new(bound), args }, ty, nullable, strength })
+    }
+
+    /// What an aggregate found: of a DECIMAL(65, 30) with the zeros of its type, unless its digits count.
+    pub fn of_aggregate(self, found: Expr) -> Result<Expr> {
+        if found.ty.is_widest() { self.call("coalesce", vec![found]) } else { Ok(found) }
     }
 
     /// `IF(b, a / b, 'none') + 0` counts with the quotient there is and not with its text, which has fewer
@@ -954,7 +960,10 @@ impl Typing<'_> {
                 continue;
             }
             let mut key = Vec::new();
-            crate::exec::key_part(v, &e.ty, &out.by, &mut env, &mut key)?;
+            match out.by.0.by == As::Decimal {
+                true => crate::exec::exact_part(v, &mut key),
+                false => crate::exec::key_part(v, &e.ty, &out.by, &mut env, &mut key)?,
+            }
             out.keys.insert(key);
         }
         Ok(Some(Arc::new(out)))

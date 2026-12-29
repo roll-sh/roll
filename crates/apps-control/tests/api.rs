@@ -5006,6 +5006,81 @@ async fn a_project_over_its_spend_limit_is_paused_until_the_limit_is_raised() {
     assert_eq!(call(&w.api, "POST", "/v1/apps/quote", Some(json!({"run": {"cpu": 64}}))).await.0, StatusCode::BAD_REQUEST);
 }
 
+/// An account's allowance holds all its projects together, and nothing brings the month back:
+/// not another project, nor deleting the one that used it. roll's own have none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_account_past_its_allowance_is_paused_in_every_project() {
+    use apps_control::integrations::{Payer, Payers};
+    struct Owners(Arc<roll_workspace::Workspace>);
+    impl Payers for Owners {
+        fn payer(&self, project: &str) -> Result<Payer, String> {
+            match self.0.namespace(project) {
+                Ok(roll_workspace::Namespace::Person(p)) => Ok(Payer::Account(p)),
+                Ok(_) => Ok(Payer::Roll),
+                Err(_) => Ok(Payer::Gone),
+            }
+        }
+    }
+    let w = world_with(|cfg| {
+        cfg.spend_every = Duration::from_millis(20);
+        cfg.account_usd = Some(5.0);
+        cfg.service_vcpus = Some(8.0);
+    })
+    .await;
+    w.apps.set_payers(Arc::new(Owners(w.ws.clone())));
+    let make = |project: String, name: &'static str| {
+        let api = w.api.clone();
+        async move { call(&api, "POST", "/v1/apps/services", Some(json!({ "project": project, "name": name, "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80} }))).await }
+    };
+    let project = |owner: &str, name: &str| w.ws.create(owner, name, "", None).unwrap().id;
+    let (one, two, other) = (project("usr_ada", "one"), project("usr_ada", "two"), project("usr_bob", "other"));
+    let mut ids = Vec::new();
+    for (p, name) in [(&one, "a"), (&two, "b"), (&other, "c"), (&w.project, "ours")] {
+        let (st, svc) = make(p.clone(), name).await;
+        assert_eq!(st, StatusCode::CREATED, "{svc}");
+        let id = svc["id"].as_str().unwrap().to_string();
+        settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+        ids.push((id, host(&svc["environments"][0]["url"])));
+    }
+    // $3 in each: hers are $6 together, his $3; roll's own used $6.
+    let hour = code_sql::now_ms() / 3_600_000;
+    for (n, (id, _)) in ids.iter().enumerate() {
+        let seconds = if n == 3 { 500_000.0 } else { 250_000.0 };
+        w.apps.store.add_usage(id, "production", hour, &apps_control::store::UsageAdd { cpu_seconds: seconds, ..Default::default() }).unwrap();
+    }
+    let limits = |p: &str| format!("/v1/apps/projects/{p}/limits");
+    for p in [&one, &two] {
+        let l = get_until(&w.api, &limits(p), |l| l["account"]["capped"] == true).await;
+        assert_eq!((&l["account"]["limit_usd"], &l["account"]["month_usd"], &l["month_usd"], &l["capped"]), (&json!(5.0), &json!(6.0), &json!(3.0), &json!(false)), "{l}");
+    }
+    let mut paused = false;
+    for _ in 0..200 {
+        paused = visit(&w, &ids[0].1, "/").await.0 == StatusCode::PAYMENT_REQUIRED && visit(&w, &ids[1].1, "/").await.0 == StatusCode::PAYMENT_REQUIRED;
+        if paused {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(paused, "both her projects are paused");
+    assert_eq!((visit(&w, &ids[2].1, "/").await.0, visit(&w, &ids[3].1, "/").await.0), (StatusCode::OK, StatusCode::OK), "his isn't, nor roll's own");
+    assert_eq!(call(&w.api, "GET", &limits(&w.project), None).await.1["account"], Value::Null);
+    let refused = |(st, v): (StatusCode, Value)| assert!(st == StatusCode::CONFLICT && v["code"] == "spend_limit" && v["error"].as_str().unwrap().contains("this account"), "{st} {v}");
+    refused(call(&w.api, "POST", &format!("/v1/apps/services/{}/environments/production/deploys", ids[1].0), Some(json!({}))).await);
+    // Another project of hers, and hers without the first one, are over it all the same.
+    refused(make(project("usr_ada", "three"), "d").await);
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{}", ids[0].0), None).await.0, StatusCode::NO_CONTENT);
+    w.ws.delete(roll_workspace::Scope::All, &one, &Request::builder().body(()).unwrap().into_parts().0).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (_, l) = call(&w.api, "GET", &limits(&two), None).await;
+    assert_eq!((&l["account"]["month_usd"], &l["account"]["capped"]), (&json!(6.0), &json!(true)), "{l}");
+    // A service asks for no more of the fleet at once than anyone may: made, changed, or in one environment.
+    let id = &ids[2].0;
+    let too_much = |(st, v): (StatusCode, Value)| assert!(st == StatusCode::BAD_REQUEST && v["error"].as_str().unwrap().contains("at most 8 vCPUs"), "{st} {v}");
+    too_much(call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"cpu": 1, "max_instances": 9}}))).await);
+    too_much(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/environments/production"), Some(json!({"run": {"max_instances": 20}}))).await);
+    assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"cpu": 1, "max_instances": 8}}))).await.0, StatusCode::OK);
+}
+
 /// Two environments compared (Railway's environment sync): variables missing, extra or with
 /// another value (never a value, nor a sealed one's), and each differing setting with the body
 /// that makes it the other's; copied through the usual routes, nothing differs.
@@ -5104,7 +5179,7 @@ async fn an_environment_is_cloned_and_a_live_image_promoted_to_it() {
     assert_eq!(env["run"], json!({}), "null goes back to the service's");
     // Where it runs: the deployment's default, its own when it names an available one, and a
     // region this deployment doesn't run is refused, the service's and roll.toml's alike.
-    assert_eq!(call(&w.api, "GET", "/v1/apps/regions", None).await.1, json!([{"id": "local", "name": "This server", "default": true, "available": true}]));
+    assert_eq!(call(&w.api, "GET", "/v1/apps/regions", None).await.1, json!([{"id": "local", "name": "This server", "default": true, "available": true, "disks": true}]));
     assert_eq!((env["region"].as_str(), env["region_from"].as_str(), env["far_from_data"].as_bool()), (Some("local"), Some("default"), Some(false)), "{env}");
     let (st, env) = call(&w.api, "PUT", &format!("{base}/staging"), Some(json!({"run": {"region": "local"}}))).await;
     assert_eq!((st, env["region"].as_str(), env["region_from"].as_str()), (StatusCode::OK, Some("local"), Some("environment")), "{env}");

@@ -71,6 +71,23 @@ pub struct Landing {
     pub author: Option<String>,
 }
 
+/// Who pays for a project's services (`AppsConfig::account_usd`; rolld: the workspace's owner of it).
+pub trait Payers: Send + Sync {
+    /// Asked on every pass, never kept: a project moves, and so does who is roll's own.
+    fn payer(&self, project: &str) -> Result<Payer, String>;
+}
+
+/// Whose use a project's is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Payer {
+    /// `usr_…` or `org_…`.
+    Account(String),
+    /// roll's own: nothing limits it.
+    Roll,
+    /// The project isn't there any more.
+    Gone,
+}
+
 /// roll packages: roll's own OCI registry (docs/packages/README.md, "roll apps"). An image whose
 /// registry is exactly [`Packages::host`] is resolved in process (no HTTP: no SSRF question, no
 /// private-host refusal) and pulled with a login minted for its one service.

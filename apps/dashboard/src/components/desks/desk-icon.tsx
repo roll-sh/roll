@@ -1,11 +1,10 @@
-import { Layers, Plus, UserRound } from "lucide-react";
+import { Layers, Plus } from "lucide-react";
 import { Suspense, type CSSProperties } from "react";
 import { useSession } from "@/lib/accounts-session";
 import { begun, NEW, type Desk } from "@/lib/desks";
 import { useOrgs } from "@/lib/org-scope";
 import { onDemand } from "../on-demand";
 import { Portrait } from "../repo/avatar";
-import { LetterMark } from "../workspace/owner-mark";
 
 /** There are many, and most people's first load needs none. */
 const DrawnIcon = onDemand(() => import("./desk-icons").then((m) => m.DrawnIcon));
@@ -35,12 +34,9 @@ export function DeskIcon({ desk, size = 16 }: { desk: Desk; size?: number }) {
       </Suspense>
     );
   const only = desk.all.length === 1 ? desk.all[0] : null;
-  // As small as a line of text a portrait's dots all look the same: a person, or the org's letter.
-  const small = size < 20;
-  if (only === "personal") return small ? <UserRound aria-hidden style={look} className="shrink-0" /> : <Portrait name={me} size={size + 2} />;
+  if (only === "personal") return <Portrait name={me} size={size + 2} color={look.color} />;
   const org = orgs.find((o) => o.id === only);
-  if (org && small) return <LetterMark name={org.display_name || org.name} size={size} style={look} />;
-  if (org) return <Portrait name={org.name} size={size + 2} org />;
+  if (org) return <Portrait name={org.name} size={size + 2} org color={look.color} />;
   const Other = desk.id === NEW && !begun(desk) ? Plus : Layers;
   return <Other aria-hidden style={look} className="shrink-0" strokeWidth={size > 32 ? 1.25 : 1.5} />;
 }

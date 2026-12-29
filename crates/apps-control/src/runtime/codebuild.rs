@@ -91,12 +91,37 @@ for n in ::/128 ::1/128 ::ffff:0:0/96 fc00::/7 fe80::/10 fec0::/10 ff00::/8; do 
 for c in INPUT FORWARD; do ip6tables -I "$c" 1 -i docker0 -j ROLL_BUILD; ip6tables -I "$c" 1 -i br-+ -j ROLL_BUILD; done
 fi )"#;
 
+/// The login a build pushes with: the push role, assumed with a session policy that names this
+/// service's repository alone. BuildKit uses a registry's login for every image a Dockerfile
+/// names there, so the project's own role (every service's repository) never makes it. Role
+/// chaining caps the session at an hour, more than `ROLL_APPS_BUILD_TIMEOUT`'s default.
+fn login(push_role: &str, registry: &str, repo_uri: &str) -> String {
+    let (partition, account) = (push_role.split(':').nth(1).unwrap_or("aws"), push_role.split(':').nth(4).unwrap_or_default());
+    let repo = repo_uri.split_once('/').map_or(repo_uri, |(_, r)| r);
+    let policy = serde_json::json!({ "Version": "2012-10-17", "Statement": [
+        { "Effect": "Allow", "Action": "ecr:GetAuthorizationToken", "Resource": "*" },
+        { "Effect": "Allow", "Action": PUSH_ACTIONS, "Resource": format!("arn:{partition}:ecr:*:{account}:repository/{repo}") },
+    ] });
+    format!(
+        "CREDS=$(aws sts assume-role --role-arn {} --role-session-name roll-apps-build --policy {} --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text) && read -r AK SK ST <<< \"$CREDS\" && AWS_ACCESS_KEY_ID=\"$AK\" AWS_SECRET_ACCESS_KEY=\"$SK\" AWS_SESSION_TOKEN=\"$ST\" aws ecr get-login-password --region \"$AWS_REGION\" | docker login --username AWS --password-stdin {} && unset CREDS AK SK ST",
+        quote(push_role),
+        quote(&policy.to_string()),
+        quote(registry)
+    )
+}
+
+/// A service's repository keeps what a tag names (each deployment's image, the build cache).
+const LIFECYCLE: &str = r#"{"rules":[{"rulePriority":1,"description":"what no tag names, after a day","selection":{"tagStatus":"untagged","countType":"sinceImagePushed","countUnit":"days","countNumber":1},"action":{"type":"expire"}}]}"#;
+
+/// What a push, and the build cache's pull, need on the repository.
+const PUSH_ACTIONS: [&str; 7] = ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart", "ecr:CompleteLayerUpload", "ecr:PutImage"];
+
 /// The buildspec of one build (YAML; each command a JSON string, which YAML reads as a quoted
 /// scalar).
 /// `no_cache`: no layer from the registry cache (which the build then writes afresh) and base
 /// images pulled again.
 #[allow(clippy::too_many_arguments)]
-pub fn buildspec(registry: &str, repo_uri: &str, tag: &str, dockerfile: &str, names: &[String], own_args: Option<&[String]>, env_hash: &str, no_cache: bool, target: Option<&str>) -> String {
+pub fn buildspec(push_role: &str, registry: &str, repo_uri: &str, tag: &str, dockerfile: &str, names: &[String], own_args: Option<&[String]>, env_hash: &str, no_cache: bool, target: Option<&str>) -> String {
     let args = own_args.unwrap_or_default();
     let image = format!("{repo_uri}:{tag}");
     let cache = format!("{repo_uri}:{CACHE_TAG}");
@@ -132,7 +157,7 @@ pub fn buildspec(registry: &str, repo_uri: &str, tag: &str, dockerfile: &str, na
     }
     build.extend(["--push".into(), ".".into()]);
     let pre = [
-        format!("aws ecr get-login-password --region \"$AWS_REGION\" | docker login --username AWS --password-stdin {}", quote(registry)),
+        login(push_role, registry, repo_uri),
         NETWORK_LOCK.to_string(),
         "docker buildx create --name roll --driver docker-container --use".to_string(),
     ];
@@ -148,11 +173,11 @@ pub fn buildspec(registry: &str, repo_uri: &str, tag: &str, dockerfile: &str, na
 
 /// The buildspec that loads an uploaded image (`image.tar`, its names already taken out) and
 /// pushes it as `<repo>:<tag>`: nothing of it is the uploader's but the image itself.
-pub fn load_spec(registry: &str, repo_uri: &str, tag: &str) -> String {
+pub fn load_spec(push_role: &str, registry: &str, repo_uri: &str, tag: &str) -> String {
     let image = quote(&format!("{repo_uri}:{tag}"));
     let line = |c: &str| format!("      - {}\n", serde_json::Value::String(c.to_string()));
     let mut out = String::from("version: 0.2\nenv:\n  shell: bash\nphases:\n  pre_build:\n    commands:\n");
-    out.push_str(&line(&format!("aws ecr get-login-password --region \"$AWS_REGION\" | docker login --username AWS --password-stdin {}", quote(registry))));
+    out.push_str(&line(&login(push_role, registry, repo_uri)));
     out.push_str("  build:\n    commands:\n");
     out.push_str(&line(&format!("ID=$(docker load -q -i image.tar | sed -n 's/^Loaded image ID: //p' | tail -n 1) && test -n \"$ID\" && docker tag \"$ID\" {image} && docker push {image}")));
     out
@@ -191,13 +216,17 @@ fn zip_dir(dir: &Path, out: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Why a finished build failed, from its phases.
+/// Why a finished build failed, from its phases. A command that failed is said as that alone:
+/// CodeBuild quotes the whole command, which is roll's own, and its output is in the build's log.
 fn failure(b: &Build) -> String {
     let status = b.build_status().map(|s| s.as_str()).unwrap_or("FAILED");
     let phase = b.phases().iter().rev().find(|p| p.phase_status().is_some_and(|s| *s != StatusType::Succeeded));
     match phase {
         Some(p) => {
-            let msg: Vec<&str> = p.contexts().iter().filter_map(|c| c.message()).filter(|m| !m.is_empty()).collect();
+            let msg: Vec<&str> = p.contexts().iter().filter_map(|c| c.message()).filter(|m| !m.is_empty())
+                .map(|m| if m.starts_with("Error while executing command:") { m.rsplit_once("Reason: ").map_or("", |(_, why)| why) } else { m })
+                .filter(|m| !m.is_empty())
+                .collect();
             format!("{status} in {}{}", p.phase_type().map(|t| t.as_str()).unwrap_or("?"), if msg.is_empty() { String::new() } else { format!(": {}", msg.join("; ")) })
         }
         None => status.to_string(),
@@ -267,6 +296,11 @@ impl CodeBuild {
         if let Ok(out) = &made
             && let Some(uri) = out.repository().and_then(|r| r.repository_uri())
         {
+            // ECR keeps what no tag names until told otherwise: each build moves the cache's tag
+            // off a manifest of its own.
+            if let Err(e) = self.ecr.put_lifecycle_policy().repository_name(&name).lifecycle_policy_text(LIFECYCLE).send().await {
+                warn!(repository = %name, error = %aws_sdk_ecr::error::DisplayErrorContext(e), "apps: PutLifecyclePolicy");
+            }
             return Ok(uri.to_string());
         }
         // There already (the usual case), or the create failed: the describe says which.
@@ -323,7 +357,7 @@ impl CodeBuild {
                 .collect::<Result<_, _>>()?,
             None => Vec::new(),
         };
-        let spec = |registry: &str, repo_uri: &str| buildspec(registry, repo_uri, tag, &job.dockerfile, names, job.own_dockerfile.then_some(&args[..]), &job.env_hash, job.no_cache, job.target.as_deref());
+        let spec = |registry: &str, repo_uri: &str| buildspec(&self.cfg.push_role, registry, repo_uri, tag, &job.dockerfile, names, job.own_dockerfile.then_some(&args[..]), &job.env_hash, job.no_cache, job.target.as_deref());
         // `build.size`: CodeBuild's compute type (the project's own, small, by default).
         let compute = match job.cpu {
             c if c >= 8.0 => Some(ComputeType::BuildGeneral1Large),
@@ -484,7 +518,7 @@ impl Builder for CodeBuild {
             let (d, f) = (dir.clone(), file.clone());
             tokio::task::spawn_blocking(move || zip_dir(&d, &f)).await??;
             self.bucket.put_file(&key, &file).await?;
-            let spec = |registry: &str, repo_uri: &str| load_spec(registry, repo_uri, dep);
+            let spec = |registry: &str, repo_uri: &str| load_spec(&self.cfg.push_role, registry, repo_uri, dep);
             self.run_spec(&service, dep, spec, Vec::new(), std::time::Duration::from_secs(1800), log, &CancellationToken::new(), &key, None).await
         }
         .await;
@@ -532,7 +566,7 @@ mod tests {
 
     #[test]
     fn the_buildspec_names_variables_and_quotes_what_it_takes() {
-        let s = buildspec("1.dkr.ecr.us-east-1.amazonaws.com", "1.dkr.ecr.us-east-1.amazonaws.com/apps/web", "abc", "it's/Dockerfile", &["NPM_TOKEN".into(), "LD_PRELOAD".into()], None, "h1", false, None);
+        let s = buildspec("arn:aws:iam::1:role/apps-push", "1.dkr.ecr.us-east-1.amazonaws.com", "1.dkr.ecr.us-east-1.amazonaws.com/apps/web", "abc", "it's/Dockerfile", &["NPM_TOKEN".into(), "LD_PRELOAD".into()], None, "h1", false, None);
         assert!(s.starts_with("version: 0.2\n"), "{s}");
         assert!(s.contains(r#"'it'\\''s/Dockerfile'"#), "{s}");
         assert!(s.contains("--secret 'id=NPM_TOKEN,env=ROLL_BV_NPM_TOKEN'") && s.contains("'ROLL_BUILD_ENV=h1'") && !s.contains("--build-arg 'NPM_TOKEN'"), "{s}");
@@ -540,10 +574,12 @@ mod tests {
         assert!(s.contains("env=ROLL_BV_LD_PRELOAD") && !s.contains("LD_PRELOAD=") && !s.contains("env=LD_PRELOAD"), "{s}");
         assert!(s.contains("type=registry,ref=1.dkr.ecr.us-east-1.amazonaws.com/apps/web:buildcache,mode=max"), "{s}");
         assert!(s.contains("--tag '1.dkr.ecr.us-east-1.amazonaws.com/apps/web:abc'") && s.contains("--push ."), "{s}");
+        // It logs in to its own repository alone: BuildKit uses the login for any image named there.
+        assert!(s.contains("arn:aws:ecr:*:1:repository/apps/web") && !s.contains("repository/apps/*"), "{s}");
         // Its containers' network is locked before BuildKit starts.
         let lock = s.find("ROLL_BUILD -d").unwrap();
         assert!(lock < s.find("buildx create").unwrap() && s.contains("169.254.0.0/16") && s.contains("fc00::/7"), "{s}");
-        let own = buildspec("r", "r/apps/web", "abc", "Dockerfile", &["NPM_TOKEN".into()], Some(&["NPM_TOKEN".into()]), "h1", false, Some("web"));
+        let own = buildspec("arn:aws:iam::1:role/apps-push", "r", "r/apps/web", "abc", "Dockerfile", &["NPM_TOKEN".into()], Some(&["NPM_TOKEN".into()]), "h1", false, Some("web"));
         assert!(own.contains("--target 'web'"), "a multi-stage Dockerfile's stage: {own}");
         assert!(own.contains(r#"NPM_TOKEN=\"$ROLL_BV_NPM_TOKEN\" docker buildx build"#) && own.contains("--build-arg 'NPM_TOKEN'") && !own.contains("ROLL_BUILD_ENV"), "{own}");
     }

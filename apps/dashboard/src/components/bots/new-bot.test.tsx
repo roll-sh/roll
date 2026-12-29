@@ -106,6 +106,18 @@ describe("making a bot", () => {
     expect(sent.can_lead).toBe(false);
   });
 
+  it("gives it the job its maker wrote, ahead of how its role works", async () => {
+    render(<NewBotDialog />);
+    await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Ivy");
+    await userEvent.type(screen.getByRole("textbox", { name: "Job description" }), "Answer every new issue.{Enter}Label it.");
+    expect(bots.create).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Create" }));
+
+    await vi.waitFor(() => expect(bots.create).toHaveBeenCalled());
+    const sent = bots.create.mock.calls[0][1] as BotCreate;
+    expect(sent.instructions).toMatch(/^## Your job\n\nAnswer every new issue\.\nLabel it\.\n\n## How you work\n/);
+  });
+
   it("makes a manager that can both lead and write where its maker can", async () => {
     render(<NewBotDialog />);
     await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Lead");

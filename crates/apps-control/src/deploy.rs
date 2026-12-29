@@ -1481,6 +1481,7 @@ impl Apps {
         anyhow::ensure!(!env.paused, "the environment is paused");
         // The environment's own size and scale over the service's, before roll.toml.
         let svc = svc.for_env(&env)?;
+        self.cfg.check_run(&svc.run)?;
         let id = d.id.clone();
         // A follower whose leader's release went live: queued again with the build it made.
         let did = d.id.clone();
@@ -2213,6 +2214,10 @@ impl Apps {
     /// speaks plain HTTP to loopback (`127.0.0.1.nip.io:5000/x` passes [`Source::check`]).
     pub(crate) async fn check_registry(&self, image: &str) -> anyhow::Result<()> {
         let Some(host) = registry_host(image) else { return Ok(()) };
+        // Where roll keeps every service's images: its roles would read another tenant's.
+        if self.deps.runtime.holds_images(host) {
+            anyhow::bail!("{host} isn't a registry roll pulls from");
+        }
         // roll's own registry: resolved in process, never a tenant's choice of address.
         if self.cfg.allow_private || self.roll_registry_of(image).is_some() {
             return Ok(());
@@ -2346,7 +2351,7 @@ impl Apps {
         let (mut build_cfg, mut run) = match &file {
             Some(app) => {
                 let (b, r, said) = app.apply(&svc.build, &svc.run, Some(scope)).map_err(|e| anyhow::anyhow!("{e}"))?;
-                self.cfg.regions.check(&r).map_err(|e| anyhow::anyhow!("roll.toml [app.run]: {e}"))?;
+                self.cfg.check_run(&r).map_err(|e| anyhow::anyhow!("roll.toml [app.run]: {e}"))?;
                 for l in said {
                     log.line(l);
                 }

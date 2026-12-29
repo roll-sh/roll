@@ -114,6 +114,11 @@ impl Type {
         Type { length: precision, scale, ..Type::new(Kind::Decimal) }
     }
 
+    /// DECIMAL(65, 30), which is what is calculated with a parameter: it says nothing of the digits.
+    pub fn is_widest(&self) -> bool {
+        self.kind == Kind::Decimal && self.length == 65 && self.scale == 30
+    }
+
     pub fn double() -> Type {
         Type::new(Kind::Double)
     }

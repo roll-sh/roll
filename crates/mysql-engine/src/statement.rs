@@ -31,6 +31,9 @@ use mysql_types::{Charset, Collation, Env, Error, Kind, Result, Row, Type, Value
 /// Where the numbers of rows without a key are counted, beside the AUTO_INCREMENT counters.
 pub(crate) const HIDDEN: u64 = 1 << 32;
 
+/// So often a statement begins again at most, for memory or for a turn.
+const TRIES: u32 = 3;
+
 type Params = [(Value, Type)];
 
 /// A statement begins in the transaction. One of a stored function or a trigger reads what the statement
@@ -588,6 +591,11 @@ impl Session {
         if e.any(&mut { waits }) {
             return Ok(None);
         }
+        // (A program's loop may be of nothing but long calls.)
+        let place = self.killer.place();
+        if place.is_long() {
+            place.take_turn(&self.engine.turns, self.engine.work.turns(), &self.killer).await?;
+        }
         let mut scope = Scope { env: &mut env, user_vars: &mut self.user_vars, outer: &[], answers: &[], subqueries: &[], searches: &Default::default(), done: &mut Vec::new(), met: 0, shows: false };
         let out = scope.eval(&e, &[]);
         self.keep_env(env);
@@ -766,14 +774,14 @@ impl Session {
     /// [`crate::exec::place::Place::begins_again`], and it hasn't too often.
     fn may_begin_again<T>(&self, out: &Result<T>, tries: u32) -> Option<usize> {
         let short = matches!(out, Err(e) if e.code == 1041);
-        if short && tries < 3 && self.programs.nested.is_none() { self.killer.place().begins_again() } else { None }
+        if short && tries < TRIES && self.programs.nested.is_none() { self.killer.place().begins_again() } else { None }
     }
 
     /// Back to where the statement began, holding nothing, until there is a larger place for it: twice what it
     /// wanted, then most of the memory, and then all there is beside what sessions and transactions hold.
     async fn start_over<T>(&mut self, out: &Result<T>, wanted: usize, tries: u32) -> Result<()> {
         if let Err(why) = out {
-            self.undone_all(why).await?;
+            self.undone_all(why, tries).await?;
         }
         self.place_for(wanted, tries).await
     }
@@ -781,7 +789,7 @@ impl Session {
     /// The same for a statement whose text is at hand: whoever has that goes on ([`crate::session::Anew`]), when nothing is
     /// there of the statement any more, its tree neither. `why` is for nobody then; an error of undoing is one.
     async fn back_to_text(&mut self, why: Error, wanted: usize, tries: u32) -> Error {
-        if let Err(e) = self.undone_all(&why).await {
+        if let Err(e) = self.undone_all(&why, tries).await {
             self.leaves_place();
             return e;
         }
@@ -789,12 +797,13 @@ impl Session {
         why
     }
 
-    /// Nothing of the statement is there any more, but for its tree.
-    async fn undone_all(&mut self, why: &Error) -> Result<()> {
+    /// Nothing of the statement is there any more, but for its tree. It begins again for the `tries`th time.
+    async fn undone_all(&mut self, why: &Error, tries: u32) -> Result<()> {
         // What SET TRANSACTION said of the next transaction holds for this one until it is through.
         let next = self.transaction.tx.as_ref().map(|t| (Some(t.isolation()), Some(self.transaction.read_only)));
         self.statement_ended(&Err::<(), _>(why.clone())).await?;
         self.warnings = self.fresh_warnings();
+        self.killer.place().begins_anew(tries == TRIES);
         self.killer.place().end();
         if let (Some(next), None) = (next, &self.transaction.tx) {
             self.transaction.next = next;
@@ -809,7 +818,7 @@ impl Session {
             self.larger_place(wanted.saturating_sub(self.killer.place().has()).max(1), tries).await?;
         }
         let place = self.killer.place();
-        if place.is_long() && !place.take_turn(&self.engine.turns, self.engine.work.turns(), &self.killer).await? {
+        if place.is_long() && !place.take_turn(&self.engine.turns, self.engine.work.turns(), &self.killer).await? && !place.goes_without() {
             return Err(Error::new(1041, "Out of resources: too many statements are in long function calls at once"));
         }
         Ok(())
@@ -1516,7 +1525,6 @@ async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: O
                 shown(v, &o.ty, results, cx.env);
             }
         }
-        cx.killer.place().rest();
         let sends = if alone { sink.rows_of(&rows, Sure(cx.tx)) } else { sink.rows(&rows) };
         cx.killer.guard(std::pin::pin!(sends)).await??;
     }

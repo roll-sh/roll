@@ -101,6 +101,11 @@ pub struct Partition {
     pub(crate) remote_data: AtomicBool,
 }
 
+/// Object storage has no such chunk.
+#[derive(Debug, thiserror::Error)]
+#[error("chunk {0} is missing")]
+struct MissingChunk(String);
+
 #[derive(Default)]
 pub struct Usage {
     pub bytes_in: AtomicU64,
@@ -921,7 +926,7 @@ impl Broker {
             return Ok(b);
         }
         stream.usage.gets.fetch_add(1, Ordering::Relaxed);
-        let data = self.objects.get(&chunk.key).await?.ok_or_else(|| anyhow::anyhow!("chunk {} is missing", chunk.key))?;
+        let data = self.objects.get(&chunk.key).await?.ok_or_else(|| MissingChunk(chunk.key.clone()))?;
         self.remote.put(&chunk.key, data.clone());
         Ok(data)
     }
@@ -932,7 +937,27 @@ impl Broker {
             return Ok(b);
         }
         stream.usage.gets.fetch_add(1, Ordering::Relaxed);
-        self.objects.get(&chunk.key).await?.ok_or_else(|| anyhow::anyhow!("chunk {} is missing", chunk.key))
+        Ok(self.objects.get(&chunk.key).await?.ok_or_else(|| MissingChunk(chunk.key.clone()))?)
+    }
+
+    /// Reading `chunk` of `log` failed: whether the log has others in its place by now. The stream's
+    /// owner before this one may have recorded a compaction, or retention, while this one was
+    /// already reading the catalog. Then the log takes the partition's chunks from there again.
+    pub async fn chunk_replaced(&self, topic: &Topic, p: &Partition, log: &Log, chunk: &Chunk, e: &anyhow::Error) -> bool {
+        let was = log.chunks();
+        if !was.contains(chunk) {
+            return true;
+        }
+        if self.fleet.is_none() || !e.is::<MissingChunk>() {
+            return false;
+        }
+        let (Ok(now), Ok(start)) = (self.store.chunks(&topic.id, p.index), self.store.log_start(&topic.id, p.index)) else { return false };
+        if now.contains(chunk) {
+            return false;
+        }
+        info!(topic = %topic.name, partition = p.index, key = %chunk.key, "the stream's last owner replaced a chunk; reading the partition's chunks again");
+        log.reread(&was, now, start);
+        true
     }
 
     /// Allocate a producer id (in blocks, so the catalog is touched rarely).

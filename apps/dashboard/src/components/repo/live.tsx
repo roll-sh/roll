@@ -2,7 +2,7 @@ import { GitMerge } from "lucide-react";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { formatCount } from "@/lib/format-count";
 import { formatMergeRate, subscribe, type ChangesetSummary, type CodeEvents, type LandedEvent } from "@/lib/code-api";
-import { firstLine, shortId } from "@/lib/code-names";
+import { authorName, firstLine, shortId } from "@/lib/code-names";
 import { mayPulse, measuredRate, prependBatch, prune } from "@/lib/live-rate";
 import { queueStripText, summaryFromEvent, summaryFromStats, type QueueSummary } from "@/lib/queue-live";
 import { ago } from "@/lib/time";
@@ -256,7 +256,7 @@ export function LatestLandings({ repo, initial, now }: { repo: string; initial: 
     ...landed.map((e) => ({ id: e.changeset, message: e.message, author: e.author, at: e.at, fresh: true })),
     ...initial
       .filter((c) => !seen.has(c.id))
-      .map((c) => ({ id: c.id, message: c.message, author: c.author.name, at: c.author.time, fresh: false })),
+      .map((c) => ({ id: c.id, message: c.message, author: authorName(c.author), at: c.author.time, fresh: false })),
   ].slice(0, 8);
 
   if (!rows.length) return <p className="text-[12px] text-subtle">Nothing has landed yet.</p>;

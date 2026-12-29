@@ -290,6 +290,7 @@ pub fn text_of(v: &Value, t: &Type, env: &mut Env) -> Result<Bytes> {
 
 /// `b` in another character set, and whether something was lost.
 fn converted(b: &[u8], from: crate::charset::Charset, to: crate::charset::Charset, env: &mut Env) -> Result<(Bytes, bool)> {
+    env.work.before(b.len())?;
     let held = env.work.take(from.size_in(b, to))?;
     let (out, lost) = from.convert(b, to);
     Ok((env.work.keep(Bytes::from(out), held)?, lost))

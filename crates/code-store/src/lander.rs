@@ -24,7 +24,7 @@ use bytes::Bytes;
 use code_sql::{Backend, Isolation, OptionalExtension, ValueRef, params};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
@@ -143,13 +143,38 @@ pub enum CommitFault {
     RolledBack,
 }
 
+/// Who wants a changeset to land: what a commit that landed there before, as a rebased copy, means then.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Asker {
+    /// A change, a mirror and the like. It lands if that changes anything.
+    #[default]
+    Other,
+    /// A git push. Its client may send it again without having heard the answer to the first.
+    Push {
+        /// The ref's head as the client was told it. If the copy isn't in its history, the client can't know of it.
+        saw: Option<ChangesetId>,
+    },
+}
+
+/// A commit that landed as a rebased copy (`landed_as`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LandedAs {
+    copy: ChangesetId,
+    commit: Oid,
+    /// The ref's head before that landing.
+    previous: ChangesetId,
+    /// The commits it landed, up to this one.
+    count: usize,
+}
+
 pub(crate) enum Cmd {
-    Land { cs: ChangesetId, reply: oneshot::Sender<Result<Landed, LandError>> },
+    Land { cs: ChangesetId, asker: Asker, reply: oneshot::Sender<Result<Landed, LandError>> },
     SetRef { expect: Expect, new: Option<(ChangesetId, Option<Oid>)>, reply: oneshot::Sender<anyhow::Result<()>> },
     Advance { expect: Option<ChangesetId>, new: ChangesetId, reply: oneshot::Sender<anyhow::Result<Vec<Landed>>> },
 }
 
 type LandReply = oneshot::Sender<Result<Landed, LandError>>;
+type Request = (ChangesetId, Asker, LandReply);
 
 #[derive(Clone)]
 struct Head {
@@ -196,6 +221,11 @@ struct Batch {
     /// one per file (`None`: not in the index). Valid for the batch's start: anything else that
     /// writes the index moves the ref, and the batch is rebuilt.
     index: HashMap<RepoPath, Option<u64>>,
+    /// What landed in this batch as a rebased copy.
+    landed_as: HashMap<ChangesetId, LandedAs>,
+    /// The rows of the ref's earlier landings, as far as they were read (`None`: there is none). Read after the batch's start: one
+    /// that is newer moved the ref, and the batch is rebuilt.
+    stored_as: HashMap<ChangesetId, Option<LandedAs>>,
 }
 
 impl Batch {
@@ -214,6 +244,8 @@ impl Batch {
             paths: HashMap::new(),
             fast_forwarded: HashSet::new(),
             index: HashMap::new(),
+            landed_as: HashMap::new(),
+            stored_as: HashMap::new(),
         }
     }
 
@@ -233,6 +265,7 @@ struct Scratch {
     git: Vec<(ChangesetId, Oid, Oid, bytes::Bytes)>,
     paths: Vec<(RepoPath, u64)>,
     merged: Vec<RepoPath>,
+    landed_as: Vec<(ChangesetId, LandedAs)>,
 }
 
 /// One ref write: the compare-and-swap and everything committed with it. Built before the
@@ -253,6 +286,7 @@ struct RefWrite {
     trees: Vec<(Oid, Bytes)>,
     blobs: HashMap<Oid, Bytes>,
     git: Vec<(ChangesetId, Oid, Oid, Bytes)>,
+    landed_as: Vec<(ChangesetId, LandedAs)>,
     /// Published landings, `(at_ms, record)`: logged and counted.
     log: Vec<(i64, String)>,
 }
@@ -271,6 +305,7 @@ impl RefWrite {
             trees: Vec::new(),
             blobs: HashMap::new(),
             git: Vec::new(),
+            landed_as: Vec::new(),
             log: Vec::new(),
         }
     }
@@ -328,11 +363,16 @@ impl Store {
 
     /// Land a changeset (and its first-parent ancestors that aren't on the ref yet) on a ref.
     pub async fn land(self: &Arc<Self>, repo: &str, ref_name: &str, cs: ChangesetId) -> Result<Landed, LandError> {
+        self.land_for(repo, ref_name, cs, Asker::Other).await
+    }
+
+    /// [`land`](Self::land) for a known asker. One that landed before is `already`, with the changeset and commit it landed as.
+    pub async fn land_for(self: &Arc<Self>, repo: &str, ref_name: &str, cs: ChangesetId, asker: Asker) -> Result<Landed, LandError> {
         self.check_repo(repo)?;
         let name = crate::full_ref(ref_name);
         check_ref_name(&name)?;
         let (reply, rx) = oneshot::channel();
-        self.lander(repo, &name).send(Cmd::Land { cs, reply }).await.map_err(|_| anyhow::anyhow!("lander stopped"))?;
+        self.lander(repo, &name).send(Cmd::Land { cs, asker, reply }).await.map_err(|_| anyhow::anyhow!("lander stopped"))?;
         rx.await.map_err(|_| anyhow::anyhow!("lander stopped"))?
     }
 
@@ -478,6 +518,35 @@ impl Store {
         Ok(out)
     }
 
+    /// What commits landed on a ref as, by the commit that was asked to land; a chunk per query.
+    fn landed_as(&self, repo: &str, name: &str, originals: &[ChangesetId]) -> anyhow::Result<HashMap<ChangesetId, LandedAs>> {
+        const CHUNK: usize = 16;
+        let sql = format!(
+            "SELECT original, copy, commit_oid, previous, count FROM landed_as WHERE repo = ? AND ref = ? AND original IN ({})",
+            vec!["?"; CHUNK].join(", ")
+        );
+        let mut out = HashMap::new();
+        for chunk in originals.chunks(CHUNK) {
+            let mut values = vec![ValueRef::Text(repo), ValueRef::Text(name)];
+            values.extend((0..CHUNK).map(|i| ValueRef::Blob(&chunk[i.min(chunk.len() - 1)].0)));
+            let rows = self.db.query(&sql, values.as_slice(), |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, i64>(4)?))
+            })?;
+            for (original, copy, commit, previous, count) in rows {
+                let (Ok(original), Ok(copy), Ok(commit), Ok(previous)) = (original.try_into(), copy.try_into(), commit.try_into(), previous.try_into()) else {
+                    anyhow::bail!("a landing's row in {name} can't be read");
+                };
+                out.insert(ChangesetId(original), LandedAs { copy: ChangesetId(copy), commit: Oid(commit), previous: ChangesetId(previous), count: count.max(0) as usize });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether a ref is exactly at `at` (a changeset, and the annotated tag that names it); `None`: whether there is none.
+    pub fn ref_is(&self, repo: &str, name: &str, at: Option<(ChangesetId, Option<Oid>)>) -> anyhow::Result<bool> {
+        Ok(self.ref_row(repo, &crate::full_ref(name))?.map(|(cs, tag, ..)| (cs, tag)) == at)
+    }
+
     fn path_gen(&self, repo: &str, name: &str, path: &RepoPath) -> anyhow::Result<Option<u64>> {
         Ok(self
             .db
@@ -539,7 +608,7 @@ impl Lander {
         let mut lands = Vec::new();
         for cmd in cmds {
             match cmd {
-                Cmd::Land { cs, reply } => lands.push((cs, reply)),
+                Cmd::Land { cs, asker, reply } => lands.push((cs, asker, reply)),
                 Cmd::SetRef { expect, new, reply } => {
                     self.land_all(std::mem::take(&mut lands)).await;
                     let r = self.set_ref(expect, new).await;
@@ -580,7 +649,7 @@ impl Lander {
 
     /// Land requests as one batch built on the committed head, commit it, then answer every
     /// request. If another lander moved the ref first, rebuild the batch on its new head.
-    async fn land_all(&mut self, requests: Vec<(ChangesetId, LandReply)>) {
+    async fn land_all(&mut self, requests: Vec<Request>) {
         if requests.is_empty() {
             return;
         }
@@ -590,7 +659,7 @@ impl Lander {
                 Ok(b) => b,
                 Err(e) => {
                     let msg = format!("{e:#}");
-                    for (_, reply) in requests {
+                    for (_, _, reply) in requests {
                         let _ = reply.send(Err(LandError::Other(anyhow::anyhow!("{msg}"))));
                     }
                     return;
@@ -598,14 +667,14 @@ impl Lander {
             };
             if let Err(e) = self.prefetch_index(&mut batch, &requests) {
                 let msg = format!("{e:#}");
-                for (_, reply) in requests {
+                for (_, _, reply) in requests {
                     let _ = reply.send(Err(LandError::Other(anyhow::anyhow!("{msg}"))));
                 }
                 return;
             }
             let mut results = Vec::with_capacity(requests.len());
-            for (cs, _) in &requests {
-                results.push(self.land(&mut batch, *cs).await);
+            for (cs, asker, _) in &requests {
+                results.push(self.land(&mut batch, *cs, *asker).await);
             }
             let written = if batch.changes() { self.commit(&batch, &results).await } else { self.unchanged(&batch.start).await };
             match written {
@@ -621,7 +690,7 @@ impl Lander {
                         self.state = exact.then(|| RefState { head: batch.head.clone(), floor: batch.floor, version });
                     }
                     let internal = self.internal();
-                    for ((_, reply), result) in requests.into_iter().zip(results) {
+                    for ((_, _, reply), result) in requests.into_iter().zip(results) {
                         if let Ok(landed) = &result
                             && !landed.already
                             && !internal
@@ -668,12 +737,12 @@ impl Lander {
     }
 
     /// Read the path index entries of the files the requests change, for `land`.
-    fn prefetch_index(&self, batch: &mut Batch, requests: &[(ChangesetId, LandReply)]) -> anyhow::Result<()> {
+    fn prefetch_index(&self, batch: &mut Batch, requests: &[Request]) -> anyhow::Result<()> {
         /// Paths read up front at most; any others are read as they're needed.
         const MAX: usize = 4096;
         let Some(head) = batch.head.as_ref().map(|h| h.meta.id) else { return Ok(()) };
         let mut metas = Vec::with_capacity(requests.len());
-        for (cs, _) in requests {
+        for (cs, _, _) in requests {
             // Missing changesets fail in `land`, with the right error. Changes on the head
             // fast-forward without reading the index.
             if let Some(m) = self.store.meta(&self.repo, cs)?
@@ -689,7 +758,79 @@ impl Lander {
         if !paths.is_empty() {
             batch.index = self.store.path_gens(&self.repo, &self.name, &paths)?;
         }
+        let tips: Vec<ChangesetId> = metas.iter().map(|m| m.id).collect();
+        self.read_landed_as(batch, &tips)
+    }
+
+    /// Read what `ids` landed as earlier, those not read yet.
+    fn read_landed_as(&self, batch: &mut Batch, ids: &[ChangesetId]) -> anyhow::Result<()> {
+        let unread: Vec<ChangesetId> = ids.iter().filter(|id| !batch.stored_as.contains_key(id)).copied().collect();
+        if self.internal() || unread.is_empty() {
+            return Ok(());
+        }
+        let found = self.store.landed_as(&self.repo, &self.name, &unread)?;
+        batch.stored_as.extend(unread.into_iter().map(|id| (id, found.get(&id).copied())));
         Ok(())
+    }
+
+    /// What `id` landed as, if that is in the ref's history still.
+    fn landed_as(&self, batch: &Batch, id: &ChangesetId) -> anyhow::Result<Option<LandedAs>> {
+        if self.internal() {
+            return Ok(None);
+        }
+        if let Some(l) = batch.landed_as.get(id) {
+            return Ok(Some(*l));
+        }
+        let (Some(Some(l)), Some(anchor)) = (batch.stored_as.get(id), batch.anchor) else { return Ok(None) };
+        let there = self.store.meta(&self.repo, &l.copy)?.is_some() && self.store.is_fp_ancestor(&self.repo, &l.copy, &anchor)?;
+        Ok(there.then_some(*l))
+    }
+
+    /// Whether a push of a commit that landed as `l` is the one that landed it, sent again. It is if its client can't know of the copy.
+    /// If it can, or nobody knows, it is unless all that the copy did was taken back since: then it's meant to land again.
+    fn is_repeat(&self, batch: &Batch, l: &LandedAs, saw: Option<ChangesetId>) -> anyhow::Result<bool> {
+        if let Some(saw) = saw
+            && self.store.meta(&self.repo, &saw)?.is_some()
+            && (batch.metas.contains_key(&l.copy) || !self.store.is_fp_ancestor(&self.repo, &l.copy, &saw)?)
+        {
+            return Ok(true);
+        }
+        Ok(!self.taken_back(batch, l)?)
+    }
+
+    /// Whether all that `l`'s copy changed, or all that landed with it, is again as it was before.
+    fn taken_back(&self, batch: &Batch, l: &LandedAs) -> anyhow::Result<bool> {
+        let Some(head) = &batch.head else { return Ok(false) };
+        let as_before = |before: &ChangesetId, paths: &BTreeSet<RepoPath>| -> anyhow::Result<bool> {
+            let before = match (batch.git.get(before), &batch.start.head) {
+                (Some((_, tree, _)), _) => *tree,
+                (None, Some(h)) if h.meta.id == *before => h.tree,
+                _ => self.store.derive_git(&self.repo, before)?.1,
+            };
+            for path in paths {
+                if self.store.lookup(&self.repo, before, path, &batch.overlay)? != self.store.lookup(&self.repo, head.tree, path, &batch.overlay)? {
+                    return Ok(false);
+                }
+            }
+            Ok(!paths.is_empty())
+        };
+        let (lookup, mut at) = (self.lookup(batch, &[]), l.copy);
+        let mut paths = BTreeSet::new();
+        for n in 0..l.count {
+            let copy = lookup(&at)?;
+            paths.extend(copy.cs.files.keys().cloned());
+            let Some(parent) = copy.cs.parents.first() else { return Ok(false) };
+            if n == 0 && as_before(parent, &paths)? {
+                return Ok(true);
+            }
+            at = *parent;
+        }
+        Ok(l.count > 1 && as_before(&l.previous, &paths)?)
+    }
+
+    /// The answer to a landing of `src` that landed as `l` before.
+    fn landed_before(&self, head: &Head, src: &Meta, l: &LandedAs) -> Landed {
+        Landed { changeset: l.copy, git_commit: l.commit, previous: Some(l.previous), ..self.landed(head, src, None, true, false, vec![], l.count) }
     }
 
     fn lookup<'a>(&'a self, batch: &'a Batch, scratch: &'a [Arc<Meta>]) -> impl Fn(&ChangesetId) -> anyhow::Result<Arc<Meta>> + 'a {
@@ -704,7 +845,7 @@ impl Lander {
         }
     }
 
-    async fn land(&self, batch: &mut Batch, cs: ChangesetId) -> Result<Landed, LandError> {
+    async fn land(&self, batch: &mut Batch, cs: ChangesetId, asker: Asker) -> Result<Landed, LandError> {
         let store = &self.store;
         let src = store.meta_or_404(&self.repo, &cs)?;
         let Some(head) = batch.head.clone() else {
@@ -745,10 +886,26 @@ impl Lander {
             }
             cur = store.meta_or_404(&self.repo, &p)?;
         };
+        self.read_landed_as(batch, &chain.iter().map(|m| m.id).collect::<Vec<_>>())?;
+        let mut orig_parent = base;
+        if let Asker::Push { saw } = asker {
+            // The newest that landed before, and is only sent again: what's on top of it lands alone.
+            for (i, item) in chain.iter().enumerate() {
+                if let Some(l) = self.landed_as(batch, &item.id)?
+                    && self.is_repeat(batch, &l, saw)?
+                {
+                    if i == 0 {
+                        return Ok(self.landed_before(&head, &src, &l));
+                    }
+                    orig_parent = item.clone();
+                    chain.truncate(i);
+                    break;
+                }
+            }
+        }
         chain.reverse();
 
-        let mut scratch = Scratch { head: head.clone(), metas: Vec::new(), git: Vec::new(), paths: Vec::new(), merged: Vec::new() };
-        let mut orig_parent = base;
+        let mut scratch = Scratch { head: head.clone(), metas: Vec::new(), git: Vec::new(), paths: Vec::new(), merged: Vec::new(), landed_as: Vec::new() };
         for (i, item) in chain.iter().enumerate() {
             let n = scratch.head.clone();
             let p_tree = store.derive_git(&self.repo, &orig_parent.id)?.1;
@@ -822,12 +979,23 @@ impl Lander {
                 }
                 Err(TreeError::Other(e)) => return Err(e.into()),
             };
+            // It landed before, and is all there: no empty copy.
+            if tree == n.tree
+                && let Some(l) = self.landed_as(batch, &item.id)?
+            {
+                if i + 1 == chain.len() && scratch.metas.is_empty() {
+                    return Ok(self.landed_before(&head, &src, &l));
+                }
+                orig_parent = item.clone();
+                continue;
+            }
             let (commit, tree, data) = crate::encode_commit_for(&meta.cs, tree, vec![n.commit]);
             let meta = Arc::new(meta);
             for path in meta.cs.files.keys() {
                 scratch.paths.push((path.clone(), meta.generation));
             }
             scratch.git.push((meta.id, commit, tree, data));
+            scratch.landed_as.push((item.id, LandedAs { copy: meta.id, commit, previous: head.meta.id, count: scratch.metas.len() + 1 }));
             scratch.head = Head { meta: meta.clone(), commit, tree };
             scratch.metas.push(meta);
             orig_parent = item.clone();
@@ -845,6 +1013,7 @@ impl Lander {
         for (p, g) in scratch.paths {
             batch.paths.insert(p, g);
         }
+        batch.landed_as.extend(scratch.landed_as);
         batch.head = Some(new_head.clone());
         Ok(self.landed(&new_head, &src, Some(head.meta.id), false, false, scratch.merged, count))
     }
@@ -938,6 +1107,7 @@ impl Lander {
         w.blobs = batch.blobs.clone();
         w.git = batch.git.iter().map(|(id, (c, t, d))| (*id, *c, *t, d.clone())).collect();
         if !self.internal() {
+            w.landed_as = batch.landed_as.iter().map(|(id, l)| (*id, *l)).collect();
             w.log = log_records(results.iter().filter_map(|r| r.as_ref().ok()).filter(|l| !l.already))?;
         }
         write_ref(&self.store, w).await
@@ -1108,9 +1278,9 @@ fn check_ref_name(name: &str) -> anyhow::Result<()> {
 
 /// Answer a batch that wasn't committed: what would have landed fails with `e`; requests that
 /// had failed already keep their own error.
-fn fail_all(requests: Vec<(ChangesetId, LandReply)>, results: Vec<Result<Landed, LandError>>, e: &anyhow::Error) {
+fn fail_all(requests: Vec<Request>, results: Vec<Result<Landed, LandError>>, e: &anyhow::Error) {
     let msg = format!("{e:#}");
-    for ((_, reply), result) in requests.into_iter().zip(results) {
+    for ((_, _, reply), result) in requests.into_iter().zip(results) {
         let _ = reply.send(match result {
             Ok(_) => Err(LandError::Other(anyhow::anyhow!("landing failed: {msg}"))),
             Err(e) => Err(e),
@@ -1309,6 +1479,12 @@ fn cas_ref(c: &code_sql::Conn<'_>, w: &RefWrite, pg: bool) -> code_sql::Result<O
     }
 }
 
+/// How long `landed_as` keeps what a commit landed as: a push is sent again within minutes.
+const LANDED_AS_MS: i64 = 86_400_000;
+
+/// Rows of `landed_as` past their time that one landing in about 1024 deletes, of its own ref.
+const LANDED_AS_PRUNE: i64 = 4096;
+
 /// How long the land log keeps a landing.
 pub const LAND_LOG_RETENTION_MS: i64 = 7 * 86_400_000;
 
@@ -1320,7 +1496,7 @@ pub const LAND_LOG_RETENTION_MS: i64 = 7 * 86_400_000;
 /// a transaction-scoped lock (`lock`) first: whoever takes a later number commits later. It's
 /// held only for the append and the commit. `prune` drops entries past the retention too.
 fn steps<'a>(w: &'a RefWrite, lock: Option<i64>, notify: Option<&'a str>, now: i64, prune: bool) -> Steps<'a> {
-    use ValueRef::{Int, Text};
+    use ValueRef::{Blob, Int, Text};
     let (repo, name) = (Text(&w.repo), Text(&w.name));
     let mut steps = Steps::default();
     if w.expect.is_none() && w.new.is_none() {
@@ -1328,6 +1504,9 @@ fn steps<'a>(w: &'a RefWrite, lock: Option<i64>, notify: Option<&'a str>, now: i
     }
     if w.new.is_none() || w.clear_index {
         steps.push("DELETE FROM path_index WHERE repo = ? AND ref = ?", vec![repo, name]);
+    }
+    if w.new.is_none() {
+        steps.push("DELETE FROM landed_as WHERE repo = ? AND ref = ?", vec![repo, name]);
     }
     if w.new.is_some() {
         steps.changesets(&w.repo, &w.changesets);
@@ -1341,6 +1520,20 @@ fn steps<'a>(w: &'a RefWrite, lock: Option<i64>, notify: Option<&'a str>, now: i
                  CASE WHEN excluded.generation > path_index.generation THEN excluded.generation ELSE path_index.generation END",
             w.paths.iter().map(|(p, g)| vec![repo, name, Text(p.as_str()), Int(*g)]).collect(),
         );
+        // One that lands again (it was reverted) landed as the newer copy.
+        steps.insert(
+            "INSERT INTO landed_as (repo, ref, original, copy, commit_oid, previous, count, at_ms)",
+            " ON CONFLICT (repo, ref, original) DO UPDATE SET copy = excluded.copy, commit_oid = excluded.commit_oid,
+                 previous = excluded.previous, count = excluded.count, at_ms = excluded.at_ms",
+            w.landed_as.iter().map(|(id, l)| vec![repo, name, Blob(&id.0), Blob(&l.copy.0), Blob(&l.commit.0), Blob(&l.previous.0), Int(l.count as i64), Int(now)]).collect(),
+        );
+        if prune {
+            steps.push(
+                "DELETE FROM landed_as WHERE repo = ? AND ref = ? AND original IN
+                     (SELECT original FROM landed_as WHERE repo = ? AND ref = ? AND at_ms < ? LIMIT ?)",
+                vec![repo, name, repo, name, Int(now - LANDED_AS_MS), Int(LANDED_AS_PRUNE)],
+            );
+        }
     }
     if !w.log.is_empty() {
         steps.push(

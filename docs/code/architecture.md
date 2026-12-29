@@ -752,6 +752,11 @@ the server. If a file conflicts, the push fails and the message names the confli
 
 git itself refuses to push a branch that isn't a fast-forward of what it last fetched. So
 agents land with `git push origin HEAD:refs/land/main` (`refs/land/<branch>` for any branch).
+A push may arrive twice: git's HTTP library sends it again when its connection ends without an
+answer. A commit that landed rebased isn't on the branch itself, so each landing keeps what its
+commits became (`landed_as`, written in the landing's transaction, for a day). The same
+commit pushed again is answered with that, and nothing lands; a client that can have seen the
+landing taken back since means it, and so does a change opened again from it: those land anew.
 That ref is never stored, so there's nothing to fetch first, and the push lands from whatever
 base the agent had. A push to any other branch updates that branch and creates or revises its
 change; deleting the branch closes the change.
