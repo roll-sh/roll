@@ -50656,3 +50656,7 @@ For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domai
 
 The node tree of a CHECK, key, predicate, generated column, policy or trigger condition gave each column after a dropped one its neighbour's place (`nodetree::tree_here`; `Tree::table_item`'s `colnames` are an alias's, which has none for a dropped column): a wrong varattno in conbin and the like, or none. The upgrade to catalog format 7 asks what the tree printer asks, found no function for the neighbour's type and closed the definition (55000 on every write).
 A database such a build upgraded keeps them closed; none was released. Upgrade data `old_dropped`, golden `a367_70_dropped_names`.
+
+### The word index of views at an upgrade (agent 367, cand/a367-71, 2026-12-29)
+
+A catalog stored before format 7 counts no words of view columns' defaults (`relindex::ViewIx::words`): the upgrade took out what was never in (a debug assertion, nothing else). `ViewIx::recount_words` sets them right before anything is put. Tables need none of it: an old EXCLUDE operator is its symbol alone. Upgrade data `old_dropped` has columns lost between and after the ones in use too.

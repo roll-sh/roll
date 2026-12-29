@@ -270,6 +270,10 @@ pub fn upgrade(ctx: &ExecCtx, cat: &Catalog) -> Result<(Catalog, Vec<(String, St
     READING.set(true);
     let _reads = Reads;
     let mut u = Upgrade { ctx, cat: cat.clone(), others: HashMap::new(), settings: HashMap::new(), aggregates: HashMap::new(), living: false, doubted: false, virtually: HashSet::new(), said: Vec::new() };
+    // (Before anything is put in the place of one: its words are taken out of the index then.)
+    for v in cat.views.values().filter(|v| v.defaults.iter().any(Option::is_some)) {
+        u.cat.views.parts_mut().1.recount_words(v);
+    }
     u.cat.recollated = super::old_collations::in_doubt(cat);
     u.cat = super::old_collations::upgrade(u.cat, &mut u.said);
     u.domains()?;

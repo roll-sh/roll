@@ -491,7 +491,30 @@ pub struct ViewIx {
     pub dir: DirMap,
 }
 
+/// A view's stored texts (its query, its columns' defaults: what `ViewIx::words` holds).
+fn view_texts(v: &ViewDef) -> Vec<&str> {
+    std::iter::once(&v.query).chain(v.defaults.iter().flatten()).map(super::Def::text).collect()
+}
+
 impl ViewIx {
+    /// `v`'s words, whatever of them the index counts: one stored before catalog format 7 has none of its defaults'.
+    pub fn recount_words(&mut self, v: &ViewDef) {
+        let texts = view_texts(v);
+        let mut words = Vec::new();
+        texts.iter().for_each(|t| words_in(t, &mut words));
+        for w in words {
+            if let Some(c) = self.words.get_mut(&w) {
+                while c.contains(v.oid) {
+                    c.remove(v.oid);
+                }
+                if c.is_empty() {
+                    self.words.remove(&w);
+                }
+            }
+        }
+        words_set(&mut self.words, &texts, v.oid, true);
+    }
+
     fn apply(&mut self, v: &ViewDef, up: bool) {
         if v.option("security_barrier") {
             let n = self.barriers.get(&v.name).copied().unwrap_or(0);
@@ -521,8 +544,7 @@ impl ViewIx {
                 }
             }
         }
-        let texts: Vec<&str> = std::iter::once(&v.query).chain(v.defaults.iter().flatten()).map(super::Def::text).collect();
-        words_set(&mut self.words, &texts, v.oid, up);
+        words_set(&mut self.words, &view_texts(v), v.oid, up);
         let mut used = Vec::new();
         for (_, t) in &v.columns {
             rows_in(t, &mut used);
