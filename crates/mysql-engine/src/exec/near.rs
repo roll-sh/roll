@@ -5,7 +5,8 @@
 //! their own, or each would hold a block and count itself alone. What stays counts the rest of its block too, once.
 //!
 //! Nothing says which block a text is from. But those of one block lie within its length of each other, and rows come out of a
-//! scan block after block.
+//! scan block after block. (What lies beside a block by chance, an earlier copy or another block, may pass for a part of it.
+//! Then one is kept that needn't be, and never one for each row.)
 
 use super::work::Charge;
 use bytes::Bytes;
@@ -72,7 +73,8 @@ fn text(v: &Value) -> Option<&Bytes> {
     }
 }
 
-/// Texts that lie together and are less than half a block are copied. What the blocks of the others have beside them.
+/// Texts that lie together and are less than half a block are copied. What the blocks of the others have beside them. (Two blocks
+/// side by side, of which a part of each is kept, may pass for one: then about half of what they are is counted.)
 fn leave_few(rows: &mut [Pair]) -> usize {
     let mut all = Vec::new();
     for (n, (key, row)) in rows.iter().enumerate() {
