@@ -1,0 +1,364 @@
+> set client_min_messages = warning
+-- SET
+
+> create table a375iu_t (a int, b text)
+-- CREATE TABLE
+
+> insert into a375iu_t values (1, 'x1'), (2, 'x2'), (3, 'x3')
+-- INSERT 0 3
+
+> create table a375iu_o (a int)
+-- CREATE TABLE
+
+> insert into a375iu_o values (1), (2)
+-- INSERT 0 2
+
+> create view a375iu_v as select a from a375iu_t
+-- CREATE VIEW
+
+> create function a375iu_f(q text, v int default 2) returns int language plpgsql as $$ begin if v = 2 then execute q; end if; return v + 10; end $$
+-- CREATE FUNCTION
+
+> create function a375iu_deep(q text) returns int language sql as 'select a375iu_f(q)'
+-- CREATE FUNCTION
+
+> create function a375iu_loop(q text) returns int language plpgsql as $$ declare r record; begin for r in select * from a375iu_t loop perform a from a375iu_o; execute q; end loop; return 1; end $$
+-- CREATE FUNCTION
+
+> create function a375iu_dyn(q text) returns int language plpgsql as $$ declare r record; begin for r in execute 'select * from a375iu_t' loop execute q; end loop; return 1; end $$
+-- CREATE FUNCTION
+
+> create function a375iu_open(q text) returns int language plpgsql as $$ declare c cursor for select * from a375iu_t; r record; begin open c; fetch c into r; execute q; return 1; end $$
+-- CREATE FUNCTION
+
+> create function a375iu_forc(q text) returns int language plpgsql as $$ declare c cursor for select * from a375iu_t; begin for r in c loop execute q; end loop; return 1; end $$
+-- CREATE FUNCTION
+
+> create function a375iu_ret(q text) returns setof int language plpgsql as $$ begin return query select a375iu_f(q) from a375iu_t; end $$
+-- CREATE FUNCTION
+
+> create function a375iu_trg() returns trigger language plpgsql as $$ begin execute tg_argv[0]; return new; end $$
+-- CREATE FUNCTION
+
+> update a375iu_t set a = a375iu_f('alter table a375iu_t alter column a type text', a)
+ERROR 55006: cannot ALTER TABLE "a375iu_t" because it is being used by active queries in this session
+CONTEXT: SQL statement "alter table a375iu_t alter column a type text"
+CONTEXT: PL/pgSQL function a375iu_f(text,integer) line 1 at EXECUTE
+
+> update a375iu_t set a = a375iu_f('alter table a375iu_t alter column b type int using length(b)', a)
+ERROR 55006: cannot ALTER TABLE "a375iu_t" because it is being used by active queries in this session
+CONTEXT: SQL statement "alter table a375iu_t alter column b type int using length(b)"
+CONTEXT: PL/pgSQL function a375iu_f(text,integer) line 1 at EXECUTE
+
+> insert into a375iu_t select a375iu_f('alter table a375iu_t drop column a', a), 'n' from a375iu_o
+ERROR 55006: cannot ALTER TABLE "a375iu_t" because it is being used by active queries in this session
+CONTEXT: SQL statement "alter table a375iu_t drop column a"
+CONTEXT: PL/pgSQL function a375iu_f(text,integer) line 1 at EXECUTE
+
+> insert into a375iu_t values (a375iu_f('truncate a375iu_t'), 'n')
+ERROR 55006: cannot TRUNCATE "a375iu_t" because it is being used by active queries in this session
+CONTEXT: SQL statement "truncate a375iu_t"
+CONTEXT: PL/pgSQL function a375iu_f(text,integer) line 1 at EXECUTE
+
+> insert into a375iu_t values (a375iu_f('create unique index a375iu_x on a375iu_t (a)'), 'n')
+ERROR 55006: cannot CREATE INDEX "a375iu_t" because it is being used by active queries in this session
+CONTEXT: SQL statement "create unique index a375iu_x on a375iu_t (a)"
+CONTEXT: PL/pgSQL function a375iu_f(text,integer) line 1 at EXECUTE
+
+> delete from a375iu_t where a375iu_f('drop table a375iu_t cascade', a) = 12
+ERROR 55006: cannot DROP TABLE "a375iu_t" because it is being used by active queries in this session
+CONTEXT: SQL statement "drop table a375iu_t cascade"
+CONTEXT: PL/pgSQL function a375iu_f(text,integer) line 1 at EXECUTE
+
+> merge into a375iu_t t using a375iu_o o on t.a = o.a when matched then update set a = a375iu_f('alter table a375iu_o add column z int')
+ERROR 55006: cannot ALTER TABLE "a375iu_o" because it is being used by active queries in this session
+CONTEXT: SQL statement "alter table a375iu_o add column z int"
+CONTEXT: PL/pgSQL function a375iu_f(text,integer) line 1 at EXECUTE
+
+> insert into a375iu_o select a from a375iu_t returning a375iu_f('alter table a375iu_o add column z int')
+ERROR 55006: cannot ALTER TABLE "a375iu_o" because it is being used by active queries in this session
+CONTEXT: SQL statement "alter table a375iu_o add column z int"
+CONTEXT: PL/pgSQL function a375iu_f(text,integer) line 1 at EXECUTE
+
+> select a375iu_f('truncate a375iu_t', a) from a375iu_t
+ERROR 55006: cannot TRUNCATE "a375iu_t" because it is being used by active queries in this session
+CONTEXT: SQL statement "truncate a375iu_t"
+CONTEXT: PL/pgSQL function a375iu_f(text,integer) line 1 at EXECUTE
+
+> select a375iu_deep('drop table a375iu_t cascade') from a375iu_v
+ERROR 55006: cannot DROP TABLE "a375iu_t" because it is being used by active queries in this session
+CONTEXT: SQL statement "drop table a375iu_t cascade"
+CONTEXT: PL/pgSQL function a375iu_f(text,integer) line 1 at EXECUTE
+
+> select (select a375iu_f('alter table a375iu_o add column z int') from a375iu_o limit 1) from a375iu_t
+ERROR 55006: cannot ALTER TABLE "a375iu_o" because it is being used by active queries in this session
+CONTEXT: SQL statement "alter table a375iu_o add column z int"
+CONTEXT: PL/pgSQL function a375iu_f(text,integer) line 1 at EXECUTE
+
+> select * from a375iu_ret('alter table a375iu_t rename column b to c')
+ERROR 42703: column "b" does not exist
+CONTEXT: SQL statement "alter table a375iu_t rename column b to c"
+CONTEXT: PL/pgSQL function a375iu_f(text,integer) line 1 at EXECUTE
+CONTEXT: SQL statement "select a375iu_f(q) from a375iu_t"
+CONTEXT: PL/pgSQL function a375iu_ret(text) line 1 at RETURN QUERY
+
+> select * from a375iu_ret('alter table a375iu_t add column z int')
+ERROR 55006: cannot ALTER TABLE "a375iu_t" because it is being used by active queries in this session
+CONTEXT: SQL statement "alter table a375iu_t add column z int"
+CONTEXT: PL/pgSQL function a375iu_f(text,integer) line 1 at EXECUTE
+CONTEXT: SQL statement "select a375iu_f(q) from a375iu_t"
+CONTEXT: PL/pgSQL function a375iu_ret(text) line 1 at RETURN QUERY
+
+> with x as materialized (select * from a375iu_t) select a375iu_f('truncate a375iu_t') from x
+ERROR 55006: cannot TRUNCATE "a375iu_t" because it is being used by active queries in this session
+CONTEXT: SQL statement "truncate a375iu_t"
+CONTEXT: PL/pgSQL function a375iu_f(text,integer) line 1 at EXECUTE
+
+> create table a375iu_new as select a375iu_f('truncate a375iu_t', a) from a375iu_t
+ERROR 55006: cannot TRUNCATE "a375iu_t" because it is being used by active queries in this session
+CONTEXT: SQL statement "truncate a375iu_t"
+CONTEXT: PL/pgSQL function a375iu_f(text,integer) line 1 at EXECUTE
+
+> select a375iu_loop('truncate a375iu_t')
+ERROR 55006: cannot TRUNCATE "a375iu_t" because it is being used by active queries in this session
+CONTEXT: SQL statement "truncate a375iu_t"
+CONTEXT: PL/pgSQL function a375iu_loop(text) line 1 at EXECUTE
+
+> select a375iu_dyn('truncate a375iu_t')
+ERROR 55006: cannot TRUNCATE "a375iu_t" because it is being used by active queries in this session
+CONTEXT: SQL statement "truncate a375iu_t"
+CONTEXT: PL/pgSQL function a375iu_dyn(text) line 1 at EXECUTE
+
+> select a375iu_open('truncate a375iu_t')
+ERROR 55006: cannot TRUNCATE "a375iu_t" because it is being used by active queries in this session
+CONTEXT: SQL statement "truncate a375iu_t"
+CONTEXT: PL/pgSQL function a375iu_open(text) line 1 at EXECUTE
+
+> select a375iu_forc('truncate a375iu_t')
+ERROR 55006: cannot TRUNCATE "a375iu_t" because it is being used by active queries in this session
+CONTEXT: SQL statement "truncate a375iu_t"
+CONTEXT: PL/pgSQL function a375iu_forc(text) line 1 at EXECUTE
+
+> create trigger a375iu_g after insert on a375iu_o for each row execute function a375iu_trg('truncate a375iu_t')
+-- CREATE TRIGGER
+
+> insert into a375iu_o select a from a375iu_t
+ERROR 55006: cannot TRUNCATE "a375iu_t" because it is being used by active queries in this session
+CONTEXT: SQL statement "truncate a375iu_t"
+CONTEXT: PL/pgSQL function a375iu_trg() line 1 at EXECUTE
+
+> insert into a375iu_o values (9)
+-- INSERT 0 1
+
+> select count(*) from a375iu_t
+count:int8
+0
+-- SELECT 1
+
+> drop trigger a375iu_g on a375iu_o
+-- DROP TRIGGER
+
+> insert into a375iu_t values (1, 'x1'), (2, 'x2'), (3, 'x3')
+-- INSERT 0 3
+
+> create constraint trigger a375iu_g after insert on a375iu_o deferrable initially deferred for each row execute function a375iu_trg('truncate a375iu_t')
+-- CREATE TRIGGER
+
+> begin
+-- BEGIN
+
+> insert into a375iu_o select a from a375iu_t limit 1
+-- INSERT 0 1
+
+> select count(*) from a375iu_t
+count:int8
+3
+-- SELECT 1
+
+> commit
+-- COMMIT
+
+> select count(*) from a375iu_t
+count:int8
+0
+-- SELECT 1
+
+> drop trigger a375iu_g on a375iu_o
+-- DROP TRIGGER
+
+> truncate a375iu_o
+-- TRUNCATE TABLE
+
+> insert into a375iu_o values (1), (2)
+-- INSERT 0 2
+
+> insert into a375iu_t values (1, 'x1'), (2, 'x2')
+-- INSERT 0 2
+
+> do $$ declare r record; c cursor for select * from a375iu_t; begin
+>   insert into a375iu_t values (3, 'x3');
+>   alter table a375iu_t add column d int default 5;
+>   for r in select * from a375iu_t loop null; end loop;
+>   alter table a375iu_t drop column d;
+>   open c; fetch c into r; close c;
+>   perform count(*) from a375iu_t;
+>   perform a375iu_f('truncate a375iu_t');
+>   insert into a375iu_t values (4, 'x4');
+>   for r in select a from a375iu_o loop execute format('alter table a375iu_t add column e%s int', r.a); end loop;
+>   if (select count(*) from a375iu_t) = 1 then perform a375iu_f('alter table a375iu_t drop column e1, drop column e2'); end if;
+> end $$
+-- DO
+
+> select a375iu_f('truncate a375iu_t', a) from a375iu_o
+a375iu_f:int4
+11
+12
+-- SELECT 2
+
+> select * from a375iu_t
+a:int4 | b:text
+-- SELECT 0
+
+> create procedure a375iu_p() language plpgsql as $$ begin
+>   insert into a375iu_t values (5, 'x5'); commit;
+>   call a375iu_q(); insert into a375iu_t values (6, 'x6');
+> end $$
+-- CREATE PROCEDURE
+
+> create procedure a375iu_q() language plpgsql as $$ begin alter table a375iu_t add column d int default 5; end $$
+-- CREATE PROCEDURE
+
+> call a375iu_p()
+-- CALL
+
+> select * from a375iu_t order by a
+a:int4 | b:text | d:int4
+5 | x5 | 5
+6 | x6 | 5
+-- SELECT 2
+
+> create function a375iu_s() returns bigint language sql as $$ insert into a375iu_t values (7, 'x7'); select a375iu_f('alter table a375iu_t drop column d'); select count(*) from a375iu_t; $$
+-- CREATE FUNCTION
+
+> select a375iu_s()
+a375iu_s:int8
+3
+-- SELECT 1
+
+> select a375iu_f('drop table if exists a375iu_tmp; create table a375iu_tmp as select * from a375iu_t', 2) from generate_series(1, 2)
+a375iu_f:int4
+12
+12
+-- SELECT 2
+
+> begin
+-- BEGIN
+
+> declare c cursor for select a from a375iu_t order by a
+-- DECLARE CURSOR
+
+> fetch c
+a:int4
+5
+-- FETCH 1
+
+> select a375iu_f('truncate a375iu_t')
+ERROR 55006: cannot TRUNCATE "a375iu_t" because it is being used by active queries in this session
+CONTEXT: SQL statement "truncate a375iu_t"
+CONTEXT: PL/pgSQL function a375iu_f(text,integer) line 1 at EXECUTE
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> declare c cursor for select a from a375iu_t order by a
+-- DECLARE CURSOR
+
+> fetch c
+a:int4
+5
+-- FETCH 1
+
+> close c
+-- CLOSE CURSOR
+
+> select a375iu_f('truncate a375iu_t')
+a375iu_f:int4
+12
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
+> create procedure a375iu_tr() language plpgsql as $$ begin truncate a375iu_t; end $$
+-- CREATE PROCEDURE
+
+> create procedure a375iu_p2() language plpgsql as $$ begin insert into a375iu_t values (1, 'y'); call a375iu_tr(); insert into a375iu_t values (2, 'y'); do 'begin truncate a375iu_t; end'; end $$
+-- CREATE PROCEDURE
+
+> call a375iu_p2()
+-- CALL
+
+> create procedure a375iu_p3() language sql as $$ insert into a375iu_t values (1, 'y'); call a375iu_tr(); insert into a375iu_t values (2, 'y'); do 'begin truncate a375iu_t; end'; $$
+-- CREATE PROCEDURE
+
+> call a375iu_p3()
+-- CALL
+
+> begin
+-- BEGIN
+
+> insert into a375iu_t values (1, 'y')
+-- INSERT 0 1
+
+> call a375iu_tr()
+-- CALL
+
+> insert into a375iu_t values (2, 'y')
+-- INSERT 0 1
+
+> do $$ begin truncate a375iu_t; end $$
+-- DO
+
+> commit
+-- COMMIT
+
+> create constraint trigger a375iu_g after insert on a375iu_o deferrable initially deferred for each row execute function a375iu_trg('truncate a375iu_t')
+-- CREATE TRIGGER
+
+> insert into a375iu_t values (1, 'y'), (2, 'y')
+-- INSERT 0 2
+
+> insert into a375iu_o select a from a375iu_t
+-- INSERT 0 2
+
+> select count(*) from a375iu_t
+count:int8
+0
+-- SELECT 1
+
+> drop trigger a375iu_g on a375iu_o
+-- DROP TRIGGER
+
+> do $$ begin
+>   begin update a375iu_t set a = a375iu_f('truncate a375iu_t'); exception when object_in_use then raise warning '%', sqlerrm; end;
+>   truncate a375iu_t;
+> end $$
+-- DO
+
+> select count(*) from a375iu_t
+count:int8
+0
+-- SELECT 1
+
+> drop table a375iu_t, a375iu_o, a375iu_tmp cascade
+-- DROP TABLE
+
+> drop function a375iu_f, a375iu_deep, a375iu_loop, a375iu_dyn, a375iu_open, a375iu_forc, a375iu_ret, a375iu_trg, a375iu_s
+-- DROP FUNCTION
+
+> drop procedure a375iu_p, a375iu_q, a375iu_tr, a375iu_p2, a375iu_p3
+-- DROP PROCEDURE
+

@@ -1048,6 +1048,8 @@ impl Session {
 
     /// End the current transaction.
     fn finish_txn(&mut self, commit: bool) -> Result<()> {
+        // (The last statement is over as deferred triggers run.)
+        self.state.uses([]);
         // (The rows a CLUSTER held for the commit, `Txn::RewriteView`.)
         if commit
             && self.txn.as_ref().is_some_and(|t| t.borrow().has_rewrite_views())
@@ -1625,6 +1627,7 @@ impl Session {
     /// `execute`, timed by the call or message it is part of.
     pub(crate) fn execute_here(&mut self, p: &Arc<Prepared>) -> Result<Outcome> {
         self.waits_armed = false;
+        self.state.uses([]);
         self.execute_with(p, &[], 0)
     }
 
@@ -3661,6 +3664,7 @@ impl Session {
         let api = self.api_starts();
         self.waits_armed = false;
         self.extended = true;
+        self.state.uses([]);
         let r = crate::stack::grow(|| self.execute_portal_here(portal, max_rows));
         self.api_ends(api);
         r
