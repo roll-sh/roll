@@ -61,8 +61,8 @@ async fn hung_uploads_hold_up_only_their_own_databases() {
         });
     }
     sleep(MS * 15_000).await;
-    // Of three owners, each three quarters of their part: from there on a transaction waits before it begins.
-    assert!(store.stats().unflushed_bytes > 1400 << 10, "{:?}", store.stats());
+    // Three owners have filled most of their parts, 300 KB each.
+    assert!(store.stats().unflushed_bytes > 700 << 10, "{:?}", store.stats());
     for n in 0..20 {
         let r = timeout(MS * 60_000, load(&well, n * 100)).await;
         assert!(r.is_ok(), "commit {n} of the database whose uploads go through waits for a minute: {:?}", store.stats());

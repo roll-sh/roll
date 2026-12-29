@@ -1034,7 +1034,7 @@ impl DbInner {
         if full(self) || long_log(self) {
             self.flush_in_background();
         } else {
-            self.others_flush();
+            self.filled();
         }
     }
 

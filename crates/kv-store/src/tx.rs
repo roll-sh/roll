@@ -968,7 +968,7 @@ impl Tx {
             (st.writes.runs.is_empty() && st.writes.beside == 0).then(|| st.writes.bytes())
         };
         let room = match bytes {
-            Some(n) => Some(db.room_to_commit(n).await?),
+            Some(n) => Some(db.room_to_commit(n, || self.is_wanted()).await?),
             None => None,
         };
         let mut counters = std::mem::take(&mut *tx.counters.lock());

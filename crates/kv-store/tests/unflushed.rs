@@ -12,9 +12,9 @@ const KB: usize = 1 << 10;
 const MB: usize = 1 << 20;
 const SECOND: Duration = Duration::from_secs(1);
 
-/// A node that has 8 MB for them, an owner of it 2 MB, and next to nothing is 128 KB.
+/// A node that has 16 MB for them, an owner of it 2 MB, and next to nothing is 128 KB.
 fn options() -> StoreOptions {
-    StoreOptions { memtable_bytes: MB, memtables_bytes: 4 * MB, large_value: 10 * MB, ..Default::default() }
+    StoreOptions { memtable_bytes: MB, memtables_bytes: 8 * MB, large_value: 10 * MB, ..Default::default() }
 }
 
 async fn open(store: &Arc<Store>, id: &str, owner: &str) -> Db {
@@ -88,7 +88,7 @@ async fn many_at_once_stay_within_the_nodes_part() {
         refused += w.await.unwrap();
     }
     println!("140 MB committed, {} KB in memory at most, {refused} refused", most / KB);
-    assert!((4 * MB..=8 * MB).contains(&most), "{most}");
+    assert!((4 * MB..=16 * MB).contains(&most), "{most}");
     for db in &all {
         for n in 100..105 {
             assert_eq!(begin(db).get(&key(1000 + n)).await.unwrap().unwrap().len(), 700 * KB);
@@ -112,8 +112,8 @@ async fn an_owner_whose_tables_storage_doesnt_take_holds_up_only_themselves() {
     let well = open(&store, "mysql/well", "c").await;
     bucket.hold(Some("mysql/stuck"));
     let filled = futures::future::join_all(stuck.iter().map(|db| fills(db, 300 * KB))).await;
-    // Ten seconds before the transaction has a lock, and two at its commit.
-    assert!(filled.iter().all(|f| f.1 >= SECOND * 2 && f.1 < SECOND * 13), "{filled:?}");
+    // Ten seconds before the transaction has a lock, and thirty at its commit.
+    assert!(filled.iter().all(|f| f.1 >= SECOND * 30 && f.1 < SECOND * 41), "{filled:?}");
     let held = store.stats().unflushed_bytes;
     assert!((3 * MB..=4 * MB).contains(&held), "{held}");
     // The row that was refused isn't there, and nobody has its lock.
@@ -162,7 +162,7 @@ async fn the_last_commits_are_written_out_too() {
     let bucket = Bucket::new(1, Faults::default());
     let (_, store) = node(&bucket, options()).await;
     let mut all = Vec::new();
-    for n in 0..8 {
+    for n in 0..12 {
         all.push(open(&store, &format!("mysql/{n}"), &format!("owner {n}")).await);
     }
     // (Each is less than a memtable: none is written out for itself.)
@@ -170,16 +170,16 @@ async fn the_last_commits_are_written_out_too() {
     assert!(said.iter().all(Result::is_ok), "{said:?}");
     sleep(SECOND * 2).await;
     let left = store.stats().unflushed_bytes;
-    assert!(left <= 4 * MB, "{} KB", left / KB);
+    assert!(left <= 8 * MB, "{} KB", left / KB);
 }
 
-/// Three owners hang, more than which nobody can fill: small commits of others go on without a wait.
+/// Seven owners hang, more than which nobody can fill: small commits of others go on without a wait.
 #[tokio::test(start_paused = true)]
 async fn small_commits_go_first() {
     let bucket = Bucket::new(1, Faults::default());
     let (_, store) = node(&bucket, options()).await;
     let mut stuck = Vec::new();
-    for n in 0..4 {
+    for n in 0..7 {
         stuck.push(open(&store, &format!("mysql/stuck{n}"), &format!("stuck {n}")).await);
     }
     let well = open(&store, "mysql/well", "c").await;
@@ -194,6 +194,44 @@ async fn small_commits_go_first() {
         assert!(began.elapsed() < SECOND, "commit {n}: {:?}", began.elapsed());
     }
     assert!(matches!(large.await.unwrap(), Err(Error::NotCommitted(_))));
+}
+
+/// A commit that finds no room waits for it as long as nobody waits for its locks. Otherwise it goes soon.
+#[tokio::test(start_paused = true)]
+async fn whose_locks_are_wanted_waits_no_longer_than_two_seconds() {
+    let bucket = Bucket::new(1, Faults::default());
+    let (_, store) = node(&bucket, options()).await;
+    let db = open(&store, "mysql/a", "a").await;
+    bucket.hold(Some("mysql/a/o/"));
+    let filled = fills(&db, 300 * KB).await;
+    for wanted in [false, true] {
+        let tx = begin(&db);
+        tx.insert(&index(), key(9000), value(1, 300 * KB), ROW).await.unwrap();
+        let other = wanted.then(|| {
+            let db = db.clone();
+            tokio::spawn(async move { begin(&db).get_locked(&index(), &key(9000), LockMode::Exclusive, OnLocked::Wait).await })
+        });
+        // (That one waits before it asks for its first lock, too.)
+        sleep(SECOND * 11).await;
+        assert_eq!(tx.is_wanted(), wanted);
+        let began = Instant::now();
+        let said = tx.commit().await;
+        assert!(matches!(said, Err(Error::NotCommitted(_))), "{said:?} {filled:?}");
+        let (took, least) = (began.elapsed(), if wanted { 2 } else { 30 });
+        assert!(took >= SECOND * least && took < SECOND * (least + 1), "wanted {wanted}: {took:?}");
+        // Whoever waited has it, and there is no row.
+        if let Some(o) = other {
+            assert_eq!(o.await.unwrap().unwrap(), None);
+        }
+    }
+    // One that waits gets its room when storage is back.
+    let tx = begin(&db);
+    tx.insert(&index(), key(9000), value(1, 300 * KB), ROW).await.unwrap();
+    let commits = tokio::spawn(tx.commit());
+    sleep(SECOND * 5).await;
+    assert!(!commits.is_finished());
+    bucket.hold(None);
+    commits.await.unwrap().unwrap();
 }
 
 /// The one database there is commits more than it may have at once, and a node that wakes one counts what it replays.
