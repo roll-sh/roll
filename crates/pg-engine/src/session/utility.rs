@@ -1236,9 +1236,7 @@ impl Session {
                 self.state.listen_actions.borrow_mut().clear();
                 self.state.db.notify.unlisten(self.state.pid, None);
                 self.state.release_advisory();
-                self.state.currval.borrow_mut().clear();
-                self.state.lastval.set(None);
-                self.state.seq_cache.borrow_mut().clear();
+                self.state.forget_sequences();
                 self.discard_temp()?;
                 Ok(QueryResult::command("DISCARD ALL"))
             }
@@ -1249,9 +1247,7 @@ impl Session {
                 Ok(QueryResult::command("DISCARD PLANS"))
             }
             M::DiscardSequences => {
-                self.state.currval.borrow_mut().clear();
-                self.state.lastval.set(None);
-                self.state.seq_cache.borrow_mut().clear();
+                self.state.forget_sequences();
                 Ok(QueryResult::command("DISCARD SEQUENCES"))
             }
             M::DiscardTemp => {
