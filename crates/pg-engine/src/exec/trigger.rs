@@ -218,14 +218,10 @@ fn call_with(
         }
     }
     let saved = std::mem::replace(&mut *ctx.enrs.borrow_mut(), enrs);
-    let depth = {
-        let mut u = ctx.sess.in_use.borrow_mut();
-        u.push(t.oid);
-        u.len() - 1
-    };
+    let in_use = ctx.sess.in_trigger(t.oid, before, row);
     crate::scoped::checkpoint("session::in_use");
     let r = call_trigger_fn(bt, t, before, row, event, old, new, &schema, as_given, ctx);
-    ctx.sess.in_use.borrow_mut().truncate(depth);
+    drop(in_use);
     *ctx.enrs.borrow_mut() = saved;
     r
 }
