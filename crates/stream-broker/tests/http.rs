@@ -476,7 +476,7 @@ async fn confluent_rest_v3() {
     let cid = clusters["data"][0]["cluster_id"].as_str().unwrap().to_string();
     assert_eq!(cid, tb.broker.find_stream("test").unwrap().cluster_id);
 
-    let t = ok(c.post(format!("{base}/clusters/{cid}/topics")).json(&json!({ "topic_name": "v3", "partitions_count": 2, "configs": [{ "name": "retention.ms", "value": "60000" }] }))).await;
+    let t = ok(c.post(format!("{base}/clusters/{cid}/topics")).json(&json!({ "topic_name": "v3", "partitions_count": 2, "configs": [{ "name": "retention.ms", "value": "-1" }] }))).await;
     assert_eq!(t["partitions_count"], 2);
     assert_eq!(ok(c.get(format!("{base}/clusters/{cid}/topics"))).await["data"].as_array().unwrap().len(), 1);
     assert_eq!(ok(c.get(format!("{base}/clusters/{cid}/topics/v3/partitions"))).await["data"].as_array().unwrap().len(), 2);

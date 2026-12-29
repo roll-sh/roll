@@ -640,13 +640,17 @@ async fn the_write_ahead_log_stays_short_under_steady_writes(kind: Kind) {
         }
     });
     tokio::time::sleep(Duration::from_secs(6)).await;
+    let before = logged(owner, &id).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
     let rows = logged(owner, &id).await;
+    let now = stream_broker::ids::now_ms();
     stop.store(true, Ordering::Relaxed);
     let (sent, ok) = blocking(move || writer.join().unwrap()).await;
     assert_eq!(sent, ok);
     let (first, last) = (rows.first().unwrap(), rows.last().unwrap());
     assert!(first.seq > last.seq / 2, "{} to {} are left", first.seq, last.seq);
-    assert!(last.created_at - first.created_at >= 700, "what's younger stays: {} ms are left", last.created_at - first.created_at);
+    let gone: Vec<i64> = before.iter().filter(|r| now - r.created_at < 1000 && r.seq < first.seq).map(|r| now - r.created_at).collect();
+    assert!(gone.is_empty(), "what's younger than a second stays: gone after {gone:?} ms");
 }
 
 /// A new owner reads the write-ahead log from where chunks or a producer's last tries need it, however
