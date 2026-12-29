@@ -521,7 +521,7 @@ mod tests {
     #[tokio::test]
     async fn the_last_ones_are_kept_for_owners_who_have_few() {
         let node = Turns::of_node();
-        let one = async |owner: &str| tokio::time::timeout(Duration::from_millis(20), node.places.one(&owner.into())).await.ok();
+        let one = async |owner: &str| tokio::time::timeout(Duration::from_millis(20), node.places.one(&Who::new(owner, owner))).await.ok();
         let (mut a, mut b) = (vec![], vec![]);
         while let Some(place) = one("a").await {
             a.push(place);
