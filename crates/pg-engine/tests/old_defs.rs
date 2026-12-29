@@ -257,6 +257,17 @@ fn a_natural_join_keeps_its_columns() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// Definitions of an older build over tables that lost a column before the one a user's function gets: each still calls that
+/// function, for that column, and nothing depends on the function the next column's type would pick.
+#[test]
+fn definitions_over_tables_that_lost_a_column() {
+    let dir = unpack("old_dropped");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let wrong = differing(&mut s, "old_dropped_use.out");
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 /// Older builds stored a user's aggregate by its bare name and found it by the path of whoever used the view: citext's `max`,
 /// one on its owner's path, and, in a superuser's view, another role's in `public` (made after it). The first two stay.
 #[test]

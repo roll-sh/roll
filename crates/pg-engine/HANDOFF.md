@@ -50651,3 +50651,8 @@ Open: a composite OUT or INOUT parameter that was never set is still a row of NU
 On purpose: `SELECT NEW.* INTO v; RETURN v` in a session that ran the trigger before the table's columns changed stores the right values; 18.6 goes by the old columns.
 Open: a field READ of a record that was assigned a NULL row (`r := OLD` in an INSERT, then `RETURN ROW(r.a, r.b)`) is NULL here and 55000 there: a row of NULLs is stored.
 For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domain (`expand_star`). For a record that may have lost one, the types are compared without domains and the values are checked, so ROW(7, ..) is stored in a column of a domain where 18.6 wants 7::the_domain. The cure is in the binder and comes on the keystone.
+
+### Expressions over a table that lost a column (agent 367, cand/a367-70, 2026-12-29)
+
+The node tree of a CHECK, key, predicate, generated column, policy or trigger condition gave each column after a dropped one its neighbour's place (`nodetree::tree_here`; `Tree::table_item`'s `colnames` are an alias's, which has none for a dropped column): a wrong varattno in conbin and the like, or none. The upgrade to catalog format 7 asks what the tree printer asks, found no function for the neighbour's type and closed the definition (55000 on every write).
+A database such a build upgraded keeps them closed; none was released. Upgrade data `old_dropped`, golden `a367_70_dropped_names`.

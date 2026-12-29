@@ -1,0 +1,83 @@
+> CREATE FUNCTION a367_70_ov(int) RETURNS int IMMUTABLE LANGUAGE sql RETURN $1 + 1
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a367_70_ov(text) RETURNS int IMMUTABLE LANGUAGE sql RETURN -1
+-- CREATE FUNCTION
+
+> CREATE TABLE a367_70_t(z int, a int, y date, b text, c int, g int GENERATED ALWAYS AS (a367_70_ov(a)) STORED, d int DEFAULT 4)
+-- CREATE TABLE
+
+> ALTER TABLE a367_70_t DROP z
+-- ALTER TABLE
+
+> ALTER TABLE a367_70_t DROP y
+-- ALTER TABLE
+
+> ALTER TABLE a367_70_t ADD CONSTRAINT c1 CHECK (a367_70_ov(a) > 2), ADD CONSTRAINT c2 CHECK (b <> 'q'), ADD CONSTRAINT c3 CHECK (c > a)
+-- ALTER TABLE
+
+> CREATE INDEX a367_70_i ON a367_70_t ((a367_70_ov(a))) WHERE c > 3
+-- CREATE INDEX
+
+> CREATE POLICY p ON a367_70_t USING (a367_70_ov(a) > 2 AND b <> 'q')
+-- CREATE POLICY
+
+> CREATE FUNCTION a367_70_tr() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END'
+-- CREATE FUNCTION
+
+> CREATE TRIGGER tr BEFORE INSERT ON a367_70_t FOR EACH ROW WHEN (a367_70_ov(new.a) > 2 AND new.c > 0) EXECUTE FUNCTION a367_70_tr()
+-- CREATE TRIGGER
+
+> SELECT conname, conkey, regexp_matches(conbin::text, ':varattno (\d+)', 'g') FROM pg_constraint WHERE conrelid = 'a367_70_t'::regclass AND contype = 'c' ORDER BY 1, 3
+conname:name | conkey:int2[] | regexp_matches:text[]
+c1 | {2} | {2}
+c2 | {4} | {4}
+c3 | {5,2} | {2}
+c3 | {5,2} | {5}
+-- SELECT 4
+
+> SELECT regexp_matches(indexprs::text, ':varattno (\d+)', 'g'), regexp_matches(indpred::text, ':varattno (\d+)', 'g') FROM pg_index WHERE indrelid = 'a367_70_t'::regclass
+regexp_matches:text[] | regexp_matches:text[]
+{2} | {5}
+-- SELECT 1
+
+> SELECT regexp_matches(polqual::text, ':varattno (\d+)', 'g') FROM pg_policy WHERE polrelid = 'a367_70_t'::regclass ORDER BY 1
+regexp_matches:text[]
+{2}
+{4}
+-- SELECT 2
+
+> SELECT regexp_matches(tgqual::text, ':varattno (\d+)', 'g') FROM pg_trigger WHERE tgrelid = 'a367_70_t'::regclass ORDER BY 1
+regexp_matches:text[]
+{2}
+{5}
+-- SELECT 2
+
+> INSERT INTO a367_70_t VALUES (5, 'x', 6) RETURNING *
+a:int4 | b:text | c:int4 | g:int4 | d:int4
+5 | x | 6 | 6 | 4
+-- INSERT 0 1
+
+> INSERT INTO a367_70_t VALUES (1, 'x', 6)
+ERROR 23514: new row for relation "a367_70_t" violates check constraint "c1"
+DETAIL: Failing row contains (1, x, 6, 2, 4).
+OBJECTS: schema=public table=a367_70_t constraint=c1
+
+> DROP FUNCTION a367_70_ov(text)
+-- DROP FUNCTION
+
+> DROP FUNCTION a367_70_ov(int)
+ERROR 2BP01: cannot drop function a367_70_ov(integer) because other objects depend on it
+DETAIL: column g of table a367_70_t depends on function a367_70_ov(integer)
+DETAIL: constraint c1 on table a367_70_t depends on function a367_70_ov(integer)
+DETAIL: index a367_70_i depends on function a367_70_ov(integer)
+DETAIL: policy p on table a367_70_t depends on function a367_70_ov(integer)
+DETAIL: trigger tr on table a367_70_t depends on function a367_70_ov(integer)
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> DROP TABLE a367_70_t
+-- DROP TABLE
+
+> DROP FUNCTION a367_70_ov(int), a367_70_tr()
+-- DROP FUNCTION
+
