@@ -1,0 +1,1611 @@
+> CREATE SCHEMA a365_sl
+-- CREATE SCHEMA
+
+> CREATE SCHEMA a365_s2
+-- CREATE SCHEMA
+
+> SET search_path = a365_sl
+-- SET
+
+> CREATE TABLE t(a int)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT generate_series(1, 5)
+-- INSERT 0 5
+
+> CREATE TABLE log(id int, f text)
+-- CREATE TABLE
+
+> CREATE FUNCTION w(i int, n text) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (i, n); RETURN i; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION one() RETURNS SETOF int LANGUAGE sql AS $$ SELECT w(a, 'one') FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION two() RETURNS SETOF int LANGUAGE sql AS $$ INSERT INTO log VALUES (0, 'first'); SELECT w(a, 'two') FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION three() RETURNS SETOF int LANGUAGE sql AS $$ SELECT w(90, 'x'); SELECT w(91, 'y') FROM t; SELECT w(a, 'three') FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION setc() RETURNS SETOF int LANGUAGE sql SET work_mem = '1MB' AS $$ SELECT w(a, current_setting('work_mem')) FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION rec(n int) RETURNS SETOF int LANGUAGE sql AS $$ SELECT w(n, 'rec') UNION ALL SELECT * FROM (SELECT rec(n - 1)) x WHERE n > 1 $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION rec2(n int) RETURNS SETOF int LANGUAGE sql AS $$ SELECT w(n, 'rec2') UNION ALL SELECT rec2(n - 1) WHERE n > 1 $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wr() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1; INSERT INTO log SELECT a, 'wr' FROM t RETURNING id $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sec() RETURNS SETOF int LANGUAGE sql SECURITY DEFINER AS $$ SELECT w(a, 'sec') FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tup() RETURNS SETOF t LANGUAGE sql AS $$ SELECT 1; SELECT w(a, 'tup') FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION tab() RETURNS TABLE(x int, y int) LANGUAGE sql AS $$ SELECT 1; SELECT w(a, 'tab'), a FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION scal() RETURNS int LANGUAGE sql AS $$ SELECT w(a, 'scal') FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION scal2() RETURNS int LANGUAGE sql AS $$ SELECT 1; SELECT w(a, 'scal2') FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION atom() RETURNS SETOF int LANGUAGE sql BEGIN ATOMIC SELECT w(80, 'at'); SELECT w(a, 'atom') FROM t ORDER BY a; END
+-- CREATE FUNCTION
+
+> SELECT one() LIMIT 2
+one:int4
+1
+2
+-- SELECT 2
+
+> SELECT f, count(*), min(id), max(id) FROM log GROUP BY f ORDER BY f
+f:text | count:int8 | min:int4 | max:int4
+one | 2 | 1 | 2
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT one() LIMIT 1 OFFSET 1
+one:int4
+2
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+one | 2
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM one() LIMIT 1
+one:int4
+1
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+one | 5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT two() LIMIT 2
+two:int4
+1
+2
+-- SELECT 2
+
+> SELECT f, count(*), min(id), max(id) FROM log GROUP BY f ORDER BY f
+f:text | count:int8 | min:int4 | max:int4
+first | 1 | 0 | 0
+two | 2 | 1 | 2
+-- SELECT 2
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT two() LIMIT 1 OFFSET 1
+two:int4
+2
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+first | 1
+two | 2
+-- SELECT 2
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM two() LIMIT 1
+two:int4
+1
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+first | 1
+two | 5
+-- SELECT 2
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT three() LIMIT 2
+three:int4
+1
+2
+-- SELECT 2
+
+> SELECT f, count(*), min(id), max(id) FROM log GROUP BY f ORDER BY f
+f:text | count:int8 | min:int4 | max:int4
+three | 2 | 1 | 2
+x | 1 | 90 | 90
+y | 5 | 91 | 91
+-- SELECT 3
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT three() LIMIT 1 OFFSET 1
+three:int4
+2
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+three | 2
+x | 1
+y | 5
+-- SELECT 3
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM three() LIMIT 1
+three:int4
+1
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+three | 5
+x | 1
+y | 5
+-- SELECT 3
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT setc() LIMIT 2
+setc:int4
+1
+2
+-- SELECT 2
+
+> SELECT f, count(*), min(id), max(id) FROM log GROUP BY f ORDER BY f
+f:text | count:int8 | min:int4 | max:int4
+1MB | 2 | 1 | 2
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT setc() LIMIT 1 OFFSET 1
+setc:int4
+2
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+1MB | 2
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM setc() LIMIT 1
+setc:int4
+1
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+1MB | 5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT rec(4) LIMIT 2
+rec:int4
+3
+4
+-- SELECT 2
+
+> SELECT f, count(*), min(id), max(id) FROM log GROUP BY f ORDER BY f
+f:text | count:int8 | min:int4 | max:int4
+rec | 2 | 3 | 4
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT rec(4) LIMIT 1 OFFSET 1
+rec:int4
+3
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+rec | 2
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM rec(4) LIMIT 1
+rec:int4
+4
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+rec | 4
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT rec2(4) LIMIT 2
+rec2:int4
+3
+4
+-- SELECT 2
+
+> SELECT f, count(*), min(id), max(id) FROM log GROUP BY f ORDER BY f
+f:text | count:int8 | min:int4 | max:int4
+rec2 | 2 | 3 | 4
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT rec2(4) LIMIT 1 OFFSET 1
+rec2:int4
+3
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+rec2 | 2
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM rec2(4) LIMIT 1
+rec2:int4
+4
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+rec2 | 4
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT wr() LIMIT 2
+wr:int4
+1
+2
+-- SELECT 2
+
+> SELECT f, count(*), min(id), max(id) FROM log GROUP BY f ORDER BY f
+f:text | count:int8 | min:int4 | max:int4
+wr | 5 | 1 | 5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT wr() LIMIT 1 OFFSET 1
+wr:int4
+2
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+wr | 5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM wr() LIMIT 1
+wr:int4
+1
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+wr | 5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT sec() LIMIT 2
+sec:int4
+1
+2
+-- SELECT 2
+
+> SELECT f, count(*), min(id), max(id) FROM log GROUP BY f ORDER BY f
+f:text | count:int8 | min:int4 | max:int4
+sec | 2 | 1 | 2
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT sec() LIMIT 1 OFFSET 1
+sec:int4
+2
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+sec | 2
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM sec() LIMIT 1
+sec:int4
+1
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+sec | 5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT tup() LIMIT 2
+tup:user
+(1)
+(2)
+-- SELECT 2
+
+> SELECT f, count(*), min(id), max(id) FROM log GROUP BY f ORDER BY f
+f:text | count:int8 | min:int4 | max:int4
+tup | 2 | 1 | 2
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT tup() LIMIT 1 OFFSET 1
+tup:user
+(2)
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+tup | 2
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM tup() LIMIT 1
+a:int4
+1
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+tup | 5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT tab() LIMIT 2
+tab:record
+(1,1)
+(2,2)
+-- SELECT 2
+
+> SELECT f, count(*), min(id), max(id) FROM log GROUP BY f ORDER BY f
+f:text | count:int8 | min:int4 | max:int4
+tab | 2 | 1 | 2
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT tab() LIMIT 1 OFFSET 1
+tab:record
+(2,2)
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+tab | 2
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM tab() LIMIT 1
+x:int4 | y:int4
+1 | 1
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+tab | 5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT scal() LIMIT 2
+scal:int4
+1
+-- SELECT 1
+
+> SELECT f, count(*), min(id), max(id) FROM log GROUP BY f ORDER BY f
+f:text | count:int8 | min:int4 | max:int4
+scal | 1 | 1 | 1
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT scal() LIMIT 1 OFFSET 1
+scal:int4
+-- SELECT 0
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+scal | 1
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM scal() LIMIT 1
+scal:int4
+1
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+scal | 1
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT scal2() LIMIT 2
+scal2:int4
+1
+-- SELECT 1
+
+> SELECT f, count(*), min(id), max(id) FROM log GROUP BY f ORDER BY f
+f:text | count:int8 | min:int4 | max:int4
+scal2 | 1 | 1 | 1
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT scal2() LIMIT 1 OFFSET 1
+scal2:int4
+-- SELECT 0
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+scal2 | 1
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM scal2() LIMIT 1
+scal2:int4
+1
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+scal2 | 1
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT atom() LIMIT 2
+atom:int4
+1
+2
+-- SELECT 2
+
+> SELECT f, count(*), min(id), max(id) FROM log GROUP BY f ORDER BY f
+f:text | count:int8 | min:int4 | max:int4
+at | 1 | 80 | 80
+atom | 2 | 1 | 2
+-- SELECT 2
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT atom() LIMIT 1 OFFSET 1
+atom:int4
+2
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+at | 1
+atom | 2
+-- SELECT 2
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM atom() LIMIT 1
+atom:int4
+1
+-- SELECT 1
+
+> SELECT f, count(*) FROM log GROUP BY f ORDER BY f
+f:text | count:int8
+at | 1
+atom | 5
+-- SELECT 2
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> DROP TABLE t, log CASCADE
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to function tup()
+DETAIL: drop cascades to function atom()
+-- DROP TABLE
+
+> CREATE ROLE a365_slr
+-- CREATE ROLE
+
+> CREATE TABLE t(a int)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT generate_series(1, 5)
+-- INSERT 0 5
+
+> CREATE TABLE a365_s2.t(a int)
+-- CREATE TABLE
+
+> INSERT INTO a365_s2.t SELECT generate_series(11, 13)
+-- INSERT 0 3
+
+> CREATE TABLE log(id int, f text)
+-- CREATE TABLE
+
+> GRANT ALL ON SCHEMA a365_s2, a365_sl TO a365_slr
+-- GRANT
+
+> GRANT ALL ON ALL TABLES IN SCHEMA a365_sl, a365_s2 TO a365_slr
+-- GRANT
+
+> CREATE FUNCTION who(i int) RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN i || ' ' || current_user || ' ' || current_setting('search_path') || ' ' || current_setting('work_mem') || ' ' || (SELECT count(*) FROM t); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION d() RETURNS SETOF text LANGUAGE sql SECURITY DEFINER SET search_path = a365_s2, a365_sl SET work_mem = '1MB' AS $$ SELECT 'x'; SELECT who(a) FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> ALTER FUNCTION d() OWNER TO a365_slr
+-- ALTER FUNCTION
+
+> SELECT d(), who(0)
+d:text | who:text
+11 a365_slr a365_s2, a365_sl 1MB 3 | 0 postgres a365_sl 4MB 5
+12 a365_slr a365_s2, a365_sl 1MB 3 | 0 postgres a365_sl 4MB 5
+13 a365_slr a365_s2, a365_sl 1MB 3 | 0 postgres a365_sl 4MB 5
+-- SELECT 3
+
+> SELECT d(), current_user, current_setting('work_mem') LIMIT 2
+d:text | current_user:name | current_setting:text
+11 a365_slr a365_s2, a365_sl 1MB 3 | postgres | 4MB
+12 a365_slr a365_s2, a365_sl 1MB 3 | postgres | 4MB
+-- SELECT 2
+
+> SELECT current_user, current_setting('search_path')
+current_user:name | current_setting:text
+postgres | a365_sl
+-- SELECT 1
+
+> CREATE FUNCTION st() RETURNS SETOF text LANGUAGE sql AS $$ SET search_path = a365_s2; SELECT set_config('work_mem', (a + 100) || 'kB', false) || current_setting('search_path') FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> SELECT st(), current_setting('work_mem')
+st:text | current_setting:text
+111kBa365_s2 | 111kB
+112kBa365_s2 | 112kB
+113kBa365_s2 | 113kB
+-- SELECT 3
+
+> SHOW work_mem
+work_mem:text
+113kB
+-- SHOW
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT st() LIMIT 1
+st:text
+111kBa365_s2
+-- SELECT 1
+
+> SHOW work_mem
+work_mem:text
+111kB
+-- SHOW
+
+> SHOW search_path
+search_path:text
+a365_s2
+-- SHOW
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE FUNCTION st2() RETURNS SETOF text LANGUAGE sql SET work_mem = '2MB' AS $$ SELECT 1; SELECT set_config('work_mem', (a + 100) || 'kB', false) FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> SELECT st2(), current_setting('work_mem')
+st2:text | current_setting:text
+101kB | 101kB
+102kB | 102kB
+103kB | 103kB
+104kB | 104kB
+105kB | 105kB
+-- SELECT 5
+
+> SHOW work_mem
+work_mem:text
+105kB
+-- SHOW
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE FUNCTION sees() RETURNS SETOF int LANGUAGE sql AS $$ INSERT INTO log VALUES (1, 'a'), (2, 'b'); SELECT id FROM log ORDER BY id $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION wr(i int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (i, 'w'); RETURN (SELECT count(*) FROM log); END $$
+-- CREATE FUNCTION
+
+> SELECT sees(), wr(7)
+sees:int4 | wr:int4
+1 | 3
+2 | 4
+-- SELECT 2
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT count(*), max(sees) FROM (SELECT sees()) x
+count:int8 | max:int4
+2 | 2
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> CREATE FUNCTION stab() RETURNS SETOF bigint LANGUAGE sql STABLE AS $$ SELECT 1; SELECT count(*) FROM log UNION ALL SELECT a FROM t $$
+-- CREATE FUNCTION
+
+> SELECT stab(), wr(2) LIMIT 3
+stab:int8 | wr:int4
+0 | 1
+1 | 2
+2 | 3
+-- SELECT 3
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> CREATE FUNCTION er() RETURNS SETOF int LANGUAGE sql AS $$ INSERT INTO log VALUES (9, 'before'); SELECT 6 / (3 - a) FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> SELECT er() LIMIT 2
+ERROR 22012: division by zero
+CONTEXT: SQL function "er" statement 2
+
+> SELECT er()
+ERROR 22012: division by zero
+CONTEXT: SQL function "er" statement 2
+
+> SELECT * FROM log
+id:int4 | f:text
+-- SELECT 0
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> CREATE FUNCTION wr2(i int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF i = 3 THEN RAISE EXCEPTION 'three'; END IF; RETURN i; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION er2() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1; SELECT wr2(a) FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> SELECT er2() LIMIT 2
+er2:int4
+1
+2
+-- SELECT 2
+
+> SELECT er2()
+ERROR P0001: three
+CONTEXT: PL/pgSQL function wr2(integer) line 1 at RAISE
+CONTEXT: SQL function "er2" statement 2
+
+> CREATE FUNCTION er3() RETURNS SETOF smallint LANGUAGE sql AS $$ SELECT 1; SELECT (a * 20000)::int::smallint FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> SELECT er3() LIMIT 1
+ERROR 22003: smallint out of range
+CONTEXT: SQL function "er3" statement 2
+
+> SELECT er3()
+ERROR 22003: smallint out of range
+CONTEXT: SQL function "er3" statement 2
+
+> DROP FUNCTION two()
+-- DROP FUNCTION
+
+> CREATE FUNCTION two() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1; SELECT wr(a) FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT two(), a FROM t
+-- DECLARE CURSOR
+
+> FETCH 1 FROM c
+two:int4 | a:int4
+1 | 1
+-- FETCH 1
+
+> SELECT count(*) FROM log
+count:int8
+1
+-- SELECT 1
+
+> SET LOCAL search_path = a365_s2
+-- SET
+
+> FETCH 1 FROM c
+ERROR 42P01: relation "log" does not exist
+QUERY: INSERT INTO log VALUES (i, 'w') (at 13)
+CONTEXT: PL/pgSQL function wr(integer) line 1 at SQL statement
+CONTEXT: SQL function "two" statement 2
+
+> SET search_path = a365_sl
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT count(*) FROM log
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> INSERT INTO t VALUES (6)
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> FETCH 4 FROM c
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> CLOSE c
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT count(*) FROM log
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR WITH HOLD FOR SELECT two() LIMIT 2
+-- DECLARE CURSOR
+
+> COMMIT
+-- COMMIT
+
+> SELECT count(*) FROM log
+count:int8
+2
+-- SELECT 1
+
+> FETCH ALL FROM c
+two:int4
+1
+2
+-- FETCH 2
+
+> CLOSE c
+-- CLOSE CURSOR
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT two()
+-- DECLARE CURSOR
+
+> SAVEPOINT s
+-- SAVEPOINT
+
+> FETCH 1 FROM c
+two:int4
+1
+-- FETCH 1
+
+> ROLLBACK TO s
+-- ROLLBACK
+
+> FETCH 1 FROM c
+two:int4
+1
+-- FETCH 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE DOMAIN pos AS int CHECK (VALUE < 4)
+-- CREATE DOMAIN
+
+> CREATE TYPE ty AS (x int, y text)
+-- CREATE TYPE
+
+> CREATE FUNCTION dm() RETURNS SETOF pos LANGUAGE sql AS $$ SELECT 1; SELECT a FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> SELECT dm() LIMIT 2
+dm:int4
+1
+2
+-- SELECT 2
+
+> SELECT dm()
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+CONTEXT: SQL function "dm" statement 2
+OBJECTS: schema=a365_sl datatype=pos constraint=pos_check
+
+> CREATE FUNCTION co() RETURNS SETOF ty LANGUAGE sql AS $$ SELECT 1; SELECT CASE WHEN a <> 2 THEN ROW(a, 'r')::ty END FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> SELECT co()
+co:user
+(1,r)
+(3,r)
+(4,r)
+(5,r)
+NULL
+-- SELECT 5
+
+> SELECT (co()).*
+x:int4 | y:text
+1 | r
+3 | r
+4 | r
+5 | r
+NULL | NULL
+-- SELECT 5
+
+> SELECT (co()).y LIMIT 1
+y:text
+r
+-- SELECT 1
+
+> CREATE FUNCTION re() RETURNS SETOF record LANGUAGE sql AS $$ SELECT 1; SELECT a, 'q'::text FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> SELECT re()
+re:record
+(1,q)
+(2,q)
+(3,q)
+(4,q)
+(5,q)
+-- SELECT 5
+
+> CREATE FUNCTION ou(OUT p int, OUT q text) RETURNS SETOF record LANGUAGE sql AS $$ SELECT 1; SELECT a, 'q'::text FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> SELECT ou()
+ou:record
+(1,q)
+(2,q)
+(3,q)
+(4,q)
+(5,q)
+-- SELECT 5
+
+> SELECT (ou()).q
+q:text
+q
+q
+q
+q
+q
+-- SELECT 5
+
+> CREATE FUNCTION no() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1; SELECT a FROM t WHERE a > 90 $$
+-- CREATE FUNCTION
+
+> SELECT no()
+no:int4
+-- SELECT 0
+
+> SELECT no(), generate_series(1, 2)
+no:int4 | generate_series:int4
+NULL | 1
+NULL | 2
+-- SELECT 2
+
+> CREATE FUNCTION vo() RETURNS SETOF void LANGUAGE sql AS $$ SELECT 1; SELECT wr(a) FROM t $$
+-- CREATE FUNCTION
+
+> SELECT vo() LIMIT 1
+vo:void
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> CREATE FUNCTION vv() RETURNS void LANGUAGE sql AS $$ SELECT 1; SELECT wr(a) FROM t $$
+-- CREATE FUNCTION
+
+> SELECT vv()
+vv:void
+NULL
+-- SELECT 1
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> CREATE FUNCTION sr(i int) RETURNS SETOF int LANGUAGE sql STRICT AS $$ SELECT 1; SELECT a + i FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> SELECT sr(NULL)
+sr:int4
+-- SELECT 0
+
+> SELECT sr(a) FROM t WHERE a < 3
+sr:int4
+2
+3
+3
+4
+4
+5
+5
+6
+6
+7
+-- SELECT 10
+
+> SELECT sr(sr(a)) FROM t WHERE a = 5
+sr:int4
+10
+10
+10
+10
+11
+11
+11
+11
+11
+12
+12
+12
+12
+13
+13
+13
+14
+14
+15
+7
+8
+8
+9
+9
+9
+-- SELECT 25
+
+> SELECT a, ARRAY(SELECT sr(t.a) LIMIT 2) FROM t ORDER BY 1
+a:int4 | array:int4[]
+1 | {2,3}
+2 | {3,4}
+3 | {4,5}
+4 | {5,6}
+5 | {6,7}
+-- SELECT 5
+
+> SELECT a, (SELECT two() LIMIT 1) FROM t ORDER BY 1
+a:int4 | two:int4
+1 | 1
+2 | 1
+3 | 1
+4 | 1
+5 | 1
+-- SELECT 5
+
+> SELECT count(*) FROM log
+count:int8
+1
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT a FROM t WHERE a IN (SELECT two()) ORDER BY 1
+a:int4
+1
+2
+3
+4
+5
+-- SELECT 5
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT x.* FROM t, LATERAL (SELECT sr(t.a) LIMIT 1) x
+sr:int4
+2
+3
+4
+5
+6
+-- SELECT 5
+
+> CREATE FUNCTION fu() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1; SELECT a FROM t ORDER BY a FOR UPDATE $$
+-- CREATE FUNCTION
+
+> SELECT fu() LIMIT 2
+fu:int4
+1
+2
+-- SELECT 2
+
+> CREATE FUNCTION wi() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1; WITH q AS (SELECT wr(a) AS b FROM t) SELECT b FROM q $$
+-- CREATE FUNCTION
+
+> SELECT wi() LIMIT 1
+wi:int4
+1
+-- SELECT 1
+
+> SELECT count(*) FROM log
+count:int8
+1
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> CREATE FUNCTION wm() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1; WITH q AS (INSERT INTO log SELECT a FROM t RETURNING id) SELECT id FROM q $$
+-- CREATE FUNCTION
+
+> SELECT wm() LIMIT 1
+wm:int4
+1
+-- SELECT 1
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> CREATE FUNCTION v0() RETURNS SETOF void LANGUAGE sql AS $$ SELECT wr(a) FROM t $$
+-- CREATE FUNCTION
+
+> SELECT v0()
+v0:void
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT v0() LIMIT 1
+v0:void
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> CREATE FUNCTION v1() RETURNS SETOF void LANGUAGE sql AS $$ SELECT 1; SELECT wr(a) FROM t $$
+-- CREATE FUNCTION
+
+> SELECT v1()
+v1:void
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT v1() LIMIT 1
+v1:void
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> CREATE FUNCTION v2() RETURNS SETOF void LANGUAGE sql AS $$ SELECT 1; INSERT INTO log VALUES (1, 'x') $$
+-- CREATE FUNCTION
+
+> SELECT v2()
+v2:void
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+1
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> CREATE FUNCTION s1() RETURNS int LANGUAGE sql AS $$ SELECT 1; SELECT 6 / (3 - a) FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> SELECT s1()
+ERROR 22012: division by zero
+CONTEXT: SQL function "s1" statement 2
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> CREATE FUNCTION s3() RETURNS ty LANGUAGE sql AS $$ SELECT 1; SELECT wr(a), 'x' FROM t ORDER BY a $$
+-- CREATE FUNCTION
+
+> SELECT s3()
+s3:user
+(1,x)
+-- SELECT 1
+
+> SELECT * FROM s3()
+x:int4 | y:text
+2 | x
+-- SELECT 1
+
+> SELECT count(*) FROM log
+count:int8
+2
+-- SELECT 1
+
+> CREATE PROCEDURE pr(INOUT z int) LANGUAGE sql AS $$ SELECT 1; SELECT wr(a) FROM t $$
+-- CREATE PROCEDURE
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> CALL pr(1)
+z:int4
+1
+-- CALL
+
+> SELECT count(*) FROM log
+count:int8
+1
+-- SELECT 1
+
+> CREATE FUNCTION s4() RETURNS int LANGUAGE sql AS $$ SELECT 1; INSERT INTO log SELECT a FROM t RETURNING id $$
+-- CREATE FUNCTION
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT s4()
+s4:int4
+1
+-- SELECT 1
+
+> SELECT count(*) FROM log
+count:int8
+5
+-- SELECT 1
+
+> DROP TABLE t, log
+-- DROP TABLE
+
+> CREATE TABLE t(a int)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT generate_series(1, 5)
+-- INSERT 0 5
+
+> CREATE TABLE log(id int)
+-- CREATE TABLE
+
+> ANALYZE t
+-- ANALYZE
+
+> CREATE FUNCTION p1() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (1); RETURN QUERY SELECT a FROM t; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION p2() RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (2); RETURN 7; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION q1() RETURNS SETOF int LANGUAGE sql AS $$ INSERT INTO log VALUES (3) RETURNING id $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION q2() RETURNS SETOF int LANGUAGE sql AS $$ INSERT INTO log VALUES (4); SELECT a FROM t $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION q3() RETURNS TABLE(x int, y int) LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (5); x := 1; y := 2; RETURN NEXT; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION q4(i int) RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (6); RETURN NEXT i; END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM p1() LIMIT 0
+p1:int4
+-- SELECT 0
+
+> SELECT * FROM p1() WITH ORDINALITY LIMIT 0
+p1:int4 | ordinality:int8
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT * FROM p1()
+-- DECLARE CURSOR
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> FETCH 1 FROM c
+p1:int4
+1
+-- FETCH 1
+
+> SELECT count(*) FROM log
+count:int8
+1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM p2() LIMIT 0
+p2:int4
+-- SELECT 0
+
+> SELECT * FROM p2() WITH ORDINALITY LIMIT 0
+p2:int4 | ordinality:int8
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT * FROM p2()
+-- DECLARE CURSOR
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> FETCH 1 FROM c
+p2:int4
+7
+-- FETCH 1
+
+> SELECT count(*) FROM log
+count:int8
+1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM q1() LIMIT 0
+q1:int4
+-- SELECT 0
+
+> SELECT * FROM q1() WITH ORDINALITY LIMIT 0
+q1:int4 | ordinality:int8
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT * FROM q1()
+-- DECLARE CURSOR
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> FETCH 1 FROM c
+q1:int4
+3
+-- FETCH 1
+
+> SELECT count(*) FROM log
+count:int8
+1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM q2() LIMIT 0
+q2:int4
+-- SELECT 0
+
+> SELECT * FROM q2() WITH ORDINALITY LIMIT 0
+q2:int4 | ordinality:int8
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT * FROM q2()
+-- DECLARE CURSOR
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> FETCH 1 FROM c
+q2:int4
+1
+-- FETCH 1
+
+> SELECT count(*) FROM log
+count:int8
+1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM q3() LIMIT 0
+x:int4 | y:int4
+-- SELECT 0
+
+> SELECT * FROM q3() WITH ORDINALITY LIMIT 0
+x:int4 | y:int4 | ordinality:int8
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT * FROM q3()
+-- DECLARE CURSOR
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> FETCH 1 FROM c
+x:int4 | y:int4
+1 | 2
+-- FETCH 1
+
+> SELECT count(*) FROM log
+count:int8
+1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM q4(1) LIMIT 0
+q4:int4
+-- SELECT 0
+
+> SELECT * FROM q4(1) WITH ORDINALITY LIMIT 0
+q4:int4 | ordinality:int8
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> BEGIN
+-- BEGIN
+
+> DECLARE c CURSOR FOR SELECT * FROM q4(1)
+-- DECLARE CURSOR
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> FETCH 1 FROM c
+q4:int4
+1
+-- FETCH 1
+
+> SELECT count(*) FROM log
+count:int8
+1
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> SELECT * FROM ROWS FROM (p1(), generate_series(1, 2)) LIMIT 0
+p1:int4 | generate_series:int4
+-- SELECT 0
+
+> SELECT count(*) FROM log
+count:int8
+0
+-- SELECT 1
+
+> SELECT * FROM t, q4(t.a) LIMIT 1
+a:int4 | q4:int4
+1 | 1
+-- SELECT 1
+
+> SELECT count(*) FROM log
+count:int8
+1
+-- SELECT 1
+
+> TRUNCATE log
+-- TRUNCATE TABLE
+
+> DROP TABLE t, log
+-- DROP TABLE
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_sl, a365_s2 CASCADE
+-- DROP SCHEMA
+
+> DROP OWNED BY a365_slr CASCADE
+-- DROP OWNED
+
+> DROP ROLE a365_slr
+-- DROP ROLE
+

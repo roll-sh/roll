@@ -617,6 +617,18 @@ impl Clone for PathMemo {
 #[derive(Clone, Default)]
 struct DerivedCache(OnceLock<Box<Derived>>);
 
+/// A function's SET clauses, kept from one call or row to the next (`Settings::hold`).
+#[derive(Debug)]
+pub struct HeldSets {
+    values: Vec<(String, Option<String>)>,
+    /// What is derived from the settings on the other side: outside while it runs, inside while it doesn't.
+    other: DerivedCache,
+    /// The settings' generation outside and inside.
+    outside: u64,
+    inside: u64,
+    valid: bool,
+}
+
 /// The settings' values set in a session or by its role / database defaults, by canonical
 /// name, sorted (`Settings::values_key`); the rest have their built-in defaults.
 #[derive(Debug, PartialEq, Eq)]
@@ -2275,15 +2287,8 @@ impl Settings {
         self.set_full(name, value, local, in_txn, granted, false)
     }
 
-    fn set_full(
-        &mut self,
-        name: &str,
-        value: Option<&str>,
-        local: bool,
-        in_txn: bool,
-        granted: bool,
-        startup: bool,
-    ) -> Result<()> {
+    /// SET's checks: the parameter's own name and the value to store (None: its default).
+    fn checked(&self, name: &str, value: Option<&str>, granted: bool, startup: bool) -> Result<(String, Option<String>)> {
         // (`role`, `session_authorization`: `act_as`. is_superuser: nobody's to set.)
         if let Some(i) = Identity::named(name) {
             return Err(internal(format!("parameter \"{}\" set without a check", i.name())));
@@ -2333,6 +2338,20 @@ impl Settings {
                 value.map(str::to_string)
             }
         };
+        Ok((canon, new))
+    }
+
+    fn set_full(
+        &mut self,
+        name: &str,
+        value: Option<&str>,
+        local: bool,
+        in_txn: bool,
+        granted: bool,
+        startup: bool,
+    ) -> Result<()> {
+        let (canon, new) = self.checked(name, value, granted, startup)?;
+        let def = self.def(name);
         if in_txn {
             self.push_old(
                 &canon,
@@ -2369,7 +2388,7 @@ impl Settings {
         }
         self.assigned(&canon, true);
         if REPORTED.contains(&canon.as_str()) {
-            self.changed.push(canon);
+            self.mark_changed(canon);
         }
         Ok(())
     }
@@ -2542,11 +2561,19 @@ impl Settings {
             }
             self.assigned(&name, running);
             if reported && before.as_ref() != self.values.get(&name) {
-                self.changed.push(name);
+                self.mark_changed(name);
             }
         }
         if identity {
             self.follow_identity();
+        }
+    }
+
+    /// `name`'s value changed: the client is told (once for a statement, in the order of the first changes:
+    /// `Session::take_changed_settings`).
+    fn mark_changed(&mut self, name: String) {
+        if !self.changed.contains(&name) {
+            self.changed.push(name);
         }
     }
 
@@ -2559,12 +2586,14 @@ impl Settings {
     /// A function's SET clause (GUC_ACTION_SAVE at the level `push_nest` gave).
     /// `may`: see `set_granted`.
     pub fn set_saved(&mut self, name: &str, value: &str, may: bool) -> Result<()> {
-        let canon = canonical_name(name);
-        let mut probe = self.clone();
-        probe.stack.clear();
-        probe.set_granted(name, Some(value), false, false, may)?;
-        let v = probe.values.remove(&canon);
-        self.doubtful = probe.doubtful;
+        let (canon, v) = self.checked(name, Some(value), may, false)?;
+        if self.def(name).is_none() {
+            if may {
+                self.doubtful.remove(&canon);
+            } else {
+                self.doubtful.insert(canon.clone());
+            }
+        }
         self.push_old(&canon, StackState::Save);
         self.touched(&canon);
         match v {
@@ -2577,9 +2606,56 @@ impl Settings {
         }
         self.assigned(&canon, true);
         if REPORTED.contains(&canon.as_str()) {
-            self.changed.push(canon);
+            self.mark_changed(canon);
         }
         Ok(())
+    }
+
+    /// A function's SET clauses are about to be set (`ConfigGuard`), to be kept for its next call or row.
+    pub fn hold(&mut self) -> HeldSets {
+        let outside = self.generation();
+        HeldSets { values: Vec::new(), other: std::mem::take(&mut self.derived), outside, inside: 0, valid: false }
+    }
+
+    /// They are set: those of `names`.
+    pub fn held<'n>(&self, held: &mut HeldSets, names: impl Iterator<Item = &'n str>) {
+        held.values = names.map(canonical_name).map(|n| (n.clone(), self.values.get(&n).cloned())).collect();
+        held.inside = self.generation();
+    }
+
+    /// The function ends, or waits for its next row to be asked for: `pop_nest` of the `level` its SET clauses are at.
+    /// If nothing else changed meanwhile, what is derived from the settings is as before outside, and kept for inside.
+    pub fn leave_held(&mut self, level: usize, held: &mut HeldSets) {
+        held.valid = self.derived.0.get().is_some_and(|d| d.generation == held.inside);
+        let inside = std::mem::take(&mut self.derived);
+        self.pop_nest(level);
+        let outside = std::mem::take(&mut held.other);
+        if held.valid {
+            (self.derived, held.other) = (outside, inside);
+        }
+    }
+
+    /// It goes on, or is called again: its SET clauses' values as they were checked and set before, and the level they
+    /// are at. None if a setting has changed since: they are set anew.
+    pub fn enter_held(&mut self, held: &mut HeldSets) -> Option<usize> {
+        if !held.valid || self.generation() != held.outside {
+            return None;
+        }
+        let outside = std::mem::take(&mut self.derived);
+        let level = self.push_nest();
+        for (name, v) in &held.values {
+            self.push_old(name, StackState::Save);
+            match v {
+                Some(v) => self.values.insert(name.clone(), v.clone()),
+                None => self.values.remove(name),
+            };
+            self.assigned(name, true);
+            if REPORTED.contains(&name.as_str()) {
+                self.mark_changed(name.clone());
+            }
+        }
+        self.derived = std::mem::replace(&mut held.other, outside);
+        Some(level)
     }
 
     /// RestrictSearchPath: a security-restricted operation (index build, CLUSTER, REFRESH, …)

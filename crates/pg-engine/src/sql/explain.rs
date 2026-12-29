@@ -22286,6 +22286,47 @@ pub fn plan_observable(p: &Plan) -> bool {
     plan(p)
 }
 
+/// Whether nothing can tell when running `p` makes a row, and no row depends on what happens between two: rows can be made
+/// ahead of being asked for. Only what is known to be so: a node, an expression, a function or a type that isn't named here
+/// may run what a user made (a domain's CHECK, an aggregate's function, a type's comparison, a cast).
+pub fn plan_unobserved(p: &Plan) -> bool {
+    let builtin = |d: &super::func::FuncDef| (1..crate::catalog::FIRST_USER_OID).contains(&d.oid) && d.volatility == 'i';
+    fn known(t: &DataType) -> bool {
+        t.oid() < crate::catalog::FIRST_USER_OID && !matches!(t, DataType::Row(_) | DataType::Record) && t.elem().is_none_or(known)
+    }
+    let expr = |e: &Expr| {
+        let mut ok = e.is_immutable();
+        e.walk(&mut |x| {
+            ok &= known(&x.ty())
+                && match x {
+                    Expr::Const(..) | Expr::Col(..) | Expr::Outer(..) | Expr::Param(..) | Expr::Cast(..) => true,
+                    Expr::And(..) | Expr::Or(..) | Expr::Not(..) | Expr::IsNull(..) | Expr::BoolTest(..) => true,
+                    Expr::Case { .. } | Expr::CaseTest(..) | Expr::Coalesce(..) | Expr::Array(..) | Expr::Subscript(..) => true,
+                    Expr::Agg(..) | Expr::Grouping(..) | Expr::Srf(..) | Expr::Relabel(..) | Expr::SqlSyntax(..) | Expr::Collate(..) => true,
+                    Expr::Call(d, ..) | Expr::IsDistinct(_, _, _, d) | Expr::MinMax(_, _, _, d) | Expr::NullIf(_, _, d, _) => builtin(d),
+                    Expr::ArrayOp { op, .. } => builtin(op),
+                    Expr::InList(_, l, _) => l.iter().all(|(_, d)| builtin(d)),
+                    _ => false,
+                }
+        });
+        ok
+    };
+    let calls = |l: &[super::plan::SrfCall]| l.iter().all(|c| builtin(&c.func) && c.body.is_none() && c.domains.iter().all(Option::is_none));
+    let keys = |l: &[SortKey]| l.iter().all(|k| k.using.is_none());
+    let node = match p {
+        Plan::One | Plan::Empty { .. } | Plan::Values { .. } | Plan::Filter { .. } | Plan::Project { .. } => true,
+        Plan::Limit { .. } | Plan::Distinct { .. } | Plan::Append { .. } | Plan::Join { .. } | Plan::Barrier { .. } => true,
+        Plan::Scan(s) => s.mark.is_none() && s.fdw.is_none() && s.table.foreign.is_none() && s.current_of.is_none(),
+        Plan::FunctionScan { calls: l, .. } | Plan::ProjectSet { srfs: l, .. } => calls(l),
+        Plan::Sort { keys: k, .. } => keys(k),
+        Plan::Agg { aggs, .. } => aggs.iter().all(|a| a.user.is_none() && keys(&a.order_by)),
+        _ => false,
+    };
+    let mut es = Vec::new();
+    node_exprs(p, &mut es);
+    node && es.into_iter().all(expr) && plan_inputs(p).into_iter().all(|c| plan_unobserved(c))
+}
+
 fn plan_volatile_by(p: &Plan, vol: &dyn Fn(&Expr) -> bool) -> bool {
     let mut es = Vec::new();
     node_exprs(p, &mut es);

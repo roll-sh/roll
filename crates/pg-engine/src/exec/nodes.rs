@@ -506,39 +506,9 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
         }
         Plan::FunctionScan {
             calls, ordinality, ..
-        } => Box::new(FunctionScanNode::new(calls, *ordinality, ctx)?),
-        Plan::PlCall {
-            func,
-            args,
-            ncols,
-            coll,
-            scan,
-            row,
-        } => {
-            let vals = eval_all(args, &[], ctx)?;
-            let _frame = scan.then(|| crate::stack::FnFrame::hold(crate::stack::PG_FUNCSCAN_FRAME));
-            let mut rows = if func.strict && vals.iter().any(Value::is_null) {
-                // STRICT: NULL in → NULL out, without running the body.
-                if func.returns_set {
-                    Vec::new()
-                } else {
-                    vec![Vec::new()]
-                }
-            } else {
-                crate::plpgsql::call_function_coll(ctx, func, vals, coll.as_deref())?
-            };
-            // (An empty row: a NULL result.)
-            use crate::sql::plan::CallRow;
-            match row {
-                CallRow::Value => rows.iter_mut().for_each(|r| {
-                    let v = if r.is_empty() { Value::Null } else { Value::Record(Arc::new(std::mem::take(r))) };
-                    *r = vec![v];
-                }),
-                CallRow::OrNone => rows.retain(|r| !r.is_empty()),
-                CallRow::Columns => rows.iter_mut().filter(|r| r.is_empty()).for_each(|r| r.resize(*ncols, Value::Null)),
-            }
-            Box::new(VecNode::new(rows))
-        }
+        } => Box::new(FunctionScanNode::new(plan, calls, *ordinality, ctx)?),
+        // (Called when its first row is asked for: not by a LIMIT 0, nor by DECLARE.)
+        Plan::PlCall { .. } => Box::new(CallNode { plan: plan.clone(), rows: None }),
         // (A subquery read by one of its sorted paths: its rows in that path's order, as
         // its sorted grouping or Unique returns them.)
         Plan::Barrier { input, path: Some(sp), .. } => Box::new(SortNode {
@@ -1435,6 +1405,86 @@ fn open_locked_sys_scan(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
         }),
         None => input,
     })
+}
+
+/// The rows of a call that runs its function (`Plan::PlCall`).
+fn call_rows(plan: &Plan, ctx: &ExecCtx) -> Result<BoxNode> {
+    let Plan::PlCall { func, args, ncols, coll, scan, row } = plan else { unreachable!() };
+    let vals = eval_all(args, &[], ctx)?;
+    let _frame = scan.then(|| crate::stack::FnFrame::hold(crate::stack::PG_FUNCSCAN_FRAME));
+    let null = func.strict && vals.iter().any(Value::is_null);
+    // (In a select list its last statement runs as far as its rows are asked for.)
+    if func.language == "sql" && func.returns_set && !*scan && !null {
+        let set = crate::plpgsql::SqlSet::start(ctx, func, vals)?;
+        return Ok(Box::new(SqlSetNode { set, ncols: *ncols, row: *row }));
+    }
+    let mut rows = if null {
+        // STRICT: NULL in → NULL out, without running the body.
+        if func.returns_set {
+            Vec::new()
+        } else {
+            vec![Vec::new()]
+        }
+    } else {
+        crate::plpgsql::call_function_coll(ctx, func, vals, coll.as_deref())?
+    };
+    // (An empty row: a NULL result.)
+    if *row == crate::sql::plan::CallRow::OrNone {
+        rows.retain(|r| !r.is_empty());
+    }
+    rows.iter_mut().for_each(|r| shape_call_row(r, *row, *ncols));
+    Ok(Box::new(VecNode::new(rows)))
+}
+
+/// `Plan::PlCall`: the function called at the first row (ExecFunctionScan, ExecResult).
+struct CallNode {
+    plan: Arc<Plan>,
+    rows: Option<BoxNode>,
+}
+
+impl Node for CallNode {
+    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        let rows = match &mut self.rows {
+            Some(r) => r,
+            r => r.insert(call_rows(&self.plan, ctx)?),
+        };
+        rows.next(ctx)
+    }
+}
+
+/// A row of a call that runs its function (`Plan::PlCall`) as `row` has it: an empty one is a
+/// NULL result.
+fn shape_call_row(r: &mut Row, row: crate::sql::plan::CallRow, ncols: usize) {
+    use crate::sql::plan::CallRow;
+    match row {
+        CallRow::Value => {
+            let v = if r.is_empty() { Value::Null } else { Value::Record(Arc::new(std::mem::take(r))) };
+            *r = vec![v];
+        }
+        CallRow::OrNone => {}
+        CallRow::Columns if r.is_empty() => r.resize(ncols, Value::Null),
+        CallRow::Columns => {}
+    }
+}
+
+/// A set-returning SQL function's call in a select list that runs statement by statement.
+struct SqlSetNode {
+    set: crate::plpgsql::SqlSet,
+    ncols: usize,
+    row: crate::sql::plan::CallRow,
+}
+
+impl Node for SqlSetNode {
+    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        loop {
+            let Some(mut r) = self.set.next(ctx)? else { return Ok(None) };
+            if r.is_empty() && self.row == crate::sql::plan::CallRow::OrNone {
+                continue;
+            }
+            shape_call_row(&mut r, self.row, self.ncols);
+            return Ok(Some(r));
+        }
+    }
 }
 
 pub struct VecNode {
@@ -4343,11 +4393,12 @@ fn calls_user(e: &Expr) -> bool {
     calls
 }
 
-/// The body of a set-returning call that is one statement run row by row.
+/// The body of a set-returning call whose (last) statement is run row by row.
 fn lazy_body(call: &SrfCall) -> Option<&Arc<Plan>> {
     fn statement(p: &Plan) -> bool {
         match p {
             Plan::Context { .. } => true,
+            Plan::PlCall { func, .. } => func.language == "sql" && func.returns_set,
             Plan::Project { input, .. } => statement(input),
             _ => false,
         }
@@ -4396,6 +4447,8 @@ impl Node for ProjectSetNode {
 }
 
 struct FunctionScanNode {
+    /// The scan: its calls are made at its first row.
+    plan: Arc<Plan>,
     iters: Vec<Option<SrfIter>>,
     ncols: Vec<usize>,
     /// A call returning a one-field composite whose field isn't composite: a row value it
@@ -4414,8 +4467,9 @@ struct FunctionScanNode {
 }
 
 impl FunctionScanNode {
-    fn new(calls: &[SrfCall], ordinality: bool, ctx: &ExecCtx) -> Result<Self> {
-        let iters = calls
+    /// The calls, made.
+    fn start(calls: &[SrfCall], ctx: &ExecCtx) -> Result<Vec<Option<SrfIter>>> {
+        calls
             .iter()
             .map(|c| {
                 // ROWS FROM: rescanned, a function whose arguments didn't change isn't run
@@ -4449,9 +4503,13 @@ impl FunctionScanNode {
                 let it: SrfIter = Box::new((*rows).clone().into_iter().map(Ok));
                 Ok(Some(it))
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()
+    }
+
+    fn new(plan: &Arc<Plan>, calls: &[SrfCall], ordinality: bool, ctx: &ExecCtx) -> Result<Self> {
         Ok(FunctionScanNode {
-            iters,
+            plan: plan.clone(),
+            iters: Vec::new(),
             ncols: calls.iter().map(|c| c.ncols).collect(),
             one_field: calls
                 .iter()
@@ -4483,6 +4541,9 @@ impl Node for FunctionScanNode {
         ctx.check()?;
         if !self.started {
             self.started = true;
+            if let Plan::FunctionScan { calls, .. } = &*self.plan {
+                self.iters = Self::start(calls, ctx)?;
+            }
             for ((((it, m), n), one), doms) in
                 self.iters.iter_mut().zip(&self.materialize).zip(&self.ncols).zip(&self.one_field).zip(&self.domains)
             {
@@ -4500,7 +4561,7 @@ impl Node for FunctionScanNode {
                 }
             }
         }
-        let single = self.iters.len() == 1 && !self.ordinality;
+        let single = self.ncols.len() == 1 && !self.ordinality;
         let mut any = false;
         let mut row = Vec::new();
         for (((it, n), one), doms) in self.iters.iter_mut().zip(&self.ncols).zip(&self.one_field).zip(&self.domains) {

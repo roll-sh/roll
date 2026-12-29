@@ -1,0 +1,104 @@
+> CREATE TABLE a365vs_t (a int, b int)
+-- CREATE TABLE
+
+> CREATE FUNCTION a365vs_1() RETURNS SETOF void LANGUAGE sql AS 'SELECT zz FROM a365vs_t'
+ERROR 42703: column "zz" does not exist (at 71)
+
+> CREATE FUNCTION a365vs_1() RETURNS SETOF void LANGUAGE sql AS 'SELECT 1; SELECT zz FROM a365vs_t'
+ERROR 42703: column "zz" does not exist (at 81)
+
+> CREATE FUNCTION a365vs_1() RETURNS SETOF void LANGUAGE sql AS 'INSERT INTO a365vs_none VALUES (1)'
+ERROR 42P01: relation "a365vs_none" does not exist (at 76)
+
+> CREATE FUNCTION a365vs_1() RETURNS SETOF void LANGUAGE sql BEGIN ATOMIC SELECT zz FROM a365vs_t; END
+ERROR 42703: column "zz" does not exist (at 80)
+
+> CREATE FUNCTION a365vs_1() RETURNS SETOF void LANGUAGE sql BEGIN ATOMIC INSERT INTO a365vs_t (a) VALUES (1); END
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a365vs_2() RETURNS SETOF void LANGUAGE sql BEGIN ATOMIC SELECT b FROM a365vs_t; INSERT INTO a365vs_t (b) SELECT 7; END
+-- CREATE FUNCTION
+
+> SELECT count(*) FROM a365vs_1()
+count:int8
+0
+-- SELECT 1
+
+> SELECT a365vs_1()
+a365vs_1:void
+-- SELECT 0
+
+> SELECT * FROM a365vs_2()
+a365vs_2:void
+-- SELECT 0
+
+> SELECT * FROM a365vs_t ORDER BY a, b
+a:int4 | b:int4
+1 | NULL
+1 | NULL
+NULL | 7
+-- SELECT 3
+
+> SELECT p.proname, count(*) FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid WHERE d.classid = 'pg_proc'::regclass AND d.refobjid = 'a365vs_t'::regclass GROUP BY 1 ORDER BY 1
+proname:name | count:int8
+a365vs_1 | 1
+a365vs_2 | 1
+-- SELECT 2
+
+> DROP TABLE a365vs_t
+ERROR 2BP01: cannot drop table a365vs_t because other objects depend on it
+DETAIL: function a365vs_1() depends on table a365vs_t
+DETAIL: function a365vs_2() depends on table a365vs_t
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> ALTER TABLE a365vs_t DROP COLUMN b
+ERROR 2BP01: cannot drop column b of table a365vs_t because other objects depend on it
+DETAIL: function a365vs_2() depends on column b of table a365vs_t
+HINT: Use DROP ... CASCADE to drop the dependent objects too.
+
+> ALTER TABLE a365vs_t RENAME COLUMN a TO aa
+-- ALTER TABLE
+
+> ALTER TABLE a365vs_t RENAME TO a365vs_u
+-- ALTER TABLE
+
+> SELECT pg_get_functiondef('a365vs_1()'::regprocedure)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION public.a365vs_1()
+ RETURNS SETOF void
+ LANGUAGE sql
+BEGIN ATOMIC
+ INSERT INTO a365vs_u (aa)
+   VALUES (1);
+END
+
+-- SELECT 1
+
+> SELECT a365vs_1()
+a365vs_1:void
+-- SELECT 0
+
+> SELECT * FROM a365vs_2()
+a365vs_2:void
+-- SELECT 0
+
+> SELECT * FROM a365vs_u ORDER BY aa, b
+aa:int4 | b:int4
+1 | NULL
+1 | NULL
+1 | NULL
+NULL | 7
+NULL | 7
+-- SELECT 5
+
+> DROP TABLE a365vs_u CASCADE
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to function a365vs_1()
+DETAIL: drop cascades to function a365vs_2()
+-- DROP TABLE
+
+> SELECT count(*) FROM pg_proc WHERE proname LIKE 'a365vs%'
+count:int8
+0
+-- SELECT 1
+

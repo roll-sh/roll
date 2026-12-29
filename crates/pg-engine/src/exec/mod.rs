@@ -903,6 +903,14 @@ pub(crate) fn usable_path(
     (path, me)
 }
 
+/// What `ExecCtx::refreshed` makes a context of, and for which settings, user and catalog.
+pub struct Fresh {
+    of: (u64, u32, u64),
+    fmt: FormatCtx,
+    path: crate::catalog::names::SearchPath,
+    role: u32,
+}
+
 /// EvalPlanQual's test rows (`ExecCtx::epq`): per scan, its row's key and stored data.
 pub type EpqRows = HashMap<usize, Option<(Vec<u8>, bytes::Bytes)>>;
 
@@ -1659,6 +1667,10 @@ impl<'a> ExecCtx<'a> {
             self.catalog(),
             self.search_path.clone(),
         )));
+        self.child_in(params, fmt, self.search_path.clone(), self.path_role)
+    }
+
+    fn child_in<'b>(&'b self, params: &'b [Value], fmt: FormatCtx, search_path: crate::catalog::names::SearchPath, path_role: u32) -> ExecCtx<'b> {
         ExecCtx {
             txn: self.txn,
             sess: self.sess,
@@ -1666,8 +1678,8 @@ impl<'a> ExecCtx<'a> {
             temp_cleanup: self.temp_cleanup.clone(),
             fmt,
             params,
-            search_path: self.search_path.clone(),
-            path_role: self.path_role,
+            search_path,
+            path_role,
             outer: RefCell::new(Vec::new()),
             reruns: Default::default(),
             passed: RefCell::default(),
@@ -1770,18 +1782,26 @@ impl<'a> ExecCtx<'a> {
     /// A child context (as `child`) seeing the session's settings as they are now: a
     /// function's SET clauses (search_path, DateStyle, …) apply inside it.
     pub fn refreshed(&self) -> ExecCtx<'_> {
-        let mut c = self.child(self.params);
-        let mut fmt = self.sess.settings.borrow().format_ctx();
+        self.refreshed_by(&mut None)
+    }
+
+    /// `refreshed`, with what it was made of the last time where nothing of that has changed: `kept`.
+    pub fn refreshed_by(&self, kept: &mut Option<Fresh>) -> ExecCtx<'_> {
+        let now = (self.sess.settings.borrow().generation(), self.current_user(), self.catalog().version);
+        if kept.as_ref().is_some_and(|k| k.of != now || k.fmt.names.as_ref().and_then(|n| n.catalog_version()) != Some(now.2)) {
+            *kept = None;
+        }
+        let fresh = kept.get_or_insert_with(|| {
+            let mut fmt = self.sess.settings.borrow().format_ctx();
+            let (path, role) = self.session_path_role();
+            fmt.names = Some(Arc::new(CatalogNames::new(self.catalog(), path.clone())));
+            Fresh { of: now, fmt, path, role }
+        });
+        let mut fmt = fresh.fmt.clone();
         fmt.clock = crate::types::datetime::Clock {
             now: self.fmt.clock.now,
         };
-        (c.search_path, c.path_role) = self.session_path_role();
-        fmt.names = Some(Arc::new(CatalogNames::new(
-            self.catalog(),
-            c.search_path.clone(),
-        )));
-        c.fmt = fmt;
-        c
+        self.child_in(self.params, fmt, fresh.path.clone(), fresh.role)
     }
 
     /// The catalog as this transaction sees it (including its own DDL), or an opened

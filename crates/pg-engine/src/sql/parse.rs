@@ -268,11 +268,12 @@ pub fn parse_body_quiet(f: &crate::catalog::Function) -> Result<Vec<RawStmt>> {
 
 /// Whether a SQL function's body runs statement by statement when called (never bound as
 /// one query, inlined or evaluated while planning): it has several statements, or a utility
-/// statement.
+/// statement, or gives a set of void (its rows are nobody's).
 pub fn body_runs_by_statement(f: &crate::catalog::Function) -> bool {
     use pg_query::NodeEnum as N;
     parse_body_quiet(f).is_ok_and(|s| {
         s.len() > 1
+            || f.returns_set && f.ret == crate::types::DataType::Void
             || s.first()
                 .and_then(|r| r.stmt.as_deref())
                 .and_then(|n| n.node.as_ref())

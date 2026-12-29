@@ -8925,7 +8925,11 @@ impl Binder<'_, '_> {
         let row = std::mem::take(&mut self.call_row);
         let called = std::mem::take(&mut self.called);
         if std::mem::take(&mut self.body_here) {
-            return self.bind_user_body_in(fdef, written, args, by_statement, inline, called, row);
+            // (A statement of a SETOF void function that is looked at, not called, is a query as any:
+            // `body_runs_by_statement` says how a call of it goes.)
+            let looked_at = (fdef.returns_set && fdef.ret == DataType::Void)
+                .then(|| crate::catalog::Function { returns_set: false, ..fdef.clone() });
+            return self.bind_user_body_in(looked_at.as_ref().unwrap_or(fdef), written, args, by_statement, inline, called, row);
         }
         // (Neither does parse analysis read it, nor a printer.)
         if self.closed_bodies || self.deparse {

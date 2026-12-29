@@ -382,6 +382,8 @@ pub struct SessionState {
     /// The plan cache of SQL functions' statements that run when called (functions.c's
     /// cached plans): by function and statement, how they were planned so far.
     pub sql_fn_plans: RefCell<HashMap<(u32, usize), SqlFnPlans>>,
+    /// The functions with SET clauses it called, by oid: what the next call can use of the last (`plpgsql::FnSets`).
+    pub(crate) fn_sets: RefCell<HashMap<u32, crate::plpgsql::FnSets>>,
     /// PL/pgSQL statements' CachedPlanSource counters, per function (oid, body) and
     /// statement, for the session (a DO block's are its run's: `Interp::do_plans`).
     pub pl_plans: RefCell<HashMap<(u32, u64, usize), PlPlans>>,
@@ -636,6 +638,7 @@ impl SessionState {
             seq_cache: RefCell::new(HashMap::new()),
             currval: RefCell::new(HashMap::new()),
             sql_fn_plans: RefCell::new(HashMap::new()),
+            fn_sets: Default::default(),
             pl_plans: RefCell::new(HashMap::new()),
             advisory: RefCell::new(HashMap::new()),
             on_commit: RefCell::new(Vec::new()),
