@@ -80,6 +80,41 @@ pub(crate) const ROLE_CLASS: u32 = 1260;
 /// pg_auth_members (role memberships, shared).
 pub(super) const AUTH_MEMBERS_CLASS: u32 = 1261;
 
+/// The kinds of objects `expression_references` locks beside functions and types, and what they are called.
+const LOCKABLE: [(u32, &str); 9] = [
+    (crate::catalog::depend::OPERATOR, "operator"),
+    (crate::catalog::depend::OPCLASS, "operator class"),
+    (crate::catalog::depend::OPFAMILY, "operator family"),
+    (crate::catalog::depend::COLLATION, "collation"),
+    (crate::catalog::depend::TSCONFIG, "text search configuration"),
+    (crate::catalog::depend::TSDICT, "text search dictionary"),
+    (crate::catalog::depend::SERVER, "foreign server"),
+    (crate::catalog::depend::LANGUAGE, "language"),
+    (crate::catalog::depend::AM, "access method"),
+];
+
+/// How many made objects of the `LOCKABLE` kinds `c` has.
+fn lockables(c: &Catalog) -> usize {
+    c.operators.len() + c.opclasses.len() + c.opfamilies.len() + c.collations.len() + c.ts_configs.len() + c.ts_dicts.len() + c.servers.len() + c.languages.len() + c.access_methods.len()
+}
+
+/// Whether `c` has object `oid` of a `LOCKABLE` kind (None: of another).
+fn lockable(c: &Catalog, class: u32, oid: u32) -> Option<bool> {
+    use crate::catalog::depend as d;
+    Some(match class {
+        d::OPERATOR => c.operators.contains_key(&oid),
+        d::OPCLASS => c.opclasses.contains_key(&oid),
+        d::OPFAMILY => c.opfamilies.contains_key(&oid),
+        d::COLLATION => c.collations.contains_key(&oid),
+        d::TSCONFIG => c.ts_configs.contains_key(&oid),
+        d::TSDICT => c.ts_dicts.contains_key(&oid),
+        d::SERVER => c.servers.contains_key(&oid),
+        d::LANGUAGE => c.languages.contains_key(&oid),
+        d::AM => c.access_methods.contains_key(&oid),
+        _ => return None,
+    })
+}
+
 /// The user type of `c` that goes when `oid` does, which DROP TYPE locks: itself, an array's element
 /// type, a multirange's range type. (None: a built-in type, or one `c` doesn't have.)
 fn type_behind(c: &Catalog, oid: u32) -> Option<u32> {
@@ -1080,6 +1115,9 @@ impl<'c, 'a> Ddl<'c, 'a> {
             }
             add(FDW_CLASS, sv.fdw);
         }
+        for (class, oid) in self.expression_references(&before) {
+            add(class, oid);
+        }
         // (A role: whatever refers to one, an owner, an ACL, a policy, a membership. The owner's too who
         // makes it, whom another session may be dropping.)
         let roles = self.cat.roles_since(&before);
@@ -1130,7 +1168,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
                 crate::catalog::depend::OPCLASS => c.opclasses.contains_key(&oid),
                 FDW_CLASS => c.fdws.contains_key(&oid),
                 crate::catalog::depend::REL => c.relation_place(oid).is_some() || c.composite_of_rel(oid).is_some(),
-                _ => true,
+                _ => lockable(c, class, oid).unwrap_or(true),
             };
             if class == ROLE_CLASS {
                 self.check_role(&before, oid)?;
@@ -1155,16 +1193,82 @@ impl<'c, 'a> Ddl<'c, 'a> {
                             TYPE_CLASS => "type",
                             PROC_CLASS => "function",
                             crate::catalog::depend::REL => "relation",
-                            crate::catalog::depend::OPERATOR => "operator",
-                            crate::catalog::depend::COLLATION => "collation",
-                            crate::catalog::depend::OPCLASS => "operator class",
-                            _ => "foreign-data wrapper",
+                            FDW_CLASS => "foreign-data wrapper",
+                            _ => LOCKABLE.iter().find(|k| k.0 == class).map_or("object", |k| k.1),
                         }
                     ),
                 ));
             }
         }
         Ok(())
+    }
+
+    /// What this command's objects refer to in expressions, or by an operator class, a collation, a server, a language: the kinds in
+    /// `LOCKABLE`, functions and types. Of an object it only changed, what is new. (Derived as pg_depend is, for those
+    /// objects alone, and only where the database has something of these kinds.)
+    fn expression_references(&self, before: &Arc<Catalog>) -> Vec<(u32, u32)> {
+        use crate::catalog::depend::{self, Scope};
+        use crate::catalog::{ConstraintKind, IndexKey};
+        let any = !(before.functions.is_empty() && lockables(before) == 0);
+        if !any || extension::creating_extension().is_some() {
+            return Vec::new();
+        }
+        let own = |o: &u32| *o >= crate::catalog::FIRST_USER_OID;
+        let collated = |c: &Option<String>| c.as_deref().and_then(crate::types::collation::identity_oid).is_some();
+        let mut scope = Scope::default();
+        for (oid, _, t) in before.tables.changes(&self.cat.tables) {
+            let Some(t) = t.filter(|t| !t.temporary) else { continue };
+            let key = |k: &crate::catalog::PartKeyCol| k.opclass.is_some() || k.expr.is_some() || collated(&k.collation);
+            if t.foreign.is_some()
+                || t.partkey.as_ref().is_some_and(|k| k.cols.iter().any(key))
+                || t.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Check { .. }))
+                || t.live_columns().any(|(_, c)| collated(&c.collation) || c.default.is_some() || c.generated.is_some())
+            {
+                scope.tables.insert(oid);
+            }
+        }
+        for (oid, _, ix) in before.indexes.changes(&self.cat.indexes) {
+            let key = |c: &crate::catalog::IndexColumn| own(&c.opclass) || collated(&c.collation) || matches!(c.key, IndexKey::Expr(_));
+            let exclusion = |ix: &crate::catalog::Index| self.cat.tables.get(&ix.table).is_some_and(|t| t.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Exclusion { index, .. } if index == ix.oid)));
+            if ix.is_some_and(|ix| ix.predicate.is_some() || ix.columns.iter().any(key) || exclusion(ix)) {
+                scope.indexes.insert(oid);
+            }
+        }
+        scope.views.extend(before.views.changes(&self.cat.views).into_iter().filter(|(_, _, v)| v.is_some()).map(|x| x.0));
+        let builtin = |l: &str| matches!(l, "sql" | "plpgsql" | "c" | "internal");
+        for (oid, _, f) in before.functions.changes(&self.cat.functions) {
+            if f.is_some_and(|f| f.sql_body.is_some() || f.agg.is_some() || f.support != 0 || !builtin(&f.language)) {
+                scope.functions.insert(oid);
+            }
+        }
+        fn changed<T>(was: &std::collections::BTreeMap<u32, Arc<T>>, now: &std::collections::BTreeMap<u32, Arc<T>>) -> impl Iterator<Item = u32> {
+            let new: Vec<u32> = now.iter().filter(|(o, x)| !was.get(o).is_some_and(|w| Arc::ptr_eq(w, x))).map(|(o, _)| *o).collect();
+            new.into_iter()
+        }
+        scope.domains.extend(changed(&before.domains, &self.cat.domains));
+        scope.triggers.extend(changed(&before.triggers, &self.cat.triggers));
+        scope.rules.extend(changed(&before.rules, &self.cat.rules));
+        scope.policies.extend(changed(&before.policies, &self.cat.policies));
+        scope.statistics.extend(changed(&before.statistics, &self.cat.statistics));
+        let made = |class: u32, oid: u32| match class {
+            TYPE_CLASS => self.cat.ranges.contains_key(&oid) && !before.ranges.contains_key(&oid),
+            depend::CAST => self.cat.casts.contains_key(&oid) && !before.casts.contains_key(&oid),
+            depend::CONVERSION => self.cat.conversions.contains_key(&oid) && !before.conversions.contains_key(&oid),
+            _ => lockable(&self.cat, class, oid) == Some(true) && lockable(before, class, oid) == Some(false),
+        };
+        let others = |c: &Catalog| lockables(c) + c.casts.len() + c.conversions.len() + c.ranges.len();
+        let empty = scope.tables.len() + scope.indexes.len() + scope.views.len() + scope.functions.len() + scope.domains.len() + scope.triggers.len() + scope.rules.len() + scope.policies.len() + scope.statistics.len() == 0;
+        if empty && others(before) == others(&self.cat) {
+            return Vec::new();
+        }
+        let mut refs = depend::references(self.ctx, &Arc::new(self.cat.clone()), &scope, made);
+        refs.retain(|r| r.0 == PROC_CLASS || r.0 == TYPE_CLASS || LOCKABLE.iter().any(|k| k.0 == r.0));
+        if !refs.is_empty() {
+            for r in depend::references(self.ctx, before, &scope, |_, _| false) {
+                refs.remove(&r);
+            }
+        }
+        refs.into_iter().collect()
     }
 
     /// shdepLockAndCheckObject's check of role `oid`, locked: there still, or made by this command
