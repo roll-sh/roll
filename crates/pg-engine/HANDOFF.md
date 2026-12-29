@@ -50998,3 +50998,9 @@ leaves out the COLLATE of a bound's value (`z = 'a'::text COLLATE ci`), and the 
 it (that prints no COLLATE that is the key's own, so the key takes the new one). Exclusion constraints, partitions' indexes and expression keys had it too. And an index that does name another collation was kept as its column became
 an int, which 18.6 refuses (42804): a dump of it didn't restore. `classes_of_new_type` goes by `named_collation`, what the definition names. Golden a371_index_collation_retyped. **Older databases** keep an index made so before: REINDEX
 doesn't help, it has to be made again.
+
+### An order that isn't known isn't the values' (a371-78)
+
+**Rows were lost**, in a database whose collation is ICU's: `SELECT p FROM (SELECT i.p FROM i JOIN w ON i.p = w.p FOR SHARE) a INTERSECT SELECT p FROM i` gave a and b of a, A, b, B where the join is a merge join. The set operation merged
+its sides by bytes and left out the sort of one that came in the collation's order. Since a371-40 a merge join may compare under the collation (`merge_dirs`); `same_orders` took an order it couldn't find for the values', as every merge join's
+was before. (`row_number() OVER (ORDER BY p)` that nobody reads had it before a371-40 too: a window sorts by the collation.) It is trusted only of a column that sorts by its values whoever sorts it. Test locale a371_setop_order.
