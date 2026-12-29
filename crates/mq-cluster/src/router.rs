@@ -1412,9 +1412,18 @@ pub(crate) struct RemoteSink {
     pub tx: mpsc::Sender<crate::rpc::Frame>,
     pub credit: AtomicU32,
     pub paused: Arc<AtomicBool>,
+    /// Sent, and not granted anew yet: waiting at that node, or on the way there. The client has the ones before.
+    pub sent: Mutex<VecDeque<u64>>,
 }
 
 impl RemoteSink {
+    /// The client has got `n` more.
+    pub(crate) fn grant(&self, n: u32) {
+        let mut sent = self.sent.lock();
+        let n = (n as usize).min(sent.len());
+        sent.drain(..n);
+    }
+
     fn push(&self, ev: Push, blobs: Vec<Bytes>) {
         let head = serde_json::to_value(ev).unwrap_or(Value::Null);
         let _ = self.tx.try_send(crate::rpc::Frame { kind: crate::rpc::PUSH, id: 0, head, blobs });
@@ -1427,6 +1436,7 @@ impl ConsumerSink for RemoteSink {
     }
     fn deliver(&self, d: Delivery) {
         let _ = self.credit.try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
+        self.sent.lock().push_back(d.seq);
         let ev = Push::Deliver { sub: self.sub, seq: d.seq, redelivered: d.redelivered, delivery_count: d.delivery_count, remaining: d.remaining };
         self.push(ev, vec![encode_msg(&d.msg)]);
     }
@@ -1434,6 +1444,9 @@ impl ConsumerSink for RemoteSink {
         if !self.paused.load(Ordering::Acquire) {
             self.push(Push::Cancelled { sub: self.sub }, vec![]);
         }
+    }
+    fn unseen(&self) -> Vec<u64> {
+        self.sent.lock().iter().copied().collect()
     }
     fn activated(&self, _tag: &str, active: bool) {
         self.push(Push::Activated { sub: self.sub, active }, vec![]);

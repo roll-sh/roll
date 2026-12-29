@@ -14,6 +14,7 @@ use lapin::{BasicProperties, Channel, Connection, ConnectionProperties};
 use mq_cluster::{Cluster, ClusterConfig};
 use mq_core::log::LogStore;
 use mq_core::meta::{MemMeta, MetaStore};
+use mq_core::queue::{ConsumerSink, ConsumerSpec};
 use mq_core::{Broker, BrokerConfig};
 use roll_cluster::{Backend, DynamoDb, DynamoDbConfig, Memory, MemoryStore};
 use std::collections::HashSet;
@@ -315,23 +316,37 @@ fn queues_are_reachable_from_every_node() {
     });
 }
 
+/// A new queue that runs on `a`, and that `b` knows.
+async fn declare_on(a: &Node, b: &Node, ch: &Channel, name: &str) -> String {
+    for i in 0..8 {
+        declare(ch, &format!("{name}{i}")).await;
+    }
+    let settled = |q: &str| a.nodes.preferred(&mq_cluster::queue_key("/", q, 0)).is_some_and(|n| n.id == "a") && a.owns(q);
+    let of_a = || (0..8).map(|i| format!("{name}{i}")).find(|q| settled(q));
+    wait_until("a queue on a", Duration::from_secs(10), async || of_a().is_some()).await;
+    let queue = of_a().unwrap();
+    known_on(b, &queue).await;
+    queue
+}
+
+/// A client that takes so many messages, and no more.
+struct Slow(usize, parking_lot::Mutex<Vec<u64>>);
+
+impl ConsumerSink for Slow {
+    fn has_credit(&self) -> bool {
+        self.1.lock().len() < self.0
+    }
+    fn deliver(&self, d: mq_core::queue::Delivery) {
+        self.1.lock().push(d.seq);
+    }
+    fn cancelled(&self, _: &str) {}
+}
+
 /// A consumer on another node than its queue leaves while messages are on their way to it. Those its
 /// client never got are handed out again at once, in order, though its channel knows nothing of them;
 /// and those it got, when its channel closes.
 #[test]
 fn a_consumer_that_leaves_gives_back_what_was_on_its_way() {
-    use mq_core::queue::{ConsumerSink, ConsumerSpec, Delivery};
-    /// A client that takes `most` messages, and no more.
-    struct Slow(usize, parking_lot::Mutex<Vec<u64>>);
-    impl ConsumerSink for Slow {
-        fn has_credit(&self) -> bool {
-            self.1.lock().len() < self.0
-        }
-        fn deliver(&self, d: Delivery) {
-            self.1.lock().push(d.seq);
-        }
-        fn cancelled(&self, _: &str) {}
-    }
     /// Everything `queue` hands out within a second: ids, and whether it was handed out before.
     async fn rest(url: &str, queue: &str) -> Vec<(u32, bool)> {
         let (_c, ch) = channel(url).await;
@@ -349,14 +364,7 @@ fn a_consumer_that_leaves_gives_back_what_was_on_its_way() {
     client.block_on(async {
         let (_ca, cha) = channel(&a.url).await;
         cha.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
-        for i in 0..8 {
-            declare(&cha, &format!("leave{i}")).await;
-        }
-        let settled = |q: &str| a.nodes.preferred(&mq_cluster::queue_key("/", q, 0)).is_some_and(|n| n.id == "a") && a.owns(q);
-        let of_a = || (0..8).map(|i| format!("leave{i}")).find(|q| settled(q));
-        wait_until("a queue on a", Duration::from_secs(10), async || of_a().is_some()).await;
-        let queue = of_a().unwrap();
-        known_on(&b, &queue).await;
+        let queue = declare_on(&a, &b, &cha, "leave").await;
         let q = b.broker.vhost("/").unwrap().queue(&queue).unwrap();
         // How every protocol does it: `cancel`, `channel_closed`, or one after the other.
         for (takes, cancels, closes) in [(0, true, false), (0, false, true), (5, true, false), (5, false, true), (5, true, true)] {
@@ -391,6 +399,145 @@ fn a_consumer_that_leaves_gives_back_what_was_on_its_way() {
                 b.spawn(async move { on.channel_closed(id).await }).await.unwrap();
                 assert_eq!(rest(&a.url, &queue).await, (0..first).map(|i| (i, true)).collect::<Vec<_>>(), "{at}, then its channel closes");
             }
+        }
+    });
+}
+
+/// Clients come and go on another node than their queue, each with one message in hand. Only what they
+/// had in hand counts as delivered: the queue's delivery limit (20) takes that one, and no other.
+#[test]
+fn only_what_a_client_got_counts_as_delivered() {
+    let env = Env::memory();
+    let (a, b) = (Node::start(&env, "a"), Node::start(&env, "b"));
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        let (_ca, cha) = channel(&a.url).await;
+        cha.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        let queue = declare_on(&a, &b, &cha, "limit").await;
+        assert_eq!(publish_confirmed(&cha, &queue, 0..100).await.len(), 100);
+        let consume = async |ch: &Channel| ch.basic_consume(queue.as_str().into(), "".into(), BasicConsumeOptions::default(), FieldTable::default()).await.unwrap();
+        for round in 0..25 {
+            let (c, ch) = channel(&b.url).await;
+            ch.basic_qos(1, BasicQosOptions::default()).await.unwrap();
+            // Kept until the end: a consumer that's dropped cancels.
+            let mut one = consume(&ch).await;
+            let d = tokio::time::timeout(Duration::from_secs(5), one.next()).await.expect("a message").unwrap().unwrap();
+            // The limit takes the first one after 21 deliveries.
+            assert_eq!(std::str::from_utf8(&d.data).unwrap(), if round <= 20 { "0" } else { "1" }, "round {round}");
+            // By turns the channel closes, and the whole connection.
+            if round % 2 == 0 { ch.close(200, "bye".into()).await.unwrap() } else { c.close(200, "bye".into()).await.unwrap() }
+        }
+        let (_c, ch) = channel(&a.url).await;
+        let (mut all, mut got) = (consume(&ch).await, Vec::new());
+        while let Ok(Some(Ok(d))) = tokio::time::timeout(Duration::from_secs(2), all.next()).await {
+            got.push(std::str::from_utf8(&d.data).unwrap().parse::<u32>().unwrap());
+            d.ack(BasicAckOptions::default()).await.unwrap();
+        }
+        assert_eq!(got, (1..100).collect::<Vec<_>>());
+    });
+}
+
+/// Takes `n` messages out of a queue: those that count as delivered before, and how often.
+async fn delivered_before(ch: &Channel, queue: &str, n: usize) -> Vec<(u32, i64)> {
+    let mut all = ch.basic_consume(queue.into(), "".into(), BasicConsumeOptions::default(), FieldTable::default()).await.unwrap();
+    let mut counted = std::collections::BTreeMap::new();
+    while counted.len() < n {
+        let d = tokio::time::timeout(Duration::from_secs(20), all.next()).await.expect("all of them").unwrap().unwrap();
+        let times = d.properties.headers().as_ref().and_then(|h| h.inner().get("x-delivery-count").and_then(|v| v.as_long_long_int())).unwrap_or(0);
+        counted.insert(std::str::from_utf8(&d.data).unwrap().parse().unwrap(), times);
+        d.ack(BasicAckOptions::default()).await.unwrap();
+    }
+    counted.into_iter().filter(|(_, times)| *times > 0).collect()
+}
+
+/// A node stops as it does at every update, with messages on their way to its clients: one leaves when it's
+/// asked to, another never answers. What they got counts as delivered, the rest doesn't.
+#[test]
+fn a_node_that_stops_gives_back_what_its_clients_never_got() {
+    let env = Env::memory();
+    let (a, mut b) = (Node::start(&env, "a"), Node::start(&env, "b"));
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        let (_ca, cha) = channel(&a.url).await;
+        cha.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        let queues = [declare_on(&a, &b, &cha, "stop").await, declare_on(&a, &b, &cha, "still").await];
+        for q in &queues {
+            assert_eq!(publish_confirmed(&cha, q, 0..100).await.len(), 100);
+        }
+        let (_cb, chb) = channel(&b.url).await;
+        chb.basic_qos(1, BasicQosOptions::default()).await.unwrap();
+        let mut one = chb.basic_consume(queues[0].as_str().into(), "".into(), BasicConsumeOptions::default(), FieldTable::default()).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(5), one.next()).await.expect("a message").unwrap().is_ok());
+        let sink = Arc::new(Slow(1, Default::default()));
+        let spec = ConsumerSpec { tag: "t".into(), channel: b.broker.next_id(), conn: b.broker.next_id(), no_ack: false, exclusive: false, priority: 0, args: Default::default(), sink: sink.clone() };
+        let q = b.broker.vhost("/").unwrap().queue(&queues[1]).unwrap();
+        b.spawn(async move { q.consume(spec).await }).await.unwrap().unwrap();
+        wait_until("it has its message", Duration::from_secs(5), async || sink.1.lock().len() == 1).await;
+        // rolld's order.
+        let (broker, cluster) = (b.broker.clone(), b.cluster.clone());
+        b.spawn(async move {
+            broker.drain(Duration::from_millis(200)).await;
+            broker.settle().await;
+            cluster.leave().await;
+            broker.stop().await;
+        })
+        .await
+        .unwrap();
+        b.kill();
+        for q in &queues {
+            assert_eq!(delivered_before(&cha, q, 100).await, [(0, 1)], "{q}");
+        }
+    });
+}
+
+/// A client's node dies. Only what the client got counts as delivered.
+#[test]
+fn what_a_dead_nodes_clients_never_got_does_not_count() {
+    let env = Env::memory();
+    let (a, mut b) = (Node::start(&env, "a"), Node::start(&env, "b"));
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        let (_ca, cha) = channel(&a.url).await;
+        cha.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        let queue = declare_on(&a, &b, &cha, "dead").await;
+        assert_eq!(publish_confirmed(&cha, &queue, 0..100).await.len(), 100);
+        let (_c, ch) = channel(&b.url).await;
+        ch.basic_qos(1, BasicQosOptions::default()).await.unwrap();
+        let mut one = ch.basic_consume(queue.as_str().into(), "".into(), BasicConsumeOptions::default(), FieldTable::default()).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(5), one.next()).await.expect("a message").unwrap().is_ok());
+        // Its node says so.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        b.kill();
+        assert_eq!(delivered_before(&cha, &queue, 100).await, [(0, 1)]);
+    });
+}
+
+/// A client closes a channel with a consumer and goes on with another one of its connection: what it asks next
+/// finds the messages of the closed one back in the queue.
+#[test]
+fn what_follows_a_closed_channel_finds_its_messages() {
+    let env = Env::memory();
+    let (a, b) = (Node::start(&env, "a"), Node::start(&env, "b"));
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        let (_ca, cha) = channel(&a.url).await;
+        cha.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        let queue = declare_on(&a, &b, &cha, "after").await;
+        let (c, other) = channel(&b.url).await;
+        for round in 0..30 {
+            assert_eq!(publish_confirmed(&cha, &queue, 0..10).await.len(), 10);
+            let ch = c.create_channel().await.unwrap();
+            ch.basic_qos(1, BasicQosOptions::default()).await.unwrap();
+            let mut one = ch.basic_consume(queue.as_str().into(), "".into(), BasicConsumeOptions::default(), FieldTable::default()).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_secs(5), one.next()).await.expect("a message").unwrap().is_ok());
+            ch.close(200, "bye".into()).await.unwrap();
+            if round % 2 == 0 {
+                let d = other.basic_get(queue.as_str().into(), BasicGetOptions { no_ack: true }).await.unwrap();
+                assert_eq!(d.expect("a message").data, b"0", "round {round}");
+            }
+            other.queue_purge(queue.as_str().into(), QueuePurgeOptions::default()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(cha.basic_get(queue.as_str().into(), BasicGetOptions { no_ack: true }).await.unwrap().is_none(), "round {round}: a message outlived the purge");
         }
     });
 }

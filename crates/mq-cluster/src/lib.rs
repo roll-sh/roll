@@ -565,6 +565,7 @@ impl Cluster {
         let key = match &req {
             Req::Credit { sub, n } => {
                 if let Some(s) = conn.subs.lock().get(sub) {
+                    s.sink.grant(*n);
                     s.sink.credit.fetch_add(*n, Ordering::AcqRel);
                     s.queue.wake();
                 } else if let Some(s) = conn.chunk_subs.lock().get(sub) {
@@ -658,7 +659,7 @@ impl Cluster {
             }
             Req::Consume { sub, channel, conn: cid, tag, no_ack, exclusive, priority, credit, .. } => {
                 let args = blobs.into_iter().next().and_then(|mut b| FieldTable::decode(&mut b).ok()).unwrap_or_default();
-                let sink = Arc::new(RemoteSink { sub, tx: conn.tx.clone(), credit: AtomicU32::new(credit), paused: owned.paused.clone() });
+                let sink = Arc::new(RemoteSink { sub, tx: conn.tx.clone(), credit: AtomicU32::new(credit), paused: owned.paused.clone(), sent: Default::default() });
                 let spec = ConsumerSpec { tag: Arc::from(tag.as_str()), channel, conn: cid, no_ack, exclusive, priority, args, sink: sink.clone() };
                 conn.channels.lock().insert((key.clone(), channel));
                 match q.consume(spec).await {
