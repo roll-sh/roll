@@ -240,6 +240,7 @@ impl Charge {
         self.bytes
     }
 
+    /// A row whose texts are its own: it was made here, or taken in by [`Charge::keep`] before.
     pub fn row(&mut self, row: &[Value]) -> Result<()> {
         self.add(row_size(row))
     }
