@@ -1737,6 +1737,8 @@ impl<'b, 'a> Binder<'b, 'a> {
 
     /// Bind a statement that runs as a plan: SELECT / VALUES / INSERT / UPDATE / DELETE.
     pub fn bind_statement(&mut self, n: &pb::Node) -> Result<BoundQuery> {
+        // (CREATE VIEW, WITH NO DATA: only analyzed by PostgreSQL. No function runs for an estimate, and none can raise.)
+        let _held = self.unplanned.then(|| self.ctx.hold_estimates());
         self.analyze_statement(n)?.into_bound(self.ctx)
     }
 

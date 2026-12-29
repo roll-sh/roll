@@ -1,0 +1,188 @@
+> create table ra_t(a int, tenant text)
+-- CREATE TABLE
+
+> insert into ra_t select g, 'x' from generate_series(1, 300) g
+-- INSERT 0 300
+
+> analyze ra_t
+-- ANALYZE
+
+> create function ra_tenant() returns text stable language plpgsql as 'begin return current_setting(''app.tenant''); end'
+-- CREATE FUNCTION
+
+> create function ra_sql() returns text stable language sql as 'select current_setting(''app.tenant'')'
+-- CREATE FUNCTION
+
+> create view ra_v1 as select * from ra_t where tenant = ra_tenant()
+-- CREATE VIEW
+
+> create view ra_v2 as select * from ra_t where tenant = ra_sql()
+-- CREATE VIEW
+
+> create view ra_v3 as select count(*) from ra_t where tenant = ra_tenant()
+-- CREATE VIEW
+
+> create view ra_v4 as select * from (select * from ra_t where tenant = ra_tenant()) s join ra_t u using (a)
+ERROR 42701: column "tenant" specified more than once
+
+> create table ra_c1 as select * from ra_t where tenant = ra_tenant() with no data
+-- CREATE TABLE AS
+
+> create materialized view ra_m1 as select * from ra_t where tenant = ra_tenant() with no data
+-- CREATE MATERIALIZED VIEW
+
+> create materialized view ra_m2 as select * from ra_t where tenant = ra_tenant()
+ERROR 42704: unrecognized configuration parameter "app.tenant"
+CONTEXT: PL/pgSQL function ra_tenant() line 1 at RETURN
+
+> create table ra_c2 as select * from ra_t where tenant = ra_tenant()
+ERROR 42704: unrecognized configuration parameter "app.tenant"
+CONTEXT: PL/pgSQL function ra_tenant() line 1 at RETURN
+
+> explain select * from ra_t where tenant = ra_tenant()
+ERROR 42704: unrecognized configuration parameter "app.tenant"
+CONTEXT: PL/pgSQL function ra_tenant() line 1 at RETURN
+
+> select count(*) from ra_t where tenant = ra_tenant()
+ERROR 42704: unrecognized configuration parameter "app.tenant"
+CONTEXT: PL/pgSQL function ra_tenant() line 1 at RETURN
+
+> prepare p as select * from ra_t where tenant = ra_tenant()
+-- PREPARE
+
+> execute p
+ERROR 42704: unrecognized configuration parameter "app.tenant"
+CONTEXT: PL/pgSQL function ra_tenant() line 1 at RETURN
+
+> create rule r as on delete to ra_t do also select * from ra_t where tenant = ra_tenant()
+-- CREATE RULE
+
+> drop rule if exists r on ra_t
+-- DROP RULE
+
+> create policy pp on t using (tenant = ra_tenant())
+ERROR 42P01: relation "t" does not exist
+
+> create function ra_f1() returns bigint stable language sql as 'select count(*) from ra_t where tenant = ra_tenant()'
+-- CREATE FUNCTION
+
+> create function ra_f2() returns bigint stable language sql begin atomic select count(*) from ra_t where tenant = ra_tenant(); end
+-- CREATE FUNCTION
+
+> select 1 where false and exists (select 1 from ra_t where tenant = ra_tenant())
+?column?:int4
+-- SELECT 0
+
+> with w as (select * from ra_t where tenant = ra_tenant()) select 1
+?column?:int4
+1
+-- SELECT 1
+
+> select case when true then 1 else (select count(*) from ra_t where tenant = ra_tenant()) end
+count:int8
+1
+-- SELECT 1
+
+> select coalesce(1, (select a from ra_t where tenant = ra_tenant() limit 1))
+coalesce:int4
+1
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> declare c cursor for select * from ra_t where tenant = ra_tenant()
+ERROR 42704: unrecognized configuration parameter "app.tenant"
+CONTEXT: PL/pgSQL function ra_tenant() line 1 at RETURN
+
+> rollback
+-- ROLLBACK
+
+> copy (select * from ra_t where tenant = ra_tenant()) to stdout
+ERROR 42704: unrecognized configuration parameter "app.tenant"
+CONTEXT: PL/pgSQL function ra_tenant() line 1 at RETURN
+
+> create view ra_v5 as with w as (select * from ra_t where tenant = ra_tenant()) select 1 x
+-- CREATE VIEW
+
+> select * from ra_v5
+x:int4
+1
+-- SELECT 1
+
+> create or replace view ra_v1 as select a, tenant from ra_t where tenant = ra_tenant()
+-- CREATE VIEW
+
+> set app.tenant = 'x'
+-- SET
+
+> select count(*) from ra_v1
+count:int8
+300
+-- SELECT 1
+
+> select count(*) from ra_v2
+count:int8
+300
+-- SELECT 1
+
+> select * from ra_v3
+count:int8
+300
+-- SELECT 1
+
+> select count(*) from ra_v4
+ERROR 42P01: relation "ra_v4" does not exist (at 22)
+
+> refresh materialized view ra_m1
+-- REFRESH MATERIALIZED VIEW
+
+> select count(*) from ra_m1
+count:int8
+300
+-- SELECT 1
+
+> select ra_f1(), ra_f2()
+ra_f1:int8 | ra_f2:int8
+300 | 300
+-- SELECT 1
+
+> create view ra_w as select (select count(*) from ra_t u join ra_t v using (a) where u.tenant = ra_tenant()) c, x.a from ra_t x
+-- CREATE VIEW
+
+> create recursive view ra_r(a) as select 1 union all select a + 1 from ra_r where a < 3
+-- CREATE VIEW
+
+> do $$ begin create view ra_d as select * from ra_t where tenant = ra_tenant(); end $$
+-- DO
+
+> select count(*) from ra_d
+count:int8
+300
+-- SELECT 1
+
+> reset app.tenant
+-- RESET
+
+> drop table ra_t cascade
+NOTICE 00000: drop cascades to 8 other objects
+DETAIL: drop cascades to view ra_v1
+DETAIL: drop cascades to view ra_v2
+DETAIL: drop cascades to view ra_v3
+DETAIL: drop cascades to materialized view ra_m1
+DETAIL: drop cascades to function ra_f2()
+DETAIL: drop cascades to view ra_v5
+DETAIL: drop cascades to view ra_w
+DETAIL: drop cascades to view ra_d
+-- DROP TABLE
+
+> drop table if exists ra_c1, ra_c2
+NOTICE 00000: table "ra_c2" does not exist, skipping
+-- DROP TABLE
+
+> drop view ra_r
+-- DROP VIEW
+
+> drop function ra_f1, ra_tenant, ra_sql
+-- DROP FUNCTION
+
