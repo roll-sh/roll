@@ -37,6 +37,8 @@ pub struct Turns {
     waiting: AtomicUsize,
     short: AtomicUsize,
     places: Arc<Semaphore>,
+    /// Who waits for memory and keeps what they have. (Of a database.)
+    pub line: budget::line::Line,
 }
 
 /// A database's.
@@ -57,7 +59,7 @@ pub async fn place(database: &Turns, node: &Turns, most: Duration) -> Option<Pla
 
 impl Turns {
     fn of(places: usize) -> Turns {
-        Turns { waiting: AtomicUsize::new(0), short: AtomicUsize::new(0), places: Arc::new(Semaphore::new(places)) }
+        Turns { waiting: AtomicUsize::new(0), short: AtomicUsize::new(0), places: Arc::new(Semaphore::new(places)), line: Default::default() }
     }
 
     pub fn of_node() -> Turns {

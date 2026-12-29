@@ -1,10 +1,11 @@
 //! Types of bound expressions: the one place that asks mysql-types' registry of functions.
 
-use crate::plan::{By, Compare, Expr, ExprKind, Function, Values};
+use crate::plan::{By, Compare, Expr, ExprKind, Function, Values, Words};
 use mysql_parser::ast::{self, AggregateFunc, IntervalUnit, TemporalKind};
 use mysql_types::compare::{As, Comparator, mix};
 use mysql_types::func::{self, Arg, Volatility};
 use mysql_types::temporal::{datetime_of_number, parse_datetime, parse_time};
+use mysql_types::types::NOT_FIXED;
 use mysql_types::{Charset, Coercibility, Collation, DateTime, Env, Error, Kind, Result, Type, Value, cast, compare};
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ fn may_be(e: &Expr, of: fn(&Type) -> bool) -> bool {
         ExprKind::Call { function, args } => match function.0.name() {
             "if" => args[1..].iter().any(|a| may_be(a, of)),
             "nullif" => may_be(&args[0], of),
+            name if is_extreme(name) => args.iter().any(|a| may_be(a, of)),
             _ => false,
         },
         ExprKind::Case { whens, otherwise } => whens.iter().map(|w| &w.1).chain(otherwise.as_deref()).any(|e| may_be(e, of)),
@@ -28,13 +30,15 @@ fn is_enum(ty: &Type) -> bool {
 }
 
 fn may_be_number(e: &Expr) -> bool {
-    may_be(e, |ty| ty.is_numeric() || is_enum(ty))
+    may_be(e, |ty| ty.is_numeric() || ty.is_temporal() || is_enum(ty))
 }
 
 /// Types expressions as a statement's settings say.
 #[derive(Clone, Copy)]
 pub struct Typing<'a> {
     pub env: &'a Env,
+    /// What is bound goes straight into a text column: a call of constants alone keeps the digits it has too ([`with_its_digits`]).
+    pub kept: bool,
 }
 
 /// Where a constant stands beside what it is compared with.
@@ -154,6 +158,76 @@ fn arg(e: &Expr) -> Arg {
     Arg { ty: e.ty.clone(), coercibility: e.strength, nullable: e.nullable, value, column }
 }
 
+/// A constant text that isn't a number from its beginning to its end, nor empty.
+fn is_no_number(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Const(Value::Bytes(b)) if e.ty.is_string() && !e.ty.literal_bits && !cast::parse_real(b).1 && !b.trim_ascii().is_empty())
+}
+
+/// A written day with a time among times: it is none of them.
+fn never_a_time(e: &mut Expr) {
+    if let ExprKind::Const(Value::Bytes(b)) = &e.kind && e.ty.is_string() && !e.ty.literal_bits && b.contains(&b' ') && parse_datetime(b).is_some_and(|p| !p.truncated && p.value.is_real()) {
+        *e = Expr { kind: ExprKind::Const(Value::Time(mysql_types::Time(i64::MAX))), ty: Type::temporal(Kind::Time, 6), ..e.clone() };
+    }
+}
+
+fn is_a_query(e: &Expr) -> bool {
+    matches!(e.kind, ExprKind::Scalar(_))
+}
+
+/// A constant text that doesn't even begin with a number, and isn't empty.
+fn says_no_number(e: &Expr) -> bool {
+    let ExprKind::Const(Value::Bytes(b)) = &e.kind else { return false };
+    let text = b.trim_ascii_start();
+    let digits = text.strip_prefix(b"-").or(text.strip_prefix(b"+")).unwrap_or(text);
+    let digits = digits.strip_prefix(b".").unwrap_or(digits);
+    e.ty.is_string() && !e.ty.literal_bits && !text.is_empty() && !digits.first().is_some_and(u8::is_ascii_digit)
+}
+
+/// What goes straight into a text column keeps the digits its number has: see [`func::Call::kept`]. What makes a text of it on the way
+/// (CONCAT) or keeps it in between (a derived table, a UNION) gives it those of its type. The type says so then: `ty.scale` is
+/// [`NOT_FIXED`].
+pub fn with_its_digits(e: &mut Expr) {
+    if hands_on(e) {
+        e.ty.scale = NOT_FIXED;
+    }
+}
+
+fn is_extreme(name: &str) -> bool {
+    matches!(name, "least" | "greatest")
+}
+
+/// The first argument whose digits a function hands on, if it does.
+fn hands_on_from(name: &str) -> Option<usize> {
+    match name {
+        "coalesce" | "ifnull" | "greatest" | "least" | "nullif" | "+" | "-" | "*" | "/" | "%" | "neg" | "abs" => Some(0),
+        "if" => Some(1),
+        _ => None,
+    }
+}
+
+/// Whether it hands on the digits of what it is made of. (CAST and ROUND have their own.)
+fn hands_on(e: &mut Expr) -> bool {
+    if e.ty.kind != Kind::Decimal {
+        return false;
+    }
+    let of = |e: &mut Expr| {
+        crate::walk::deeper(|| hands_on(e));
+    };
+    match &mut e.kind {
+        // (A constant may have been calculated here already: `Typing::kept`. A slot has what somebody else calculated.)
+        ExprKind::Const(_) | ExprKind::Slot(_) | ExprKind::Outer(..) => {}
+        ExprKind::Call { function, args } => {
+            let Some(from) = hands_on_from(function.0.name()) else { return false };
+            Arc::make_mut(&mut function.0).kept = true;
+            args.iter_mut().skip(from).for_each(of);
+        }
+        ExprKind::Case { whens, otherwise } => whens.iter_mut().map(|w| &mut w.1).chain(otherwise.as_deref_mut()).for_each(of),
+        ExprKind::Switch { whens, otherwise, .. } => whens.iter_mut().map(|w| &mut w.2).chain(otherwise.as_deref_mut()).for_each(of),
+        _ => return false,
+    }
+    true
+}
+
 impl Typing<'_> {
     /// A function or an operator. One of constants alone is a constant, unless it fails: then it
     /// fails (or not) when a row gets there. KILL isn't its failure, and ends the statement here.
@@ -173,13 +247,16 @@ impl Typing<'_> {
             let c = args.remove(0);
             args.insert(0, self.as_position(c)?);
         }
-        let bound = func::resolve(name, args.iter().map(arg).collect(), self.env)?;
+        let mut bound = func::resolve(name, args.iter().map(arg).collect(), self.env)?;
+        bound.kept = self.kept && hands_on_from(bound.name()).is_some();
         let constants = args.iter().map(|a| match &a.kind {
             ExprKind::Const(v) => Some(v.clone()),
             _ => None,
         }).collect::<Option<Vec<_>>>();
         let (ty, nullable, strength) = (bound.ty.clone(), bound.nullable, bound.coercibility);
-        if let (Some(values), Volatility::Immutable) = (constants, bound.volatility()) {
+        // (`LEAST(TIME'10:00', 5)` is another value if it is counted with: see `as_number`.)
+        let undecided = is_extreme(bound.name()) && ty.is_string() && args.iter().any(|a| a.ty.kind == Kind::Time) && !args.iter().any(|a| a.ty.has_date());
+        if let (Some(values), Volatility::Immutable, false) = (constants, bound.volatility(), undecided) {
             let mut env = self.env.clone();
             env.warnings.clear();
             match bound.eval(&values, &mut env) {
@@ -215,6 +292,11 @@ impl Typing<'_> {
                 let otherwise = otherwise.map(|e| one(*e).map(Box::new)).transpose()?;
                 Ok(Expr { kind: ExprKind::Switch { operand, whens, otherwise }, ty: Type::new(Kind::Double), nullable: e.nullable, strength: Coercibility::Numeric })
             }
+            // (Of a TEXT, and a variable's text is one, it stays the text that it is: `'10:00:00'` is 10.)
+            ExprKind::Call { mut function, args } if is_extreme(function.0.name()) && !e.ty.is_blob() && args.iter().any(|a| a.ty.is_temporal() || a.ty.kind == Kind::Year) => {
+                Arc::make_mut(&mut function.0).compares_numbers();
+                Ok(Expr { kind: ExprKind::Call { function, args }, ty: Type::new(Kind::Double), nullable: e.nullable, strength: Coercibility::Numeric })
+            }
             // (Its first argument is evaluated for both, so only what costs nothing and is the same again.)
             ExprKind::Call { function, args } if function.0.name() == "nullif" && matches!(args[0].kind, ExprKind::Slot(_) | ExprKind::Outer(..)) && is_enum(&args[0].ty) => {
                 let its = args[0].clone();
@@ -227,14 +309,17 @@ impl Typing<'_> {
 
     /// What chooses an ENUM, as its position: beside a number, or as a condition. Anything else as it is.
     pub fn as_position(self, e: Expr) -> Result<Expr> {
-        if e.ty.is_string() && may_be(&e, is_enum) { self.as_number(e) } else { Ok(e) }
+        let chooses = |e: &Expr| matches!(e.kind, ExprKind::Case { .. } | ExprKind::Switch { .. }) || matches!(&e.kind, ExprKind::Call { function, .. } if function.0.name() == "if" || is_extreme(function.0.name()));
+        let has_year = |e: &Expr| matches!(&e.kind, ExprKind::Call { function, args } if is_extreme(function.0.name()) && args.iter().any(|a| a.ty.kind == Kind::Year));
+        if e.ty.is_string() && (may_be(&e, is_enum) || chooses(&e) && may_be(&e, Type::is_temporal) || has_year(&e)) { self.as_number(e) } else { Ok(e) }
     }
 
     /// Whether a name is a built-in's, as a call may have it.
     pub fn is_builtin(name: &str) -> bool {
-        // Operators have names in the registry that no call can have.
+        // Operators have names in the registry that no call can have, and CAST and CASE have a grammar of their own: in quotes
+        // each is a stored function's name.
         let word = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        word && func::exists(name) && !matches!(name, "and" | "or" | "xor" | "not" | "in" | "between" | "like" | "div" | "neg")
+        word && func::exists(name) && !matches!(name, "and" | "or" | "xor" | "not" | "in" | "between" | "like" | "div" | "neg" | "cast" | "case")
     }
 
     /// A constant that is no date is like none here: where it is an error, [`Typing::literal`] said so.
@@ -243,7 +328,9 @@ impl Typing<'_> {
     }
 
     fn by_in(self, a: &Expr, b: &Expr, c: Collation) -> By {
-        By(Comparator::new(&arg(a), &arg(b), c).lenient())
+        let mut by = Comparator::new(&arg(a), &arg(b), c).lenient();
+        by.query = [is_a_query(a), is_a_query(b)];
+        By(by)
     }
 
     /// One of several that a value is compared with, all in one collation. Beside a date a number is a number there,
@@ -253,6 +340,9 @@ impl Typing<'_> {
         // Among several a text beside a DECIMAL is a DOUBLE, and an empty one is 0 without a word.
         if several && a.ty.kind == Kind::Decimal && b.ty.is_string() {
             by.0.by = As::Real;
+        }
+        if several && a.ty.kind == Kind::Year && b.ty.is_temporal() {
+            by.0.by = As::Decimal;
         }
         if a.ty.has_date() && b.ty.is_numeric() && !dates {
             by.0.by = if b.ty.is_real() { As::Real } else { As::Decimal };
@@ -294,6 +384,7 @@ impl Typing<'_> {
         let (mut low, mut high) = (from.unwrap_or(low), to.unwrap_or(high));
         let c = self.common(&[&x, &low, &high], "between")?;
         let [mut above, mut below] = Comparator::between(&arg(&x), &arg(&low), &arg(&high), c);
+        (above.query, below.query) = ([is_a_query(&x), is_a_query(&low)], [is_a_query(&x), is_a_query(&high)]);
         // Whether a change is refused mustn't hang on which bound a row fails first: the one that is no number is asked first.
         let text = |e: &Expr| e.ty.is_string() || matches!(e.ty.kind, Kind::Enum | Kind::Set);
         let is_const = |e: &Expr| matches!(e.kind, ExprKind::Const(_));
@@ -324,6 +415,17 @@ impl Typing<'_> {
                     }
                 }
             }
+            // Two texts that are no numbers beside a column of numbers: before a row is read.
+            if x.ty.is_numeric() && x.ty.kind != Kind::Bit && matches!(x.kind, ExprKind::Slot(_) | ExprKind::Outer(..)) {
+                let bad = |e: &Expr| if x.ty.kind == Kind::Year { says_no_number(e) } else { no_number(e) && !empty(e) };
+                if bad(&low) && bad(&high) && let ExprKind::Const(v) = &low.kind {
+                    cast::to_f64(v, &low.ty, &mut self.env.clone())?;
+                }
+                // (And beside a BIGINT one of them.)
+                if x.ty.kind == Kind::BigInt && let Some(e) = [&low, &high].into_iter().find(|e| is_no_number(e)) && let ExprKind::Const(v) = &e.kind {
+                    cast::to_f64(v, &e.ty, &mut self.env.clone())?;
+                }
+            }
             // Beside a column of times an empty bound is one only where the other is empty too.
             if x.ty.kind == Kind::Time && matches!(x.kind, ExprKind::Slot(_) | ExprKind::Outer(..)) && empty(&low) != empty(&high) {
                 let known = |e: &Expr| matches!(&e.kind, ExprKind::Const(v) if !v.is_null());
@@ -333,8 +435,8 @@ impl Typing<'_> {
                 }
             }
             last_first = matches!(high.kind, ExprKind::Refused(_)) || no_number(&high) && matches!(below.by, As::Real | As::Int | As::Decimal);
-            if x.ty.kind == Kind::Year && [&low, &high].iter().any(|e| no_number(e) && !empty(e)) {
-                let bad = [&low, &high].into_iter().find(|e| no_number(e) && !empty(e)).map(|e| match &e.kind {
+            if x.ty.kind == Kind::Year && [&low, &high].iter().any(|e| says_no_number(e)) {
+                let bad = [&low, &high].into_iter().find(|e| says_no_number(e)).map(|e| match &e.kind {
                     ExprKind::Const(v) => String::from_utf8_lossy(&cast::to_text(v, &e.ty, self.env)).into_owned(),
                     _ => String::new(),
                 });
@@ -383,6 +485,36 @@ impl Typing<'_> {
         Ok(truth(ExprKind::Compare(op, Box::new(a), Box::new(b), by), nullable))
     }
 
+    /// The parts of a condition that are constant all through have their value before a row is read: one that fails ends a
+    /// strict change also where no row gets to it. (Not what stands in a function, IF or CASE that asks a column.)
+    pub fn constants_hold(self, e: &Expr) -> Result<()> {
+        if !self.env.writing || !self.env.mode.strict {
+            return Ok(());
+        }
+        match &e.kind {
+            ExprKind::And(l) => l.iter().try_for_each(|e| crate::walk::deeper(|| self.constants_hold(e))),
+            ExprKind::Or(l) => l.iter().try_for_each(|e| crate::walk::deeper(|| self.constants_hold(e))),
+            ExprKind::Not(e) => crate::walk::deeper(|| self.constants_hold(e)),
+            ExprKind::Refused(_) => Ok(()),
+            // What stands beside a column of these is made one of its type before.
+            ExprKind::Compare(_, a, b, _) if [(a, b), (b, a)].iter().any(|(c, _)| matches!(c.kind, ExprKind::Slot(_)) && (c.ty.is_temporal() || matches!(c.ty.kind, Kind::BigInt | Kind::Year))) => {
+                [a, b].into_iter().filter(|e| !matches!(e.kind, ExprKind::Slot(_) | ExprKind::Const(_))).try_for_each(|e| self.constants_hold(e))
+            }
+            _ if e.any(&mut |e| match &e.kind {
+                ExprKind::Slot(_) | ExprKind::Outer(..) | ExprKind::UserVar(_) | ExprKind::AssignUserVar(..) | ExprKind::UserLock(..) | ExprKind::Stored(..) => true,
+                ExprKind::Scalar(_) | ExprKind::Exists(_) | ExprKind::Quantified { .. } | ExprKind::Match(..) => true,
+                ExprKind::Call { function, .. } => function.0.volatility() == Volatility::Volatile,
+                _ => false,
+            }) => Ok(()),
+            _ => {
+                let mut env = self.env.clone();
+                env.warnings.clear();
+                let v = crate::partitions::evaluate(e, &[], &mut env)?;
+                cast::to_bool(&v, &e.ty, &mut env).map(drop)
+            }
+        }
+    }
+
     /// What a statement says of a constant written in it, before it looks at a row: a text beside a date has to be
     /// one, and a statement that changes something takes no text for a number that isn't one. `column` is the name
     /// of what it stands beside, if that is a column. A parameter's value isn't written: nobody asks this of it.
@@ -409,7 +541,11 @@ impl Typing<'_> {
             env.writing = false;
             cast::to_time(v, &e.ty, &mut env)?;
             None
-        } else if column.is_some() && at != Beside::Between && kind != Kind::Year && (beside.ty.is_integer() || beside.ty.is_real() || kind == Kind::Decimal && at == Beside::Several) {
+        } else if column.is_some() && match kind {
+            Kind::Year => at == Beside::One && says_no_number(e),
+            Kind::Decimal => at == Beside::Several,
+            _ => at != Beside::Between && (beside.ty.is_integer() || beside.ty.is_real()),
+        } {
             return cast::to_f64(v, &e.ty, &mut env).map(drop);
         } else if column.is_some() && at != Beside::Between && kind == Kind::Decimal {
             return cast::to_decimal(v, &e.ty, &mut env).map(drop);
@@ -448,6 +584,25 @@ impl Typing<'_> {
         }
     }
 
+    /// Nor does a text that is no number, or empty, beside a column of numbers: a year is no exception there. (An empty one is 0
+    /// beside a DOUBLE.)
+    pub fn among_rows(self, e: &mut Expr, beside: &Expr) {
+        let ExprKind::Const(v @ Value::Bytes(b)) = &e.kind else { return };
+        let column = matches!(beside.kind, ExprKind::Slot(_) | ExprKind::Outer(..)) && beside.ty.is_numeric();
+        if column && self.env.writing && self.env.mode.strict && e.ty.is_string() && !e.ty.literal_bits && (is_no_number(e) || b.trim_ascii().is_empty() && !beside.ty.is_real()) {
+            let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, self.env)).into_owned();
+            e.kind = ExprKind::Refused(format!("Truncated incorrect DOUBLE value: '{text}'").into());
+        }
+    }
+
+    /// A variable's text beside a YEAR isn't made one, as a written text is: in a change it has to be a number.
+    pub fn variable(self, e: &mut Expr, beside: &Expr) {
+        if beside.ty.kind == Kind::Year && self.env.writing && self.env.mode.strict && is_no_number(e) && let ExprKind::Const(v) = &e.kind {
+            let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, self.env)).into_owned();
+            e.kind = ExprKind::Refused(format!("Truncated incorrect DOUBLE value: '{text}'").into());
+        }
+    }
+
     /// A number that is written beside a column of dates or times has to say one, in a change: 1292 on an empty table too.
     pub fn number_fits(self, e: &Expr, beside: &Expr, column: Option<&str>) -> Result<()> {
         let ExprKind::Const(v @ (Value::Int(_) | Value::UInt(_) | Value::Real(_) | Value::Decimal(_))) = &e.kind else { return Ok(()) };
@@ -463,11 +618,32 @@ impl Typing<'_> {
         };
         // (0 is the zero date.)
         let zero = cast::to_f64(v, &e.ty, &mut env.clone())? == 0.0;
-        if zero || made && env.warnings.count == 0 || beside.ty.has_date() && self.is_after_a_day(e) {
+        // (A TIMESTAMP takes none that its range hasn't got either: 20240230 or 19690101.)
+        let fits = if beside.ty.kind == Kind::Timestamp { self.is_a_timestamp(v, &e.ty) } else { made && env.warnings.count == 0 || beside.ty.has_date() && self.is_after_a_day(e) };
+        if zero || fits {
             return Ok(());
         }
         let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, &env)).into_owned();
         Err(Error::new(1292, format!("Incorrect {what} value: '{text}' for column '{column}' at row 1")))
+    }
+
+    /// Whether a TIMESTAMP can have this value.
+    fn is_a_timestamp(self, v: &Value, ty: &Type) -> bool {
+        let mut env = self.env.clone();
+        env.writing = false;
+        env.warnings.clear();
+        cast::store(v, ty, &Type::temporal(Kind::Timestamp, 6), "", &mut env).is_ok() && env.warnings.count == 0
+    }
+
+    /// The same of the bounds of a BETWEEN beside a TIMESTAMP, of which one is a number: the other is looked at like it then.
+    pub fn bound_fits(self, e: &Expr, column: &str) -> Result<()> {
+        let ExprKind::Const(v) = &e.kind else { return Ok(()) };
+        let strict = self.env.writing && self.env.mode.strict;
+        if !strict || v.is_null() || e.ty.is_numeric() || self.is_a_timestamp(v, &e.ty) {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, self.env)).into_owned();
+        Err(Error::new(1292, format!("Incorrect datetime value: '{text}' for column '{column}' at row 1")))
     }
 
     /// The date a number says, if it says one.
@@ -485,6 +661,9 @@ impl Typing<'_> {
         if !(beside.ty.has_date() && matches!(beside.kind, ExprKind::Slot(_) | ExprKind::Outer(..)))
             || !matches!(e.kind, ExprKind::Const(Value::Int(_) | Value::UInt(_) | Value::Decimal(_) | Value::Real(_)))
         {
+            return;
+        }
+        if beside.ty.kind == Kind::Timestamp && self.env.writing && self.env.mode.strict && let ExprKind::Const(v) = &e.kind && !self.is_a_timestamp(v, &e.ty) {
             return;
         }
         let day = beside.ty.kind == Kind::Date;
@@ -616,10 +795,8 @@ impl Typing<'_> {
         if e.ty.kind == Kind::Year {
             return;
         }
-        // A strict change takes no date for a year: read as the number it isn't, the text ends it.
-        if self.env.writing && self.env.mode.strict
-            && matches!(&e.kind, ExprKind::Const(Value::Bytes(b)) if e.ty.is_string() && !e.ty.literal_bits && !cast::parse_real(b).1 && !b.is_empty())
-        {
+        // A text is the year it begins with. A strict change is ended by one that begins with none, read as the number it isn't.
+        if self.env.writing && self.env.mode.strict && says_no_number(e) {
             return;
         }
         if let (ExprKind::Const(v), ExprKind::Slot(_) | ExprKind::Outer(..), Kind::Year, true) = (&e.kind, &beside.kind, beside.ty.kind, beside.ty.zerofill)
@@ -689,6 +866,38 @@ impl Typing<'_> {
     }
 
     pub fn in_list(self, a: Expr, mut list: Vec<Expr>) -> Result<Expr> {
+        // Constants alone are looked at before a row is: where none but NULLs and texts are there, and beside a DOUBLE all.
+        if self.env.writing && self.env.mode.strict && list.len() > 1 && a.ty.is_numeric() {
+            let column = matches!(a.kind, ExprKind::Slot(_) | ExprKind::Outer(..));
+            let text = |e: &Expr| matches!(e.kind, ExprKind::Const(Value::Null)) || e.ty.is_string();
+            if list.iter().all(|e| matches!(e.kind, ExprKind::Const(_)) && (a.ty.is_real() || column && text(e)))
+                && let Some(bad) = list.iter().find(|e| if a.ty.kind == Kind::Year { says_no_number(e) } else { is_no_number(e) }) && let ExprKind::Const(v) = &bad.kind
+            {
+                cast::to_f64(v, &bad.ty, &mut self.env.clone())?;
+            }
+        }
+        if a.ty.kind == Kind::Time && list.iter().any(|e| e.ty.is_numeric()) {
+            list.iter_mut().for_each(never_a_time);
+        }
+        // Beside numbers an empty text is no time.
+        if a.ty.kind == Kind::Time && self.env.writing && self.env.mode.strict && list.iter().any(|e| e.ty.is_numeric()) {
+            for e in list.iter_mut().filter(|e| e.ty.is_string() && !e.ty.literal_bits && matches!(&e.kind, ExprKind::Const(Value::Bytes(b)) if b.is_empty())) {
+                e.kind = ExprKind::Refused("Truncated incorrect time value: ''".into());
+            }
+        }
+        // A text among dates and texts is compared with the dates as one. A change makes dates of all texts there: one that is
+        // none ends it.
+        let changes = self.env.writing && self.env.mode.strict;
+        let dated = list.len() > 1 && a.ty.is_string() && !a.ty.literal_bits
+            && list.iter().any(|e| e.ty.has_date()) && list.iter().all(|e| e.ty.has_date() || e.ty.is_string() || e.ty.kind == Kind::Null);
+        if dated && changes {
+            for e in &list {
+                if let ExprKind::Const(v @ Value::Bytes(_)) = &e.kind && self.date_of(e).is_none() {
+                    let text = String::from_utf8_lossy(&cast::to_text(v, &e.ty, self.env)).into_owned();
+                    return Ok(truth(ExprKind::Refused(format!("Incorrect date value: '{text}'").into()), false));
+                }
+            }
+        }
         // One that doesn't fit ends a change whatever else is in the list: it's looked at first.
         list.sort_by_key(|e| !matches!(e.kind, ExprKind::Refused(_)));
         // Years are found in a list of one, or of constants that are all exact, or all neither exact nor integers.
@@ -713,7 +922,9 @@ impl Typing<'_> {
             // (A list of years is compared by rules of its own.)
             let b = if a.ty.kind == Kind::Year { b } else { self.fit(b, &a) };
             let mut by = self.by_one_of(&a, &b, c, dates, several);
-            if a.ty.is_string() && b.ty.is_temporal() && !days {
+            if dated && b.ty.kind != Kind::Null && (changes || !b.ty.is_string()) {
+                by.0.by = As::DateTime;
+            } else if a.ty.is_string() && b.ty.is_temporal() && !days {
                 by.0.by = As::Str(c);
             }
             // Beside a time every text of a list is one. (Alone it's compared as a text.)
@@ -749,13 +960,19 @@ impl Typing<'_> {
         Ok(Some(Arc::new(out)))
     }
 
-    /// `(left…) op ANY or ALL (query)`, whose columns are `right`.
-    pub fn quantified(self, op: Compare, all: bool, mut left: Vec<Expr>, right: &[Expr], query: usize) -> Result<Expr> {
+    /// `(left…) op ANY or ALL (query)`, whose columns are `right`. (The query's number, and whether an index can be asked for what
+    /// it answers.)
+    pub fn quantified(self, op: Compare, all: bool, mut left: Vec<Expr>, right: &[Expr], (query, indexed): (usize, bool), words: Words) -> Result<Expr> {
         left.iter_mut().zip(right).for_each(|(a, b)| self.year(a, b));
         // An empty answer decides without a value; one that isn't can meet a NULL.
         let nullable = left.iter().chain(right).any(|e| e.nullable);
-        let left = left.into_iter().zip(right).map(|(a, b)| self.by(&a, b, op.sql()).map(|by| (a, by))).collect::<Result<_>>()?;
-        Ok(truth(ExprKind::Quantified { op, all, left, query }, nullable))
+        let left = left.into_iter().zip(right).map(|(a, b)| self.by(&a, b, op.sql()).map(|mut by| {
+            if indexed && op == Compare::Eq && b.ty.is_temporal() && a.ty.is_integer() {
+                by.0.key = [false, true];
+            }
+            (a, by)
+        })).collect::<Result<_>>()?;
+        Ok(truth(ExprKind::Quantified { op, all, left, query, words }, nullable))
     }
 
     pub fn case(self, operand: Option<Expr>, whens: Vec<(Expr, Expr)>, otherwise: Option<Expr>) -> Result<Expr> {
@@ -768,8 +985,14 @@ impl Typing<'_> {
             None => ExprKind::Case { whens, otherwise },
             Some(o) => {
                 let c = self.common(&std::iter::once(&o).chain(whens.iter().map(|(w, _)| w)).collect::<Vec<_>>(), "case")?;
-                let whens = whens.into_iter().map(|(w, r)| {
-                    let by = self.by_one_of(&o, &w, c, false, false);
+                let whens = whens.into_iter().map(|(mut w, r)| {
+                    if o.ty.kind == Kind::Time {
+                        never_a_time(&mut w);
+                    }
+                    let mut by = self.by_one_of(&o, &w, c, false, false);
+                    if o.ty.kind == Kind::Time && w.ty.is_string() {
+                        by.0.by = As::Time;
+                    }
                     (w, by, r)
                 }).collect();
                 ExprKind::Switch { operand: Box::new(o), whens, otherwise }

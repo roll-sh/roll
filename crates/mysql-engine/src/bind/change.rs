@@ -82,6 +82,7 @@ fn documents(i: &Item) -> Vec<usize> {
 
 impl Binder<'_> {
     pub fn insert(&mut self, i: &ast::Insert) -> Bound<Insert> {
+        self.changes = Some(Privileges::INSERT);
         let more = if i.replace { Privileges::DELETE } else if !i.on_duplicate.is_empty() { Privileges::UPDATE } else { Privileges::NONE };
         let name = self.name(&i.table)?;
         self.settings.reader.rights.some_of(&name, Privileges::INSERT | more)?;
@@ -124,13 +125,20 @@ impl Binder<'_> {
                         name: n.name.name.clone(),
                     }));
                 }
-                let q = self.query(&q)?;
+                // Into whatever column a number goes, it goes as it was calculated, not rounded to what the query would show: a quotient has
+                // more digits than that.
+                self.kept_items = if matches!(q.body, ast::QueryBody::Select(_)) { columns.len() } else { 0 };
+                let q = self.query(&q);
+                self.kept_items = 0;
+                let mut q = q?;
                 if q.counts.is_some() {
                     return Err(Error::unsupported("SQL_CALC_FOUND_ROWS in INSERT ... SELECT").into());
                 }
                 if q.columns.len() != columns.len() + beside.len() {
                     return Err(wrong_count(1).into());
                 }
+                let kept = matches!(&i.source, ast::InsertSource::Query(q) if matches!(&q.body, ast::QueryBody::Select(s) if s.options.buffer_result));
+                q.goes_into_columns(columns.len(), kept || q.root.reads(table.id) && !q.root.is_one_row());
                 Some(q)
             }
             ast::InsertSource::Values(_) | ast::InsertSource::Listed { .. } => None,
@@ -150,8 +158,9 @@ impl Binder<'_> {
                 ast::InsertSource::Query(_) => Source::Query(query.take().unwrap()),
                 ast::InsertSource::Values(rows) => {
                     let mut out = Vec::with_capacity(rows.len());
-                    // What a parameter is by its column; most statements have none.
-                    let types: Vec<Type> = if self.has_params { columns.iter().map(|c| table.columns[*c].ty.to_type()).collect::<Result<_, _>>()? } else { vec![] };
+                    // What a parameter is by its column, and the digits of a number that is calculated; most statements have neither.
+                    let calculates = rows.iter().flatten().any(|e| !matches!(e.kind, ast::ExprKind::Literal(_) | ast::ExprKind::Default(_)));
+                    let types: Vec<Type> = if self.has_params || calculates { columns.iter().map(|c| table.columns[*c].ty.to_type()).collect::<Result<_, _>>()? } else { vec![] };
                     for (n, row) in rows.iter().enumerate() {
                         // `VALUES ()` is a row of defaults.
                         if row.len() != columns.len() && !(row.is_empty() && i.columns.as_ref().is_none_or(Vec::is_empty)) {
@@ -226,9 +235,10 @@ impl Binder<'_> {
     }
 
     pub fn update(&mut self, u: &ast::Update) -> Bound<Target> {
+        (self.changes, self.keeps_found) = (Some(Privileges::UPDATE), false);
         self.rereads = true;
         if let Some(w) = &u.with {
-            self.common(w)?;
+            self.common(w, None)?;
         }
         let mut set = Vec::with_capacity(u.set.len());
         let (query, tables) = self.target(Privileges::UPDATE, &u.tables, &u.filter, &u.order_by, &u.limit, |b| {
@@ -274,9 +284,11 @@ impl Binder<'_> {
     }
 
     pub fn delete(&mut self, d: &ast::Delete) -> Bound<Target> {
+        // (With tables named before FROM, an order or a limit it is found row by row.)
+        (self.changes, self.keeps_found) = (Some(Privileges::DELETE), d.targets.is_empty() && d.order_by.is_empty() && d.limit.is_none());
         self.rereads = true;
         if let Some(w) = &d.with {
-            self.common(w)?;
+            self.common(w, None)?;
         }
         let (query, tables) = self.target(Privileges::DELETE, &d.from, &d.filter, &d.order_by, &d.limit, |b| {
             let block = b.blocks.last().unwrap();
@@ -335,6 +347,7 @@ impl Binder<'_> {
             }
             if let Some(e) = filter {
                 let e = self.truth(e)?;
+                self.types.constants_hold(&e)?;
                 query::conjuncts(e, &mut f.filter);
             }
             let changed = which(self)?;
@@ -410,6 +423,7 @@ impl Binder<'_> {
             let asked: Vec<usize> = f.conditions().into_iter().chain(by.iter().map(|o| &o.expr)).flat_map(|e| e.slots()).collect();
             f.used.extend(asked);
             self.may_look(&mut f);
+            f.exact = true;
             let planned = planner::join(f);
             if planned.ordered {
                 by.clear();

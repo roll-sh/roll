@@ -139,7 +139,7 @@ async fn one(session: &mut Session, s: &Statement, left: &mut usize) -> mysql_ty
     };
     let (mut rows, warnings, stopped) = (to.rows, to.warnings, to.only_reads);
     if let Err(e) = ran
-        && !(rows.truncated && stopped)
+        && !(rows.truncated && stopped && e.code != 1053)
     {
         return Err(e);
     }

@@ -170,7 +170,7 @@ impl Session {
                 Relation::View(v) => uses = Uses::view(&v.schema, &v.query)?,
                 Relation::Table(t) if write => {
                     for t in &t.triggers {
-                        crate::programs::names_of(&t.compiled()?.steps, &mut uses);
+                        crate::programs::names_of(&self.compiled(t).await?.steps, &mut uses);
                     }
                 }
                 _ => {}
@@ -353,7 +353,7 @@ impl Session {
             // A name that is no stored function's is a built-in one.
             let Some(r) = self.engine.catalog.routine(&f).await? else { continue };
             let mut uses = Uses::of(&r.schema);
-            crate::programs::names_of(&r.compiled()?.steps, &mut uses);
+            crate::programs::names_of(&self.compiled(&*r).await?.steps, &mut uses);
             tables.append(&mut uses.tables);
             for f in uses.functions {
                 if !functions.contains(&f) {

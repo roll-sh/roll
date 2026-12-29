@@ -149,7 +149,19 @@ impl Budget {
                 now = bytes;
                 if let Err(full) = place.grow(hold, now - has, all) {
                     let waited = !place.can_begin_again() && match &self.database {
-                        Some((_, turns)) => turns::until(turns, &self.work.turns, &self.killer, place.patience() / 3, || place.grow(hold, now - has, all).is_ok())?,
+                        Some((statements, turns)) => {
+                            // What is kept for it beside what it has is for others, or two could wait for just that of each other.
+                            place.keeps_no_more();
+                            let (mut waits, mut alone) = (turns.line.middle(), false);
+                            let got = || place.grow(hold, now - has, all).is_ok() || {
+                                alone = !waits.may(place.holds(), now - has, hold, statements.load(Relaxed));
+                                alone
+                            };
+                            let began = Instant::now();
+                            let got = turns::until(turns, &self.work.turns, &self.killer, place.patience_midway(), got);
+                            place.has_waited_midway(began.elapsed());
+                            got? && !alone
+                        }
                         None => false,
                     };
                     if !waited {
@@ -391,6 +403,42 @@ mod tests {
         fn who(&self) -> Who {
             self.1.clone()
         }
+    }
+
+    /// Two of one database, which may have 300 MB: each has 100, 50 more are kept for it, and it asks for 60 at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_who_wait_dont_keep_from_each_other_what_was_kept_for_them() {
+        const MB: usize = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let work = Work::new(WorkOptions::new(dir.path())).unwrap();
+        let room: Arc<dyn Room> = Arc::new(Of(budget::Budget::new(Share { node: 2048 * MB, owner: 512 * MB, database: 300 * MB }), Who::new("a", "a")));
+        let (all, turns) = (All::default(), Arc::new(Turns::default()));
+        let both = [(); 2].map(|()| {
+            let killer = Killer::default();
+            let budget = Budget::with(work.clone(), Some(room.clone()), killer.clone(), Some((all.clone(), turns.clone())));
+            killer.place().begin(false, &all);
+            let mut has = Charge::new(&budget);
+            has.add(100 * MB).unwrap();
+            let mut kept = room.hold();
+            kept.grow(50 * MB).unwrap();
+            killer.place().keep(kept, &all);
+            killer.place().no_way_back();
+            (has, killer)
+        });
+        let began = Instant::now();
+        let both = both.map(|(mut has, killer)| {
+            tokio::spawn(async move {
+                let got = has.add(60 * MB);
+                drop(has);
+                killer.place().over();
+                got
+            })
+        });
+        for one in both {
+            one.await.unwrap().unwrap_or_else(|e| panic!("{} after {:?}", e.message, began.elapsed()));
+        }
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        assert_eq!((all.load(Relaxed), room.hold().of_database().1), (0, 0));
     }
 
     #[test]

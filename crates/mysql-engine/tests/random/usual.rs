@@ -29,7 +29,7 @@ struct Table {
 const TABLES: &[Table] = &[
     Table {
         name: "cust",
-        columns: &[("name", Str, "VARCHAR(30) NOT NULL"), ("city", Str, "VARCHAR(20)"), ("born", Date, "DATE"), ("credit", Dec, "DECIMAL(10,2)"), ("ref", Int, "INT")],
+        columns: &[("name", Str, "VARCHAR(30) NOT NULL"), ("city", Str, "VARCHAR(255)"), ("born", Date, "DATE"), ("credit", Dec, "DECIMAL(10,2)"), ("ref", Int, "INT")],
         keys: &["name", "city, name", "born DESC", "credit", "ref", "city, credit DESC", "ref, id"],
     },
     Table {
@@ -44,7 +44,7 @@ const TABLES: &[Table] = &[
     },
     Table {
         name: "prod",
-        columns: &[("cat_id", Int, "INT"), ("name", Str, "VARCHAR(30)"), ("price", Dec, "DECIMAL(8,2)"), ("since", Date, "DATE")],
+        columns: &[("cat_id", Int, "INT"), ("name", Str, "VARCHAR(191)"), ("price", Dec, "DECIMAL(8,2)"), ("since", Date, "DATE")],
         keys: &["cat_id", "name(3)", "cat_id, price", "price", "since", "cat_id, since DESC"],
     },
     Table { name: "cat", columns: &[("name", Str, "VARCHAR(20) NOT NULL"), ("up", Int, "INT"), ("code", Int, "INT")], keys: &["name", "up", "up, name", "UNIQUE code"] },
@@ -91,7 +91,7 @@ fn value(r: &mut Rng, table: usize, id: usize, column: &str, kind: Kind, rows: &
         (Dec, _) => r.word("0|1|9.99|9.99|10|19.95|100|0.01|-5.50|1234.56"),
         (Str, "city") => r.word("'Rome'|'Oslo'|'oslo'|'Paris'|'Ulm'|''"),
         (Str, "state") => r.word("'new'|'paid'|'sent'|'back'"),
-        (Str, _) => r.word("'Ann'|'Bob'|'bob'|'Cy'|'Dee'|'Ann Lee'|'Zoe'|'a1'|'10'"),
+        (Str, _) => r.word("'Ann'|'Bob'|'bob'|'Cy'|'Jane'|'Ann Lee'|'Zoe'|'a1'|'10'|'E'|'Maria'|'Alexandra'"),
         (Date, _) => r.word("'2024-02-29'|'2023-12-31'|'2024-01-01'|'2024-01-31'|'1999-12-31'|'2024-03-01'"),
         (Time, "paid") => r.word("'2024-02-29 12:00:00.123'|'2024-01-01 00:00:00'|'2024-03-01 08:30:00.5'"),
         (Time, _) => r.word("'2024-02-29 00:00:00'|'2024-02-29 23:59:59'|'2023-12-31 23:59:59'|'2024-01-01 00:00:00'|'2024-01-15 10:20:30'"),
@@ -649,7 +649,7 @@ impl Gen<'_> {
                 let key = self.r.pick(TABLES[table].keys).trim_start_matches("UNIQUE ");
                 let to = match kind {
                     Dec => self.r.word("DECIMAL(9,1)|DECIMAL(14,4)"), // (A sum of DOUBLE depends on the order.)
-                    Str => self.r.word("VARCHAR(40)|TEXT|VARCHAR(40) COLLATE utf8mb4_bin"),
+                    Str => self.r.word("VARCHAR(40)|TEXT|VARCHAR(255)|VARCHAR(40) COLLATE utf8mb4_bin"),
                     _ => self.r.word("DATETIME|DATETIME(1)|DATETIME(6)|DATE"),
                 };
                 match self.r.below(4) {
