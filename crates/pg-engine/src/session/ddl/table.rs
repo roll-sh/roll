@@ -9867,10 +9867,11 @@ impl Ddl<'_, '_> {
                 self.lock_inheritors(t.oid, level)?;
                 if new_index(c) {
                     // (18.6 doesn't ask. Its executor finds an index made meanwhile; here a statement that is writing the
-                    // partition doesn't, and the index had only the rows from before. A check that waits for COMMIT is in nobody's way.)
+                    // partition doesn't, and the index had only the rows from before. Who only reads it, and a check that waits for
+                    // COMMIT, are in nobody's way.)
                     for o in self.cat.inheritors(t.oid).into_iter().skip(1) {
                         if let Some(x) = self.cat.table(o) {
-                            self.ctx.sess.check_not_in_use(o, "ALTER TABLE", &x.name)?;
+                            self.ctx.sess.check_no_use(crate::session::state::Use::goes_on, o, "ALTER TABLE", &x.name)?;
                         }
                     }
                 }
@@ -11197,6 +11198,7 @@ impl Ddl<'_, '_> {
                             continue;
                         };
                         let ix = (*ix).clone();
+                        d.ctx.sess.check_no_use(crate::session::state::Use::has_indexes, t.oid, "REINDEX INDEX", &ix.name)?;
                         let was_valid = ix.valid;
                         // (One the index key format 4 upgrade left on the bpchar keys before is built
                         // on the new ones: it fails as the upgrade's rebuild did while the rows

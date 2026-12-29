@@ -5,6 +5,7 @@ use super::Binder;
 use crate::catalog::acl::{self, ObjKind};
 use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
+use crate::session::state::Use;
 use crate::sql::plan::Plan;
 use crate::txn::locks::{LockMode, WaitPolicy};
 use std::collections::BTreeSet;
@@ -272,10 +273,11 @@ impl Perms {
 }
 
 impl Perms {
-    /// The relations the statement has open while it runs. (What it changes always is, also where its plan has none of it: DDL on
+    /// The relations the statement has open while it runs, and what it does with them. (What it changes always is, also where its plan has none of it: DDL on
     /// that is what leaves wrong rows.)
-    pub fn open(&self) -> impl Iterator<Item = u32> + '_ {
-        self.locks.iter().map(|l| l.0).filter(|o| !self.unread.contains(o))
+    pub fn open(&self) -> impl Iterator<Item = (u32, Use)> + '_ {
+        let does = |m: LockMode| if m >= LockMode::RowExclusive { Use::Writes } else { Use::Reads };
+        self.locks.iter().filter(|l| !self.unread.contains(&l.0)).map(move |l| (l.0, does(l.1)))
     }
 }
 

@@ -6170,6 +6170,8 @@ impl Ddl<'_, '_> {
 
     /// Drop an index and the partitions' indexes attached to it.
     pub(super) fn drop_index_tree(&mut self, ix: &crate::catalog::Index) -> Result<()> {
+        // (Who changes the table has its indexes open.)
+        self.ctx.sess.check_no_use(crate::session::state::Use::has_indexes, ix.table, "DROP INDEX", &ix.name)?;
         let children: Vec<Arc<crate::catalog::Index>> = self
             .cat
             .indexes
