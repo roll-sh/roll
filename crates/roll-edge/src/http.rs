@@ -96,7 +96,8 @@ pub fn close_with_answer(drain: &Drain, resp: &mut Response<Body>) {
 /// second as before, and closing under them failed some. What the listener took is served: a
 /// connection with no request in flight is closed only after a few seconds ([`crate::drain`]), as
 /// its request may be on the way. Requests in flight (a clone, a forwarded push) aren't cut by the
-/// edge: they finish, or end with the process, and their connection closes behind them.
+/// edge: they finish, as the stop waits for them ([`crate::drain::Asked`]), and their connection
+/// closes behind them.
 pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, cfg: Arc<HttpsConfig>, routes: Arc<dyn Routes>, drain: Drain) -> std::io::Result<()> {
     let opts = cfg.listen;
     let pick = {
@@ -121,15 +122,11 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, cfg: Arc<Https
             let svc = hyper::service::service_fn(move |req| {
                 let (cfg, routes, accepted, stopping, held) = (cfg.clone(), routes.clone(), accepted.clone(), stopping.clone(), request.upgrade());
                 async move {
+                    let asked = stopping.asked().request(req.method());
                     let mut resp = handle(req, &accepted, &cfg, routes.as_ref()).await;
                     close_with_answer(&stopping, &mut resp);
-                    // `map_err` for what its closure owns: it goes with the body.
-                    Ok::<_, Infallible>(resp.map(|body| {
-                        Body::new(body.map_err(move |e| {
-                            let _held = &held;
-                            e
-                        }))
-                    }))
+                    let asked = stopping.asked().answer(asked, resp.status(), resp.headers());
+                    Ok::<_, Infallible>(until_sent(resp, (held, asked)))
                 }
             });
             // An answer under way may have begun without `Connection: close` (an event stream's):
@@ -167,6 +164,17 @@ pub async fn serve(listener: TcpListener, tls: Arc<ServerConfig>, cfg: Arc<Https
         }
     })
     .await
+}
+
+/// `resp`, holding `held` until its last byte.
+pub fn until_sent<T: Send + 'static>(resp: Response<Body>, held: T) -> Response<Body> {
+    // `map_err` for what its closure owns: it goes with the body.
+    resp.map(|body| {
+        Body::new(body.map_err(move |e| {
+            let _held = &held;
+            e
+        }))
+    })
 }
 
 /// Close `io`'s socket, and wait for the client to close it too ([`GOODBYE`] at most). Letting go

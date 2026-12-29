@@ -6,7 +6,7 @@ use crate::model::*;
 use crate::{Caller, Code, Error, Result, cs_id, hash_token, names, new_id, new_token, webhooks};
 use base64::Engine;
 use bytes::Bytes;
-use code_store::{ChangesetId, Conflict, Edit, LandError, Landed, Mode, NewChangeset, RepoPath, Signature};
+use code_store::{Asker, ChangesetId, Conflict, Edit, LandError, Landed, Mode, NewChangeset, RepoPath, Signature};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -823,6 +823,11 @@ impl Code {
 
     /// Land `cs` on `ref_name` (a branch; default: the repo's default branch).
     pub async fn land(&self, r: &RepoRow, ref_name: Option<&str>, cs: ChangesetId, change: Option<&str>) -> Result<LandOutcome> {
+        self.land_for(r, ref_name, cs, change, Asker::Other).await
+    }
+
+    /// [`land`](Self::land) for a known asker: a push that is sent again is answered with what the first one got.
+    pub async fn land_for(&self, r: &RepoRow, ref_name: Option<&str>, cs: ChangesetId, change: Option<&str>, asker: Asker) -> Result<LandOutcome> {
         let branch = match ref_name.map(str::trim).filter(|s| !s.is_empty()) {
             Some(b) => names::branch(b).map_err(Error::Invalid)?,
             None => r.default_branch.clone(),
@@ -830,7 +835,7 @@ impl Code {
         if let Some(c) = change {
             self.landing_changes.put((r.id.clone(), cs), c.to_string());
         }
-        match self.store.land(&r.id, &branch, cs).await {
+        match self.store.land_for(&r.id, &branch, cs, asker).await {
             Ok(l) => {
                 // The landing is durable: an error here would tell the caller it didn't happen
                 // (git shows "remote rejected", and the retry conflicts with what just landed).
@@ -1610,8 +1615,9 @@ impl Code {
 
     pub(crate) fn mark_landed(&self, c: &Change, l: &Landed, by: Option<&str>) -> Result<()> {
         // Already on the branch (pushed there, or with a stack): nothing was added onto anything,
-        // and a revert undoes its own head over its base.
-        self.mark_landed_as(c, &cs_id(&l.changeset), if l.already { None } else { l.previous.as_ref() }, by)
+        // and a revert undoes its own head over its base. What landed before as a rebased copy did, onto what was there then.
+        let onto = l.previous.as_ref().filter(|_| !l.already || l.changeset != l.source);
+        self.mark_landed_as(c, &cs_id(&l.changeset), onto, by)
     }
 
     /// The change landed as changeset `landed_as`, onto `onto` (the branch's head before it, when

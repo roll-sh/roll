@@ -252,6 +252,39 @@ fn schema_migrations_and_columns() {
     }
 }
 
+/// A schema that is there already is found, not made: that waits for nobody who writes. What's missing in it is made.
+#[test]
+fn a_schema_that_is_there_waits_for_no_writer() {
+    let Some(url) = pg_url() else { return };
+    let schema = format!("t_there_{}", std::process::id());
+    let connect = || Db::connect(&url, &schema, Default::default()).unwrap();
+    let (db, beside) = (connect(), connect());
+    db.ensure_schema(SCHEMA).unwrap();
+    let ms = std::time::Duration::from_millis;
+    std::thread::scope(|s| {
+        let (began, writes) = std::sync::mpsc::channel();
+        s.spawn(move || {
+            beside
+                .write(|c| {
+                    c.execute("INSERT INTO kv (k, v) VALUES ('open', 1)", ())?;
+                    let _ = began.send(());
+                    std::thread::sleep(ms(3000));
+                    Ok::<_, Error>(())
+                })
+                .unwrap()
+        });
+        writes.recv().unwrap();
+        let at = std::time::Instant::now();
+        db.ensure_schema(SCHEMA).unwrap();
+        db.ensure_schema(&format!("{SCHEMA} CREATE TABLE IF NOT EXISTS more (id INTEGER PRIMARY KEY); CREATE INDEX IF NOT EXISTS log_what ON log (what);")).unwrap();
+        assert!(at.elapsed() < ms(2000), "waited {:?} for a write", at.elapsed());
+    });
+    db.execute("INSERT INTO more (id) VALUES (1)", ()).unwrap();
+    let made: i64 = db.query_row("SELECT COUNT(*) FROM pg_indexes WHERE schemaname = ? AND indexname = 'log_what'", [schema.as_str()], |r| r.get(0)).unwrap();
+    assert_eq!(made, 1);
+    db.write(|c| c.execute_batch(&format!("DROP SCHEMA {schema} CASCADE"))).unwrap();
+}
+
 /// The API is synchronous but works from inside async tasks of either runtime flavour.
 #[test]
 fn works_from_async_tasks() {
