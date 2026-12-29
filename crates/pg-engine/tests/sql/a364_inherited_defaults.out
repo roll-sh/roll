@@ -154,3 +154,33 @@ NOTICE 00000: table "k7" does not exist, skipping
 > DROP SEQUENCE dq
 -- DROP SEQUENCE
 
+> CREATE TABLE np (a int CONSTRAINT n NOT NULL, b int)
+-- CREATE TABLE
+
+> CREATE TABLE nq (b int CONSTRAINT n NOT NULL) INHERITS (np)
+NOTICE 00000: moving and merging column "b" with inherited definition
+DETAIL: User-specified column moved to the position of the inherited column.
+-- CREATE TABLE
+
+> CREATE TABLE nr (CONSTRAINT n CHECK (b > 0)) INHERITS (np)
+-- CREATE TABLE
+
+> CREATE TABLE ns (b int CONSTRAINT n UNIQUE) INHERITS (np)
+NOTICE 00000: moving and merging column "b" with inherited definition
+DETAIL: User-specified column moved to the position of the inherited column.
+ERROR 42710: constraint "n" for relation "ns" already exists
+
+> SELECT conrelid::regclass, conname, conislocal, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid::regclass::text IN ('nq', 'nr') ORDER BY 1::text, 2
+conrelid:regclass | conname:name | conislocal:bool | pg_get_constraintdef:text
+nq | n | t | NOT NULL b
+nr | n | t | CHECK ((b > 0))
+nq | nq_a_not_null | f | NOT NULL a
+nr | nr_a_not_null | f | NOT NULL a
+-- SELECT 4
+
+> DROP TABLE np CASCADE
+NOTICE 00000: drop cascades to 2 other objects
+DETAIL: drop cascades to table nq
+DETAIL: drop cascades to table nr
+-- DROP TABLE
+
