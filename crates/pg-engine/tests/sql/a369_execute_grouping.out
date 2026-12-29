@@ -255,6 +255,57 @@ CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
 > reset role
 -- RESET
 
+> create extension cube schema a369g_s
+-- CREATE EXTENSION
+
+> create table cu (c cube, d cube, e citext)
+-- CREATE TABLE
+
+> insert into cu select cube(x % 3), cube(x % 4), 'n' || x % 2 from generate_series(1, 12) x
+-- INSERT 0 12
+
+> analyze cu
+-- ANALYZE
+
+> grant select on cu to public
+-- GRANT
+
+> revoke execute on function cube_eq(cube, cube) from public
+-- REVOKE
+
+> set role a369g_u
+-- SET
+
+> select c from cu intersect select d from cu order by 1
+c:user
+(0)
+(1)
+(2)
+-- SELECT 3
+
+> select c from cu except all select d from cu order by 1
+c:user
+(0)
+(1)
+(2)
+-- SELECT 3
+
+> select c, e from cu intersect select d, e from cu order by 1, 2
+c:user | e:user
+(0) | n0
+(1) | n1
+(2) | n0
+-- SELECT 3
+
+> select c from cu union select d from cu order by 1
+ERROR 42501: permission denied for function cube_eq
+
+> select distinct c from cu order by 1
+ERROR 42501: permission denied for function cube_eq
+
+> reset role
+-- RESET
+
 > grant execute on function citext_eq(citext, citext) to a369g_u
 -- GRANT
 

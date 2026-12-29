@@ -8,7 +8,7 @@
 use crate::catalog::Catalog;
 use crate::sql::expr::{DomainCoerce, Expr, SubqueryKind};
 use crate::sql::nodeexprs::{Held, each_expr};
-use crate::sql::plan::{MergeCmd, Plan, RlsCheck, TableRules};
+use crate::sql::plan::{MergeCmd, Plan, RlsCheck, SetOpKind, TableRules};
 use crate::types::DataType;
 use std::collections::HashSet;
 
@@ -28,6 +28,16 @@ struct Reached<'a> {
     grouping: Vec<u32>,
     /// The WITH queries read so far.
     read: HashSet<usize>,
+}
+
+/// The types of the columns of what a set operation reads.
+fn types(p: &Plan) -> Vec<DataType> {
+    match p {
+        Plan::SetOp { left, .. } | Plan::Recursive { base: left, .. } => types(left),
+        Plan::Append { inputs, .. } => inputs.iter().flat_map(|p| types(p)).collect(),
+        Plan::With { body: input, .. } | Plan::Window { input, .. } => types(input),
+        p => crate::sql::paths::analyzejoins::col_types(p),
+    }
 }
 
 impl Reached<'_> {
@@ -90,6 +100,10 @@ impl Reached<'_> {
                 Plan::Project { exprs, .. } => exprs.iter().for_each(|e| self.key(e)),
                 input => self.columns(input),
             },
+            // (With a column that can't be hashed an INTERSECT or EXCEPT is sorted, and compares by the class's own function: nobody's
+            // right is asked. Whether another one is hashed is a question of cost, which isn't in the plan: it is asked for.)
+            Plan::SetOp { kind: SetOpKind::Intersect | SetOpKind::Except, left, .. }
+                if types(left).iter().any(|t| *t != DataType::Unknown && !self.cat.type_hashable(t)) => {}
             Plan::SetOp { left, right, .. } => [left, right].iter().for_each(|p| self.columns(p)),
             Plan::Recursive { base, all: false, .. } => self.columns(base),
             Plan::Window { calls, .. } => calls.iter().flat_map(|c| c.key_exprs()).for_each(|e| self.key(e)),
@@ -105,12 +119,7 @@ impl Reached<'_> {
     }
 
     fn columns(&mut self, p: &Plan) {
-        match p {
-            Plan::SetOp { left, .. } | Plan::Recursive { base: left, .. } => self.columns(left),
-            Plan::Append { inputs, .. } => inputs.iter().for_each(|p| self.columns(p)),
-            Plan::With { body: input, .. } | Plan::Window { input, .. } => self.columns(input),
-            p => crate::sql::paths::analyzejoins::col_types(p).iter().for_each(|t| self.equality(t)),
-        }
+        types(p).iter().for_each(|t| self.equality(t));
     }
 
     fn equality(&mut self, ty: &DataType) {

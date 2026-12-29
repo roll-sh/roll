@@ -50728,7 +50728,9 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
   index 80.41 / 82.71, a domain whose check calls one 69.61 / 71.69. `Catalog::may_execute` answers from the function's own grants where it can; the role's memberships are the dear part.
 - A node that groups rows (Agg, DISTINCT, a set operation but UNION ALL, a recursive UNION, a window's keys, Memoize) asks for the `=` of its keys' type when that is
   an extension's or a user's (`Catalog::grouping_function`), found on the finished plan by the same walk (`Reached::groups`): it is never run, so nothing else would ask. An
-  aggregate's own DISTINCT and ORDER BY don't ask, nor what an EXISTS drops, as in 18.6. Stricter: a plain EXPLAIN of a hashed one asks too. Golden `a369_execute_grouping`.
+  aggregate's own DISTINCT and ORDER BY don't ask, nor what an EXISTS drops, as in 18.6. An INTERSECT or EXCEPT with
+  a column that can't be hashed (cube, seg) is sorted and doesn't ask. Stricter: one that can be asks also where 18.6 sorts it by cost, and a plain EXPLAIN of a hashed one asks
+  too. Golden `a369_execute_grouping`.
 - information_schema's views the engine generates itself (tables, columns, table_constraints, key_column_usage, constraint_column_usage, check_constraints,
   and what reads them) end in the conditions of PostgreSQL's definitions (`Catalog::sees`): a new one of these has to ask it too. `system::row_count` counts
   what a superuser sees. (`a369_information_schema_rows`; a view's column shows its domain.) A foreign table that isn't `updatable` takes no changes
