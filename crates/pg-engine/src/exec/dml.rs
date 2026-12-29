@@ -1247,6 +1247,24 @@ pub(crate) fn breaks_check(t: &Arc<Table>, d: &crate::catalog::Def, ctx: &ExecCt
     Ok(false)
 }
 
+/// Whether a stored value of domain `d` breaks its CHECK `check`: `breaks_check`, as the domain's owner.
+pub(crate) fn breaks_domain_check(d: &crate::catalog::Domain, check: &crate::catalog::Def, ctx: &ExecCtx) -> Result<bool> {
+    let columns = ctx.catalog().columns_of_domain(d)?;
+    let check = crate::sql::binder::Binder::new(ctx, Vec::new()).bind_def_at(crate::sql::binder::place::Place::Domain(&d.base, d.over()), check)?;
+    for (t, i) in columns.iter().filter(|(t, _)| t.foreign.is_none()) {
+        let start = index_prefix(t.oid, 0);
+        let rows = ctx.txn.borrow().scan(&start, &prefix_end(&start));
+        for r in rows {
+            ctx.check()?;
+            let row = decode_table_row(t, &r?.1)?;
+            if crate::sql::expr::eval(&check, std::slice::from_ref(&row[*i]), ctx)? == Value::Bool(false) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether none of `tables` has a row, as far as can be told: not of a foreign one.
 pub(crate) fn hold_no_row<'t>(mut tables: impl Iterator<Item = &'t Arc<Table>>, ctx: &ExecCtx) -> Result<bool> {
     let any = |t: &Arc<Table>| -> Result<bool> {

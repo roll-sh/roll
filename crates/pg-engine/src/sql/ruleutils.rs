@@ -2282,7 +2282,28 @@ fn stand_in(ctx: &ExecCtx, place: Place, d: &crate::catalog::Def, why: &str) -> 
     {
         return format!("false {}", remark(&format!("{why}. It was: {}", d.sql)));
     }
+    // (In the middle of CREATE TABLE: the table would be missing after a restore, with its rows.)
+    match place {
+        Place::Default(ty, _) => return fails_when_used(ctx, ty, &d.sql, why, None),
+        Place::Generated(t, ty, name) | Place::Virtual(t, ty, name, _) if t.columns.iter().any(|c| c.name == *name && !c.dropped && c.virtual_gen) => {
+            if let Some(c) = t.columns.iter().find(|c| !c.dropped && c.generated.is_none()) {
+                return fails_when_used(ctx, ty, &d.sql, why, Some(&c.name));
+            }
+        }
+        _ => {}
+    }
     failing(&d.sql, why)
+}
+
+/// An expression of type `ty` that every server takes, and that fails where its value is asked for, with why it does: no text of
+/// this kind is a boolean. (`over`: a column it is made to depend on. A generated column's is planned as its table is made, and
+/// over constants alone it would fail there.)
+fn fails_when_used(ctx: &ExecCtx, ty: &DataType, text: &str, why: &str, over: Option<&str>) -> String {
+    let mut said = quoted(&format!("{why}. It was: {text}"));
+    if let Some(c) = over {
+        said = format!("({said} || CASE WHEN {} IS NULL THEN ''::text ELSE ''::text END)", crate::catalog::quote_ident(c));
+    }
+    format!("CASE WHEN ({said}::text)::boolean THEN NULL::{} END", ctx.catalog().format_type(ty, None, &ctx.search_path))
 }
 
 /// Says that `what` can't be printed, in a warning; and why a text stands there instead.
@@ -2483,8 +2504,12 @@ pub fn column_names(t: &crate::catalog::Table) -> Vec<String> {
 /// before a `;`, a function's body ends for it where it has counted as many `end`s as `begin`s and `case`s, names or not, and
 /// `:name` is a variable of its own. In a string it finds nothing.
 fn failing(text: &str, why: &str) -> String {
+    format!("{} {} <>", quoted(text), remark(why))
+}
+
+fn quoted(text: &str) -> String {
     let quoted = text.replace('\\', "\\\\").replace('\'', "\'\'");
-    format!("{}'{quoted}' {} <>", if quoted.contains('\\') { "E" } else { "" }, remark(why))
+    format!("{}'{quoted}'", if quoted.contains('\\') { "E" } else { "" })
 }
 
 /// A comment that ends where it ends.

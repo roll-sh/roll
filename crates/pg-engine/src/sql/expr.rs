@@ -2566,12 +2566,21 @@ pub fn raising_shown(err: Error, ty: DataType, shown: Option<String>) -> Expr {
 /// An expression of type `ty` failing with `err` when it is evaluated (an error Postgres
 /// raises when it initializes or runs the expression, not when it plans it).
 pub fn raising(err: Error, ty: DataType) -> Expr {
+    let code = match err.code {
+        c @ (code::UNDEFINED_COLUMN | code::STATEMENT_TOO_COMPLEX) => c,
+        _ => code::DATATYPE_MISMATCH,
+    };
+    raising_as(err, code, ty)
+}
+
+/// `raising`, with SQLSTATE `code`.
+pub fn raising_as(err: Error, code: &'static str, ty: DataType) -> Expr {
     fn raise(args: &[Value], _: &FnCtx) -> Result<Value> {
         let text = |i: usize| args.get(i).and_then(Value::as_str).map(str::to_string);
         let code = match text(0).as_deref() {
-            Some(code::UNDEFINED_COLUMN) => code::UNDEFINED_COLUMN,
             Some(code::STATEMENT_TOO_COMPLEX) => return Err(crate::stack::depth_error()),
-            _ => code::DATATYPE_MISMATCH,
+            Some(c) => crate::plpgsql::intern_sqlstate(c),
+            None => code::DATATYPE_MISMATCH,
         };
         let mut e = Error::new(code, text(1).unwrap_or_default());
         if let Some(d) = text(2) {
@@ -2603,7 +2612,7 @@ pub fn raising(err: Error, ty: DataType) -> Expr {
     };
     let err = err.into_data();
     let args = vec![
-        text(Some(err.code.to_string())),
+        text(Some(code.to_string())),
         text(Some(err.message)),
         text(err.detail),
     ];

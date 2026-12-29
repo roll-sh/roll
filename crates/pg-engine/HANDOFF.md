@@ -51191,3 +51191,12 @@ for the catalog's version once it has the locks, and binds again.) `kept plan of
 
 An INTERSECT or EXCEPT over a join of DISTINCTs under a collation that isn't deterministic lost a row where nested loops, hash joins, sorts and hashed grouping were all disabled (rv-a371-5's nest79.py; before a371-40 too): the plan has the DISTINCT
 sorted, at run time it is judged alone and hashed, and the set operation read its rows as sorted. `same_orders` asks what the DISTINCT really does (`runs_sorted`, `pghash::distinct_order`, which the node itself goes by). Test locale a371_distinct_not_sorted.
+
+### One report of an upgrade (agent 367, cand/a367-78, 2026-12-29)
+
+What an upgrade has to tell goes through `Catalog::tell` (catalog/report.rs: class, object, what is wrong, what happens until it is mended, the statement that mends it) and is kept with the catalog, in the commit that does what is told. `Engine::tell_upgrade` writes all of it to the server's log when the upgrade has ended, the serious first, and empties the list after that: twice at worst, never not at all. Nothing goes to the client, for the first login may be anybody's, and no row's value into the log (`Engine::without_values`).
+A policy with a date of two meanings is told with both and an ALTER POLICY for each. A CHECK that can't be told what it means is NOT VALID, so is a domain's that a stored value breaks (it was checked by another function or collation, or under other dates; `Engine::validate_again` looks, as at a table's): pg_dump writes it after the data, by itself. Without that a restore loses those tables' rows. VALUE of a domain over a domain was of the base type before: it is told where the CHECK calls another overload now.
+The upgrade runs once in a database: this has to be in the first build that upgrades a real one.
+A column whose own collation was renamed has the default one since: the CHECKs that read it are looked at again, its stored generated columns and policies are told (`old_collations::compared_otherwise`).
+A DEFAULT or a virtual column of that kind restores, and fails who uses it. A STORED generated column and a partition key can't be saved by any text: `COPY table TO`, which pg_dump asks for, refuses the table and its partitions (`old_defs::not_restored`), for pg_dump shows no warnings and would end well.
+For the release note: after the upgrade of a database with such a column or key pg_dump stops with "a restored dump would have none of its rows", and its hint says how to mend it; `--exclude-table-data` leaves the rows out.

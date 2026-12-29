@@ -69,10 +69,10 @@ fn an_older_database_names_its_objects_with_their_schemas() {
         let args = "select string_agg(proname || '(' || pg_get_function_arguments(oid) || ')', ' ' order by proname) from pg_proc where proname in ('f1', 'f2', 'f3', 'f4', 'f5', 'f6')";
         assert_eq!(
             ask(&mut s, args),
-            "f1(x integer DEFAULT app.one(1), m app.mood DEFAULT 'ok'::app.mood) f2(x integer DEFAULT 'two(1)' \
-             /* can't be told what it means: function app.f2: \"two\" is stored without its schema, and more than one object has the name (schemas app, oth) */ <>) f3(x integer DEFAULT abs(1)) \
-             f4(x integer DEFAULT (abs('-4'::integer) + length('ab'::text))) f5(x integer DEFAULT 'three(1)' \
-             /* can't be told what it means: function app.f5: \"three\" is stored without its schema, and only another role's object has the name */ <>) f6(x integer DEFAULT four(1))"
+            "f1(x integer DEFAULT app.one(1), m app.mood DEFAULT 'ok'::app.mood) f2(x integer DEFAULT CASE WHEN ('can''t be told what it means: \
+             function app.f2: \"two\" is stored without its schema, and more than one object has the name (schemas app, oth). It was: two(1)'::text)::boolean THEN NULL::integer END) f3(x integer DEFAULT abs(1)) \
+             f4(x integer DEFAULT (abs('-4'::integer) + length('ab'::text))) f5(x integer DEFAULT CASE WHEN ('can''t be told what it means: \
+             function app.f5: \"three\" is stored without its schema, and only another role''s object has the name. It was: three(1)'::text)::boolean THEN NULL::integer END) f6(x integer DEFAULT four(1))"
         );
         assert_eq!(
             ask(&mut s, "select pg_get_ruledef(oid) from pg_rewrite where rulename = 'r'"),
@@ -279,6 +279,98 @@ fn definitions_over_tables_that_lost_a_column() {
     let wrong = differing(&mut s, "old_dropped_use.out");
     assert!(wrong.is_empty(), "{wrong}");
 }
+
+/// The warnings an upgrade logs (`tracing`), for the tests that look for one: a subscriber for
+/// the test binary writing into a buffer.
+fn logged() -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+    static LOG: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        struct W(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for W {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let w = buf.clone();
+        let _ = tracing_subscriber::fmt().with_ansi(false).with_writer(move || W(w.clone())).try_init();
+        buf
+    })
+    .clone()
+}
+
+/// All an upgrade has to tell is one report at its end, in the log, the serious first; and what older builds computed under the
+/// first collation of a name, where the definition names another: a CHECK a row breaks is NOT VALID (the planner trusts a valid
+/// one), one the rows agree with stays valid, a stored column is told of. No row's value is in it.
+#[test]
+fn an_upgrade_reports_what_it_left() {
+    let log = logged();
+    let dir = unpack("old_report");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let valid = ask(&mut s, "SELECT string_agg(conname || ' ' || convalidated, ', ' ORDER BY conname) FROM pg_constraint WHERE contype = 'c' AND conrelid <> 0");
+    assert_eq!(valid, "breaks false, holds true, told false");
+    // (A value that is stored may break one: NOT VALID, it stands behind the data in a dump, which is restored then.)
+    let domains = ask(&mut s, "SELECT string_agg(conname || ' ' || convalidated, ', ' ORDER BY conname) FROM pg_constraint WHERE contypid IN ('dzz'::regtype, 'dzy'::regtype)");
+    assert_eq!(domains, "other false, same true");
+    // (A default stands in CREATE TABLE: every server takes this one, and it fails when it is used.)
+    let default = ask(&mut s, "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'dfl'::regclass");
+    assert_eq!(ask(&mut s, &format!("CREATE TABLE dfl2 (v int, d bool DEFAULT {default}); INSERT INTO dfl2 VALUES (1, true) RETURNING d")), "true", "{default}");
+    let used = ask(&mut s, "INSERT INTO dfl2(v) VALUES (2)");
+    assert!(used.contains("column d of table public.dfl") && used.contains("a.gone"), "{used}");
+    // Rows that no dump would bring back aren't copied for one: pg_dump stops there and says why, instead of ending well.
+    let refused = s.query("COPY gen (v) TO STDOUT").unwrap_err();
+    assert_eq!(refused.message, "cannot copy table \"gen\": a restored dump would have none of its rows");
+    assert!(refused.detail.as_ref().is_some_and(|d| d.contains("column g of table public.gen")), "{refused:?}");
+    assert!(refused.hint.as_ref().is_some_and(|h| h.contains("ALTER TABLE public.gen ALTER COLUMN g DROP EXPRESSION")), "{refused:?}");
+    assert_eq!(ask(&mut s, "SELECT v FROM gen"), "A");
+    s.query("COPY (SELECT v FROM gen) TO STDOUT").unwrap();
+    s.query("ALTER TABLE gen ALTER COLUMN g SET EXPRESSION AS (v = 'a')").unwrap();
+    s.query("COPY gen (v) TO STDOUT").unwrap();
+    // A virtual column fails who reads it, not all who read the table: pg_dump copies the others.
+    assert_eq!(ask(&mut s, "SELECT v FROM vir"), "A");
+    assert_eq!(ask(&mut s, "SELECT count(*) FROM vir"), "1");
+    assert!(ask(&mut s, "SELECT g FROM vir").contains("can't be told"));
+    assert!(ask(&mut s, "SELECT * FROM vir WHERE g").contains("can't be told"));
+    let virt = ask(&mut s, "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'vir'::regclass");
+    assert_eq!(ask(&mut s, &format!("CREATE TABLE vir2 (v text, g bool GENERATED ALWAYS AS ({virt}) VIRTUAL); INSERT INTO vir2 VALUES ('A') RETURNING v")), "A", "{virt}");
+    assert!(ask(&mut s, "SELECT g FROM vir2").contains("a.gone"));
+    // (An argument's too.)
+    assert_eq!(ask(&mut s, &format!("CREATE FUNCTION argd(a int, b bool DEFAULT {default}) RETURNS int LANGUAGE sql AS 'SELECT CASE WHEN b THEN a END'; SELECT argd(1, true)")), "1");
+    assert!(ask(&mut s, "SELECT argd(1)").contains("a.gone"));
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    // (Other tests of this binary upgrade beside it, into the same log: only this directory has these.)
+    let own = ["policy q on table public.da", "public.ren", "policy z on table public.tz", "policy p on table public.po", "public.ck", "public.st", "domain public.dz", "public.dfl", "public.gen"];
+    let report: Vec<&str> = text.lines().filter(|l| l.contains("WARN") && l.contains("upgrade report ") && own.iter().any(|o| l.contains(o))).collect();
+    let at = |parts: &[&str]| report.iter().position(|l| parts.iter().all(|p| l.contains(p))).unwrap_or_else(|| panic!("{parts:?}: {text}"));
+    let told = [
+        at(&["refused until mended", "policy q on table public.da", "'03/04/2026' is 2026-03-04 or 2026-04-03", "ALTER POLICY q ON public.da USING", "'2026-03-04'", "'2026-04-03'"]),
+        at(&["refused until mended", "table public.ren", "a.gone"]),
+        at(&["access depends on it", "policy z on table public.tz", "TimeZone"]),
+        at(&["access depends on it", "policy p on table public.po", "b.two was a.two"]),
+        at(&["not enforced", "constraint breaks of table public.ck", "a row breaks it"]),
+        at(&["to know", "column no of table public.st", "UPDATE public.st SET v = v"]),
+    ];
+    // (VALUE of a domain over a domain: what is made for that domain is called, no longer what is made for its base type.)
+    at(&["refused until mended", "column g of table public.gen", "none of the table's rows", "SET EXPRESSION"]);
+    at(&["not enforced", "constraint other of domain public.dzz", "ALTER DOMAIN public.dzz VALIDATE CONSTRAINT other"]);
+    at(&["to know", "domain public.dzz", "called public.pz(integer) for VALUE", "calls public.pz(public.dz) now"]);
+    assert!(told[1].max(told[0]) < told[2].min(told[3]) && told[3].max(told[2]) < told[4] && told[4] < told[5], "{report:#?}");
+    assert!(!report.iter().any(|l| l.contains("column ok of") || l.contains("constraint holds") || l.contains("domain public.dzy")), "{report:#?}");
+    // It is told once.
+    drop(s);
+    engine.shutdown();
+    drop(engine);
+    log.lock().unwrap().clear();
+    let engine = open(dir.path());
+    let _again = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    assert!(!String::from_utf8_lossy(&log.lock().unwrap()).contains("policy q on table public.da"));
+}
+
 
 /// Older builds called what fits best at each use, also what was made after the definition. Each means what it was made with
 /// again, and what the other computed is not taken for its: indexes and partitions find the rows, a unique index refuses a

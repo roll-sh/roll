@@ -3762,7 +3762,9 @@ impl Ddl<'_, '_> {
                     }
                     match fp.defexpr.as_deref() {
                         Some(d) => {
+                            // (A default isn't simplified until a call uses it.)
                             let mut b = self.binder();
+                            b.unplanned = true;
                             let e = b.bind_scalar(d, Clause::Default)?;
                             b.coerce_assign(e, &ty, &fp.name)?;
                             // Kept as Postgres prints the stored expression (coerced to the

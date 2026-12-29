@@ -19,8 +19,9 @@
 //! under its owner's (ALTER ROLE's, ALTER DATABASE's or the server's), and reported when another setting
 //! gives it another value.
 
+use super::report::Class;
 use super::{Catalog, ConstraintKind, Def, Doubt, Function, IndexKey, Table, ViewDef};
-use crate::error::Result;
+use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
 use crate::sql::binder::decisions::{Ask, Decisions, Mode};
 use crate::sql::binder::place::{Place, exclusion_text};
@@ -204,13 +205,33 @@ struct Upgrade<'c, 'a> {
     doubted: bool,
     /// Tables with one in a virtual generated column: so are their CHECKs.
     virtually: HashSet<u32>,
-    said: Vec<(String, String)>,
+    /// What the literals that `of_two_meanings` refused a policy for can be, for its report: the literal, its values.
+    two: Vec<(String, Vec<String>)>,
+    /// `old_collations::compared_otherwise`.
+    otherwise: (HashMap<u32, Vec<(String, bool)>>, HashSet<u32>),
 }
 
 /// Whether `sql` has a NATURAL JOIN.
 fn has_natural(shape: Shape, sql: &str) -> bool {
     let natural = |n: &Node| crate::sql::nodewalk::any(n, &mut |n| matches!(&n.node, Some(NodeEnum::JoinExpr(j)) if j.is_natural));
     sql.to_ascii_lowercase().contains("natural") && shape.trees(sql).is_some_and(|t| t.iter().any(natural))
+}
+
+/// What is to be done about a definition that was taken for one of the things it can mean.
+const MAKE_AGAIN: &str = "make it again if that isn't meant";
+
+/// The statements that make a policy's condition `sql` again with each literal of `two` written as what it can be: one for each
+/// value of a single literal, one to fill in for several. None: they aren't in it as such.
+fn written_out(alter: &str, sql: &str, two: &[(String, Vec<String>)]) -> Option<String> {
+    let quoted = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    if two.is_empty() || two.iter().any(|(text, _)| !sql.contains(&quoted(text))) {
+        return None;
+    }
+    if let [(text, values)] = two {
+        let one = |v: &String| format!("{alter} ({})", sql.replace(&quoted(text), &quoted(v)));
+        return Some(format!("whichever is meant of: {}", values.iter().map(one).collect::<Vec<_>>().join("; ")));
+    }
+    Some(format!("{alter} ({sql}), with each of these literals written as the value that is meant"))
 }
 
 /// Why a policy whose `dates` are others under other settings is refused.
@@ -261,6 +282,32 @@ pub fn keys_partitions_lack(cat: &Catalog) -> Vec<(String, String, String)> {
     out
 }
 
+/// Why a dump of table `t` would be restored without its rows, whatever stands in it: a stored generated column of its, or the
+/// partition key it is under, is a definition that nobody can tell the meaning of. The first is computed again for each row, and
+/// without the second there is no table to put them in.
+pub fn not_restored(cat: &Catalog, t: &Table) -> Option<Error> {
+    let name = |t: &Table| format!("{}.{}", super::quote_ident(cat.schema_name(t.schema)), super::quote_ident(&t.name));
+    let err = |what: String, why: Error, mend: String| {
+        Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("cannot copy table \"{}\": a restored dump would have none of its rows", t.name))
+            .detail(format!("What {what} means can't be told: {}", why.detail.as_deref().unwrap_or_default()))
+            .hint(format!("{mend} pg_dump --exclude-table-data='{}' leaves its rows out, COPY (SELECT ...) TO writes them.", name(t)))
+    };
+    for c in t.columns.iter().filter(|c| !c.dropped && !c.virtual_gen) {
+        if let Some(why) = c.generated.as_ref().and_then(|d| d.uses.trouble()) {
+            let alter = format!("ALTER TABLE {} ALTER COLUMN {}", name(t), super::quote_ident(&c.name));
+            return Some(err(format!("its generated column \"{}\"", c.name), why, format!("{alter} SET EXPRESSION AS (...) says it anew, {alter} DROP EXPRESSION keeps the values.")));
+        }
+    }
+    let mut at = Some(t);
+    while let Some(x) = at {
+        if let Some(why) = x.partkey.iter().flat_map(|k| &k.cols).filter_map(|k| k.expr.as_ref()).find_map(|d| d.uses.trouble()) {
+            return Some(err(format!("the partition key of table \"{}\"", x.name), why, format!("Make table {} again and move the rows there.", name(x))));
+        }
+        at = x.partbound.as_ref().and_then(|_| x.inherits.first()).and_then(|p| cat.tables.get(p)).map(|p| &**p);
+    }
+    None
+}
+
 /// Whether `cat` has an index or a partition key that is computed: a rebuild may follow (`Upgrade::doubted`).
 pub fn computes(cat: &Catalog) -> bool {
     let index = |ix: &Arc<super::Index>| ix.predicate.is_some() || ix.columns.iter().any(|c| matches!(c.key, IndexKey::Expr(_)));
@@ -291,17 +338,17 @@ fn settled(cat: &Catalog) -> HashSet<u32> {
     }
 }
 
-/// The definitions of `cat` with what they mean, and what to tell about some: the object, and what.
-pub fn upgrade(ctx: &ExecCtx, cat: &Catalog) -> Result<(Catalog, Vec<(String, String)>)> {
+/// The definitions of `cat` with what they mean. What is to be told about some is in its `upgrade_report`.
+pub fn upgrade(ctx: &ExecCtx, cat: &Catalog) -> Result<Catalog> {
     READING.set(true);
     let _reads = Reads;
-    let mut u = Upgrade { ctx, cat: cat.clone(), others: HashMap::new(), settings: HashMap::new(), aggregates: HashMap::new(), living: false, doubted: false, virtually: HashSet::new(), said: Vec::new() };
+    let mut u = Upgrade { ctx, cat: cat.clone(), others: HashMap::new(), settings: HashMap::new(), aggregates: HashMap::new(), living: false, doubted: false, virtually: HashSet::new(), two: Vec::new(), otherwise: super::old_collations::compared_otherwise(cat) };
     // (Before anything is put in the place of one: its words are taken out of the index then.)
     for v in cat.views.values().filter(|v| v.defaults.iter().any(Option::is_some)) {
         u.cat.views.parts_mut().1.recount_words(v);
     }
     u.cat.recollated = super::old_collations::in_doubt(cat);
-    u.cat = super::old_collations::upgrade(u.cat, &mut u.said);
+    u.cat = super::old_collations::upgrade(u.cat);
     u.domains()?;
     u.functions()?;
     u.tables()?;
@@ -312,10 +359,19 @@ pub fn upgrade(ctx: &ExecCtx, cat: &Catalog) -> Result<(Catalog, Vec<(String, St
     u.rest()?;
     u.policies_below(old);
     u.computed();
+    for (table, key, partitions) in keys_partitions_lack(&u.cat) {
+        u.cat.tell(
+            Class::Unenforced,
+            format!("foreign key {key} of table {table}"),
+            format!("its partitions {partitions} lack it: an older version didn't give it to them"),
+            "rows that break it may be in them, and more can go in",
+            "tools/partition-foreign-keys.sql says how",
+        );
+    }
     u.cat.names_format = NAMES_FORMAT;
     u.cat.index_keys_begun |= u.cat.catalog_format == 6;
     u.cat.catalog_format = super::persist::CATALOG_FORMAT;
-    Ok((u.cat, u.said))
+    Ok(u.cat)
 }
 
 impl Upgrade<'_, '_> {
@@ -640,6 +696,11 @@ impl Upgrade<'_, '_> {
     /// The dates of `uses` that are others by the order of day, month and year, the intervals that are by the IntervalStyle, and
     /// which: '03/04/2026', '-1 2:00:00'.
     fn by_order(&self, uses: &Decisions, under: &FormatCtx) -> Vec<String> {
+        self.values_by_order(uses, under).into_iter().map(|(text, values)| format!("'{text}' is {}", values.join(" or "))).collect()
+    }
+
+    /// `by_order`: each literal, and the values it can have.
+    fn values_by_order(&self, uses: &Decisions, under: &FormatCtx) -> Vec<(String, Vec<String>)> {
         let plain = FormatCtx::default();
         let mut out = Vec::new();
         for (ty, typmod, text, _) in uses.values() {
@@ -647,7 +708,7 @@ impl Upgrade<'_, '_> {
             let ty = if let DataType::Interval(_) = ty { DataType::Interval(typmod) } else { ty };
             let read = readings(text, &ty, under);
             if read.len() > 1 {
-                out.push(format!("'{text}' is {}", read.iter().map(|r| format_value(&r.0, &ty, &plain)).collect::<Vec<_>>().join(" or ")));
+                out.push((text.to_string(), read.iter().map(|r| format_value(&r.0, &ty, &plain)).collect()));
             }
         }
         out
@@ -924,6 +985,30 @@ impl Upgrade<'_, '_> {
         out
     }
 
+    /// The users' functions and operators that `uses` calls and `other` doesn't, with what they take.
+    fn called_besides(&self, uses: &Decisions, other: &Decisions) -> Vec<String> {
+        let theirs: HashSet<u32> = other.users().map(|(_, oid)| oid).collect();
+        let shown = |t: &DataType, domain: Option<u32>| self.cat.format_type(t, domain, &[]);
+        let mut out: Vec<String> = (uses.users().filter(|(_, oid)| !theirs.contains(oid)))
+            .filter_map(|(ask, oid)| match ask {
+                Ask::Routine { .. } => {
+                    let f = self.cat.functions.get(&oid)?;
+                    let args: Vec<String> = f.args.iter().enumerate().map(|(i, (_, t))| shown(t, f.arg_domain(i))).collect();
+                    Some(format!("{}({})", self.cat.qualified_name(f.schema, &f.name, &[]), args.join(", ")))
+                }
+                Ask::Operator { .. } => {
+                    let o = self.cat.operators.get(&oid)?;
+                    let left = o.left.as_ref().map_or("NONE".to_string(), |t| shown(t, None));
+                    Some(format!("{}({left}, {})", o.name, shown(&o.right, None)))
+                }
+                _ => None,
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// Whether `sql` may name one of `hidden`.
     fn others_named(&self, hidden: &HashSet<u32>, sql: &str) -> bool {
         let named = |oid: &u32| self.cat.functions.get(oid).map(|f| f.name.as_str()).or_else(|| self.cat.operators.get(oid).map(|o| o.name.as_str()));
@@ -1067,7 +1152,7 @@ impl Upgrade<'_, '_> {
                                 }
                                 // (What it computed before, theirs computed.)
                                 self.doubted = true;
-                                self.said.push((what(&self.cat), format!("is taken to mean what its owner or a superuser made, not {}: make it again if that isn't meant", of.join(", "))));
+                                self.tell_of(shape, what(&self.cat), format!("is taken to mean what its owner or a superuser made, not {}", of.join(", ")));
                             }
                         }
                         found = Some((r, (path, sets)));
@@ -1100,17 +1185,17 @@ impl Upgrade<'_, '_> {
                 d.sql = sql;
                 return self.one(owner, made, what, shape, d);
             }
-            self.untold(what(&self.cat), &why, d);
+            self.untold(what(&self.cat), &why, Some(shape), d);
             return Ok(());
         };
         if !of_others.is_empty() {
-            self.said.push((what(&self.cat), format!("goes on using {}: make it again if that isn't meant", of_others.join(", "))));
+            self.tell_of(shape, what(&self.cat), format!("goes on using {}", of_others.join(", ")));
         }
         // (What was computed under another collation is looked at.)
         let collations = self.namesakes(&uses);
         if !collations.is_empty() {
             self.doubted = true;
-            self.said.push((what(&self.cat), format!("was read under the first collation of a name for every one that has it ({}), and values stored so may be left: make it again if that isn't meant", collations.join(", "))));
+            self.tell_of(shape, what(&self.cat), format!("the version before took the first collation of a name for every one: {}", collations.join(", ")));
         }
         // (The builds before found a built-in by the path of whoever wrote a row: what theirs would have done is looked at.)
         self.doubted |= uses.builtins().any(|a| self.shadowed(a));
@@ -1122,13 +1207,25 @@ impl Upgrade<'_, '_> {
             let since = self.read((owner, &under), shape, &d.sql, read_so.0, (&none, &none)).map_or_else(|_| Vec::new(), |last| self.called_since(&uses, &last, &made_later));
             if !since.is_empty() {
                 self.doubted = true;
-                self.said.push((what(&self.cat), format!("called {} from when that was made on, which fits better: it is taken to mean what it was made with again, and values stored by the other may be left: make it again if that isn't meant", since.join(", "))));
+                self.tell_of(shape, what(&self.cat), format!("the version before called {} instead of what it was made with, from when that was made on: it means its own again, but rows and values from then may be the other's work", since.join(", ")));
             }
         }
         let younger = if shape.stores() { self.younger(&uses, &made_later, casts.then_some(made)) } else { Vec::new() };
         if !younger.is_empty() {
             self.doubted = true;
-            self.said.push((what(&self.cat), format!("means {}, which was made after it, for what it was made with is gone: values stored by that may be left", younger.join(", "))));
+            self.tell_of(shape, what(&self.cat), format!("means {}, which was made after it, for what it was made with is gone: rows and values from before may be the other's work", younger.join(", ")));
+        }
+        // (VALUE of a domain over a domain was of the base type to the builds before: they called what is made for that.)
+        if let Shape::At(Place::Domain(base, Some(_))) = shape
+            && let Ok(last) = self.read((owner, &under), Shape::At(Place::Domain(base, None)), &d.sql, read_so.0, read_so.1)
+        {
+            let was = self.called_besides(&last, &uses);
+            if !was.is_empty() {
+                self.doubted = true;
+                let now = self.called_besides(&uses, &last);
+                let wrong = format!("the version before called {} for VALUE, it calls {} now", was.join(", "), now.join(", "));
+                self.know(what(&self.cat), wrong, "cast VALUE to its base type in it to keep the other");
+            }
         }
         // (Before format 1 a bare name could be a user's: it is the built-in's from now on.)
         if self.cat.names_format == 0 {
@@ -1136,20 +1233,21 @@ impl Upgrade<'_, '_> {
             let mut users: Vec<String> = uses.builtins().filter(|a| a.bare().is_some() && !self.for_these_types(a, 0).is_empty()).map(Ask::name).collect();
             users.dedup();
             if !users.is_empty() {
-                self.said.push((what(&self.cat), format!("is taken to mean the built-in {}, where a user's has the name too: make it again if that isn't meant", users.join(", "))));
+                self.tell_of(shape, what(&self.cat), format!("is taken to mean the built-in {}, where a user's has the name too", users.join(", ")));
             }
         }
         if has_natural(shape, &d.sql) {
             match self.joined((owner, &under), shape, &d.sql, read_so, &uses) {
                 Some((sql, now)) => (d.sql, uses) = (sql, now),
-                None => self.said.push((what(&self.cat), "keeps a NATURAL JOIN that could not be written with its columns: make it again before one of them is renamed".into())),
+                None => self.know(what(&self.cat), "keeps a NATURAL JOIN that could not be written with its columns".into(), "make it again before one of them is renamed"),
             }
         }
         // (Whom a policy lets see what isn't guessed: everything else takes its owner's order, and says so.)
         if let Shape::At(Place::Policy(_)) = shape {
             let dates = self.by_order(&uses, &under);
             if !dates.is_empty() {
-                self.untold(what(&self.cat), &of_two_meanings(&dates), d);
+                self.two = self.values_by_order(&uses, &under);
+                self.untold(what(&self.cat), &of_two_meanings(&dates), Some(shape), d);
                 return Ok(());
             }
         }
@@ -1161,10 +1259,10 @@ impl Upgrade<'_, '_> {
                 let live = (!std::mem::replace(&mut self.living, true)).then(|| self.lived((owner, &under), shape, &d.sql, read_so, &uses, &clocked)).flatten();
                 let Some(sql) = live else {
                     self.living = false;
-                    self.untold(what(&self.cat), &format!("it read {words} again at each use, and where that can't be told. Make it again with now() or CURRENT_DATE"), d);
+                    self.untold(what(&self.cat), &format!("it read {words} again at each use, and where that can't be told. Make it again with now() or CURRENT_DATE"), Some(shape), d);
                     return Ok(());
                 };
-                self.said.push((what(&self.cat), format!("read {words} again at each use, and goes on doing so: it says now() or CURRENT_DATE instead")));
+                self.know(what(&self.cat), format!("read {words} again at each use, and goes on doing so: it says now() or CURRENT_DATE instead"), "");
                 d.sql = sql;
                 let r = self.one(owner, made, what, shape, d);
                 self.living = false;
@@ -1172,22 +1270,54 @@ impl Upgrade<'_, '_> {
             }
             let values = clocked.iter().map(|c| format!("'{}' is {}", c.1, c.2)).collect::<Vec<_>>().join(", ");
             self.doubted = true;
-            self.said.push((what(&self.cat), format!("read {words} again at each use, and can't go on doing so. For good from now on, {values}: make it again if that isn't meant")));
+            self.know(what(&self.cat), format!("read {words} again at each use, and can't go on doing so. For good from now on, {values}"), MAKE_AGAIN);
         }
         let doubtful: Vec<String> = self.doubtful(&uses, &under).into_iter().filter(|x| !clocked.iter().any(|c| x.starts_with(&format!("'{}' as ", c.1)))).collect();
         if !doubtful.is_empty() {
             self.doubted = true;
             let by = format!("TimeZone {}, DateStyle order {:?}", under.tz.name(), under.date_style.order);
-            self.said.push((what(&self.cat), format!("is taken to mean {}, by its owner's settings here ({by}): make it again if that isn't meant", doubtful.join(", "))));
+            let wrong = format!("is taken to mean {}, by its owner's settings here ({by})", doubtful.join(", "));
+            match shape {
+                // (Who sees which rows depends on it.)
+                Shape::At(Place::Policy(_)) => {
+                    let object = what(&self.cat);
+                    self.cat.tell(Class::Access, object, wrong, "", MAKE_AGAIN);
+                }
+                _ => self.know(what(&self.cat), wrong, MAKE_AGAIN),
+            }
         }
         d.uses = Arc::new(uses);
         Ok(())
     }
 
     /// `object`'s definition `d` is one that nobody can tell the meaning of. (Said with the object when it is used or printed.)
-    fn untold(&mut self, object: String, why: &str, d: &mut Def) {
+    fn untold(&mut self, object: String, why: &str, shape: Option<Shape>, d: &mut Def) {
         d.uses = Arc::new(Decisions::broken(format!("{object}: {why}")));
-        self.said.push((object, format!("can't be bound, and fails when it is used until it is made again: {why}")));
+        // (pg_dump has a CHECK that is NOT VALID and an index behind the data, and a default restores and fails when it is used,
+        // `ruleutils::stand_in`. But rows aren't written without what these compute.)
+        let (until, mend) = match shape {
+            Some(Shape::At(Place::Generated(t, _, name))) if t.columns.iter().any(|c| c.name == *name && !c.dropped && !c.virtual_gen) => {
+                ("whatever uses it fails, and a restored dump has none of the table's rows", "ALTER TABLE .. ALTER COLUMN .. SET EXPRESSION AS (..), or DROP EXPRESSION")
+            }
+            Some(Shape::At(Place::Generated(..))) => ("whatever uses it fails", "ALTER TABLE .. ALTER COLUMN .. SET EXPRESSION AS (..)"),
+            Some(Shape::At(Place::Key(_))) if object.starts_with("table ") => {
+                ("whatever uses it fails, and a restored dump has neither the table nor its partitions' rows", "make the table again, and move the rows of its partitions there")
+            }
+            _ => ("whatever uses it fails", "make it again"),
+        };
+        self.cat.tell(Class::Refused, object, format!("what it means can't be told: {why}"), until, mend);
+    }
+
+    /// Told of a definition that means something else than what the version before took it for: whom a policy shows what depends
+    /// on it.
+    fn tell_of(&mut self, shape: Shape, object: String, wrong: String) {
+        let class = if let Shape::At(Place::Policy(_)) = shape { Class::Access } else { Class::Known };
+        self.cat.tell(class, object, wrong, "", MAKE_AGAIN);
+    }
+
+    /// Told as `Class::Known`.
+    fn know(&mut self, object: String, wrong: String, mend: &str) {
+        self.cat.tell(Class::Known, object, wrong, "", mend);
     }
 
     fn named(cat: &Catalog, kind: &str, schema: u32, name: &str) -> String {
@@ -1213,7 +1343,17 @@ impl Upgrade<'_, '_> {
             }
             for (name, def) in &mut n.checks {
                 let made = d.con_oids.iter().find(|c| c.0 == *name).map_or(d.oid, |c| c.1);
+                self.doubted = false;
                 self.one(d.owner, made, &what, Shape::At(Place::Domain(&d.base, d.over())), def)?;
+                self.doubted |= self.otherwise.1.contains(&d.oid);
+                // (As a table's. NOT VALID, a dump makes it after the data: values that break it don't stop its restore.)
+                if (def.uses.is_broken() || self.doubted) && !n.invalid.contains(name) {
+                    n.invalid.push(name.clone());
+                    // (`Engine::validate_again` looks at the values.)
+                    if !def.uses.is_broken() {
+                        self.cat.recollated.insert(made, Doubt::Own);
+                    }
+                }
             }
             self.cat.domains.insert(n.oid, Arc::new(n));
         }
@@ -1234,6 +1374,22 @@ impl Upgrade<'_, '_> {
         Ok(())
     }
 
+    /// Whether `sql`, over table `t`, reads a column that compares otherwise now than some rows were written under, or may
+    /// (`old_collations::compared_otherwise`); `known`: one whose collation is there no more, or one of several.
+    fn compares_otherwise(&self, t: &Table, sql: &str, known: bool) -> bool {
+        let Some(columns) = self.otherwise.0.get(&t.oid) else { return false };
+        let mut words = Vec::new();
+        super::relindex::words_in(sql, &mut words);
+        // (By the table's name its row as a whole is read.)
+        let whole = words.contains(&t.name.to_ascii_lowercase());
+        let read = |name: &str| {
+            let mut parts = Vec::new();
+            super::relindex::words_in(name, &mut parts);
+            parts.iter().all(|w| words.contains(w))
+        };
+        columns.iter().any(|(name, sure)| (*sure || !known) && (whole || read(name)))
+    }
+
     fn table(&mut self, t: &Arc<Table>) -> Result<Table> {
         let mut n = (**t).clone();
         let what = |cat: &Catalog| Self::named(cat, "table", t.schema, &t.name);
@@ -1244,8 +1400,18 @@ impl Upgrade<'_, '_> {
             for def in to.default.iter_mut().chain(&mut to.generated) {
                 self.one(t.owner, c.def_oid, &what, Shape::At(Place::column(t, i)), def)?;
             }
+            self.doubted |= to.generated.as_ref().is_some_and(|d| self.compares_otherwise(t, &d.sql, !c.virtual_gen));
             if self.doubted && c.virtual_gen {
                 self.virtually.insert(t.oid);
+            }
+            // (Left as they are: a value may be old on purpose, its function replaced since.)
+            if let Some(def) = to.generated.as_ref().filter(|d| self.doubted && !c.virtual_gen && !d.uses.is_broken()) {
+                let mut words = Vec::new();
+                super::relindex::words_in(&def.sql, &mut words);
+                let read = t.columns.iter().filter(|x| !x.dropped && x.generated.is_none() && words.contains(&x.name.to_ascii_lowercase()));
+                let again: Vec<String> = read.map(|x| super::quote_ident(&x.name)).map(|x| format!("{x} = {x}")).collect();
+                let mend = format!("UPDATE {}.{} SET {}, which computes them again", super::quote_ident(self.cat.schema_name(t.schema)), super::quote_ident(&t.name), again.join(", "));
+                self.know(what(&self.cat), "its rows keep the values the version before computed, which may be others than its expression gives now".into(), if again.is_empty() { "" } else { &mend });
             }
         }
         for con in &mut n.constraints {
@@ -1253,6 +1419,12 @@ impl Upgrade<'_, '_> {
                 ConstraintKind::Check { expr, .. } => {
                     self.doubted = false;
                     self.one(t.owner, con.oid, &what, Shape::At(Place::Check(t)), expr)?;
+                    self.doubted |= self.compares_otherwise(t, &expr.sql, false);
+                    // (Nobody can say that the rows agree with one that can't be told. And pg_dump writes one that is NOT VALID
+                    // after the data, by itself: what fails to be restored is the constraint, not the table.)
+                    if expr.uses.is_broken() {
+                        con.validated = false;
+                    }
                     // (The planner leaves tables out by a valid one: its rows are looked at first, `Engine::validate_again`.)
                     if self.doubted && con.validated {
                         con.validated = false;
@@ -1396,9 +1568,19 @@ impl Upgrade<'_, '_> {
         for p in self.cat.policies.values().cloned().collect::<Vec<_>>() {
             let Some(t) = self.cat.tables.get(&p.table).cloned() else { continue };
             let mut n = (*p).clone();
-            for def in n.qual.iter_mut().chain(&mut n.with_check) {
+            for (part, def) in n.qual.iter_mut().map(|d| ("USING", d)).chain(n.with_check.iter_mut().map(|d| ("WITH CHECK", d))) {
                 let what = |cat: &Catalog| format!("policy {} on {}", super::quote_ident(&p.name), Self::named(cat, "table", t.schema, &t.name));
                 self.one(t.owner, p.oid, &what, Shape::At(Place::Policy(&t)), def)?;
+                if !def.uses.is_broken() && self.compares_otherwise(&t, &def.sql, true) {
+                    let object = what(&self.cat);
+                    self.cat.tell(Class::Access, object, "a column it reads had a collation that is there no more, or one of several of its name: it compares as the version before had it", "", "if another one is meant, drop the policy, give the column that collation with ALTER TABLE .. ALTER COLUMN .. TYPE .. COLLATE .., and make the policy again, in one transaction");
+                }
+                let two = std::mem::take(&mut self.two);
+                if let Some(mend) = written_out(&format!("ALTER POLICY {} ON {}.{} {part}", super::quote_ident(&p.name), super::quote_ident(self.cat.schema_name(t.schema)), super::quote_ident(&t.name)), &def.sql, &two)
+                    && let Some(item) = self.cat.upgrade_report.last_mut()
+                {
+                    item.mend = mend;
+                }
             }
             self.cat.policies.insert(n.oid, Arc::new(n));
         }
@@ -1415,7 +1597,7 @@ impl Upgrade<'_, '_> {
                 let dates = self.by_order_below(&t, def);
                 if !dates.is_empty() {
                     let object = format!("policy {} on {}", super::quote_ident(&p.name), Self::named(&self.cat, "table", t.schema, &t.name));
-                    self.untold(object, &of_two_meanings(&dates), def);
+                    self.untold(object, &of_two_meanings(&dates), None, def);
                 }
             }
             self.cat.policies.insert(n.oid, Arc::new(n));

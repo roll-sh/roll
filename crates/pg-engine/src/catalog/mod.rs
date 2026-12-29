@@ -10,6 +10,7 @@ pub mod old_defs;
 pub mod btsim;
 pub mod comments;
 pub mod depend;
+mod domains;
 pub mod ginsim;
 pub mod gistsim;
 pub mod hashidx;
@@ -24,6 +25,7 @@ pub mod pmap;
 pub(crate) mod seal;
 pub mod relindex;
 pub mod reldir;
+pub mod report;
 pub mod pglz;
 pub mod planepoch;
 pub mod identify;
@@ -2292,6 +2294,9 @@ pub struct Catalog {
     /// look at, and why (`old_collations::in_doubt`, `old_defs`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub recollated: BTreeMap<u32, Doubt>,
+    /// What the upgrade has to tell, until it has (`report`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upgrade_report: Vec<report::Item>,
     /// The format the catalog was stored in (`persist::CATALOG_FORMAT`; 0: one JSON value),
     /// as loaded: the header record writes its own.
     #[serde(default, skip_serializing)]
@@ -2708,6 +2713,7 @@ impl Catalog {
             index_keys_begun: false,
             index_keys_for: 0,
             recollated: BTreeMap::new(),
+            upgrade_report: Vec::new(),
             catalog_format: persist::CATALOG_FORMAT,
             ..Default::default()
         };

@@ -2,6 +2,7 @@
 //! connects and closed again once nobody has used it for a while, so an idle database costs
 //! no memory, only its files.
 
+use crate::catalog::report::Class;
 use crate::catalog::{Catalog, Doubt};
 use crate::catalog::shared::{OidGen, SharedCatalog};
 use crate::error::{Error, Result, code, internal};
@@ -496,6 +497,7 @@ pub static INDEX_UPGRADE_STOP: AtomicUsize = AtomicUsize::new(usize::MAX);
 const NOT_REBUILT: &str = "it was valid, and its rebuild has not run";
 
 /// What a function that can't be run in an index build mostly lacks.
+const LOAD_BY_ROOT: &str = "Its rows can only be loaded through it: dump it with pg_dump --load-via-partition-root (18's does so by itself)";
 const FIND_NAMES: &str = "a function an index calls has to find what it uses whatever the search_path: name the schema in it, or give it SET search_path";
 
 impl Engine {
@@ -1731,7 +1733,8 @@ impl Engine {
                 .and_then(|_| self.upgrade_names(&db))
                 .and_then(|_| self.upgrade_index_keys(&db))
                 .and_then(|_| self.upgrade_storage(&db))
-                .and_then(|_| self.repair_tids(&db));
+                .and_then(|_| self.repair_tids(&db))
+                .and_then(|_| Self::tell_upgrade(&db));
             let open = self.open.lock();
             if !open.dbs.get(&entry.oid).is_some_and(|d| Arc::ptr_eq(d, &db)) {
                 continue;
@@ -2168,6 +2171,38 @@ impl Engine {
         }
     }
 
+    /// One more thing for the report at the upgrade's end (`catalog::report`).
+    fn tell(db: &Arc<Database>, class: Class, object: String, wrong: String, until: &str, mend: String) -> Result<()> {
+        Self::change_catalog(db, "what the upgrade tells", |c| c.tell(class, object.clone(), wrong.clone(), until, mend.clone()))
+    }
+
+    /// `e`'s message for the log, unless it can hold a row's value: a function's RAISE, or an error of the data that quotes some.
+    fn without_values(e: &Error) -> String {
+        match &e.code[..2] {
+            "P0" => (),
+            "22" if e.message.contains('"') => (),
+            _ => return e.message.to_string(),
+        }
+        format!("an error with SQLSTATE {}, whose text can hold a row's value and is shown to who uses it", e.code)
+    }
+
+    /// The upgrade of `db` has ended: all it had to tell, to the server's log (never the client's: whoever logs in first
+    /// upgrades). The list is emptied after it is written: a crash between the two has it written twice.
+    fn tell_upgrade(db: &Arc<Database>) -> Result<()> {
+        if db.catalog().upgrade_report.is_empty() {
+            return Ok(());
+        }
+        let _g = db.upgrading.lock();
+        let cat = db.catalog();
+        if cat.upgrade_report.is_empty() {
+            return Ok(());
+        }
+        for line in crate::catalog::report::lines(&cat.upgrade_report) {
+            warn!(database = %db.name, "{line}");
+        }
+        Self::change_catalog(db, "that the upgrade's report is written", |c| c.upgrade_report.clear())
+    }
+
     /// Record `db`'s index key format.
     fn set_index_key_format(db: &Arc<Database>, format: u32) -> Result<()> {
         Self::change_catalog(db, "the index key format", |c| {
@@ -2325,7 +2360,7 @@ impl Engine {
                                     c.put_index(crate::catalog::Index { valid: true, not_ready: false, dead: false, ..ix });
                                 }
                             })?;
-                            warn!(database = %db.name, index = %n, error = %e.message, detail = ?e.detail, "index kept as it was: it could not be built again. That matters only if a function it calls compares enums or char(n) values inside an array, a row or a range: then mend what the error says ({FIND_NAMES}) and REINDEX it");
+                            Self::tell(db, Class::Known, format!("index {n}"), format!("index kept as it was: it could not be built again: {}", Self::without_values(&e)), "", format!("only if a function it calls compares enums or char(n) values inside an array, a row or a range: mend what the error says ({FIND_NAMES}), then REINDEX INDEX {n}"))?;
                             kept += 1;
                             continue;
                         }
@@ -2350,17 +2385,22 @@ impl Engine {
                         }
                         let constraint = cat.index(*oid).and_then(|ix| cat.table(ix.table)?.constraints.iter().find(|c| c.kind.index() == Some(*oid)));
                         let what = constraint.map_or_else(|| "the index".to_string(), |c| format!("constraint {}", crate::catalog::quote_ident(&c.name)));
-                        // (Rows that conflict are the owner's to delete: nothing is wrong with a function or a search_path.)
-                        let mend = format!("The table holds rows that conflict under {what} as it compares now, written by a build that took them for different: delete the ones the detail names, all but one, then REINDEX it");
-                        let why = match (built, enforces) {
-                            (true, _) => format!("no query reads it, but new duplicates are refused. {mend}"),
-                            (_, true) if duplicates => format!("until it is built again, new rows it would have to check are refused. {mend}, or drop it"),
-                            _ if duplicates => mend,
-                            (_, true) => format!("until it is built again, new rows it would have to check are refused. Mend what the error says ({FIND_NAMES}), then REINDEX it, or drop it"),
-                            _ => format!("mend what the error says ({FIND_NAMES}), then REINDEX it"),
+                        // (Rows that conflict are the owner's to delete: nothing is wrong with a function or a search_path. Which they
+                        // are the REINDEX says: a row's values aren't for the log.)
+                        let conflict = format!("the table holds rows that conflict under {what} as it compares now, written by a build that took them for different. REINDEX INDEX {n} says which: delete the ones the detail names, all but one, until it is built");
+                        let (until, mend) = match (built, enforces) {
+                            (true, _) => ("no query reads it, but new duplicates are refused", conflict),
+                            (_, true) if duplicates => ("new rows it would have to check are refused", format!("{conflict}, or drop it")),
+                            _ if duplicates => ("no query reads it", conflict),
+                            (_, true) => ("new rows it would have to check are refused", format!("mend what the error says ({FIND_NAMES}), then REINDEX INDEX {n}, or drop it")),
+                            _ => ("no query reads it", format!("mend what the error says ({FIND_NAMES}), then REINDEX INDEX {n}")),
                         };
                         let table = cat.index(*oid).and_then(|ix| cat.index_table(ix.table)).map_or_else(String::new, |t| format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(t.schema)), crate::catalog::quote_ident(&t.name)));
-                        warn!(database = %db.name, table = %table, index = %n, error = %e.message, detail = ?e.detail, "index left INVALID: {why}");
+                        let wrong = match built {
+                            true => "index left INVALID: it holds rows whose keys are equal now".to_string(),
+                            false => format!("index left INVALID: {}", Self::without_values(&e)),
+                        };
+                        Self::tell(db, Class::Unenforced, format!("index {n} of table {table}"), wrong, until, mend)?;
                     }
                 }
             }
@@ -2384,6 +2424,7 @@ impl Engine {
         let cat = db.catalog();
         let doubted = |c: &crate::catalog::Constraint| !c.validated && cat.recollated.contains_key(&c.oid);
         let mut hold = std::collections::BTreeSet::new();
+        let mut held = std::collections::BTreeSet::new();
         let mut s = None;
         for t in cat.tables.values() {
             for c in t.constraints.iter().filter(|c| doubted(c)) {
@@ -2402,21 +2443,103 @@ impl Engine {
                     }
                     Ok(true) => "a row breaks it".to_string(),
                     Err(e) if self.passing(e) => return Err(e.clone()),
-                    Err(e) => e.message.to_string(),
+                    Err(e) => Self::without_values(e),
                 };
                 let table = format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(t.schema)), crate::catalog::quote_ident(&t.name));
+                let object = format!("constraint {} of table {table}", crate::catalog::quote_ident(&c.name));
                 if breaks.is_err() && cat.recollated.get(&c.oid) == Some(&Doubt::Called) {
-                    warn!(database = %db.name, table = %table, constraint = %c.name, error = %why, "constraint taken to hold as before: its rows could not be looked at, because a function it calls fails without a session's search_path");
+                    Self::tell(db, Class::Known, object, format!("constraint taken to hold as before: its rows could not be looked at, because a function it calls fails without a session's search_path: {why}"), "", String::new())?;
                     hold.insert(c.oid);
                     continue;
                 }
-                warn!(database = %db.name, table = %table, constraint = %c.name, error = %why, "constraint left NOT VALID: rows from before don't agree with it, as a literal in it, or in a function it calls, is taken now. New rows are checked. Mend them, then ALTER TABLE .. VALIDATE CONSTRAINT, or make the constraint again");
+                Self::tell(
+                    db,
+                    Class::Unenforced,
+                    object,
+                    format!("constraint left NOT VALID: {why}, as a literal or a collation in it, or in a function it calls, is taken now"),
+                    "new rows are checked, those from before may break it",
+                    format!("mend the rows, then ALTER TABLE {table} VALIDATE CONSTRAINT {}, or make the constraint again", crate::catalog::quote_ident(&c.name)),
+                )?;
             }
         }
-        if hold.is_empty() {
+        for d in cat.domains.values().filter(|d| !d.invalid.is_empty()) {
+            for (name, check) in d.checks.iter().filter(|c| d.invalid.contains(&c.0) && !c.1.uses.is_broken()) {
+                // (As `old_defs` has it: by its own oid, or the domain's where an old catalog gave it none.)
+                let oid = d.con_oids.iter().find(|c| c.0 == *name).map_or(d.oid, |c| c.1);
+                if !cat.recollated.contains_key(&oid) {
+                    continue;
+                }
+                let s = match &mut s {
+                    Some(s) => s,
+                    none => none.insert(self.upgrade_session(db)?),
+                };
+                s.apply_begin();
+                let breaks = s.apply_step(|ctx| crate::session::maintain::as_owner(ctx, d.owner, |ctx| crate::exec::dml::breaks_domain_check(d, check, ctx)));
+                s.apply_commit()?;
+                let why = match &breaks {
+                    Ok(false) => {
+                        held.insert((d.oid, name.clone()));
+                        continue;
+                    }
+                    Ok(true) => "a stored value breaks it".to_string(),
+                    Err(e) if self.passing(e) => return Err(e.clone()),
+                    Err(e) if e.code == code::FEATURE_NOT_SUPPORTED => "values inside an array, a range or a composite type can't be looked at".to_string(),
+                    Err(e) => Self::without_values(e),
+                };
+                let (domain, name) = (format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(d.schema)), crate::catalog::quote_ident(&d.name)), crate::catalog::quote_ident(name));
+                Self::tell(
+                    db,
+                    Class::Unenforced,
+                    format!("constraint {name} of domain {domain}"),
+                    format!("constraint left NOT VALID: {why}, as a literal, a collation or a function in it is taken now"),
+                    "new values are checked, those from before may break it",
+                    format!("mend the values, then ALTER DOMAIN {domain} VALIDATE CONSTRAINT {name}, or make the constraint again"),
+                )?;
+            }
+        }
+        // (A table's is no more valid than those that partitions and children have from it: a restored dump's ATTACH PARTITION
+        // refuses one that isn't valid under one that is.)
+        let left = |t: &crate::catalog::Table| t.constraints.iter().filter(|c| !c.validated && !hold.contains(&c.oid)).filter_map(|c| match &c.kind {
+            ConstraintKind::Check { expr, .. } if cat.recollated.contains_key(&c.oid) || expr.uses.is_broken() => Some((t.oid, c.name.clone())),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let mut below: Vec<(u32, String)> = cat.tables.values().flat_map(|t| left(t)).collect();
+        let mut fall = std::collections::BTreeSet::new();
+        while let Some((oid, name)) = below.pop() {
+            for t in cat.tables.get(&oid).into_iter().flat_map(|t| &t.inherits).filter_map(|p| cat.tables.get(p)) {
+                let of = |c: &&crate::catalog::Constraint| c.name == name && matches!(c.kind, ConstraintKind::Check { no_inherit: false, .. });
+                let Some(c) = t.constraints.iter().find(of).filter(|c| c.validated || hold.contains(&c.oid)) else { continue };
+                if fall.insert(c.oid) {
+                    let table = format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(t.schema)), crate::catalog::quote_ident(&t.name));
+                    let name = crate::catalog::quote_ident(&c.name);
+                    Self::tell(
+                        db,
+                        Class::Unenforced,
+                        format!("constraint {name} of table {table}"),
+                        "constraint left NOT VALID: that of a partition or a child is, whose rows it speaks for too".into(),
+                        "new rows are checked, those from before may break it",
+                        format!("mend those rows, then ALTER TABLE {table} VALIDATE CONSTRAINT {name}, or make the constraint again"),
+                    )?;
+                    below.push((t.oid, c.name.clone()));
+                }
+            }
+        }
+        hold.retain(|oid| !fall.contains(oid));
+        if hold.is_empty() && held.is_empty() && fall.is_empty() {
             return Ok(());
         }
         Self::change_catalog(db, "the constraints that hold", |cat| {
+            for t in cat.tables.values().filter(|t| t.constraints.iter().any(|c| c.validated && fall.contains(&c.oid))).cloned().collect::<Vec<_>>() {
+                let mut t = (*t).clone();
+                t.constraints.iter_mut().filter(|c| fall.contains(&c.oid)).for_each(|c| c.validated = false);
+                cat.put_table(t);
+            }
+            for (oid, name) in &held {
+                if let Some(mut d) = cat.domains.get(oid).map(|d| (**d).clone()) {
+                    d.invalid.retain(|n| n != name);
+                    cat.domains.insert(*oid, Arc::new(d));
+                }
+            }
             for t in cat.tables.values().filter(|t| t.constraints.iter().any(|c| hold.contains(&c.oid))).cloned().collect::<Vec<_>>() {
                 let mut t = (*t).clone();
                 t.constraints.iter_mut().filter(|c| hold.contains(&c.oid)).for_each(|c| c.validated = true);
@@ -2457,12 +2580,12 @@ impl Engine {
                 // (Its key's comparison function fails: no statement reads the table before that is
                 // mended. The database opens.)
                 Err(e) if only_called(&t.oid) => {
-                    warn!(database = %db.name, table = %name(t), error = %e.message, "a partitioned table's bounds could not be compared: it goes on as before");
+                    Self::tell(db, Class::Known, format!("table {}", name(t)), format!("its partitions' bounds could not be compared, and it goes on as before: {}", Self::without_values(&e)), "", String::new())?;
                     s.apply_commit()?;
                     continue;
                 }
                 Err(e) => {
-                    warn!(database = %db.name, table = %name(t), error = %e.message, "a partitioned table's bounds could not be compared: it is left in the order builds before gave its key");
+                    Self::tell(db, Class::Unenforced, format!("table {}", name(t)), format!("its partitions' bounds could not be compared, and it is left in the order builds before gave its key: {}", Self::without_values(&e)), "every partition is read", LOAD_BY_ROOT.into())?;
                     s.apply_commit()?;
                     stay.push(t.oid);
                     continue;
@@ -2479,7 +2602,7 @@ impl Engine {
                         // (A key's expression that fails: nothing says where the row belongs. The
                         // database opens.)
                         Err(e) => {
-                            warn!(database = %db.name, table = %name(leaf), error = %e.message, "a partition's rows could not be checked");
+                            Self::tell(db, Class::Known, format!("partition {}", name(leaf)), format!("whether its rows are where they belong could not be looked at: {}", Self::without_values(&e)), "", String::new())?;
                             misplaced += u64::from(!only_called(&t.oid));
                             break;
                         }
@@ -2495,7 +2618,11 @@ impl Engine {
                     true => "a new table made from its dump follows the type's order",
                     false => "its bounds cross in the type's order, so a new table needs other ones",
                 };
-                warn!(database = %db.name, table = %name(t), rows = misplaced, bounds_agree = agree, "partitioned table left in the order builds before gave its key: every partition is read, and {how}. Its rows can only be loaded through it: dump it with pg_dump --load-via-partition-root (18's does so by itself)");
+                let wrong = match agree {
+                    true => format!("partitioned table left in the order builds before gave its key: {misplaced} rows are in another partition than its key says now"),
+                    false => "partitioned table left in the order builds before gave its key: its bounds don't agree with the key's order now".to_string(),
+                };
+                Self::tell(db, Class::Unenforced, format!("table {}", name(t)), wrong, "every partition is read", format!("{how}. {LOAD_BY_ROOT}"))?;
                 stay.push(t.oid);
             }
         }
@@ -2768,7 +2895,7 @@ impl Engine {
         for _ in 0..20 {
             let mut s = self.internal_session(db);
             s.state.upkeep.set(true);
-            let (from, (mut cat, said)) = s.own_step(|ctx| {
+            let (from, mut cat) = s.own_step(|ctx| {
                 let from = ctx.catalog();
                 crate::catalog::old_defs::upgrade(ctx, &from).map(|r| (from, r))
             })?;
@@ -2780,15 +2907,7 @@ impl Engine {
             let mut txn = db.begin(Isolation::ReadCommitted, false, Arc::new(AtomicBool::new(false)));
             txn.set_catalog_from(cat, &from)?;
             match txn.commit() {
-                Ok(_) => {
-                    for (object, what) in said {
-                        warn!(database = %db.name, object = %object, "a definition an older version stored {what}");
-                    }
-                    for (table, key, partitions) in crate::catalog::old_defs::keys_partitions_lack(&db.catalog()) {
-                        warn!(database = %db.name, table = %table, key = %key, partitions = %partitions, "these partitions lack a foreign key of their table's, which an older version didn't give them: rows that break it may be in them, and more can go in until they have it. The upgrade doesn't add it; tools/partition-foreign-keys.sql says how to");
-                    }
-                    return Ok(());
-                }
+                Ok(_) => return Ok(()),
                 Err(e) if e.code == code::SERIALIZATION_FAILURE => continue,
                 Err(e) => return Err(e),
             }

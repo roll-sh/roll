@@ -944,6 +944,10 @@ impl Session {
                     }
                     None => return Err(crate::catalog::no_such_relation(schema, &rv.relname)),
                 };
+                // (What pg_dump asks for: it would end well, and its dump restore without these rows.)
+                if let Some(e) = crate::catalog::old_defs::not_restored(&cat, &t) {
+                    return Err(e);
+                }
                 let target = target_columns(&t, &cols)?;
                 format.check_forced(&t, &target)?;
                 // DoCopy checks the privileges before row-level security.

@@ -2098,7 +2098,14 @@ impl<'b, 'a> Binder<'b, 'a> {
                     Some(sys) => place::Place::Virtual(t, &c.ty, &c.name, sys),
                     None => place::Place::Generated(t, &c.ty, &c.name),
                 };
-                let e = self.bind_def_at(place, d)?;
+                let e = match self.bind_def_at(place, d) {
+                    // (Whoever reads the column fails, not all who read the table: pg_dump stops at the first that does.)
+                    Err(e) if decisions::is_unusable(&e) => {
+                        let code = e.code;
+                        crate::sql::expr::raising_as(e, code, c.ty.clone())
+                    }
+                    r => r?,
+                };
                 // The column reads with its own collation, whatever the expression derives.
                 rel.cols[i].expr = match &c.collation {
                     Some(coll) if c.ty.collatable() => {
