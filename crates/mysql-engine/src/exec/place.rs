@@ -21,6 +21,7 @@ use std::time::Duration;
 pub const LONG: Duration = Duration::from_secs(30);
 const IN_ALL: Duration = Duration::from_secs(40);
 pub const BRIEF: Duration = Duration::from_secs(2);
+const AS_LONG_AS_IT_TAKES: Duration = Duration::from_secs(86_400);
 
 #[derive(Default)]
 pub struct Place {
@@ -54,6 +55,8 @@ pub struct Place {
     last: AtomicBool,
     /// Taken before its functions are computed, and given back whenever it waits for anything ([`Killer::computes`]).
     turn: Mutex<Turn>,
+    /// It has had one.
+    had_turn: AtomicBool,
     /// So many milliseconds the statement has waited for a larger place, in all: to be parsed, and to run, maybe more than once.
     waited: AtomicU64,
     /// And in the middle of its work.
@@ -126,6 +129,7 @@ impl Place {
         self.long.store(false, Relaxed);
         self.is_short(false);
         self.last.store(false, Relaxed);
+        self.had_turn.store(false, Relaxed);
         self.waited.store(0, Relaxed);
         self.waited_midway.store(0, Relaxed);
     }
@@ -204,13 +208,16 @@ impl Place {
     }
 
     /// Before functions are computed of one that has long calls: a turn among them. Without one it goes on as others do, until it
-    /// next waits.
+    /// next waits. But who has had one waits for the next as long as it takes, as for a place on the cores: they come free all the
+    /// time, and among those without one it might be told that there are too many (1041), in the middle of what it does.
     #[cold]
     pub async fn take_turn(&self, database: &Turns, node: &Turns, killer: &Killer) -> Result<bool> {
         // (Who has no share of the cores takes none: nothing would tell when to give it back.)
         let Some(runs) = killer.runs() else { return Ok(true) };
         if matches!(*self.turn.lock().unwrap(), Turn::No) {
-            let placed = killer.wait("Waiting for its turn", std::pin::pin!(turns::place(database, node, &runs.who().owner, self.patience()))).await?;
+            let most = if self.had_turn.load(Relaxed) { AS_LONG_AS_IT_TAKES } else { self.patience() };
+            let placed = killer.wait("Waiting for its turn", std::pin::pin!(turns::place(database, node, &runs.who().owner, most))).await?;
+            self.had_turn.fetch_or(placed.is_some(), Relaxed);
             *self.turn.lock().unwrap() = placed.map_or(Turn::InVain, Turn::Has);
         }
         Ok(self.is_placed())

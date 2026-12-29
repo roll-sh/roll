@@ -400,33 +400,41 @@ mod tests {
         assert_eq!((g.free, g.owners.len()), (2, 0));
     }
 
-    /// A turn goes back whenever its statement waits. Who has waited for one in vain goes on without until it next waits, or it would wait
-    /// before each row.
-    #[tokio::test]
+    /// A turn goes back whenever its statement waits. Who has had one waits for the next as long as it takes. Who has waited for the
+    /// first in vain goes on without until it next waits, or it would wait before each row.
+    #[tokio::test(start_paused = true)]
     async fn a_turn_goes_back_with_the_place_and_is_waited_for_once() {
-        let (database, node, killer) = (Turns::default(), Turns::of_node(), Killer::default());
-        killer.computes(budget::cores::Cores::new(1).runs(&budget::Who::new("a", "a")));
-        // (Its transaction has locks: it waits for 2 s.)
-        killer.place().begin(true, &Default::default());
-        killer.place().long();
-        let take = async || killer.place().take_turn(&database, &node, &killer).await.unwrap();
-        assert!(take().await && killer.place().is_placed());
+        let (database, node, cores) = (Turns::default(), Turns::of_node(), budget::cores::Cores::new(1));
+        let statement = || {
+            let killer = Killer::default();
+            killer.computes(cores.runs(&budget::Who::new("a", "a")));
+            // (Its transaction has locks: it waits for 2 s.)
+            killer.place().begin(true, &Default::default());
+            killer.place().long();
+            killer
+        };
+        let take = async |killer: &Killer| killer.place().take_turn(&database, &node, killer).await.unwrap();
+        let (had, never) = (statement(), statement());
+        assert!(take(&had).await && had.place().is_placed());
         assert_eq!((database.places.free(), node.places.free()), (PLACES - 1, PLACES_NODE - 1));
-        killer.runs().unwrap().waits(|| assert_eq!(database.places.free(), PLACES));
-        assert!(!killer.place().is_placed());
+        had.runs().unwrap().waits(|| assert_eq!(database.places.free(), PLACES));
+        assert!(!had.place().is_placed());
         let mut others = vec![];
         for _ in 0..PLACES {
             others.push(database.places.one(&"a".into()).await);
         }
         for waits in [true, false, false] {
-            let began = Instant::now();
-            assert!(!take().await);
+            let began = tokio::time::Instant::now();
+            assert!(!take(&never).await);
             assert_eq!(began.elapsed() > Duration::from_secs(1), waits);
         }
+        let mut next = std::pin::pin!(take(&had));
+        assert!(tokio::time::timeout(Duration::from_secs(600), &mut next).await.is_err());
         drop(others);
-        assert!(!take().await);
-        killer.runs().unwrap().waits(|| ());
-        assert!(take().await);
+        assert!(next.await);
+        assert!(!take(&never).await);
+        never.runs().unwrap().waits(|| ());
+        assert!(take(&never).await);
     }
 
     /// With no room for one more, a call of some milliseconds goes on without a turn, and so do its checks. A long one ends its statement.
