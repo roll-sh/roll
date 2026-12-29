@@ -570,3 +570,73 @@ async fn short_calls_are_no_error_and_leave_threads_for_sorts() {
     assert!(errors.is_empty(), "{:?}", &errors[..errors.len().min(3)]);
     assert!(ended.load(SeqCst) > 20);
 }
+
+/// Of so many databases each so many are one customer's: `my-1` to `my-<n>` the first one's, and so on.
+struct OfOne(Users, usize);
+
+impl mysql_server::Catalog for OfOne {
+    fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> futures::future::BoxFuture<'a, anyhow::Result<mysql_server::Known>> {
+        self.0.lookup(db, user)
+    }
+
+    fn payer<'a>(&'a self, db: &'a str) -> futures::future::BoxFuture<'a, Option<budget::Who>> {
+        let n: usize = db.trim_start_matches("my-").parse().unwrap();
+        Box::pin(async move { Some(budget::Who::new(&format!("customer {}", (n - 1) / self.1), db)) })
+    }
+}
+
+/// Some customers have sixteen statements in each of some databases that compute and wait for nothing, in calls that take long. Another
+/// customer's statement with three such calls beside them: how long it takes, and alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn who_computes_long_calls_in_many_databases_leaves_turns_to_others() {
+    let mut late = vec![];
+    for (customers, each) in [(1, 4), (1, 10), (4, 4), (8, 4)] {
+        let databases = customers * each;
+        let bucket = pg_storage::Objects::over(Arc::new(object_store::memory::InMemory::new()), "memory");
+        let store = kv_store::Store::new(tenant_log::Log::start("node", bucket, Default::default()).await.unwrap(), Default::default()).unwrap();
+        for n in 1..=databases + 1 {
+            store.create(&format!("mysql/my-{n}"), Duration::from_secs(3600)).await.unwrap();
+        }
+        let users = Users::default();
+        let engine = mysql(store, &users);
+        let memory = budget::Budget::new(budget::Share { node: 6 << 30, owner: 4 << 30, database: 1 << 30 });
+        let node = mysql_server::Node::new(Config { cores: budget::cores::Cores::new(4), memory, sleep_after: Duration::from_secs(600), ..quick() }, Arc::new(OfOne(users, each)), engine);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serves = tokio::spawn(node.serve_listener(listener, None));
+        for n in 1..=databases + 1 {
+            let mut c = Client::connect(addr, &format!("app.my-{n}")).await;
+            for sql in ["CREATE DATABASE d", "CREATE TABLE d.s (n INT PRIMARY KEY)", "INSERT INTO d.s VALUES (1), (2), (3)"] {
+                c.query(sql).await.unwrap();
+            }
+        }
+        let long = format!("LENGTH({}CONCAT(a.n + b.n, '\\''){}) > 0", "QUOTE(".repeat(19), ")".repeat(19));
+        let asks = format!("SELECT COUNT(*) FROM d.s a STRAIGHT_JOIN d.s b ON b.n < 2 AND {long}");
+        let mut other = Client::connect(addr, &format!("app.my-{}", databases + 1)).await;
+        let mut alone = Duration::MAX;
+        for _ in 0..2 {
+            let began = Instant::now();
+            other.query(&asks).await.unwrap();
+            alone = alone.min(began.elapsed());
+        }
+        let mut many = vec![];
+        for k in 0..16 * databases {
+            let mut c = Client::connect(addr, &format!("app.my-{}", k % databases + 1)).await;
+            c.command(format!("\x03SELECT COUNT(*) FROM d.s a, d.s b, d.s c, d.s e, d.s f, d.s g WHERE {long}").as_bytes()).await;
+            many.push(c);
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let began = Instant::now();
+        other.command(&[b"\x03", asks.as_bytes()].concat()).await;
+        let there = tokio::time::timeout(Duration::from_secs(150), other.io.peek(&mut [0; 1])).await.is_ok();
+        let took = began.elapsed();
+        println!("TURNS {customers} customers with {} statements in {each} databases each: another's takes {alone:.1?} alone, {took:.1?} beside them (it ended: {there})", 16 * each);
+        if !there || took > alone * 8 + Duration::from_secs(3) {
+            late.push((customers, each, alone, took));
+        }
+        drop(many);
+        serves.abort();
+    }
+    assert!(late.is_empty(), "(customers, databases of each, alone, beside): {late:?}");
+}
