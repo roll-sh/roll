@@ -596,7 +596,8 @@ in both.
 - **A number that is sent to a text column**, `SET v = ?, d = ? / ?`, makes MySQL prepare the statement anew by what was sent, and `d` is then
   calculated exactly, 0.333333333. Here it is the double that it is without `v`.
 - **Zeros at the end of a number that goes into a text column**: of two equal numbers `GREATEST(1.5, c)` hands on another one in MySQL, `1.500000000`
-  and not `1.5`, and `IF(g > 1, ? / ?, w)` beside a text `w` shows a sent quotient's thirty places there and those it has here. The number is the same.
+  and not `1.5`; `IF(g > 1, ? / ?, w)` beside a text `w` stores a sent quotient's thirty places there and those it has here; and `n + ?` through a
+  UNION stores thirty places here and those of `n` there. The number is the same.
 
 **The digits of a quotient.** `1 / 3` shows 0.3333 and is 0.333333333. What MySQL writes into a table of its own on the way has the
 digits its column shows, and everything else has all of them; so has it here (`digits.rs`; the table of 8.4.13's answers is
