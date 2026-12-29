@@ -199,7 +199,7 @@ async fn who_waits_for_something_else_keeps_no_turn_for_long_calls() {
             asks.push(connect(n).await);
         }
     }
-    let mut kills = vec![connect(1).await, connect(2).await, connect(3).await, connect(4).await];
+    let mut kills = [connect(1).await, connect(2).await, connect(3).await, connect(4).await];
     let mut late = vec![];
     // (Between the two it may have a turn.)
     let after = |what: &str| format!("SELECT {long} FROM d.s a JOIN d.s b WHERE a.n = 1 AND b.n < 2 UNION ALL SELECT {what} FROM d.s b WHERE b.n < 2");
