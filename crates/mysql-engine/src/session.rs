@@ -929,10 +929,11 @@ impl Session {
         }))
     }
 
-    /// The names of its tables stay locked until its commit is stored, and GET_LOCK's are its session's: others may wait for them.
+    /// The names of its tables stay locked until its commit is stored: others may wait for them. (Not GET_LOCK's, which its session
+    /// keeps when a commit is refused.)
     fn wanted(&self) -> kv_store::Wanted {
         let (engine, me) = (Arc::downgrade(&self.engine), self.login.connection_id);
-        kv_store::Wanted(Arc::new(move || engine.upgrade().is_some_and(|e| e.names.is_wanted(me) || e.user_locks.is_wanted(me))))
+        kv_store::Wanted(Arc::new(move || engine.upgrade().is_some_and(|e| e.names.is_wanted(me))))
     }
 
     /// Locks from before this statement stay when it goes back to where it began.
