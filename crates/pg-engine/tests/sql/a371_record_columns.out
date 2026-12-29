@@ -1,0 +1,82 @@
+> create function rn1() returns setof record language plpgsql as 'declare r record; begin for r in select 1 a, row(1, 2) b loop return next r; end loop; end'
+-- CREATE FUNCTION
+
+> select * from rn1() as t(a int, b record)
+a:int4 | b:record
+1 | (1,2)
+-- SELECT 1
+
+> create function rn2() returns setof record language plpgsql as 'declare r record; begin for r in select g a, t b from generate_series(1, 2) g, (values (1, 2)) t loop return next r; end loop; end'
+-- CREATE FUNCTION
+
+> select * from rn2() as t(a int, b record)
+a:int4 | b:record
+1 | (1,2)
+2 | (1,2)
+-- SELECT 2
+
+> create function rn3() returns setof record language plpgsql as 'declare r record; begin select 1 a, row(1, 2) b into r; return next r; r := row(2, null::record); return next r; end'
+-- CREATE FUNCTION
+
+> select * from rn3() as t(a int, b record)
+a:int4 | b:record
+1 | (1,2)
+2 | NULL
+-- SELECT 2
+
+> create function rn4() returns setof record language plpgsql as 'begin return query select 1 a, row(1, 2) b; end'
+-- CREATE FUNCTION
+
+> select * from rn4() as t(a int, b record)
+a:int4 | b:record
+1 | (1,2)
+-- SELECT 1
+
+> create function rn5() returns record language plpgsql as 'declare r record; begin select 1 a, row(1, 2) b into r; return r; end'
+-- CREATE FUNCTION
+
+> select * from rn5() as t(a int, b record)
+a:int4 | b:record
+1 | (1,2)
+-- SELECT 1
+
+> create type rnt as (x int, y int)
+-- CREATE TYPE
+
+> create function rn6() returns setof record language plpgsql as 'declare r record; begin select 1 a, row(1, 2)::rnt b into r; return next r; end'
+-- CREATE FUNCTION
+
+> select * from rn6() as t(a int, b record)
+ERROR 42804: wrong record type supplied in RETURN NEXT
+DETAIL: Returned type rnt does not match expected type record in column "b" (position 2).
+CONTEXT: PL/pgSQL function rn6() line 1 at RETURN NEXT
+
+> select * from rn6() as t(a int, b rnt)
+a:int4 | b:user
+1 | (1,2)
+-- SELECT 1
+
+> create function rn7() returns setof record language plpgsql as 'declare r record; begin select 1 a, array[row(1, 2), row(3, 4)] b into r; return next r; end'
+-- CREATE FUNCTION
+
+> select * from rn7() as t(a int, b record[])
+a:int4 | b:2287
+1 | {"(1,2)","(3,4)"}
+-- SELECT 1
+
+> select * from rn1() as t(a int, b rnt)
+ERROR 42804: wrong record type supplied in RETURN NEXT
+DETAIL: Returned type record does not match expected type rnt in column "b" (position 2).
+CONTEXT: PL/pgSQL function rn1() line 1 at RETURN NEXT
+
+> select * from rn1() as t(a int, b text)
+ERROR 42804: wrong record type supplied in RETURN NEXT
+DETAIL: Returned type record does not match expected type text in column "b" (position 2).
+CONTEXT: PL/pgSQL function rn1() line 1 at RETURN NEXT
+
+> drop function rn1, rn2, rn3, rn4, rn5, rn6, rn7
+-- DROP FUNCTION
+
+> drop type rnt
+-- DROP TYPE
+

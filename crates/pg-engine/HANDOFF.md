@@ -51159,3 +51159,8 @@ ADD FOREIGN KEY has (`fk_columns_fit`), for either side of the key and before a 
 `SELECT d::name k FROM t EXCEPT SELECT k FROM (SELECT k, rank() OVER (ORDER BY k) FROM (SELECT d::name k FROM t) q) m` left rows in an ICU database (rv-a371-5's nest79.py): paths/colls.rs gave the cast name's own "C", where the binder sorts it by its
 input's, the default. A type's own collation counts only where nothing collatable goes in (`common`, `unsaid_collation`). Test locale a371_order_over_joins. **Not copied**: 18.6 finds no row for `name = text` under a collation that isn't
 deterministic, joined by hash or nested loop (its FULL JOIN too), though 'a' equals 'a' there; we find them. **Open, only shown**: 18.6's EXPLAIN has COLLATE "default" on a sort of such a name.
+
+### A record column takes any anonymous row (a371-84)
+
+`FOR r IN SELECT 1 a, row(1, 2) b LOOP RETURN NEXT r` of a function read `AS t(a int, b record)` failed, "Returned type record does not match expected type record": `row_mismatch` compared the rows' shapes, where 18.6 has one type for all of them.
+Found by the farm (recursive queries with SEARCH in a function). Golden a371_record_columns.
