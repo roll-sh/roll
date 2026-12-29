@@ -838,6 +838,21 @@ impl Upgrade<'_, '_> {
         out
     }
 
+    /// What a definition that means `uses` was calling in the end, `last`, of what was made after it: `made_later`, or by a cast
+    /// made since (of a function that may be older).
+    fn called_since(&self, uses: &Decisions, last: &Decisions, made_later: &HashSet<u32>) -> Vec<String> {
+        let own: HashSet<u32> = uses.users().map(|(_, oid)| oid).collect();
+        let mut out: Vec<String> = (last.users().filter(|(ask, oid)| !own.contains(oid) && (made_later.contains(oid) || matches!(ask, Ask::Cast { .. }))))
+            .map(|(ask, _)| ask.name())
+            .collect();
+        if last.casts.iter().any(|c| !uses.casts.contains(c)) {
+            out.push("a cast".into());
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// Whether `sql` may name one of `hidden`.
     fn others_named(&self, hidden: &HashSet<u32>, sql: &str) -> bool {
         let named = |oid: &u32| self.cat.functions.get(oid).map(|f| f.name.as_str()).or_else(|| self.cat.operators.get(oid).map(|o| o.name.as_str()));
@@ -1022,6 +1037,15 @@ impl Upgrade<'_, '_> {
         }
         // (The builds before found a built-in by the path of whoever wrote a row: what theirs would have done is looked at.)
         self.doubted |= uses.builtins().any(|a| self.shadowed(a));
+        // (And what was made since the definition, the builds before called instead from then on wherever it fits better: what
+        // is stored may be of its making, in an index as well.)
+        if self.others_named(&made_later, &d.sql) || !casts_later.is_empty() {
+            let since = self.read((owner, &under), shape, &d.sql, read_so.0, (&none, &none)).map_or_else(|_| Vec::new(), |last| self.called_since(&uses, &last, &made_later));
+            if !since.is_empty() {
+                self.doubted = true;
+                self.said.push((what(&self.cat), format!("called {} from when that was made on, which fits better: it is taken to mean what it was made with again, and values stored by the other may be left: make it again if that isn't meant", since.join(", "))));
+            }
+        }
         // (Before format 1 a bare name could be a user's: it is the built-in's from now on.)
         if self.cat.names_format == 0 {
             // (One that takes just these types: any other would have been weighed against the built-in's.)

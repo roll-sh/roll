@@ -50656,3 +50656,8 @@ For now: `SELECT NEW.* INTO r` doesn't tell r which of its fields are of a domai
 
 The node tree of a CHECK, key, predicate, generated column, policy or trigger condition gave each column after a dropped one its neighbour's place (`nodetree::tree_here`; `Tree::table_item`'s `colnames` are an alias's, which has none for a dropped column): a wrong varattno in conbin and the like, or none. The upgrade to catalog format 7 asks what the tree printer asks, found no function for the neighbour's type and closed the definition (55000 on every write).
 A database such a build upgraded keeps them closed; none was released. Upgrade data `old_dropped`, golden `a367_70_dropped_names`.
+
+### What a definition was calling before the upgrade (agent 367, cand/a367-73, 2026-12-29)
+
+Builds before format 7 called, at each use, what fitted a definition's names best by then: also a function, an operator or a cast made after it. The upgrade gives it back what it was made with, and `old_defs::Upgrade::called_since` counts it as in doubt: its index is built again, its CHECK's rows and its partitions are looked at (`Catalog::recollated`), a stored column's values stay and a warning says so. Without it an index was valid with the other's values: no rows found, a duplicate let in.
+An index such a build opened before is mended by REINDEX. Not to be seen: what was called and dropped again before the upgrade. Upgrade data `old_later`.
