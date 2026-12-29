@@ -349,9 +349,12 @@ impl Broker {
         let k = key(id);
         let (me, sid) = (self.clone(), id.to_string());
         let (row, topics, generation, rows, remote) = blocking(move || {
-            let Some(row) = me.store.stream(&sid)? else { return Ok((None, vec![], 0, vec![], vec![])) };
-            let topics = me.store.topics_of(&row.id)?;
+            let gone = || Ok((None, vec![], 0, vec![], vec![]));
+            let Some(row) = me.store.stream(&sid)? else { return gone() };
             let generation = me.store.claim(&row.id, me.fleet().cluster.node_id())?;
+            // From here on nobody else changes what's read.
+            let Some(row) = me.store.stream(&row.id)? else { return gone() };
+            let topics = me.store.topics_of(&row.id)?;
             let rows = me.store.wal(&row.id)?;
             let remote = me.store.partitions_with_chunks(&row.id)?;
             Ok((Some(row), topics, generation, rows, remote))

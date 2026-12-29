@@ -506,8 +506,15 @@ impl Store {
 
     /// Become `stream`'s owner: bump its generation, which fences every write of the previous
     /// owner from now on. Returns this tenure's generation.
+    ///
+    /// Whatever that owner writes at the same moment is there when this returns, or never will be:
+    /// this reads what [`Store::fenced`] writes there, and that reads what this writes, so only one
+    /// of them can commit as it is.
     pub fn claim(&self, stream: &str, node: &str) -> anyhow::Result<i64> {
         let g: i64 = self.write(|c| {
+            for newest in ["MAX(seq) FROM wal", "MAX(created_at) FROM topics", "MAX(updated_at) FROM txns"] {
+                c.query_row(&format!("SELECT {newest} WHERE stream_id = ?1"), [stream], |r| r.get::<_, Option<i64>>(0))?;
+            }
             c.query_row(
                 "INSERT INTO stream_owners (stream_id, generation, node, claimed_at) VALUES (?1, 1, ?2, ?3)
                  ON CONFLICT (stream_id) DO UPDATE SET generation = stream_owners.generation + 1, node = excluded.node,
