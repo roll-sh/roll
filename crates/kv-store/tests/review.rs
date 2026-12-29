@@ -234,6 +234,105 @@ async fn a_shared_lock_outlives_a_stronger_one_let_go() {
     assert!(matches!(r, Err(Error::NoWait)), "FOR SHARE's lock is gone: {r:?}");
 }
 
+/// Who waits behind another waits, once that one has its lock, for it and for all others that have one.
+#[tokio::test(start_paused = true)]
+async fn whoever_has_a_row_knows_who_waits_for_it() {
+    let (_b, _s, db) = database(StoreOptions::default()).await;
+    load(&db, 1, 0..3).await;
+    let waits = |mode, wait| {
+        let tx = begin(&db);
+        tx.set_lock_wait(wait);
+        tokio::spawn(async move {
+            let r = tx.get_locked(&index(), &key(1), mode, OnLocked::Wait).await;
+            (tx, r)
+        })
+    };
+    let first = begin(&db);
+    first.get_locked(&index(), &key(1), LockMode::Shared, OnLocked::Wait).await.unwrap().unwrap();
+    assert!(!first.is_wanted());
+    let gives_up = waits(LockMode::Exclusive, MS * 1000);
+    sleep(MS * 10).await;
+    let reads = waits(LockMode::Shared, MS * 50_000);
+    sleep(MS * 10).await;
+    let writes = waits(LockMode::Exclusive, MS * 50_000);
+    sleep(MS * 10).await;
+    assert!(first.is_wanted());
+    let (gave_up, r) = gives_up.await.unwrap();
+    assert!(matches!(r, Err(Error::LockWaitTimeout)), "{r:?}");
+    let (second, r) = reads.await.unwrap();
+    r.unwrap().unwrap();
+    assert!(second.is_wanted() && !gave_up.is_wanted());
+    assert!(first.is_wanted(), "both have the row that the other wants to change");
+    writes.abort();
+    sleep(MS * 10).await;
+    assert!(!first.is_wanted() && !second.is_wanted());
+}
+
+/// The same for tables' locks.
+#[tokio::test(start_paused = true)]
+async fn whoever_has_a_table_knows_who_waits_for_it() {
+    let (_b, _s, db) = database(StoreOptions::default()).await;
+    let waits = |mode, wait| {
+        let tx = begin(&db);
+        tx.set_lock_wait(wait);
+        tokio::spawn(async move {
+            let r = tx.lock_table(1, mode, OnLocked::Wait).await;
+            (tx, r)
+        })
+    };
+    let first = begin(&db);
+    first.lock_table(1, TableLock::Shared, OnLocked::Wait).await.unwrap();
+    let gives_up = waits(TableLock::Exclusive, MS * 1000);
+    sleep(MS * 10).await;
+    let reads = waits(TableLock::Shared, MS * 50_000);
+    sleep(MS * 10).await;
+    let writes = waits(TableLock::IntentionExclusive, MS * 50_000);
+    let (_gave_up, r) = gives_up.await.unwrap();
+    assert!(matches!(r, Err(Error::LockWaitTimeout)), "{r:?}");
+    let (second, r) = reads.await.unwrap();
+    r.unwrap();
+    assert!(second.is_wanted() && first.is_wanted(), "both have the table shared: {} {}", second.is_wanted(), first.is_wanted());
+    writes.abort();
+    sleep(MS * 10).await;
+    assert!(!first.is_wanted() && !second.is_wanted());
+}
+
+/// And for an insert into a gap: behind who waits for the row after it and the gap, which another has, too.
+#[tokio::test(start_paused = true)]
+async fn whoever_has_a_gap_knows_who_waits_to_insert() {
+    let (_b, _s, db) = database(StoreOptions::default()).await;
+    let tx = begin(&db);
+    for n in [1, 5] {
+        insert(&tx, n, "a row").await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    // The gap between the two, without a row; and the row after it, without the gap.
+    let (gap, row) = (begin(&db), begin(&db));
+    assert!(gap.get_locked(&index(), &key(3), LockMode::Shared, OnLocked::Wait).await.unwrap().is_none());
+    row.get_locked(&index(), &key(5), LockMode::Exclusive, OnLocked::Wait).await.unwrap().unwrap();
+    let both = begin(&db);
+    let both = tokio::spawn(async move {
+        let scan = LockScan { index: index(), range: KeyRange::new(key(2), key(6)), direction: Direction::Forward, mode: LockMode::Exclusive, on_locked: OnLocked::Wait, semi_consistent: false };
+        let r = both.scan_locked(scan).unwrap().next().await.map(|r| r.is_some());
+        (both, r)
+    });
+    sleep(MS * 10).await;
+    assert!(row.is_wanted() && !gap.is_wanted());
+    let inserts = begin(&db);
+    let inserts = tokio::spawn(async move { insert(&inserts, 3, "new").await.map(drop) });
+    sleep(MS * 10).await;
+    assert!(!inserts.is_finished());
+    drop(row);
+    let (both, r) = both.await.unwrap();
+    assert!(r.unwrap());
+    sleep(MS * 10).await;
+    assert!(!inserts.is_finished());
+    assert!(both.is_wanted() && gap.is_wanted(), "both have the gap: {} {}", both.is_wanted(), gap.is_wanted());
+    inserts.abort();
+    sleep(MS * 10).await;
+    assert!(!both.is_wanted() && !gap.is_wanted());
+}
+
 /// The gap before a range is looked up in object storage; an insert into the range comes meanwhile.
 #[tokio::test(start_paused = true)]
 async fn a_locked_range_has_no_phantoms() {
