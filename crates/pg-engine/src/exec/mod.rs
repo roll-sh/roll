@@ -1818,7 +1818,7 @@ impl<'a> ExecCtx<'a> {
     }
 
     /// Function `f` of a portal's plan as it is by now, if another session has replaced it since the Bind and the transaction has heard
-    /// of that (`TxnState::heard_since`). None: `f`.
+    /// of that (`TxnState::heard_since`). None: `f`. (Whose rights and which settings it runs with: `called_as`.)
     pub fn heard_function(&self, f: &Arc<crate::catalog::Function>) -> Result<Option<Arc<crate::catalog::Function>>> {
         let Some(bound) = self.sess.bodies_anew.get() else { return Ok(None) };
         let knew = self.sess.knew.borrow();
@@ -1830,9 +1830,23 @@ impl<'a> ExecCtx<'a> {
             return Ok(None);
         };
         match cat.functions.get(&f.oid) {
-            Some(now) => Ok(Some(now.clone()).filter(|now| !Arc::ptr_eq(now, f))),
+            Some(now) => Ok(Some(now).filter(|now| !Arc::ptr_eq(now, f)).map(|now| self.called_as(f, now))),
             None if f.oid >= crate::catalog::FIRST_USER_OID => Err(crate::error::internal(format!("cache lookup failed for function {}", f.oid))),
             None => Ok(None),
+        }
+    }
+
+    /// Function `now`, called where the plan has `f`. 18.6 decides as the executor is set up whether a call goes through
+    /// fmgr_security_definer, for SECURITY DEFINER or a SET clause: at the Bind, or at the Execute of what writes (`SessionState::started`).
+    /// That looks the function up at the call, and takes its rights, owner and settings from there. Any other runs its body as it is
+    /// by now, but as the caller and under the caller's settings, whatever the function says by now.
+    pub fn called_as(&self, f: &crate::catalog::Function, now: &Arc<crate::catalog::Function>) -> Arc<crate::catalog::Function> {
+        let started = self.sess.started.borrow();
+        let then = started.as_ref().and_then(|c| c.functions.get(&f.oid)).map_or(f, |then| then);
+        let looked_up = then.security_definer || !then.config.is_empty();
+        match looked_up || !now.security_definer && now.config.is_empty() {
+            true => now.clone(),
+            false => Arc::new(crate::catalog::Function { security_definer: false, config: Vec::new(), ..(**now).clone() }),
         }
     }
 
