@@ -782,11 +782,14 @@ impl Binder<'_> {
         let joins = is_found && !anew && itself && (its.query.by_key || its.query.otherwise);
         let hashed = joins && !its.query.by_key && reads_only;
         its.shown = is_found && !anew && !joins && (its.once || itself);
-        if is_found && !its.shown && columns.iter().any(|c| c.ty.kind == Kind::Decimal) {
+        // (A UNION with an arm that isn't a DECIMAL, or was sent as one, writes nothing down at all.)
+        let calculated = is_union || columns.iter().any(|c| c.ty.kind == Kind::Decimal);
+        let of_shown = is_union && by_extreme && columns.iter().any(|c| c.ty.kind == Kind::Decimal && !c.ty.is_widest());
+        if is_found && !its.shown && calculated {
             crate::digits::with_all(Arc::make_mut(&mut its.query), is_fixed && itself && !row_by_row);
         }
         // (Nothing is written down for a DISTINCT or groups under `= ALL`, `> ANY` and the like either, but for a UNION's extreme.)
-        if !is_found && !(is_union && by_extreme) && columns.iter().any(|c| c.ty.kind == Kind::Decimal) {
+        if !is_found && !of_shown && calculated {
             crate::digits::with_all(Arc::make_mut(&mut its.query), false);
         }
         let as_text = is_found && !its.shown && !joins;
