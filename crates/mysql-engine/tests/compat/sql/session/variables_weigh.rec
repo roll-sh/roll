@@ -1,0 +1,2181 @@
+>>> 92404fa5 s1 CREATE TABLE c (id INT PRIMARY KEY, v VARCHAR(20), u VARCHAR(20) COLLATE utf8mb4_unicode_ci, KEY (v)
+  ok 0
+>>> e0a7edb3 s1 INSERT INTO c VALUES (1, 'a', 'a'), (2, 'b', 'b')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> a6753d5d s1 CREATE TABLE log (id INT AUTO_INCREMENT PRIMARY KEY, z VARCHAR(80))
+  ok 0
+>>> d47ac683 s1 CREATE TABLE w (id INT PRIMARY KEY, x VARCHAR(20))
+  ok 0
+>>> cd80182a s1 SET NAMES utf8mb4 COLLATE utf8mb4_general_ci
+  ok 0
+>>> 941555e3 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> e27eeca8 s1 SET @b = 'a'
+  ok 0
+>>> d13c7886 s1 CALL p('a', @b)
+  ok 1
+>>> 578f0078 s1 DROP PROCEDURE p
+  ok 0
+>>> be5fb0ac s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (COERCIBILITY(NEW.x))
+  ok 0
+>>> 279c31d5 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 94ee4829 s1 DROP TRIGGER tr
+  ok 0
+>>> ba574ce5 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (COERCIBILITY(OLD.x))
+  ok 0
+>>> 313e9110 s1 DELETE FROM w
+  ok 1
+>>> 93ee4696 s1 DROP TRIGGER tr
+  ok 0
+>>> 323e92a3 s1 DELETE FROM w
+  ok 0
+>>> 95e14ae6 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  2
+  2
+  2
+  2
+  2
+  2
+  rows 6
+>>> fbca21ff s1 DELETE FROM log
+  ok 6
+>>> d1dfc21d s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> e37eee3b s1 SET @b = 'a'
+  ok 0
+>>> d23c7a19 s1 CALL p('a', @b)
+  ok 1
+>>> 588f020b s1 DROP PROCEDURE p
+  ok 0
+>>> 31ef4d8b s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (COLLATION(NEW.x))
+  ok 0
+>>> 269c3042 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 92ee4503 s1 DROP TRIGGER tr
+  ok 0
+>>> 344e5412 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (COLLATION(OLD.x))
+  ok 0
+>>> 333e9436 s1 DELETE FROM w
+  ok 1
+>>> 91ee4370 s1 DROP TRIGGER tr
+  ok 0
+>>> 343e95c9 s1 DELETE FROM w
+  ok 0
+>>> 96e14c79 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  rows 6
+>>> faca206c s1 DELETE FROM log
+  ok 6
+>>> 5813b2df s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> e47eefce s1 SET @b = 'a'
+  ok 0
+>>> cf3c7560 s1 CALL p('a', @b)
+  ok 1
+>>> 598f039e s1 DROP PROCEDURE p
+  ok 0
+>>> a9363fba s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT(NEW.x, 'b'))
+  ok 0
+>>> 259c2eaf s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 98ee4e75 s1 DROP TRIGGER tr
+  ok 0
+>>> d823be6d s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT(OLD.x, 'b'))
+  ok 0
+>>> 353e975c s1 DELETE FROM w
+  ok 1
+>>> 97ee4ce2 s1 DROP TRIGGER tr
+  ok 0
+>>> 363e98ef s1 DELETE FROM w
+  ok 0
+>>> 93e147c0 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  ab
+  ab
+  ab
+  \N
+  ab
+  ab
+  rows 6
+>>> fdca2525 s1 DELETE FROM log
+  ok 6
+>>> d94bd7b1 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> e57ef161 s1 SET @b = 'a'
+  ok 0
+>>> d03c76f3 s1 CALL p('a', @b)
+  ok 1
+>>> 5a8f0531 s1 DROP PROCEDURE p
+  ok 0
+>>> 031bf92f s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (NEW.x = 'a')
+  ok 0
+>>> 249c2d1c s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 96ee4b4f s1 DROP TRIGGER tr
+  ok 0
+>>> 59adb3bc s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (OLD.x = 'a')
+  ok 0
+>>> 373e9a82 s1 DELETE FROM w
+  ok 1
+>>> 95ee49bc s1 DROP TRIGGER tr
+  ok 0
+>>> 383e9c15 s1 DELETE FROM w
+  ok 0
+>>> 94e14953 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> fcca2392 s1 DELETE FROM log
+  ok 6
+>>> 3614b89d s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> e67ef2f4 s1 SET @b = 'a'
+  ok 0
+>>> d53c7ed2 s1 CALL p('a', @b)
+  ok 1
+>>> 5b8f06c4 s1 DROP PROCEDURE p
+  ok 0
+>>> 8f2f5ce6 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (NEW.x LIKE '%a')
+  ok 0
+>>> 239c2b89 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 9cee54c1 s1 DROP TRIGGER tr
+  ok 0
+>>> 03212779 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (OLD.x LIKE '%a')
+  ok 0
+>>> 393e9da8 s1 DELETE FROM w
+  ok 1
+>>> 9bee532e s1 DROP TRIGGER tr
+  ok 0
+>>> 3a3e9f3b s1 DELETE FROM w
+  ok 0
+>>> 99e15132 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> f7ca1bb3 s1 DELETE FROM log
+  ok 6
+>>> 339645f1 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> e77ef487 s1 SET @b = 'a'
+  ok 0
+>>> d63c8065 s1 CALL p('a', @b)
+  ok 1
+>>> 5c8f0857 s1 DROP PROCEDURE p
+  ok 0
+>>> ca57ad8e s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (NEW.x IN ('a', 'b'))
+  ok 0
+>>> 229c29f6 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 86193752 s1 DROP TRIGGER tr
+  ok 0
+>>> f84f81a1 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (OLD.x IN ('a', 'b'))
+  ok 0
+>>> ab80bd69 s1 DELETE FROM w
+  ok 1
+>>> 871938e5 s1 DROP TRIGGER tr
+  ok 0
+>>> aa80bbd6 s1 DELETE FROM w
+  ok 0
+>>> 9ae152c5 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> f6ca1a20 s1 DELETE FROM log
+  ok 6
+>>> e78ce4a3 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> e87ef61a s1 SET @b = 'a'
+  ok 0
+>>> d33c7bac s1 CALL p('a', @b)
+  ok 1
+>>> 5d8f09ea s1 DROP PROCEDURE p
+  ok 0
+>>> 2f0b8dad s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT_WS('-', NEW.x, 
+  ok 0
+>>> 219c2863 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 8419342c s1 DROP TRIGGER tr
+  ok 0
+>>> 2f50b388 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT_WS('-', OLD.x, 
+  ok 0
+>>> a980ba43 s1 DELETE FROM w
+  ok 1
+>>> 851935bf s1 DROP TRIGGER tr
+  ok 0
+>>> a880b8b0 s1 DELETE FROM w
+  ok 0
+>>> 97e14e0c s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  a-1-b
+  a-1-b
+  a-1-b
+  1-b
+  a-1-b
+  a-1-b
+  rows 6
+>>> f9ca1ed9 s1 DELETE FROM log
+  ok 6
+>>> 20408e25 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> e97ef7ad s1 SET @b = 'a'
+  ok 0
+>>> d43c7d3f s1 CALL p('a', @b)
+  ok 1
+>>> 5e8f0b7d s1 DROP PROCEDURE p
+  ok 0
+>>> 62cb4e6a s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (IF(1, NEW.x, 'b'))
+  ok 0
+>>> 209c26d0 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 82193106 s1 DROP TRIGGER tr
+  ok 0
+>>> 4e2b2105 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (IF(1, OLD.x, 'b'))
+  ok 0
+>>> af80c3b5 s1 DELETE FROM w
+  ok 1
+>>> 83193299 s1 DROP TRIGGER tr
+  ok 0
+>>> ae80c222 s1 DELETE FROM w
+  ok 0
+>>> 98e14f9f s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  a
+  a
+  a
+  \N
+  a
+  a
+  rows 6
+>>> f8ca1d46 s1 DELETE FROM log
+  ok 6
+>>> 7a2ec663 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> da7ee010 s1 SET @b = 'a'
+  ok 0
+>>> d93c851e s1 CALL p('a', @b)
+  ok 1
+>>> 4f8ef3e0 s1 DROP PROCEDURE p
+  ok 0
+>>> 2af5da2f s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (COALESCE(NEW.x, 'b'))
+  ok 0
+>>> 2f9c3e6d s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 80192de0 s1 DROP TRIGGER tr
+  ok 0
+>>> 97e2cf74 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (COALESCE(OLD.x, 'b'))
+  ok 0
+>>> ad80c08f s1 DELETE FROM w
+  ok 1
+>>> 81192f73 s1 DROP TRIGGER tr
+  ok 0
+>>> ac80befc s1 DELETE FROM w
+  ok 0
+>>> 9de1577e s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  a
+  a
+  a
+  b
+  a
+  a
+  rows 6
+>>> 03ca2e97 s1 DELETE FROM log
+  ok 6
+>>> daaee8dd s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> db7ee1a3 s1 SET @b = 'a'
+  ok 0
+>>> da3c86b1 s1 CALL p('a', @b)
+  ok 1
+>>> 508ef573 s1 DROP PROCEDURE p
+  ok 0
+>>> 9bd719ac s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (REPLACE(NEW.x, 'a', 'c
+  ok 0
+>>> 2e9c3cda s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 8e1943ea s1 DROP TRIGGER tr
+  ok 0
+>>> f3b6b6e9 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (REPLACE(OLD.x, 'a', 'c
+  ok 0
+>>> b380ca01 s1 DELETE FROM w
+  ok 1
+>>> 8f19457d s1 DROP TRIGGER tr
+  ok 0
+>>> b280c86e s1 DELETE FROM w
+  ok 0
+>>> 9ee15911 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  c
+  c
+  c
+  \N
+  c
+  c
+  rows 6
+>>> 02ca2d04 s1 DELETE FROM log
+  ok 6
+>>> cc9ec3c9 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 2bd0bb51 s1 SET @b = 'a'
+  ok 0
+>>> 1e344e8b s1 CALL p('a', @b)
+  ok 1
+>>> a42082e1 s1 DROP PROCEDURE p
+  ok 0
+>>> acc5a7d7 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT COUNT(*) FROM 
+  ok 0
+>>> 39e04376 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 8016ef49 s1 DROP TRIGGER tr
+  ok 0
+>>> 93b74622 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT COUNT(*) FROM 
+  ok 0
+>>> b1830572 s1 DELETE FROM w
+  ok 1
+>>> 7f16edb6 s1 DROP TRIGGER tr
+  ok 0
+>>> b2830705 s1 DELETE FROM w
+  ok 0
+>>> cdab16eb s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  1
+  1
+  1
+  0
+  1
+  1
+  rows 6
+>>> 2830f0d4 s1 DELETE FROM log
+  ok 6
+>>> 2ce97b89 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 2ad0b9be s1 SET @b = 'a'
+  ok 0
+>>> 1d344cf8 s1 CALL p('a', @b)
+  error 1267 HY000 Illegal mix of collations (utf8mb4_unicode_ci,IMPLICIT) and (utf8mb4_0900_ai_ci,IMPLICIT) for operation '='
+>>> a320814e s1 DROP PROCEDURE p
+  ok 0
+>>> c002821e s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT COUNT(*) FROM 
+  ok 0
+>>> 3ae04509 s1 INSERT INTO w VALUES (1, 'a')
+  error 1267 HY000 Illegal mix of collations (utf8mb4_unicode_ci,IMPLICIT) and (utf8mb4_0900_ai_ci,IMPLICIT) for operation '='
+>>> 7e16ec23 s1 DROP TRIGGER tr
+  ok 0
+>>> f010afd3 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT COUNT(*) FROM 
+  ok 0
+>>> af83024c s1 DELETE FROM w
+  ok 0
+>>> 7d16ea90 s1 DROP TRIGGER tr
+  ok 0
+>>> b08303df s1 DELETE FROM w
+  ok 0
+>>> ccab1558 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  rows 0
+>>> 2930f267 s1 DELETE FROM log
+  ok 0
+>>> 4517cb3b s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 29d0b82b s1 SET @b = 'a'
+  ok 0
+>>> 203451b1 s1 CALL p('a', @b)
+  ok 1
+>>> a2207fbb s1 DROP PROCEDURE p
+  ok 0
+>>> 2279371e s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT v LIKE NEW.x F
+  ok 0
+>>> 37e04050 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 8416f595 s1 DROP TRIGGER tr
+  ok 0
+>>> b4c3992f s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT v LIKE OLD.x F
+  ok 0
+>>> ad82ff26 s1 DELETE FROM w
+  ok 1
+>>> 8316f402 s1 DROP TRIGGER tr
+  ok 0
+>>> ae8300b9 s1 DELETE FROM w
+  ok 0
+>>> cfab1a11 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> 2a30f3fa s1 DELETE FROM log
+  ok 6
+>>> 6c265c9f s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 28d0b698 s1 SET @b = 'a'
+  ok 0
+>>> 1f34501e s1 CALL p('a', @b)
+  ok 1
+>>> a1207e28 s1 DROP PROCEDURE p
+  ok 0
+>>> 19dd1478 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (COLLATION(CONCAT(NEW.x
+  ok 0
+>>> 38e041e3 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 8216f26f s1 DROP TRIGGER tr
+  ok 0
+>>> 3b899071 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (COLLATION(CONCAT(OLD.x
+  ok 0
+>>> ab82fc00 s1 DELETE FROM w
+  ok 1
+>>> 8116f0dc s1 DROP TRIGGER tr
+  ok 0
+>>> ac82fd93 s1 DELETE FROM w
+  ok 0
+>>> ceab187e s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  rows 6
+>>> 2b30f58d s1 DELETE FROM log
+  ok 6
+>>> 59ac77ef s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 2fd0c19d s1 SET @b = 'a'
+  ok 0
+>>> 223454d7 s1 CALL p('a', @b)
+  ok 1
+>>> a820892d s1 DROP PROCEDURE p
+  ok 0
+>>> 954c8567 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (GREATEST(NEW.x, 'b'))
+  ok 0
+>>> 3de049c2 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 8816fbe1 s1 DROP TRIGGER tr
+  ok 0
+>>> ba1de9d0 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (GREATEST(OLD.x, 'b'))
+  ok 0
+>>> b983120a s1 DELETE FROM w
+  ok 1
+>>> 8716fa4e s1 DROP TRIGGER tr
+  ok 0
+>>> ba83139d s1 DELETE FROM w
+  ok 0
+>>> d1ab1d37 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  b
+  b
+  b
+  \N
+  b
+  b
+  rows 6
+>>> 2430ea88 s1 DELETE FROM log
+  ok 6
+>>> b147d97d s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 2ed0c00a s1 SET @b = 'a'
+  ok 0
+>>> 21345344 s1 CALL p('a', @b)
+  ok 1
+>>> a720879a s1 DROP PROCEDURE p
+  ok 0
+>>> a15ad527 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (NEW.x BETWEEN 'a' AND 
+  ok 0
+>>> 3ee04b55 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> fa13ddc0 s1 DROP TRIGGER tr
+  ok 0
+>>> e2ea37f8 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (OLD.x BETWEEN 'a' AND 
+  ok 0
+>>> 378616fb s1 DELETE FROM w
+  ok 1
+>>> fb13df53 s1 DROP TRIGGER tr
+  ok 0
+>>> 36861568 s1 DELETE FROM w
+  ok 0
+>>> d0ab1ba4 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> 2530ec1b s1 DELETE FROM log
+  ok 6
+>>> 152eb737 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 2dd0be77 s1 SET @b = 'a'
+  ok 0
+>>> 243457fd s1 CALL p('a', @b)
+  ok 1
+>>> a6208607 s1 DROP PROCEDURE p
+  ok 0
+>>> 3f100227 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT(NEW.x, 1))
+  ok 0
+>>> 3be0469c s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> fc13e0e6 s1 DROP TRIGGER tr
+  ok 0
+>>> 4ca0e628 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT(OLD.x, 1))
+  ok 0
+>>> 39861a21 s1 DELETE FROM w
+  ok 1
+>>> fd13e279 s1 DROP TRIGGER tr
+  ok 0
+>>> 3886188e s1 DELETE FROM w
+  ok 0
+>>> d3ab205d s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  a1
+  a1
+  a1
+  \N
+  a1
+  a1
+  rows 6
+>>> 2630edae s1 DELETE FROM log
+  ok 6
+>>> b8f3965d s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 2cd0bce4 s1 SET @b = 'a'
+  ok 0
+>>> 2334566a s1 CALL p('a', @b)
+  ok 1
+>>> a5208474 s1 DROP PROCEDURE p
+  ok 0
+>>> 2a259d99 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (LOCATE('a', NEW.x))
+  ok 0
+>>> 3ce0482f s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> fe13e40c s1 DROP TRIGGER tr
+  ok 0
+>>> 0532ded4 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (LOCATE('a', OLD.x))
+  ok 0
+>>> 3b861d47 s1 DELETE FROM w
+  ok 1
+>>> ff13e59f s1 DROP TRIGGER tr
+  ok 0
+>>> 3a861bb4 s1 DELETE FROM w
+  ok 0
+>>> d2ab1eca s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 45 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> 2730ef41 s1 DELETE FROM log
+  ok 6
+>>> 39e5b7c7 s1 SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci
+  ok 0
+>>> 93155450 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 23d0aeb9 s1 SET @b = 'a'
+  ok 0
+>>> 163441f3 s1 CALL p('a', @b)
+  ok 1
+>>> 9c207649 s1 DROP PROCEDURE p
+  ok 0
+>>> bf5fb23f s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (COERCIBILITY(NEW.x))
+  ok 0
+>>> 41e0500e s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 0013e732 s1 DROP TRIGGER tr
+  ok 0
+>>> b9574b52 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (COERCIBILITY(OLD.x))
+  ok 0
+>>> 3d86206d s1 DELETE FROM w
+  ok 1
+>>> 0113e8c5 s1 DROP TRIGGER tr
+  ok 0
+>>> 3c861eda s1 DELETE FROM w
+  ok 0
+>>> c5ab0a53 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  2
+  2
+  2
+  2
+  2
+  2
+  rows 6
+>>> 2030e43c s1 DELETE FROM log
+  ok 6
+>>> d0dfc08a s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 22d0ad26 s1 SET @b = 'a'
+  ok 0
+>>> 15344060 s1 CALL p('a', @b)
+  ok 1
+>>> 9b2074b6 s1 DROP PROCEDURE p
+  ok 0
+>>> 30ef4bf8 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (COLLATION(NEW.x))
+  ok 0
+>>> 42e051a1 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 0213ea58 s1 DROP TRIGGER tr
+  ok 0
+>>> 354e55a5 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (COLLATION(OLD.x))
+  ok 0
+>>> 2f860a63 s1 DELETE FROM w
+  ok 1
+>>> 0313ebeb s1 DROP TRIGGER tr
+  ok 0
+>>> 2e8608d0 s1 DELETE FROM w
+  ok 0
+>>> c4ab08c0 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  rows 6
+>>> 2130e5cf s1 DELETE FROM log
+  ok 6
+>>> 5713b14c s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> b1d3ccda s1 SET @b = 'a'
+  ok 0
+>>> 8c2cacf0 s1 CALL p('a', @b)
+  ok 1
+>>> aa22caea s1 DROP PROCEDURE p
+  ok 0
+>>> aa36414d s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT(NEW.x, 'b'))
+  ok 0
+>>> d3dd644d s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 0425369f s1 DROP TRIGGER tr
+  ok 0
+>>> d723bcda s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT(OLD.x, 'b'))
+  ok 0
+>>> 3d885f04 s1 DELETE FROM w
+  ok 1
+>>> 0325350c s1 DROP TRIGGER tr
+  ok 0
+>>> 3e886097 s1 DELETE FROM w
+  ok 0
+>>> bba43ed0 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  ab
+  ab
+  ab
+  \N
+  ab
+  ab
+  rows 6
+>>> 9a38600f s1 DELETE FROM log
+  ok 6
+>>> d84bd61e s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> b2d3ce6d s1 SET @b = 'a'
+  ok 0
+>>> 8d2cae83 s1 CALL p('a', @b)
+  ok 1
+>>> ab22cc7d s1 DROP PROCEDURE p
+  ok 0
+>>> 021bf79c s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (NEW.x = 'a')
+  ok 0
+>>> d2dd62ba s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 062539c5 s1 DROP TRIGGER tr
+  ok 0
+>>> 5aadb54f s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (OLD.x = 'a')
+  ok 0
+>>> 3f88622a s1 DELETE FROM w
+  ok 1
+>>> 05253832 s1 DROP TRIGGER tr
+  ok 0
+>>> 408863bd s1 DELETE FROM w
+  ok 0
+>>> bca44063 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> 99385e7c s1 DELETE FROM log
+  ok 6
+>>> 3514b70a s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> afd3c9b4 s1 SET @b = 'a'
+  ok 0
+>>> 8e2cb016 s1 CALL p('a', @b)
+  ok 1
+>>> a822c7c4 s1 DROP PROCEDURE p
+  ok 0
+>>> 902f5e79 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (NEW.x LIKE '%a')
+  ok 0
+>>> d1dd6127 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 00253053 s1 DROP TRIGGER tr
+  ok 0
+>>> 022125e6 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (OLD.x LIKE '%a')
+  ok 0
+>>> 398858b8 s1 DELETE FROM w
+  ok 1
+>>> ff252ec0 s1 DROP TRIGGER tr
+  ok 0
+>>> 3a885a4b s1 DELETE FROM w
+  ok 0
+>>> bda441f6 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> 9c386335 s1 DELETE FROM log
+  ok 6
+>>> 3296445e s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> b0d3cb47 s1 SET @b = 'a'
+  ok 0
+>>> 8f2cb1a9 s1 CALL p('a', @b)
+  ok 1
+>>> a922c957 s1 DROP PROCEDURE p
+  ok 0
+>>> cb57af21 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (NEW.x IN ('a', 'b'))
+  ok 0
+>>> d0dd5f94 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 02253379 s1 DROP TRIGGER tr
+  ok 0
+>>> f74f800e s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (OLD.x IN ('a', 'b'))
+  ok 0
+>>> 3b885bde s1 DELETE FROM w
+  ok 1
+>>> 012531e6 s1 DROP TRIGGER tr
+  ok 0
+>>> 3c885d71 s1 DELETE FROM w
+  ok 0
+>>> bea44389 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> 9b3861a2 s1 DELETE FROM log
+  ok 6
+>>> e68ce310 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> add3c68e s1 SET @b = 'a'
+  ok 0
+>>> 902cb33c s1 CALL p('a', @b)
+  ok 1
+>>> a622c49e s1 DROP PROCEDURE p
+  ok 0
+>>> 2e0b8c1a s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT_WS('-', NEW.x, 
+  ok 0
+>>> cfdd5e01 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 0c254337 s1 DROP TRIGGER tr
+  ok 0
+>>> 3050b51b s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT_WS('-', OLD.x, 
+  ok 0
+>>> 3588526c s1 DELETE FROM w
+  ok 1
+>>> 0b2541a4 s1 DROP TRIGGER tr
+  ok 0
+>>> 368853ff s1 DELETE FROM w
+  ok 0
+>>> bfa4451c s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  a-1-b
+  a-1-b
+  a-1-b
+  1-b
+  a-1-b
+  a-1-b
+  rows 6
+>>> 963859c3 s1 DELETE FROM log
+  ok 6
+>>> 1f408c92 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> aed3c821 s1 SET @b = 'a'
+  ok 0
+>>> 912cb4cf s1 CALL p('a', @b)
+  ok 1
+>>> a722c631 s1 DROP PROCEDURE p
+  ok 0
+>>> 63cb4ffd s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (IF(1, NEW.x, 'b'))
+  ok 0
+>>> cedd5c6e s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> fe22ee96 s1 DROP TRIGGER tr
+  ok 0
+>>> 4d2b1f72 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (IF(1, OLD.x, 'b'))
+  ok 0
+>>> 438aa70d s1 DELETE FROM w
+  ok 1
+>>> ff22f029 s1 DROP TRIGGER tr
+  ok 0
+>>> 428aa57a s1 DELETE FROM w
+  ok 0
+>>> c0a446af s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  a
+  a
+  a
+  \N
+  a
+  a
+  rows 6
+>>> 95385830 s1 DELETE FROM log
+  ok 6
+>>> 792ec4d0 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> abd3c368 s1 SET @b = 'a'
+  ok 0
+>>> 922cb662 s1 CALL p('a', @b)
+  ok 1
+>>> a422c178 s1 DROP PROCEDURE p
+  ok 0
+>>> 29f5d89c s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (COALESCE(NEW.x, 'b'))
+  ok 0
+>>> cddd5adb s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> fc22eb70 s1 DROP TRIGGER tr
+  ok 0
+>>> 98e2d107 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (COALESCE(OLD.x, 'b'))
+  ok 0
+>>> 418aa3e7 s1 DELETE FROM w
+  ok 1
+>>> fd22ed03 s1 DROP TRIGGER tr
+  ok 0
+>>> 408aa254 s1 DELETE FROM w
+  ok 0
+>>> c1a44842 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  a
+  a
+  a
+  b
+  a
+  a
+  rows 6
+>>> 98385ce9 s1 DELETE FROM log
+  ok 6
+>>> d9aee74a s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> acd3c4fb s1 SET @b = 'a'
+  ok 0
+>>> 932cb7f5 s1 CALL p('a', @b)
+  ok 1
+>>> a522c30b s1 DROP PROCEDURE p
+  ok 0
+>>> 9cd71b3f s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (REPLACE(NEW.x, 'a', 'c
+  ok 0
+>>> ccdd5948 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 0222f4e2 s1 DROP TRIGGER tr
+  ok 0
+>>> f2b6b556 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (REPLACE(OLD.x, 'a', 'c
+  ok 0
+>>> 3f8aa0c1 s1 DELETE FROM w
+  ok 1
+>>> 0322f675 s1 DROP TRIGGER tr
+  ok 0
+>>> 3e8a9f2e s1 DELETE FROM w
+  ok 0
+>>> c2a449d5 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  c
+  c
+  c
+  \N
+  c
+  c
+  rows 6
+>>> 97385b56 s1 DELETE FROM log
+  ok 6
+>>> cb9ec236 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> a9d3c042 s1 SET @b = 'a'
+  ok 0
+>>> 942cb988 s1 CALL p('a', @b)
+  ok 1
+>>> a222be52 s1 DROP PROCEDURE p
+  ok 0
+>>> abc5a644 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT COUNT(*) FROM 
+  ok 0
+>>> cbdd57b5 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 0022f1bc s1 DROP TRIGGER tr
+  ok 0
+>>> 94b747b5 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT COUNT(*) FROM 
+  ok 0
+>>> 3d8a9d9b s1 DELETE FROM w
+  ok 1
+>>> 0122f34f s1 DROP TRIGGER tr
+  ok 0
+>>> 3c8a9c08 s1 DELETE FROM w
+  ok 0
+>>> c3a44b68 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  1
+  1
+  1
+  0
+  1
+  1
+  rows 6
+>>> a2386ca7 s1 DELETE FROM log
+  ok 6
+>>> 2be979f6 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> aad3c1d5 s1 SET @b = 'a'
+  ok 0
+>>> 952cbb1b s1 CALL p('a', @b)
+  error 1267 HY000 Illegal mix of collations (utf8mb4_unicode_ci,IMPLICIT) and (utf8mb4_0900_ai_ci,IMPLICIT) for operation '='
+>>> a322bfe5 s1 DROP PROCEDURE p
+  ok 0
+>>> c10283b1 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT COUNT(*) FROM 
+  ok 0
+>>> cadd5622 s1 INSERT INTO w VALUES (1, 'a')
+  error 1267 HY000 Illegal mix of collations (utf8mb4_unicode_ci,IMPLICIT) and (utf8mb4_0900_ai_ci,IMPLICIT) for operation '='
+>>> 0622fb2e s1 DROP TRIGGER tr
+  ok 0
+>>> ef10ae40 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT COUNT(*) FROM 
+  ok 0
+>>> 3b8a9a75 s1 DELETE FROM w
+  ok 0
+>>> 0722fcc1 s1 DROP TRIGGER tr
+  ok 0
+>>> 3a8a98e2 s1 DELETE FROM w
+  ok 0
+>>> c4a44cfb s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  rows 0
+>>> a1386b14 s1 DELETE FROM log
+  ok 0
+>>> 4417c9a8 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 97d5e283 s1 SET @b = 'a'
+  ok 0
+>>> 922ef4f9 s1 CALL p('a', @b)
+  ok 1
+>>> 9024e093 s1 DROP PROCEDURE p
+  ok 0
+>>> 237938b1 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT v LIKE NEW.x F
+  ok 0
+>>> cddb1c44 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 1820d8ed s1 DROP TRIGGER tr
+  ok 0
+>>> b3c3979c s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT v LIKE OLD.x F
+  ok 0
+>>> a98d8636 s1 DELETE FROM w
+  ok 1
+>>> 1720d75a s1 DROP TRIGGER tr
+  ok 0
+>>> aa8d87c9 s1 DELETE FROM w
+  ok 0
+>>> c1a686d9 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> 94361806 s1 DELETE FROM log
+  ok 6
+>>> 6b265b0c s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 96d5e0f0 s1 SET @b = 'a'
+  ok 0
+>>> 912ef366 s1 CALL p('a', @b)
+  ok 1
+>>> 8f24df00 s1 DROP PROCEDURE p
+  ok 0
+>>> 1add160b s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (COLLATION(CONCAT(NEW.x
+  ok 0
+>>> cedb1dd7 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 1620d5c7 s1 DROP TRIGGER tr
+  ok 0
+>>> 3a898ede s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (COLLATION(CONCAT(OLD.x
+  ok 0
+>>> a78d8310 s1 DELETE FROM w
+  ok 1
+>>> 1520d434 s1 DROP TRIGGER tr
+  ok 0
+>>> a88d84a3 s1 DELETE FROM w
+  ok 0
+>>> c0a68546 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  rows 6
+>>> 95361999 s1 DELETE FROM log
+  ok 6
+>>> 58ac765c s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 99d5e5a9 s1 SET @b = 'a'
+  ok 0
+>>> 902ef1d3 s1 CALL p('a', @b)
+  ok 1
+>>> 9224e3b9 s1 DROP PROCEDURE p
+  ok 0
+>>> 944c83d4 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (GREATEST(NEW.x, 'b'))
+  ok 0
+>>> cfdb1f6a s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 1420d2a1 s1 DROP TRIGGER tr
+  ok 0
+>>> bb1deb63 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (GREATEST(OLD.x, 'b'))
+  ok 0
+>>> ad8d8c82 s1 DELETE FROM w
+  ok 1
+>>> 1320d10e s1 DROP TRIGGER tr
+  ok 0
+>>> ae8d8e15 s1 DELETE FROM w
+  ok 0
+>>> bfa683b3 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  b
+  b
+  b
+  \N
+  b
+  b
+  rows 6
+>>> 923614e0 s1 DELETE FROM log
+  ok 6
+>>> b047d7ea s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 98d5e416 s1 SET @b = 'a'
+  ok 0
+>>> 8f2ef040 s1 CALL p('a', @b)
+  ok 1
+>>> 9124e226 s1 DROP PROCEDURE p
+  ok 0
+>>> a05ad394 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (NEW.x BETWEEN 'a' AND 
+  ok 0
+>>> d0db20fd s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 1220cf7b s1 DROP TRIGGER tr
+  ok 0
+>>> e3ea398b s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (OLD.x BETWEEN 'a' AND 
+  ok 0
+>>> ab8d895c s1 DELETE FROM w
+  ok 1
+>>> 1120cde8 s1 DROP TRIGGER tr
+  ok 0
+>>> ac8d8aef s1 DELETE FROM w
+  ok 0
+>>> bea68220 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> 93361673 s1 DELETE FROM log
+  ok 6
+>>> 142eb5a4 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 9bd5e8cf s1 SET @b = 'a'
+  ok 0
+>>> 962efb45 s1 CALL p('a', @b)
+  ok 1
+>>> 9424e6df s1 DROP PROCEDURE p
+  ok 0
+>>> 3e100094 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT(NEW.x, 1))
+  ok 0
+>>> c9db15f8 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 1020cc55 s1 DROP TRIGGER tr
+  ok 0
+>>> 4da0e7bb s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT(OLD.x, 1))
+  ok 0
+>>> b18d92ce s1 DELETE FROM w
+  ok 1
+>>> 0f20cac2 s1 DROP TRIGGER tr
+  ok 0
+>>> b28d9461 s1 DELETE FROM w
+  ok 0
+>>> c5a68d25 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  a1
+  a1
+  a1
+  \N
+  a1
+  a1
+  rows 6
+>>> 98361e52 s1 DELETE FROM log
+  ok 6
+>>> b7f394ca s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 9ad5e73c s1 SET @b = 'a'
+  ok 0
+>>> 952ef9b2 s1 CALL p('a', @b)
+  ok 1
+>>> 9324e54c s1 DROP PROCEDURE p
+  ok 0
+>>> 29259c06 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (LOCATE('a', NEW.x))
+  ok 0
+>>> cadb178b s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 921dc764 s1 DROP TRIGGER tr
+  ok 0
+>>> 0632e067 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (LOCATE('a', OLD.x))
+  ok 0
+>>> af8fce3f s1 DELETE FROM w
+  ok 1
+>>> 931dc8f7 s1 DROP TRIGGER tr
+  ok 0
+>>> ae8fccac s1 DELETE FROM w
+  ok 0
+>>> c4a68b92 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 224 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> 99361fe5 s1 DELETE FROM log
+  ok 6
+>>> 629208c4 s1 SET NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci
+  ok 0
+>>> 96155909 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 9dd5ebf5 s1 SET @b = 'a'
+  ok 0
+>>> 942ef81f s1 CALL p('a', @b)
+  ok 1
+>>> 9624ea05 s1 DROP PROCEDURE p
+  ok 0
+>>> c05fb3d2 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (COERCIBILITY(NEW.x))
+  ok 0
+>>> cbdb191e s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 941dca8a s1 DROP TRIGGER tr
+  ok 0
+>>> b85749bf s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (COERCIBILITY(OLD.x))
+  ok 0
+>>> b18fd165 s1 DELETE FROM w
+  ok 1
+>>> 951dcc1d s1 DROP TRIGGER tr
+  ok 0
+>>> b08fcfd2 s1 DELETE FROM w
+  ok 0
+>>> c3a689ff s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  2
+  2
+  2
+  2
+  2
+  2
+  rows 6
+>>> 96361b2c s1 DELETE FROM log
+  ok 6
+>>> cfdfbef7 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 9cd5ea62 s1 SET @b = 'a'
+  ok 0
+>>> 932ef68c s1 CALL p('a', @b)
+  ok 1
+>>> 9524e872 s1 DROP PROCEDURE p
+  ok 0
+>>> 33ef50b1 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (COLLATION(NEW.x))
+  ok 0
+>>> ccdb1ab1 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 8e1dc118 s1 DROP TRIGGER tr
+  ok 0
+>>> 324e50ec s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (COLLATION(OLD.x))
+  ok 0
+>>> ab8fc7f3 s1 DELETE FROM w
+  ok 1
+>>> 8f1dc2ab s1 DROP TRIGGER tr
+  ok 0
+>>> aa8fc660 s1 DELETE FROM w
+  ok 0
+>>> c2a6886c s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  rows 6
+>>> 97361cbf s1 DELETE FROM log
+  ok 6
+>>> 5a13b605 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 9fd5ef1b s1 SET @b = 'a'
+  ok 0
+>>> 9a2f0191 s1 CALL p('a', @b)
+  ok 1
+>>> 9824ed2b s1 DROP PROCEDURE p
+  ok 0
+>>> a7363c94 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT(NEW.x, 'b'))
+  ok 0
+>>> c5db0fac s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 901dc43e s1 DROP TRIGGER tr
+  ok 0
+>>> d623bb47 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT(OLD.x, 'b'))
+  ok 0
+>>> ad8fcb19 s1 DELETE FROM w
+  ok 1
+>>> 911dc5d1 s1 DROP TRIGGER tr
+  ok 0
+>>> ac8fc986 s1 DELETE FROM w
+  ok 0
+>>> c9a69371 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  ab
+  ab
+  ab
+  \N
+  ab
+  ab
+  rows 6
+>>> 9c36249e s1 DELETE FROM log
+  ok 6
+>>> d74bd48b s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 9ed5ed88 s1 SET @b = 'a'
+  ok 0
+>>> 992efffe s1 CALL p('a', @b)
+  ok 1
+>>> 9724eb98 s1 DROP PROCEDURE p
+  ok 0
+>>> 051bfc55 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (NEW.x = 'a')
+  ok 0
+>>> c6db113f s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 8a1dbacc s1 DROP TRIGGER tr
+  ok 0
+>>> 5badb6e2 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (OLD.x = 'a')
+  ok 0
+>>> b78fdad7 s1 DELETE FROM w
+  ok 1
+>>> 8b1dbc5f s1 DROP TRIGGER tr
+  ok 0
+>>> b68fd944 s1 DELETE FROM w
+  ok 0
+>>> c8a691de s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> 9d362631 s1 DELETE FROM log
+  ok 6
+>>> 3414b577 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 9dd82a8c s1 SET @b = 'a'
+  ok 0
+>>> 903bbdc6 s1 CALL p('a', @b)
+  ok 1
+>>> 1627f21c s1 DROP PROCEDURE p
+  ok 0
+>>> 8d2f59c0 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (NEW.x LIKE '%a')
+  ok 0
+>>> c7d8d43b s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> fc2fb763 s1 DROP TRIGGER tr
+  ok 0
+>>> 01212453 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (OLD.x LIKE '%a')
+  ok 0
+>>> b5921648 s1 DELETE FROM w
+  ok 1
+>>> fb2fb5d0 s1 DROP TRIGGER tr
+  ok 0
+>>> b69217db s1 DELETE FROM w
+  ok 0
+>>> 3fb28626 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> 96294f39 s1 DELETE FROM log
+  ok 6
+>>> 319642cb s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 9ed82c1f s1 SET @b = 'a'
+  ok 0
+>>> 913bbf59 s1 CALL p('a', @b)
+  ok 1
+>>> 1727f3af s1 DROP PROCEDURE p
+  ok 0
+>>> c857aa68 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (NEW.x IN ('a', 'b'))
+  ok 0
+>>> c6d8d2a8 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> fe2fba89 s1 DROP TRIGGER tr
+  ok 0
+>>> f64f7e7b s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (OLD.x IN ('a', 'b'))
+  ok 0
+>>> b792196e s1 DELETE FROM w
+  ok 1
+>>> fd2fb8f6 s1 DROP TRIGGER tr
+  ok 0
+>>> b8921b01 s1 DELETE FROM w
+  ok 0
+>>> 40b287b9 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> 95294da6 s1 DELETE FROM log
+  ok 6
+>>> e98ce7c9 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 9fd82db2 s1 SET @b = 'a'
+  ok 0
+>>> 8e3bbaa0 s1 CALL p('a', @b)
+  ok 1
+>>> 1827f542 s1 DROP PROCEDURE p
+  ok 0
+>>> 2d0b8a87 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT_WS('-', NEW.x, 
+  ok 0
+>>> c9d8d761 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 002fbdaf s1 DROP TRIGGER tr
+  ok 0
+>>> 3150b6ae s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT_WS('-', OLD.x, 
+  ok 0
+>>> b9921c94 s1 DELETE FROM w
+  ok 1
+>>> ff2fbc1c s1 DROP TRIGGER tr
+  ok 0
+>>> ba921e27 s1 DELETE FROM w
+  ok 0
+>>> 3db28300 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  a-1-b
+  a-1-b
+  a-1-b
+  1-b
+  a-1-b
+  a-1-b
+  rows 6
+>>> 94294c13 s1 DELETE FROM log
+  ok 6
+>>> 1e408aff s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> a0d82f45 s1 SET @b = 'a'
+  ok 0
+>>> 8f3bbc33 s1 CALL p('a', @b)
+  ok 1
+>>> 1927f6d5 s1 DROP PROCEDURE p
+  ok 0
+>>> 60cb4b44 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (IF(1, NEW.x, 'b'))
+  ok 0
+>>> c8d8d5ce s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 022fc0d5 s1 DROP TRIGGER tr
+  ok 0
+>>> 4c2b1ddf s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (IF(1, OLD.x, 'b'))
+  ok 0
+>>> bb921fba s1 DELETE FROM w
+  ok 1
+>>> 012fbf42 s1 DROP TRIGGER tr
+  ok 0
+>>> bc92214d s1 DELETE FROM w
+  ok 0
+>>> 3eb28493 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  a
+  a
+  a
+  \N
+  a
+  a
+  rows 6
+>>> 93294a80 s1 DELETE FROM log
+  ok 6
+>>> 7c2ec989 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 99d82440 s1 SET @b = 'a'
+  ok 0
+>>> 943bc412 s1 CALL p('a', @b)
+  ok 1
+>>> 1227ebd0 s1 DROP PROCEDURE p
+  ok 0
+>>> 2cf5dd55 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (COALESCE(NEW.x, 'b'))
+  ok 0
+>>> cbd8da87 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 042fc3fb s1 DROP TRIGGER tr
+  ok 0
+>>> 99e2d29a s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (COALESCE(OLD.x, 'b'))
+  ok 0
+>>> ad9209b0 s1 DELETE FROM w
+  ok 1
+>>> 032fc268 s1 DROP TRIGGER tr
+  ok 0
+>>> ae920b43 s1 DELETE FROM w
+  ok 0
+>>> 43b28c72 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  a
+  a
+  a
+  b
+  a
+  a
+  rows 6
+>>> 9a295585 s1 DELETE FROM log
+  ok 6
+>>> d8aee5b7 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 9ad825d3 s1 SET @b = 'a'
+  ok 0
+>>> 953bc5a5 s1 CALL p('a', @b)
+  ok 1
+>>> 1327ed63 s1 DROP PROCEDURE p
+  ok 0
+>>> 9dd71cd2 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (REPLACE(NEW.x, 'a', 'c
+  ok 0
+>>> cad8d8f4 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 962cd83a s1 DROP TRIGGER tr
+  ok 0
+>>> f1b6b3c3 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (REPLACE(OLD.x, 'a', 'c
+  ok 0
+>>> bb945e51 s1 DELETE FROM w
+  ok 1
+>>> 972cd9cd s1 DROP TRIGGER tr
+  ok 0
+>>> ba945cbe s1 DELETE FROM w
+  ok 0
+>>> 44b28e05 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  c
+  c
+  c
+  \N
+  c
+  c
+  rows 6
+>>> 992953f2 s1 DELETE FROM log
+  ok 6
+>>> ca9ec0a3 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 9bd82766 s1 SET @b = 'a'
+  ok 0
+>>> 923bc0ec s1 CALL p('a', @b)
+  ok 1
+>>> 1427eef6 s1 DROP PROCEDURE p
+  ok 0
+>>> aec5aafd s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT COUNT(*) FROM 
+  ok 0
+>>> cdd8ddad s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 942cd514 s1 DROP TRIGGER tr
+  ok 0
+>>> 91b742fc s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT COUNT(*) FROM 
+  ok 0
+>>> b9945b2b s1 DELETE FROM w
+  ok 1
+>>> 952cd6a7 s1 DROP TRIGGER tr
+  ok 0
+>>> b8945998 s1 DELETE FROM w
+  ok 0
+>>> 41b2894c s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  1
+  1
+  1
+  0
+  1
+  1
+  rows 6
+>>> 9829525f s1 DELETE FROM log
+  ok 6
+>>> 2ae97863 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 9cd828f9 s1 SET @b = 'a'
+  ok 0
+>>> 933bc27f s1 CALL p('a', @b)
+  error 1267 HY000 Illegal mix of collations (utf8mb4_unicode_ci,IMPLICIT) and (utf8mb4_0900_ai_ci,IMPLICIT) for operation '='
+>>> 1527f089 s1 DROP PROCEDURE p
+  ok 0
+>>> be027ef8 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT COUNT(*) FROM 
+  ok 0
+>>> ccd8dc1a s1 INSERT INTO w VALUES (1, 'a')
+  error 1267 HY000 Illegal mix of collations (utf8mb4_unicode_ci,IMPLICIT) and (utf8mb4_0900_ai_ci,IMPLICIT) for operation '='
+>>> 922cd1ee s1 DROP TRIGGER tr
+  ok 0
+>>> f210b2f9 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT COUNT(*) FROM 
+  ok 0
+>>> bf94649d s1 DELETE FROM w
+  ok 0
+>>> 932cd381 s1 DROP TRIGGER tr
+  ok 0
+>>> be94630a s1 DELETE FROM w
+  ok 0
+>>> 42b28adf s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  rows 0
+>>> 972950cc s1 DELETE FROM log
+  ok 0
+>>> 4717ce61 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> a5d83724 s1 SET @b = 'a'
+  ok 0
+>>> 983bca5e s1 CALL p('a', @b)
+  ok 1
+>>> 1e27feb4 s1 DROP PROCEDURE p
+  ok 0
+>>> 207933f8 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT v LIKE NEW.x F
+  ok 0
+>>> bfd8c7a3 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 902ccec8 s1 DROP TRIGGER tr
+  ok 0
+>>> b6c39c55 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES ((SELECT v LIKE OLD.x F
+  ok 0
+>>> bd946177 s1 DELETE FROM w
+  ok 1
+>>> 912cd05b s1 DROP TRIGGER tr
+  ok 0
+>>> bc945fe4 s1 DELETE FROM w
+  ok 0
+>>> 47b292be s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> 9e295bd1 s1 DELETE FROM log
+  ok 6
+>>> 6e265fc5 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> a6d838b7 s1 SET @b = 'a'
+  ok 0
+>>> 993bcbf1 s1 CALL p('a', @b)
+  ok 1
+>>> 1f280047 s1 DROP PROCEDURE p
+  ok 0
+>>> 1bdd179e s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (COLLATION(CONCAT(NEW.x
+  ok 0
+>>> bed8c610 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 8e2ccba2 s1 DROP TRIGGER tr
+  ok 0
+>>> 39898d4b s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (COLLATION(CONCAT(OLD.x
+  ok 0
+>>> b39451b9 s1 DELETE FROM w
+  ok 1
+>>> 8f2ccd35 s1 DROP TRIGGER tr
+  ok 0
+>>> b2945026 s1 DELETE FROM w
+  ok 0
+>>> 48b29451 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  rows 6
+>>> 9d295a3e s1 DELETE FROM log
+  ok 6
+>>> 5bac7b15 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 23db3c15 s1 SET @b = 'a'
+  ok 0
+>>> 963e05cf s1 CALL p('a', @b)
+  ok 1
+>>> 1c2a3a25 s1 DROP PROCEDURE p
+  ok 0
+>>> 974c888d s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (GREATEST(NEW.x, 'b'))
+  ok 0
+>>> 41d5c2b2 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 7bb22f46 s1 DROP TRIGGER tr
+  ok 0
+>>> bc1decf6 s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (GREATEST(OLD.x, 'b'))
+  ok 0
+>>> 54aa131b s1 DELETE FROM w
+  ok 1
+>>> 7cb230d9 s1 DROP TRIGGER tr
+  ok 0
+>>> 53aa1188 s1 DELETE FROM w
+  ok 0
+>>> c5b597af s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  b
+  b
+  b
+  \N
+  b
+  b
+  rows 6
+>>> 90270730 s1 DELETE FROM log
+  ok 6
+>>> af47d657 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 22db3a82 s1 SET @b = 'a'
+  ok 0
+>>> 953e043c s1 CALL p('a', @b)
+  ok 1
+>>> 1b2a3892 s1 DROP PROCEDURE p
+  ok 0
+>>> a35ad84d s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (NEW.x BETWEEN 'a' AND 
+  ok 0
+>>> 42d5c445 s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 79b22c20 s1 DROP TRIGGER tr
+  ok 0
+>>> e4ea3b1e s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (OLD.x BETWEEN 'a' AND 
+  ok 0
+>>> 56aa1641 s1 DELETE FROM w
+  ok 1
+>>> 7ab22db3 s1 DROP TRIGGER tr
+  ok 0
+>>> 55aa14ae s1 DELETE FROM w
+  ok 0
+>>> c4b5961c s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> 912708c3 s1 DELETE FROM log
+  ok 6
+>>> 172eba5d s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 21db38ef s1 SET @b = 'a'
+  ok 0
+>>> 983e08f5 s1 CALL p('a', @b)
+  ok 1
+>>> 1a2a36ff s1 DROP PROCEDURE p
+  ok 0
+>>> 4110054d s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT(NEW.x, 1))
+  ok 0
+>>> 3fd5bf8c s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 7fb23592 s1 DROP TRIGGER tr
+  ok 0
+>>> 4ea0e94e s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (CONCAT(OLD.x, 1))
+  ok 0
+>>> 58aa1967 s1 DELETE FROM w
+  ok 1
+>>> 80b23725 s1 DROP TRIGGER tr
+  ok 0
+>>> 57aa17d4 s1 DELETE FROM w
+  ok 0
+>>> c7b59ad5 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  a1
+  a1
+  a1
+  \N
+  a1
+  a1
+  rows 6
+>>> 92270a56 s1 DELETE FROM log
+  ok 6
+>>> b6f39337 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 20db375c s1 SET @b = 'a'
+  ok 0
+>>> 973e0762 s1 CALL p('a', @b)
+  ok 1
+>>> 192a356c s1 DROP PROCEDURE p
+  ok 0
+>>> 28259a73 s1 CREATE TRIGGER tr BEFORE INSERT ON w FOR EACH ROW INSERT INTO log (z) VALUES (LOCATE('a', NEW.x))
+  ok 0
+>>> 40d5c11f s1 INSERT INTO w VALUES (1, 'a')
+  ok 1
+>>> 7db2326c s1 DROP TRIGGER tr
+  ok 0
+>>> 0732e1fa s1 CREATE TRIGGER tr BEFORE DELETE ON w FOR EACH ROW INSERT INTO log (z) VALUES (LOCATE('a', OLD.x))
+  ok 0
+>>> 5aaa1c8d s1 DELETE FROM w
+  ok 1
+>>> 7eb233ff s1 DROP TRIGGER tr
+  ok 0
+>>> 59aa1afa s1 DELETE FROM w
+  ok 0
+>>> c6b59942 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 255 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  1
+  1
+  rows 6
+>>> 93270be9 s1 DELETE FROM log
+  ok 6
+>>> 01ba621c s1 SET NAMES utf8mb4 COLLATE utf8mb4_bin
+  ok 0
+>>> 95155776 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 1fdb35c9 s1 SET @b = 'a'
+  ok 0
+>>> 923dff83 s1 CALL p('a', @b)
+  ok 1
+>>> 182a33d9 s1 DROP PROCEDURE p
+  ok 0
+>>> c1b59163 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  2
+  2
+  2
+  2
+  rows 4
+>>> 94270d7c s1 DELETE FROM log
+  ok 4
+>>> cedfbd64 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 1edb3436 s1 SET @b = 'a'
+  ok 0
+>>> 913dfdf0 s1 CALL p('a', @b)
+  ok 1
+>>> 172a3246 s1 DROP PROCEDURE p
+  ok 0
+>>> c0b58fd0 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  rows 4
+>>> 95270f0f s1 DELETE FROM log
+  ok 4
+>>> 5913b472 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 1ddb32a3 s1 SET @b = 'a'
+  ok 0
+>>> 943e02a9 s1 CALL p('a', @b)
+  ok 1
+>>> 162a30b3 s1 DROP PROCEDURE p
+  ok 0
+>>> c3b59489 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  ab
+  ab
+  ab
+  \N
+  rows 4
+>>> 962710a2 s1 DELETE FROM log
+  ok 4
+>>> d64bd2f8 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 1cdb3110 s1 SET @b = 'a'
+  ok 0
+>>> 933e0116 s1 CALL p('a', @b)
+  ok 1
+>>> 152a2f20 s1 DROP PROCEDURE p
+  ok 0
+>>> c2b592f6 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  rows 4
+>>> 97271235 s1 DELETE FROM log
+  ok 4
+>>> 3314b3e4 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 2bdb48ad s1 SET @b = 'a'
+  ok 0
+>>> 9e3e1267 s1 CALL p('a', @b)
+  ok 1
+>>> 242a46bd s1 DROP PROCEDURE p
+  ok 0
+>>> cdb5a447 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  rows 4
+>>> 982713c8 s1 DELETE FROM log
+  ok 4
+>>> 30964138 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 2adb471a s1 SET @b = 'a'
+  ok 0
+>>> 9d3e10d4 s1 CALL p('a', @b)
+  ok 1
+>>> 232a452a s1 DROP PROCEDURE p
+  ok 0
+>>> ccb5a2b4 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  rows 4
+>>> 9927155b s1 DELETE FROM log
+  ok 4
+>>> e88ce636 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 29dd841e s1 SET @b = 'a'
+  ok 0
+>>> 24369694 s1 CALL p('a', @b)
+  ok 1
+>>> 222c822e s1 DROP PROCEDURE p
+  ok 0
+>>> 53ae2874 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  a-1-b
+  a-1-b
+  a-1-b
+  1-b
+  rows 4
+>>> 222ea8cb s1 DELETE FROM log
+  ok 4
+>>> 1d40896c s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 2add85b1 s1 SET @b = 'a'
+  ok 0
+>>> 25369827 s1 CALL p('a', @b)
+  ok 1
+>>> 232c83c1 s1 DROP PROCEDURE p
+  ok 0
+>>> 54ae2a07 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  a
+  a
+  a
+  \N
+  rows 4
+>>> 212ea738 s1 DELETE FROM log
+  ok 4
+>>> 7b2ec7f6 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 27dd80f8 s1 SET @b = 'a'
+  ok 0
+>>> 263699ba s1 CALL p('a', @b)
+  ok 1
+>>> 202c7f08 s1 DROP PROCEDURE p
+  ok 0
+>>> 55ae2b9a s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  a
+  a
+  a
+  b
+  rows 4
+>>> 242eabf1 s1 DELETE FROM log
+  ok 4
+>>> d7aee424 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 28dd828b s1 SET @b = 'a'
+  ok 0
+>>> 27369b4d s1 CALL p('a', @b)
+  ok 1
+>>> 212c809b s1 DROP PROCEDURE p
+  ok 0
+>>> 56ae2d2d s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  c
+  c
+  c
+  \N
+  rows 4
+>>> 232eaa5e s1 DELETE FROM log
+  ok 4
+>>> c99ebf10 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 2ddd8a6a s1 SET @b = 'a'
+  ok 0
+>>> 20369048 s1 CALL p('a', @b)
+  ok 1
+>>> 262c887a s1 DROP PROCEDURE p
+  ok 0
+>>> 4fae2228 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  1
+  1
+  1
+  0
+  rows 4
+>>> 262eaf17 s1 DELETE FROM log
+  ok 4
+>>> 29e976d0 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 2edd8bfd s1 SET @b = 'a'
+  ok 0
+>>> 213691db s1 CALL p('a', @b)
+  error 1267 HY000 Illegal mix of collations (utf8mb4_unicode_ci,IMPLICIT) and (utf8mb4_0900_ai_ci,IMPLICIT) for operation '='
+>>> 272c8a0d s1 DROP PROCEDURE p
+  ok 0
+>>> 50ae23bb s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  rows 0
+>>> 252ead84 s1 DELETE FROM log
+  ok 0
+>>> 4617ccce s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 2bdd8744 s1 SET @b = 'a'
+  ok 0
+>>> 2236936e s1 CALL p('a', @b)
+  ok 1
+>>> 242c8554 s1 DROP PROCEDURE p
+  ok 0
+>>> 51ae254e s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  rows 4
+>>> 282eb23d s1 DELETE FROM log
+  ok 4
+>>> 6d265e32 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 2cdd88d7 s1 SET @b = 'a'
+  ok 0
+>>> 23369501 s1 CALL p('a', @b)
+  ok 1
+>>> 252c86e7 s1 DROP PROCEDURE p
+  ok 0
+>>> 52ae26e1 s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  utf8mb4_0900_ai_ci
+  rows 4
+>>> 272eb0aa s1 DELETE FROM log
+  ok 4
+>>> 5aac7982 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 21dd7786 s1 SET @b = 'a'
+  ok 0
+>>> 1c3689fc s1 CALL p('a', @b)
+  ok 1
+>>> 1a2c7596 s1 DROP PROCEDURE p
+  ok 0
+>>> 4bae1bdc s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  b
+  b
+  b
+  \N
+  rows 4
+>>> 1a2e9c33 s1 DELETE FROM log
+  ok 4
+>>> ae47d4c4 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 22dd7919 s1 SET @b = 'a'
+  ok 0
+>>> 1d368b8f s1 CALL p('a', @b)
+  ok 1
+>>> 1b2c7729 s1 DROP PROCEDURE p
+  ok 0
+>>> 4cae1d6f s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  rows 4
+>>> 192e9aa0 s1 DELETE FROM log
+  ok 4
+>>> 162eb8ca s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 2fdfcc27 s1 SET @b = 'a'
+  ok 0
+>>> 2a38de9d s1 CALL p('a', @b)
+  ok 1
+>>> 282eca37 s1 DROP PROCEDURE p
+  ok 0
+>>> 59b0707d s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  a1
+  a1
+  a1
+  \N
+  rows 4
+>>> 1c2c60c2 s1 DELETE FROM log
+  ok 4
+>>> b5f391a4 s1 CREATE PROCEDURE p(a VARCHAR(20), INOUT b VARCHAR(20)) BEGIN DECLARE x VARCHAR(20) DEFAULT 'a'; INSE
+  ok 0
+>>> 2edfca94 s1 SET @b = 'a'
+  ok 0
+>>> 2938dd0a s1 CALL p('a', @b)
+  ok 1
+>>> 272ec8a4 s1 DROP PROCEDURE p
+  ok 0
+>>> 58b06eea s1 SELECT z FROM log ORDER BY id
+# z var_string(320) charset 46 from test.log
+  = z
+  1
+  1
+  1
+  \N
+  rows 4
+>>> 1d2c6255 s1 DELETE FROM log
+  ok 4
+>>> e76b190c s1 SET NAMES utf8mb4
+  ok 0
+>>> 3fdd1fa4 s1 CREATE PROCEDURE q() BEGIN DECLARE x VARCHAR(20); DECLARE k CURSOR FOR SELECT v FROM c ORDER BY id; 
+  ok 0
+>>> ce8019bd s1 SET NAMES utf8mb4 COLLATE utf8mb4_general_ci
+  ok 0
+>>> df623eac s1 CALL q()
+# CONCAT(x, 'b') var_string(84,31) charset 45
+# x = 'a' longlong(1) charset 63 binary
+# COERCIBILITY(x) longlong(10) charset 63 not_null binary
+  = CONCAT(x, 'b') | x = 'a' | COERCIBILITY(x)
+  ab | 1 | 2
+  rows 1
+  ok 1
+>>> 487895b9 s1 SELECT * FROM c ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c
+# v var_string(80) charset 45 multiple_key part_key from test.c
+# u var_string(80) charset 45 from test.c
+  = id | v | u
+  2 | b | b
+  rows 1
+>>> e86b1a9f s1 SET NAMES utf8mb4
+  ok 0
+>>> b675e623 s1 DROP PROCEDURE q
+  ok 0
+>>> 917000fb s1 DROP TABLE c, log, w
+  ok 0

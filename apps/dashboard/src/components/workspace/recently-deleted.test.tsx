@@ -1,6 +1,8 @@
+import { auto, desksState } from "@/lib/desks";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { forgetKnown } from "@/lib/known";
+import { resetOrgs } from "@/lib/org-scope";
 import { RecentlyDeleted } from "./recently-deleted";
 
 const H = 3_600_000;
@@ -25,6 +27,7 @@ function server(answers: Record<string, () => Answer>) {
 afterEach(() => {
   cleanup();
   forgetKnown();
+  resetOrgs();
   here.projects = [];
   here.kinds = new Set();
   vi.unstubAllGlobals();
@@ -39,7 +42,7 @@ it("brings a deleted project back, under a new name when another one has its own
     "GET /v1/secrets/deleted": () => ({ body: [{ project: "prj_1", name: "shop", deleted_at: gone.deleted_at, deleted_by: "usr_2", purge_at: gone.until }] }),
     "POST /v1/workspace/projects/prj_1/restore": () => (taken ? { status: 409, body: { error: "a project named shop is there already", code: "name_taken" } } : { body: { project: { id: "prj_1", name: "shop-old" }, rotation_failed: [] } }),
   });
-  render(<RecentlyDeleted scope="personal" />);
+  render(<RecentlyDeleted desk={desksState().desks[0]} />);
   expect(await screen.findByText(/Deleted by iris 3 hours ago\. Gone for good in 4 days\. Comes back with its 2 people, its Secrets \(3 secrets\) and an empty canvas\./)).toHaveTextContent("3 access tokens open it again: ci and 2 more.");
   expect(screen.getByRole("link", { name: "ci" })).toHaveAttribute("href", "/dashboard/access/tokens/tok_1");
 
@@ -58,7 +61,7 @@ it("still brings one back on a server that doesn't know /v1/workspace/deleted, t
     "GET /v1/secrets/deleted": () => ({ body: left }),
     "POST /v1/secrets/projects/prj_1/recover": () => ((left = []), { body: { project: "prj_1", name: "shop", recovered_at: Date.now(), rotated: 0, rotation_failed: [] } }),
   });
-  render(<RecentlyDeleted scope="personal" />);
+  render(<RecentlyDeleted desk={desksState().desks[0]} />);
   expect(await screen.findByText(/Gone for good in 4 days\. Comes back with its people, its Secrets and the cards that were still on its canvas\./)).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Bring it back" }));
   await waitFor(() => expect(screen.queryByText("Recently deleted")).toBeNull());
@@ -75,12 +78,13 @@ it("brings a deleted database back, says which project's it is, and asks nothing
     "GET /v1/mysql/databases": mysql,
     "POST /v1/sqlite/databases/sq-1/undelete": () => ((left = left.slice(1)), { body: {} }),
   });
-  // An organisation has its projects' alone.
-  const org = render(<RecentlyDeleted scope="org_1" />);
+  resetOrgs({ status: "ready", orgs: [{ id: "org_1", name: "acme", role: "owner" }] as never });
+  // An organisation's space has its projects' alone.
+  const org = render(<RecentlyDeleted desk={auto("org_1")} />);
   expect(await screen.findByText("orders in shop")).toBeInTheDocument();
   expect(screen.queryByText("alone")).toBeNull();
   org.unmount();
-  render(<RecentlyDeleted scope="personal" />);
+  render(<RecentlyDeleted desk={{ ...auto("personal"), all: ["personal", "org_1"] }} />);
   expect(await screen.findByText("alone")).toBeInTheDocument();
   expect(screen.getAllByText("SQLite database, deleted 3 hours ago. Gone for good in 4 days.")).toHaveLength(2);
   fireEvent.click(screen.getAllByRole("button", { name: "Bring it back" })[0]);

@@ -158,41 +158,45 @@ impl Code {
     }
 
     /// Note that a bot pushed or wrote `changeset` in `repo_id` (the blocker reads it).
-    pub(crate) fn record_bot_write(&self, repo_id: &str, changeset: &str, bot_id: &str) {
-        let done = self.db.sql().write(|c| {
+    /// Before it's anywhere it can land from: without the note it isn't written.
+    pub(crate) fn note_bot_write(&self, repo_id: &str, changeset: &str, bot_id: &str) -> Result<()> {
+        self.db.sql().write(|c| {
             c.execute("INSERT INTO bot_written (repo_id, changeset, bot_id, at) VALUES (?, ?, ?, ?) ON CONFLICT (repo_id, changeset) DO NOTHING", params![repo_id, changeset, bot_id, now()])
-        });
-        if let Err(e) = done {
-            tracing::warn!(repo = repo_id, error = %e, "bots: noting a bot's changeset");
-        }
+        })?;
+        Ok(())
+    }
+
+    /// Say it in the audit log of the org it was in.
+    pub(crate) fn audit_bot_write(&self, repo_id: &str, changeset: &str, bot_id: &str) {
         // A person's own bot writing in an org's repo is in the org's audit log (§4.7).
         let repo = self.db.repo_by_id(repo_id).ok().flatten().map(|r| r.full_name());
         super::assistant::audit_repo(self, bot_id, repo_id, None, "pushed", serde_json::json!({ "repo": repo, "changeset": changeset }));
     }
 
     /// The bot that wrote a changeset between `c`'s base and head, first-parent from its head.
-    pub(crate) fn bot_in(&self, r: &RepoRow, c: &Change) -> Option<String> {
+    pub(crate) fn bot_in(&self, r: &RepoRow, c: &Change) -> Result<Option<String>> {
         // Most repos hold no changeset a bot wrote: then there's nothing to walk. Every GitHub
         // sync checks each open change's blockers, and the walk reads a changeset a step.
-        let any = self.db.sql().query_row("SELECT 1 FROM bot_written WHERE repo_id = ? LIMIT 1", params![r.id], |_| Ok(())).optional();
-        if matches!(any, Ok(None)) {
-            return None;
+        let any = self.db.sql().query_row("SELECT 1 FROM bot_written WHERE repo_id = ? LIMIT 1", params![r.id], |_| Ok(())).optional()?;
+        if any.is_none() {
+            return Ok(None);
         }
-        let mut at = self.store.resolve(&r.id, &c.head).ok().flatten()?;
-        let base = self.store.resolve(&r.id, &c.base).ok().flatten();
+        let Some(mut at) = self.store.resolve(&r.id, &c.head)? else { return Ok(None) };
+        let base = self.store.resolve(&r.id, &c.base)?;
         for _ in 0..WALK {
             if Some(at) == base {
-                return None;
+                return Ok(None);
             }
             let id = crate::cs_id(&at);
             let bot: Option<String> =
-                self.db.sql().query_row("SELECT bot_id FROM bot_written WHERE repo_id = ? AND changeset = ?", params![r.id, id], |row| row.get(0)).optional().ok().flatten();
+                self.db.sql().query_row("SELECT bot_id FROM bot_written WHERE repo_id = ? AND changeset = ?", params![r.id, id], |row| row.get(0)).optional()?;
             if bot.is_some() {
-                return bot;
+                return Ok(bot);
             }
-            at = *self.store.meta(&r.id, &at).ok().flatten()?.cs.parents.first()?;
+            let Some(parent) = self.store.meta(&r.id, &at)?.and_then(|m| m.cs.parents.first().copied()) else { return Ok(None) };
+            at = parent;
         }
-        None
+        Ok(None)
     }
 
     /// [`bot_in`](Self::bot_in) of several changes, by change, with their heads and bases resolved.
@@ -223,17 +227,17 @@ impl Code {
 
     /// `owner_bot_settings.second_person` (§4.3) of the repo's owner, read now: the approver
     /// can't be the one who asked.
-    fn second_person(&self, owner_id: &str) -> bool {
-        super::credential::owner_settings(self.db.sql(), owner_id).is_ok_and(|s| s.second_person)
+    fn second_person(&self, owner_id: &str) -> Result<bool> {
+        Ok(super::credential::owner_settings(self.db.sql(), owner_id)?.second_person)
     }
 
     /// `bot_authored` (§4.3): a bot wrote a changeset of `c` since its base, and no person with
     /// write access to `r` now has approved it at its current revision.
-    pub(crate) fn bot_blocker(&self, r: &RepoRow, c: &Change, reads: &Reads) -> Option<Blocker> {
+    pub(crate) fn bot_blocker(&self, r: &RepoRow, c: &Change, reads: &Reads) -> Result<Option<Blocker>> {
         if matches!(c.state, ChangeState::Landed | ChangeState::Closed) {
-            return None;
+            return Ok(None);
         }
-        let bot_id = reads.bot_in(self, r, c)?;
+        let Some(bot_id) = reads.bot_in(self, r, c)? else { return Ok(None) };
         // A person's own bot in an org's repo is "@ana's bot" there (§4.7).
         let handle = super::bot_by_id(self.db.sql(), &bot_id).ok().flatten().map_or_else(
             || "a bot".to_string(),
@@ -248,36 +252,33 @@ impl Code {
                 params![bot_id, c.id],
                 |row| row.get(0),
             )
-            .optional()
-            .ok()
-            .flatten()
+            .optional()?
             .flatten();
-        let second = self.second_person(&r.owner_id);
+        let second = self.second_person(&r.owner_id)?;
         let asker_name = asker.as_deref().map(|a| self.owner_name_of(a));
-        let approved = self.reviews_view(c).unwrap_or_default().into_iter().any(|v| {
-            v.verdict == Verdict::Approve
-                && !v.dismissed
-                && v.revision >= c.revision
-                && v.reviewer.kind == ReviewerKind::User
-                && !(second && asker_name.as_deref() == Some(v.reviewer.name.as_str()))
-                && self.person_writes(&v.reviewer.name, r)
-        });
+        let mut approved = false;
+        for v in self.reviews_view(c)? {
+            approved = approved
+                || v.verdict == Verdict::Approve
+                    && !v.dismissed
+                    && v.revision >= c.revision
+                    && v.reviewer.kind == ReviewerKind::User
+                    && !(second && asker_name.as_deref() == Some(v.reviewer.name.as_str()))
+                    && self.person_writes(&v.reviewer.name, r)?;
+        }
         if approved {
-            return None;
+            return Ok(None);
         }
         let msg = match (second, asker_name) {
             (true, Some(a)) => format!("Written by {handle}: a person with write access must approve it, and not @{a}, who asked for it."),
             _ => format!("Written by {handle}: a person with write access must approve it."),
         };
-        Some(Blocker::new("bot_authored", msg))
+        Ok(Some(Blocker::new("bot_authored", msg)))
     }
 
     /// Whether the person named `name` may write `r` now.
-    fn person_writes(&self, name: &str, r: &RepoRow) -> bool {
-        let Ok(Some(o)) = self.db.owner(name) else { return false };
-        match self.person_caller(&o.id) {
-            Ok(Some(c)) => Code::permission_on(&c, r) >= Some(RepoPermission::Write),
-            _ => false,
-        }
+    fn person_writes(&self, name: &str, r: &RepoRow) -> Result<bool> {
+        let Some(o) = self.db.owner(name)? else { return Ok(false) };
+        Ok(self.person_caller(&o.id)?.is_some_and(|c| Code::permission_on(&c, r) >= Some(RepoPermission::Write)))
     }
 }

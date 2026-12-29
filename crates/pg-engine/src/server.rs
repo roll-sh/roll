@@ -413,12 +413,153 @@ impl Read for IdleRead {
 
 // ── framing ──
 
+/// What is sent to a connection's client.
+struct Wire {
+    s: Arc<TcpStream>,
+    /// pg_terminate_backend was called on its session (once it has a backend).
+    terminated: std::sync::OnceLock<Arc<AtomicBool>>,
+    /// A send was given up: the client has part of a message, so nothing more is sent.
+    cut: AtomicBool,
+    /// A notice couldn't be sent: the statement that raised it ends, and its transaction doesn't commit.
+    unsent: AtomicBool,
+    /// The session's cancel flag, once it has one: what the statement looks at.
+    cancel: std::sync::OnceLock<Arc<AtomicBool>>,
+    /// Held while something is written, so that no message goes into another one: the session writes, and who notifies it.
+    writing: parking_lot::Mutex<()>,
+    /// What others' notifications left to send (`offer`). It goes before anything else.
+    owed: parking_lot::Mutex<Owed>,
+}
+
+#[derive(Default)]
+struct Owed {
+    bytes: Vec<u8>,
+    /// A thread of its own is sending it.
+    sender: bool,
+}
+
+/// How long a send waits for a client that doesn't read before it looks whether the session was terminated.
+const SEND_LOOK: std::time::Duration = std::time::Duration::from_millis(100);
+
+impl Wire {
+    fn new(s: Arc<TcpStream>) -> std::io::Result<Wire> {
+        s.set_write_timeout(Some(SEND_LOOK))?;
+        Ok(Wire { s, terminated: Default::default(), cut: AtomicBool::new(false), unsent: AtomicBool::new(false), cancel: Default::default(), writing: Default::default(), owed: Default::default() })
+    }
+
+    /// Send all of `b`, however long the client takes to read. Only a termination ends the wait
+    /// (ProcessClientWriteInterrupt; not a cancel): a client that never read kept its session, with its locks, its
+    /// database and the server's shutdown.
+    fn send(&self, b: &[u8]) -> std::io::Result<()> {
+        let _writing = self.writing.lock();
+        let owed = std::mem::take(&mut self.owed.lock().bytes);
+        self.write(&owed)?;
+        self.write(b)
+    }
+
+    /// Send `b`, another session's notifications, without waiting for the client: what doesn't fit goes later, by a thread
+    /// that waits, or before what the session itself sends next. (PostgreSQL's notifier leaves it all to the listener.)
+    fn offer(self: &Arc<Self>, b: &[u8]) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let mut owed = self.owed.lock();
+        if self.cut.load(Ordering::Relaxed) {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        let mut sent = 0;
+        if owed.bytes.is_empty()
+            && let Some(_writing) = self.writing.try_lock()
+        {
+            // SAFETY: `b` is readable for its length, and the descriptor open while `self` is.
+            let n = unsafe { libc::send(self.s.as_raw_fd(), b.as_ptr().cast(), b.len(), libc::MSG_DONTWAIT) };
+            sent = usize::try_from(n).unwrap_or(0);
+        }
+        if sent == b.len() {
+            return Ok(());
+        }
+        owed.bytes.extend_from_slice(&b[sent..]);
+        if !owed.sender {
+            let wire = self.clone();
+            std::thread::Builder::new().name("roll-notify".into()).stack_size(256 << 10).spawn(move || wire.send_owed())?;
+            owed.sender = true;
+        }
+        Ok(())
+    }
+
+    fn send_owed(&self) {
+        loop {
+            let _writing = self.writing.lock();
+            let bytes = {
+                let mut owed = self.owed.lock();
+                if owed.bytes.is_empty() {
+                    owed.sender = false;
+                    return;
+                }
+                std::mem::take(&mut owed.bytes)
+            };
+            if self.write(&bytes).is_err() {
+                // (The client is gone, or the session terminated: nothing goes out any more.)
+                self.cut.store(true, Ordering::Relaxed);
+                *self.owed.lock() = Owed::default();
+                return;
+            }
+        }
+    }
+
+    fn write(&self, mut b: &[u8]) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind as K};
+        if b.is_empty() {
+            return Ok(());
+        }
+        let given_up = || Error::new(K::BrokenPipe, "the session was terminated while its client didn't read");
+        if self.cut.load(Ordering::Relaxed) {
+            return Err(given_up());
+        }
+        while !b.is_empty() {
+            match (&*self.s).write(b) {
+                Ok(0) => return Err(K::WriteZero.into()),
+                Ok(n) => b = &b[n..],
+                Err(e) if e.kind() == K::Interrupted => {}
+                Err(e) if matches!(e.kind(), K::WouldBlock | K::TimedOut) => {
+                    if self.terminated.get().is_some_and(|t| t.load(Ordering::SeqCst)) {
+                        self.cut.store(true, Ordering::Relaxed);
+                        return Err(given_up());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// `send` of what a running statement says. It can't fail there; the next look for a cancel does.
+    fn say(&self, b: &[u8]) {
+        if self.send(b).is_err() {
+            self.unsent.store(true, Ordering::Relaxed);
+            if let Some(c) = self.cancel.get() {
+                c.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// ProcessInterrupts: ProcDiePending, then ClientConnectionLost.
+    fn end(&self) -> Option<crate::exec::ClientEnd> {
+        let unsent = self.unsent.load(Ordering::Relaxed);
+        let error = if self.terminated.get().is_some_and(|t| t.load(Ordering::Relaxed)) {
+            Error::new(code::ADMIN_SHUTDOWN, "terminating connection due to administrator command")
+        } else if unsent {
+            Error::new(code::CONNECTION_FAILURE, "connection to client lost")
+        } else {
+            return None;
+        };
+        Some(crate::exec::ClientEnd { error: error.fatal(), unsent: unsent || self.cut.load(Ordering::Relaxed) })
+    }
+}
+
 struct Conn {
     store: std::sync::Weak<crate::storage::Store>,
     rd: BufReader<IdleRead>,
     /// The connection's one socket, which the reader, notices, notifications and the
     /// backend table share (PostgreSQL's backend has one descriptor per connection).
-    wr: Arc<TcpStream>,
+    wr: Arc<Wire>,
     out: BytesMut,
     /// Where the message being written starts (to drop it if a panic cuts it short).
     partial: Option<usize>,
@@ -589,7 +730,7 @@ impl Conn {
 
     fn flush(&mut self) -> std::io::Result<()> {
         if !self.out.is_empty() {
-            (&*self.wr).write_all(&self.out)?;
+            self.wr.send(&self.out)?;
             self.out.clear();
         }
         Ok(())
@@ -1066,7 +1207,7 @@ fn handle(
     let mut c = Conn {
         store: Default::default(),
         rd: BufReader::with_capacity(16 << 10, IdleRead::new(stream.clone(), reading.clone())?),
-        wr: stream.clone(),
+        wr: Arc::new(Wire::new(stream.clone())?),
         out: BytesMut::with_capacity(8 << 10),
         partial: None,
         fatal: false,
@@ -1085,7 +1226,7 @@ fn handle(
     };
     // Notices a statement raises before it waits for a lock go out then, as Postgres
     // flushes each notice: after what the connection had buffered (`Conn::unflushed`).
-    let live = stream.clone();
+    let live = c.wr.clone();
     crate::exec::set_notice_sink(Some(Box::new(move |ns: &[Error]| {
         let mut b = UNFLUSHED.with(|u| std::mem::take(&mut *u.borrow_mut()));
         if crate::log::active() {
@@ -1101,12 +1242,13 @@ fn handle(
             let len = (b.len() - at) as i32;
             b[at..at + 4].copy_from_slice(&len.to_be_bytes());
         }
-        let _ = (&*live).write_all(&b);
+        live.say(&b);
     })));
     struct NoSink;
     impl Drop for NoSink {
         fn drop(&mut self) {
             crate::exec::set_notice_sink(None);
+            crate::exec::set_client_end(None);
         }
     }
     let _no_sink = NoSink;
@@ -1140,6 +1282,7 @@ fn handle(
         pid,
     };
     c.terminated = Some(terminated.clone());
+    let _ = c.wr.terminated.set(terminated.clone());
     c.rd.get_mut().terminated = Some(terminated.clone());
     c.reads = engine.read_counter(pid);
     if crate::log::active() {
@@ -1293,6 +1436,8 @@ fn handle(
             return c.flush();
         }
     };
+    // (The session and its backend entry have the slot from here, which may be another one than at first: `settle_slot`.)
+    drop(proc);
     c.store = Arc::downgrade(&s.state.db.store);
     s.reads_clear_cancel = true;
     s.state.settings.borrow_mut().tcp = !unix;
@@ -1349,12 +1494,15 @@ fn handle(
         return c.flush();
     }
     s.state.peer.set(peer);
-    s.state.local_addr.set(c.wr.local_addr().ok().filter(|_| !unix));
+    s.state.local_addr.set(c.wr.s.local_addr().ok().filter(|_| !unix));
     *s.state.log_conn.borrow_mut() = c.log.clone();
     s.preload_libraries();
     s.take_changed_settings();
     // (process_startup_options' NOTICEs: an application_name truncated.)
     let startup_notices = crate::session::settings::take_name_notices();
+    let _ = c.wr.cancel.set(s.cancel.clone());
+    let wr = c.wr.clone();
+    crate::exec::set_client_end(Some(Box::new(move || wr.end())));
     // Notifications for an idle session go straight to the client.
     let wr = c.wr.clone();
     s.attach_notifications(Arc::new(move |notes: &[crate::notify::Notification]| {
@@ -1362,7 +1510,7 @@ fn handle(
         for n in notes {
             notification(&mut b, n);
         }
-        (&*wr).write_all(&b)
+        wr.offer(&b)
     }));
 
     for e in &startup_notices {
@@ -1412,6 +1560,8 @@ fn handle(
 
     let started = std::time::Instant::now();
     let r = message_loop(&mut c, &engine, &mut s, pid, &terminated);
+    // (What the session does as it ends isn't the client's.)
+    crate::exec::set_client_end(None);
     c.exported = None;
     // pgStatSessionEndCause: a termination (pg_terminate_backend, a fast shutdown), else a
     // FATAL error (a timeout's, the connection lost while writing) unless the client went.
@@ -1457,9 +1607,8 @@ fn handle(
     // FATAL, unread when the socket closed, was no reset; `Closing` reads and drops such input
     // now, until the client closes its end.)
     drop(s);
-    drop(proc);
     drop(_guard);
-    let _ = c.wr.shutdown(std::net::Shutdown::Write);
+    let _ = c.wr.s.shutdown(std::net::Shutdown::Write);
     r
 }
 
@@ -1501,7 +1650,7 @@ fn startup_packet(c: &mut Conn, engine: &Engine) -> std::io::Result<Option<(i32,
             _ => "",
         };
         if !refused.is_empty() {
-            (&*c.wr).write_all(b"N")?;
+            c.wr.send(b"N")?;
             // (What came with the request, before its answer, could have been injected.)
             if !c.rd.buffer().is_empty() {
                 c.error(
@@ -1523,7 +1672,7 @@ fn startup_packet(c: &mut Conn, engine: &Engine) -> std::io::Result<Option<(i32,
                 b.extend_from_slice(b"EFATAL:  ");
                 b.extend_from_slice(m.as_bytes());
                 b.extend_from_slice(b"\n\0");
-                (&*c.wr).write_all(&b)?;
+                c.wr.send(&b)?;
             } else {
                 c.error(&Error::new(code::FEATURE_NOT_SUPPORTED, m).fatal());
             }
@@ -2287,7 +2436,7 @@ fn dispatch(
                 s.on_error();
                 let _ = s.sync();
                 c.error(&Body::bad());
-            } else if let Err(e) = guard(c, s, |_, s| s.sync()) {
+            } else if let Err(e) = guard(c, s, |c, s| c.unflushed(|| s.sync())) {
                 send_notices(c, s);
                 c.error(&e);
             }
@@ -2785,11 +2934,15 @@ fn data_rows(c: &mut Conn, s: &Session, r: &QueryResult, formats: &[i16]) -> Res
     if r.rows.is_empty() {
         return Ok(());
     }
+    send_rows(c, s, r, 0..r.rows.len(), formats)
+}
+
+fn send_rows(c: &mut Conn, s: &Session, r: &QueryResult, which: std::ops::Range<usize>, formats: &[i16]) -> Result<()> {
     let fmt = s.format_ctx();
     let cols = r.cols.as_deref().unwrap_or(&[]);
-    for row in &r.rows {
+    for row in &r.rows[which] {
         put_data_row(&mut c.out, row, cols, formats, &fmt)?;
-        c.maybe_flush()?;
+        c.maybe_flush().map_err(|e| crate::session::sink::connection_lost(&e))?;
     }
     Ok(())
 }
@@ -2801,7 +2954,7 @@ fn data_rows(c: &mut Conn, s: &Session, r: &QueryResult, formats: &[i16]) -> Res
 /// the rows as they're made and the rows before an error; memory stays bounded for any
 /// result: a client that stops reading stops the statement, as a full socket does a backend.
 struct WireSink {
-    wr: Arc<TcpStream>,
+    wr: Arc<Wire>,
     /// The portal's result formats (an Execute's); empty: text, and a simple query's
     /// RowDescription goes out first.
     formats: Vec<i16>,
@@ -2814,8 +2967,8 @@ impl WireSink {
             let mut b = u.borrow_mut();
             f(&mut b)?;
             if b.len() >= 8 << 10 {
-                (&*self.wr)
-                    .write_all(&b)
+                self.wr
+                    .send(&b)
                     .map_err(|e| crate::session::sink::connection_lost(&e))?;
                 b.clear();
             }
@@ -2997,6 +3150,11 @@ fn simple_query(c: &mut Conn, s: &mut Session, sql: &str) -> std::io::Result<()>
     r
 }
 
+/// `Session::end_batch`, the notices of what it runs (deferred triggers) sent as they are raised, before it commits.
+fn end_batch(c: &mut Conn, s: &mut Session) -> Result<()> {
+    c.unflushed(|| s.end_batch())
+}
+
 fn simple_batch(
     c: &mut Conn,
     s: &mut Session,
@@ -3008,40 +3166,61 @@ fn simple_batch(
         // raises as it runs.)
         send_notices(c, s);
         s.set_ps(p);
-        let mut out = streamed(c, s, &[], true, |s| s.execute(p));
+        let last = i + 1 == stmts.len();
+        let mut out = match crate::exec::client_end().filter(|e| e.unsent) {
+            // (CHECK_FOR_INTERRUPTS between the string's statements.)
+            Some(end) => {
+                s.on_error();
+                Err(end.error)
+            }
+            None => streamed(c, s, &[], true, |s| s.execute(p)),
+        };
         if out.is_ok()
             && let Err(e) = s.drop_unnamed_portal()
         {
             out = Err(e);
         }
-        // Like Postgres, an implicit transaction commits before the last command tag goes out,
-        // so deferred constraint failures replace it.
-        if i + 1 == stmts.len()
-            && matches!(out, Ok(Outcome::Done(_)))
-            && let Err(e) = s.end_batch()
+        // Like Postgres, a statement's rows go out before its transaction commits (what streamed has gone).
+        if let Ok(Outcome::Done(r)) = &mut out
+            && let Some(cols) = &r.cols
+            && s.sent.is_none()
         {
-            // (The rows went out as the statement ran, before the commit failed: what
-            // didn't stream goes now.)
-            if let Ok(Outcome::Done(r)) = out
-                && r.cols.is_some()
-            {
-                if s.sent.is_none() {
-                    row_description(c, r.cols.as_deref().unwrap_or(&[]), &[]);
+            send_notices(c, s);
+            row_description(c, cols, &[]);
+            // One that can't be sent rolls it back, the session being terminated or the client gone. Of the last row
+            // of all only the first is seen: the client's end is looked for before the next one, in PostgreSQL too.
+            let n = r.rows.len();
+            let sent = send_rows(c, s, r, 0..n.saturating_sub(1), &[]).and_then(|()| {
+                match send_rows(c, s, r, n.saturating_sub(1)..n, &[]) {
+                    Err(e) if last && e.code == code::CONNECTION_FAILURE => Ok(()),
+                    sent => sent,
                 }
-                let _ = data_rows(c, s, &r, &[]);
+            });
+            s.sent = Some(n);
+            r.rows.clear();
+            if let Err(e) = sent {
+                s.on_error();
+                out = Err(e);
             }
+        }
+        // The implicit transaction commits before the last command tag goes out,
+        // so deferred constraint failures replace it.
+        if last
+            && matches!(out, Ok(Outcome::Done(_)))
+            && let Err(e) = end_batch(c, s)
+        {
             out = Err(e);
         }
         send_notices(c, s);
         // (The rows a SELECT made before failing went out before the error.)
-        let r = out.and_then(|o| outcome(c, s, o, &[], i + 1 == stmts.len()));
+        let r = out.and_then(|o| outcome(c, s, o, &[], last));
         if let Err(e) = r {
-            let _ = s.end_batch();
+            let _ = end_batch(c, s);
             c.error(&e.in_chars(sql));
             return Ok(());
         }
     }
-    if let Err(e) = s.end_batch() {
+    if let Err(e) = end_batch(c, s) {
         c.error(&e);
     }
     send_notices(c, s);
@@ -3094,7 +3273,7 @@ fn outcome(c: &mut Conn, s: &mut Session, o: Outcome, formats: &[i16], last: boo
                 c.notice(n);
             }
             if last {
-                s.end_batch()?;
+                end_batch(c, s)?;
                 send_notices(c, s);
             }
             command_complete(c, &out.tag);
@@ -3155,7 +3334,7 @@ fn outcome(c: &mut Conn, s: &mut Session, o: Outcome, formats: &[i16], last: boo
             let r = s.copy_in_stream(cin, &mut read);
             c.sync_lost |= lost.get();
             let r = match r {
-                Ok(r) if last => s.end_batch().map(|()| r),
+                Ok(r) if last => end_batch(c, s).map(|()| r),
                 r => r,
             };
             send_notices(c, s);
@@ -3451,6 +3630,33 @@ mod tests {
         if let Some(f) = BEFORE_WAIT.with(|b| b.borrow_mut().take()) {
             f();
         }
+    }
+
+    /// What others' notifications left to send goes before what the session sends next, and nothing goes into a message.
+    #[test]
+    fn owed_notifications_go_first() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let wire = std::sync::Arc::new(super::Wire::new(std::sync::Arc::new(listener.accept().unwrap().0)).unwrap());
+        // (As if the thread that sends the rest of a message hadn't got to it yet.)
+        *wire.owed.lock() = super::Owed { bytes: b"rest".to_vec(), sender: true };
+        wire.offer(b"next").unwrap();
+        wire.send(b"answer").unwrap();
+        let mut got = vec![0; 14];
+        client.read_exact(&mut got).unwrap();
+        assert_eq!(got, b"restnextanswer");
+        // More than the sockets hold, offered at once: it goes by a thread, and nothing gets into it.
+        wire.owed.lock().sender = false;
+        let big = vec![b'n'; 20_000_000];
+        wire.offer(&big).unwrap();
+        wire.offer(b"m").unwrap();
+        let answers = std::thread::spawn(move || wire.send(b"answer"));
+        let mut got = vec![0; big.len() + 7];
+        client.read_exact(&mut got).unwrap();
+        assert!(got[..big.len()] == big && got[big.len()..].starts_with(b"m") && got.ends_with(b"answer"));
+        answers.join().unwrap().unwrap();
     }
 
     #[test]

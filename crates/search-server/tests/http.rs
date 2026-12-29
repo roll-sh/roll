@@ -8,12 +8,32 @@
 mod common;
 
 use common::*;
-use search_server::{ListenOptions, NodeConfig};
+use search_server::{Catalog, ClusterSpec, ListenOptions, MemoryStores, Node, NodeConfig};
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
+
+/// A catalog that can't be asked just now.
+struct Unread;
+
+#[async_trait::async_trait]
+impl Catalog for Unread {
+    async fn lookup(&self, _: &str) -> anyhow::Result<Option<ClusterSpec>> {
+        anyhow::bail!("no answer")
+    }
+}
+
+/// Whether there is such a cluster can't be told: nobody is let in, and nobody hears that their credentials are wrong.
+#[tokio::test]
+async fn a_login_that_cant_be_looked_up_is_to_be_tried_again() {
+    let node = Node::new(Arc::new(Unread), Arc::new(MemoryStores::new()), NodeConfig::default());
+    let (addr, _task) = search_server::spawn("127.0.0.1:0", node, ListenOptions::default()).await.unwrap();
+    // `c1:pw1`.
+    let r = send(addr, "GET", "/", &[("Authorization", "Basic YzE6cHcx")], b"").await;
+    assert_eq!(r.status, 503, "{}", r.text());
+}
 
 /// The wire as Elasticsearch answers it: the root and its product header (no `Date`),
 /// keep-alive and pipelining, HEAD's length without a body, method and content-type errors, a

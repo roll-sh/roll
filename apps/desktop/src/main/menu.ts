@@ -3,6 +3,7 @@
  * passed in, so tests can build and click them without Electron.
  */
 import type { MenuItemConstructorOptions } from "electron";
+import type { DeskPick, DesktopDesk } from "../shared/bridge.ts";
 import { activityLine, type TrayModel } from "./status.ts";
 
 export interface MenuActions {
@@ -12,6 +13,8 @@ export interface MenuActions {
   openAgents(): void;
   back(): void;
   forward(): void;
+  /** Something in the Desks menu was picked. */
+  desk(pick: DeskPick): void;
   pause(): void;
   resume(): void;
   signIn(): void;
@@ -22,7 +25,7 @@ export interface MenuActions {
   quit(): void;
 }
 
-export function appMenu(platform: NodeJS.Platform, m: TrayModel, a: MenuActions): MenuItemConstructorOptions[] {
+export function appMenu(platform: NodeJS.Platform, m: TrayModel, a: MenuActions, desks: readonly DesktopDesk[] = []): MenuItemConstructorOptions[] {
   const mac = platform === "darwin";
   const agents: MenuItemConstructorOptions = {
     label: "Agents",
@@ -95,6 +98,7 @@ export function appMenu(platform: NodeJS.Platform, m: TrayModel, a: MenuActions)
         { label: "Forward", accelerator: mac ? "Cmd+]" : "Alt+Right", click: a.forward },
       ],
     },
+    ...(desks.length ? [desksMenu(mac, desks, a)] : []),
     agents,
     { role: "windowMenu" },
     {
@@ -102,6 +106,34 @@ export function appMenu(platform: NodeJS.Platform, m: TrayModel, a: MenuActions)
       submenu: [{ label: "roll docs", click: a.openDocs }, ...(mac ? [] : updates)],
     },
   ];
+}
+
+/**
+ * The dashboard's desks (docs/desks.md), once a page has said which there are. The page takes these
+ * keys itself where it has the focus (lib/desk-keys.ts); here they're to be found, and work from the
+ * Agents window too.
+ */
+function desksMenu(mac: boolean, desks: readonly DesktopDesk[], a: MenuActions): MenuItemConstructorOptions {
+  return {
+    label: "Spaces",
+    submenu: [
+      { label: "Next space", accelerator: "Ctrl+Tab", enabled: desks.length > 1, click: () => a.desk({ kind: "next" }) },
+      { label: "Previous space", accelerator: "Ctrl+Shift+Tab", enabled: desks.length > 1, click: () => a.desk({ kind: "previous" }) },
+      { type: "separator" },
+      ...desks.map(
+        (d, i): MenuItemConstructorOptions => ({
+          label: d.name.replaceAll("&", "&&"),
+          type: "checkbox",
+          checked: d.current,
+          ...(i < 9 && { accelerator: `${mac ? "Ctrl" : "Alt"}+${i + 1}` }),
+          click: () => a.desk({ kind: "desk", id: d.id }),
+        }),
+      ),
+      { type: "separator" },
+      { label: "All spaces…", click: () => a.desk({ kind: "all" }) },
+      { label: "New space…", click: () => a.desk({ kind: "new" }) },
+    ],
+  };
 }
 
 export function trayMenu(m: TrayModel, a: MenuActions): MenuItemConstructorOptions[] {

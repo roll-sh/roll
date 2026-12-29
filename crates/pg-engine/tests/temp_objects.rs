@@ -1,0 +1,341 @@
+//! What a session leaves in its temporary schema: nothing, and no other session ever finds it there.
+
+mod common;
+use common::{engine_query, render, statements};
+use pg_engine::{
+    engine::{Engine, EngineOptions},
+    session::Session,
+};
+use std::sync::Arc;
+use std::time::Duration;
+
+fn open(dir: &std::path::Path) -> Arc<Engine> {
+    Engine::open(EngineOptions {
+        data_dir: dir.to_path_buf(),
+        cache_bytes: 4 << 20,
+        memtable_bytes: 1 << 20,
+        sync: false,
+        idle_close: Duration::from_secs(60),
+        password: None,
+        ..EngineOptions::default()
+    })
+    .unwrap()
+}
+
+/// Everything the statements answered.
+fn ask(s: &mut Session, sql: &str) -> String {
+    statements(sql).iter().map(|q| render(q, &engine_query(s, q))).collect()
+}
+
+fn run(s: &mut Session, sql: &str) {
+    let out = ask(s, sql);
+    assert!(!out.contains("ERROR"), "{out}");
+}
+
+/// The test fails because of what `s` said. (It isn't ended: that would wait for the locks the test has.)
+fn give_up(s: Session, why: String) -> ! {
+    std::mem::forget(s);
+    panic!("{why}");
+}
+
+/// The rows of one query of one column.
+fn column(s: &mut Session, sql: &str) -> Vec<String> {
+    let out = ask(s, sql);
+    assert!(!out.contains("ERROR"), "{out}");
+    let shown = |l: &&str| !l.is_empty() && !l.starts_with("> ") && !l.starts_with("-- ");
+    out.lines().filter(shown).skip(1).map(str::to_owned).collect()
+}
+
+const LEFT: &str = "SELECT o.kind || ' ' || o.name FROM pg_namespace n JOIN (\
+     SELECT relnamespace AS ns, 'rel' AS kind, relname::text AS name FROM pg_class \
+     UNION ALL SELECT typnamespace, 'type', typname::text FROM pg_type \
+     UNION ALL SELECT pronamespace, 'proc', proname::text FROM pg_proc \
+     UNION ALL SELECT oprnamespace, 'operator', oprname::text FROM pg_operator \
+     UNION ALL SELECT collnamespace, 'collation', collname::text FROM pg_collation \
+     UNION ALL SELECT connamespace, 'conversion', conname::text FROM pg_conversion \
+     UNION ALL SELECT dictnamespace, 'dictionary', dictname::text FROM pg_ts_dict \
+     UNION ALL SELECT cfgnamespace, 'configuration', cfgname::text FROM pg_ts_config \
+     UNION ALL SELECT stxnamespace, 'statistics', stxname::text FROM pg_statistic_ext \
+     UNION ALL SELECT opfnamespace, 'family', opfname::text FROM pg_opfamily) o \
+     ON o.ns = n.oid WHERE n.nspname LIKE 'pg_temp_%' OR n.nspname LIKE 'pg_toast_temp_%' ORDER BY 1";
+
+/// One object of each kind alone goes as its session ends: a session with nothing but types, or an
+/// operator, left them, and a later one in its slot found them under its own names.
+#[test]
+fn every_kind_of_temporary_object_goes_with_its_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let mut watch = e.connect(1, "postgres", "postgres", "t").unwrap();
+    for sql in [
+        "CREATE TEMP TABLE t (a serial PRIMARY KEY, b text); INSERT INTO t (b) VALUES ('x')",
+        "CREATE TEMP TABLE p (a int) PARTITION BY LIST (a); CREATE TEMP TABLE p1 PARTITION OF p FOR VALUES IN (1); CREATE TEMP TABLE i (a int); CREATE TEMP TABLE c () INHERITS (i)",
+        "CREATE TEMP VIEW v AS SELECT 1 AS a",
+        "CREATE TEMP SEQUENCE s",
+        "CREATE TYPE pg_temp.e AS ENUM ('a')",
+        "CREATE TYPE pg_temp.c AS (a int)",
+        "CREATE TYPE pg_temp.r AS RANGE (subtype = float8)",
+        "CREATE TYPE pg_temp.shell",
+        "CREATE DOMAIN pg_temp.d AS int CHECK (value > 0)",
+        "CREATE FUNCTION pg_temp.f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE PROCEDURE pg_temp.pr() LANGUAGE sql AS 'SELECT 1'",
+        "CREATE AGGREGATE pg_temp.agg (int) (sfunc = int4pl, stype = int)",
+        "CREATE OPERATOR pg_temp.<+> (leftarg = int, rightarg = int, function = int4pl)",
+        "CREATE OPERATOR FAMILY pg_temp.fam USING btree",
+        "CREATE COLLATION pg_temp.co (provider = builtin, locale = 'C')",
+        "CREATE TEXT SEARCH DICTIONARY pg_temp.dict (template = simple)",
+        "CREATE TEXT SEARCH CONFIGURATION pg_temp.conf (copy = simple)",
+        "CREATE TEMP TABLE st (a int, b int); CREATE STATISTICS pg_temp.stat ON a, b FROM st",
+        "CREATE TYPE pg_temp.e AS ENUM ('a'); CREATE TABLE public.uses (a int); ALTER TABLE public.uses ADD b pg_temp.e; CREATE TEMP TABLE t2 (x pg_temp.e)",
+    ] {
+        let mut s = e.connect(2, "postgres", "postgres", "t").unwrap();
+        run(&mut s, sql);
+        assert!(!column(&mut watch, LEFT).is_empty(), "{sql}");
+        drop(s);
+        assert_eq!(column(&mut watch, LEFT), Vec::<String>::new(), "{sql}");
+    }
+    // (What depended on them outside went along: a column, not its table.)
+    assert_eq!(column(&mut watch, "SELECT attname FROM pg_attribute WHERE attrelid = 'public.uses'::regclass AND attnum > 0 AND NOT attisdropped"), ["a"]);
+}
+
+/// Whatever would refuse a DROP statement doesn't keep a temporary table's rows: a later session of
+/// the role read them, in its own temporary schema.
+#[test]
+fn nothing_of_a_sessions_settings_keeps_its_temporary_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let mut admin = e.connect(1, "postgres", "postgres", "t").unwrap();
+    run(
+        &mut admin,
+        "CREATE FUNCTION no() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN RAISE 'no drops'; END $$; CREATE EVENT TRIGGER no ON sql_drop EXECUTE FUNCTION no(); CREATE ROLE app LOGIN",
+    );
+    for (name, value) in [("default_transaction_read_only", "on"), ("default_transaction_isolation", "serializable"), ("statement_timeout", "1"), ("lock_timeout", "1"), ("transaction_timeout", "1")] {
+        run(&mut admin, &format!("ALTER ROLE app SET {name} = '{value}'"));
+        let mut s = e.connect(2, "postgres", "app", "t").unwrap();
+        ask(&mut s, "SET transaction_timeout = 0; SET statement_timeout = 0");
+        run(&mut s, "BEGIN READ WRITE; CREATE TEMP TABLE secret (a text); INSERT INTO secret VALUES ('row'); COMMIT");
+        run(&mut s, "RESET transaction_timeout; RESET statement_timeout");
+        drop(s);
+        assert_eq!(column(&mut admin, LEFT), Vec::<String>::new(), "{name}");
+        run(&mut admin, &format!("ALTER ROLE app RESET {name}"));
+    }
+}
+
+/// The session's end waits for whoever reads its table, whatever its role's lock_timeout is.
+#[test]
+fn a_lock_on_a_temporary_table_is_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let mut admin = e.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut admin, "CREATE ROLE app LOGIN; ALTER ROLE app SET lock_timeout = 1");
+    let ((made, is_made), (go, end)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+    let theirs = e.clone();
+    let session = move || {
+        let mut s = theirs.connect(2, "postgres", "app", "t").unwrap();
+        run(&mut s, "CREATE TEMP TABLE secret (a text)");
+        made.send(column(&mut s, "SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema()").remove(0)).unwrap();
+        end.recv().unwrap();
+    };
+    let ended = std::thread::Builder::new().stack_size(64 << 20).spawn(session).unwrap();
+    let schema = is_made.recv().unwrap();
+    run(&mut admin, &format!("BEGIN; SELECT count(*) FROM {schema}.secret"));
+    go.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!ended.is_finished());
+    run(&mut admin, "COMMIT");
+    ended.join().unwrap();
+    assert_eq!(column(&mut admin, LEFT), Vec::<String>::new());
+}
+
+/// ON COMMIT DELETE ROWS and DROP are the server's doing, not statements of the transaction that ends:
+/// a read-only one failed at its COMMIT, every one of the session's once it had such a table.
+#[test]
+fn a_read_only_transaction_ends_beside_on_commit_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+    run(
+        &mut s,
+        "CREATE FUNCTION no() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN RAISE 'no drops'; END $$; CREATE EVENT TRIGGER no ON sql_drop EXECUTE FUNCTION no()",
+    );
+    run(&mut s, "CREATE TEMP TABLE emptied (a int) ON COMMIT DELETE ROWS; BEGIN READ ONLY; SELECT 1; COMMIT; BEGIN READ ONLY; INSERT INTO emptied VALUES (1); COMMIT");
+    run(&mut s, "BEGIN; CREATE TEMP TABLE dropped (a int) ON COMMIT DROP; CREATE TEMP VIEW on_it AS SELECT * FROM dropped; SET TRANSACTION READ ONLY; COMMIT");
+    assert_eq!(column(&mut s, "SELECT count(*) || ' ' || (to_regclass('dropped') IS NULL AND to_regclass('on_it') IS NULL) FROM emptied"), ["0 true"]);
+    // (The transaction's own statements are as read-only as before.)
+    assert!(ask(&mut s, "BEGIN READ ONLY; CREATE TABLE t (a int)").contains("25006"));
+}
+
+/// A server that stopped at once leaves its sessions' temporary objects. The first session in such
+/// a slot removes them; while they are locked, another slot is taken: no session has them as its own.
+#[test]
+fn a_crashed_servers_temporary_objects_are_nobodys() {
+    let dir = tempfile::tempdir().unwrap();
+    let crashed = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let slot = {
+        // (Not the first slot: that is the reader's below.)
+        let _first = e.connect(1, "postgres", "postgres", "t").unwrap();
+        let mut s = e.connect(2, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TEMP TABLE secret (a text); INSERT INTO secret VALUES ('row'); CREATE TYPE pg_temp.e AS ENUM ('a')");
+        run(&mut s, &format!("{MEMBERS}; ALTER EXTENSION hstore ADD TYPE pg_temp.secret; ALTER EXTENSION hstore ADD TYPE pg_temp.e; CHECKPOINT"));
+        let slot = column(&mut s, "SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema()").remove(0);
+        copy_dir(dir.path(), crashed.path());
+        slot
+    };
+    drop(e);
+    let e = open(crashed.path());
+    // (Sessions come until each slot was had twice; the one that reads the table is of another slot.)
+    let find = |e: &Arc<Engine>, pid: i32| {
+        let mut s = e.connect(pid, "postgres", "postgres", "t").unwrap();
+        for name in ["secret", "pg_temp.secret"] {
+            let seen = ask(&mut s, &format!("SELECT a FROM {name}"));
+            if !seen.contains("42P01") {
+                let slot = ask(&mut s, "SELECT virtualtransaction FROM pg_locks WHERE pid = pg_backend_pid() LIMIT 1; SHOW search_path; SELECT current_schemas(true); SELECT tableoid::regclass, c.relnamespace::regnamespace FROM secret, pg_class c WHERE c.oid = secret.tableoid");
+                let left = ask(&mut s, LEFT);
+                give_up(s, format!("session {pid}: {seen}{slot}{left}"));
+            }
+        }
+        s
+    };
+    let mut reader = find(&e, 1);
+    run(&mut reader, &format!("BEGIN; SELECT count(*) FROM {slot}.secret"));
+    for pid in 2..230 {
+        let mut s = find(&e, pid);
+        if pid % 40 == 0 {
+            run(&mut s, "CREATE TEMP TABLE secret (b int); SELECT b FROM secret; CREATE TYPE pg_temp.e AS ENUM ('b')");
+        }
+    }
+    assert!(column(&mut reader, LEFT).contains(&"rel secret".to_string()));
+    run(&mut reader, "COMMIT");
+    for pid in 230..460 {
+        drop(find(&e, pid));
+    }
+    assert_eq!(column(&mut reader, LEFT), Vec::<String>::new());
+    assert_eq!(column(&mut reader, KEPT), ["hstore a,h 1"]);
+}
+
+/// An extension with a type in everybody's table, and a table whose row type is its member.
+const MEMBERS: &str = "CREATE EXTENSION hstore; CREATE TABLE keep (a int, h hstore); INSERT INTO keep VALUES (1, 'x=>1'); \
+     CREATE TABLE other (a int); ALTER EXTENSION hstore ADD TYPE other";
+const KEPT: &str = "SELECT (SELECT string_agg(extname, ',') FROM pg_extension WHERE extname = 'hstore') || ' ' || \
+     (SELECT string_agg(attname, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'keep'::regclass AND attnum > 0 AND NOT attisdropped) || ' ' || \
+     (SELECT count(*) FROM keep k WHERE k::text LIKE '(1,%1%')";
+
+/// No event trigger runs for the server's own cleanup: a superuser's that drops a table took its extension along, and the
+/// columns of the extension's types, as some session ended.
+#[test]
+fn an_event_trigger_drops_nothing_as_a_session_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+    run(&mut s, MEMBERS);
+    run(&mut s, "CREATE FUNCTION tidy() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN IF to_regclass('public.other') IS NOT NULL THEN DROP TABLE public.other CASCADE; END IF; END $$; \
+         CREATE EVENT TRIGGER tidy ON sql_drop EXECUTE FUNCTION tidy()");
+    for (pid, end) in [(2, "SELECT 1"), (3, "DISCARD TEMP"), (4, "DISCARD ALL")] {
+        let mut t = e.connect(pid, "postgres", "postgres", "t").unwrap();
+        run(&mut t, "CREATE TEMP TABLE tt (a int); CREATE TYPE pg_temp.e AS ENUM ('a')");
+        run(&mut t, end);
+        drop(t);
+        assert_eq!(column(&mut s, KEPT), ["hstore a,h 1"], "{end}");
+        assert_eq!(column(&mut s, LEFT), Vec::<String>::new(), "{end}");
+    }
+}
+
+/// Nothing of a terminated session whose client can't be sent to is committed (`exec::client_end`), but the server's removal of its
+/// temporary objects is, also when the connection's thread is left with that still known.
+#[test]
+fn a_clients_end_does_not_keep_its_sessions_temporary_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+    let mut t = e.connect(2, "postgres", "postgres", "t").unwrap();
+    run(&mut t, "CREATE TEMP TABLE tt (a int); CREATE TYPE pg_temp.e AS ENUM ('a')");
+    let error = || pg_engine::error::Error::new("57P01", "terminating connection due to administrator command").fatal();
+    pg_engine::exec::set_client_end(Some(Box::new(move || Some(pg_engine::exec::ClientEnd { error: error(), unsent: true }))));
+    drop(t);
+    assert!(pg_engine::exec::client_end().is_some());
+    pg_engine::exec::set_client_end(None);
+    assert_eq!(column(&mut s, LEFT), Vec::<String>::new());
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for f in std::fs::read_dir(from).unwrap() {
+        let f = f.unwrap();
+        if f.file_type().unwrap().is_dir() {
+            copy_dir(&f.path(), &to.join(f.file_name()));
+        } else {
+            std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+        }
+    }
+}
+
+/// A schema counts as empty for the catalog it was seen in only: what a superuser makes by its name between two sessions of the
+/// slot isn't the later one's. And a session that got another slot is in that one alone (pg_locks has its transactions).
+#[test]
+fn a_slot_is_looked_at_again_after_any_ddl_and_a_refused_one_is_let_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let mut admin = e.connect(1, "postgres", "postgres", "t").unwrap();
+    let schema = {
+        let mut s = e.connect(2, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TEMP TABLE mine (a int)");
+        column(&mut s, "SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema()").remove(0)
+    };
+    run(&mut admin, &format!("CREATE FUNCTION {schema}.f() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE TYPE {schema}.planted AS ENUM ('a')"));
+    // (Somebody's lock on one of them: not removed, so that slot is nobody's.)
+    run(&mut admin, &format!("BEGIN; DROP TYPE {schema}.planted"));
+    let look = |mut s: Session, pid: i32| {
+        // (`pg_temp` is there once the session has made something in it.)
+        run(&mut s, "CREATE TEMP TABLE own (a int)");
+        for (sql, code) in [("SELECT pg_temp.f()", "42883"), ("SELECT 'a'::pg_temp.planted", "42704")] {
+            let said = ask(&mut s, sql);
+            if !said.contains(code) {
+                give_up(s, format!("session {pid}: {said}"));
+            }
+        }
+    };
+    let slots = "SELECT count(DISTINCT virtualtransaction) FROM pg_locks WHERE pid = pg_backend_pid()";
+    for pid in 2..230 {
+        let mut s = e.connect(pid, "postgres", "postgres", "t").unwrap();
+        let had = column(&mut s, slots);
+        if had != ["1"] {
+            give_up(s, format!("session {pid} is in {had:?} slots"));
+        }
+        look(s, pid);
+    }
+    run(&mut admin, "ROLLBACK");
+    for pid in 230..460 {
+        look(e.connect(pid, "postgres", "postgres", "t").unwrap(), pid);
+    }
+    assert_eq!(column(&mut admin, LEFT), Vec::<String>::new());
+}
+
+/// Sessions come and go, each often the database's last: none loses what it has just made to another one's end. (How that
+/// goes when they meet: `session::temp::tests`.)
+#[test]
+fn the_last_sessions_end_takes_nothing_of_one_that_begins() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path());
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    let threads: Vec<_> = (0..3)
+        .map(|t| {
+            let e = e.clone();
+            let work = move || {
+                let mut n = 0;
+                while std::time::Instant::now() < until {
+                    n += 1;
+                    let mut s = e.connect(1 + t * 100_000 + n, "postgres", "postgres", "t").unwrap();
+                    assert!(ask(&mut s, "SELECT * FROM x").contains("42P01"));
+                    run(&mut s, "CREATE TEMP TABLE x (a int); INSERT INTO x VALUES (1); CREATE TYPE pg_temp.ty AS ENUM ('a')");
+                    std::thread::sleep(Duration::from_millis(n as u64 % 4));
+                    assert_eq!(column(&mut s, "SELECT count(*) || ' ' || min('a'::pg_temp.ty) FROM x"), ["1 a"], "thread {t}, session {n}");
+                }
+                n
+            };
+            std::thread::Builder::new().stack_size(64 << 20).spawn(work).unwrap()
+        })
+        .collect();
+    assert!(threads.into_iter().map(|t| t.join().unwrap()).sum::<i32>() > 30);
+    let mut s = e.connect(9_999_999, "postgres", "postgres", "t").unwrap();
+    assert_eq!(column(&mut s, LEFT), Vec::<String>::new());
+}

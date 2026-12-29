@@ -1,0 +1,1138 @@
+>>> 7315bf42 s1 CREATE TABLE w (id INT PRIMARY KEY, z INT, i INT, s VARCHAR(20), m VARCHAR(63), b VARCHAR(64), v VAR
+  ok 0
+>>> 367b1c98 s1 CREATE TABLE p (k INT PRIMARY KEY)
+  ok 0
+>>> ca44db9a s1 INSERT INTO p VALUES (1),(2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 41430590 s1 CREATE TABLE p0 (k INT PRIMARY KEY)
+  ok 0
+>>> 4a2195e3 s1 INSERT INTO p0 VALUES (0),(1),(2)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 4c7a0308 s1 INSERT INTO w VALUES (1, 0, 2, 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a')
+  ok 1
+>>> 0b0d3209 s1 INSERT INTO w VALUES (2, 0, 2, 'ab', 'ab', 'ab', 'ab', 'ab', 'ab', 'ab', 'ab', 'ab', 'ab')
+  ok 1
+>>> 71f63948 s1 INSERT INTO w VALUES (3, 0, 2, 'abc', 'abc', 'abc', 'abc', 'abc', 'abc', 'abc', 'abc', 'abc', 'abc')
+  ok 1
+>>> 7edb5007 s1 INSERT INTO w VALUES (4, 0, 2, 'blue', 'blue', 'blue', 'blue', 'blue', 'blue', 'blue', 'blue', 'blue
+  ok 1
+>>> e74618b8 s1 INSERT INTO w VALUES (5, 0, 2, 'abcde', 'abcde', 'abcde', 'abcde', 'abcde', 'abcde', 'abcde', 'abcde
+  ok 1
+>>> b74a62a1 s1 INSERT INTO w VALUES (6, 0, 2, 'blackbird', 'blackbird', 'blackbird', 'blackbird', 'blackbird', 'bla
+  ok 1
+>>> 638a3368 s1 INSERT INTO w VALUES (7, 0, 2, 'wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww', 'wwww
+  error 1406 22001 Data too long for column 's' at row 1
+>>> 974d89e3 s1 INSERT INTO w VALUES (8, 0, 2, '2x', '2x', '2x', '2x', '2x', '2x', '2x', '2x', '2x', '2x')
+  ok 1
+>>> f704cb4a s1 INSERT INTO w VALUES (9, 0, 2, '2 and more', '2 and more', '2 and more', '2 and more', '2 and more',
+  ok 1
+>>> 4b32bd52 s1 INSERT INTO w VALUES (10, 0, 2, '-', '-', '-', '-', '-', '-', '-', '-', '-', '-')
+  ok 1
+>>> 1371feab s1 INSERT INTO w VALUES (11, 0, 2, '.5x', '.5x', '.5x', '.5x', '.5x', '.5x', '.5x', '.5x', '.5x', '.5x'
+  ok 1
+>>> b07d1d32 s1 INSERT INTO w VALUES (12, 0, 2, ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ')
+  ok 1
+>>> 9bec77b0 s1 UPDATE w SET z = z WHERE id = 1 AND s = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> 805ec195 s1 UPDATE w SET z = z WHERE id = 1 AND s <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> 26ba48cb s1 UPDATE w SET z = z WHERE id = 1 AND s + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> 64945b79 s1 UPDATE w SET z = z WHERE id = 1 AND s = i
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> bff2029d s1 UPDATE w SET z = z WHERE id = 1 AND s
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> e137e25b s1 UPDATE w SET z = z WHERE id = 1 AND COALESCE(s, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 58a33464 s1 UPDATE w SET z = z WHERE id = 1 AND IF(i, s, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> 30f0b5f0 s1 UPDATE w SET z = z WHERE id = 1 AND s IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> 6921b4a7 s1 UPDATE w SET z = z WHERE id = 1 AND s BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> e0bdb660 s1 UPDATE w SET z = z WHERE id = 1 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.s)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1c88361e s1 UPDATE w SET z = z WHERE id = 1 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.s)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> d90be299 s1 UPDATE w SET z = z WHERE id = 1 AND s NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c04f9528 s1 UPDATE w SET z = z WHERE id = 1 AND s IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> de3d4b8a s1 UPDATE w SET z = z WHERE id = 1 AND m = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> af2b193b s1 UPDATE w SET z = z WHERE id = 1 AND b = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> eeb58ad7 s1 UPDATE w SET z = z WHERE id = 1 AND v = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> a44db09c s1 UPDATE w SET z = z WHERE id = 1 AND v <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> 444f72ac s1 UPDATE w SET z = z WHERE id = 1 AND v + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> 3cb96c4a s1 UPDATE w SET z = z WHERE id = 1 AND v = i
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> 04d1e7e6 s1 UPDATE w SET z = z WHERE id = 1 AND v
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> a3021de8 s1 UPDATE w SET z = z WHERE id = 1 AND COALESCE(v, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0cf373cf s1 UPDATE w SET z = z WHERE id = 1 AND IF(i, v, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> 50cd66fb s1 UPDATE w SET z = z WHERE id = 1 AND v IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> e2c1e6ec s1 UPDATE w SET z = z WHERE id = 1 AND v BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> bcdc7499 s1 UPDATE w SET z = z WHERE id = 1 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.v)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a2c1edb7 s1 UPDATE w SET z = z WHERE id = 1 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> eb83b318 s1 UPDATE w SET z = z WHERE id = 1 AND v NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2542a95f s1 UPDATE w SET z = z WHERE id = 1 AND v IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> dba19f25 s1 UPDATE w SET z = z WHERE id = 1 AND l = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> 51500eef s1 UPDATE w SET z = z WHERE id = 1 AND n = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> 93bd9029 s1 UPDATE w SET z = z WHERE id = 1 AND x = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c761d22a s1 UPDATE w SET z = z WHERE id = 1 AND x <> 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a1726dee s1 UPDATE w SET z = z WHERE id = 1 AND x + 0 = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e74d16c0 s1 UPDATE w SET z = z WHERE id = 1 AND x = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d9d57ff4 s1 UPDATE w SET z = z WHERE id = 1 AND x
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 166cb4de s1 UPDATE w SET z = z WHERE id = 1 AND COALESCE(x, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2c09ac7d s1 UPDATE w SET z = z WHERE id = 1 AND IF(i, x, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8293bb9d s1 UPDATE w SET z = z WHERE id = 1 AND x IN (1, 0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 322932b2 s1 UPDATE w SET z = z WHERE id = 1 AND x BETWEEN 0 AND 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 35bb858b s1 UPDATE w SET z = z WHERE id = 1 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 83cb681d s1 UPDATE w SET z = z WHERE id = 1 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1a7c277e s1 UPDATE w SET z = z WHERE id = 1 AND x NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b5436799 s1 UPDATE w SET z = z WHERE id = 1 AND x IN (SELECT k FROM p0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 17030c94 s1 UPDATE w SET z = z WHERE id = 1 AND o = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c19b384d s1 UPDATE w SET z = z WHERE id = 1 AND t = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 86b6cf00 s1 UPDATE w SET z = z WHERE id = 1 AND c = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'a'
+>>> daf6e965 s1 UPDATE w SET z = z WHERE id = 2 AND s = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e5110576 s1 UPDATE w SET z = z WHERE id = 2 AND s <> 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6f2b088a s1 UPDATE w SET z = z WHERE id = 2 AND s + 0 = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 124f059c s1 UPDATE w SET z = z WHERE id = 2 AND s = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 039d10d8 s1 UPDATE w SET z = z WHERE id = 2 AND s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b6af9830 s1 UPDATE w SET z = z WHERE id = 2 AND COALESCE(s, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 95c740c5 s1 UPDATE w SET z = z WHERE id = 2 AND IF(i, s, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 13311591 s1 UPDATE w SET z = z WHERE id = 2 AND s IN (1, 0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9fbf23d6 s1 UPDATE w SET z = z WHERE id = 2 AND s BETWEEN 0 AND 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8a0a3f9f s1 UPDATE w SET z = z WHERE id = 2 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.s)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e0386201 s1 UPDATE w SET z = z WHERE id = 2 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.s)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4e01ba82 s1 UPDATE w SET z = z WHERE id = 2 AND s NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5ade4ded s1 UPDATE w SET z = z WHERE id = 2 AND s IN (SELECT k FROM p0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e8e7d2ab s1 UPDATE w SET z = z WHERE id = 2 AND m = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9ad1893a s1 UPDATE w SET z = z WHERE id = 2 AND b = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'ab'
+>>> c390f8de s1 UPDATE w SET z = z WHERE id = 2 AND v = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'ab'
+>>> 4be0bf6f s1 UPDATE w SET z = z WHERE id = 2 AND v <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'ab'
+>>> e6930929 s1 UPDATE w SET z = z WHERE id = 2 AND v + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'ab'
+>>> 01940e2b s1 UPDATE w SET z = z WHERE id = 2 AND v = i
+  error 1292 22007 Truncated incorrect DOUBLE value: 'ab'
+>>> 1d808e2f s1 UPDATE w SET z = z WHERE id = 2 AND v
+  error 1292 22007 Truncated incorrect DOUBLE value: 'ab'
+>>> 987686c3 s1 UPDATE w SET z = z WHERE id = 2 AND COALESCE(v, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d893d83a s1 UPDATE w SET z = z WHERE id = 2 AND IF(i, v, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'ab'
+>>> 857d2eee s1 UPDATE w SET z = z WHERE id = 2 AND v IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'ab'
+>>> 713cfe61 s1 UPDATE w SET z = z WHERE id = 2 AND v BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'ab'
+>>> 2d4ce726 s1 UPDATE w SET z = z WHERE id = 2 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.v)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 59feaa68 s1 UPDATE w SET z = z WHERE id = 2 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'ab'
+>>> feeeeea3 s1 UPDATE w SET z = z WHERE id = 2 AND v NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3d308e26 s1 UPDATE w SET z = z WHERE id = 2 AND v IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'ab'
+>>> 9b41c1f0 s1 UPDATE w SET z = z WHERE id = 2 AND l = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'ab'
+>>> 627c00e6 s1 UPDATE w SET z = z WHERE id = 2 AND n = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'ab'
+>>> 801f576c s1 UPDATE w SET z = z WHERE id = 2 AND x = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bdbc4281 s1 UPDATE w SET z = z WHERE id = 2 AND x <> 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b01cb767 s1 UPDATE w SET z = z WHERE id = 2 AND x + 0 = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9fe97655 s1 UPDATE w SET z = z WHERE id = 2 AND x = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 687d2881 s1 UPDATE w SET z = z WHERE id = 2 AND x
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cfffbf19 s1 UPDATE w SET z = z WHERE id = 2 AND COALESCE(x, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 566c90bc s1 UPDATE w SET z = z WHERE id = 2 AND IF(i, x, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6ecf7d64 s1 UPDATE w SET z = z WHERE id = 2 AND x IN (1, 0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 52d62ebb s1 UPDATE w SET z = z WHERE id = 2 AND x BETWEEN 0 AND 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d5ab3d14 s1 UPDATE w SET z = z WHERE id = 2 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ab27fe72 s1 UPDATE w SET z = z WHERE id = 2 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 02c9409d s1 UPDATE w SET z = z WHERE id = 2 AND x NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6c96c4bc s1 UPDATE w SET z = z WHERE id = 2 AND x IN (SELECT k FROM p0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 46de0de1 s1 UPDATE w SET z = z WHERE id = 2 AND o = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1ba747e8 s1 UPDATE w SET z = z WHERE id = 2 AND t = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> adb3db15 s1 UPDATE w SET z = z WHERE id = 2 AND c = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'ab'
+>>> ef9c4856 s1 UPDATE w SET z = z WHERE id = 3 AND s = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 514f9b27 s1 UPDATE w SET z = z WHERE id = 3 AND s <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 13aa44d1 s1 UPDATE w SET z = z WHERE id = 3 AND s + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> d3cb3553 s1 UPDATE w SET z = z WHERE id = 3 AND s = i
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 2f061e97 s1 UPDATE w SET z = z WHERE id = 3 AND s
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 6aa7f0b9 s1 UPDATE w SET z = z WHERE id = 3 AND COALESCE(s, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 69597752 s1 UPDATE w SET z = z WHERE id = 3 AND IF(i, s, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 44358166 s1 UPDATE w SET z = z WHERE id = 3 AND s IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 33c65029 s1 UPDATE w SET z = z WHERE id = 3 AND s BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> cbeec39a s1 UPDATE w SET z = z WHERE id = 3 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.s)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 3768a298 s1 UPDATE w SET z = z WHERE id = 3 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.s)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 4c746b9b s1 UPDATE w SET z = z WHERE id = 3 AND s NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 83f26b6e s1 UPDATE w SET z = z WHERE id = 3 AND s IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 48531de4 s1 UPDATE w SET z = z WHERE id = 3 AND m = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> ea2e2081 s1 UPDATE w SET z = z WHERE id = 3 AND b = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 7aa64cbd s1 UPDATE w SET z = z WHERE id = 3 AND v = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 4734ffce s1 UPDATE w SET z = z WHERE id = 3 AND v <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> e6fba172 s1 UPDATE w SET z = z WHERE id = 3 AND v + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> a9e5ca64 s1 UPDATE w SET z = z WHERE id = 3 AND v = i
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 75233860 s1 UPDATE w SET z = z WHERE id = 3 AND v
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 4001fad6 s1 UPDATE w SET z = z WHERE id = 3 AND COALESCE(v, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> f7a69c9d s1 UPDATE w SET z = z WHERE id = 3 AND IF(i, v, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 21445909 s1 UPDATE w SET z = z WHERE id = 3 AND v IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> f7f35c9e s1 UPDATE w SET z = z WHERE id = 3 AND v BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> f0c6b50b s1 UPDATE w SET z = z WHERE id = 3 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.v)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 76b15c31 s1 UPDATE w SET z = z WHERE id = 3 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 2b80a4ba s1 UPDATE w SET z = z WHERE id = 3 AND v NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> cc0d6795 s1 UPDATE w SET z = z WHERE id = 3 AND v IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 5025ab7f s1 UPDATE w SET z = z WHERE id = 3 AND l = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 01e1ec35 s1 UPDATE w SET z = z WHERE id = 3 AND n = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 8dc76f23 s1 UPDATE w SET z = z WHERE id = 3 AND x = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cc7dee58 s1 UPDATE w SET z = z WHERE id = 3 AND x <> 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f12bbf88 s1 UPDATE w SET z = z WHERE id = 3 AND x + 0 = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 01588e06 s1 UPDATE w SET z = z WHERE id = 3 AND x = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 05c138da s1 UPDATE w SET z = z WHERE id = 3 AND x
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9407a750 s1 UPDATE w SET z = z WHERE id = 3 AND COALESCE(x, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> be30196f s1 UPDATE w SET z = z WHERE id = 3 AND IF(i, x, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1f06ffaf s1 UPDATE w SET z = z WHERE id = 3 AND x IN (1, 0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 00f98e80 s1 UPDATE w SET z = z WHERE id = 3 AND x BETWEEN 0 AND 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 77e7a419 s1 UPDATE w SET z = z WHERE id = 3 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 02b11df3 s1 UPDATE w SET z = z WHERE id = 3 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d18cabcc s1 UPDATE w SET z = z WHERE id = 3 AND x NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 21274f23 s1 UPDATE w SET z = z WHERE id = 3 AND x IN (SELECT k FROM p0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4795b35a s1 UPDATE w SET z = z WHERE id = 3 AND o = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1d4f7547 s1 UPDATE w SET z = z WHERE id = 3 AND t = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4e079886 s1 UPDATE w SET z = z WHERE id = 3 AND c = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abc'
+>>> 312eab53 s1 UPDATE w SET z = z WHERE id = 4 AND s = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 86af56c8 s1 UPDATE w SET z = z WHERE id = 4 AND s <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 8b332a18 s1 UPDATE w SET z = z WHERE id = 4 AND s + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 4cffbe56 s1 UPDATE w SET z = z WHERE id = 4 AND s = i
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 3c0a948a s1 UPDATE w SET z = z WHERE id = 4 AND s
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> ebbb75fe s1 UPDATE w SET z = z WHERE id = 4 AND COALESCE(s, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 86e8338b s1 UPDATE w SET z = z WHERE id = 4 AND IF(i, s, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 3eab421f s1 UPDATE w SET z = z WHERE id = 4 AND s IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> e2d60c70 s1 UPDATE w SET z = z WHERE id = 4 AND s BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 64fdfe11 s1 UPDATE w SET z = z WHERE id = 4 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.s)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a03920db s1 UPDATE w SET z = z WHERE id = 4 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.s)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> f6629b3c s1 UPDATE w SET z = z WHERE id = 4 AND s NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 22fe36f3 s1 UPDATE w SET z = z WHERE id = 4 AND s IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> bee46a7d s1 UPDATE w SET z = z WHERE id = 4 AND m = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> ee532448 s1 UPDATE w SET z = z WHERE id = 4 AND b = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8c913ba4 s1 UPDATE w SET z = z WHERE id = 4 AND v = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 18c68bb9 s1 UPDATE w SET z = z WHERE id = 4 AND v <> 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1379b80f s1 UPDATE w SET z = z WHERE id = 4 AND v + 0 = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e9f8187d s1 UPDATE w SET z = z WHERE id = 4 AND v = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> df5711c9 s1 UPDATE w SET z = z WHERE id = 4 AND v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2d3d5141 s1 UPDATE w SET z = z WHERE id = 4 AND COALESCE(v, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2c0c6e98 s1 UPDATE w SET z = z WHERE id = 4 AND IF(i, v, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4f99bffc s1 UPDATE w SET z = z WHERE id = 4 AND v IN (1, 0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 59e97c03 s1 UPDATE w SET z = z WHERE id = 4 AND v BETWEEN 0 AND 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a478d978 s1 UPDATE w SET z = z WHERE id = 4 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.v)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 88a6242a s1 UPDATE w SET z = z WHERE id = 4 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.v)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6487ec95 s1 UPDATE w SET z = z WHERE id = 4 AND v NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5e75b764 s1 UPDATE w SET z = z WHERE id = 4 AND v IN (SELECT k FROM p0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b99c02c2 s1 UPDATE w SET z = z WHERE id = 4 AND l = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5ae43fcc s1 UPDATE w SET z = z WHERE id = 4 AND n = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9245b646 s1 UPDATE w SET z = z WHERE id = 4 AND x = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3e8f4a17 s1 UPDATE w SET z = z WHERE id = 4 AND x <> 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 497a8fa1 s1 UPDATE w SET z = z WHERE id = 4 AND x + 0 = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 920e3ce3 s1 UPDATE w SET z = z WHERE id = 4 AND x = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 65eede07 s1 UPDATE w SET z = z WHERE id = 4 AND x
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 27891e7b s1 UPDATE w SET z = z WHERE id = 4 AND COALESCE(x, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 66ceb7ce s1 UPDATE w SET z = z WHERE id = 4 AND IF(i, x, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 09037f96 s1 UPDATE w SET z = z WHERE id = 4 AND x IN (1, 0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 88948759 s1 UPDATE w SET z = z WHERE id = 4 AND x BETWEEN 0 AND 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 75a2f702 s1 UPDATE w SET z = z WHERE id = 4 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 58804670 s1 UPDATE w SET z = z WHERE id = 4 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0b686fcb s1 UPDATE w SET z = z WHERE id = 4 AND x NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a91f76be s1 UPDATE w SET z = z WHERE id = 4 AND x IN (SELECT k FROM p0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 618d9307 s1 UPDATE w SET z = z WHERE id = 4 AND o = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8bd3d11a s1 UPDATE w SET z = z WHERE id = 4 AND t = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d2058ce3 s1 UPDATE w SET z = z WHERE id = 4 AND c = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blue'
+>>> 0cb43894 s1 UPDATE w SET z = z WHERE id = 5 AND s = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> 6e890169 s1 UPDATE w SET z = z WHERE id = 5 AND s <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> 4180069f s1 UPDATE w SET z = z WHERE id = 5 AND s + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> 06f11a0d s1 UPDATE w SET z = z WHERE id = 5 AND s = i
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> cfae7079 s1 UPDATE w SET z = z WHERE id = 5 AND s
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> 80a4576f s1 UPDATE w SET z = z WHERE id = 5 AND COALESCE(s, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9b2f4b50 s1 UPDATE w SET z = z WHERE id = 5 AND IF(i, s, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> 53b0feec s1 UPDATE w SET z = z WHERE id = 5 AND s IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> 39af9833 s1 UPDATE w SET z = z WHERE id = 5 AND s BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> d3613c4c s1 UPDATE w SET z = z WHERE id = 5 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.s)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> b224f76a s1 UPDATE w SET z = z WHERE id = 5 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.s)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> c1d866c5 s1 UPDATE w SET z = z WHERE id = 5 AND s NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> cd5245b4 s1 UPDATE w SET z = z WHERE id = 5 AND s IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> 58d7e2a6 s1 UPDATE w SET z = z WHERE id = 5 AND m = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> 4619819f s1 UPDATE w SET z = z WHERE id = 5 AND b = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> 6ed8f143 s1 UPDATE w SET z = z WHERE id = 5 AND v = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> ceb20cf8 s1 UPDATE w SET z = z WHERE id = 5 AND v <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> d7319228 s1 UPDATE w SET z = z WHERE id = 5 AND v + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> e12cdba6 s1 UPDATE w SET z = z WHERE id = 5 AND v = i
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> 2bc4227a s1 UPDATE w SET z = z WHERE id = 5 AND v
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> 0df97384 s1 UPDATE w SET z = z WHERE id = 5 AND COALESCE(v, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c241a6e3 s1 UPDATE w SET z = z WHERE id = 5 AND IF(i, v, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> db136c4f s1 UPDATE w SET z = z WHERE id = 5 AND v IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> b8652820 s1 UPDATE w SET z = z WHERE id = 5 AND v BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> e60691ad s1 UPDATE w SET z = z WHERE id = 5 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.v)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c9b7f41b s1 UPDATE w SET z = z WHERE id = 5 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> 7dd0d32c s1 UPDATE w SET z = z WHERE id = 5 AND v NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0e96df43 s1 UPDATE w SET z = z WHERE id = 5 AND v IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> 3d39efa1 s1 UPDATE w SET z = z WHERE id = 5 AND l = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> df43b46b s1 UPDATE w SET z = z WHERE id = 5 AND n = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> 5bb7cedd s1 UPDATE w SET z = z WHERE id = 5 AND x = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7701a7ee s1 UPDATE w SET z = z WHERE id = 5 AND x <> 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6fc75712 s1 UPDATE w SET z = z WHERE id = 5 AND x + 0 = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0af81604 s1 UPDATE w SET z = z WHERE id = 5 AND x = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9b262200 s1 UPDATE w SET z = z WHERE id = 5 AND x
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2bcdb552 s1 UPDATE w SET z = z WHERE id = 5 AND COALESCE(x, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 71cf94b9 s1 UPDATE w SET z = z WHERE id = 5 AND IF(i, x, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> eb574229 s1 UPDATE w SET z = z WHERE id = 5 AND x IN (1, 0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9fa9d43e s1 UPDATE w SET z = z WHERE id = 5 AND x BETWEEN 0 AND 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> bea9ea07 s1 UPDATE w SET z = z WHERE id = 5 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> debc7229 s1 UPDATE w SET z = z WHERE id = 5 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3b788a1a s1 UPDATE w SET z = z WHERE id = 5 AND x NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 10b05835 s1 UPDATE w SET z = z WHERE id = 5 AND x IN (SELECT k FROM p0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 919da3b0 s1 UPDATE w SET z = z WHERE id = 5 AND o = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cc2fc8b9 s1 UPDATE w SET z = z WHERE id = 5 AND t = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d4616604 s1 UPDATE w SET z = z WHERE id = 5 AND c = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'abcde'
+>>> 626dd719 s1 UPDATE w SET z = z WHERE id = 6 AND s = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> ec51979a s1 UPDATE w SET z = z WHERE id = 6 AND s <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> ddcf4ffe s1 UPDATE w SET z = z WHERE id = 6 AND s + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> 266c4dd0 s1 UPDATE w SET z = z WHERE id = 6 AND s = i
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> db522764 s1 UPDATE w SET z = z WHERE id = 6 AND s
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> f6cb8f54 s1 UPDATE w SET z = z WHERE id = 6 AND COALESCE(s, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ed511db1 s1 UPDATE w SET z = z WHERE id = 6 AND IF(i, s, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> e051984d s1 UPDATE w SET z = z WHERE id = 6 AND s IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> 4ba2f262 s1 UPDATE w SET z = z WHERE id = 6 AND s BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> 1384891b s1 UPDATE w SET z = z WHERE id = 6 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.s)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 041f07fd s1 UPDATE w SET z = z WHERE id = 6 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.s)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> eaa94a6e s1 UPDATE w SET z = z WHERE id = 6 AND s NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d6882da9 s1 UPDATE w SET z = z WHERE id = 6 AND s IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> f107e037 s1 UPDATE w SET z = z WHERE id = 6 AND m = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> 4371e3ae s1 UPDATE w SET z = z WHERE id = 6 AND b = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> 35946dea s1 UPDATE w SET z = z WHERE id = 6 AND v = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> e0f3642b s1 UPDATE w SET z = z WHERE id = 6 AND v <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> 0ca4b375 s1 UPDATE w SET z = z WHERE id = 6 AND v + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> 678fc2f7 s1 UPDATE w SET z = z WHERE id = 6 AND v = i
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> 7e9ea4a3 s1 UPDATE w SET z = z WHERE id = 6 AND v
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> cad4303f s1 UPDATE w SET z = z WHERE id = 6 AND COALESCE(v, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> bc4bc6ee s1 UPDATE w SET z = z WHERE id = 6 AND IF(i, v, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> 5f2df842 s1 UPDATE w SET z = z WHERE id = 6 AND v IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> 06296c95 s1 UPDATE w SET z = z WHERE id = 6 AND v BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> fbf18c6a s1 UPDATE w SET z = z WHERE id = 6 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.v)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fe20d69c s1 UPDATE w SET z = z WHERE id = 6 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> 956bfa37 s1 UPDATE w SET z = z WHERE id = 6 AND v NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9646692a s1 UPDATE w SET z = z WHERE id = 6 AND v IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> 0000423c s1 UPDATE w SET z = z WHERE id = 6 AND l = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> b2f9b772 s1 UPDATE w SET z = z WHERE id = 6 AND n = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> 3edf3a60 s1 UPDATE w SET z = z WHERE id = 6 AND x = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b98b9745 s1 UPDATE w SET z = z WHERE id = 6 AND x <> 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8b670f5b s1 UPDATE w SET z = z WHERE id = 6 AND x + 0 = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5d6c24c9 s1 UPDATE w SET z = z WHERE id = 6 AND x = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 416f738d s1 UPDATE w SET z = z WHERE id = 6 AND x
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4ff8296d s1 UPDATE w SET z = z WHERE id = 6 AND COALESCE(x, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 7eecf0b8 s1 UPDATE w SET z = z WHERE id = 6 AND IF(i, x, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9e9a0c60 s1 UPDATE w SET z = z WHERE id = 6 AND x IN (1, 0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> dec17517 s1 UPDATE w SET z = z WHERE id = 6 AND x BETWEEN 0 AND 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> cbcbaeb0 s1 UPDATE w SET z = z WHERE id = 6 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a98166fe s1 UPDATE w SET z = z WHERE id = 6 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f1f21709 s1 UPDATE w SET z = z WHERE id = 6 AND x NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 84aaeeb8 s1 UPDATE w SET z = z WHERE id = 6 AND x IN (SELECT k FROM p0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2dd4aead s1 UPDATE w SET z = z WHERE id = 6 AND o = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6d1cfa74 s1 UPDATE w SET z = z WHERE id = 6 AND t = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4aa8c709 s1 UPDATE w SET z = z WHERE id = 6 AND c = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: 'blackbird'
+>>> 7e9daefa s1 UPDATE w SET z = z WHERE id = 7 AND s = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3569de7b s1 UPDATE w SET z = z WHERE id = 7 AND s <> 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 90182525 s1 UPDATE w SET z = z WHERE id = 7 AND s + 0 = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 946199a7 s1 UPDATE w SET z = z WHERE id = 7 AND s = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c00ba3b3 s1 UPDATE w SET z = z WHERE id = 7 AND s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> be28281d s1 UPDATE w SET z = z WHERE id = 7 AND COALESCE(s, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 25c82abe s1 UPDATE w SET z = z WHERE id = 7 AND IF(i, s, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4adde792 s1 UPDATE w SET z = z WHERE id = 7 AND s IN (1, 0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 83fb2f25 s1 UPDATE w SET z = z WHERE id = 7 AND s BETWEEN 0 AND 1
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 70032f76 s1 UPDATE w SET z = z WHERE id = 7 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.s)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 68247f84 s1 UPDATE w SET z = z WHERE id = 7 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.s)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7ba715c7 s1 UPDATE w SET z = z WHERE id = 7 AND s NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0b2d4b9a s1 UPDATE w SET z = z WHERE id = 7 AND s IN (SELECT k FROM p0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 69d83f00 s1 UPDATE w SET z = z WHERE id = 7 AND m = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bec30f25 s1 UPDATE w SET z = z WHERE id = 7 AND b = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 76df0029 s1 UPDATE w SET z = z WHERE id = 7 AND v = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5505222a s1 UPDATE w SET z = z WHERE id = 7 AND v <> 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 313addee s1 UPDATE w SET z = z WHERE id = 7 AND v + 0 = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ca6e86c0 s1 UPDATE w SET z = z WHERE id = 7 AND v = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9cbfeff4 s1 UPDATE w SET z = z WHERE id = 7 AND v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2fdb02d2 s1 UPDATE w SET z = z WHERE id = 7 AND COALESCE(v, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 674a0601 s1 UPDATE w SET z = z WHERE id = 7 AND IF(i, v, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e129ab9d s1 UPDATE w SET z = z WHERE id = 7 AND v IN (1, 0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8c8fa2b2 s1 UPDATE w SET z = z WHERE id = 7 AND v BETWEEN 0 AND 1
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4c21edaf s1 UPDATE w SET z = z WHERE id = 7 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.v)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4e227e85 s1 UPDATE w SET z = z WHERE id = 7 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.v)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3db8777e s1 UPDATE w SET z = z WHERE id = 7 AND v NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a8f65799 s1 UPDATE w SET z = z WHERE id = 7 AND v IN (SELECT k FROM p0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 924c893b s1 UPDATE w SET z = z WHERE id = 7 AND l = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5986c831 s1 UPDATE w SET z = z WHERE id = 7 AND n = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d1d6fad7 s1 UPDATE w SET z = z WHERE id = 7 AND x = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 31f1009c s1 UPDATE w SET z = z WHERE id = 7 AND x <> 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d417e2ac s1 UPDATE w SET z = z WHERE id = 7 AND x + 0 = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1fdadc4a s1 UPDATE w SET z = z WHERE id = 7 AND x = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c7bc57e6 s1 UPDATE w SET z = z WHERE id = 7 AND x
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1206c104 s1 UPDATE w SET z = z WHERE id = 7 AND COALESCE(x, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6195d33b s1 UPDATE w SET z = z WHERE id = 7 AND IF(i, x, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> af6356fb s1 UPDATE w SET z = z WHERE id = 7 AND x IN (1, 0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3d2856ec s1 UPDATE w SET z = z WHERE id = 7 AND x BETWEEN 0 AND 1
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8b05dee5 s1 UPDATE w SET z = z WHERE id = 7 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 107bc1cf s1 UPDATE w SET z = z WHERE id = 7 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0ec00318 s1 UPDATE w SET z = z WHERE id = 7 AND x NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 18f5995f s1 UPDATE w SET z = z WHERE id = 7 AND x IN (SELECT k FROM p0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7f3a5cf6 s1 UPDATE w SET z = z WHERE id = 7 AND o = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cef54f33 s1 UPDATE w SET z = z WHERE id = 7 AND t = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c15ebb8a s1 UPDATE w SET z = z WHERE id = 7 AND c = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e5f96677 s1 UPDATE w SET z = z WHERE id = 8 AND s = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 442008bc s1 UPDATE w SET z = z WHERE id = 8 AND s <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 276ab5cc s1 UPDATE w SET z = z WHERE id = 8 AND s + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> b3fe116a s1 UPDATE w SET z = z WHERE id = 8 AND s = i
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 84ec9306 s1 UPDATE w SET z = z WHERE id = 8 AND s
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> d400ec22 s1 UPDATE w SET z = z WHERE id = 8 AND COALESCE(s, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e5b278d7 s1 UPDATE w SET z = z WHERE id = 8 AND IF(i, s, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> abb3ee1b s1 UPDATE w SET z = z WHERE id = 8 AND s IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 3d59c10c s1 UPDATE w SET z = z WHERE id = 8 AND s BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 2b49d05d s1 UPDATE w SET z = z WHERE id = 8 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.s)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 3361da37 s1 UPDATE w SET z = z WHERE id = 8 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.s)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 1e5f02f8 s1 UPDATE w SET z = z WHERE id = 8 AND s NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 9dbb847f s1 UPDATE w SET z = z WHERE id = 8 AND s IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 575f5d59 s1 UPDATE w SET z = z WHERE id = 8 AND m = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 018716cc s1 UPDATE w SET z = z WHERE id = 8 AND b = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 707119d0 s1 UPDATE w SET z = z WHERE id = 8 AND v = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 49267db5 s1 UPDATE w SET z = z WHERE id = 8 AND v <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> b33a7b6b s1 UPDATE w SET z = z WHERE id = 8 AND v + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> ac72a319 s1 UPDATE w SET z = z WHERE id = 8 AND v = i
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 3ecf793d s1 UPDATE w SET z = z WHERE id = 8 AND v
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 2fe706ed s1 UPDATE w SET z = z WHERE id = 8 AND COALESCE(v, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 14f4c56c s1 UPDATE w SET z = z WHERE id = 8 AND IF(i, v, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 40041810 s1 UPDATE w SET z = z WHERE id = 8 AND v IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 8fcefcc7 s1 UPDATE w SET z = z WHERE id = 8 AND v BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 97680ffc s1 UPDATE w SET z = z WHERE id = 8 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> ad28229e s1 UPDATE w SET z = z WHERE id = 8 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> b62aa179 s1 UPDATE w SET z = z WHERE id = 8 AND v NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 65196f48 s1 UPDATE w SET z = z WHERE id = 8 AND v IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 7cbdfcbe s1 UPDATE w SET z = z WHERE id = 8 AND l = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 94f5fb48 s1 UPDATE w SET z = z WHERE id = 8 AND n = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 3276a81a s1 UPDATE w SET z = z WHERE id = 8 AND x = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1c9cea1b s1 UPDATE w SET z = z WHERE id = 8 AND x <> 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 52a9be45 s1 UPDATE w SET z = z WHERE id = 8 AND x + 0 = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d3a3b8c7 s1 UPDATE w SET z = z WHERE id = 8 AND x = i
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> fd3b1553 s1 UPDATE w SET z = z WHERE id = 8 AND x
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> aac30dbf s1 UPDATE w SET z = z WHERE id = 8 AND COALESCE(x, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 176d282a s1 UPDATE w SET z = z WHERE id = 8 AND IF(i, x, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ae1e8e32 s1 UPDATE w SET z = z WHERE id = 8 AND x IN (1, 0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3e334345 s1 UPDATE w SET z = z WHERE id = 8 AND x BETWEEN 0 AND 1
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c4069e5e s1 UPDATE w SET z = z WHERE id = 8 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8089943c s1 UPDATE w SET z = z WHERE id = 8 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a60ed0a7 s1 UPDATE w SET z = z WHERE id = 8 AND x NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7000c2ba s1 UPDATE w SET z = z WHERE id = 8 AND x IN (SELECT k FROM p0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 78a863e3 s1 UPDATE w SET z = z WHERE id = 8 AND o = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 38e88d46 s1 UPDATE w SET z = z WHERE id = 8 AND t = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 08306a07 s1 UPDATE w SET z = z WHERE id = 8 AND c = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2x'
+>>> 0de840e8 s1 UPDATE w SET z = z WHERE id = 9 AND s = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> 6ce05bcd s1 UPDATE w SET z = z WHERE id = 9 AND s <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> 8415e1f3 s1 UPDATE w SET z = z WHERE id = 9 AND s + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> 88c3bca1 s1 UPDATE w SET z = z WHERE id = 9 AND s = i
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> 781fc5a5 s1 UPDATE w SET z = z WHERE id = 9 AND s
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> f82139f3 s1 UPDATE w SET z = z WHERE id = 9 AND COALESCE(s, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d1574c7c s1 UPDATE w SET z = z WHERE id = 9 AND IF(i, s, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> c605a328 s1 UPDATE w SET z = z WHERE id = 9 AND s IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> 750c5d0f s1 UPDATE w SET z = z WHERE id = 9 AND s BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> bc288918 s1 UPDATE w SET z = z WHERE id = 9 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.s)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> ad46eeb6 s1 UPDATE w SET z = z WHERE id = 9 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.s)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> 531517b1 s1 UPDATE w SET z = z WHERE id = 9 AND s NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> de0fd4f0 s1 UPDATE w SET z = z WHERE id = 9 AND s IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> ad83ddd2 s1 UPDATE w SET z = z WHERE id = 9 AND m = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> dd6a2273 s1 UPDATE w SET z = z WHERE id = 9 AND b = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> 42e6522f s1 UPDATE w SET z = z WHERE id = 9 AND v = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> ae9e14f4 s1 UPDATE w SET z = z WHERE id = 9 AND v <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> 3cc9d094 s1 UPDATE w SET z = z WHERE id = 9 AND v + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> c27f3152 s1 UPDATE w SET z = z WHERE id = 9 AND v = i
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> dcffdd4e s1 UPDATE w SET z = z WHERE id = 9 AND v
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> ab89eae0 s1 UPDATE w SET z = z WHERE id = 9 AND COALESCE(v, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a853ae27 s1 UPDATE w SET z = z WHERE id = 9 AND IF(i, v, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> 5d70fef3 s1 UPDATE w SET z = z WHERE id = 9 AND v IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> bff43374 s1 UPDATE w SET z = z WHERE id = 9 AND v BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> fb7142b1 s1 UPDATE w SET z = z WHERE id = 9 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> 8965acef s1 UPDATE w SET z = z WHERE id = 9 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> 985c8c30 s1 UPDATE w SET z = z WHERE id = 9 AND v NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bb06d767 s1 UPDATE w SET z = z WHERE id = 9 AND v IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> b3317b8d s1 UPDATE w SET z = z WHERE id = 9 AND l = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> e04bce17 s1 UPDATE w SET z = z WHERE id = 9 AND n = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> 67fb9b71 s1 UPDATE w SET z = z WHERE id = 9 AND x = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e1ff2a72 s1 UPDATE w SET z = z WHERE id = 9 AND x <> 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 09b483e6 s1 UPDATE w SET z = z WHERE id = 9 AND x + 0 = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 8b3358d8 s1 UPDATE w SET z = z WHERE id = 9 AND x = i
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4397772c s1 UPDATE w SET z = z WHERE id = 9 AND x
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 9d852f66 s1 UPDATE w SET z = z WHERE id = 9 AND COALESCE(x, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 10b1fc85 s1 UPDATE w SET z = z WHERE id = 9 AND IF(i, x, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f5e052c5 s1 UPDATE w SET z = z WHERE id = 9 AND x IN (1, 0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0c384f2a s1 UPDATE w SET z = z WHERE id = 9 AND x BETWEEN 0 AND 1
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 87710473 s1 UPDATE w SET z = z WHERE id = 9 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c8499e25 s1 UPDATE w SET z = z WHERE id = 9 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e5527506 s1 UPDATE w SET z = z WHERE id = 9 AND x NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e9cc0cf1 s1 UPDATE w SET z = z WHERE id = 9 AND x IN (SELECT k FROM p0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d0cba09c s1 UPDATE w SET z = z WHERE id = 9 AND o = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> cd37e265 s1 UPDATE w SET z = z WHERE id = 9 AND t = 2
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e1430358 s1 UPDATE w SET z = z WHERE id = 9 AND c = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '2 and more'
+>>> f7f3d88e s1 UPDATE w SET z = z WHERE id = 10 AND s = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 60ac505f s1 UPDATE w SET z = z WHERE id = 10 AND s <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 167c4ab9 s1 UPDATE w SET z = z WHERE id = 10 AND s + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 0db7c33b s1 UPDATE w SET z = z WHERE id = 10 AND s = i
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 4ac60fdf s1 UPDATE w SET z = z WHERE id = 10 AND s
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 7ecf27d1 s1 UPDATE w SET z = z WHERE id = 10 AND COALESCE(s, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 43320e2a s1 UPDATE w SET z = z WHERE id = 10 AND IF(i, s, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 9ad0dd9e s1 UPDATE w SET z = z WHERE id = 10 AND s IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 3a4dd1d1 s1 UPDATE w SET z = z WHERE id = 10 AND s BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 7802d592 s1 UPDATE w SET z = z WHERE id = 10 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.s)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6df7dc90 s1 UPDATE w SET z = z WHERE id = 10 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.s)
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 0ed0b3d3 s1 UPDATE w SET z = z WHERE id = 10 AND s NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 27877cb6 s1 UPDATE w SET z = z WHERE id = 10 AND s IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> aaf7fcec s1 UPDATE w SET z = z WHERE id = 10 AND m = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 00ac8c79 s1 UPDATE w SET z = z WHERE id = 10 AND b = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> d88c8095 s1 UPDATE w SET z = z WHERE id = 10 AND v = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 50961726 s1 UPDATE w SET z = z WHERE id = 10 AND v <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 5097905a s1 UPDATE w SET z = z WHERE id = 10 AND v + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 2c1c072c s1 UPDATE w SET z = z WHERE id = 10 AND v = i
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> b0e35c08 s1 UPDATE w SET z = z WHERE id = 10 AND v
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 00c5870e s1 UPDATE w SET z = z WHERE id = 10 AND COALESCE(v, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a1dd3e35 s1 UPDATE w SET z = z WHERE id = 10 AND IF(i, v, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> e3537b41 s1 UPDATE w SET z = z WHERE id = 10 AND v IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 52a00746 s1 UPDATE w SET z = z WHERE id = 10 AND v BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 2d0b3aa3 s1 UPDATE w SET z = z WHERE id = 10 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.v)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> cab53509 s1 UPDATE w SET z = z WHERE id = 10 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> dcd96ff2 s1 UPDATE w SET z = z WHERE id = 10 AND v NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5c7400fd s1 UPDATE w SET z = z WHERE id = 10 AND v IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> b17d9927 s1 UPDATE w SET z = z WHERE id = 10 AND l = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 9034929d s1 UPDATE w SET z = z WHERE id = 10 AND n = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> 13c0782b s1 UPDATE w SET z = z WHERE id = 10 AND x = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d441e5e0 s1 UPDATE w SET z = z WHERE id = 10 AND x <> 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6d53d280 s1 UPDATE w SET z = z WHERE id = 10 AND x + 0 = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> d5bd62de s1 UPDATE w SET z = z WHERE id = 10 AND x = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d2778d92 s1 UPDATE w SET z = z WHERE id = 10 AND x
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c6033dd8 s1 UPDATE w SET z = z WHERE id = 10 AND COALESCE(x, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 11775ed7 s1 UPDATE w SET z = z WHERE id = 10 AND IF(i, x, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> abc61ed7 s1 UPDATE w SET z = z WHERE id = 10 AND x IN (1, 0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c6684bf8 s1 UPDATE w SET z = z WHERE id = 10 AND x BETWEEN 0 AND 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 21aa1321 s1 UPDATE w SET z = z WHERE id = 10 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 439445fb s1 UPDATE w SET z = z WHERE id = 10 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0faf59f4 s1 UPDATE w SET z = z WHERE id = 10 AND x NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> dc23607b s1 UPDATE w SET z = z WHERE id = 10 AND x IN (SELECT k FROM p0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 084ed462 s1 UPDATE w SET z = z WHERE id = 10 AND o = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7a96455f s1 UPDATE w SET z = z WHERE id = 10 AND t = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ee699e5e s1 UPDATE w SET z = z WHERE id = 10 AND c = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '-'
+>>> fc7910bd s1 UPDATE w SET z = z WHERE id = 11 AND s = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> a5ff8bce s1 UPDATE w SET z = z WHERE id = 11 AND s <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> 1436a572 s1 UPDATE w SET z = z WHERE id = 11 AND s + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> 2bb88e64 s1 UPDATE w SET z = z WHERE id = 11 AND s = i
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> 8d91bc60 s1 UPDATE w SET z = z WHERE id = 11 AND s
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> c46eb1a8 s1 UPDATE w SET z = z WHERE id = 11 AND COALESCE(s, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 1201bd9d s1 UPDATE w SET z = z WHERE id = 11 AND IF(i, s, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> d660fd09 s1 UPDATE w SET z = z WHERE id = 11 AND s IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> 370ae09e s1 UPDATE w SET z = z WHERE id = 11 AND s BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> dfffcdd7 s1 UPDATE w SET z = z WHERE id = 11 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.s)
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> 7a747739 s1 UPDATE w SET z = z WHERE id = 11 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.s)
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> d1d2f0ba s1 UPDATE w SET z = z WHERE id = 11 AND s NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ae48cb95 s1 UPDATE w SET z = z WHERE id = 11 AND s IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> 6ec35193 s1 UPDATE w SET z = z WHERE id = 11 AND m = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> 3edd0cf2 s1 UPDATE w SET z = z WHERE id = 11 AND b = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> 716f0c56 s1 UPDATE w SET z = z WHERE id = 11 AND v = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> b01a2727 s1 UPDATE w SET z = z WHERE id = 11 AND v <> 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> 40e548d1 s1 UPDATE w SET z = z WHERE id = 11 AND v + 0 = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> 559df953 s1 UPDATE w SET z = z WHERE id = 11 AND v = i
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> 4774a297 s1 UPDATE w SET z = z WHERE id = 11 AND v
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> 02a4761b s1 UPDATE w SET z = z WHERE id = 11 AND COALESCE(v, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 83b49852 s1 UPDATE w SET z = z WHERE id = 11 AND IF(i, v, 1) = 0
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> f9522566 s1 UPDATE w SET z = z WHERE id = 11 AND v IN (1, 0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> 72ddd429 s1 UPDATE w SET z = z WHERE id = 11 AND v BETWEEN 0 AND 1
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> 666ba73e s1 UPDATE w SET z = z WHERE id = 11 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> 9d188480 s1 UPDATE w SET z = z WHERE id = 11 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.v)
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> f2c6b79b s1 UPDATE w SET z = z WHERE id = 11 AND v NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 662dcf6e s1 UPDATE w SET z = z WHERE id = 11 AND v IN (SELECT k FROM p0)
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> f15fc778 s1 UPDATE w SET z = z WHERE id = 11 AND l = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> cf55392e s1 UPDATE w SET z = z WHERE id = 11 AND n = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> f9004ff4 s1 UPDATE w SET z = z WHERE id = 11 AND x = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 7c6ea349 s1 UPDATE w SET z = z WHERE id = 11 AND x <> 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4ab8beff s1 UPDATE w SET z = z WHERE id = 11 AND x + 0 = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6696d6ed s1 UPDATE w SET z = z WHERE id = 11 AND x = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c0dcd659 s1 UPDATE w SET z = z WHERE id = 11 AND x
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 98c0d3e1 s1 UPDATE w SET z = z WHERE id = 11 AND COALESCE(x, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 65e05684 s1 UPDATE w SET z = z WHERE id = 11 AND IF(i, x, 1) = 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5664dc4c s1 UPDATE w SET z = z WHERE id = 11 AND x IN (1, 0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> ef3b4993 s1 UPDATE w SET z = z WHERE id = 11 AND x BETWEEN 0 AND 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> bb0b16dc s1 UPDATE w SET z = z WHERE id = 11 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> cd3e623a s1 UPDATE w SET z = z WHERE id = 11 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 960d28e5 s1 UPDATE w SET z = z WHERE id = 11 AND x NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e403a414 s1 UPDATE w SET z = z WHERE id = 11 AND x IN (SELECT k FROM p0)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d68c1c89 s1 UPDATE w SET z = z WHERE id = 11 AND o = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> cac28fe0 s1 UPDATE w SET z = z WHERE id = 11 AND t = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> b9b8042d s1 UPDATE w SET z = z WHERE id = 11 AND c = 2
+  error 1292 22007 Truncated incorrect DOUBLE value: '.5x'
+>>> 6d1cbea8 s1 UPDATE w SET z = z WHERE id = 12 AND s = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0c82510d s1 UPDATE w SET z = z WHERE id = 12 AND s <> 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5e847bb3 s1 UPDATE w SET z = z WHERE id = 12 AND s + 0 = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5b51dfe1 s1 UPDATE w SET z = z WHERE id = 12 AND s = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 6bc3e765 s1 UPDATE w SET z = z WHERE id = 12 AND s
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3cc28d33 s1 UPDATE w SET z = z WHERE id = 12 AND COALESCE(s, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> c9ec1abc s1 UPDATE w SET z = z WHERE id = 12 AND IF(i, s, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> dac1c3e8 s1 UPDATE w SET z = z WHERE id = 12 AND s IN (1, 0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 17f43ccf s1 UPDATE w SET z = z WHERE id = 12 AND s BETWEEN 0 AND 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8efe2658 s1 UPDATE w SET z = z WHERE id = 12 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.s)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 6a6435f6 s1 UPDATE w SET z = z WHERE id = 12 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.s)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 92b62771 s1 UPDATE w SET z = z WHERE id = 12 AND s NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e2dbb8b0 s1 UPDATE w SET z = z WHERE id = 12 AND s IN (SELECT k FROM p0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0cb85b92 s1 UPDATE w SET z = z WHERE id = 12 AND m = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3c9ea033 s1 UPDATE w SET z = z WHERE id = 12 AND b = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> a21acfef s1 UPDATE w SET z = z WHERE id = 12 AND v = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4e400a34 s1 UPDATE w SET z = z WHERE id = 12 AND v <> 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 17386a54 s1 UPDATE w SET z = z WHERE id = 12 AND v + 0 = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 950d5492 s1 UPDATE w SET z = z WHERE id = 12 AND v = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> d0a3ff0e s1 UPDATE w SET z = z WHERE id = 12 AND v
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> f02b3e20 s1 UPDATE w SET z = z WHERE id = 12 AND COALESCE(v, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> a0e87c67 s1 UPDATE w SET z = z WHERE id = 12 AND IF(i, v, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 48f9fdb3 s1 UPDATE w SET z = z WHERE id = 12 AND v IN (1, 0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 2b2bc534 s1 UPDATE w SET z = z WHERE id = 12 AND v BETWEEN 0 AND 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ce46dff1 s1 UPDATE w SET z = z WHERE id = 12 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.v)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 4682f42f s1 UPDATE w SET z = z WHERE id = 12 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.v)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 0a8383f0 s1 UPDATE w SET z = z WHERE id = 12 AND v NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 55a16727 s1 UPDATE w SET z = z WHERE id = 12 AND v IN (SELECT k FROM p0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 1265f94d s1 UPDATE w SET z = z WHERE id = 12 AND l = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 3f804bd7 s1 UPDATE w SET z = z WHERE id = 12 AND n = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c7301931 s1 UPDATE w SET z = z WHERE id = 12 AND x = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 81a11fb2 s1 UPDATE w SET z = z WHERE id = 12 AND x <> 0
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e4231da6 s1 UPDATE w SET z = z WHERE id = 12 AND x + 0 = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 770e3118 s1 UPDATE w SET z = z WHERE id = 12 AND x = i
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 373b98ec s1 UPDATE w SET z = z WHERE id = 12 AND x
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> e22682a6 s1 UPDATE w SET z = z WHERE id = 12 AND COALESCE(x, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 0946cac5 s1 UPDATE w SET z = z WHERE id = 12 AND IF(i, x, 1) = 0
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> e1695185 s1 UPDATE w SET z = z WHERE id = 12 AND x IN (1, 0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5b88c8ea s1 UPDATE w SET z = z WHERE id = 12 AND x BETWEEN 0 AND 1
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 5a46a1b3 s1 UPDATE w SET z = z WHERE id = 12 AND NOT EXISTS (SELECT 1 FROM p WHERE p.k = w.x)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 8566e565 s1 UPDATE w SET z = z WHERE id = 12 AND NOT EXISTS (SELECT 1 FROM p0 WHERE p0.k = w.x)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 929e4fc6 s1 UPDATE w SET z = z WHERE id = 12 AND x NOT IN (SELECT k FROM p)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> ea6c35b1 s1 UPDATE w SET z = z WHERE id = 12 AND x IN (SELECT k FROM p0)
+  ok 0 Rows matched: 1  Changed: 0  Warnings: 0
+>>> 30001e5c s1 UPDATE w SET z = z WHERE id = 12 AND o = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 2c6c6025 s1 UPDATE w SET z = z WHERE id = 12 AND t = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 40778118 s1 UPDATE w SET z = z WHERE id = 12 AND c = 2
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0

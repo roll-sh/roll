@@ -1,0 +1,218 @@
+> CREATE SCHEMA a365_ph
+-- CREATE SCHEMA
+
+> SET search_path = a365_ph
+-- SET
+
+> CREATE TABLE t(k int)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1), (2), (3)
+-- INSERT 0 3
+
+> CREATE TABLE u(k int)
+-- CREATE TABLE
+
+> INSERT INTO u VALUES (1)
+-- INSERT 0 1
+
+> ANALYZE t, u
+-- ANALYZE
+
+> CREATE FUNCTION nn(i int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN coalesce(i, 9); END $$
+-- CREATE FUNCTION
+
+> SELECT r0.k, r1.b FROM t r0 LEFT JOIN (SELECT x.k, coalesce(y.v, 5) AS b FROM t x LEFT JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k) r1 ON r0.k = r1.k ORDER BY 1
+k:int4 | b:int4
+1 | 1
+2 | 5
+3 | 5
+-- SELECT 3
+
+> SELECT r0.k, r1.b FROM t r0 LEFT JOIN (SELECT x.k, coalesce(y.v, 5) AS b FROM t x LEFT JOIN (SELECT z.k, 1 AS v FROM t w JOIN u z ON w.k = z.k) y ON x.k = y.k) r1 ON r0.k = r1.k ORDER BY 1
+k:int4 | b:int4
+1 | 1
+2 | 5
+3 | 5
+-- SELECT 3
+
+> SELECT r0.k, r1.b FROM t r0 LEFT JOIN (SELECT x.k, coalesce(y.v, 5) AS b FROM t x LEFT JOIN (SELECT z.k, coalesce(z.k, 7) AS v FROM t w LEFT JOIN u z ON w.k = z.k) y ON x.k = y.k) r1 ON r0.k = r1.k ORDER BY 1
+k:int4 | b:int4
+1 | 1
+2 | 5
+3 | 5
+-- SELECT 3
+
+> SELECT r0.k, r1.b FROM t r0 LEFT JOIN (SELECT x.k, coalesce(y.v, 5) AS b FROM t x LEFT JOIN (SELECT z.k, coalesce(z.v, 6) AS v FROM u w LEFT JOIN (SELECT k, 2 AS v FROM u WHERE k > 1) z ON w.k = z.k) y ON x.k = y.k) r1 ON r0.k = r1.k ORDER BY 1
+k:int4 | b:int4
+1 | 5
+2 | 5
+3 | 5
+-- SELECT 3
+
+> SELECT r0.k, r1.b FROM t r0 LEFT JOIN (SELECT x.k, y.v IS NULL AS b FROM t x LEFT JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k) r1 ON r0.k = r1.k ORDER BY 1
+k:int4 | b:bool
+1 | f
+2 | t
+3 | t
+-- SELECT 3
+
+> SELECT r0.k, r1.b FROM t r0 LEFT JOIN (SELECT x.k, CASE WHEN y.v = 1 THEN 'one' ELSE 'none' END AS b FROM t x LEFT JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k) r1 ON r0.k = r1.k ORDER BY 1
+k:int4 | b:text
+1 | one
+2 | none
+3 | none
+-- SELECT 3
+
+> SELECT r0.k, r1.b FROM t r0 LEFT JOIN (SELECT x.k, nn(y.v) AS b FROM t x LEFT JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k) r1 ON r0.k = r1.k ORDER BY 1
+k:int4 | b:int4
+1 | 1
+2 | 9
+3 | 9
+-- SELECT 3
+
+> SELECT r0.k, r1.b FROM t r0 LEFT JOIN (SELECT x.k, coalesce(y.v, x.k * 10) AS b FROM t x LEFT JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k) r1 ON r0.k = r1.k ORDER BY 1
+k:int4 | b:int4
+1 | 1
+2 | 20
+3 | 30
+-- SELECT 3
+
+> SELECT r0.k, r1.b FROM t r0 LEFT JOIN (SELECT x.k, coalesce(y.v, y.k, 5) AS b FROM t x LEFT JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k) r1 ON r0.k = r1.k ORDER BY 1
+k:int4 | b:int4
+1 | 1
+2 | 5
+3 | 5
+-- SELECT 3
+
+> SELECT r0.k, r1.b FROM t r0 LEFT JOIN (SELECT x.k, y.v IS DISTINCT FROM 1 AS b FROM t x LEFT JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k) r1 ON r0.k = r1.k ORDER BY 1
+k:int4 | b:bool
+1 | f
+2 | t
+3 | t
+-- SELECT 3
+
+> SELECT r0.k, r1.b FROM t r0 LEFT JOIN (SELECT x.k, y.v + 1 AS b FROM t x LEFT JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k) r1 ON r0.k = r1.k ORDER BY 1
+k:int4 | b:int4
+1 | 2
+2 | NULL
+3 | NULL
+-- SELECT 3
+
+> SELECT r0.k, r1.b FROM t r0 LEFT JOIN (SELECT x.k, coalesce(y.v, 5) AS b FROM t x FULL JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k) r1 ON r0.k = r1.k ORDER BY 1
+k:int4 | b:int4
+1 | 1
+2 | 5
+3 | 5
+-- SELECT 3
+
+> SELECT r0.k, r1.b FROM (SELECT x.k, coalesce(y.v, 5) AS b FROM (SELECT z.k, 1 AS v FROM u z) y RIGHT JOIN t x ON x.k = y.k) r1 RIGHT JOIN t r0 ON r0.k = r1.k ORDER BY 1
+k:int4 | b:int4
+1 | 1
+2 | 5
+3 | 5
+-- SELECT 3
+
+> SELECT r0.k, r2.c FROM t r0 LEFT JOIN (SELECT s.k, coalesce(r1.b, 0) + 1 AS c FROM t s LEFT JOIN (SELECT x.k, coalesce(y.v, 5) AS b FROM t x LEFT JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k WHERE x.k < 3) r1 ON s.k = r1.k) r2 ON r0.k = r2.k ORDER BY 1
+k:int4 | c:int4
+1 | 2
+2 | 6
+3 | 1
+-- SELECT 3
+
+> SELECT r0.k, r1.b FROM u r0 LEFT JOIN (SELECT x.k, coalesce(y.v, 5) AS b FROM t x JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k) r1 ON r0.k = r1.k ORDER BY 1
+k:int4 | b:int4
+1 | 1
+-- SELECT 1
+
+> SELECT count(*) FROM t r0 LEFT JOIN (SELECT x.k, coalesce(y.v, 5) AS b FROM t x LEFT JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k) r1 ON r0.k = r1.k WHERE r1.b = 5
+count:int8
+2
+-- SELECT 1
+
+> SELECT sum(r1.b), count(r1.b) FROM t r0 LEFT JOIN (SELECT x.k, coalesce(y.v, 5) AS b FROM t x LEFT JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k) r1 ON r0.k = r1.k
+sum:int8 | count:int8
+11 | 3
+-- SELECT 1
+
+> SELECT r1.b, count(*) FROM t r0 LEFT JOIN (SELECT x.k, coalesce(y.v, 5) AS b FROM t x LEFT JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k) r1 ON r0.k = r1.k GROUP BY 1 ORDER BY 1
+b:int4 | count:int8
+1 | 1
+5 | 2
+-- SELECT 2
+
+> CREATE TABLE o AS SELECT r0.k, r1.b FROM t r0 LEFT JOIN (SELECT x.k, coalesce(y.v, 5) AS b FROM t x LEFT JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k) r1 ON r0.k = r1.k
+-- SELECT 3
+
+> SELECT * FROM o ORDER BY 1
+k:int4 | b:int4
+1 | 1
+2 | 5
+3 | 5
+-- SELECT 3
+
+> DELETE FROM o WHERE k IN (SELECT r0.k FROM t r0 LEFT JOIN (SELECT x.k, coalesce(y.v, 5) AS b FROM t x LEFT JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k) r1 ON r0.k = r1.k WHERE r1.b = 5)
+-- DELETE 2
+
+> SELECT * FROM o
+k:int4 | b:int4
+1 | 1
+-- SELECT 1
+
+> SET enable_hashjoin = off
+-- SET
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT r0.k, r1.b FROM t r0 LEFT JOIN (SELECT x.k, coalesce(y.v, 5) AS b FROM t x LEFT JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k) r1 ON r0.k = r1.k
+QUERY PLAN:text
+Merge Right Join
+  Output: r0.k, (COALESCE((1), 5))
+  Merge Cond: (x.k = r0.k)
+  ->  Merge Left Join
+        Output: x.k, COALESCE((1), 5)
+        Merge Cond: (x.k = z.k)
+        ->  Sort
+              Output: x.k
+              Sort Key: x.k
+              ->  Seq Scan on a365_ph.t x
+                    Output: x.k
+        ->  Sort
+              Output: z.k, (1)
+              Sort Key: z.k
+              ->  Seq Scan on a365_ph.u z
+                    Output: z.k, 1
+  ->  Sort
+        Output: r0.k
+        Sort Key: r0.k
+        ->  Seq Scan on a365_ph.t r0
+              Output: r0.k
+-- EXPLAIN
+
+> RESET enable_hashjoin
+-- RESET
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT r0.k, r1.b FROM t r0 LEFT JOIN (SELECT x.k, coalesce(y.v, 5) AS b FROM t x LEFT JOIN (SELECT z.k, 1 AS v FROM u z) y ON x.k = y.k) r1 ON r0.k = r1.k
+QUERY PLAN:text
+Hash Right Join
+  Output: r0.k, (COALESCE((1), 5))
+  Hash Cond: (x.k = r0.k)
+  ->  Nested Loop Left Join
+        Output: x.k, COALESCE((1), 5)
+        Join Filter: (x.k = z.k)
+        ->  Seq Scan on a365_ph.t x
+              Output: x.k
+        ->  Materialize
+              Output: z.k, (1)
+              ->  Seq Scan on a365_ph.u z
+                    Output: z.k, 1
+  ->  Hash
+        Output: r0.k
+        ->  Seq Scan on a365_ph.t r0
+              Output: r0.k
+-- EXPLAIN
+
+> SET client_min_messages = error
+-- SET
+
+> DROP SCHEMA a365_ph CASCADE
+-- DROP SCHEMA
+

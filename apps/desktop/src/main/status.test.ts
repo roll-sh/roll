@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { MenuItemConstructorOptions } from "electron";
 import { lineReader, parseLoginLine, runLogin, type LoginPrompt } from "./login.ts";
 import { appMenu, trayMenu, type MenuActions } from "./menu.ts";
-import { activityLine, Announcer, noticeFor, parseDaemonLine, parseNotice, parseStatus, trayModel, type TrayInput } from "./status.ts";
+import { activityLine, Announcer, noticeFor, parseDaemonLine, parseDesks, parseNotice, parseStatus, trayModel, type TrayInput } from "./status.ts";
 import { FileLog } from "./supervisor.ts";
 
 const FAKE = new URL("../../test/fake-roll.mjs", import.meta.url).pathname;
@@ -128,6 +128,25 @@ describe("tray", () => {
     expect(labels(trayMenu(trayModel({ ...base, paused: true }), actions))).toContain("Resume agents");
     expect(labels(trayMenu(trayModel({ ...base, login: { kind: "signed_out" } }), actions))).toContain("Connect this machine…");
     expect(clicks).toEqual(["pause", "openAgents", "openRoll"]);
+  });
+
+  it("lists the dashboard's desks with their keys once a page says which there are", () => {
+    const desks = parseDesks([{ id: "personal", name: "Personal", current: true }, { id: "org_1", name: "R&D" }, { id: "", name: "x" }, "nope"]);
+    const picks: unknown[] = [];
+    const [mac, linux] = (["darwin", "linux"] as const).map((p) => appMenu(p, trayModel(base), Object.assign(Object.create(null) as MenuActions, { desk: (pick: unknown) => void picks.push(pick) }), desks).find((i) => i.label === "Spaces")?.submenu as MenuItemConstructorOptions[]);
+    expect(mac.filter((i) => i.accelerator).map((i) => [i.label, i.accelerator])).toEqual([
+      ["Next space", "Ctrl+Tab"],
+      ["Previous space", "Ctrl+Shift+Tab"],
+      ["Personal", "Ctrl+1"],
+      ["R&&D", "Ctrl+2"],
+    ]);
+    expect(linux.filter((i) => i.type === "checkbox").map((i) => [i.accelerator, i.checked])).toEqual([
+      ["Alt+1", true],
+      ["Alt+2", false],
+    ]);
+    click(mac, "Next space");
+    click(mac, "R&&D");
+    expect(picks).toEqual([{ kind: "next" }, { kind: "desk", id: "org_1" }]);
   });
 
   it("builds the app menu with the usual roles and shortcuts", () => {

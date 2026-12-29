@@ -10,6 +10,8 @@ import {
   windowFromArgv,
   type AgentsTarget,
   type DeepLink,
+  type DeskPick,
+  type DesktopDesk,
   type DesktopNotice,
   type DesktopStatus,
   type RollDesktop,
@@ -26,6 +28,11 @@ ipcRenderer.on(ipc.deepLink, (_event: IpcRendererEvent, link: DeepLink) => {
       console.error(e);
     }
   }
+});
+
+const deskListeners = new Set<(pick: DeskPick) => void>();
+ipcRenderer.on(ipc.deskPick, (_event: IpcRendererEvent, pick: DeskPick) => {
+  for (const l of deskListeners) l(pick);
 });
 
 const bridge: RollDesktop = {
@@ -47,6 +54,13 @@ const bridge: RollDesktop = {
   },
   openAgents(target: AgentsTarget) {
     ipcRenderer.send(ipc.openAgents, target);
+  },
+  setDesks(desks: DesktopDesk[]) {
+    ipcRenderer.send(ipc.setDesks, desks);
+  },
+  onDesk(listener) {
+    deskListeners.add(listener);
+    return () => void deskListeners.delete(listener);
   },
 };
 

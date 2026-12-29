@@ -269,7 +269,6 @@
 .rc-marker span,
 .rc-mark span {
   position: absolute;
-  border: 1px solid var(--pop-line);
   border-radius: 6px;
   background: var(--popover);
   box-shadow: var(--pop-shadow);

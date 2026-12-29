@@ -108,8 +108,16 @@ impl Code {
             }
             running.insert(change_id.to_string(), false);
         }
+        let mut wait = std::time::Duration::from_secs(5);
         loop {
             let out = self.auto_land_once(repo_id, change_id).await;
+            // What couldn't be read is read again: nothing else may tell it to try. (Whoever does meanwhile finds this one.)
+            if matches!(out, Err(Error::Unavailable(_))) && self.owns_repo(repo_id) {
+                tracing::warn!(change = change_id, wait = wait.as_secs(), "auto-land: whether it may land can't be read just now");
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(std::time::Duration::from_secs(300));
+                continue;
+            }
             let mut running = self.auto_landing.lock();
             if out.is_err() || !running.get(change_id).copied().unwrap_or(false) {
                 running.remove(change_id);
@@ -143,9 +151,13 @@ impl Code {
             return Ok(());
         }
         self.prepare_review_fully(&r, &c).await;
-        self.prepare_leaks(&r, &c).await;
+        let looked = self.prepare_leaks(&r, &c).await;
         // Every blocker holds it, an outsider's change's too.
-        if !self.blockers(&r, &c, &settings).is_empty() {
+        let blockers = self.blockers_after(looked, &r, &c, &settings);
+        if blockers.iter().any(crate::review::is_unread) {
+            return Err(Error::Unavailable("whether a change may land can't be read just now".into()));
+        }
+        if !blockers.is_empty() {
             return Ok(());
         }
         // It lands as theirs: only while they may write the repo now (their access read as it is,

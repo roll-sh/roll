@@ -13,7 +13,7 @@
 //!
 //! Errors are `{"error": "ERR …"}` with status 400 (401 for bad tokens).
 
-use crate::directory::{AuthRequest, Directory, Session};
+use crate::directory::{AuthError, AuthRequest, Directory, Session};
 use crate::exec::Detached;
 use axum::Router;
 use axum::body::Bytes as AxBytes;
@@ -146,7 +146,11 @@ fn cors(mut r: Response) -> Response {
 async fn authenticate(dir: &dyn Directory, token: Option<&str>) -> Result<Session, Box<Response>> {
     let unauthorized = || Box::new(error(StatusCode::UNAUTHORIZED, "Unauthorized"));
     match token {
-        Some(t) => dir.authenticate(AuthRequest { user: None, password: t.as_bytes(), sni: None, client: None, command: b"auth" }).await.map_err(|_| unauthorized()),
+        Some(t) => dir.authenticate(AuthRequest { user: None, password: t.as_bytes(), sni: None, client: None, command: b"auth" }).await.map_err(|e| match e {
+            // (Not the token's fault.)
+            AuthError::Unavailable(_) | AuthError::Moved => Box::new(error(StatusCode::SERVICE_UNAVAILABLE, e.to_string())),
+            AuthError::WrongPass | AuthError::Other(_) => unauthorized(),
+        }),
         None => dir.anonymous().await.ok_or_else(unauthorized),
     }
 }
