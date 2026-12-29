@@ -811,10 +811,12 @@ takes such a place before functions are computed, and gives it back whenever it 
 of theirs to the database that has the fewest. A call of minutes keeps its place for as long, so the last 16 of the node's are
 for owners who have fewer than two, and a quarter of the threads for calls without one for those who have fewer than eight there.
 Who has had a place and waits for the next in vain goes on without one while there is much room for that, and waits on otherwise,
-rather than hear 1041 for having given it back; a transaction keeps its locks meanwhile. (Before that, sixteen statements that slept with a place each kept the other long calls of
+rather than hear 1041 for having given it back, in the same place in the line; a transaction keeps its locks meanwhile. (Before that, sixteen statements that slept with a place each kept the other long calls of
 their database waiting for 30 s, and those of four databases everybody's.) Beside 160 statements of one owner who only compute,
 another owner's with five calls of 60 ms takes 0.4 to 0.9 s on arm64 and 0.5 to 1.2 s on x86-64 (four processors, optimised,
-29 December 2026). A time limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
+29 December 2026). One with three such calls beside eight owners with four databases each, 16 statements in every one: at most
+0.18 s on arm64 and 0.34 s on x86-64, where it takes 0.1 s alone (four processors, the clients on them too, optimised, eight runs), and up to 5.4 s in a debug build on four
+slow virtual processors, where it takes 1.2 s alone. A time limit is looked up by the call itself, and needs no free thread. A statement whose text is longer than 32 KB hands its
 thread's other work on before it is parsed and bound, which have nowhere to wait.
 
 | | Grows with | |

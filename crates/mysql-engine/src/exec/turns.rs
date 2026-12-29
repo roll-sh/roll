@@ -635,6 +635,50 @@ mod tests {
         assert!(take(&never).await);
     }
 
+    /// A statement with locks that has had a turn waits on while many are without one. It keeps its place in the line: the next
+    /// turn is its own, and not that of one who came a second later.
+    #[tokio::test(start_paused = true)]
+    async fn who_waits_on_keeps_their_place_in_the_line() {
+        let (database, node, cores) = (Arc::new(Turns::default()), Arc::new(Turns::of_node()), budget::cores::Cores::new(1));
+        let statement = |locks: bool| {
+            let killer = Killer::default();
+            killer.computes(cores.runs(&budget::Who::new("a", "a")));
+            killer.place().begin(locks, &Default::default());
+            killer.place().long();
+            killer
+        };
+        let first = statement(true);
+        assert!(first.place().take_turn(&database, &node, &first).await.unwrap());
+        first.runs().unwrap().waits(|| ());
+        let mut others = vec![];
+        for _ in 0..PLACES {
+            others.push(database.places.one(&Who::new("a", "a")).await);
+        }
+        database.waiting.are(WAITING);
+        let order = Arc::new(Mutex::new(vec![]));
+        let come = |what: &'static str, killer: Killer| {
+            let (database, node, order) = (database.clone(), node.clone(), order.clone());
+            tokio::spawn(async move {
+                let has = killer.place().take_turn(&database, &node, &killer).await.unwrap();
+                order.lock().unwrap().push((what, has));
+                // (It keeps it: the next one goes to who is next.)
+                std::future::pending::<()>().await;
+            })
+        };
+        let a = come("came first, with locks", first);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let b = come("came a second later", statement(false));
+        // The first one's two seconds are over once, and nobody else's thirty.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(order.lock().unwrap().is_empty());
+        others.pop();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let got = order.lock().unwrap().clone();
+        a.abort();
+        b.abort();
+        assert_eq!(got, [("came first, with locks", true)]);
+    }
+
     /// With no room for one more, a call of some milliseconds goes on without a turn, and so do its checks. A long one ends its statement.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_short_call_is_no_error_when_too_many_wait() {
