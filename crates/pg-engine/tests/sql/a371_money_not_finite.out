@@ -1,0 +1,45 @@
+> select 'NaN'::numeric::money
+ERROR 0A000: cannot convert NaN to bigint
+
+> select 'inf'::numeric::money
+ERROR 0A000: cannot convert infinity to bigint
+
+> select '-inf'::numeric::money
+ERROR 0A000: cannot convert infinity to bigint
+
+> select 1e30::money
+ERROR 22003: bigint out of range
+
+> select 92233720368547758.07::money
+money:money
+$92,233,720,368,547,758.07
+-- SELECT 1
+
+> select 92233720368547758.08::money
+ERROR 22003: bigint out of range
+
+> select 9223372036854775807::int8::money
+ERROR 22003: bigint out of range
+
+> select 'NaN'::numeric::int8
+ERROR 0A000: cannot convert NaN to bigint
+
+> select 'inf'::numeric::int8
+ERROR 0A000: cannot convert infinity to bigint
+
+> select money(1.005::numeric)
+money:money
+$1.01
+-- SELECT 1
+
+> select (-1.005)::numeric::money
+money:money
+-$1.01
+-- SELECT 1
+
+> select money('NaN'::numeric)
+ERROR 0A000: cannot convert NaN to bigint
+
+> select 'NaN'::float8::numeric::money
+ERROR 0A000: cannot convert NaN to bigint
+
