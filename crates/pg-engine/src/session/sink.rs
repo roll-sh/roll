@@ -114,11 +114,10 @@ pub(crate) fn format_ctx(ctx: &ExecCtx) -> FormatCtx {
     f
 }
 
-/// The error a sink returns when the client connection is gone (ClientConnectionLost).
+/// The error a sink returns when the client connection is gone (ClientConnectionLost), or the session was terminated.
 pub fn connection_lost(e: &std::io::Error) -> Error {
-    Error::new(
-        "08006", // connection_failure
-        format!("could not send data to client: {e}"),
+    crate::exec::client_end().map_or_else(
+        || Error::new(crate::error::code::CONNECTION_FAILURE, format!("could not send data to client: {e}")).fatal(),
+        |end| end.error,
     )
-    .fatal()
 }

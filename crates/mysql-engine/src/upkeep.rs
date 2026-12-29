@@ -25,12 +25,12 @@ pub async fn row_estimate(db: &Db, t: &Table) -> Result<u64> {
 }
 
 /// Count the different values of each index's first parts, in a sample from its beginning, and
-/// take the rest to be like it.
-pub async fn sample(db: &Db, t: &Table, most: usize) -> Result<Stats> {
+/// take the rest to be like it. `reads`: whose statement is asked for the room of large rows.
+pub async fn sample(db: &Db, t: &Table, most: usize, reads: Option<kv_store::Reads>) -> Result<Stats> {
     let rows = row_estimate(db, t).await?;
     let layout = crate::rows::Rows::new(Arc::new(t.clone()))?;
     let mut out = Stats { rows, sampled: rows, ..Stats::default() };
-    let tx = db.begin(TxOptions::default()).map_err(from_store)?;
+    let tx = db.begin(TxOptions { reads, ..TxOptions::default() }).map_err(from_store)?;
     for (n, i) in t.indexes.iter().enumerate().filter(|(_, i)| !matches!(i.kind, IndexKind::Hidden | IndexKind::FullText)) {
         let e = &layout.indexes[n];
         let columns: Vec<usize> = {
@@ -94,9 +94,10 @@ impl Seen {
 
 /// CHECK TABLE: every row is read, and every index has the entries that the rows make, no fewer and no others. What
 /// is wrong, a line for each index. (Not of a FULLTEXT index, whose entries are the rows' words.)
-async fn check(db: &Db, t: &Arc<Table>, killer: &Killer) -> Result<Vec<String>> {
+async fn check(engine: &crate::Engine, t: &Arc<Table>, killer: &Killer) -> Result<Vec<String>> {
     let layout = crate::rows::Rows::new(t.clone())?;
-    let tx = db.begin(TxOptions { isolation: Isolation::RepeatableRead, ..TxOptions::default() }).map_err(from_store)?;
+    let reads = Some(crate::exec::work::Budget::reads(engine, killer));
+    let tx = engine.db.begin(TxOptions { isolation: Isolation::RepeatableRead, reads, ..TxOptions::default() }).map_err(from_store)?;
     let looked: Vec<usize> = (1..t.indexes.len()).filter(|n| t.indexes[*n].kind != IndexKind::FullText).collect();
     let all: Vec<usize> = (0..t.columns.len()).collect();
     let indexed: Vec<usize> = all.iter().copied().filter(|c| layout.types[*c].kind != Kind::Json).collect();
@@ -193,12 +194,12 @@ impl Session {
                     if op == "optimize" {
                         say("note", "Table does not support optimize, doing recreate + analyze instead");
                     }
-                    self.engine.catalog.analyze(t).await?;
+                    self.engine.catalog.analyze(t, crate::exec::work::Budget::reads(&self.engine, &self.killer)).await?;
                     say("status", "OK");
                 }
                 T::Repair { .. } => say("note", "The storage engine for the table doesn't support repair"),
                 _ => {
-                    let wrong = check(&self.engine.db, t, &self.killer).await?;
+                    let wrong = check(&self.engine, t, &self.killer).await?;
                     wrong.iter().for_each(|w| say("Warning", w));
                     match wrong.is_empty() {
                         true => say("status", "OK"),

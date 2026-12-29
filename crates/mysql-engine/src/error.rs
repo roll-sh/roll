@@ -12,6 +12,7 @@ pub fn from_store(e: kv_store::Error) -> Error {
         E::Deadlock => Error::new(1213, e.to_string()),
         E::NoWait => Error::new(3572, e.to_string()),
         E::TooManyLocks => Error::new(1206, e.to_string()),
+        E::Reader(e) => e.downcast::<Error>().map_or_else(|e| Error::new(1105, e.to_string()), |e| *e),
         E::NoMemory(full) => crate::kept::no_memory(full),
         E::TooLarge(_) => Error::new(1197, e.to_string()),
         E::NoRoom => Error::new(1021, e.to_string()),
@@ -56,4 +57,16 @@ pub fn from_parser_in(e: mysql_parser::ParseError, database: Option<&str>) -> Er
         }
     }
     e
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A statement that finds no room for what it reads begins again: that goes by this code.
+    #[test]
+    fn who_is_refused_the_room_to_read_gets_that_error() {
+        let refused = Error::new(1041, "Out of memory: x");
+        assert_eq!(from_store(kv_store::Error::Reader(refused.clone().into())), refused);
+    }
 }

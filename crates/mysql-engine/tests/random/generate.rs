@@ -71,7 +71,7 @@ pub struct Query {
 
 const TYPES: &[(Kind, &str)] = &[
     (Num, "INT|INT|TINYINT|SMALLINT|BIGINT|INT UNSIGNED|BIGINT UNSIGNED|MEDIUMINT|DECIMAL(10,2)|DECIMAL(20,6)|DOUBLE|FLOAT|YEAR|BIT(5)"),
-    (Str, "VARCHAR(20)|VARCHAR(20)|CHAR(10)|TEXT|VARCHAR(20) COLLATE utf8mb4_bin|VARCHAR(20) COLLATE utf8mb4_unicode_ci|VARCHAR(20) COLLATE utf8mb4_general_ci|ENUM('b','a','C')|VARCHAR(20) CHARACTER SET latin1"),
+    (Str, "VARCHAR(20)|VARCHAR(255)|CHAR(10)|TEXT|VARCHAR(20) COLLATE utf8mb4_bin|VARCHAR(20) COLLATE utf8mb4_unicode_ci|VARCHAR(20) COLLATE utf8mb4_general_ci|ENUM('b','a','C')|VARCHAR(20) CHARACTER SET latin1"),
     (Time, "DATE|DATE|DATETIME|DATETIME(3)|TIMESTAMP NULL"),
 ];
 
@@ -100,7 +100,7 @@ fn value(r: &mut Rng, c: &Column, nullable: bool) -> String {
         (_, "ENUM") => r.word("'a'|'b'|'c'"),
         // (No accents: MySQL groups by a CHAR and a TEXT as if 'é' and 'e' weren't equal.)
         (_, "CHAR") => r.word("'a'|'A'|'b'|'B'|'b'|''|'abc'|'ABC'|'abd'|'10'|'2'|'a b'|'E'|'zz'"),
-        (Str, _) => r.word("'a'|'A'|'b'|'B'|'b'|''|'abc'|'ABC'|'abd'|'10'|'2'|'a b'|'é'|'e'|'E'|'c%d'|'zz'"),
+        (Str, _) => r.word("'a'|'A'|'b'|'B'|'blue'|''|'abc'|'ABC'|'abd'|'10'|'2'|'a b'|'é'|'e'|'E'|'c%d'|'zz'|'green'|'turquoise'"),
         (Time, "DATE") => r.word("'2024-02-29'|'2024-01-31'|'2023-12-31'|'1999-01-31'|'2024-02-29'"),
         (Time, "DATETIME") if c.ty.ends_with("(3)") => r.word("'2024-02-29 12:00:00.123'|'2024-01-01 00:00:00.999'|'1999-01-31 01:02:03'"),
         (Time, _) => r.word("'2024-02-29 00:00:00'|'2024-02-29 23:59:59'|'2024-01-01 00:00:00'|'1999-01-31 01:02:03'"),
@@ -118,7 +118,7 @@ pub fn schema(r: &mut Rng) -> Schema {
         let mut nullable = vec![false];
         for c in 0..2 + r.below(5) {
             let (kind, types) = if c == 0 { TYPES[0] } else { *r.pick(TYPES) };
-            let ty = r.word(if kind == Str && one_collation { "VARCHAR(20)|CHAR(10)|TEXT|ENUM('b','a','C')" } else { types });
+            let ty = r.word(if kind == Str && one_collation { "VARCHAR(20)|VARCHAR(255)|CHAR(10)|TEXT|ENUM('b','a','C')" } else { types });
             let null = !r.pct(20);
             parts.push(format!("c{c} {ty}{}", if null || ty.ends_with("NULL") { "" } else { " NOT NULL" }));
             columns.push(Column { name: format!("c{c}"), kind, ty });

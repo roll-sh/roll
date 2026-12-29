@@ -126,7 +126,8 @@ impl<'a> Cx<'a> {
         self.collect(q, true)
     }
 
-    /// The rows that UPDATE and DELETE change: the tables' own, which the query's columns say nothing of.
+    /// Its rows as they are: those that UPDATE and DELETE change, which are the tables' own and the query's columns say nothing of, and those
+    /// of a table that MySQL would make part of the query around it.
     pub fn joined<'s>(&'s mut self, q: &'s Query) -> Deep<'s, Result<Arc<Kept>>> {
         self.collect(q, false)
     }
@@ -154,8 +155,8 @@ impl<'a> Cx<'a> {
             let (mut out, mut charge) = (Vec::new(), self.charge());
             while out.len() < most {
                 let Some(batch) = run.next(self).await? else { break };
-                for r in batch.into_iter().take(most - out.len()) {
-                    charge.row(&r)?;
+                for mut r in batch.into_iter().take(most - out.len()) {
+                    charge.keep(&mut r)?;
                     out.push(r);
                 }
             }
@@ -169,10 +170,10 @@ impl<'a> Cx<'a> {
             let mut run = Run::new(q);
             let (mut out, mut charge, mut met) = (Vec::new(), self.charge(), 0);
             while let Some(batch) = run.next(self).await? {
-                for r in batch {
+                for mut r in batch {
                     met += 1;
                     if met > skip && (out.len() as u64) < limit {
-                        charge.row(&r)?;
+                        charge.keep(&mut r)?;
                         out.push(r);
                     }
                 }
@@ -182,9 +183,11 @@ impl<'a> Cx<'a> {
     }
 }
 
-/// What a row that is kept has of a value: a number has the digits of its type, a quotient no more.
+/// What a row that is kept has of a value: a number has the digits of its type, a quotient no more. (Or those it has, where the
+/// type says so: `typing::with_its_digits`.)
 pub fn stored(v: &mut Value, ty: &Type) {
     if let Value::Decimal(d) = v
+        && ty.scale != mysql_types::types::NOT_FIXED
         && d.scale() != ty.scale
         && let Ok(all) = d.round(ty.scale)
     {
@@ -282,7 +285,7 @@ impl Block {
                 Stop::Needs(wanted) => for (n, want) in wanted {
                     let query = self.subqueries[n].query.clone();
                     cx.outer.push(row.to_vec());
-                    let answer = answer(cx, &query, want).await;
+                    let answer = answer(cx, &query, self.subqueries[n].shown, want).await;
                     cx.outer.pop();
                     self.answers[n] = Some(answer?);
                 },
@@ -362,7 +365,8 @@ enum State {
     Distinct(Option<Box<Cursor>>, Box<Dedup>),
     Limit { input: Box<Cursor>, skip: u64, left: u64 },
     /// UNION ALL: its arms one after the other.
-    Arms(VecDeque<Run>),
+    /// The arms of a UNION ALL, and the types of its columns where a number among them is a DECIMAL.
+    Arms(VecDeque<Run>, Vec<Type>),
 }
 
 impl Cursor {
@@ -424,15 +428,16 @@ impl Cursor {
                 };
                 ready(rows, Some(charge))
             }
-            Op::Derived { slots, query, lateral } => {
-                let key = Arc::as_ptr(query) as usize;
+            Op::Derived { slots, query, lateral, shown } => {
+                // (A query isn't small, so there is no other at the next address.)
+                let key = Arc::as_ptr(query) as usize + *shown as usize;
                 let known = if *lateral { None } else { cx.results.get(&key).or_else(|| block.derived.get(&key)).cloned() };
                 let rows = match known {
                     Some(rows) => rows,
                     None => {
                         // Inside, this row is the next one out.
                         cx.outer.push(self.base.clone());
-                        let rows = cx.all(query).await;
+                        let rows = if *shown { cx.all(query).await } else { cx.joined(query).await };
                         cx.outer.pop();
                         let rows = rows?;
                         // The plan holds the query, so the address stays its own while the statement runs.
@@ -462,18 +467,26 @@ impl Cursor {
                 let (left, right) = (*self.input(left), *self.input(right));
                 Ok(State::Hash(Box::new(Hash::new(left, right, keys, cx, block).await?)))
             }
-            Op::Aggregate { input, keys, aggregates, rollup, .. } => {
+            Op::Aggregate { input, keys, aggregates, rollup, shown } => {
                 let mut groups = Grouping::new(keys, aggregates, *rollup, &cx.budget);
                 let mut input = self.input(input);
                 while let Some(rows) = input.next(cx, block).await? {
                     cx.killer.check()?;
                     for r in rows {
-                        let key = block.values(cx, keys, &r).await?;
+                        let mut key = block.values(cx, keys, &r).await?;
+                        if *shown {
+                            key.iter_mut().zip(keys).for_each(|(v, k)| stored(v, &k.ty));
+                        }
                         let mut args = Vec::with_capacity(aggregates.len());
                         for a in aggregates {
                             let mut its = block.values(cx, &a.args, &r).await?;
+                            if *shown {
+                                its.iter_mut().zip(&a.args).for_each(|(v, e)| stored(v, &e.ty));
+                            }
                             for o in &a.order {
-                                its.push(block.value(cx, &o.expr, &r).await?);
+                                let mut v = block.value(cx, &o.expr, &r).await?;
+                                stored(&mut v, &o.expr.ty);
+                                its.push(v);
                             }
                             args.push(its);
                         }
@@ -508,8 +521,11 @@ impl Cursor {
                     cx.killer.check()?;
                     for r in batch {
                         let mut key = Vec::with_capacity(by.len());
+                        // (Two quotients that show the same are the same to a sort, and the next key decides.)
                         for o in by {
-                            key.push(block.value(cx, &o.expr, &r).await?);
+                            let mut v = block.value(cx, &o.expr, &r).await?;
+                            stored(&mut v, &o.expr.ty);
+                            key.push(v);
                         }
                         sorter.push(key, r, by).await?;
                     }
@@ -527,7 +543,9 @@ impl Cursor {
             }
             Op::Set { first, rest } => {
                 if rest.iter().all(|(op, all, _)| *op == SetOp::Union && *all) {
-                    return Ok(State::Arms(std::iter::once(first).chain(rest.iter().map(|(_, _, q)| q)).map(|q| Run::new(q)).collect()));
+                    let exact = !rest.is_empty() && first.columns.iter().any(|c| c.ty.kind == mysql_types::Kind::Decimal);
+                    let types = if exact { first.columns.iter().map(|c| c.ty.clone()).collect() } else { vec![] };
+                    return Ok(State::Arms(std::iter::once(first).chain(rest.iter().map(|(_, _, q)| q)).map(|q| Run::new(q)).collect(), types));
                 }
                 let types: Vec<Type> = first.columns.iter().map(|c| c.ty.clone()).collect();
                 let mut rows = cx.all(first).await?;
@@ -677,9 +695,12 @@ impl Cursor {
                 }
                 Ok(None)
             }
-            (State::Arms(arms), _) => {
+            (State::Arms(arms, types), _) => {
                 while let Some(run) = arms.front_mut() {
-                    if let Some(rows) = run.next(cx).await? {
+                    if let Some(mut rows) = run.next(cx).await? {
+                        if !types.is_empty() {
+                            rows.iter_mut().for_each(|r| r.iter_mut().zip(&*types).for_each(|(v, t)| stored(v, t)));
+                        }
                         return Ok(Some(rows));
                     }
                     arms.pop_front();
@@ -697,10 +718,14 @@ fn ready(rows: Vec<Row>, charge: Option<Charge>) -> Result<State> {
 }
 
 /// Run a subquery for as much as the expression wants to know of it.
-async fn answer(cx: &mut Cx<'_>, q: &Query, want: Want) -> Result<Answer> {
+async fn answer(cx: &mut Cx<'_>, q: &Query, shown: bool, want: Want) -> Result<Answer> {
+    let as_kept = |r: &mut Row| if shown {
+        r.iter_mut().zip(&q.columns).for_each(|(v, c)| stored(v, &c.ty));
+    };
     let (by, ty) = match want {
         Want::Rows(most) => {
-            let (rows, charge) = cx.first(q, most).await?;
+            let (mut rows, charge) = cx.first(q, most).await?;
+            rows.iter_mut().for_each(as_kept);
             return Ok(Answer::Rows(rows.into(), charge));
         }
         Want::Set(by) => (by, q.columns[0].ty.clone()),
@@ -708,13 +733,17 @@ async fn answer(cx: &mut Cx<'_>, q: &Query, want: Want) -> Result<Answer> {
     let (mut keys, mut null, mut charge) = (HashSet::new(), false, cx.charge());
     let mut run = Run::new(q);
     while let Some(rows) = run.next(cx).await? {
-        for r in rows {
+        for mut r in rows {
+            as_kept(&mut r);
             if r[0].is_null() {
                 null = true;
                 continue;
             }
             let mut key = Vec::new();
-            key_part(&r[0], &ty, &by, cx.env, &mut key)?;
+            match by.0.by == As::Decimal && !shown {
+                true => exact_part(&r[0], &mut key),
+                false => key_part(&r[0], &ty, &by, cx.env, &mut key)?,
+            }
             if !keys.contains(&key) {
                 charge.add(key.len() + 48)?;
                 keys.insert(key);
@@ -743,6 +772,11 @@ pub fn hashes(by: &By, a: &Type, b: &Type) -> bool {
     matches!(by.0.by, As::Int | As::Str(_)) || a == b
 }
 
+/// A text beside numbers: both are DOUBLEs, which are equal just when their keys are.
+pub fn is_text_in_numbers(by: &By, a: &Type, b: &Type) -> bool {
+    by.0.by == As::Real && a.is_string() && !a.literal_bits && a.charset().is_ascii_based() && b.is_numeric()
+}
+
 /// One side of a comparison as bytes that are equal when the sides are: see [`hashes`].
 pub fn key_part(v: &Value, ty: &Type, by: &By, env: &mut Env, out: &mut Vec<u8>) -> Result<()> {
     if v.is_null() {
@@ -760,9 +794,20 @@ pub fn key_part(v: &Value, ty: &Type, by: &By, env: &mut Env, out: &mut Vec<u8>)
             let n = (out.len() - from - 4) as u32;
             out[from..from + 4].copy_from_slice(&n.to_be_bytes());
         }
+        As::Real => out.extend_from_slice(&(cast::to_f64(v, ty, env)? + 0.0).to_be_bytes()),
         _ => one_key(v, ty, out)?,
     }
     Ok(())
+}
+
+/// The same for two numbers that are equal only with all their digits, of which their types may show fewer.
+pub fn exact_part(v: &Value, out: &mut Vec<u8>) {
+    let Value::Decimal(d) = v else { return out.push(0) };
+    let text = d.to_string();
+    let digits = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
+    out.push(1);
+    out.extend_from_slice(digits.as_bytes());
+    out.push(0);
 }
 
 /// Bytes that are equal when two values of the type are: for groups and duplicates, NULL among them.
@@ -823,7 +868,9 @@ pub fn row_key(row: &[Value], types: &[Type]) -> Result<Vec<u8>> {
 /// DISTINCT's key: it stands on the projection that says what the columns are.
 fn self_describing_key(row: &mut [Value], n: &Node) -> Result<Vec<u8>> {
     let Op::Distinct { input, .. } = &n.op else { unreachable!("DISTINCT's node") };
-    let Op::Project { exprs, .. } = &input.op else { unreachable!("DISTINCT stands on a projection") };
+    // (Between them is what a query around this one asks of its rows: `digits::move_in`.)
+    let made = if let Op::Filter { input, .. } = &input.op { input } else { input };
+    let Op::Project { exprs, .. } = &made.op else { unreachable!("DISTINCT stands on a projection") };
     let mut out = Vec::new();
     row.iter_mut().zip(exprs).try_for_each(|(v, e)| {
         stored(v, &e.ty);

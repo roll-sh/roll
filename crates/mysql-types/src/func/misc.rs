@@ -111,6 +111,9 @@ fn give(c: &Call, a: &[Value], i: usize, env: &mut Env) -> Result<Value> {
 fn first_of(c: &mut Call, env: &Env) -> Result<()> {
     unified(c, &(0..c.args.len()).collect::<Vec<_>>(), env)?;
     c.ty = c.ty.clone().counted();
+    if c.ty.is_string() {
+        c.ty.loose = true;
+    }
     c.nullable = c.args.iter().all(|a| a.nullable);
     Ok(())
 }
@@ -179,31 +182,81 @@ fn case(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 fn extreme_type(c: &mut Call, env: &Env) -> Result<()> {
     unified(c, &(0..c.args.len()).collect::<Vec<_>>(), env)?;
     c.ty = c.ty.clone().counted();
+    // (A date's text: as a number it is that of its digits. But a TEXT is one like any other: the year.)
+    let any = |of: fn(&Type) -> bool| (0..c.args.len()).any(|i| of(c.arg(i)));
+    c.ty.dated = c.ty.is_string() && !c.ty.is_blob() && (any(Type::has_date) || any(Type::is_temporal) && !any(Type::is_string));
     c.nullable = c.args.iter().any(|a| a.nullable);
     c.data = Some(Arc::new(Comparator::same(&c.ty)));
     Ok(())
 }
 
 fn extreme(c: &Call, a: &[Value], env: &mut Env, want: Ordering) -> Result<Value> {
+    if c.ty.kind == Kind::Double {
+        return extreme_number(c, a, env, want).map(Value::Real);
+    }
+    if !c.ty.is_temporal() && (0..a.len()).any(|i| c.arg(i).has_date()) && let Some(date) = extreme_date(c, a, env, want)? {
+        return Ok(date);
+    }
     let by = c.data::<Comparator>().expect("extreme binds it");
-    let day = |i: usize| c.arg(i).kind == Kind::Date;
-    let dates = !c.ty.is_temporal() && (0..a.len()).any(day);
-    let (mut best, mut at) = (give(c, a, 0, env)?, 0);
+    let mut best = give(c, a, 0, env)?;
     for i in 1..a.len() {
         let v = give(c, a, i, env)?;
-        let order = if dates && (day(i) || day(at)) {
-            // What is no date comes before every date.
-            let text = c.ty.clone();
-            let mut date = |v: &Value| cast::to_datetime(v, &text, env).map(Option::unwrap_or_default);
-            Some(date(&v)?.cmp(&date(&best)?))
-        } else {
-            by.compare(&v, &best, env)?
-        };
-        if order == Some(want) {
-            (best, at) = (v, i);
+        if by.compare(&v, &best, env)? == Some(want) {
+            best = v;
         }
     }
     Ok(best)
+}
+
+/// Dates are compared as dates here too. Where one of them says no date LEAST is 0, as that one is.
+fn extreme_number(c: &Call, a: &[Value], env: &mut Env, want: Ordering) -> Result<f64> {
+    if (0..a.len()).any(|i| c.arg(i).has_date()) {
+        return match extreme_date(c, a, env, want)? {
+            Some(date) => cast::to_f64(&date, &Type { dated: true, ..Type::varchar(0, Collation::UTF8MB4_BIN) }, env),
+            None => Ok(0.0),
+        };
+    }
+    let mut best = cast::to_f64(&a[0], c.arg(0), env)?;
+    for (i, v) in a.iter().enumerate().skip(1) {
+        let r = cast::to_f64(v, c.arg(i), env)?;
+        if r.partial_cmp(&best) == Some(want) {
+            best = r;
+        }
+    }
+    Ok(best)
+}
+
+/// Dates among numbers and texts: they are compared as dates, and shown as one, whatever they were written as. Where one of
+/// them says no date, LEAST has the least of the texts all of them are (`None` here): `LEAST(2, d)` is 2, and `LEAST(5, d)` the
+/// date, as "5" comes after "2024". GREATEST doesn't look at that one. A change ends with it.
+fn extreme_date(c: &Call, a: &[Value], env: &mut Env, want: Ordering) -> Result<Option<Value>> {
+    let mut scale = (0..a.len()).map(|i| c.arg(i)).filter(|t| matches!(t.kind, Kind::DateTime | Kind::Timestamp)).map(|t| t.scale).max();
+    let (mut dates, mut digits) = (Vec::with_capacity(a.len()), 0);
+    for (i, v) in a.iter().enumerate() {
+        let ty = c.arg(i);
+        let before = env.warnings.count;
+        // (A time is no date here, though it is one of today elsewhere.)
+        let read = if ty.kind == Kind::Time { None } else { cast::to_datetime(v, ty, env)? };
+        if read.is_none() {
+            // (None of one that is a date but for its zeros.)
+            let zeros = matches!(v, Value::Bytes(b) if crate::temporal::parse_datetime(b).is_some_and(|p| b.len() >= 8 && p.value.has_zero_part()));
+            digits = digits.max(if zeros { 0 } else if ty.is_string() && !ty.literal_bits || ty.is_real() { 6 } else if ty.kind == Kind::Decimal { ty.scale.min(6) } else { 0 });
+        }
+        let date = read.filter(|d| ty.is_temporal() || !d.has_zero_part());
+        if !ty.is_temporal() && env.writing && env.mode.strict && (env.warnings.count > before || date.is_none()) {
+            let text = String::from_utf8_lossy(&cast::to_text(v, ty, env)).into_owned();
+            return Err(Error::new(1292, format!("Incorrect {} value: '{text}'", if scale.is_some() { "datetime" } else { "date" })));
+        }
+        dates.push(date);
+    }
+    if want == Ordering::Less && dates.contains(&None) {
+        return Ok(None);
+    }
+    // (What isn't looked at leaves its digits after the point: six of a text.)
+    scale = scale.map(|s| s.max(digits));
+    let Some(date) = dates.into_iter().flatten().reduce(|x, y| if y.cmp(&x) == want { y } else { x }) else { return Ok(None) };
+    let ty = scale.map_or(Type::new(Kind::Date), |scale| Type::temporal(Kind::DateTime, scale));
+    cast::convert_lossy(&Value::DateTime(date), &ty, c.ty.collation, env).map(|b| Some(Value::Bytes(b)))
 }
 
 fn interval(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {

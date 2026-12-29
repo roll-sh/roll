@@ -62,26 +62,65 @@ pub fn encode(values: &[Value], types: &[Type], out: &mut Vec<u8>) {
     for (i, (v, t)) in values.iter().zip(types).enumerate() {
         match v {
             Value::Null => out[nulls + i / 8] |= 1 << (i % 8),
-            Value::Int(n) => put_varint(zigzag(*n), out),
-            Value::UInt(n) => put_varint(*n, out),
-            Value::Real(r) if t.kind == Kind::Float => out.extend_from_slice(&(*r as f32).to_le_bytes()),
-            Value::Real(r) => out.extend_from_slice(&r.to_le_bytes()),
-            Value::Decimal(d) => d.round(t.scale).unwrap_or(*d).key(t.length, out),
-            Value::DateTime(d) if t.kind == Kind::Date => out.extend_from_slice(&date_bytes(d)),
-            Value::DateTime(d) if t.scale == 0 => out.extend_from_slice(&(pack_datetime(d) >> 20).to_be_bytes()[2..]),
-            Value::DateTime(d) => out.extend_from_slice(&pack_datetime(d).to_be_bytes()),
-            Value::Timestamp(x) => put_varint(zigzag(x / unit(t)), out),
-            Value::Time(x) => put_varint(zigzag(x.0 / unit(t)), out),
-            Value::Bytes(b) => {
-                put_len(b.len(), out);
-                out.extend_from_slice(b);
-            }
-            Value::Json(j) => {
+            v => encode_value(v, t, out),
+        }
+    }
+}
+
+/// The same in pieces that follow each other: a text of `large` bytes or more is one as it is, and not copied; and a JSON
+/// document that takes so much is one too.
+pub fn encode_pieces(values: &[Value], types: &[Type], large: usize) -> Vec<Bytes> {
+    debug_assert_eq!(values.len(), types.len());
+    let (mut all, mut out) = (Vec::new(), Vec::new());
+    put_len(values.len(), &mut out);
+    let nulls = out.len();
+    out.resize(nulls + values.len().div_ceil(8), 0);
+    values.iter().enumerate().filter(|(_, v)| v.is_null()).for_each(|(i, _)| out[nulls + i / 8] |= 1 << (i % 8));
+    for (v, t) in values.iter().zip(types) {
+        let apart = match v {
+            Value::Bytes(b) if b.len() >= large => b.clone(),
+            Value::Json(j) if j.heap_size() >= large => {
                 let mut b = Vec::new();
                 j.encode(&mut b);
-                put_len(b.len(), out);
-                out.extend_from_slice(&b);
+                b.into()
             }
+            v => {
+                encode_value(v, t, &mut out);
+                continue;
+            }
+        };
+        put_len(apart.len(), &mut out);
+        all.extend([std::mem::take(&mut out).into(), apart]);
+    }
+    if !out.is_empty() {
+        all.push(out.into());
+    }
+    all
+}
+
+#[inline]
+fn encode_value(v: &Value, t: &Type, out: &mut Vec<u8>) {
+    match v {
+        Value::Null => {}
+        Value::Int(n) => put_varint(zigzag(*n), out),
+        Value::UInt(n) => put_varint(*n, out),
+        Value::Real(r) if t.kind == Kind::Float => out.extend_from_slice(&(*r as f32).to_le_bytes()),
+        Value::Real(r) => out.extend_from_slice(&r.to_le_bytes()),
+        Value::Decimal(d) => d.round(t.scale).unwrap_or(*d).key(t.length, out),
+        Value::DateTime(d) if t.kind == Kind::Date => out.extend_from_slice(&date_bytes(d)),
+        Value::DateTime(d) if t.scale == 0 => out.extend_from_slice(&(pack_datetime(d) >> 20).to_be_bytes()[2..]),
+        Value::DateTime(d) => out.extend_from_slice(&pack_datetime(d).to_be_bytes()),
+        Value::Timestamp(x) => put_varint(zigzag(x / unit(t)), out),
+        Value::Time(x) => put_varint(zigzag(x.0 / unit(t)), out),
+        Value::Bytes(b) => {
+            put_len(b.len(), out);
+            out.extend_from_slice(b);
+        }
+        Value::Json(j) => {
+            let mut b = Vec::new();
+            j.encode(&mut b);
+            put_len(b.len(), out);
+            out.extend_from_slice(&b);
         }
     }
 }
@@ -371,6 +410,22 @@ mod tests {
     use super::*;
     use crate::compare::order;
     use std::cmp::Ordering;
+
+    #[test]
+    fn a_row_in_pieces_is_the_same_row() {
+        let (types, values): (Vec<_>, Vec<_>) = samples().into_iter().flat_map(|(t, all)| all.into_iter().chain([Value::Null]).map(move |v| (t.clone(), v))).unzip();
+        let mut whole = Vec::new();
+        encode(&values, &types, &mut whole);
+        for large in [0, 1, 2, 5, 1000] {
+            let pieces = encode_pieces(&values, &types, large);
+            assert_eq!(pieces.concat(), whole, "from {large} bytes on");
+            assert_eq!(pieces.len() > 1, large < 1000);
+        }
+        // What is one isn't copied.
+        let v = Value::bytes(vec![7; 100]);
+        let Value::Bytes(b) = &v else { unreachable!() };
+        assert_eq!(encode_pieces(std::slice::from_ref(&v), &types[..1], 100)[1].as_ptr(), b.as_ptr());
+    }
 
     fn samples() -> Vec<(Type, Vec<Value>)> {
         let d = |s: &str| Value::DateTime(crate::temporal::parse_datetime(s.as_bytes()).unwrap().value);

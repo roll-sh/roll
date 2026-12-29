@@ -105,6 +105,11 @@ pub fn parameters(sql: &str, numbers: Numbers) -> Option<(String, Vec<Value>)> {
         let previous = word(before(1));
         let typed = ["char", "binary", "decimal", "time", "datetime", "timestamp", "varchar", "float", "now", "current_timestamp", "curtime", "sysdate", "utc_timestamp", "utc_time", "partition", "nchar"];
         let alone = *by && (previous == "by" || before(1) == Some(&Token::Sign(','))) && !matches!(after, Some(Token::Sign('+' | '-' | '*' | '/' | '%' | '=' | '<' | '>')));
+        // (8.4.13 announces a definition for `GROUP_CONCAT(a ORDER BY ?)` that it never sends: every client waits for it.)
+        let lost = around.iter().rposition(|(w, by)| w == "group_concat" && *by).is_some_and(|g| around[g + 1..].iter().all(|(w, _)| w.is_empty() || w == "by"));
+        if lost {
+            continue;
+        }
         let value = match token {
             Token::Number(n) if !typed.contains(&inside.as_str()) && !alone => numbers.value(n),
             // (Two texts beside each other are one, and DATE'…' or _latin1'…' is a literal of its own.)

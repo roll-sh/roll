@@ -116,11 +116,12 @@ struct Build {
 }
 
 impl Build {
-    async fn push(&mut self, key: Vec<u8>, row: Row) -> Result<()> {
+    async fn push(&mut self, key: Vec<u8>, mut row: Row) -> Result<()> {
         if let Some(p) = &mut self.parts {
             return p.push(&key, &[&[Value::bytes(key.clone())], &row]).await;
         }
-        self.charge.add(row_size(&row) + key.len() + 48)?;
+        self.charge.keep(&mut row)?;
+        self.charge.add(key.len() + 48)?;
         self.table.entry(key).or_default().push(row);
         if self.charge.is_full() && self.level < DEEPEST {
             let mut parts = Parts::new(&self.charge.budget, self.level);
@@ -323,7 +324,10 @@ async fn hash_of(cx: &mut Cx<'_>, block: &mut Block, keys: &[HashKey], side: Sid
         if v.is_null() && !k.null_safe {
             return Ok(None);
         }
-        key_part(&v, &e.ty, &k.by, cx.env, &mut out)?;
+        match k.exact {
+            true => super::exact_part(&v, &mut out),
+            false => key_part(&v, &e.ty, &k.by, cx.env, &mut out)?,
+        }
     }
     Ok(Some(out))
 }

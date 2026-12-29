@@ -1,0 +1,4317 @@
+>>> ffe771da s1 CREATE TABLE a (id INT PRIMARY KEY, d DATE, t DATETIME, z INT DEFAULT 0)
+  ok 0
+>>> 6ca0c23a s1 INSERT INTO a VALUES (1, '2024-02-29', '2024-02-29 10:00:00', 0), (2, '1999-12-31', '1999-12-31 23:5
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 2e312b6b s1 CREATE TABLE b (id INT PRIMARY KEY, d DATE, t DATETIME, z INT DEFAULT 0, KEY (d), KEY (t))
+  ok 0
+>>> 7b52b96b s1 INSERT INTO b VALUES (1, '2024-02-29', '2024-02-29 10:00:00', 0), (2, '1999-12-31', '1999-12-31 23:5
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> a7580d51 s1 SET @v0 = ''
+  ok 0
+>>> 96a98047 s1 SET @v1 = 'garbage'
+  ok 0
+>>> 21b4396a s1 SET @v2 = '2024-02-30'
+  ok 0
+>>> 90784a42 s1 SET @v3 = '2024-01-01'
+  ok 0
+>>> 00d1142f s1 SET @v4 = '2024-02-29 12:00'
+  ok 0
+>>> 7c9f43c7 s1 SET @v5 = '2024-02-29 00:00:00'
+  ok 0
+>>> 6bda092c s1 SET @v6 = NULL
+  ok 0
+>>> 52c26a34 s1 SET @v7 = 0
+  ok 0
+>>> ba5392b2 s1 SET @v8 = 5
+  ok 0
+>>> 2a82d305 s1 SET @v9 = 20240229
+  ok 0
+>>> 8212d5b6 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 3e134ff4 s1 EXECUTE q USING @v0, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 8312d749 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 1cf96c1f s1 EXECUTE q USING @v0, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 8012d290 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 1c7f1e6a s1 EXECUTE q USING @v0, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 8112d423 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 7b660415 s1 EXECUTE q USING @v0, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 8612dc02 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 8316b848 s1 EXECUTE q USING @v0, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 2
+  warning 1292 Incorrect date value: '' for column 'd' at row 3
+  warning 1292 Incorrect date value: '' for column 'd' at row 4
+>>> 8712dd95 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 615f03b3 s1 EXECUTE q USING @v0, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 2
+  warning 1292 Incorrect date value: '' for column 'd' at row 3
+  warning 1292 Incorrect date value: '' for column 'd' at row 4
+>>> 8412d8dc s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 6045523e s1 EXECUTE q USING @v0, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 8512da6f s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 3fcad229 s1 EXECUTE q USING @v0, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+>>> 8a12e24e s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> c77c4fdc s1 EXECUTE q USING @v0, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 8b12e3e1 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> c6629e67 s1 EXECUTE q USING @v0, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> cfa9337b s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 0120297d s1 EXECUTE q USING @v1, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+>>> cea931e8 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 02d7abb2 s1 EXECUTE q USING @v1, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> d1a936a1 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> a352f547 s1 EXECUTE q USING @v1, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> d0a9350e s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 246bdd3c s1 EXECUTE q USING @v1, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> d3a939c7 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 462391d1 s1 EXECUTE q USING @v1, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 4
+>>> d2a93834 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 473d4346 s1 EXECUTE q USING @v1, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 4
+>>> d5a93ced s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 67b7c35b s1 EXECUTE q USING @v1, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> d4a93b5a s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 68d174d0 s1 EXECUTE q USING @v1, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+>>> c7a926e3 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> d8559175 s1 EXECUTE q USING @v1, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> c6a92550 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 796eabca s1 EXECUTE q USING @v1, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 3da191e0 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5e62000e s1 EXECUTE q USING @v2, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+>>> 3ea19373 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> bde6b679 s1 EXECUTE q USING @v2, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 3fa19506 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 01329c98 s1 EXECUTE q USING @v2, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 40a19699 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 60198243 s1 EXECUTE q USING @v2, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 41a1982c s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 19fc687a s1 EXECUTE q USING @v2, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 3
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 4
+>>> 42a199bf s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> f981e865 s1 EXECUTE q USING @v2, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 3
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 4
+>>> 43a19b52 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 3ccdce84 s1 EXECUTE q USING @v2, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 44a19ce5 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 1b1619ef s1 EXECUTE q USING @v2, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+>>> 45a19e78 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> e7cafff6 s1 EXECUTE q USING @v2, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 46a1a00b s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 6612b441 s1 EXECUTE q USING @v2, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 43a3d9e9 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 042a66cf s1 EXECUTE q USING @v3, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 42a3d856 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 24a4e6e4 s1 EXECUTE q USING @v3, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 41a3d6c3 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> e15900c5 s1 EXECUTE q USING @v3, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 40a3d530 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 83117eda s1 EXECUTE q USING @v3, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  4
+  rows 1
+>>> 47a3e035 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> c7f16423 s1 EXECUTE q USING @v3, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  4
+  rows 2
+>>> 46a3dea2 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 690a7e78 s1 EXECUTE q USING @v3, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  4
+  rows 2
+>>> 45a3dd0f s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 25be9859 s1 EXECUTE q USING @v3, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 44a3db7c s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 47764cee s1 EXECUTE q USING @v3, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 4ba3e681 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> ac566497 s1 EXECUTE q USING @v3, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+>>> 4aa3e4ee s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> ae0de6cc s1 EXECUTE q USING @v3, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  4
+  rows 2
+>>> 41b0a2b6 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> bc1921d0 s1 EXECUTE q USING @v4, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+>>> 42b0a449 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> baff705b s1 EXECUTE q USING @v4, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+>>> 3fb09f90 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 9a84f046 s1 EXECUTE q USING @v4, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+>>> 40b0a123 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 996b3ed1 s1 EXECUTE q USING @v4, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 45b0a902 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 77b38a3c s1 EXECUTE q USING @v4, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 46b0aa95 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> f69aa247 s1 EXECUTE q USING @v4, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 43b0a5dc s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 561f58b2 s1 EXECUTE q USING @v4, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 44b0a76f s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5467d67d s1 EXECUTE q USING @v4, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 49b0af4e s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b34ebc28 s1 EXECUTE q USING @v4, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 4ab0b0e1 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 12d37293 s1 EXECUTE q USING @v4, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 47b2eabf s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b991d719 s1 EXECUTE q USING @v5, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+>>> 46b2e92c s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> db498bae s1 EXECUTE q USING @v5, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+>>> 49b2ede5 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5bc4a2e3 s1 EXECUTE q USING @v5, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+>>> 48b2ec52 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> fcddbd38 s1 EXECUTE q USING @v5, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 43b2e473 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 752c3f85 s1 EXECUTE q USING @v5, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 42b2e2e0 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 16e4bd9a s1 EXECUTE q USING @v5, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 45b2e799 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 97fda58f s1 EXECUTE q USING @v5, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 44b2e606 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b87825a4 s1 EXECUTE q USING @v5, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 4fb2f757 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 62fb0961 s1 EXECUTE q USING @v5, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 4eb2f5c4 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 63755716 s1 EXECUTE q USING @v5, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> d5ab7b84 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 7bd4802a s1 EXECUTE q USING @v6, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> d6ab7d17 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> dabb65d5 s1 EXECUTE q USING @v6, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> d7ab7eaa s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 9d68b1b4 s1 EXECUTE q USING @v6, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> d8ab803d s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 7c4ecddf s1 EXECUTE q USING @v6, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> d1ab7538 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> bf9ab3fe s1 EXECUTE q USING @v6, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> d2ab76cb s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 9f2033e9 s1 EXECUTE q USING @v6, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> d3ab785e s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> e26c1a08 s1 EXECUTE q USING @v6, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> d4ab79f1 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> c0b46573 s1 EXECUTE q USING @v6, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> cdab6eec s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 04004b92 s1 EXECUTE q USING @v6, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+>>> ceab707f s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 8385345d s1 EXECUTE q USING @v6, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> dbadc38d s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> dbfb2dcb s1 EXECUTE q USING @v7, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+>>> daadc1fa s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> dc757b80 s1 EXECUTE q USING @v7, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+>>> d9adc067 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b929c7c1 s1 EXECUTE q USING @v7, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+>>> d8adbed4 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 3ae21376 s1 EXECUTE q USING @v7, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  rows 2
+>>> d7adbd41 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 97959637 s1 EXECUTE q USING @v7, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+>>> d6adbbae s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 1810ad6c s1 EXECUTE q USING @v7, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+>>> d5adba1b s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> f4c4f9ad s1 EXECUTE q USING @v7, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> d4adb888 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 75dde1a2 s1 EXECUTE q USING @v7, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> d3adb6f5 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b33095c3 s1 EXECUTE q USING @v7, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> d2adb562 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5449b018 s1 EXECUTE q USING @v7, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+>>> d9ba8c5a s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 8c661b1c s1 EXECUTE q USING @v8, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> daba8ded s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 8b4c69a7 s1 EXECUTE q USING @v8, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> d7ba8934 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 6994b512 s1 EXECUTE q USING @v8, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> d8ba8ac7 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> e9199ddd s1 EXECUTE q USING @v8, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+>>> d5ba860e s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 50cae930 s1 EXECUTE q USING @v8, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> d6ba87a1 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> cfb2013b s1 EXECUTE q USING @v8, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> d3ba82e8 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 2df98326 s1 EXECUTE q USING @v8, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+>>> d4ba847b s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> ace09b31 s1 EXECUTE q USING @v8, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> d1ba7fc2 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 02fd1b34 s1 EXECUTE q USING @v8, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: '5'
+>>> d2ba8155 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> e1e3375f s1 EXECUTE q USING @v8, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+>>> bfbca203 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> ef3d14e5 s1 EXECUTE q USING @v9, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> bebca070 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 0fb794fa s1 EXECUTE q USING @v9, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> c1bca529 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 10d1466f s1 EXECUTE q USING @v9, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> c0bca396 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 3288fb04 s1 EXECUTE q USING @v9, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> c3bca84f s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b3a1e2f9 s1 EXECUTE q USING @v9, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> c2bca6bc s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 541d2c8e s1 EXECUTE q USING @v9, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> c5bcab75 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 55d4aec3 s1 EXECUTE q USING @v9, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> c4bca9e2 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> f6edc918 s1 EXECUTE q USING @v9, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> c7bcae9b s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 976912ad s1 EXECUTE q USING @v9, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+>>> c6bcad08 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 1881faa2 s1 EXECUTE q USING @v9, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> edf9b1b1 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 3f135187 s1 EXECUTE q USING @v0, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> ecf9b01e s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 1bf96a8c s1 EXECUTE q USING @v0, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> ebf9ae8b s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 1d7f1ffd s1 EXECUTE q USING @v0, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> eaf9acf8 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 7a660282 s1 EXECUTE q USING @v0, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  5
+  rows 2
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> f1f9b7fd s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 8416b9db s1 EXECUTE q USING @v0, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+>>> f0f9b66a s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 605f0220 s1 EXECUTE q USING @v0, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+>>> eff9b4d7 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 614553d1 s1 EXECUTE q USING @v0, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> eef9b344 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 3ecad096 s1 EXECUTE q USING @v0, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 2
+  warning 1292 Incorrect date value: '' for column 'd' at row 3
+  warning 1292 Incorrect date value: '' for column 'd' at row 4
+>>> e5f9a519 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> c87c516f s1 EXECUTE q USING @v0, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> e4f9a386 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> c5629cd4 s1 EXECUTE q USING @v0, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 3b10586a s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 002027ea s1 EXECUTE q USING @v1, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+>>> 3c1059fd s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 03d7ad45 s1 EXECUTE q USING @v1, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 39105544 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> a252f3b4 s1 EXECUTE q USING @v1, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 3a1056d7 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 256bdecf s1 EXECUTE q USING @v1, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  5
+  rows 2
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 3710521e s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 4523903e s1 EXECUTE q USING @v1, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+>>> 381053b1 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 483d44d9 s1 EXECUTE q USING @v1, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+>>> 35104ef8 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 66b7c1c8 s1 EXECUTE q USING @v1, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 3610508b s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 69d17663 s1 EXECUTE q USING @v1, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 4
+>>> 33104bd2 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> d7558fe2 s1 EXECUTE q USING @v1, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 34104d65 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 7a6ead5d s1 EXECUTE q USING @v1, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 350e1061 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5f6201a1 s1 EXECUTE q USING @v2, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+>>> 340e0ece s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> bce6b4e6 s1 EXECUTE q USING @v2, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 330e0d3b s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 02329e2b s1 EXECUTE q USING @v2, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 320e0ba8 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5f1980b0 s1 EXECUTE q USING @v2, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  5
+  rows 2
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 390e16ad s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 1afc6a0d s1 EXECUTE q USING @v2, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+>>> 380e151a s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> f881e6d2 s1 EXECUTE q USING @v2, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+>>> 370e1387 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 3dcdd017 s1 EXECUTE q USING @v2, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 360e11f4 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 1a16185c s1 EXECUTE q USING @v2, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 3
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 4
+>>> 2d0e03c9 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> e8cb0189 s1 EXECUTE q USING @v2, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 2c0e0236 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 6512b2ae s1 EXECUTE q USING @v2, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> af0afed8 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 032a653c s1 EXECUTE q USING @v3, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  rows 1
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> b00b006b s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 25a4e877 s1 EXECUTE q USING @v3, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  rows 1
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> b10b01fe s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> e058ff32 s1 EXECUTE q USING @v3, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  rows 1
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> b20b0391 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 8411806d s1 EXECUTE q USING @v3, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  5
+  rows 3
+>>> b30b0524 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> c6f16290 s1 EXECUTE q USING @v3, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  5
+  rows 2
+>>> b40b06b7 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 6a0a800b s1 EXECUTE q USING @v3, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  5
+  rows 2
+>>> b50b084a s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 24be96c6 s1 EXECUTE q USING @v3, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  rows 1
+>>> b60b09dd s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 48764e81 s1 EXECUTE q USING @v3, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> a70af240 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> ab566304 s1 EXECUTE q USING @v3, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  rows 1
+  warning 1292 Incorrect datetime value: '5'
+>>> a80af3d3 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> af0de85f s1 EXECUTE q USING @v3, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  5
+  rows 2
+>>> b91c57b7 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> bd192363 s1 EXECUTE q USING @v4, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 2
+  warning 1292 Incorrect date value: '' for column 'd' at row 3
+  warning 1292 Incorrect date value: '' for column 'd' at row 4
+>>> b81c5624 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b9ff6ec8 s1 EXECUTE q USING @v4, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 4
+>>> bb1c5add s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 9b84f1d9 s1 EXECUTE q USING @v4, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 3
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 4
+>>> ba1c594a s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 986b3d3e s1 EXECUTE q USING @v4, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> b51c516b s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 78b38bcf s1 EXECUTE q USING @v4, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> b41c4fd8 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> f59aa0b4 s1 EXECUTE q USING @v4, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> b71c5491 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 571f5a45 s1 EXECUTE q USING @v4, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+>>> b61c52fe s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5367d4ea s1 EXECUTE q USING @v4, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> b11c4b1f s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b44ebdbb s1 EXECUTE q USING @v4, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> b01c498c s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 11d37100 s1 EXECUTE q USING @v4, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> b31a0fae s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b891d586 s1 EXECUTE q USING @v5, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 2
+  warning 1292 Incorrect date value: '' for column 'd' at row 3
+  warning 1292 Incorrect date value: '' for column 'd' at row 4
+>>> b41a1141 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> dc498d41 s1 EXECUTE q USING @v5, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 4
+>>> b11a0c88 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5ac4a150 s1 EXECUTE q USING @v5, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 3
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 4
+>>> b21a0e1b s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> fdddbecb s1 EXECUTE q USING @v5, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> b71a15fa s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 742c3df2 s1 EXECUTE q USING @v5, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  5
+  rows 3
+>>> b81a178d s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 17e4bf2d s1 EXECUTE q USING @v5, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  5
+  rows 3
+>>> b51a12d4 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 96fda3fc s1 EXECUTE q USING @v5, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  rows 2
+>>> b61a1467 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b9782737 s1 EXECUTE q USING @v5, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> ab1a0316 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 61fb07ce s1 EXECUTE q USING @v5, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> ac1a04a9 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 647558a9 s1 EXECUTE q USING @v5, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  5
+  rows 3
+>>> ad17c7a5 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 7cd481bd s1 EXECUTE q USING @v6, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> ac17c612 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> d9bb6442 s1 EXECUTE q USING @v6, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> ab17c47f s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 9e68b347 s1 EXECUTE q USING @v6, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> aa17c2ec s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 7b4ecc4c s1 EXECUTE q USING @v6, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  5
+  rows 2
+>>> a917c159 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> c09ab591 s1 EXECUTE q USING @v6, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+>>> a817bfc6 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 9e203256 s1 EXECUTE q USING @v6, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+>>> a717be33 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> e36c1b9b s1 EXECUTE q USING @v6, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> a617bca0 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> bfb463e0 s1 EXECUTE q USING @v6, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> b517d43d s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 05004d25 s1 EXECUTE q USING @v6, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+>>> b417d2aa s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 828532ca s1 EXECUTE q USING @v6, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+>>> a7157f9c s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> dafb2c38 s1 EXECUTE q USING @v7, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 2
+  warning 1292 Incorrect date value: '' for column 'd' at row 3
+  warning 1292 Incorrect date value: '' for column 'd' at row 4
+>>> a815812f s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> dd757d13 s1 EXECUTE q USING @v7, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 4
+>>> a91582c2 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b829c62e s1 EXECUTE q USING @v7, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 3
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 4
+>>> aa158455 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 3be21509 s1 EXECUTE q USING @v7, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  5
+  rows 2
+>>> a3157950 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 969594a4 s1 EXECUTE q USING @v7, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+>>> a4157ae3 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 1910aeff s1 EXECUTE q USING @v7, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+>>> a5157c76 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> f3c4f81a s1 EXECUTE q USING @v7, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> a6157e09 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 76dde335 s1 EXECUTE q USING @v7, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> af158c34 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b2309430 s1 EXECUTE q USING @v7, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> b0158dc7 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5549b1ab s1 EXECUTE q USING @v7, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+>>> 30feff8b s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 8d661caf s1 EXECUTE q USING @v8, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 2ffefdf8 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 8a4c6814 s1 EXECUTE q USING @v8, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 32ff02b1 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 6a94b6a5 s1 EXECUTE q USING @v8, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 31ff011e s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> e8199c4a s1 EXECUTE q USING @v8, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  5
+  rows 2
+  warning 1292 Incorrect datetime value: '5'
+>>> 34ff05d7 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 51caeac3 s1 EXECUTE q USING @v8, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 33ff0444 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> ceb1ffa8 s1 EXECUTE q USING @v8, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 36ff08fd s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 2ef984b9 s1 EXECUTE q USING @v8, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+>>> 35ff076a s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> abe0999e s1 EXECUTE q USING @v8, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 28fef2f3 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 03fd1cc7 s1 EXECUTE q USING @v8, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: '5'
+>>> 27fef160 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> e0e335cc s1 EXECUTE q USING @v8, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+  warning 1292 Incorrect datetime value: '5'
+>>> 2afcb782 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> ee3d1352 s1 EXECUTE q USING @v9, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  rows 2
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 2bfcb915 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 10b7968d s1 EXECUTE q USING @v9, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  rows 2
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 28fcb45c s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 0fd144dc s1 EXECUTE q USING @v9, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  rows 2
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 29fcb5ef s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 3388fc97 s1 EXECUTE q USING @v9, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 26fcb136 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b2a1e166 s1 EXECUTE q USING @v9, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  5
+  rows 3
+>>> 27fcb2c9 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 551d2e21 s1 EXECUTE q USING @v9, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  5
+  rows 3
+>>> 24fcae10 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 54d4ad30 s1 EXECUTE q USING @v9, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  rows 2
+>>> 25fcafa3 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> f7edcaab s1 EXECUTE q USING @v9, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 32fcc41a s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 9669111a s1 EXECUTE q USING @v9, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  rows 2
+  warning 1292 Incorrect datetime value: '5'
+>>> 33fcc5ad s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 1981fc35 s1 EXECUTE q USING @v9, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  5
+  rows 3
+>>> 7c4ada29 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 4013531a s1 EXECUTE q USING @v0, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 85c6332e s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 411354ad s1 EXECUTE q USING @v0, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 7b4ad896 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 796600ef s1 EXECUTE q USING @v0, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  4
+  rows 1
+  warning 1292 Incorrect datetime value: ''
+>>> 86c634c1 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 7865ff5c s1 EXECUTE q USING @v0, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+>>> 7a4ad703 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 5e454f18 s1 EXECUTE q USING @v0, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+>>> 83c63008 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 5f4550ab s1 EXECUTE q USING @v0, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+>>> 794ad570 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> c862a18d s1 EXECUTE q USING @v0, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+  warning 1292 Incorrect datetime value: ''
+>>> 84c6319b s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> c7629ffa s1 EXECUTE q USING @v0, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+>>> 804ae075 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> a552f86d s1 EXECUTE q USING @v1, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 89c6397a s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> a452f6da s1 EXECUTE q USING @v1, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 7f4adee2 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 453d4020 s1 EXECUTE q USING @v1, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+  warning 1292 Incorrect datetime value: 'garbage' for column '?' at row 1
+>>> 8ac63b0d s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 463d41b3 s1 EXECUTE q USING @v1, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  5
+  rows 3
+  warning 1292 Incorrect datetime value: 'garbage' for column '?' at row 1
+>>> 7e4add4f s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> d6558e4f s1 EXECUTE q USING @v1, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '5'
+>>> 87c63654 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> d5558cbc s1 EXECUTE q USING @v1, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '5'
+>>> 7d4adbbc s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> bbe6b353 s1 EXECUTE q USING @v2, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 88c637e7 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> bae6b1c0 s1 EXECUTE q USING @v2, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 844ae6c1 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 17fc6554 s1 EXECUTE q USING @v2, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '?' at row 1
+>>> 7dc62696 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 18fc66e7 s1 EXECUTE q USING @v2, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '?' at row 1
+>>> 834ae52e s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 1d161d15 s1 EXECUTE q USING @v2, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '?' at row 1
+>>> 7ec62829 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 1c161b82 s1 EXECUTE q USING @v2, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '?' at row 1
+>>> bcd30d52 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 062a69f5 s1 EXECUTE q USING @v3, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  4
+  rows 1
+  warning 1292 Incorrect datetime value: ''
+>>> 1b055763 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 052a6862 s1 EXECUTE q USING @v3, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+>>> bdd30ee5 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 81117bb4 s1 EXECUTE q USING @v3, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  4
+  rows 1
+>>> 1a0555d0 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 82117d47 s1 EXECUTE q USING @v3, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  5
+  rows 3
+>>> bad30a2c s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 23be9533 s1 EXECUTE q USING @v3, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  4
+  rows 1
+>>> 1d055a89 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 22be93a0 s1 EXECUTE q USING @v3, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> bbd30bbf s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> b00de9f2 s1 EXECUTE q USING @v3, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  4
+  rows 2
+>>> 1c0558f6 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> b10deb85 s1 EXECUTE q USING @v3, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  5
+  rows 2
+>>> b8d30706 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 9884ed20 s1 EXECUTE q USING @v4, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '?' at row 1
+>>> 1f055daf s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 9984eeb3 s1 EXECUTE q USING @v4, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '?' at row 1
+>>> b9d30899 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> f89aa56d s1 EXECUTE q USING @v4, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 1e055c1c s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> f79aa3da s1 EXECUTE q USING @v4, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  5
+  rows 3
+>>> b6d303e0 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> b54ebf4e s1 EXECUTE q USING @v4, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 210560d5 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> b64ec0e1 s1 EXECUTE q USING @v4, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> b7d30573 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> d9498888 s1 EXECUTE q USING @v5, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+  warning 1292 Incorrect datetime value: 'garbage' for column '?' at row 1
+>>> 20055f42 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> da498a1b s1 EXECUTE q USING @v5, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  5
+  rows 3
+  warning 1292 Incorrect datetime value: 'garbage' for column '?' at row 1
+>>> c4d319ea s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 732c3c5f s1 EXECUTE q USING @v5, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 230563fb s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 722c3acc s1 EXECUTE q USING @v5, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  5
+  rows 3
+>>> c5d31b7d s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> ba7828ca s1 EXECUTE q USING @v5, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 22056268 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> bb782a5d s1 EXECUTE q USING @v5, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  5
+  rows 3
+>>> b6d0c549 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 79d47d04 s1 EXECUTE q USING @v6, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+>>> a8fde828 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 7ad47e97 s1 EXECUTE q USING @v6, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+>>> b5d0c3b6 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 7e4ed105 s1 EXECUTE q USING @v6, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  4
+  rows 1
+>>> a9fde9bb s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 7d4ecf72 s1 EXECUTE q USING @v6, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> b4d0c223 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> e46c1d2e s1 EXECUTE q USING @v6, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> aafdeb4e s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> e56c1ec1 s1 EXECUTE q USING @v6, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> b3d0c090 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 81853137 s1 EXECUTE q USING @v6, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> abfdece1 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 80852fa4 s1 EXECUTE q USING @v6, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> bad0cb95 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> b729c49b s1 EXECUTE q USING @v7, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '?' at row 1
+>>> acfdee74 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> b629c308 s1 EXECUTE q USING @v7, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '?' at row 1
+>>> b9d0ca02 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 1a10b092 s1 EXECUTE q USING @v7, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> adfdf007 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 1b10b225 s1 EXECUTE q USING @v7, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  5
+  rows 3
+>>> b8d0c86f s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> b53098e9 s1 EXECUTE q USING @v7, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> aefdf19a s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> b4309756 s1 EXECUTE q USING @v7, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> b7d0c6dc s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 8d4c6ccd s1 EXECUTE q USING @v8, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> affdf32d s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 8c4c6b3a s1 EXECUTE q USING @v8, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> bed0d1e1 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 52caec56 s1 EXECUTE q USING @v8, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> a0fddb90 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 53caede9 s1 EXECUTE q USING @v8, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> bdd0d04e s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> aae0980b s1 EXECUTE q USING @v8, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> a1fddd23 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> a9e09678 s1 EXECUTE q USING @v8, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 30cdb3c0 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> ed3d11bf s1 EXECUTE q USING @v9, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+  warning 1292 Incorrect datetime value: ''
+>>> af003031 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> ec3d102c s1 EXECUTE q USING @v9, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+>>> 31cdb553 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 3488fe2a s1 EXECUTE q USING @v9, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  4
+  rows 2
+>>> ae002e9e s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 3588ffbd s1 EXECUTE q USING @v9, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  5
+  rows 2
+>>> 32cdb6e6 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 57d4b1e9 s1 EXECUTE q USING @v9, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> ad002d0b s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 56d4b056 s1 EXECUTE q USING @v9, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 33cdb879 s1 PREPARE q FROM 'SELECT id FROM a WHERE d IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 1681f77c s1 EXECUTE q USING @v9, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> ac002b78 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT IN (?, ?) ORDER BY id'
+  ok 0 Statement prepared
+>>> 1781f90f s1 EXECUTE q USING @v9, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  5
+  rows 3
+>>> 3e80bf92 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 1ef96f45 s1 EXECUTE q USING @v0, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 6fbec226 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 1df96db2 s1 EXECUTE q USING @v0, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 3f80c125 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 8516bb6e s1 EXECUTE q USING @v0, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 2
+  warning 1292 Incorrect date value: '' for column 'd' at row 3
+  warning 1292 Incorrect date value: '' for column 'd' at row 4
+>>> 70bec3b9 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 8616bd01 s1 EXECUTE q USING @v0, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 3c80bc6c s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 3dcacf03 s1 EXECUTE q USING @v0, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+>>> 6dbebf00 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 3ccacd70 s1 EXECUTE q USING @v0, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 3d80bdff s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> ff202657 s1 EXECUTE q USING @v1, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 6ebec093 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> fe2024c4 s1 EXECUTE q USING @v1, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+>>> 3a80b946 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 266be062 s1 EXECUTE q USING @v1, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 73bec872 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 276be1f5 s1 EXECUTE q USING @v1, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 3b80bad9 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 69b7c681 s1 EXECUTE q USING @v1, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 74beca05 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 68b7c4ee s1 EXECUTE q USING @v1, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 3880b620 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 776ea8a4 s1 EXECUTE q USING @v1, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 71bec54c s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 786eaa37 s1 EXECUTE q USING @v1, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 3980b7b3 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 03329fbe s1 EXECUTE q USING @v2, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 72bec6df s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 0432a151 s1 EXECUTE q USING @v2, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 4680cc2a s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> f781e53f s1 EXECUTE q USING @v2, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 77becebe s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> f681e3ac s1 EXECUTE q USING @v2, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 4780cdbd s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> e5cafcd0 s1 EXECUTE q USING @v2, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+>>> 78bed051 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> e6cafe63 s1 EXECUTE q USING @v2, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 0caff40f s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 26a4ea0a s1 EXECUTE q USING @v3, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 054dd0ab s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 27a4eb9d s1 EXECUTE q USING @v3, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 0baff27c s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> c9f16749 s1 EXECUTE q USING @v3, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  4
+  rows 2
+>>> 044dcf18 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> c8f165b6 s1 EXECUTE q USING @v3, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  4
+  rows 2
+>>> 0eaff735 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 457649c8 s1 EXECUTE q USING @v3, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 074dd3d1 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 46764b5b s1 EXECUTE q USING @v3, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 0daff5a2 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> be1924f6 s1 EXECUTE q USING @v4, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+>>> 064dd23e s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> bf192689 s1 EXECUTE q USING @v4, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 08afedc3 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 976b3bab s1 EXECUTE q USING @v4, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 094dd6f7 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 966b3a18 s1 EXECUTE q USING @v4, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 07afec30 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 541f558c s1 EXECUTE q USING @v4, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 084dd564 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 551f571f s1 EXECUTE q USING @v4, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 0aaff0e9 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 14d375b9 s1 EXECUTE q USING @v4, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 0b4dda1d s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 13d37426 s1 EXECUTE q USING @v4, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 09afef56 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5dc4a609 s1 EXECUTE q USING @v5, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 0a4dd88a s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5cc4a476 s1 EXECUTE q USING @v5, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 14b000a7 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 14e4ba74 s1 EXECUTE q USING @v5, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> fd4dc413 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 15e4bc07 s1 EXECUTE q USING @v5, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 13afff14 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 60fb063b s1 EXECUTE q USING @v5, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> fc4dc280 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5ffb04a8 s1 EXECUTE q USING @v5, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+>>> 9aa884d4 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> d8bb62af s1 EXECUTE q USING @v6, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> f346f890 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> d7bb611c s1 EXECUTE q USING @v6, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 9ba88667 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> bd9ab0d8 s1 EXECUTE q USING @v6, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> f446fa23 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> be9ab26b s1 EXECUTE q USING @v6, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 9ca887fa s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> c2b46899 s1 EXECUTE q USING @v6, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> f546fbb6 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> c1b46706 s1 EXECUTE q USING @v6, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 9da8898d s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> ddfb30f1 s1 EXECUTE q USING @v7, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+>>> f646fd49 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> dcfb2f5e s1 EXECUTE q USING @v7, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 96a87e88 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 38e21050 s1 EXECUTE q USING @v7, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  rows 2
+>>> f746fedc s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 39e211e3 s1 EXECUTE q USING @v7, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  rows 2
+>>> 97a8801b s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> f2c4f687 s1 EXECUTE q USING @v7, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> f847006f s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> f1c4f4f4 s1 EXECUTE q USING @v7, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 98a881ae s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5649b33e s1 EXECUTE q USING @v7, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+>>> f9470202 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5749b4d1 s1 EXECUTE q USING @v7, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  2
+  4
+  rows 2
+>>> 99a88341 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 6794b1ec s1 EXECUTE q USING @v8, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+>>> fa470395 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 6894b37f s1 EXECUTE q USING @v8, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 92a8783c s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> d1b20461 s1 EXECUTE q USING @v8, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+>>> fb470528 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> d0b202ce s1 EXECUTE q USING @v8, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+>>> 93a879cf s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 04fd1e5a s1 EXECUTE q USING @v8, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+>>> fc4706bb s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 05fd1fed s1 EXECUTE q USING @v8, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: '5'
+>>> a0aaccdd s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 0db791d4 s1 EXECUTE q USING @v9, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> f9494099 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 0eb79367 s1 EXECUTE q USING @v9, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 9faacb4a s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b1a1dfd3 s1 EXECUTE q USING @v9, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> f8493f06 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b0a1de40 s1 EXECUTE q USING @v9, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> 9eaac9b7 s1 PREPARE q FROM 'SELECT id FROM a WHERE d >= ? AND d <= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> f8edcc3e s1 EXECUTE q USING @v9, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> f7493d73 s1 PREPARE q FROM 'SELECT id FROM a WHERE t BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> f9edcdd1 s1 EXECUTE q USING @v9, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 56d7b941 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 1a7f1b44 s1 EXECUTE q USING @v0, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 0ebcffc2 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 1b7f1cd7 s1 EXECUTE q USING @v0, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '' for column 't' at row 1
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 55d7b7ae s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 635f06d9 s1 EXECUTE q USING @v0, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 2
+  warning 1292 Incorrect date value: '' for column 'd' at row 3
+  warning 1292 Incorrect date value: '' for column 'd' at row 4
+>>> 0fbd0155 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 625f0546 s1 EXECUTE q USING @v0, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  5
+  rows 2
+  warning 1292 Incorrect datetime value: '' for column 't' at row 1
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 54d7b61b s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> c97c5302 s1 EXECUTE q USING @v0, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 0cbcfc9c s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> ca7c5495 s1 EXECUTE q USING @v0, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '' for column 't' at row 1
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 53d7b488 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 00d7a88c s1 EXECUTE q USING @v1, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 0dbcfe2f s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 01d7aa1f s1 EXECUTE q USING @v1, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 5ad7bf8d s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 44238eab s1 EXECUTE q USING @v1, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 3
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 4
+>>> 0abcf976 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 43238d18 s1 EXECUTE q USING @v1, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  5
+  rows 1
+  warning 1292 Incorrect datetime value: 'garbage' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 59d7bdfa s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 6ad177f6 s1 EXECUTE q USING @v1, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+>>> 0bbcfb09 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 6bd17989 s1 EXECUTE q USING @v1, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+  warning 1292 Incorrect datetime value: 'garbage' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 58d7bc67 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5c61fce8 s1 EXECUTE q USING @v2, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+>>> 08bcf650 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5d61fe7b s1 EXECUTE q USING @v2, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: ''
+>>> 57d7bad4 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 62198569 s1 EXECUTE q USING @v2, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 09bcf7e3 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 611983d6 s1 EXECUTE q USING @v2, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  5
+  rows 2
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 4ed7aca9 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 3ecdd1aa s1 EXECUTE q USING @v2, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 16bd0c5a s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 3fcdd33d s1 EXECUTE q USING @v2, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 4dd7ab16 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 6412b11b s1 EXECUTE q USING @v2, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 17bd0ded s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 6312af88 s1 EXECUTE q USING @v2, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  5
+  rows 2
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> c0960dba s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> df58fd9f s1 EXECUTE q USING @v3, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 2b8931ff s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> de58fc0c s1 EXECUTE q USING @v3, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  2
+  rows 1
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> c1960f4d s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 6b0a819e s1 EXECUTE q USING @v3, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  4
+  rows 2
+>>> 2a89306c s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 6c0a8331 s1 EXECUTE q USING @v3, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  5
+  rows 3
+>>> be960a94 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> ae5667bd s1 EXECUTE q USING @v3, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '5'
+>>> 2d893525 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> ad56662a s1 EXECUTE q USING @v3, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  2
+  rows 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '5'
+>>> bf960c27 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> bcff7381 s1 EXECUTE q USING @v4, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+>>> 2c893392 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> bbff71ee s1 EXECUTE q USING @v4, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: 'garbage' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> bc96076e s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 79b38d62 s1 EXECUTE q USING @v4, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+>>> 27892bb3 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 7ab38ef5 s1 EXECUTE q USING @v4, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> bd960901 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5267d357 s1 EXECUTE q USING @v4, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+>>> 26892a20 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5167d1c4 s1 EXECUTE q USING @v4, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> ba960448 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b791d3f3 s1 EXECUTE q USING @v5, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+>>> 29892ed9 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b691d260 s1 EXECUTE q USING @v5, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  2
+  4
+  rows 2
+  warning 1292 Incorrect datetime value: '' for column 't' at row 1
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> bb9605db s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> feddc05e s1 EXECUTE q USING @v5, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+>>> 28892d46 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> ffddc1f1 s1 EXECUTE q USING @v5, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> b8960122 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 99fda8b5 s1 EXECUTE q USING @v5, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+>>> 33893e97 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 98fda722 s1 EXECUTE q USING @v5, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  2
+  4
+  rows 2
+>>> b99602b5 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 617553f0 s1 EXECUTE q USING @v5, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  rows 1
+>>> 32893d04 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 62755583 s1 EXECUTE q USING @v5, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> ba93c5b1 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 9f68b4da s1 EXECUTE q USING @v6, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> b981c2c4 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> a068b66d s1 EXECUTE q USING @v6, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> b993c41e s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 9d2030c3 s1 EXECUTE q USING @v6, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+>>> ba81c457 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 9c202f30 s1 EXECUTE q USING @v6, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  5
+  rows 2
+>>> b893c28b s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 0200486c s1 EXECUTE q USING @v6, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+>>> bb81c5ea s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 030049ff s1 EXECUTE q USING @v6, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '5'
+>>> b793c0f8 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> de757ea6 s1 EXECUTE q USING @v7, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+>>> bc81c77d s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> df758039 s1 EXECUTE q USING @v7, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage' for column 't' at row 1
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> be93cbfd s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 9995995d s1 EXECUTE q USING @v7, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  rows 3
+>>> b581bc78 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 989597ca s1 EXECUTE q USING @v7, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  5
+  rows 1
+>>> bd93ca6a s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 73ddde7c s1 EXECUTE q USING @v7, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+>>> b681be0b s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 74dde00f s1 EXECUTE q USING @v7, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> bc93c8d7 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 8e661e42 s1 EXECUTE q USING @v8, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> b781bf9e s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 8f661fd5 s1 EXECUTE q USING @v8, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> bb93c744 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> e7199ab7 s1 EXECUTE q USING @v8, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '5'
+>>> b881c131 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> e6199924 s1 EXECUTE q USING @v8, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  5
+  rows 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '5'
+>>> b293b919 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 2bf98000 s1 EXECUTE q USING @v8, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '5'
+>>> b181b62c s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 2cf98193 s1 EXECUTE q USING @v8, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '5'
+>>> b193b786 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> e3e33a85 s1 EXECUTE q USING @v8, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '5'
+>>> b281b7bf s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> e2e338f2 s1 EXECUTE q USING @v8, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  5
+  rows 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '5'
+>>> b4917da8 s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 12d14995 s1 EXECUTE q USING @v9, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> bf840acd s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 11d14802 s1 EXECUTE q USING @v9, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  2
+  4
+  rows 2
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> b5917f3b s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 521d2968 s1 EXECUTE q USING @v9, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  rows 1
+>>> be84093a s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 531d2afb s1 EXECUTE q USING @v9, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> b69180ce s1 PREPARE q FROM 'SELECT id FROM b WHERE d BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 95690f87 s1 EXECUTE q USING @v9, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '5' for column 'd' at row 1
+  warning 1292 Incorrect datetime value: '5'
+>>> bd8407a7 s1 PREPARE q FROM 'SELECT id FROM b WHERE t NOT BETWEEN ? AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 94690df4 s1 EXECUTE q USING @v9, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.b
+  = id
+  2
+  4
+  rows 2
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '5'
+>>> 342b1595 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 3a1349a8 s1 EXECUTE q USING @v0, @v0
+  error 1292 22007 Incorrect datetime value: ''
+>>> 332b1402 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 8716be94 s1 EXECUTE q USING @v0, @v4
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> 322b126f s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> c37c4990 s1 EXECUTE q USING @v0, @v8
+  error 1292 22007 Incorrect datetime value: ''
+>>> 312b10dc s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 9f52eefb s1 EXECUTE q USING @v1, @v2
+  error 1292 22007 Incorrect datetime value: 'garbage'
+>>> 302b0f49 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 6bb7c9a7 s1 EXECUTE q USING @v1, @v6
+  error 1292 22007 Incorrect datetime value: 'garbage'
+>>> 2f2b0db6 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 6262065a s1 EXECUTE q USING @v2, @v0
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> 2e2b0c23 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 15fc622e s1 EXECUTE q USING @v2, @v4
+  error 1292 22007 Incorrect date value: '2024-02-30' for column 'd' at row 1
+>>> 2d2b0a90 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> ebcb0642 s1 EXECUTE q USING @v2, @v8
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> 3c2b222d s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> dd58fa79 s1 EXECUTE q USING @v3, @v2
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> 3b2b209a s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 29be9ea5 s1 EXECUTE q USING @v3, @v6
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bed0cab6 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> c019281c s1 EXECUTE q USING @v4, @v0
+  error 1292 22007 Incorrect date value: '' for column 'd' at row 1
+>>> bfd0cc49 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 73b383f0 s1 EXECUTE q USING @v4, @v4
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bcd0c790 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> b74ec274 s1 EXECUTE q USING @v4, @v8
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> bdd0c923 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 5fc4a92f s1 EXECUTE q USING @v5, @v2
+  error 1292 22007 Incorrect date value: '2024-02-30' for column 'd' at row 1
+>>> c2d0d102 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 93fd9f43 s1 EXECUTE q USING @v5, @v6
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c3d0d295 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 77d479de s1 EXECUTE q USING @v6, @v0
+  error 1292 22007 Incorrect datetime value: ''
+>>> c0d0cddc s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> c39aba4a s1 EXECUTE q USING @v6, @v4
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> c1d0cf6f s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 00004546 s1 EXECUTE q USING @v6, @v8
+  error 1292 22007 Incorrect datetime value: '5'
+>>> c6d0d74e s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> bd29ce0d s1 EXECUTE q USING @v7, @v2
+  error 1292 22007 Incorrect date value: '2024-02-30' for column 'd' at row 1
+>>> c7d0d8e1 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> f0c4f361 s1 EXECUTE q USING @v7, @v6
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 58cdeb8d s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 886614d0 s1 EXECUTE q USING @v8, @v0
+  error 1292 22007 Incorrect datetime value: '5'
+>>> 57cde9fa s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 54caef7c s1 EXECUTE q USING @v8, @v4
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> 56cde867 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> fefd14e8 s1 EXECUTE q USING @v8, @v8
+  error 1292 22007 Incorrect datetime value: '5'
+>>> 55cde6d4 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 0cd14023 s1 EXECUTE q USING @v9, @v2
+  error 1292 22007 Incorrect datetime value: '2024-02-30'
+>>> 54cde541 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 59d4b50f s1 EXECUTE q USING @v9, @v6
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 70690efe s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29'' ORDER BY id'
+  ok 0 Statement prepared
+>>> a3b8d74a s1 EXECUTE q USING @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> ef9a2163 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29 12:00'' ORDER BY id'
+  ok 0 Statement prepared
+>>> a4b8d8dd s1 EXECUTE q USING @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> c3b5f6d6 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ''2024-02-29 12:00'' AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> a1b8d424 s1 EXECUTE q USING @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 412906e0 s1 PREPARE q FROM 'SELECT id FROM a WHERE t >= ? AND d >= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> c11929af s1 EXECUTE q USING @v4, @v0
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: ''
+>>> 71691091 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29'' ORDER BY id'
+  ok 0 Statement prepared
+>>> 029fbcf5 s1 EXECUTE q USING @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> ee9a1fd0 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29 12:00'' ORDER BY id'
+  ok 0 Statement prepared
+>>> 019fbb62 s1 EXECUTE q USING @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> c4b5f869 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ''2024-02-29 12:00'' AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 009fb9cf s1 EXECUTE q USING @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 42290873 s1 PREPARE q FROM 'SELECT id FROM a WHERE t >= ? AND d >= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> beff76a7 s1 EXECUTE q USING @v4, @v1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 6e690bd8 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29'' ORDER BY id'
+  ok 0 Statement prepared
+>>> c68a3d54 s1 EXECUTE q USING @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> f19a2489 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29 12:00'' ORDER BY id'
+  ok 0 Statement prepared
+>>> c78a3ee7 s1 EXECUTE q USING @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> c1b5f3b0 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ''2024-02-29 12:00'' AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> c88a407a s1 EXECUTE q USING @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 43290a06 s1 PREPARE q FROM 'SELECT id FROM a WHERE t >= ? AND d >= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 9e84f692 s1 EXECUTE q USING @v4, @v2
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+>>> 6f690d6b s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29'' ORDER BY id'
+  ok 0 Statement prepared
+>>> 257122ff s1 EXECUTE q USING @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  4
+  rows 2
+>>> f09a22f6 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29 12:00'' ORDER BY id'
+  ok 0 Statement prepared
+>>> 2471216c s1 EXECUTE q USING @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  4
+  rows 2
+>>> c2b5f543 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ''2024-02-29 12:00'' AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 27712625 s1 EXECUTE q USING @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 44290b99 s1 PREPARE q FROM 'SELECT id FROM a WHERE t >= ? AND d >= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 9d6b451d s1 EXECUTE q USING @v4, @v3
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+>>> 7469154a s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29'' ORDER BY id'
+  ok 0 Statement prepared
+>>> 68bd091e s1 EXECUTE q USING @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> f39a27af s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29 12:00'' ORDER BY id'
+  ok 0 Statement prepared
+>>> 69bd0ab1 s1 EXECUTE q USING @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> c7b5fd22 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ''2024-02-29 12:00'' AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 66bd05f8 s1 EXECUTE q USING @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 45290d2c s1 PREPARE q FROM 'SELECT id FROM a WHERE t >= ? AND d >= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 74b38583 s1 EXECUTE q USING @v4, @v4
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+>>> 756916dd s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29'' ORDER BY id'
+  ok 0 Statement prepared
+>>> 47055489 s1 EXECUTE q USING @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> f29a261c s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29 12:00'' ORDER BY id'
+  ok 0 Statement prepared
+>>> 460552f6 s1 EXECUTE q USING @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> c8b5feb5 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ''2024-02-29 12:00'' AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 45055163 s1 EXECUTE q USING @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 46290ebf s1 PREPARE q FROM 'SELECT id FROM a WHERE t >= ? AND d >= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> f29a9bfb s1 EXECUTE q USING @v4, @v5
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+>>> 72691224 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29'' ORDER BY id'
+  ok 0 Statement prepared
+>>> 8a513aa8 s1 EXECUTE q USING @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> f59a2ad5 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29 12:00'' ORDER BY id'
+  ok 0 Statement prepared
+>>> 8b513c3b s1 EXECUTE q USING @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> c5b5f9fc s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ''2024-02-29 12:00'' AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 8c513dce s1 EXECUTE q USING @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+>>> 47291052 s1 PREPARE q FROM 'SELECT id FROM a WHERE t >= ? AND d >= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 521f5266 s1 EXECUTE q USING @v4, @v6
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+>>> 736913b7 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29'' ORDER BY id'
+  ok 0 Statement prepared
+>>> e9d5f113 s1 EXECUTE q USING @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+>>> f49a2942 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29 12:00'' ORDER BY id'
+  ok 0 Statement prepared
+>>> e8d5ef80 s1 EXECUTE q USING @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+>>> c6b5fb8f s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ''2024-02-29 12:00'' AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> ebd5f439 s1 EXECUTE q USING @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 482911e5 s1 PREPARE q FROM 'SELECT id FROM a WHERE t >= ? AND d >= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 5067d031 s1 EXECUTE q USING @v4, @v7
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+>>> 68690266 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29'' ORDER BY id'
+  ok 0 Statement prepared
+>>> 2d21d732 s1 EXECUTE q USING @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+>>> f79a2dfb s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29 12:00'' ORDER BY id'
+  ok 0 Statement prepared
+>>> 2e21d8c5 s1 EXECUTE q USING @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+>>> cbb6036e s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ''2024-02-29 12:00'' AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 2b21d40c s1 EXECUTE q USING @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  rows 3
+  warning 1292 Incorrect datetime value: '5'
+>>> 49291378 s1 PREPARE q FROM 'SELECT id FROM a WHERE t >= ? AND d >= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> b84ec407 s1 EXECUTE q USING @v4, @v8
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5'
+>>> 696903f9 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29'' ORDER BY id'
+  ok 0 Statement prepared
+>>> 2b6a54fd s1 EXECUTE q USING @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> f69a2c68 s1 PREPARE q FROM 'SELECT id FROM a WHERE d BETWEEN ? AND ''2024-02-29 12:00'' ORDER BY id'
+  ok 0 Statement prepared
+>>> 2a6a536a s1 EXECUTE q USING @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  rows 1
+>>> ccb60501 s1 PREPARE q FROM 'SELECT id FROM a WHERE d NOT BETWEEN ''2024-02-29 12:00'' AND ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 296a51d7 s1 EXECUTE q USING @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  1
+  2
+  4
+  5
+  rows 4
+>>> 4a29150b s1 PREPARE q FROM 'SELECT id FROM a WHERE t >= ? AND d >= ? ORDER BY id'
+  ok 0 Statement prepared
+>>> 16d378df s1 EXECUTE q USING @v4, @v9
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+  = id
+  5
+  rows 1
+>>> 5abb9d7a s1 SELECT id, z FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# z long(11) charset 63 from test.a
+  = id | z
+  1 | 1
+  2 | 1
+  3 | 0
+  4 | 1
+  5 | 1
+  rows 5
+>>> 210bd15d s1 SET SESSION sql_mode = ''
+  ok 0
+>>> 53cde3ae s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 18f965d3 s1 EXECUTE q USING @v0, @v1
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 8
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 52cde21b s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 655f09ff s1 EXECUTE q USING @v0, @v5
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 4
+  warning 1292 Incorrect date value: '' for column 'd' at row 1
+  warning 1292 Incorrect date value: '' for column 'd' at row 2
+  warning 1292 Incorrect date value: '' for column 'd' at row 4
+  warning 1292 Incorrect date value: '' for column 'd' at row 5
+>>> 51cde088 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> c262981b s1 EXECUTE q USING @v0, @v9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 4
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: ''
+>>> 50cddef5 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 206bd6f0 s1 EXECUTE q USING @v1, @v3
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 4
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 4fcddd62 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 6cd17b1c s1 EXECUTE q USING @v1, @v7
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 4
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 4
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 5
+>>> 52cba384 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> c1e6bcc5 s1 EXECUTE q USING @v2, @v1
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 8
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 53cba517 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> f581e219 s1 EXECUTE q USING @v2, @v5
+  ok 3 Rows matched: 3  Changed: 3  Warnings: 4
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 2
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 4
+  warning 1292 Incorrect date value: '2024-02-30' for column 'd' at row 5
+>>> 54cba6aa s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 6a12ba8d s1 EXECUTE q USING @v2, @v9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 4
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+  warning 1292 Incorrect datetime value: '2024-02-30'
+>>> 55cba83d s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 7f11788e s1 EXECUTE q USING @v3, @v3
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 4ecb9d38 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 4b76533a s1 EXECUTE q USING @v3, @v7
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4fcb9ecb s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> bdff7514 s1 EXECUTE q USING @v4, @v1
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 4
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 1
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 2
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 4
+  warning 1292 Incorrect date value: 'garbage' for column 'd' at row 5
+>>> 50cba05e s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> f19a9a68 s1 EXECUTE q USING @v4, @v5
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 51cba1f1 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 15d3774c s1 EXECUTE q USING @v4, @v9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4acb96ec s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 00ddc384 s1 EXECUTE q USING @v5, @v3
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4bcb987f s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> b4781f58 s1 EXECUTE q USING @v5, @v7
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4cc95b7b s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> d6bb5f89 s1 EXECUTE q USING @v6, @v1
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 4
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 4bc959e8 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> a3203a35 s1 EXECUTE q USING @v6, @v5
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4ec95ea1 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 7f852e11 s1 EXECUTE q USING @v6, @v9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4dc95d0e s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 3ee219c2 s1 EXECUTE q USING @v7, @v3
+  ok 2 Rows matched: 2  Changed: 2  Warnings: 0
+>>> 50c961c7 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 71dddb56 s1 EXECUTE q USING @v7, @v7
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 4fc96034 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 874c635b s1 EXECUTE q USING @v8, @v1
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 5
+  warning 1292 Incorrect datetime value: '5'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+  warning 1292 Incorrect datetime value: 'garbage'
+>>> 52c964ed s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> d3b20787 s1 EXECUTE q USING @v8, @v5
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> 51c9635a s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> dde33113 s1 EXECUTE q USING @v8, @v9
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 1
+  warning 1292 Incorrect datetime value: '5'
+>>> 44c94ee3 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> 2e88f4b8 s1 EXECUTE q USING @v9, @v3
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 43c94d50 s1 PREPARE q FROM 'UPDATE a SET z = z + 1 WHERE d BETWEEN ? AND ?'
+  ok 0 Statement prepared
+>>> faedcf64 s1 EXECUTE q USING @v9, @v7
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 5bbb9f0d s1 SELECT id, z FROM a ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.a
+# z long(11) charset 63 from test.a
+  = id | z
+  1 | 4
+  2 | 5
+  3 | 0
+  4 | 6
+  5 | 2
+  rows 5
+>>> 0d8d44fc s1 DROP TABLE a, b
+  ok 0

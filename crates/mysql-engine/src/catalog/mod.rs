@@ -5,6 +5,7 @@
 //! never by position: adding, dropping and moving a column changes the definition alone.
 
 pub mod programs;
+pub mod shelf;
 pub mod store;
 
 pub use programs::{Event, Kind as ProgramKind, Made, Param, ParamMode, Routine, RowEvent, Schedule, Trigger};
@@ -313,7 +314,7 @@ impl StoredType {
             collation: Collation::by_id(self.collation).ok_or_else(|| unknown("a collation"))?,
             members: (!self.members.is_empty()).then(|| self.members.iter().map(|m| Arc::from(&m[..])).collect()),
             ..Type::new(kind)
-        })
+        }.of_column())
     }
 }
 

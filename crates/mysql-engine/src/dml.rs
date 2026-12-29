@@ -15,10 +15,10 @@ use crate::bind::rules::Rules;
 use crate::fulltext::Care;
 use crate::listed::Among;
 use crate::family::{Family, Member, has_parents, refused_before, tell_children};
-use crate::rows::Rows;
+use crate::rows::{LARGE, Rows};
 use bytes::Bytes;
 use std::sync::Arc;
-use kv_store::{Counter, DuplicateLock, Inserted, LockMode, TableLock};
+use kv_store::{Counter, DuplicateLock, Inserted, LockMode, Pieces, TableLock};
 use mysql_types::{Collation, Env, Error, Kind, Result, Row, Type, Value, cast, value};
 
 /// How a statement went.
@@ -70,15 +70,15 @@ impl<'a> Writer<'a> {
     }
 
     /// An entry with a new key. `once`: another row may have it.
-    async fn put(&self, index: usize, key: Bytes, value: Bytes, once: bool, lock: DuplicateLock) -> Result<Inserted> {
+    async fn put(&self, index: usize, key: Bytes, value: Pieces, once: bool, lock: DuplicateLock) -> Result<Inserted> {
         if !self.alone {
-            return self.tx.insert(&self.rows.indexes[index].span, key, value, lock).await.map_err(from_store);
+            return self.tx.insert_pieces(&self.rows.indexes[index].span, key, value, lock).await.map_err(from_store);
         }
         // The dump's way: no locks to take or to wait for, and most entries have the row's own key in them.
         if once && let Some(there) = self.tx.get(&key).await.map_err(from_store)? {
             return Ok(Inserted::Duplicate(there));
         }
-        self.tx.load(key, Some(value)).await.map_err(from_store)?;
+        self.tx.load_pieces(key, Some(value)).await.map_err(from_store)?;
         Ok(Inserted::Yes)
     }
 
@@ -87,7 +87,8 @@ impl<'a> Writer<'a> {
     pub async fn insert(&self, row: &[Value], key: Vec<u8>, mode: LockMode) -> Result<Result<(), Duplicate>> {
         self.rows.note(&key);
         let lock = |gap| DuplicateLock { mode, gap };
-        match self.put(0, Bytes::copy_from_slice(&key), self.rows.encode(row), true, lock(false)).await? {
+        let (made, _held) = self.rows.pieces(row, &self.budget)?;
+        match self.put(0, Bytes::copy_from_slice(&key), made, true, lock(false)).await? {
             Inserted::Yes => {}
             Inserted::Duplicate(_) => return Ok(Err(Duplicate { index: 0, key })),
         }
@@ -116,7 +117,7 @@ impl<'a> Writer<'a> {
     async fn insert_entry(&self, index: usize, row: &[Value], key: &[u8], lock: DuplicateLock) -> Result<Result<(), Duplicate>> {
         let (k, v) = self.rows.entry(index, row, key)?;
         let entry = Bytes::copy_from_slice(&k);
-        match self.put(index, entry.clone(), Bytes::copy_from_slice(&v), self.rows.indexes[index].whole_key_is_unique(row), lock).await? {
+        match self.put(index, entry.clone(), Bytes::copy_from_slice(&v).into(), self.rows.indexes[index].whole_key_is_unique(row), lock).await? {
             Inserted::Yes => Ok(Ok(())),
             Inserted::Duplicate(there) => Ok(Err(Duplicate { index, key: self.rows.key_of_entry(&entry, &there)? })),
         }
@@ -166,8 +167,17 @@ impl<'a> Writer<'a> {
         }
         // Somebody changed the row since this transaction's snapshot. It sees the row now, because it changes it, and
         // has to find it by every index: by entries that stay as they are, but which the snapshot hasn't got.
-        let unseen = self.rows.indexes.len() > 1 && self.tx.snapshot_at().is_some()
-            && self.tx.get(key).await.map_err(from_store)?.is_none_or(|seen| seen != self.rows.encode(old));
+        let mut unseen = false;
+        if self.rows.indexes.len() > 1 && self.tx.snapshot_at().is_some() {
+            let (was, _held) = self.rows.pieces(old, &self.budget)?;
+            // (The store counts it while it reads. After that nobody would.)
+            let seen = self.tx.get(key).await.map_err(from_store)?;
+            let mut held = Charge::new(&self.budget);
+            if let Some(seen) = &seen && seen.len() >= LARGE {
+                held.add(seen.len())?;
+            }
+            unseen = seen.is_none_or(|seen| !was.are(&seen));
+        }
         for n in 1..self.rows.indexes.len() {
             if self.is_fulltext(n) {
                 if self.rows.indexes[n].parts.iter().any(|(at, _)| old[*at] != new[*at]) {
@@ -188,7 +198,8 @@ impl<'a> Writer<'a> {
                 return Ok(Err(d));
             }
         }
-        self.tx.update(Bytes::copy_from_slice(key), self.rows.encode(new)).await.map_err(from_store)?;
+        let (made, _held) = self.rows.pieces(new, &self.budget)?;
+        self.tx.update_pieces(Bytes::copy_from_slice(key), made).await.map_err(from_store)?;
         Ok(Ok(()))
     }
 
@@ -208,7 +219,8 @@ pub fn duplicate(rows: &Rows, index: usize, row: &[Value], env: &Env) -> Error {
     Error::new(1062, format!("Duplicate entry '{}' for key '{}.{}'", shown.join("-"), rows.table.name, rows.table.indexes[index].name))
 }
 
-/// What the columns without a value get.
+/// What the columns without a value get. An error is one only for a row that needs it: a table of a dump may have a default of
+/// '0000-00-00', which a strict mode refuses, and its rows can be changed all the same.
 struct Defaults {
     values: Vec<Result<Value>>,
 }
@@ -220,7 +232,7 @@ impl Defaults {
                 _ if c.auto_increment => Ok(Value::Null),
                 Some(DefaultValue::Null) => Ok(Value::Null),
                 Some(DefaultValue::Now(_)) => Ok(now(ty, env)?),
-                Some(DefaultValue::Text { .. }) => Ok(text_default(c, ty, env)?),
+                Some(DefaultValue::Text { .. }) => text_default(c, ty, env),
                 // The row's rules give these, from the row.
                 Some(DefaultValue::Expr(_)) => Ok(Value::Null),
                 _ if c.generated.is_some() => Ok(Value::Null),
@@ -232,8 +244,11 @@ impl Defaults {
     }
 
     /// The default, or NULL where there is none: what a BEFORE trigger sees, and may still change.
-    fn or_null(&self, at: usize) -> Value {
-        self.values[at].clone().unwrap_or(Value::Null)
+    fn or_null(&self, at: usize) -> Result<Value> {
+        match &self.values[at] {
+            Err(e) if e.code != 1364 => Err(Error::new(e.code, e.message.clone())),
+            v => Ok(v.as_ref().map_or(Value::Null, Value::clone)),
+        }
     }
 
     /// The default, or in a lax mode the type's zero with a warning.
@@ -422,7 +437,7 @@ pub async fn insert(cx: &mut Cx<'_>, i: &Insert, family: &Family, me: &Member, c
                 continue;
             }
             if !given[at] {
-                row[at] = if fires { defaults.or_null(at) } else { defaults.of(at, &types[at], cx.env)? };
+                row[at] = if fires { defaults.or_null(at)? } else { defaults.of(at, &types[at], cx.env)? };
             } else if explicit_null[at] && !fires {
                 row[at] = if nulls.contains(&at) { zero(&types[at]) } else { not_null(Value::Null, c, &types[at], single, cx.env)? };
                 if row[at] != Value::Null && matches!(i.source, Source::Values(_)) && !nulls.contains(&at) {
@@ -767,7 +782,8 @@ async fn assigned(cx: &mut Cx<'_>, expressions: &mut Expressions, at: usize, giv
         Given::Value(_) if c.generated.is_some() => Err(not_yours(&me.rows.table, c)),
         Given::Value(e) => {
             let v = expressions.value(cx, e, row).await?;
-            let v = cast::store(&v, &e.ty, ty, &c.name, cx.env)?;
+            // (`SET d = d` keeps what a stricter mode refuses, a zero date.)
+            let v = if matches!(e.kind, crate::plan::ExprKind::Slot(_)) && v == row[at] && e.ty == *ty { v } else { cast::store(&v, &e.ty, ty, &c.name, cx.env)? };
             // A trigger may still give it another.
             if me.fires(true, RowEvent::Update) { Ok(v) } else { not_null(v, c, ty, false, cx.env) }
         }

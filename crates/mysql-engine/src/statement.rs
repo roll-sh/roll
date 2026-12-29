@@ -1,7 +1,7 @@
 //! One statement: what kind it is, the transaction around it, and its answer.
 
 use crate::walk::{Deep, deep, roomy, owning};
-use crate::api::{Change, Column, ColumnFlags, Done, Sink};
+use crate::api::{Change, Column, ColumnFlags, Done, Sink, Sure};
 use crate::bind::change::{Insert, Target};
 use crate::bind::rules::Rules;
 use crate::bind::{Binder, Bound, Fail, Naming, Reader, Relations, Resolved, Settings, PREPARE};
@@ -9,7 +9,6 @@ use crate::catalog::{Relation, Table};
 use crate::dml::{self, Changed, OnDuplicate};
 use crate::error::from_store;
 use crate::exec::eval::{Scope, Stop};
-use crate::exec::place::LEAST;
 use crate::exec::{Cx, Run};
 use crate::family::{Family, Member, name_of, parent_of};
 use crate::kept::{ENTRY, Kept, LONG_WORK};
@@ -31,6 +30,9 @@ use mysql_types::{Charset, Collation, Env, Error, Kind, Result, Row, Type, Value
 /// Where the numbers of rows without a key are counted, beside the AUTO_INCREMENT counters.
 pub(crate) const HIDDEN: u64 = 1 << 32;
 
+/// So often a statement begins again at most, for memory or for a turn.
+const TRIES: u32 = 3;
+
 type Params = [(Value, Type)];
 
 /// A statement begins in the transaction. One of a stored function or a trigger reads what the statement
@@ -43,13 +45,18 @@ impl Session {
     /// Run one statement and answer it. `text` is its own; `more`: another result follows.
     pub(crate) fn run<'s>(&'s mut self, s: &'s ast::Statement, text: Bytes, params: &'s Params, more: bool, sink: &'s mut dyn Sink) -> Deep<'s, Result<()>> {
         deep(async move {
+            // (One that asks about the last statement's warnings is small.)
+            self.anew.can = std::mem::take(&mut self.anew.has_text) && self.programs.nested.is_none() && !asks_about_the_last(&s.kind);
+            let counts = (self.counts_before, self.counts_now);
             if !asks_about_the_last(&s.kind) {
                 self.warnings = self.fresh_warnings();
                 self.counts_before = std::mem::take(&mut self.counts_now);
             }
             let found = self.found_rows;
             self.text = (text.clone(), s.span.start);
-            self.count_statement(&s.kind);
+            if !self.anew.can || self.anew.tries == 0 {
+                self.count_statement(&s.kind);
+            }
             let grown = self.grown.mark();
             let out = match self.check_lost(&s.kind) {
                 Ok(()) => deep(self.dispatch(s, &text, params, more, sink)).await,
@@ -58,6 +65,11 @@ impl Session {
             self.grown.back(grown);
             self.text = Default::default();
             self.transaction.in_use = None;
+            // It isn't over: it begins once more, as if it had never begun.
+            if self.anew.wanted.is_some() {
+                (self.counts_before, self.counts_now) = counts;
+                return out;
+            }
             if keeps_found_rows(&s.kind) {
                 self.found_rows = found;
             }
@@ -375,8 +387,10 @@ impl Session {
         let unlocked = TableLocks::default();
         let grown = self.grown.mark();
         let lets_go = matches!(self.level_now()?, Isolation::ReadCommitted | Isolation::ReadUncommitted);
-        let (looks, mut looked) = (Arc::new(crate::planner::Looks::new(matches!(what, What::Query(_)), lets_go)), false);
-        let mut assigns = false;
+        let (looks, mut looked) = (Arc::new(crate::planner::Looks::new(matches!(what, What::Query(_) | What::Values(..)), lets_go)), false);
+        let (mut assigns, mut anew) = (false, false);
+        let engine = self.engine.clone();
+        let (mut waits, mut since) = (engine.turns.line.middle(), None);
         loop {
             for ranges in looks.wanted() {
                 let rows = self.engine.catalog.look(&ranges).await?;
@@ -386,6 +400,7 @@ impl Session {
             if self.text.0.len() > LONG_WORK {
                 crate::exec::turns::hand_on();
             }
+            let mut no_room = None;
             let missing = {
                 let vars = &self.vars;
                 let accounts = &self.accounts.settings;
@@ -408,7 +423,7 @@ impl Session {
                     executes: self.executes,
                     // (A function may give one a value, and so may a trigger: of any table that a change names. A
                     // cascade fires none. Whatever is still unknown is bound once more.)
-                    given: !assigns && functions.is_empty() && (matches!(what, What::Query(_)) || !relations.values().flatten().any(|r| matches!(&**r, Relation::Table(t) if !t.triggers.is_empty()))),
+                    given: !assigns && functions.is_empty() && (matches!(what, What::Query(_) | What::Values(..)) || !relations.values().flatten().any(|r| matches!(&**r, Relation::Table(t) if !t.triggers.is_empty()))),
                     system: &system,
                     locked: if own { &unlocked } else { &self.locked },
                     temporary: &self.temporary,
@@ -420,12 +435,17 @@ impl Session {
                 };
                 let mut b = Binder::new(settings, &relations, params);
                 b.rows_before = self.rows_before as usize;
+                b.anew = anew;
                 // (Whatever becomes of the text: see `bounds`.)
-                let bound = crate::bounds::bounded(&self.grown, &env.work, self.engine.work.options(), || roomy(self.text.0.len(), || what.bind(&mut b)))?;
-                match bound {
+                let bound = crate::bounds::bounded(&self.grown, &env.work, self.engine.work.options(), || roomy(self.text.0.len(), || what.bind(&mut b)));
+                match bound.unwrap_or_else(|e| Err(Fail::Error(e))) {
                     // The variables it gives a value aren't what they were.
                     Ok(_) if b.assigns && !assigns => {
                         assigns = true;
+                        vec![]
+                    }
+                    Ok(_) if b.timed && b.unfit && !anew => {
+                        anew = true;
                         vec![]
                     }
                     // It is planned once more with what it wanted to know.
@@ -445,18 +465,35 @@ impl Session {
                             self.may_call(functions.keys()).await?;
                         }
                         if !matches!(what, What::Rules(_)) {
-                            self.programs.bound(&relations, &functions, !matches!(what, What::Query(_)));
+                            self.programs.bound(&relations, &functions, !matches!(what, What::Query(_) | What::Values(..)));
                         }
                         for (code, message) in notes.into_values() {
                             self.warnings.warn(code, message);
                         }
                         return Ok(out);
                     }
+                    Err(Fail::Error(e)) if e.code == 1041 => {
+                        no_room = Some(e);
+                        vec![]
+                    }
                     Err(Fail::Error(e)) => return Err(e),
                     Err(Fail::Open(_)) => return Err(crate::bind::unbound(self.executes)),
                     Err(Fail::Missing(names)) => names,
                 }
             };
+            // In what a trigger does, say: the statement that fired it can't begin again. It waits as long as for a row, and
+            // is bound once more: that shows nowhere.
+            if let Some(e) = no_room {
+                self.grown.again(grown);
+                self.waits_where_it_is(&mut waits, *since.get_or_insert_with(std::time::Instant::now), e).await?;
+                continue;
+            }
+            // (Somebody may have locked a name, for as long as they like.)
+            if !missing.is_empty() {
+                waits.leaves();
+                // (Nor is that a wait for memory.)
+                since = None;
+            }
             for n in missing {
                 if crate::catalog::programs::is_function(&n.name) {
                     let found = self.load_routine(&n.name, ProgramKind::Function).await?;
@@ -466,6 +503,11 @@ impl Session {
                 let found = match what {
                     // (In a stored program a name may be a variable, not a column.)
                     What::Query(q) if crate::info::is_system(&n.name.schema) && self.programs.locals().is_none() => Some(Arc::new(self.informed(&n.name, (q, params)).await?)),
+                    // (What it asks for is looked up in a query that has them: copied for that alone.)
+                    What::Values(q, list) if crate::info::is_system(&n.name.schema) && self.programs.locals().is_none() => {
+                        let whole = with_items(q, list);
+                        Some(Arc::new(self.informed(&n.name, (&whole, params)).await?))
+                    }
                     // What a view is doesn't depend on rows; and the rows of COLUMNS depend on every view.
                     What::View(..) | What::Updatable(_) if crate::info::is_system(&n.name.schema) => Some(Arc::new(crate::info::shape(&n.name)?)),
                     _ => self.load(&n.name, mode, n.shared).await?,
@@ -512,15 +554,14 @@ impl Session {
         if let [e] = list && let Some(v) = self.alone(e, params).await? {
             return Ok(vec![v]);
         }
-        let items = list.iter().map(|e| ast::SelectItem::Expr { expr: e.clone(), alias: None, name: String::new() }).collect();
         let select = ast::Select {
-            hints: vec![], options: Default::default(), items, from: vec![], filter: None, group_by: vec![], rollup: false,
+            hints: vec![], options: Default::default(), items: vec![], from: vec![], filter: None, group_by: vec![], rollup: false,
             having: None, windows: vec![], span: Default::default(),
         };
         let q = ast::Query { with: None, body: ast::QueryBody::Select(Box::new(select)), order_by: vec![], limit: None, locking: vec![], into: None, span: Default::default() };
         let locks = self.programs.nested.as_ref().is_none_or(|n| n.locks);
         // (A program's step may be where this is asked, and a function's call in it the next one.)
-        let (mut rows, columns) = deep(self.small_query_as(&q, params, Relations::new(), usize::MAX, locks)).await?;
+        let (mut rows, columns) = deep(self.small_query_as(What::Values(&q, list), params, Relations::new(), usize::MAX, locks)).await?;
         let row = rows.pop().expect("a query of no table has a row");
         Ok(row.into_iter().zip(columns.into_iter().map(|c| c.ty)).collect())
     }
@@ -566,13 +607,13 @@ impl Session {
 
     /// The rows of a query, in memory. It stops reading once it has `enough`.
     pub(crate) async fn small_query(&mut self, q: &ast::Query, params: &Params, relations: Relations, enough: usize) -> Result<(Vec<Row>, Vec<Output>)> {
-        self.small_query_as(q, params, relations, enough, false).await
+        self.small_query_as(What::Query(q), params, relations, enough, false).await
     }
 
     /// `sets`: for SET, DO, and what a procedure computes, whose reads aren't a SELECT's: they lock the rows,
     /// shared and at every level, and take no snapshot. In a function or a trigger it is as the statement around
     /// it reads.
-    async fn small_query_as(&mut self, q: &ast::Query, params: &Params, relations: Relations, enough: usize, sets: bool) -> Result<(Vec<Row>, Vec<Output>)> {
+    async fn small_query_as(&mut self, q: What<'_>, params: &Params, relations: Relations, enough: usize, sets: bool) -> Result<(Vec<Row>, Vec<Output>)> {
         // It may be a part of a statement that has a place already.
         if self.programs.nested.is_some() || self.killer.place().is_taken() {
             let mut env = self.env();
@@ -603,12 +644,12 @@ impl Session {
         out
     }
 
-    async fn small_query_with(&mut self, q: &ast::Query, params: &Params, relations: Relations, enough: usize, sets: bool, env: &mut Env) -> Result<(Vec<Row>, Vec<Output>)> {
-        if q.locking.iter().any(|l| l.strength == ast::LockStrength::Update) {
+    async fn small_query_with(&mut self, what: What<'_>, params: &Params, relations: Relations, enough: usize, sets: bool, env: &mut Env) -> Result<(Vec<Row>, Vec<Output>)> {
+        if let What::Query(q) = what && q.locking.iter().any(|l| l.strength == ast::LockStrength::Update) {
             self.may_write()?;
         }
         let _bound = self.grown.until_dropped();
-        let plan = self.bind_with(env, params, Mode::Use, What::Query(q), relations).await?.query();
+        let plan = self.bind_with(env, params, Mode::Use, what, relations).await?.query();
         self.open_transaction()?;
         let mut inner = self.inside(env, false);
         let nested = self.programs.nested.is_some();
@@ -681,8 +722,8 @@ impl Session {
 
     pub(crate) async fn select(&mut self, q: &ast::Query, params: &Params, more: bool, sink: &mut dyn Sink) -> Result<()> {
         let mut env = self.env();
-        let limit = self.time_limit(q);
-        let (mut tries, counted) = (0, self.tally.used());
+        let limit = self.anew.limit.take().or_else(|| self.time_limit(q));
+        let (mut tries, counted) = (self.anew.tries, self.tally.used());
         let out = loop {
             self.takes_place();
             let out = self.select_with(q, params, &mut env, &mut *sink).await;
@@ -690,6 +731,10 @@ impl Session {
             env = self.env();
             tries += 1;
             self.tally.back_to(counted);
+            if self.anew.can && let Err(e) = out {
+                self.anew.limit = limit;
+                return Err(self.back_to_text(e, wanted, tries).await);
+            }
             if let Err(e) = self.start_over(&out, wanted, tries).await {
                 break Err(e);
             }
@@ -714,7 +759,7 @@ impl Session {
         }
     }
 
-    fn leaves_place(&mut self) {
+    pub(crate) fn leaves_place(&mut self) {
         if self.programs.nested.is_none() {
             self.killer.place().over();
         }
@@ -723,27 +768,52 @@ impl Session {
     /// [`crate::exec::place::Place::begins_again`], and it hasn't too often.
     fn may_begin_again<T>(&self, out: &Result<T>, tries: u32) -> Option<usize> {
         let short = matches!(out, Err(e) if e.code == 1041);
-        if short && tries < 3 && self.programs.nested.is_none() { self.killer.place().begins_again() } else { None }
+        if short && tries < TRIES && self.programs.nested.is_none() { self.killer.place().begins_again() } else { None }
     }
 
     /// Back to where the statement began, holding nothing, until there is a larger place for it: twice what it
     /// wanted, then most of the memory, and then all there is beside what sessions and transactions hold.
     async fn start_over<T>(&mut self, out: &Result<T>, wanted: usize, tries: u32) -> Result<()> {
+        if let Err(why) = out {
+            self.undone_all(why, tries).await?;
+        }
+        self.place_for(wanted, tries).await
+    }
+
+    /// The same for a statement whose text is at hand: whoever has that goes on ([`crate::session::Anew`]), when nothing is
+    /// there of the statement any more, its tree neither. `why` is for nobody then; an error of undoing is one.
+    async fn back_to_text(&mut self, why: Error, wanted: usize, tries: u32) -> Error {
+        if let Err(e) = self.undone_all(&why, tries).await {
+            self.leaves_place();
+            return e;
+        }
+        (self.anew.wanted, self.anew.tries) = (Some(wanted), tries);
+        why
+    }
+
+    /// Nothing of the statement is there any more, but for its tree. It begins again for the `tries`th time.
+    async fn undone_all(&mut self, why: &Error, tries: u32) -> Result<()> {
         // What SET TRANSACTION said of the next transaction holds for this one until it is through.
         let next = self.transaction.tx.as_ref().map(|t| (Some(t.isolation()), Some(self.transaction.read_only)));
-        self.statement_ended(out).await?;
+        self.statement_ended(&Err::<(), _>(why.clone())).await?;
         self.warnings = self.fresh_warnings();
+        self.killer.place().begins_anew(tries == TRIES);
         self.killer.place().end();
-        // The memory first: whoever has a turn runs, and waits for nobody. (The statement's tree stays.)
+        if let (Some(next), None) = (next, &self.transaction.tx) {
+            self.transaction.next = next;
+        }
+        Ok(())
+    }
+
+    /// Wait for a place for `wanted` in all, and for a turn if it needs one.
+    pub(crate) async fn place_for(&mut self, wanted: usize, tries: u32) -> Result<()> {
+        // The memory first: whoever has a turn runs, and waits for nobody.
         if wanted > 0 {
             self.larger_place(wanted.saturating_sub(self.killer.place().has()).max(1), tries).await?;
         }
         let place = self.killer.place();
-        if place.is_long() && !place.take_turn(&self.engine.turns, self.engine.work.turns(), &self.killer).await? {
+        if place.is_long() && !place.take_turn(&self.engine.turns, self.engine.work.turns(), &self.killer).await? && !place.goes_without() {
             return Err(Error::new(1041, "Out of resources: too many statements are in long function calls at once"));
-        }
-        if let (Some(next), None) = (next, &self.transaction.tx) {
-            self.transaction.next = next;
         }
         Ok(())
     }
@@ -756,25 +826,44 @@ impl Session {
         // What there is beside what sessions and transactions hold. (The two aren't counted at one moment, and a
         // transaction may end.)
         let mut looks = 0;
-        let (most, all) = loop {
+        let all = loop {
             let (most, held) = hold.of_database();
             let others = held.saturating_sub(self.engine.held.load(std::sync::atomic::Ordering::Relaxed));
             let all = most.saturating_sub(others + place.has());
             if all > wanted {
-                break (most, all);
+                break all;
             }
-            if most <= wanted || looks == 10 {
-                return Err(crate::kept::no_memory(budget::Full::Database));
+            // (A session keeps some bytes, also when nobody else is there.)
+            let never = most.saturating_sub(place.has()) <= wanted;
+            if never || looks == 10 {
+                return Err(match never || others < budget::line::LEAST {
+                    true => Error::new(1041, format!("Out of memory: the statement is too large for the {} MB that this database may have", most >> 20)),
+                    false => crate::kept::no_memory(budget::Full::Database),
+                });
             }
             looks += 1;
             self.killer.wait("Waiting for memory", std::pin::pin!(tokio::time::sleep(std::time::Duration::from_millis(50)))).await?;
         };
-        // Not all of it, unless it must be: somebody else has room beside it.
-        let fair = all.min(most / 4 * 3);
-        let n = if tries > 1 { fair } else { (wanted * 2).max(LEAST).min(fair) };
-        let n = if n > wanted { n } else { all };
-        let until = tokio::time::Instant::now() + place.patience();
-        let got = self.killer.wait("Waiting for memory", std::pin::pin!(hold.wait_more(n, until))).await?;
+        let statements = || self.engine.held.load(std::sync::atomic::Ordering::Relaxed);
+        let line = &self.engine.turns.line;
+        let refused = budget::line::Refused { wanted, text: place.holds(), again: tries > 1, all, in_use: hold.spare_in_use() };
+        let n = line.asks(refused, &hold, statements());
+        let began = std::time::Instant::now();
+        let until = tokio::time::Instant::now() + place.patience_left();
+        // (In the line until what it got is counted as its own.)
+        let waits = line.queue(place.holds(), n);
+        let got = async {
+            let mut got = std::pin::pin!(hold.wait_for_place(n, until));
+            loop {
+                match tokio::time::timeout(budget::line::NEXT, &mut got).await {
+                    Ok(got) => return got,
+                    Err(_) if waits.goes(&hold, statements(), std::time::Instant::now()) => return Err(budget::Full::Database),
+                    Err(_) => {}
+                }
+            }
+        };
+        let got = self.killer.wait("Waiting for memory", std::pin::pin!(got)).await?;
+        place.has_waited(began.elapsed());
         place.keep(got.map_err(crate::kept::no_memory)?, &self.engine.held);
         Ok(())
     }
@@ -805,7 +894,7 @@ impl Session {
         let results = self.vars.results();
         let columns = columns(&plan, results);
         let mut inner = self.inside(env, false);
-        let nested = self.programs.nested.is_some();
+        let (nested, alone) = (self.programs.nested.is_some(), self.ends_itself());
         let tx = self.transaction.tx.as_deref().expect("just opened");
         let mut cx = Cx::new(tx, env, &mut self.user_vars, &self.killer, &self.engine);
         cx.locks = Some(&mut self.user_locks);
@@ -815,7 +904,7 @@ impl Session {
         cx.max_recursion = self.vars.number("cte_max_recursion_depth");
         cx.inner = inner.as_deref_mut();
         let start = begun(tx, nested);
-        let out = deep(send_rows(&mut cx, &plan, &columns, results.map(|c| c.charset()), window, sink)).await;
+        let out = deep(send_rows(&mut cx, &plan, &columns, results.map(|c| c.charset()), window, alone, sink)).await;
         let out = undone(tx, start, out);
         self.outside(inner);
         out
@@ -840,6 +929,7 @@ impl Session {
         }
         let out = owning(parsed.height, self.described(parsed)).await;
         self.text = around;
+        self.has_room_enough();
         out
     }
 
@@ -858,6 +948,8 @@ impl Session {
             S::Insert(i) => Some(What::Insert(i)),
             S::Update(u) => Some(What::Update(u)),
             S::Delete(d) => Some(What::Delete(d)),
+            // (`CREATE TABLE … SELECT IFNULL(b, ?)`: who isn't told that b is a BIGINT sends a double, and the new column is one.)
+            S::CreateTable(c) => c.query.as_ref().map(|q| What::Query(q)),
             _ => None,
         };
         if let Some(what) = change.filter(|_| parsed.params > 0) {
@@ -899,7 +991,7 @@ impl Session {
             },
             _ => None,
         };
-        let (mut tries, counted) = (0, self.tally.used());
+        let (mut tries, counted) = (self.anew.tries, self.tally.used());
         let out = loop {
             self.takes_place();
             let out = match listed {
@@ -911,6 +1003,9 @@ impl Session {
             env.writing = true;
             tries += 1;
             self.tally.back_to(counted);
+            if self.anew.can && let Err(e) = out {
+                return Err(self.back_to_text(e, wanted, tries).await);
+            }
             if let Err(e) = self.start_over(&out, wanted, tries).await {
                 break Err(e);
             }
@@ -1153,10 +1248,15 @@ impl Session {
         self.engine.db.counter(id).await.map_err(from_store)
     }
 
+    /// Each statement is a transaction by itself.
+    fn ends_itself(&self) -> bool {
+        !self.transaction.begun && self.vars.on("autocommit")
+    }
+
     /// A statement is over: by itself it's a transaction. A deadlock (1213) and a store that is
     /// gone (1053) ended the one there was.
     pub(crate) async fn statement_ended<T>(&mut self, out: &Result<T>) -> Result<()> {
-        let alone = !self.transaction.begun && self.vars.on("autocommit");
+        let alone = self.ends_itself();
         match out {
             Ok(_) if alone => return self.commit().await,
             Err(e) if alone || matches!(e.code, 1213 | 1053 | 4031) => return self.roll_back().await,
@@ -1371,8 +1471,9 @@ struct Window {
     count_all: bool,
 }
 
-/// Run a query and give the client its rows. FOUND_ROWS() of it: those sent, or all there are.
-async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: Option<Charset>, window: Window, sink: &mut dyn Sink) -> Result<u64> {
+/// Run a query and give the client its rows. FOUND_ROWS() of it: those sent, or all there are. `alone`: its transaction
+/// ends with it.
+async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: Option<Charset>, window: Window, alone: bool, sink: &mut dyn Sink) -> Result<u64> {
     let mut run = Run::new(plan);
     let (mut met, mut sent) = (0, 0);
     let mut begun = false;
@@ -1405,7 +1506,8 @@ async fn send_rows(cx: &mut Cx<'_>, plan: &Query, columns: &[Column], results: O
             }
         }
         cx.killer.place().rest();
-        cx.killer.guard(std::pin::pin!(sink.rows(&rows))).await??;
+        let sends = if alone { sink.rows_of(&rows, Sure(cx.tx)) } else { sink.rows(&rows) };
+        cx.killer.guard(std::pin::pin!(sends)).await??;
     }
     if !begun {
         cx.killer.place().no_way_back();
@@ -1448,6 +1550,8 @@ pub(crate) fn asks_about_the_last(s: &S) -> bool {
 #[derive(Clone, Copy)]
 pub(crate) enum What<'a> {
     Query(&'a ast::Query),
+    /// A query of no table that has no items: these are what it answers. (So nobody copies them, long as they may be.)
+    Values(&'a ast::Query, &'a [ast::Expr]),
     Insert(&'a ast::Insert),
     Update(&'a ast::Update),
     Delete(&'a ast::Delete),
@@ -1458,6 +1562,14 @@ pub(crate) enum What<'a> {
     Updatable(&'a crate::catalog::View),
     /// An expression beside no table.
     Alone(&'a ast::Expr),
+}
+
+fn with_items(q: &ast::Query, list: &[ast::Expr]) -> ast::Query {
+    let mut q = q.clone();
+    if let ast::QueryBody::Select(s) = &mut q.body {
+        s.items = list.iter().map(|e| ast::SelectItem::Expr { expr: e.clone(), alias: None, name: String::new() }).collect();
+    }
+    q
 }
 
 /// What it became.
@@ -1472,10 +1584,14 @@ pub(crate) enum Meant {
     Alone(Option<crate::plan::Expr>),
 }
 
-impl What<'_> {
-    fn bind(self, b: &mut Binder) -> Bound<Meant> {
+impl<'a> What<'a> {
+    fn bind(self, b: &mut Binder<'a>) -> Bound<Meant> {
         Ok(match self {
             What::Query(q) => Meant::Query(b.query(q)?),
+            What::Values(q, list) => {
+                b.given = Some(list);
+                Meant::Query(b.query(q)?)
+            }
             What::Insert(i) => Meant::Insert(b.insert(i)?),
             What::Update(u) => Meant::Target(b.update(u)?),
             What::Delete(d) => Meant::Target(b.delete(d)?),

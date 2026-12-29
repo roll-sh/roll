@@ -30,6 +30,8 @@ pub struct ScanCursor {
     others: Option<Others>,
     /// The rows given last, if they are many bytes.
     flight: Option<Charge>,
+    /// Entries whose rows weren't fetched yet, from this one on.
+    rest: Option<(kv_store::Batch, usize)>,
     /// So many rows are asked for at most.
     pub(super) enough: usize,
 }
@@ -69,7 +71,7 @@ impl ScanCursor {
             }
         }
         let Some(head) = heads.first().cloned() else {
-            return Ok(ScanCursor { wanted: rows.wanted(&scan.columns), flight: None, scan, rows, base, ranges: VecDeque::new(), others: None, open: None, lock: None, enough: usize::MAX });
+            return Ok(ScanCursor { wanted: rows.wanted(&scan.columns), flight: None, rest: None, scan, rows, base, ranges: VecDeque::new(), others: None, open: None, lock: None, enough: usize::MAX });
         };
         let parts = &e.parts[scan.partitions.is_some() as usize..];
         let mut ranges = Vec::new();
@@ -105,7 +107,9 @@ impl ScanCursor {
                     let mut bounds = [None, None];
                     for (out, b) in bounds.iter_mut().zip([&r.low, &r.high]) {
                         if let Bound::Included(x) | Bound::Excluded(x) = b {
-                            *out = Some((block.value(cx, x, &base).await?, &x.ty, matches!(b, Bound::Included(_))));
+                            let v = block.value(cx, x, &base).await?;
+                            let v = if matches!(x.kind, ExprKind::Const(_)) { v } else { number_in(v, &x.ty, parts.get(r.prefix.len()).map(|(_, p)| p)) };
+                            *out = Some((v, &x.ty, matches!(b, Bound::Included(_))));
                         }
                     }
                     let [low, high] = bounds;
@@ -123,13 +127,17 @@ impl ScanCursor {
             ranges.reverse();
         }
         let lock = scan.lock.or(cx.lock_reads.then_some(plan::Lock { exclusive: false, wait: Wait::Yes }));
-        Ok(ScanCursor { wanted: rows.wanted(&scan.columns), scan, rows, base, ranges: ranges.into(), others, open: None, lock, flight: None, enough: usize::MAX })
+        Ok(ScanCursor { wanted: rows.wanted(&scan.columns), scan, rows, base, ranges: ranges.into(), others, open: None, lock, flight: None, rest: None, enough: usize::MAX })
     }
 
     /// The next rows, at least one; `None` at the end.
     pub async fn next(&mut self, cx: &mut Cx<'_>, block: &mut Block) -> Result<Option<Vec<Row>>> {
         loop {
             cx.killer.check()?;
+            // Whoever asks for more has done with what they got.
+            if let Some(c) = &mut self.flight {
+                c.clear();
+            }
             let out = match &mut self.open {
                 None => {
                     if let (true, Some(o)) = (self.ranges.is_empty(), &mut self.others) {
@@ -141,21 +149,21 @@ impl ScanCursor {
                     continue;
                 }
                 Some(Open::Plain(c)) => {
-                    let batch = cx.killer.guard(std::pin::pin!(c.next_batch())).await?.map_err(from_store)?;
+                    let (batch, from) = match self.rest.take() {
+                        Some(rest) => rest,
+                        None => (cx.killer.guard(std::pin::pin!(c.next_batch())).await?.map_err(from_store)?, 0),
+                    };
                     if batch.is_empty() {
                         self.open = None;
                         continue;
                     }
-                    self.plain(batch, cx, block).await?
+                    self.plain(batch, from, cx, block).await?
                 }
                 Some(Open::Locked(_)) => self.locked(cx, block).await?,
             };
             if !out.is_empty() {
                 // Most are small. One of long rows counts until the next is asked for.
                 let bytes: usize = out.iter().map(|r| row_size(r)).sum();
-                if let Some(c) = &mut self.flight {
-                    c.clear();
-                }
                 if bytes > LONG {
                     self.flight.get_or_insert_with(|| cx.charge()).add(bytes)?;
                 }
@@ -180,8 +188,9 @@ impl ScanCursor {
         }).map(Open::Locked).map_err(from_store)
     }
 
-    async fn plain(&self, batch: kv_store::Batch, cx: &mut Cx<'_>, block: &mut Block) -> Result<Vec<Row>> {
-        let mut out = Vec::with_capacity(batch.len());
+    async fn plain(&mut self, batch: kv_store::Batch, from: usize, cx: &mut Cx<'_>, block: &mut Block) -> Result<Vec<Row>> {
+        let mut out = Vec::with_capacity(batch.len() - from);
+        let mut kept = 0;
         // The snapshot still has the entries of rows this transaction changed itself, beside their new
         // ones: then an entry counts only when it is the one its row has now.
         // And what others have written is read as it is, an entry before its row or after it.
@@ -191,7 +200,11 @@ impl ScanCursor {
         let mut found = VecDeque::new();
         // Rows are fetched by a few megabytes at a time, whatever each of them turns out to have.
         let mut fetch = 8;
-        for n in 0..batch.len() {
+        for n in from..batch.len() {
+            if found.is_empty() && kept >= super::BATCH_BYTES {
+                self.rest = Some((batch, n));
+                break;
+            }
             let (key, value) = (batch.key(n), batch.value(n));
             if through && found.is_empty() {
                 let last = batch.len().min(n + fetch);
@@ -199,7 +212,7 @@ impl ScanCursor {
                 for i in n..last {
                     keys.push(Bytes::from(self.rows.key_of_entry(batch.key(i), batch.value(i))?));
                 }
-                found = VecDeque::from(cx.killer.guard(std::pin::pin!(cx.tx.multi_get(&keys))).await?.map_err(from_store)?);
+                found = VecDeque::from(cx.killer.guard(std::pin::pin!(cx.tx.multi_get_some(&keys, super::BATCH_BYTES))).await?.map_err(from_store)?);
                 let bytes: usize = found.iter().flatten().map(|r| r.len() + 64).sum();
                 fetch = (super::BATCH_BYTES / (bytes / found.len() + 1)).clamp(1, (fetch * 8).min(BATCH_KEYS));
             }
@@ -216,6 +229,9 @@ impl ScanCursor {
                 row[slot] = Value::bytes(if self.scan.index == 0 { key.to_vec() } else { self.rows.key_of_entry(key, value)? });
             }
             if block.all_hold(cx, &self.scan.filter, &row).await? {
+                if through {
+                    kept += super::work::row_size(&row);
+                }
                 out.push(row);
                 if out.len() >= self.enough {
                     break;
@@ -391,6 +407,20 @@ fn apart(v: Value, is_low: bool, env: &Env) -> Value {
     match (v, &env.zone) {
         (Value::Timestamp(t), Zone::Named(_)) => Value::Timestamp(if is_low { t - MOST } else { t + MOST }),
         (v, _) => v,
+    }
+}
+
+/// The number a text of a row says, to look for: whether it says one is asked when a row is compared with it.
+fn number_in(v: Value, ty: &Type, part: Option<&KeyPart>) -> Value {
+    match (&v, part) {
+        (Value::Bytes(b), Some(p)) if p.ty.is_numeric() && ty.is_string() && !ty.literal_bits && ty.charset().is_ascii_based() => {
+            // (An integer has all its digits.)
+            let exact = std::str::from_utf8(b).is_ok_and(|s| s.parse::<i128>().is_ok());
+            let n = cast::parse_real(b).0;
+            // (The key of `.5x` is 1: the row that has it isn't equal, but it is what refuses the text.)
+            if exact { v } else { Value::Real(if p.ty.is_integer() { n.round() } else { n }) }
+        }
+        _ => v,
     }
 }
 

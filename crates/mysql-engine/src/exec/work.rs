@@ -105,6 +105,18 @@ impl Budget {
         Budget::with(engine.work.clone(), engine.room.clone(), killer.clone(), Some((engine.held.clone(), engine.turns.clone())))
     }
 
+    /// The store asks the running statement for the room of large values before it reads them.
+    pub fn reads(engine: &crate::engine::Engine, killer: &Killer) -> kv_store::Reads {
+        // (Not the engine itself: its database has the transaction.)
+        let (work, room, killer) = (engine.work.clone(), engine.room.clone(), killer.clone());
+        let database = (engine.held.clone(), engine.turns.clone());
+        kv_store::Reads(Arc::new(move |bytes| {
+            let mut c = Charge::new(&Budget::with(work.clone(), room.clone(), killer.clone(), Some(database.clone())));
+            c.add(bytes)?;
+            Ok(Box::new(c))
+        }))
+    }
+
     fn with(work: Arc<Work>, room: Option<Arc<dyn Room>>, killer: Killer, database: Option<(All, Arc<Turns>)>) -> Arc<Budget> {
         Arc::new(Budget { work, room, memory: AtomicUsize::new(0), disk: AtomicU64::new(0), taken: Mutex::default(), has: AtomicUsize::new(0), has_disk: AtomicU64::new(0), short: AtomicBool::new(false), killer, database })
     }
@@ -149,7 +161,19 @@ impl Budget {
                 now = bytes;
                 if let Err(full) = place.grow(hold, now - has, all) {
                     let waited = !place.can_begin_again() && match &self.database {
-                        Some((_, turns)) => turns::until(turns, &self.work.turns, &self.killer, place.patience() / 3, || place.grow(hold, now - has, all).is_ok())?,
+                        Some((statements, turns)) => {
+                            // What is kept for it beside what it has is for others, or two could wait for just that of each other.
+                            place.keeps_no_more();
+                            let (mut waits, mut alone) = (turns.line.middle(), false);
+                            let got = || place.grow(hold, now - has, all).is_ok() || {
+                                alone = !waits.may(place.holds(), now - has, hold, statements.load(Relaxed));
+                                alone
+                            };
+                            let began = Instant::now();
+                            let got = turns::until(turns, &self.work.turns, &self.killer, place.patience_midway(), got);
+                            place.has_waited_midway(began.elapsed());
+                            got? && !alone
+                        }
                         None => false,
                     };
                     if !waited {
@@ -228,8 +252,16 @@ impl Charge {
         self.bytes
     }
 
+    /// A row whose texts are its own: it was made here, or taken in by [`Charge::keep`] before.
     pub fn row(&mut self, row: &[Value]) -> Result<()> {
         self.add(row_size(row))
+    }
+
+    /// The same of a row that stays when its batch is gone. **Whoever keeps rows takes them in by this**: a text that was read
+    /// is a part of the block it was read from, and would keep all of that (`tests/kept.rs`).
+    pub fn keep(&mut self, row: &mut [Value]) -> Result<()> {
+        row.iter_mut().for_each(own_short);
+        self.row(row)
     }
 
     /// It is time to go to disk with what this operator keeps.
@@ -285,6 +317,26 @@ impl Evaluation {
         self.rested();
         Ok(())
     }
+
+    /// The same of a call that isn't worth an error: with too many waiting, a statement begins again if it can wait then. If not it's one
+    /// more, and with far too many it goes on without a turn.
+    fn give_way_if_there_is_room(&self) -> Result<()> {
+        let (turn, place) = (self.give_way(), self.killer.place());
+        if !matches!(&turn, Err(e) if e.code == 1041) {
+            return turn;
+        }
+        // (Who hears that may take it for a value that isn't known beforehand, and go on. Then the next call says it again.)
+        place.is_short(true);
+        if place.can_wait() {
+            return turn;
+        }
+        if !place.is_without() {
+            place.goes_without();
+            return self.give_way_if_there_is_room();
+        }
+        self.rested();
+        Ok(())
+    }
 }
 
 impl Host for Evaluation {
@@ -303,10 +355,21 @@ impl Host for Evaluation {
     fn tick(&self) -> Result<()> {
         self.killer.check()?;
         let held = self.given.lock().unwrap().elapsed();
-        if held < turns::HOLD { Ok(()) } else { self.give_way() }
+        if held < turns::HOLD {
+            Ok(())
+        } else if self.killer.place().is_without() {
+            self.give_way_if_there_is_room()
+        } else {
+            self.give_way()
+        }
+    }
+
+    fn aside_if_there_is_room(&self) -> Result<()> {
+        self.give_way_if_there_is_room()
     }
 
     fn aside(&self) -> Result<()> {
+        self.killer.place().is_short(false);
         self.give_way()
     }
 
@@ -317,7 +380,7 @@ impl Host for Evaluation {
 
 /// The same of a file.
 pub struct DiskCharge {
-    budget: Arc<Budget>,
+    pub(super) budget: Arc<Budget>,
     bytes: u64,
 }
 
@@ -343,6 +406,18 @@ impl Drop for DiskCharge {
     }
 }
 
+/// A text shorter than this keeps more than four times itself, if it's a part of a block (32 KB). A longer one stays as it is.
+const SHORT: usize = 8 << 10;
+
+/// A short text in memory of its own, for as long as it is kept.
+pub fn own_short(v: &mut Value) {
+    if let Value::Bytes(b) = v
+        && (1..SHORT).contains(&b.len())
+    {
+        *b = bytes::Bytes::copy_from_slice(b);
+    }
+}
+
 pub fn row_size(row: &[Value]) -> usize {
     size_of::<Row>() + std::mem::size_of_val(row) + row.iter().map(Value::heap_size).sum::<usize>()
 }
@@ -360,6 +435,42 @@ mod tests {
         fn who(&self) -> Who {
             self.1.clone()
         }
+    }
+
+    /// Two of one database, which may have 300 MB: each has 100, 50 more are kept for it, and it asks for 60 at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_who_wait_dont_keep_from_each_other_what_was_kept_for_them() {
+        const MB: usize = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let work = Work::new(WorkOptions::new(dir.path())).unwrap();
+        let room: Arc<dyn Room> = Arc::new(Of(budget::Budget::new(Share { node: 2048 * MB, owner: 512 * MB, database: 300 * MB }), Who::new("a", "a")));
+        let (all, turns) = (All::default(), Arc::new(Turns::default()));
+        let both = [(); 2].map(|()| {
+            let killer = Killer::default();
+            let budget = Budget::with(work.clone(), Some(room.clone()), killer.clone(), Some((all.clone(), turns.clone())));
+            killer.place().begin(false, &all);
+            let mut has = Charge::new(&budget);
+            has.add(100 * MB).unwrap();
+            let mut kept = room.hold();
+            kept.grow(50 * MB).unwrap();
+            killer.place().keep(kept, &all);
+            killer.place().no_way_back();
+            (has, killer)
+        });
+        let began = Instant::now();
+        let both = both.map(|(mut has, killer)| {
+            tokio::spawn(async move {
+                let got = has.add(60 * MB);
+                drop(has);
+                killer.place().over();
+                got
+            })
+        });
+        for one in both {
+            one.await.unwrap().unwrap_or_else(|e| panic!("{} after {:?}", e.message, began.elapsed()));
+        }
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        assert_eq!((all.load(Relaxed), room.hold().of_database().1), (0, 0));
     }
 
     #[test]

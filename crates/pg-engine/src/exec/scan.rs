@@ -3470,12 +3470,16 @@ fn unique_entries(s: &ScanPlan) -> bool {
         })
 }
 
-/// An index scan with an equality on its first column under that column's nondeterministic
-/// collation (an index condition the byte-ordered index can't seek).
+/// An index scan with an equality on its only column under that column's nondeterministic
+/// collation. (Of an index with more columns the rows are in the order of those: a run is the
+/// entries with one key, which equal strings have since index key format 2.)
 fn collation_equal_run(s: &ScanPlan) -> bool {
-    let Access::Index { quals, .. } = &s.access else {
+    let (Access::Index { quals, .. }, Some((ix, _))) = (&s.access, &s.index) else {
         return false;
     };
+    if ix.columns.len() != 1 {
+        return false;
+    }
     quals.iter().any(|q| {
         q.col == 0
             && matches!(&q.expr, crate::sql::expr::Expr::Call(d, a, _)
@@ -3826,7 +3830,7 @@ struct ScanNode {
     run: std::collections::VecDeque<(Vec<u8>, bytes::Bytes)>,
     /// The index entry that ended the last run (it starts the next).
     pending: Option<(Vec<u8>, Vec<u8>, bytes::Bytes)>,
-    /// An equality on the index's first column under its nondeterministic collation: the
+    /// An equality on the index's only column under its nondeterministic collation: the
     /// rows it keeps are one run of equal keys (their bytes differ), in heap order.
     one_run: bool,
     /// No two entries the scan reads at a snapshot have one key (`distinct_entries`): a run of
