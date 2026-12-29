@@ -225,6 +225,9 @@ impl Place {
             let placed = killer.wait("Waiting for its turn", std::pin::pin!(turns::place(database, node, &runs.who().owner, most))).await?;
             self.had_turn.fetch_or(placed.is_some(), Relaxed);
             *self.turn.lock().unwrap() = placed.map_or(Turn::InVain, |p| Turn::Has(p, Instant::now()));
+            // Its calls are long ones: what else this worker has to do goes on on another thread now, and not after the first
+            // 20 ms of each. (It is back on a worker after every pause.)
+            turns::hand_on();
         }
         Ok(self.is_placed())
     }
