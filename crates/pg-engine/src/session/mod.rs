@@ -2236,6 +2236,11 @@ impl Session {
             } else {
                 b.bind_statement(stmt).map(|bq| (bq, None))
             };
+            // (Planning looks at what they give, as for a custom plan.)
+            let bound = match bound {
+                Ok((bq, None)) if b.kept_casts && !defer_procs => crate::sql::binder::custom::estimate_casts(&bq.plan, ctx).map(|()| (bq, None)),
+                bound => bound,
+            };
             let waited = ctx.defer_estimates(false);
             bound.map(|(mut bq, u)| {
                 ctx.with_catalog(|c| p.pinned.analysed(c, &bq.perms));

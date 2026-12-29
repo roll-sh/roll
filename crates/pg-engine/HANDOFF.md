@@ -50829,3 +50829,10 @@ PostgreSQL reads a literal in parse analysis and keeps the analysed tree of a pr
 - Open: a call of an IMMUTABLE function with a SET clause over constants runs as a view of it is made or a statement with it prepared, and so keeps its literals from then; 18.6 runs it with the first statement. And where 18.6 refuses a renamed label (22P02) because it reads a body once to see whether it can be inlined, this answers.
 - An enum's literal is kept as its label's oid: a renamed one is followed. Not kept: a composite literal that has a label beside a date; xml, tsquery, reg*. A conversion at run time (`x::text::date`) is not this: cand/a374-13.
 Golden `kept_statement_dates`.
+
+## A conversion that depends on a setting runs each time (agent 374, cand/a374-13, 2026-12-29)
+
+`'2020-03-04'::date::text`, `'x'::text::date`, a date to timestamptz and the like were folded as the statement was bound, and a kept statement kept the first run's DateStyle or TimeZone. PostgreSQL's eval_const_expressions folds immutable functions alone. `Binder::fold_cast` leaves every cast of a typed constant that isn't
+`cast_immutable` to run; it did so for custom plans only. Plans show the call, `(d = ('2020-02-01'::cstring)::date)`, and index scans and partition pruning take it as they take now(). Planning evaluates it for its estimates, so a value the cast refuses fails there (`custom::estimate_casts`).
+A scan's filter has their values as constants for the run (`kernel::compile_stable`, `compile_bound`): for each row they cost nine times as much (`text = '2020-02-03'::date::text`, 1M rows: 69 ms folded, 607 run). So a setting changed by the statement itself, between two rows, doesn't count there; 18.6 converts for each row.
+A literal is another matter: it is read as its statement is analysed (cand/a374-12). Golden `stable_conversions_run`.
