@@ -1418,3 +1418,55 @@ fn an_exclusion_constraint_over_conflicting_rows_checks_the_new_ones() {
         assert!(line.contains("delete the ones the detail names") && line.contains("REINDEX") && !line.contains("search_path"), "{line}");
     }
 }
+
+/// Format 7: a function's result has the collation of the domain it is declared to return. A build with format 6 and without that
+/// left out of a partial index what belongs in, and kept other values of an expression that compares inside; its database says 6
+/// already. Such an index is built again, and no other: not one whose expression calls no function of a user's, nor a plain one over
+/// such a call, nor any where no collation is written down. (The function between is replaced under the indexes, which then hold what
+/// the build before would have written.)
+#[test]
+fn an_index_that_asks_for_a_functions_collation_is_built_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let new = "CREATE OR REPLACE FUNCTION is_a(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT public.letter($1) = 'A' $$";
+    let make = "CREATE TABLE t (i int, z text); INSERT INTO t SELECT x, x FROM generate_series(1, 6) x; CREATE INDEX t_f ON t (is_a(i)); CREATE INDEX t_p ON t (i) WHERE is_a(i); \
+                CREATE INDEX t_direct ON t ((letter(i) = 'A')); CREATE INDEX t_plain ON t (z); CREATE INDEX t_lower ON t (lower(z)); CREATE INDEX t_part ON t (i) WHERE i > 3 AND z <> 'q'";
+    engine.connect(1, "postgres", "postgres", "t").unwrap().query("CREATE DATABASE plain").unwrap();
+    for (db, domain) in [("postgres", "COLLATE public.ci"), ("plain", "")] {
+        let mut s = engine.connect(1, db, "postgres", "t").unwrap();
+        if db == "postgres" {
+            s.query("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").unwrap();
+        }
+        s.query(&format!("CREATE DOMAIN d AS text {domain}; CREATE FUNCTION letter(int) RETURNS d LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN (ARRAY['a', 'A', 'b'])[1 + $1 % 3]; END $$")).unwrap();
+        // (What the build before made of it: the default collation, where only 'A' is 'A'.)
+        s.query("CREATE FUNCTION is_a(int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT public.letter($1) COLLATE \"C\" = 'A' $$").unwrap();
+        s.query(make).unwrap();
+        s.query(new).unwrap();
+        drop(s);
+        engine.set_index_key_format_for_test(db, 6).unwrap();
+    }
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut names = engine.reencoded_indexes_for_test("postgres", 6).unwrap();
+    names.sort();
+    assert_eq!(names, ["public.t_direct", "public.t_f", "public.t_p"]);
+    assert_eq!(engine.reencoded_indexes_for_test("plain", 6).unwrap(), [""; 0]);
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    assert_eq!(engine.index_key_format_for_test("postgres").unwrap(), pg_engine::storage::keys::INDEX_KEY_FORMAT);
+    assert_eq!(engine.catalog_format_for_test("postgres").unwrap(), pg_engine::catalog::persist::CATALOG_FORMAT);
+    for off in ["SET enable_seqscan = off; SET enable_bitmapscan = off", "SET enable_seqscan = on; SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_bitmapscan = off"] {
+        s.query(off).unwrap();
+        for q in ["is_a(i)", "is_a(i) AND i > 0", "(letter(i) = 'A') = true"] {
+            assert_eq!(rows(&mut s, &format!("SELECT string_agg(i::text, ' ' ORDER BY i) FROM t WHERE {q}")), [r#"Text("1 3 4 6")"#], "{q}, {off}");
+        }
+    }
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_index WHERE NOT indisvalid"), ["Int8(0)"]);
+    // Once: nothing is left to do for the next login.
+    drop(s);
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    engine.connect(3, "postgres", "postgres", "t").unwrap();
+    assert_eq!(engine.index_key_format_for_test("postgres").unwrap(), pg_engine::storage::keys::INDEX_KEY_FORMAT);
+}

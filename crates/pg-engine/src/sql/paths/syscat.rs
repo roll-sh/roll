@@ -272,6 +272,7 @@ pub(super) fn sys_index_infos(t: SysTable, tuples: f64) -> Vec<IndexInfo> {
                 colls: vec![None; n],
                 kcolls: Vec::new(),
                 key_colls: Vec::new(),
+                unnamed: Vec::new(),
                 fam_ops: Vec::new(),
                 user_ops: Vec::new(),
                 gin: None,

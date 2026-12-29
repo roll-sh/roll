@@ -113,6 +113,9 @@ pub struct FuncDef {
     /// The collation the call runs under (its input collation), when that isn't the
     /// database default.
     pub coll: Option<Arc<crate::types::collation::Collation>>,
+    /// The collation, by name, a user function's result has when nothing collatable went in: of the domain it is declared to
+    /// return (typcollation), when that isn't the base type's own.
+    pub ret_coll: Option<Arc<str>>,
 }
 
 fn builtin_signature(oid: u32) -> Option<&'static crate::catalog::system::ProcSig> {
@@ -158,6 +161,7 @@ impl FuncDef {
             arg_names: self.arg_names.clone(),
             defaults: self.defaults.clone(),
             coll: self.coll.clone(),
+            ret_coll: self.ret_coll.clone(),
         }
     }
 }
@@ -386,6 +390,7 @@ impl Registry {
             arg_names: Vec::new(),
             defaults: vec![],
             coll: None,
+            ret_coll: None,
         }
     }
 
@@ -1683,6 +1688,7 @@ pub fn candidate_def(oid: u32, args: Vec<DataType>, ret: DataType) -> Arc<FuncDe
         arg_names: vec![],
         defaults: vec![],
         coll: None,
+        ret_coll: None,
     })
 }
 
@@ -1706,12 +1712,18 @@ pub fn display_op(name: &str, args: Vec<DataType>, ret: DataType) -> Arc<FuncDef
         arg_names: vec![],
         defaults: vec![],
         coll: None,
+        ret_coll: None,
     })
+}
+
+/// `FuncDef::ret_coll` of `f`.
+pub(crate) fn result_collation(cat: &crate::catalog::Catalog, f: &crate::catalog::Function) -> Option<Arc<str>> {
+    f.ret_domain.and_then(|d| cat.typcollation(d)).map(Arc::from)
 }
 
 /// A call target for a user function in a tree bound only for display (it is never run). Names
 /// are interned, so repeated display of the same function doesn't grow memory.
-pub fn display_def(f: &crate::catalog::Function) -> Arc<FuncDef> {
+pub fn display_def(cat: &crate::catalog::Catalog, f: &crate::catalog::Function) -> Arc<FuncDef> {
     Arc::new(FuncDef {
         oid: f.oid,
         name: intern(&f.name),
@@ -1729,6 +1741,7 @@ pub fn display_def(f: &crate::catalog::Function) -> Arc<FuncDef> {
         arg_names: vec![],
         defaults: vec![],
         coll: None,
+        ret_coll: result_collation(cat, f),
     })
 }
 

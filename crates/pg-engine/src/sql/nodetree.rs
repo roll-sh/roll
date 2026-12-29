@@ -1009,7 +1009,7 @@ impl Tree<'_, '_, '_> {
                     names_list(&cols.iter().map(|c| c.name.clone()).collect::<Vec<_>>()),
                     int_list('o', &cols.iter().map(|c| c.ty.oid()).collect::<Vec<_>>()),
                     int_list('i', &cols.iter().map(|c| c.ty.typmod()).collect::<Vec<_>>()),
-                    int_list('o', &cols.iter().map(|c| coll_of(&c.ty)).collect::<Vec<_>>()),
+                    int_list('o', &cols.iter().map(|c| c.collation.as_ref().map_or_else(|| coll_of(&c.ty), coll_oid)).collect::<Vec<_>>()),
                 )
             };
             items.push(format!(

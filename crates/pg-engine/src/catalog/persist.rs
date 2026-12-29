@@ -34,8 +34,8 @@ use std::sync::Arc;
 /// wrongly from; it refuses the catalog instead. Format 7 is the same with definitions that hold
 /// what their names mean (`binder::decisions`, `old_defs`), which no older build can read. (Set by
 /// the first commit of that upgrade: a database it isn't begun in still opens in the build before.)
-/// Format 8 says of index key format 6 what format 6 says of 5.
-pub const CATALOG_FORMAT: u32 = 8;
+/// Format 8 says of index key format 6 what format 6 says of 5, and format 9 of index key format 7.
+pub const CATALOG_FORMAT: u32 = 9;
 
 /// The first format whose records are laid out as this build's.
 pub const RECORDS_FORMAT: u32 = 5;

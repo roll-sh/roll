@@ -1130,12 +1130,42 @@ fn by_order(lt: &FuncDef) -> bool {
 /// value is made of only, no CASE's conditions, nor what a function or operator without a collatable result reads. None: the
 /// default, or not known.
 pub(crate) fn result_collation(colls: &[Option<String>], e: &Expr) -> Option<(String, bool)> {
+    made_collation(colls, e, true)
+}
+
+/// `result_collation` without what a function's result has of itself (`FuncDef::ret_coll`): the order of an index over a
+/// call from before that was known, which names no collation of its own.
+pub(crate) fn unnamed_key_collation(colls: &[Option<String>], e: &Expr) -> Option<String> {
+    made_collation(colls, e, false).map(|c| c.0)
+}
+
+/// The collation `e`'s value has of its own as a call's result, nothing collatable having gone in (`FuncDef::ret_coll`).
+fn call_collation(e: &Expr) -> Option<&str> {
+    let (def, args) = match e {
+        Expr::Call(f, args, _) => (f, args),
+        Expr::Subquery(s) => (&s.call.as_ref()?.def, &s.params),
+        _ => return None,
+    };
+    def.ret_coll.as_deref().filter(|_| !args.iter().any(|a| a.ty().collatable()))
+}
+
+/// Whether some call in `e` has a collation of its own.
+pub(crate) fn has_call_collation(e: &Expr) -> bool {
+    let mut any = false;
+    e.walk(&mut |x| any |= call_collation(x).is_some());
+    any
+}
+
+fn made_collation(colls: &[Option<String>], e: &Expr, calls: bool) -> Option<(String, bool)> {
     if !e.ty().collatable() {
         return None;
     }
+    if calls && let Some(c) = call_collation(e) {
+        return Some((c.to_string(), false));
+    }
     let made_of: Vec<&Expr> = match e {
         Expr::Collate(x, c, l) if *l == crate::sql::binder::IMPLICIT_COLLATE => {
-            return Some((c.clone(), false)).filter(|(c, _)| c != "default").or_else(|| result_collation(colls, x));
+            return Some((c.clone(), false)).filter(|(c, _)| c != "default").or_else(|| made_collation(colls, x, calls));
         }
         Expr::Collate(_, c, _) => return Some((c.clone(), true)),
         Expr::CoerceToDomain(x, d) if let Some(c) = &d.coll => {
@@ -1150,7 +1180,7 @@ pub(crate) fn result_collation(colls: &[Option<String>], e: &Expr) -> Option<(St
     };
     let mut found: Option<(String, bool)> = None;
     for x in made_of {
-        match result_collation(colls, x) {
+        match made_collation(colls, x, calls) {
             Some((c, true)) => return Some((c, true)),
             c => found = found.or(c),
         }
