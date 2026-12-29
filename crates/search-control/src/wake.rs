@@ -143,7 +143,7 @@ impl Catalog for SqlCatalog {
                 self.wakes.inner.lock().looked_up.remove(cluster);
                 Ok(None)
             }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e),
         }
     }
 }
