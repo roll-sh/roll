@@ -219,7 +219,24 @@ impl TxInner {
 
     /// Before its first lock or change it waits while storage is behind. Later it doesn't: others may be waiting for it.
     async fn begins_to_write(&self) -> Result<()> {
-        if self.writes_began.swap(true, Relaxed) { Ok(()) } else { self.db.room_to_begin().await }
+        if self.writes_began.load(Relaxed) {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            r = self.db.room_to_begin() => r?,
+            why = self.ended() => return Err(Error::Statement(why)),
+        }
+        self.writes_began.store(true, Relaxed);
+        Ok(())
+    }
+
+    /// Its statement is to end while it waits, and with what.
+    async fn ended(&self) -> Box<dyn std::error::Error + Send + Sync> {
+        match &self.ends {
+            Some(ends) => (ends.0)().await,
+            None => std::future::pending().await,
+        }
     }
 
     async fn lock(&self, ask: Ask, on_locked: OnLocked) -> Result<Got> {
@@ -268,16 +285,10 @@ impl TxInner {
         };
         let mut w = Waiting { tx: self, told: Some(told) };
         let wait = Duration::from_millis(self.lock_wait_ms.load(Relaxed));
-        let ended = async {
-            match &self.ends {
-                Some(ends) => (ends.0)().await,
-                None => std::future::pending().await,
-            }
-        };
         let heard = tokio::select! {
             biased;
             v = w.told.as_mut().expect("it was just put there") => Ok(v),
-            why = ended => Err(Error::Statement(why)),
+            why = self.ended() => Err(Error::Statement(why)),
             () = tokio::time::sleep(wait) => Err(Error::LockWaitTimeout),
         };
         let verdict = match heard {

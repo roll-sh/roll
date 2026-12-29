@@ -122,6 +122,19 @@ async fn an_owner_whose_tables_storage_doesnt_take_holds_up_only_themselves() {
     assert_eq!(tx.get(&key(1000 + row)).await.unwrap(), None);
     assert!(timeout(SECOND * 11, tx.get_locked(&index(), &key(1000 + row), LockMode::Exclusive, OnLocked::Wait)).await.is_ok());
     drop(tx);
+    // KILL ends the wait before that lock, and the next statement of the transaction waits again.
+    let killed = Ends(Arc::new(|| Box::pin(async {
+        sleep(SECOND).await;
+        "killed".into()
+    })));
+    let tx = stuck[0].begin(TxOptions { ends: Some(killed), ..TxOptions::default() }).unwrap();
+    for _ in 0..2 {
+        let began = Instant::now();
+        let said = tx.get_locked(&index(), &key(1000 + row), LockMode::Exclusive, OnLocked::Wait).await;
+        assert!(matches!(said, Err(Error::Statement(_))), "{said:?}");
+        assert_eq!(began.elapsed(), SECOND);
+    }
+    drop(tx);
     let began = Instant::now();
     for n in 0..30 {
         commit(&well, 200 + n, 700 * KB).await.unwrap();

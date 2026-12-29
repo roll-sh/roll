@@ -166,7 +166,7 @@ pub struct TxOptions {
     pub grow: Option<crate::room::Grow>,
     /// Asked before large values are read, for the memory they take until they are handed over.
     pub reads: Option<crate::room::Reads>,
-    /// Asked while it waits for a lock, of whatever kind.
+    /// Asked while it waits for a lock, of whatever kind, and for room before its first.
     pub ends: Option<crate::room::Ends>,
 }
 
