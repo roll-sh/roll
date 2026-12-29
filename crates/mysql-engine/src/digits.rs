@@ -149,8 +149,9 @@ pub fn with_all(query: &mut Query, further: bool) {
     }
     if further && let Op::Project { input, exprs } = &mut query.root.op && matches!(exprs[0].kind, ExprKind::Slot(_)) {
         let input = if let Op::Filter { input, .. } = &mut Arc::make_mut(input).op { input } else { input };
-        if let Op::Derived { query, shown, .. } = &mut Arc::make_mut(input).op && !query.apart {
+        if let Op::Derived { query, shown, .. } = &mut Arc::make_mut(input).op && (!query.apart || takes_conditions(query)) {
             *shown = false;
+            crate::walk::deeper(|| with_all(Arc::make_mut(query), true));
         }
     }
     let Op::Set { first, rest } = &mut query.root.op else { return };
@@ -170,6 +171,25 @@ pub fn with_all(query: &mut Query, further: bool) {
             }
         }
         arm.columns.iter_mut().filter(|c| c.ty.kind == Kind::Decimal).for_each(|c| c.ty.scale = NOT_FIXED);
+    }
+}
+
+/// MySQL asks `constant = column` inside this derived table, before anything of it is written down: not where that would find other rows, with a
+/// LIMIT, over a window or of a group's aggregate, and not of a UNION whose arms aren't all DECIMALs.
+fn takes_conditions(query: &Query) -> bool {
+    let root = if let Op::Distinct { input, .. } = &query.root.op { input } else { &query.root };
+    match &root.op {
+        Op::Project { input, exprs } => {
+            let of_decimals = !matches!(&exprs[0].kind, ExprKind::Cast(its) if its.ty.kind != Kind::Decimal);
+            let input = if let Op::Filter { input, .. } = &input.op { input } else { input };
+            of_decimals && match &input.op {
+                Op::Aggregate { keys, aggregates, .. } => keys.is_empty() || aggregates.is_empty(),
+                Op::Window { .. } | Op::Limit { .. } | Op::Sort { .. } => false,
+                _ => true,
+            }
+        }
+        Op::Set { first, rest } => rest.iter().all(|(op, _, q)| *op == SetOp::Union && crate::walk::deeper(|| takes_conditions(q))) && takes_conditions(first),
+        _ => false,
     }
 }
 
