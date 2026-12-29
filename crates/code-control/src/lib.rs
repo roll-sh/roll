@@ -6,6 +6,7 @@ pub mod agents;
 pub mod ai;
 pub mod api;
 pub mod archive;
+pub mod authors;
 pub mod bots;
 pub mod broken;
 pub mod ci;
@@ -683,6 +684,8 @@ pub struct Code {
     pub(crate) mailbox: std::sync::OnceLock<Arc<dyn mail::Mailbox>>,
     /// roll-access's answer to "may this grant read that repo" ([`Code::set_grant_reach`]).
     pub(crate) grant_reach: std::sync::OnceLock<Arc<dyn GrantReach>>,
+    /// The addresses people's accounts have, once rolld plugged them in ([`Code::set_addresses`]).
+    pub(crate) addresses: std::sync::OnceLock<Arc<dyn authors::Addresses>>,
     /// roll-access's flow guard policy for `/v1/code/mcp` ([`Code::set_flow_policy`]).
     pub(crate) flow_policy: std::sync::OnceLock<Arc<dyn FlowPolicy>>,
     /// roll's platform for bots' turns ([`Code::set_platform`]).
@@ -903,6 +906,7 @@ impl Code {
             profile_secrets: parking_lot::RwLock::new(None),
             mailbox: std::sync::OnceLock::new(),
             grant_reach: std::sync::OnceLock::new(),
+            addresses: std::sync::OnceLock::new(),
             flow_policy: std::sync::OnceLock::new(),
             platform: std::sync::OnceLock::new(),
             org_reach: std::sync::OnceLock::new(),
