@@ -99,7 +99,8 @@ pub fn mend(cat: &mut Catalog) -> Mended {
 }
 
 /// Whether `t` has one that was cut off from `key`, for a table that isn't a partition of the one it refers to any more: it was
-/// detached meanwhile, and nobody asked for the rows that refer to its. (One that is listed before the key was there before it, somebody's
+/// detached meanwhile, and nobody asked for the rows that refer to its. That one needn't be valid: cut off from a key that was NOT VALID
+/// then, it stays so when the key is validated. (One that is listed before the key was there before it, somebody's
 /// own: a key's come after it.)
 fn left_over(cat: &Catalog, t: &Table, key: &Constraint) -> bool {
     let ConstraintKind::ForeignKey { ref_table, ref_columns, .. } = &key.kind else { return false };
@@ -532,7 +533,8 @@ mod tests {
     /// nor its copy in a partition, also where nothing is left to take back (rv-a375-repair).
     #[test]
     fn a_key_that_was_cut_off_is_not_valid_until_it_is_asked() {
-        for all in [false, true] {
+        // (`asked`: what was cut off from a NOT VALID key stays that, though the key itself was validated since.)
+        for (all, asked) in [(false, false), (true, false), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
             let e = open(dir.path());
             let mut s = connect(&e, 1);
@@ -543,7 +545,7 @@ mod tests {
             .unwrap();
             rework(&s, &["p1"], |_, t| {
                 for k in t.constraints.iter_mut().filter(|c| is_fk(c) && c.parent != 0) {
-                    (k.parent, k.inhcount, k.islocal) = (0, 0, true);
+                    (k.parent, k.inhcount, k.islocal, k.validated) = (0, 0, true, !asked);
                 }
             });
             s.query("ALTER TABLE rp DETACH PARTITION rp2").unwrap();
@@ -552,17 +554,17 @@ mod tests {
             }
             let (e, mut s) = again(e, s, dir.path());
             assert_eq!(get(&mut s, OWN), if all { "own own<own own_1 own_2" } else { "own own<own own_1<own own_2" }, "all: {all}");
-            assert_eq!(get(&mut s, UNSURE), if all { "own own" } else { "own own own_1" }, "all: {all}");
+            assert_eq!(get(&mut s, UNSURE), if asked { "own own own_1 own_2" } else if all { "own own" } else { "own own own_1" }, "all: {all}, asked: {asked}");
             // (The copy says so by itself.)
             s.query("BEGIN; ALTER TABLE p1 DETACH PARTITION p1a").unwrap();
             assert_eq!(code_of(&mut s, "ALTER TABLE p1a VALIDATE CONSTRAINT own"), "23503", "all: {all}");
             s.query("ROLLBACK").unwrap();
             assert_eq!(code_of(&mut s, "ALTER TABLE p1 VALIDATE CONSTRAINT own"), "23503", "all: {all}");
             s.query(&format!("DELETE FROM p1 WHERE d {}; ALTER TABLE p1 VALIDATE CONSTRAINT own", if all { "> 0" } else { "= 35" })).unwrap();
-            assert_eq!(get(&mut s, UNSURE), "-", "all: {all}");
+            assert_eq!(get(&mut s, UNSURE), if asked { "own_1 own_2" } else { "-" }, "all: {all}, asked: {asked}");
             // Once is enough: what was asked since stays valid.
             let (e, mut s) = again(e, s, dir.path());
-            assert_eq!(get(&mut s, UNSURE), "-", "all: {all}");
+            assert_eq!(get(&mut s, UNSURE), if asked { "own_1 own_2" } else { "-" }, "all: {all}, asked: {asked}");
             drop(s);
             e.shutdown();
         }
