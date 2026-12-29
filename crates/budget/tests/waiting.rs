@@ -208,8 +208,9 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
                 }
             }
         }
-        let is_wanted = all.iter().find(|s| s.of == 1).is_some_and(|s| !matches!(s.does, Does::Over(_)));
-        let lock_waits = all.iter().any(|s| matches!(s.does, Does::Wants));
+        // The one whose row is wanted, and whether it has it still, and somebody wants it now.
+        let has_row = all.iter().position(|s| s.of == 1).filter(|i| !matches!(all[*i].does, Does::Over(_)));
+        let is_wanted = has_row.filter(|_| all.iter().any(|s| matches!(s.does, Does::Wants)));
         for i in order {
             let (database, has_locks) = (all[i].database, all[i].of >= case.locks);
             let (one, in_all, middle) = if has_locks { (WITH_LOCKS.0, WITH_LOCKS.0, WITH_LOCKS.1) } else { (ONE, IN_ALL, MIDDLE) };
@@ -279,7 +280,7 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
                     Poll::Pending if t >= *looks => {
                         *looks = t + NEXT.as_secs_f64();
                         let at = |t| began + Duration::from_secs_f64(t);
-                        if waits.goes(&s.has, theirs, at(t)) || has_locks && lock_waits && waits.stands(at(*since), at(t)) {
+                        if waits.goes(&s.has, theirs, at(t)) || is_wanted == Some(i) && waits.stands(at(*since), at(t)) {
                             s.is_over(false);
                         }
                     }
@@ -295,7 +296,7 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
                     }
                 }
                 Does::Sleeps(until) if *until <= t => s.is_over(true),
-                Does::Wants if !is_wanted => s.is_over(true),
+                Does::Wants if has_row.is_none() => s.is_over(true),
                 _ => {}
             }
         }
@@ -348,7 +349,7 @@ const CASES: &[Case] = &[
     // Those with locks wait for their turn (60 on a machine four times as slow; with two seconds for a place 44 were answered), but not
     // when who has the memory wants a row of theirs (with ten seconds for a place that took 10.8 s).
     Case { name: "with locks: 60 sorts of 3.3 MB", others: NONE, definitions: false, says: &[(SORTS, 1, 60)], locks: 0, spare: 0, again: 0.0, least: 60.0, within: 9.0 },
-    // Nobody gets a place for over three seconds here, and yet nothing stands still: nobody waits for a lock. (30 are answered if only
+    // Nobody gets a place for over three seconds here, and yet nothing stands still: nobody wants a lock. (29 are answered if only
     // the places are looked at. On a server that was up to 27 refused of 60, with 15 % of a processor.)
     Case { name: "with locks: 60 of 3 MB, of whom those that fit are through at the same moment", others: NONE, definitions: false, says: &[(TOGETHER, 1, 60)], locks: 0, spare: 0, again: 0.0, least: 58.0, within: 16.0 },
     Case { name: "with locks: 20 of 20 MB", others: NONE, definitions: false, says: &[(TWENTY, 1, 20)], locks: 0, spare: 0, again: 0.0, least: 19.5, within: 8.5 },

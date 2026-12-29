@@ -814,6 +814,13 @@ impl Session {
         Ok(())
     }
 
+    /// Whether somebody waits for a lock that this session has now: a row's, or a table's or another name that its transaction uses, or
+    /// one of GET_LOCK's. Whoever has the memory may be one of them, or wait for them in turn.
+    fn is_wanted(&self) -> bool {
+        let me = self.login.connection_id;
+        self.transaction.tx.as_ref().is_some_and(|tx| tx.is_wanted()) || self.engine.names.is_wanted(me) || self.engine.user_locks.is_wanted(me)
+    }
+
     /// A place for more than `wanted` beside what it holds: 1041 if there can't be one, or not in time.
     pub(crate) async fn larger_place(&self, wanted: usize, tries: u32) -> Result<()> {
         let place = self.killer.place();
@@ -852,14 +859,14 @@ impl Session {
             let mut got = std::pin::pin!(hold.wait_for_place(n, until));
             loop {
                 match tokio::time::timeout(budget::line::NEXT, &mut got).await {
-                    Ok(got) => return got.inspect(|_| waits.got(std::time::Instant::now())),
+                    Ok(got) => return got,
                     Err(_) => {
                         let now = std::time::Instant::now();
                         if waits.goes(&hold, statements(), now) {
                             return Err(budget::Full::Database);
                         }
                         // Now or not at all: whose room is lacking is said there.
-                        if place.has_locks() && waits.stands(began, now) && self.engine.has_lock_waits() {
+                        if waits.stands(began, now) && self.is_wanted() {
                             return hold.wait_for_place(n, tokio::time::Instant::now()).await;
                         }
                     }
@@ -867,6 +874,9 @@ impl Session {
             }
         };
         let got = self.killer.wait("Waiting for memory", std::pin::pin!(got)).await?;
+        if got.is_ok() {
+            waits.got(std::time::Instant::now());
+        }
         place.has_waited(began.elapsed());
         place.keep(got.map_err(crate::kept::no_memory)?, &self.engine.held);
         Ok(())

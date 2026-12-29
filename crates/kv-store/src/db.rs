@@ -340,11 +340,6 @@ impl Db {
         let _ = self.0.meter.set(Box::new(f));
     }
 
-    /// Whether any transaction waits for a lock of another one now.
-    pub fn has_lock_waits(&self) -> bool {
-        self.0.locks.lock().has_waits()
-    }
-
     /// What open transactions keep in memory, their changes and their locks, is held in what `room`
     /// gives, an empty hold each time. Set once, before the first of them.
     pub fn counts_in(&self, room: impl Fn() -> budget::Hold + Send + Sync + 'static) {

@@ -64,11 +64,6 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Whether anybody in this database waits for a lock now: of a row, a table or a name, or one that GET_LOCK gives.
-    pub(crate) fn has_lock_waits(&self) -> bool {
-        self.db.has_lock_waits() || self.names.has_waits() || self.user_locks.has_waits()
-    }
-
     /// Make a tenant that holds one empty schema. Its history is kept for `retention`.
     pub async fn create(options: &Options, schema: &str, retention: Duration) -> Result<()> {
         options.store.create(&options.tenant, retention).await.map_err(from_store)?;

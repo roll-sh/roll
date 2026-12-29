@@ -417,12 +417,16 @@ async fn two_databases_never_wait_for_each_other() {
     }
 }
 
-/// A statement that waits to be parsed, and once more to run. With locks it has ten seconds for both.
+/// A statement that waits to be parsed, and once more to run. With locks it has ten seconds for both, also while others wait for a
+/// lock that isn't one of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_that_waits_twice_waits_no_longer() {
     let n = Node::start().await;
     let mut s = n.session(Some("test")).await;
     let others = Who::new("others", "others");
+    let (mut has, mut wants) = (n.session(Some("test")).await, n.session(Some("test")).await);
+    assert_eq!(run(&mut has, "SELECT GET_LOCK('l', 0)").await, "1\n");
+    let wants = tokio::spawn(async move { run(&mut wants, "SELECT GET_LOCK('l', 60)").await });
     // More than there may be beside them of a large one, and then room for its tree, but not for all of it.
     let (mut much, mut rest) = (n.room.0.nothing(&others), n.room.0.nothing(&others));
     rest.must_grow(200 << 20);
@@ -438,6 +442,8 @@ async fn one_that_waits_twice_waits_no_longer() {
     println!("one that waits twice: {said} after {:.1?}", began.elapsed());
     assert!(said.starts_with("1041 ") && said.contains("this node is busy"), "{said}");
     assert!((9900..12000).contains(&began.elapsed().as_millis()), "after {:?}", began.elapsed());
+    assert!(!wants.is_finished());
+    wants.abort();
     drop((gone.await.unwrap(), rest));
     assert_eq!(run(&mut s, "ROLLBACK").await, "");
 }
@@ -702,4 +708,34 @@ async fn who_has_locks_goes_when_the_queue_stands() {
         }
     }
     assert!(n.room.0.held() < before + (1 << 20), "{}", n.room.0.held());
+}
+
+/// Nor does it for DDL that waits for a table it uses, as everybody who comes to that table then waits behind the DDL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_keeps_a_table_from_ddl_goes_when_the_queue_stands() {
+    let n = Node::with(16 << 20).await;
+    let mut s = n.session(Some("test")).await;
+    assert_eq!(run(&mut s, "INSERT INTO u SELECT id, n FROM t").await, "");
+    let list = list(18_000);
+    for (column, uses) in ["UPDATE u SET n = 2 WHERE id = 1", "SELECT 1 FROM u WHERE id = 1"].into_iter().enumerate() {
+        let (mut a, mut ddl) = (n.session(Some("test")).await, n.session(Some("test")).await);
+        run(&mut a, &format!("BEGIN; {uses}")).await;
+        let ddl = tokio::spawn(async move { run(&mut ddl, &format!("ALTER TABLE u ADD c{column} INT")).await });
+        let until = Instant::now() + Duration::from_secs(10);
+        while !run(&mut s, "SHOW PROCESSLIST").await.contains("metadata lock") {
+            assert!(!ddl.is_finished() && Instant::now() < until, "it doesn't wait");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // 6 MB of the node are left, and it needs more.
+        let mut others = n.room.0.nothing(&Who::new("others", "others"));
+        others.must_grow(250 << 20);
+        let began = Instant::now();
+        let said = run(&mut a, &format!("SELECT COUNT(*) FROM t WHERE n IN ({list})")).await;
+        let took = began.elapsed();
+        println!("{uses}: went after {took:.1?}");
+        assert!(said.starts_with("1041 ") && took > Duration::from_secs(3) && took < Duration::from_secs(8), "{said} after {took:?}");
+        drop(others);
+        run(&mut a, "ROLLBACK").await;
+        assert_eq!(ddl.await.unwrap(), "");
+    }
 }

@@ -243,9 +243,10 @@ impl Names {
         Names(Mutex::default(), state)
     }
 
-    /// Whether anybody waits for a name now.
-    pub fn has_waits(&self) -> bool {
-        !self.0.lock().unwrap().waiting.is_empty()
+    /// Whether anybody waits for a name that `owner` has now.
+    pub fn is_wanted(&self, owner: u32) -> bool {
+        let all = self.0.lock().unwrap();
+        all.waiting.values().any(|(name, ..)| all.names.get(name).is_some_and(|e| e.held.iter().any(|(o, _)| *o == owner)))
     }
 
     /// Every lock held and waited for: whose, in which mode, and whether it is granted.

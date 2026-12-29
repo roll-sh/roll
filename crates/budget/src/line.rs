@@ -16,9 +16,8 @@
 //!    something back.
 //! 6. **In the queue** the last one goes, after [`STILL`] and then every [`NEXT`], when only the texts of those who wait there are
 //!    in the way of the first. (As many are answered without that, but in twice the time.)
-//!    Whose transaction has locks goes when somebody of the database waits for a lock and nobody of the queue has got a place for
-//!    [`MOVES`]: who has the memory may be waiting for just these locks. As long as places are given, or nobody waits for a lock, it's
-//!    only not their turn yet ([`InQueue::stands`]).
+//!    Whoever has a lock that somebody waits for goes when nobody ahead of them has got a place for [`MOVES`] ([`InQueue::stands`]): who
+//!    has the memory may be waiting for just this lock. Otherwise it's only not their turn yet.
 //! 7. **Several databases.** Who would close a circle over databases goes at once ([`Stays`]).
 //!
 //! How long each may wait is their own business, and what they hear. `tests/waiting.rs` tries the rule in virtual time, on what
@@ -37,7 +36,7 @@ pub const LEAST: usize = 2 << 20;
 /// So long only the texts of those in the queue have to be in the way before the last one goes, and between two who go.
 pub const STILL: Duration = Duration::from_millis(500);
 pub const NEXT: Duration = Duration::from_millis(100);
-/// So long after the last place that was given the queue stands, for those who have locks that somebody may want.
+/// So long after the last place that somebody ahead got the queue stands, for those who have a lock that is wanted.
 pub const MOVES: Duration = Duration::from_secs(3);
 
 /// Those of one database who wait.
@@ -55,8 +54,6 @@ struct Waiting {
     /// Since when only texts are in the way of the queue's first, and when the next one may go.
     still: Option<Instant>,
     next: Option<Instant>,
-    /// When somebody of the queue last got a place.
-    given: Option<Instant>,
 }
 
 struct Middle {
@@ -72,6 +69,8 @@ struct Queued {
     /// What it keeps, and what it asks for.
     text: usize,
     asks: usize,
+    /// When somebody ahead last got a place.
+    moved: Option<Instant>,
 }
 
 /// What a statement was refused, and what it is about to ask for.
@@ -101,7 +100,7 @@ impl Line {
         let mut l = self.0.lock();
         l.came += 1;
         let number = l.came;
-        l.queue.push(Queued { number, text, asks });
+        l.queue.push(Queued { number, text, asks, moved: None });
         InQueue { line: self, number }
     }
 
@@ -265,15 +264,15 @@ impl InQueue<'_> {
         true
     }
 
-    /// It has its place.
+    /// It has its place: those behind are that much nearer to theirs.
     pub fn got(&self, now: Instant) {
-        self.line.0.lock().given = Some(now);
+        self.line.0.lock().queue.iter_mut().filter(|q| q.number > self.number).for_each(|q| q.moved = Some(now));
     }
 
-    /// Whether nobody has got a place for [`MOVES`], neither before it came, at `since`, nor after.
+    /// Whether nobody ahead has got a place for [`MOVES`], since it came at `since`.
     pub fn stands(&self, since: Instant, now: Instant) -> bool {
-        let last = self.line.0.lock().given.map_or(since, |given| given.max(since));
-        now.saturating_duration_since(last) > MOVES
+        let moved = self.line.0.lock().queue.iter().find(|q| q.number == self.number).and_then(|q| q.moved);
+        now.saturating_duration_since(moved.unwrap_or(since)) > MOVES
     }
 }
 
@@ -484,18 +483,17 @@ mod tests {
         drop((a, b));
     }
 
-    /// Who has locks waits as long as others get their places, and not for one who never comes.
+    /// Whoever comes later and gets a place all the same brings nobody nearer to theirs.
     #[test]
-    fn the_queue_stands_when_nobody_has_got_a_place_for_a_while() {
+    fn the_queue_stands_when_nobody_ahead_has_got_a_place_for_a_while() {
         let line = Line::default();
-        let (a, b) = (line.queue(20, 250), line.queue(20, 250));
+        let [a, b, c] = [(); 3].map(|()| line.queue(20, 250));
         let at = |ms| began() + Duration::from_millis(ms);
         assert!(!b.stands(at(0), at(3000)) && b.stands(at(0), at(3001)));
         a.got(at(2900));
-        drop(a);
+        c.got(at(5000));
+        drop((a, c));
         assert!(!b.stands(at(0), at(5900)) && b.stands(at(0), at(5901)));
-        // Who comes later has waited for less long.
-        assert!(!line.queue(20, 250).stands(at(5000), at(8000)));
     }
 
     fn began() -> Instant {
