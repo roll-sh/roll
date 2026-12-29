@@ -3003,7 +3003,7 @@ impl Binder<'_, '_> {
         } else {
             func::intern(&format!(
                 "OPERATOR({}.{})",
-                self.cat.schema_name(o.schema),
+                crate::catalog::quote_ident(self.cat.schema_name(o.schema)),
                 o.name
             ))
         };
