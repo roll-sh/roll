@@ -542,7 +542,8 @@ else has asked for anything in the last ten seconds: then many short statements 
 in use for 2 ms stays empty until its thread has done whatever else was ready, so a point read waits for the statements
 that compute, not for those that want to. If that thread is in a long call meanwhile, another one that sleeps is asked after
 20 ms, and after 200 ms the next has the place whatever the threads do. (A thread of its own sees to that. It begins with the
-first place that somebody waits for, stays, and sleeps without a timer while none is on its way.) Every command counts, not
+first place that somebody waits for, stays, and sleeps without a timer while none is on its way.) (That is for a place on its way. Whoever has one keeps it for as
+long as they compute, and also while their own task waits behind something else on a thread that is busy.) Every command counts, not
 only statements.
 
 What no place covers: reading what clients send and sending them answers, which grows with their connections, of which an
