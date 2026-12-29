@@ -23,12 +23,19 @@ impl IntoResponse for ControlError {
         let status = match &self {
             ControlError::NotFound(_) => StatusCode::NOT_FOUND,
             ControlError::Invalid(_) => StatusCode::BAD_REQUEST,
-            ControlError::Conflict(_) => StatusCode::CONFLICT,
+            ControlError::Conflict(_) | ControlError::Asleep(_) => StatusCode::CONFLICT,
             ControlError::Forbidden(_) => StatusCode::FORBIDDEN,
-            ControlError::Elsewhere(_) => StatusCode::SERVICE_UNAVAILABLE,
+            ControlError::Elsewhere(_) | ControlError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
             ControlError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        (status, Json(json!({ "error": self.to_string() }))).into_response()
+        let mut body = json!({ "error": self.to_string() });
+        // What the dashboard tells from any other 409 or 503.
+        match &self {
+            ControlError::Asleep(_) => body["code"] = json!("asleep"),
+            ControlError::Busy(_) => body["code"] = json!("busy"),
+            _ => {}
+        }
+        (status, Json(body)).into_response()
     }
 }
 
@@ -56,6 +63,8 @@ pub fn router(control: Arc<Control>) -> Router {
         .route("/v1/endpoints/{id}/start", post(start_endpoint))
         .route("/v1/endpoints/{id}/suspend", post(suspend_endpoint))
         .route("/v1/endpoints/{id}/query", post(query))
+        .route("/v1/endpoints/{id}/schema", get(schema))
+        .route("/v1/endpoints/{id}/schema/{table}", get(schema_table))
         .route("/v1/endpoints/{id}/extensions", post(create_extension))
         .route("/v1/endpoints/{id}/slow-queries", get(slow_queries))
         .route("/v1/endpoints/{id}/activity", get(activity))
@@ -566,6 +575,48 @@ async fn query(
         answer["cut"] = json!(true);
     }
     Ok(Json(answer))
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct SchemaQuery {
+    /// Only tables with this in their name.
+    #[serde(default)]
+    name: Option<String>,
+    /// `false`: a compute that sleeps isn't woken. What was kept when it fell asleep is answered
+    /// (`as_of`), or a 409 with `code: "asleep"` when nothing was.
+    #[serde(default = "yes")]
+    wake: bool,
+}
+
+/// The database's tables, their columns and sizes (`Control::schema`): `read`, never a row.
+async fn schema(State(c): State<AppState>, Path(id): Path<String>, Query(q): Query<SchemaQuery>) -> ApiResult<Value> {
+    Ok(Json(c.schema(&id, q.name.as_deref().filter(|n| !n.is_empty()), q.wake).await?))
+}
+
+#[derive(Deserialize)]
+struct SchemaTableQuery {
+    #[serde(default = "yes")]
+    wake: bool,
+    /// With defaults, enum words, comments and index definitions. They can hold a value, so
+    /// they're left out (`definitions_hidden`) for a caller who may not `reveal`.
+    #[serde(default)]
+    definitions: bool,
+}
+
+/// What one table is made of (`Control::schema_table`), by its id in the schema.
+async fn schema_table(
+    State(c): State<AppState>,
+    Path((id, table)): Path<(String, String)>,
+    Query(q): Query<SchemaTableQuery>,
+    grant: Option<axum::Extension<roll_auth::Grant>>,
+    capable: Option<axum::Extension<roll_auth::Capable>>,
+) -> ApiResult<Value> {
+    let reveals = grant.is_none() || capable.is_some_and(|axum::Extension(c)| c.has(roll_auth::scope::Action::Reveal));
+    Ok(Json(c.schema_table(&id, &table, q.definitions && reveals, q.wake).await?))
 }
 
 #[derive(Deserialize)]

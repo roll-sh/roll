@@ -15,6 +15,7 @@ pub mod history;
 pub mod ids;
 pub mod reconciler;
 pub mod roles;
+mod schema;
 pub mod store;
 pub mod subscriptions;
 
