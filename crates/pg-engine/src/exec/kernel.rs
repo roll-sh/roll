@@ -1039,15 +1039,30 @@ pub fn compile(e: &Expr) -> Option<K> {
 /// statement's generic plan (`WHERE bid = $1`) compiles as its custom plan does. Only for a
 /// kernel made and dropped within one execution (a node's, made again after `park`).
 pub fn compile_bound(e: &Expr, ctx: &super::ExecCtx) -> Option<K> {
-    let mut params = false;
-    e.walk(&mut |x| params |= matches!(x, Expr::Param(..)));
-    if !params {
+    compile_with(e, ctx, true)
+}
+
+/// `compile` of `e` with the conversions of constants that go by a setting, left to run by the binder, done: such
+/// a value is the statement's. (One that fails stays, and fails for the rows it is asked for.)
+pub fn compile_stable(e: &Expr, ctx: &super::ExecCtx) -> Option<K> {
+    compile_with(e, ctx, false)
+}
+
+fn compile_with(e: &Expr, ctx: &super::ExecCtx, params: bool) -> Option<K> {
+    let once = |x: &Expr| matches!(x, Expr::Cast(c, from, to, _) if c.is_const() && !crate::sql::expr::cast_immutable(from, to));
+    let mut open = false;
+    e.walk(&mut |x| open |= params && matches!(x, Expr::Param(..)) || once(x));
+    if !open {
         return compile(e);
     }
     let bound = e
         .clone()
         .transform(&mut |x| match x {
-            Expr::Param(i, t) => Ok(Expr::Const(ctx.param(i)?, t)),
+            Expr::Param(i, t) if params => Ok(Expr::Const(ctx.param(i)?, t)),
+            x if once(&x) => Ok(match crate::sql::expr::eval_now(&x, &[], ctx) {
+                Ok(v) => Expr::Const(v, x.ty()),
+                Err(_) => x,
+            }),
             x => Ok(x),
         })
         .ok()?;

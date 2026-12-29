@@ -7526,7 +7526,7 @@ impl ScanNode {
         }
         // (An aggregating scan's rows would all go to the serial path when its filter has no
         // kernel: not worth it.)
-        if spec.is_some() && p.filter.as_ref().is_some_and(|f| super::kernel::compile(f).is_none()) {
+        if spec.is_some() && p.filter.as_ref().is_some_and(|f| super::kernel::compile_stable(f, ctx).is_none()) {
             return Ok(None);
         }
         let (workers, pool) = parallel_workers(ctx);
@@ -7565,7 +7565,7 @@ impl ScanNode {
         // it, probe joins, compute values. Where it would only decode rows for this thread to
         // process, workers save no time and cost CPU (BENCH.md, round 21, agent 102: a GROUP
         // BY over 600,000 rows, 347 ms in parallel against 329 ms, with 41% more CPU).
-        let mut filter = p.filter.as_ref().and_then(super::kernel::compile);
+        let mut filter = p.filter.as_ref().and_then(|f| super::kernel::compile_stable(f, ctx));
         // (A filter whose first condition reads initplans: compiled with their values once
         // the scan has a row, `initplans_put_in`.)
         let initplans = filter.is_none() && p.filter.as_ref().is_some_and(|f| initplans_first(f, ctx));
@@ -7925,7 +7925,7 @@ impl ScanNode {
         {
             return Ok(None);
         }
-        if spec.is_some() && p.filter.as_ref().is_some_and(|f| super::kernel::compile(f).is_none()) {
+        if spec.is_some() && p.filter.as_ref().is_some_and(|f| super::kernel::compile_stable(f, ctx).is_none()) {
             return Ok(None);
         }
         let (workers, pool) = parallel_workers(ctx);
@@ -8062,7 +8062,7 @@ impl ScanNode {
         drop(txn);
         // (The index has an entry: initplans its filter reads first run now, `initplans_put_in`.)
         let filter = match &p.filter {
-            Some(f) => match super::kernel::compile(f) {
+            Some(f) => match super::kernel::compile_stable(f, ctx) {
                 None if initplans_first(f, ctx) => super::kernel::compile(&initplans_put_in(f, ctx)?),
                 k => k,
             },
@@ -8270,7 +8270,7 @@ impl ScanNode {
         {
             return Ok(None);
         }
-        if spec.is_some() && p.filter.as_ref().is_some_and(|f| super::kernel::compile(f).is_none()) {
+        if spec.is_some() && p.filter.as_ref().is_some_and(|f| super::kernel::compile_stable(f, ctx).is_none()) {
             return Ok(None);
         }
         let (workers, pool) = parallel_workers(ctx);
@@ -8303,7 +8303,7 @@ impl ScanNode {
             missing: p.table.columns.iter().map(|c| c.missing.clone()).collect(),
             types: p.table.columns.iter().map(|c| c.ty.clone()).collect(),
             with_key: p.with_key,
-            filter: p.filter.as_ref().and_then(super::kernel::compile),
+            filter: p.filter.as_ref().and_then(|f| super::kernel::compile_stable(f, ctx)),
             filtered: p.filter.is_some(),
             spec,
             stages,

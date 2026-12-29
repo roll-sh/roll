@@ -1,0 +1,45 @@
+-- A conversion that depends on a setting runs each time, also of a constant: it is never part of the plan.
+SET datestyle = 'ISO, MDY';
+SET timezone = 'UTC';
+CREATE TABLE conv_t (d date, z timestamptz);
+INSERT INTO conv_t SELECT '2020-01-01'::date + i, '2020-01-01 00:00+00'::timestamptz + i * interval '1 day' FROM generate_series(0, 99) i;
+CREATE INDEX ON conv_t (d);
+CREATE INDEX ON conv_t (z);
+CREATE FUNCTION conv_pl() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN ('2020-03-04'::date)::text || ' ' || extract(epoch FROM '2020-03-04'::date::timestamptz) || ' ' || ('1.5'::text::numeric) || ' ' || ('03/04/2020'::text::date - '2020-01-01'::date); END $$;
+CREATE FUNCTION conv_sql(int) RETURNS text LANGUAGE sql VOLATILE AS $$ INSERT INTO conv_t SELECT '2020-01-01' WHERE $1 < 0; SELECT ('2020-03-04'::date)::text || ' ' || count(*) FROM conv_t WHERE z >= '2020-03-04'::date AND z < '2020-03-04'::date + 1 $$;
+PREPARE conv_p AS SELECT ('2020-03-04'::date)::text AS t, '03/04/2020'::text::date - '2020-01-01'::date AS d, extract(epoch FROM '2020-03-04'::date::timestamptz) AS e, ('1 day 2 hours'::interval)::text AS i, (ARRAY['2020-03-04'::date])::text AS a;
+PREPARE conv_q AS SELECT count(*), min(z) AT TIME ZONE 'UTC' FROM conv_t WHERE z < '2020-02-01'::date;
+SELECT conv_pl(), conv_sql(1);
+EXECUTE conv_p;
+EXECUTE conv_q;
+SET datestyle = 'SQL, DMY';
+SET timezone = 'Asia/Tokyo';
+SET intervalstyle = iso_8601;
+SELECT conv_pl(), conv_sql(1);
+EXECUTE conv_p;
+EXECUTE conv_q;
+SELECT ('2020-03-04'::date)::text, '03/04/2020'::text::date - '2020-01-01'::date;
+-- In direct SQL too: the plan has the call, and the index is used with what it gives.
+SET datestyle = 'ISO, MDY';
+EXPLAIN (COSTS OFF, VERBOSE) SELECT ('2020-03-04'::date)::text, '2020-01-05'::text::date;
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+EXPLAIN (COSTS OFF) SELECT d FROM conv_t WHERE d = '2020-01-05'::text::date;
+EXPLAIN (COSTS OFF) SELECT z FROM conv_t WHERE z < '2020-01-05'::date;
+SELECT d FROM conv_t WHERE d = '2020-01-05'::text::date;
+SELECT d FROM conv_t WHERE d = '01/05x2020'::text::date;
+-- What needs a value has it: a partition's bound, a column's default for the rows there are, LIMIT.
+CREATE TABLE conv_part (d date) PARTITION BY RANGE (d);
+CREATE TABLE conv_part1 PARTITION OF conv_part FOR VALUES FROM ('2020-01-01'::text::date) TO ('2020-02-01');
+CREATE TABLE conv_part2 PARTITION OF conv_part FOR VALUES FROM ('2020-02-01') TO ('2020-03-01');
+SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE relname = 'conv_part1';
+EXPLAIN (COSTS OFF) SELECT * FROM conv_part WHERE d = '2020-02-05'::text::date;
+ALTER TABLE conv_t ADD COLUMN n text DEFAULT ('2020-03-04'::date)::text;
+SET datestyle = 'SQL, DMY';
+SELECT DISTINCT n FROM conv_t;
+INSERT INTO conv_t (d) VALUES ('2021-01-01') RETURNING n;
+SELECT count(*) FROM (SELECT 1 FROM conv_t LIMIT '3'::text::int) x;
+RESET ALL;
+DEALLOCATE ALL;
+DROP FUNCTION conv_pl(), conv_sql(int);
+DROP TABLE conv_t, conv_part;

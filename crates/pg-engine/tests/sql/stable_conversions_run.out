@@ -1,0 +1,165 @@
+> SET datestyle = 'ISO, MDY'
+-- SET
+
+> SET timezone = 'UTC'
+-- SET
+
+> CREATE TABLE conv_t (d date, z timestamptz)
+-- CREATE TABLE
+
+> INSERT INTO conv_t SELECT '2020-01-01'::date + i, '2020-01-01 00:00+00'::timestamptz + i * interval '1 day' FROM generate_series(0, 99) i
+-- INSERT 0 100
+
+> CREATE INDEX ON conv_t (d)
+-- CREATE INDEX
+
+> CREATE INDEX ON conv_t (z)
+-- CREATE INDEX
+
+> CREATE FUNCTION conv_pl() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN ('2020-03-04'::date)::text || ' ' || extract(epoch FROM '2020-03-04'::date::timestamptz) || ' ' || ('1.5'::text::numeric) || ' ' || ('03/04/2020'::text::date - '2020-01-01'::date); END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION conv_sql(int) RETURNS text LANGUAGE sql VOLATILE AS $$ INSERT INTO conv_t SELECT '2020-01-01' WHERE $1 < 0; SELECT ('2020-03-04'::date)::text || ' ' || count(*) FROM conv_t WHERE z >= '2020-03-04'::date AND z < '2020-03-04'::date + 1 $$
+-- CREATE FUNCTION
+
+> PREPARE conv_p AS SELECT ('2020-03-04'::date)::text AS t, '03/04/2020'::text::date - '2020-01-01'::date AS d, extract(epoch FROM '2020-03-04'::date::timestamptz) AS e, ('1 day 2 hours'::interval)::text AS i, (ARRAY['2020-03-04'::date])::text AS a
+-- PREPARE
+
+> PREPARE conv_q AS SELECT count(*), min(z) AT TIME ZONE 'UTC' FROM conv_t WHERE z < '2020-02-01'::date
+-- PREPARE
+
+> SELECT conv_pl(), conv_sql(1)
+conv_pl:text | conv_sql:text
+2020-03-04 1583280000.000000 1.5 63 | 2020-03-04 1
+-- SELECT 1
+
+> EXECUTE conv_p
+t:text | d:int4 | e:numeric | i:text | a:text
+2020-03-04 | 63 | 1583280000.000000 | 1 day 02:00:00 | {2020-03-04}
+-- SELECT 1
+
+> EXECUTE conv_q
+count:int8 | timezone:timestamp
+31 | 2020-01-01 00:00:00
+-- SELECT 1
+
+> SET datestyle = 'SQL, DMY'
+-- SET
+
+> SET timezone = 'Asia/Tokyo'
+-- SET
+
+> SET intervalstyle = iso_8601
+-- SET
+
+> SELECT conv_pl(), conv_sql(1)
+conv_pl:text | conv_sql:text
+04/03/2020 1583247600.000000 1.5 93 | 04/03/2020 1
+-- SELECT 1
+
+> EXECUTE conv_p
+t:text | d:int4 | e:numeric | i:text | a:text
+04/03/2020 | 93 | 1583247600.000000 | P1DT2H | {04/03/2020}
+-- SELECT 1
+
+> EXECUTE conv_q
+count:int8 | timezone:timestamp
+31 | 01/01/2020 00:00:00
+-- SELECT 1
+
+> SELECT ('2020-03-04'::date)::text, '03/04/2020'::text::date - '2020-01-01'::date
+text:text | ?column?:int4
+04/03/2020 | 93
+-- SELECT 1
+
+> SET datestyle = 'ISO, MDY'
+-- SET
+
+> EXPLAIN (COSTS OFF, VERBOSE) SELECT ('2020-03-04'::date)::text, '2020-01-05'::text::date
+QUERY PLAN:text
+Result
+  Output: ('2020-03-04'::date)::text, ('2020-01-05'::cstring)::date
+-- EXPLAIN
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT d FROM conv_t WHERE d = '2020-01-05'::text::date
+QUERY PLAN:text
+Index Only Scan using conv_t_d_idx on conv_t
+  Index Cond: (d = ('2020-01-05'::cstring)::date)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT z FROM conv_t WHERE z < '2020-01-05'::date
+QUERY PLAN:text
+Index Only Scan using conv_t_z_idx on conv_t
+  Index Cond: (z < '2020-01-05'::date)
+-- EXPLAIN
+
+> SELECT d FROM conv_t WHERE d = '2020-01-05'::text::date
+d:date
+2020-01-05
+-- SELECT 1
+
+> SELECT d FROM conv_t WHERE d = '01/05x2020'::text::date
+ERROR 22007: invalid input syntax for type date: "01/05x2020"
+
+> CREATE TABLE conv_part (d date) PARTITION BY RANGE (d)
+-- CREATE TABLE
+
+> CREATE TABLE conv_part1 PARTITION OF conv_part FOR VALUES FROM ('2020-01-01'::text::date) TO ('2020-02-01')
+-- CREATE TABLE
+
+> CREATE TABLE conv_part2 PARTITION OF conv_part FOR VALUES FROM ('2020-02-01') TO ('2020-03-01')
+-- CREATE TABLE
+
+> SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE relname = 'conv_part1'
+pg_get_expr:text
+FOR VALUES FROM ('2020-01-01') TO ('2020-02-01')
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT * FROM conv_part WHERE d = '2020-02-05'::text::date
+QUERY PLAN:text
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on conv_part2 conv_part_1
+        Disabled: true
+        Filter: (d = ('2020-02-05'::cstring)::date)
+-- EXPLAIN
+
+> ALTER TABLE conv_t ADD COLUMN n text DEFAULT ('2020-03-04'::date)::text
+-- ALTER TABLE
+
+> SET datestyle = 'SQL, DMY'
+-- SET
+
+> SELECT DISTINCT n FROM conv_t
+n:text
+2020-03-04
+-- SELECT 1
+
+> INSERT INTO conv_t (d) VALUES ('2021-01-01') RETURNING n
+n:text
+04/03/2020
+-- INSERT 0 1
+
+> SELECT count(*) FROM (SELECT 1 FROM conv_t LIMIT '3'::text::int) x
+count:int8
+3
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> DEALLOCATE ALL
+-- DEALLOCATE ALL
+
+> DROP FUNCTION conv_pl(), conv_sql(int)
+-- DROP FUNCTION
+
+> DROP TABLE conv_t, conv_part
+-- DROP TABLE
+

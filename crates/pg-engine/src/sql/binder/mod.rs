@@ -1150,7 +1150,7 @@ pub struct Binder<'b, 'a> {
     pub(crate) fmgr_call: bool,
     /// A custom plan: `$n` is its value.
     pub param_consts: bool,
-    /// A custom plan's value cast by a routine that isn't immutable was left to run
+    /// A value cast by a routine that isn't immutable was left to run
     /// (`fold_cast`): `custom::estimate_casts` evaluates such casts as planning does.
     pub kept_casts: bool,
     /// PL/pgSQL's assignment is being bound: a target takes what `coerce_plpgsql` can make of
@@ -3866,11 +3866,12 @@ impl<'b, 'a> Binder<'b, 'a> {
                 self.note_builtin_call(func);
             }
         }
-        // (A custom plan folds a typed value's cast only when the cast is immutable, as
-        // eval_const_expressions does: `$1::int[]` of a text value stays a call of the
-        // stable array_in, which EXPLAIN shows over the value as a cstring. A literal of
-        // unknown type takes its type as it is parsed.)
-        if self.param_consts
+        // (A typed value's cast is folded only when it is immutable, as eval_const_expressions
+        // does: `'2020-03-04'::date::text` is what DateStyle makes of it at each run, in a kept
+        // plan and in a query of its own, and `$1::int[]` of a text value in a custom plan stays
+        // a call of the stable array_in, which EXPLAIN shows over the value as a cstring. A
+        // literal of unknown type takes its type as it is parsed.)
+        if !self.deparse
             && matches!(e, Expr::Const(ref v, _) if !v.is_null())
             && !matches!(from, DataType::Unknown)
             && !crate::sql::expr::cast_immutable(&from, &to)
