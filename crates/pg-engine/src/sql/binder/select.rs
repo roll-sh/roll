@@ -6173,6 +6173,14 @@ impl Binder<'_, '_> {
                     width: 0,
                 })
             });
+            // (A call's result has the collation its arguments derive: exprCollation of the FuncExpr.)
+            if from_call.is_some()
+                && let [c] = cols.as_mut_slice()
+                && c.ty.collatable()
+                && (fdef.out_cols.len() == 1 || !matches!(fdef.ret, DataType::Row(_) | DataType::Record))
+            {
+                c.collation = b.call_collation(&args)?.map(super::Coll::Implicit).or(c.collation.take());
+            }
             // Inlined over arguments put in its body: nothing to pass it.
             let args = if fdef.language == "sql"
                 && fdef.returns_set
