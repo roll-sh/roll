@@ -1599,10 +1599,16 @@ impl CopyReader<'_> {
                         continue;
                     };
                     if let Err(err) = d.check(v, ctx) {
+                        // (domain_check_input: only what the domain itself refuses is skipped, not what its CHECK raises.)
+                        let refused = err.context.is_none() && err.objects.as_ref().is_some_and(|o| o.datatype.is_some());
+                        let within = |err: Error, line: String| match err.context.as_deref().map(|c| format!("{c}\n{line}")) {
+                            Some(both) => err.context(both),
+                            None => err.context(line),
+                        };
                         let colname = &t.columns[col].name;
                         let mut context = format!("COPY {}, line {}, column {colname}", t.name, line.0);
                         if f.binary {
-                            return Ok((kept, kept_lines, Some(err.context(context))));
+                            return Ok((kept, kept_lines, Some(within(err, context))));
                         }
                         let shown = if v.is_null() {
                             "null input".to_string()
@@ -1613,8 +1619,8 @@ impl CopyReader<'_> {
                         };
                         context.push_str(": ");
                         context.push_str(&shown);
-                        if !f.on_error_ignore {
-                            return Ok((kept, kept_lines, Some(err.context(context))));
+                        if !f.on_error_ignore || !refused {
+                            return Ok((kept, kept_lines, Some(within(err, context))));
                         }
                         self.st.skipped += 1;
                         if let Some(limit) = f.reject_limit

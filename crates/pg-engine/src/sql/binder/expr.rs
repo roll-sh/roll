@@ -1993,7 +1993,21 @@ impl Binder<'_, '_> {
             checks.push((String::new(), crate::sql::expr::raising(crate::stack::depth_error(), DataType::Bool)));
         }
         self.open_domains.push(d.oid);
-        let bound: Result<Vec<_>> = sqls.into_iter().map(|(name, sql, over)| Ok((name, self.bind_def_at(super::place::Place::Domain(&d.base, over), &sql)?))).collect();
+        let mut late = self.late_domain.take();
+        let bound: Result<Vec<_>> = sqls
+            .into_iter()
+            .map(|(name, sql, over)| {
+                let place = super::place::Place::Domain(&d.base, over);
+                let Some(late) = &mut late else { return Ok((name, self.bind_def_at(place, &sql)?)) };
+                let e = self.bind_late(|b| b.bind_def_at(place, &sql))?.unwrap_or_else(|e| {
+                    let raising = crate::sql::expr::raising_as(e.clone(), e.code, DataType::Bool);
+                    late.get_or_insert(e);
+                    raising
+                });
+                Ok((name, e))
+            })
+            .collect();
+        self.late_domain = late;
         self.open_domains.pop();
         checks.extend(bound?);
         let shown =

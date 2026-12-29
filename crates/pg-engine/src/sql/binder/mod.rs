@@ -1294,6 +1294,8 @@ pub struct Binder<'b, 'a> {
     pub(crate) own_scopes: bool,
     /// The domains whose checks are being bound, the outermost first.
     pub(crate) open_domains: Vec<u32>,
+    /// Domains' CHECKs that can't be bound fail the first value, not the statement (`bind_late`): the error of one is kept here.
+    pub(crate) late_domain: Option<Option<Error>>,
     /// Where the text being bound starts in the definition's (`Function::body_at`).
     pub(crate) text_at: i32,
     /// The next body bound is the definition whose names the mode finds: one being made, or renamed.
@@ -1441,6 +1443,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             view_roles: Vec::new(),
             view_texts: Vec::new(),
             open_domains: Vec::new(),
+            late_domain: None,
             definer: None,
             rls_stack: Vec::new(),
             view_stack: Vec::new(),

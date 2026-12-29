@@ -2586,6 +2586,14 @@ pub fn raising_as(err: Error, code: &'static str, ty: DataType) -> Expr {
         if let Some(d) = text(2) {
             e = e.detail(d);
         }
+        // (3 is what EXPLAIN shows, `raising_shown`.)
+        if let Some(h) = text(4) {
+            e = e.hint(h);
+        }
+        e.context = text(5).map(String::into_boxed_str);
+        if let (Some(q), Some(at)) = (text(6), text(7).and_then(|p| p.parse().ok())) {
+            e.objects_mut().internal = Some((at, q));
+        }
         Err(e)
     }
     let def = FuncDef {
@@ -2611,11 +2619,17 @@ pub fn raising_as(err: Error, code: &'static str, ty: DataType) -> Expr {
         None => Expr::Const(Value::Null, DataType::Text),
     };
     let err = err.into_data();
-    let args = vec![
+    let internal = err.objects.and_then(|o| o.internal);
+    let mut args = vec![
         text(Some(code.to_string())),
         text(Some(err.message)),
         text(err.detail),
     ];
+    if err.hint.is_some() || err.context.is_some() || internal.is_some() {
+        args.extend([None, err.hint.map(String::from), err.context.map(String::from)].map(text));
+        let (at, query) = internal.unzip();
+        args.extend([query, at.map(|p| p.to_string())].map(text));
+    }
     Expr::Call(Arc::new(def), args, ty)
 }
 

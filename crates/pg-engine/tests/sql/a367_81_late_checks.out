@@ -1,0 +1,477 @@
+> set check_function_bodies = off
+-- SET
+
+> create schema app
+-- CREATE SCHEMA
+
+> create table app.m(x int, y text)
+-- CREATE TABLE
+
+> insert into app.m values (7, 'm')
+-- INSERT 0 1
+
+> create function app.f1(int) returns int language sql stable as 'select max(x) + $1 from m'
+-- CREATE FUNCTION
+
+> create function app.f3(out p int, out q text) language sql stable as 'select x, y from m'
+-- CREATE FUNCTION
+
+> set search_path = ''
+-- SET
+
+> create table app.d(c int not null, constraint k check (app.f1(c) > 0), constraint a check (c < 100))
+-- CREATE TABLE
+
+> create table app.r(c int, check ((app.f3()).p > c))
+-- CREATE TABLE
+
+> create table app.z(c int, check (c > 1 / 0))
+-- CREATE TABLE
+
+> create domain app.dn as int check (app.f1(value) > 0)
+-- CREATE DOMAIN
+
+> create table app.n(c app.dn, e int)
+-- CREATE TABLE
+
+> create table app.p(c int, e int, check (app.f1(e) > 0)) partition by range (c)
+-- CREATE TABLE
+
+> create table app.p1 partition of app.p for values from (0) to (10)
+-- CREATE TABLE
+
+> copy app.d (c) from stdin
+-- COPY 0
+
+> copy app.r (c) from stdin
+-- COPY 0
+
+> copy app.z (c) from stdin
+-- COPY 0
+
+> copy app.n (c, e) from stdin
+-- COPY 0
+
+> copy app.p (c, e) from stdin
+-- COPY 0
+
+> insert into app.d(c) select 1 where false
+-- INSERT 0 0
+
+> insert into app.r(c) select x from generate_series(1, 0) x
+-- INSERT 0 0
+
+> insert into app.z(c) select 1 where false
+-- INSERT 0 0
+
+> insert into app.p select 1, 1 where false
+-- INSERT 0 0
+
+> update app.d set c = 1
+-- UPDATE 0
+
+> update app.r set c = 1
+-- UPDATE 0
+
+> update app.n set e = 1
+-- UPDATE 0
+
+> merge into app.d using (select 1 where false) s(x) on c = x when not matched then insert (c) values (x)
+-- MERGE 0
+
+> explain (costs off) insert into app.d(c) values (1)
+QUERY PLAN:text
+Insert on d
+  ->  Result
+-- EXPLAIN
+
+> prepare q as insert into app.d(c) values ($1)
+-- PREPARE
+
+> alter table app.d add column e int
+-- ALTER TABLE
+
+> alter table app.r alter c type bigint
+-- ALTER TABLE
+
+> insert into app.d(c) values (null)
+ERROR 23502: null value in column "c" of relation "d" violates not-null constraint
+DETAIL: Failing row contains (null, null).
+OBJECTS: schema=app table=d column=c
+
+> insert into app.d(c) values (1)
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> insert into app.d(c) values (1000)
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> execute q(1)
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> insert into app.r(c) values (1)
+ERROR 42P01: relation "m" does not exist
+QUERY: select x, y from m (at 18)
+CONTEXT: SQL function "f3" statement 1
+
+> insert into app.z(c) values (1)
+ERROR 22012: division by zero
+
+> insert into app.p values (1, 1)
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> insert into app.p1 values (1, 1)
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> copy app.d (c) from stdin
+>> 1
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+CONTEXT: COPY d, line 1: "1"
+
+> copy app.r (c) from stdin
+>> 1
+ERROR 42P01: relation "m" does not exist
+QUERY: select x, y from m (at 18)
+CONTEXT: SQL function "f3" statement 1
+CONTEXT: COPY r, line 1: "1"
+
+> copy app.z (c) from stdin
+>> 1
+ERROR 22012: division by zero
+CONTEXT: COPY z, line 1: "1"
+
+> copy app.p (c, e) from stdin
+>> 1	1
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+CONTEXT: COPY p, line 1: "1	1"
+
+> copy app.n (c, e) from stdin
+>> 1	1
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+CONTEXT: COPY n, line 1, column c: "1"
+
+> create function app.inv(int) returns int language sql stable as 'select 10 / $1'
+-- CREATE FUNCTION
+
+> create domain app.di as int check (app.inv(value) > 1)
+-- CREATE DOMAIN
+
+> create table app.i(c app.di)
+-- CREATE TABLE
+
+> copy app.n (c, e) from stdin with (on_error ignore)
+>> 1	1
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+CONTEXT: COPY n, line 1, column c: "1"
+
+> copy app.i from stdin with (on_error ignore)
+>> 2
+>> 0
+ERROR 22012: division by zero
+CONTEXT: COPY i, line 2, column c: "0"
+
+> copy app.i from stdin with (on_error ignore)
+>> 2
+>> 10
+>> x
+NOTICE 00000: 2 rows were skipped due to data type incompatibility
+-- COPY 1
+
+> select * from app.i
+c:int4
+2
+-- SELECT 1
+
+> do 'begin insert into app.d(c) values (1); end'
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+CONTEXT: SQL statement "insert into app.d(c) values (1)"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at SQL statement
+
+> insert into app.n(c) select 1 where false
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> insert into app.n(c) values (1)
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> insert into app.n(e) values (1)
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> update app.n set c = 1
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> create table app.o(i int)
+-- CREATE TABLE
+
+> insert into app.o values (1), (2)
+-- INSERT 0 2
+
+> create function app.fails(p int) returns table (a int) language sql as 'select 1 / 0 + i from app.o where i <= p'
+-- CREATE FUNCTION
+
+> create function app.most(p int) returns int language sql as 'select max(a) from app.fails(p)'
+-- CREATE FUNCTION
+
+> create function app.inl(p int) returns int language sql immutable as 'select 1 / 0 + p'
+-- CREATE FUNCTION
+
+> create function app.inl2(p int) returns int language sql immutable as 'select app.inl(p)'
+-- CREATE FUNCTION
+
+> create domain app.d1 as int check (app.most(value) > 0)
+-- CREATE DOMAIN
+
+> create domain app.d2 as int check (app.inl2(value) > 0)
+-- CREATE DOMAIN
+
+> create table app.c1(k int check (app.most(k) > 0), l int default app.most(1))
+-- CREATE TABLE
+
+> create table app.c2(k int check (app.inl2(k) > 0))
+-- CREATE TABLE
+
+> create table app.c3(k app.d1, l app.d2)
+-- CREATE TABLE
+
+> alter table app.o add constraint late check (app.most(i) > 0) not valid
+-- ALTER TABLE
+
+> copy app.c1 (k) from stdin
+-- COPY 0
+
+> copy app.c1 (k, l) from stdin
+-- COPY 0
+
+> copy app.c2 from stdin
+-- COPY 0
+
+> copy app.c3 from stdin
+-- COPY 0
+
+> insert into app.c1 values (1, 1)
+ERROR 22012: division by zero
+CONTEXT: SQL function "fails" statement 1
+CONTEXT: SQL function "most" statement 1
+
+> insert into app.c2 values (1)
+ERROR 22012: division by zero
+CONTEXT: SQL function "inl" during inlining
+CONTEXT: SQL function "inl2" during inlining
+
+> select 1::app.d1
+ERROR 22012: division by zero
+CONTEXT: SQL function "fails" statement 1
+CONTEXT: SQL function "most" statement 1
+
+> create function app.st(p int) returns int language sql stable strict as 'select 1 / 0 + p from app.o limit 1'
+-- CREATE FUNCTION
+
+> create table app.a1(k int check (k > 0 or app.most(k) > 0))
+-- CREATE TABLE
+
+> create table app.a2(k int check (k > 0 or app.inl(k) > 0))
+-- CREATE TABLE
+
+> create table app.a3(k int check (case when k > 0 then true else app.st(k) > 0 end), l int default app.st(1))
+-- CREATE TABLE
+
+> create table app.a4(k int check (coalesce(k, app.most(k)) > 0))
+-- CREATE TABLE
+
+> create domain app.d3 as int check (value > 0 or app.most(value) > 0)
+-- CREATE DOMAIN
+
+> create table app.a5(k app.d3)
+-- CREATE TABLE
+
+> create function app.im(p int) returns int language sql immutable as 'select 1 / 0 + p from app.o limit 1'
+-- CREATE FUNCTION
+
+> create table app.a6(k int, g int generated always as (case when k > 0 then k else app.im(k) end) stored)
+-- CREATE TABLE
+
+> create index on app.a6 ((case when k > 0 then k else app.im(k) end))
+-- CREATE INDEX
+
+> insert into app.a1 values (1)
+-- INSERT 0 1
+
+> insert into app.a2 values (1)
+ERROR 22012: division by zero
+CONTEXT: SQL function "inl" during inlining
+
+> insert into app.a3 values (1, 1)
+-- INSERT 0 1
+
+> insert into app.a4 values (1)
+-- INSERT 0 1
+
+> insert into app.a5 values (1)
+-- INSERT 0 1
+
+> insert into app.a6 values (1)
+-- INSERT 0 1
+
+> copy app.a1 from stdin
+>> 2
+-- COPY 1
+
+> copy app.a2 from stdin
+>> 2
+ERROR 22012: division by zero
+CONTEXT: SQL function "inl" during inlining
+CONTEXT: COPY a2, line 1: "2"
+
+> copy app.a3 (k, l) from stdin
+>> 2	2
+-- COPY 1
+
+> copy app.a3 (k) from stdin
+-- COPY 0
+
+> copy app.a4 from stdin
+>> 2
+-- COPY 1
+
+> copy app.a5 from stdin
+>> 2
+-- COPY 1
+
+> copy app.a6 (k) from stdin
+>> 2
+-- COPY 1
+
+> update app.a1 set k = k + 1
+-- UPDATE 2
+
+> insert into app.a1 values (-1)
+ERROR 22012: division by zero
+CONTEXT: SQL function "fails" statement 1
+CONTEXT: SQL function "most" statement 1
+
+> copy app.a5 from stdin
+>> -1
+ERROR 22012: division by zero
+CONTEXT: SQL function "fails" statement 1
+CONTEXT: SQL function "most" statement 1
+CONTEXT: COPY a5, line 1, column k: "-1"
+
+> insert into app.a6 values (-1)
+ERROR 22012: division by zero
+CONTEXT: SQL function "im" statement 1
+
+> select (select count(*) from app.a1), (select count(*) from app.a2), (select count(*) from app.a3), (select count(*) from app.a4), (select count(*) from app.a5), (select sum(g) from app.a6)
+count:int8 | count:int8 | count:int8 | count:int8 | count:int8 | sum:int8
+2 | 0 | 2 | 2 | 2 | 3
+-- SELECT 1
+
+> set search_path = app
+-- SET
+
+> insert into app.d(c) values (1), (2)
+-- INSERT 0 2
+
+> insert into app.d(c) values (-10)
+ERROR 23514: new row for relation "d" violates check constraint "k"
+DETAIL: Failing row contains (-10, null).
+OBJECTS: schema=app table=d constraint=k
+
+> insert into app.r values (6), (7)
+ERROR 23514: new row for relation "r" violates check constraint "r_c_check"
+DETAIL: Failing row contains (7).
+OBJECTS: schema=app table=r constraint=r_c_check
+
+> insert into app.n values (1, 1)
+-- INSERT 0 1
+
+> insert into app.n values (-8, 1)
+ERROR 23514: value for domain dn violates check constraint "dn_check"
+OBJECTS: schema=app datatype=dn constraint=dn_check
+
+> select c from app.d order by c
+c:int4
+1
+2
+-- SELECT 2
+
+> set search_path = ''
+-- SET
+
+> update app.d set c = 3 where c = 5
+-- UPDATE 0
+
+> update app.d set c = 3 where c = 1
+ERROR 42P01: relation "m" does not exist
+QUERY: select max(x) + $1 from m (at 25)
+CONTEXT: SQL function "f1" during inlining
+
+> update app.n set e = 2
+-- UPDATE 1
+
+> select c from app.d order by c
+c:int4
+1
+2
+-- SELECT 2
+
+> drop schema app cascade
+NOTICE 00000: drop cascades to 31 other objects
+DETAIL: drop cascades to table app.m
+DETAIL: drop cascades to function app.f1(integer)
+DETAIL: drop cascades to function app.f3()
+DETAIL: drop cascades to table app.d
+DETAIL: drop cascades to table app.r
+DETAIL: drop cascades to table app.z
+DETAIL: drop cascades to type app.dn
+DETAIL: drop cascades to table app.n
+DETAIL: drop cascades to table app.p
+DETAIL: drop cascades to function app.inv(integer)
+DETAIL: drop cascades to type app.di
+DETAIL: drop cascades to table app.i
+DETAIL: drop cascades to table app.o
+DETAIL: drop cascades to function app.fails(integer)
+DETAIL: drop cascades to function app.most(integer)
+DETAIL: drop cascades to function app.inl(integer)
+DETAIL: drop cascades to function app.inl2(integer)
+DETAIL: drop cascades to type app.d1
+DETAIL: drop cascades to type app.d2
+DETAIL: drop cascades to table app.c1
+DETAIL: drop cascades to table app.c2
+DETAIL: drop cascades to table app.c3
+DETAIL: drop cascades to function app.st(integer)
+DETAIL: drop cascades to table app.a1
+DETAIL: drop cascades to table app.a2
+DETAIL: drop cascades to table app.a3
+DETAIL: drop cascades to table app.a4
+DETAIL: drop cascades to type app.d3
+DETAIL: drop cascades to table app.a5
+DETAIL: drop cascades to function app.im(integer)
+DETAIL: drop cascades to table app.a6
+-- DROP SCHEMA
+

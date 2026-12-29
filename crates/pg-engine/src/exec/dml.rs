@@ -4138,7 +4138,8 @@ pub fn update_row_rls(
     if t.foreign.is_none() {
         check_partition(rules, &new, ctx)?;
     }
-    check_row_rls(rules, rls, &new, ctx)?;
+    let kept: Vec<usize> = rules.untouched.iter().copied().filter(|&i| same_image(old.get(i), new.get(i))).collect();
+    check_row_except(rules, RowRls::of(rls), &new, &kept, ctx)?;
     refuse_unbuilt(rules, Some(old), &new, ctx)?;
     if t.foreign.is_some() && crate::ext::postgres_fdw::scan::is_postgres_fdw(&ctx.catalog(), t) {
         return crate::ext::postgres_fdw::modify::update(t, dkey, old, new, ctx);

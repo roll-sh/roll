@@ -1281,6 +1281,10 @@ pub struct TableRules {
     pub defaults: Vec<Option<Expr>>,
     /// The columns whose default can't be bound, and why: only a statement that uses it fails (`needs`).
     pub late: Vec<(usize, crate::error::Error)>,
+    /// The columns whose domain's CHECK can't be bound: fails the first value of one, and a statement whose plan coerces to it.
+    pub late_domains: Vec<(usize, crate::error::Error)>,
+    /// The columns of domains that no UPDATE of the statement sets (`assigned`): a value they keep isn't checked again.
+    pub untouched: Vec<usize>,
     /// Generated (stored) column expressions over the row.
     pub generated: Vec<Option<Expr>>,
     /// CHECK constraints: (name, expr over the row).
@@ -1313,6 +1317,12 @@ impl TableRules {
             Some((_, e)) if self.defaults[i].as_ref().is_some_and(crate::sql::expr::is_raising) => Err(e.clone()),
             _ => Ok(()),
         }
+    }
+
+    /// An UPDATE that assigns the columns of which `set` says so: only those are coerced to their domains (18.6 has the
+    /// coercion in the target list). A value of another may break its domain, by a CHECK that is NOT VALID.
+    pub fn assigned(&mut self, set: impl Fn(usize) -> bool) {
+        self.untouched = (0..self.domain_checks.len()).filter(|&i| self.domain_checks[i].is_some() && !set(i)).collect();
     }
 
     /// Only its generated columns' domains are checked as a row is stored: COPY checks the others' as
