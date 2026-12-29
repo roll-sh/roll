@@ -1136,3 +1136,29 @@ s1: SELECT * FROM logged
 s1: COMMIT
 s1: DROP TABLE begun, logged
 s1: DROP FUNCTION public.logs
+== a bound statement calls a function that another session has replaced as the transaction knows it: the new one once it has taken a lock
+s1: CREATE TABLE other(a int)
+s1: CREATE FUNCTION public.was() RETURNS int LANGUAGE sql VOLATILE AS 'SELECT 1 + 0 * count(*)::int FROM pg_class'
+s1: CREATE FUNCTION public.pwas() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN 1; END'
+s1: \parse a SELECT public.was()
+s1: \parse b SELECT public.pwas()
+s1: BEGIN
+s1: \bind a pa
+s1: \bind b pb
+s1: \sync
+s2: CREATE OR REPLACE FUNCTION public.was() RETURNS int LANGUAGE sql VOLATILE AS 'SELECT 5 + 0 * count(*)::int FROM pg_class'
+s2: CREATE OR REPLACE FUNCTION public.pwas() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN 5; END'
+s1: SELECT * FROM other
+s1: \execute pa
+s1: \execute pb
+s1: \sync
+s1: COMMIT
+s1: BEGIN
+s1: \bind b pb
+s1: \sync
+s2: CREATE OR REPLACE FUNCTION public.pwas() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN 9; END'
+s1: \execute pb
+s1: \sync
+s1: COMMIT
+s1: DROP TABLE other
+s1: DROP FUNCTION public.was, public.pwas
