@@ -31,9 +31,10 @@ export function moved(ids: readonly string[], from: number, to: number): string[
  * Rows a person puts in their own order: press one and drag it, the others make room as it passes
  * them, and it settles where it's let go (Escape puts it back). ⌥↑ and ⌥↓ move the focused one a
  * step. Spread `list` on the element that holds the rows, and give each row `data-row={id}`;
- * `onMove` gets every row's id in the new order. A finger scrolls the list, as it always did.
+ * `onMove` gets every row's id in the new order, and `onDrop` the row let go over something that takes
+ * one (`data-takes`). A finger scrolls the list, as it always did.
  */
-export function useReorder(onMove: (ids: string[], id: string) => void) {
+export function useReorder(onMove: (ids: string[], id: string) => void, onDrop?: (id: string, to: string) => void) {
   const ref = useRef<HTMLElement | null>(null);
   const [said, setSaid] = useState("");
   const stop = useRef<(() => void) | null>(null);
@@ -58,6 +59,7 @@ export function useReorder(onMove: (ids: string[], id: string) => void) {
     let y = startY;
     let to = from;
     let on = false;
+    let over: HTMLElement | null = null;
     let frame = 0;
     let scrolled = scroller?.scrollTop ?? 0;
     const scroll0 = scrolled;
@@ -105,6 +107,11 @@ export function useReorder(onMove: (ids: string[], id: string) => void) {
       if (!on) begin();
       ev.preventDefault();
       place();
+      const under = (onDrop && document.elementFromPoint?.(ev.clientX, ev.clientY)?.closest<HTMLElement>("[data-takes]")) || null;
+      if (under === over) return;
+      if (over) delete over.dataset.over;
+      if (under) under.dataset.over = "";
+      over = under;
     };
     const end = (drop: boolean) => {
       removeEventListener("pointermove", move);
@@ -114,6 +121,8 @@ export function useReorder(onMove: (ids: string[], id: string) => void) {
       removeEventListener("keydown", key, true);
       cancelAnimationFrame(frame);
       stop.current = null;
+      const onto = drop && over?.dataset.takes;
+      if (over) delete over.dataset.over;
       if (!on) return;
       document.documentElement.classList.remove("reordering");
       const ids = all.map(idOf);
@@ -124,7 +133,8 @@ export function useReorder(onMove: (ids: string[], id: string) => void) {
       }
       delete list.dataset.reordering;
       delete row.dataset.lifted;
-      if (drop && to !== from) {
+      if (onto) onDrop!(ids[from], onto);
+      else if (drop && to !== from) {
         flushSync(() => {
           onMove(moved(ids, from, to), ids[from]);
           say(to, ids.length);

@@ -417,7 +417,9 @@ one budget holds everything that clients make the node keep in memory:
 
 Not counted, but bounded: the rows of one step of a scan, 256 at most. Read through a secondary index each may lie in a
 block of its own, which is 8 MB. A value's bytes know what they are a part of (`mysql_types::Text`), and whoever keeps a
-row counts that; if its texts are together less than half of it they are copied out first (`Charge::keep`). Whoever forgets to copy counts the
+row counts that; if its texts are together less than half of it they are copied out first (`Charge::keep`). A sort copies
+them only where it keeps few rows of a block (`exec/near.rs`), and counts the blocks it keeps, each once. Until it has
+looked, the rows of the last 32 blocks aren't counted for them, 1 to 2 MB for each sort. Whoever forgets to copy counts the
 blocks, so it goes to disk early or is refused, and never holds what nobody counted. `mysql-engine/tests/kept.rs`
 compares what is kept with what is counted, for every way to keep a row.
 

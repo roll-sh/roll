@@ -264,7 +264,7 @@ impl Control {
                     Duration::from_millis(50)
                 }
                 Ok(Route::Forward(n)) => match connect(HopTo { node: n.url.clone(), host: host.to_string(), client: somewhere(peer) }).await {
-                    Ok(io) => return Located::Elsewhere(io),
+                    Ok(io) => return Located::Elsewhere(Box::new(cluster.attach(&n.url, io))),
                     Err(e) => {
                         tracing::debug!(endpoint, node = n.url, error = %e, "reaching an endpoint's node failed");
                         cluster.forget(&key);

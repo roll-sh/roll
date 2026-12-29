@@ -2,7 +2,7 @@
 
 use super::sort::{Sorter, compare};
 use super::spill::{Kept, List, Reader};
-use super::work::Charge;
+use super::work::{Charge, in_blocks};
 use super::{Block, Cx, one_key, stored};
 use crate::plan::{Edge, Expr, ExprKind, Order, Window, WindowFunction, WindowKind};
 use crate::typing;
@@ -76,8 +76,8 @@ pub async fn run(windows: &[Window], mut rows: Arc<Kept>, cx: &mut Cx<'_>, block
                     charge.clear();
                 }
                 its = partition;
-                charge.row(&row)?;
-                charge.row(&order)?;
+                // (Their blocks count for the sort, which is there as long as its rows are.)
+                charge.add(in_blocks(&row) + in_blocks(&order))?;
                 let mut rest = row.split_off(width).into_iter();
                 let args = w.functions.iter().map(|f| {
                     let values = rest.by_ref().take(f.args().len()).collect();

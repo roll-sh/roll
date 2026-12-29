@@ -109,12 +109,13 @@ impl code_control::Platform for BotPlatform {
         }
     }
 
-    fn marks(&self, grant: &str) -> (code_control::Marked, code_control::Marked) {
+    fn marks(&self, grant: &str) -> Result<(code_control::Marked, code_control::Marked), String> {
         let now = code_sql::now_ms();
         let live = |m: code_control::Marked| m.filter(|(at, _)| now - at < roll_access::flow::WINDOW_MS);
         match self.access.store.get(grant) {
-            Ok(g) => (live(g.taint.untrusted), live(g.taint.private)),
-            Err(_) => (None, None),
+            Ok(g) => Ok((live(g.taint.untrusted), live(g.taint.private))),
+            Err(roll_access::Error::NotFound(_)) => Ok((None, None)),
+            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -300,7 +301,12 @@ impl roll_access::turns::GrantEvents for BotGrantEvents {
     /// On roll-access's blocking thread, before the answer that set the mark goes out: the turn
     /// holds outside text for good by then.
     fn marked(&self, grant: &str, untrusted: bool, what: &str) {
-        let Some(code) = self.0.upgrade() else { return };
-        code.platform_marked(grant, untrusted, what);
+        let _ = self.keeps_mark(grant, untrusted, what);
+    }
+
+    fn keeps_mark(&self, grant: &str, untrusted: bool, what: &str) -> bool {
+        // (roll code gone: nothing of the turn's goes on there.)
+        let Some(code) = self.0.upgrade() else { return true };
+        code.platform_marked(grant, untrusted, what).inspect_err(|e| tracing::warn!(grant, error = %e, "marking a turn as its grant is")).is_ok()
     }
 }

@@ -9,7 +9,7 @@ use super::turns::{self, Turns};
 use crate::api::Killer;
 use crate::kept::{Room, no_memory};
 use budget::{Hold, Share, Who};
-use mysql_types::{Error, Host, Result, Row, Value, Whole};
+use mysql_types::{Error, Host, Result, Row, Text, Value, Whole};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -258,16 +258,26 @@ impl Charge {
     }
 
     /// The same of a row that stays when its batch is gone. **Whoever keeps rows takes them in by this**: a text that was read
-    /// is a part of the block it was read from, and would keep all of that (`tests/kept.rs`).
+    /// is a part of the block it was read from, and would keep all of that (`tests/kept.rs`). A sort does it by [`super::near`].
     pub fn keep(&mut self, row: &mut [Value]) -> Result<()> {
+        self.take_in(row, false)
+    }
+
+    /// The same for whoever sees to the blocks of all its rows together ([`super::near`]): their texts stay there, and only what is
+    /// in them is counted, [`in_blocks`].
+    pub fn keep_in_blocks(&mut self, row: &mut [Value]) -> Result<()> {
+        self.take_in(row, true)
+    }
+
+    fn take_in(&mut self, row: &mut [Value], blocks: bool) -> Result<()> {
         let (mut at, mut bytes) = (0, size_of::<Row>() + std::mem::size_of_val(row));
         while at < row.len() {
-            let (end, _, kept) = group(row, at);
-            bytes += kept;
-            at = end;
+            let g = group(row, at, blocks);
+            bytes += g.kept;
+            at = g.end;
         }
         self.add(bytes)?;
-        leave_little(row);
+        leave(row, blocks);
         Ok(())
     }
 
@@ -389,35 +399,72 @@ pub fn row_size(row: &[Value]) -> usize {
     size_of::<Row>() + std::mem::size_of_val(row) + row.iter().map(|v| its.holds(v)).sum::<usize>()
 }
 
+/// A text that is a part of a block, and not of something larger.
+pub fn in_a_block(v: &Value) -> Option<&Text> {
+    match v {
+        Value::Bytes(b) if b.within_what().is_some() && b.holds() <= mysql_types::BLOCK => Some(b),
+        _ => None,
+    }
+}
+
+/// What a row that is kept takes beside the blocks its texts are in, which somebody counts for all rows.
+pub fn in_blocks(row: &[Value]) -> usize {
+    passing(row)
+}
+
 /// What a row on its way has: [`Together::passes`].
 pub fn passing(row: &[Value]) -> usize {
     let mut its = Together::default();
     size_of::<Row>() + std::mem::size_of_val(row) + row.iter().map(|v| its.passes(v)).sum::<usize>()
 }
 
-/// The value at `at` and those behind it that are parts of the same bytes: up to where, what those are, and what is kept of
-/// them. If that is the smaller half they are copied, so it's never more than twice what they have.
-fn group(row: &[Value], at: usize) -> (usize, usize, usize) {
-    let (mut its, mut end) = (Together::default(), at + 1);
-    let (holds, mut has) = (its.holds(&row[at]), row[at].heap_size());
-    while holds > has && let Some(v) = row.get(end) && its.holds(v) == 0 {
-        has += v.heap_size();
+/// Values of a row that are parts of the same bytes.
+struct Group {
+    /// Up to where they go.
+    end: usize,
+    /// They are together the smaller half of what they are parts of, and are copied.
+    little: bool,
+    /// What is kept of them: never more than twice what they have.
+    kept: usize,
+}
+
+/// The value at `at` and those behind it that are parts of the same bytes. `blocks`: parts of a block aren't asked for that, and
+/// have what they have; they may stand between the others.
+fn group(row: &[Value], at: usize, blocks: bool) -> Group {
+    let apart = |v: &Value| blocks && in_a_block(v).is_some();
+    let first = row[at].heap_size();
+    if apart(&row[at]) {
+        return Group { end: at + 1, little: false, kept: first };
+    }
+    let mut its = Together::default();
+    let (holds, mut has, mut between, mut end) = (its.holds(&row[at]), first, 0, at + 1);
+    while holds > first && let Some(v) = row.get(end) {
+        if apart(v) {
+            between += v.heap_size();
+        } else if its.holds(v) == 0 {
+            has += v.heap_size();
+        } else {
+            break;
+        }
         end += 1;
     }
-    (end, holds, if holds > 2 * has { has } else { holds })
+    let little = holds > 2 * has;
+    Group { end, little, kept: between + if little { has } else { holds } }
 }
 
 /// Texts of a row that are together the smaller half of what they are parts of get memory of their own.
 pub fn leave_little(row: &mut [Value]) {
+    leave(row, false);
+}
+
+fn leave(row: &mut [Value], blocks: bool) {
     let mut at = 0;
     while at < row.len() {
-        let (end, holds, kept) = group(row, at);
-        if kept < holds {
-            for v in &mut row[at..end] {
-                v.leave();
-            }
+        let g = group(row, at, blocks);
+        if g.little {
+            row[at..g.end].iter_mut().filter(|v| !(blocks && in_a_block(v).is_some())).for_each(Value::leave);
         }
-        at = end;
+        at = g.end;
     }
 }
 
@@ -542,6 +589,27 @@ mod tests {
         // What isn't a part of anything counts by itself.
         let own = [Value::Bytes(Text::copied(&[b'a'; 1000])), Value::Bytes(Text::copied(&[b'b'; 1000]))];
         assert!((2000..2000 + few).contains(&row_size(&own)));
+    }
+
+    /// What a sort takes for a row is what it gives back, whatever stands beside what in it.
+    #[test]
+    fn a_row_in_blocks_counts_the_same_before_and_after() {
+        let part = |size: usize, len: usize| Text::from(vec![b'x'; size]).part(..len);
+        let (large, other) = (Text::from(vec![b'l'; 100 << 10]), Text::from(vec![b'o'; 90 << 10]));
+        let block = || Value::Bytes(part(mysql_types::BLOCK, 50));
+        let of = |t: &Text, from: usize, len: usize| Value::Bytes(t.part(from..from + len));
+        for mut row in [
+            vec![of(&large, 0, 40 << 10), block(), of(&large, 50 << 10, 40 << 10)],
+            vec![of(&large, 0, 1000), block(), Value::Null, of(&large, 5000, 1000), of(&other, 0, 80 << 10), block()],
+            vec![block(), Value::Int(1), block(), of(&other, 0, 10)],
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut charge = Charge::new(&Budget::new(Work::new(WorkOptions::new(dir.path())).unwrap(), None));
+            let blocks = row.iter().filter(|v| in_a_block(v).is_some()).count();
+            charge.keep_in_blocks(&mut row).unwrap();
+            assert_eq!(charge.bytes(), in_blocks(&row), "{} values", row.len());
+            assert_eq!(row.iter().filter(|v| in_a_block(v).is_some()).count(), blocks, "what is in blocks stays there");
+        }
     }
 
     /// **The guarantee, whatever an operator does**: one that keeps rows and forgets that its texts are parts of something

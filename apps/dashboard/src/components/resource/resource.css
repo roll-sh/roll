@@ -684,7 +684,6 @@ button.rp-state:hover {
   gap: 14px;
   max-width: calc(100% - 32px);
   padding: 7px 8px 7px 14px;
-  border: 1px solid var(--pop-line);
   border-radius: 11px;
   background: var(--popover);
   box-shadow: var(--pop-shadow);
