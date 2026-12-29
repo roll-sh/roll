@@ -279,10 +279,10 @@ impl Binder<'_, '_> {
                     let (n, mode) = d.look_expr()?.apart();
                     let over = self.cat.when_table(&trig).filter(|w| w.oid != t.oid);
                     Some(match over {
-                        None => self.with_mode(mode, |b| b.bind_trigger_when(t, &n, true)).0?,
+                        None => self.as_run(|b| b.with_mode(mode, |b| b.bind_trigger_when(t, &n, true)).0)?,
                         Some(over) => {
                             let of = self.rows_of.replace((over.oid, t.oid));
-                            let e = self.with_mode(mode, |b| b.bind_trigger_when(&over, &n, false)).0;
+                            let e = self.as_run(|b| b.with_mode(mode, |b| b.bind_trigger_when(&over, &n, false)).0);
                             self.rows_of = of;
                             let e = e?;
                             self.when_on_partition(e, &over, t)?
@@ -327,6 +327,14 @@ impl Binder<'_, '_> {
                 self.perms.funcs.push(f);
             }
         }
+        r
+    }
+
+    /// `f` with `planned_as_run` set.
+    fn as_run<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let was = std::mem::replace(&mut self.planned_as_run, true);
+        let r = f(self);
+        self.planned_as_run = was;
         r
     }
 
@@ -395,7 +403,7 @@ impl Binder<'_, '_> {
             generated.push(match &c.generated {
                 Some(d) => {
                     let before = self.perms.funcs.len();
-                    let e = self.bind_def_at(Place::Generated(t, &c.ty, &c.name), d)?;
+                    let e = self.as_run(|b| b.bind_def_at(Place::Generated(t, &c.ty, &c.name), d))?;
                     let called: Vec<u32> = self.perms.funcs[before.min(self.perms.funcs.len())..].to_vec();
                     self.perms.gen_funcs.extend(called);
                     Some(e)
@@ -413,7 +421,7 @@ impl Binder<'_, '_> {
         let mut checks = Vec::new();
         for (name, d) in t.enforced_checks() {
             self.stale_rows.clear();
-            let mut e = self.bind_def_at(Place::Check(t), d)?;
+            let mut e = self.as_run(|b| b.bind_def_at(Place::Check(t), d))?;
             // (ExecRelCheck initializes the whole expression, once a row is checked.)
             if let Some(stale) = std::mem::take(&mut self.stale_rows).into_iter().find(|r| r.is_in(&e)) {
                 e = crate::sql::expr::raising(stale.error, DataType::Bool);

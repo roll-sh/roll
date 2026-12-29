@@ -1138,6 +1138,9 @@ pub struct Binder<'b, 'a> {
     /// Binding the arms of a CASE: a constant call that fails stays a call until the CASE
     /// knows which arms are reachable (eval_const_expressions never simplifies the others).
     pub(crate) defer_fold: bool,
+    /// Binding a table's CHECK, generated column or trigger's WHEN for a statement that writes the table: 18.6 plans those as
+    /// the statement starts to run, not with it, so the functions they call are read and folded under the settings of the Execute.
+    pub(crate) planned_as_run: bool,
     /// The statement is only analyzed (a Parse, a Describe): immutable PL/pgSQL calls over
     /// constants, which the planner would run, stay calls (`Procs::deferred`).
     pub defer_procs: bool,
@@ -1474,6 +1477,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             planned_in_analysis: 0,
             unplanned_subs: Default::default(),
             defer_fold: false,
+            planned_as_run: false,
             defer_procs: false,
             skip_procs: false,
             nothing_runs: false,
