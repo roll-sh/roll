@@ -51329,3 +51329,8 @@ The same as a371-102 for DISTINCT: with a nondeterministic COLLATE inside a subq
 also a deterministic one, and `DistinctNode` compares by it. A set operation over a UNION ALL of two columns under different collations is named so too (`colls::plan_col_any`; rv-a371-5, left102.py). Test locale a371_distinct_union_all.
 
 `order_of` no longer gives a hash join's or a nested loop's inner column the outer's order where the two are equal under a nondeterministic collation. No plan claimed that order; it is a guard for the ones to come. (a371-101; asked for by rv-a371-5)
+
+The same for a GROUP BY (a371-91, found by rv-a371-5): `runs_sorted` asks the grouping's own estimate (`agg_estimate`), as the node does; grouping sets give no order. Before, rows were lost with hashed grouping, sorts, hash joins and nested loops all
+disabled; with default settings neither 247 random queries nor the reviewer's showed it. Test locale a371_group_not_sorted.
+It looks through a LIMIT too, and the first estimate asked for is the one a grouping runs by: so the LIMIT's say comes first there as well (`note_below_limit`, which the LIMIT's own node calls). Without that a grouping of two keys under a LIMIT ran hashed
+over the whole table with default settings, 98 ms for 1.4, and the LIMIT took other groups than 18.6 (rv-a371-5; EXPLAIN ANALYZE didn't show it). Golden a371_limit_group_below_setop.

@@ -1,0 +1,21 @@
+CREATE DATABASE locale_gn LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C' TEMPLATE template0;
+\c locale_gn
+CREATE TABLE s (d text, n int);
+CREATE TABLE t (d text, n int);
+INSERT INTO s SELECT (array['a', 'A', 'b', 'B', '_x', 'e'])[1 + (x * 5) % 6], x % 7 FROM generate_series(1, 11) x;
+INSERT INTO t SELECT (array['a', 'A', 'b', 'B', '_x', 'e'])[1 + (x * 7) % 6], x % 7 FROM generate_series(1, 9) x;
+CREATE INDEX ON s (d);
+CREATE INDEX ON t (d);
+CREATE INDEX ON t (n);
+VACUUM ANALYZE s;
+VACUUM ANALYZE t;
+SET enable_hashagg = off;
+SET enable_hashjoin = off;
+SELECT d FROM s INTERSECT ALL SELECT a.k FROM (SELECT d k, max(d) o FROM t GROUP BY d) a LEFT JOIN s j ON j.d = a.k ORDER BY 1;
+SELECT count(*) FROM (SELECT d FROM s EXCEPT SELECT a.k FROM (SELECT d k, max(d) o FROM t GROUP BY d) a LEFT JOIN s j ON j.d = a.k) z;
+SET enable_sort = off;
+SET enable_nestloop = off;
+SELECT count(*) FROM (SELECT k FROM (SELECT x.d k, x.d o FROM s x FULL JOIN t y ON x.d = y.d ORDER BY 1) l INTERSECT ALL SELECT k FROM (SELECT q22.k, q22.o FROM (SELECT k, o FROM (SELECT k, max(o) o FROM (SELECT x.d k, x.d o FROM t x FULL JOIN t y ON x.d = y.d AND x.n = y.n) q20 GROUP BY k) q21 OFFSET 0) q22 LEFT JOIN s j22 ON j22.d = q22.k) m) z;
+SELECT count(*) FROM (SELECT d FROM s INTERSECT ALL SELECT q.k FROM (SELECT k, max(o) o FROM (SELECT x.d k, x.d o FROM t x FULL JOIN t y ON x.d = y.d AND x.n = y.n) q20 GROUP BY k OFFSET 0) q LEFT JOIN s j ON j.d = q.k) z;
+SELECT count(*) FROM (SELECT d FROM s INTERSECT ALL SELECT q.k FROM (SELECT k, count(DISTINCT o) o FROM (SELECT x.d k, x.d o FROM t x FULL JOIN t y ON x.d = y.d AND x.n = y.n) q20 GROUP BY k OFFSET 0) q LEFT JOIN s j ON j.d = q.k) z;
+SELECT count(*) FROM (SELECT d FROM s INTERSECT ALL SELECT q.k FROM (SELECT k, max(o) o FROM (SELECT x.d k, x.d o FROM t x FULL JOIN t y ON x.d = y.d AND x.n = y.n) q20 GROUP BY GROUPING SETS ((k), ()) OFFSET 0) q LEFT JOIN s j ON j.d = q.k) z;
