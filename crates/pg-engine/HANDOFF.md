@@ -50775,3 +50775,8 @@ Also: a scroll cursor that takes a scan's conditions off to ask them above it ch
 `DELETE FROM b WHERE NOT EXISTS (SELECT 1 FROM c WHERE c.id = 4 AND c.k = b.x AND nextval('s') > 2)` deleted 20 rows, 18.6 deletes 18: the sub-select was joined, its function called once a row of c and not once a row of b. convert_EXISTS_sublink_to_join refuses a volatile WHERE, a sub-select's in it too. `Written::exists`
 (sql/binder/mod.rs) asks that of the WHERE as bound (`volatile_where`), before anything of it is folded; the select list and a JOIN's ON don't count. An IN is a join all the same, there as here. Golden `a368_exists_volatile`. Was "Open" in a368-50's section.
 **Open**: a SQL function without a mark whose body isn't volatile is a SubPlan in 18.6; here its body is in its place by then and the EXISTS is joined: the same rows.
+
+## tableoid in a trigger's WHEN is the row's table, and is written back by name (agent 368, cand/a368-55, 2026-12-29)
+
+`WHEN (new.tableoid = 'p1'::regclass)`: the condition was bound over OLD's and NEW's columns only, and tableoid became the number of the table named when it was bound. pg_get_triggerdef gave `'20699'::oid`, so a restored trigger fired always or never; and a partitioned table's trigger compared its own number, not the partition's, in every partition.
+`bind_trigger_when` (sql/binder/place.rs) puts both rows' system columns after NEW's; `when_ok` fills in the table the trigger is fired on. Golden `a368_trigger_when_tableoid`. **Open**: ctid, xmin and the others in a WHEN are 42703 as before (18.6 has them after the row is written); pg_trigger.tgqual still shows the number.

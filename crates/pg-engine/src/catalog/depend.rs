@@ -1311,6 +1311,8 @@ fn derived_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> 
                 // (A whole-row `OLD.*` depends on no column: its columns are counted out.)
                 let mut uses: std::collections::BTreeMap<usize, i64> = Default::default();
                 e.walk(&mut |x| match x {
+                    // (A system column is no column to depend on.)
+                    Expr::Col(i, _) if *i >= 2 * n => {}
                     Expr::Col(i, _) => *uses.entry(i % n).or_default() += 1,
                     Expr::Row(items, _) if crate::sql::binder::is_whole_row(x) => {
                         for it in items {

@@ -2389,8 +2389,9 @@ pub(crate) fn print_at<'b, 'a>(
     };
     if matches!(place, Place::When(_)) {
         // (pg_get_triggerdef: columns as `old.x` / `new.x`.)
-        let cols: Vec<String> =
+        let mut cols: Vec<String> =
             ["old", "new"].iter().flat_map(|r| table.columns.iter().map(move |c| format!("{r}.{}", quote_ident(&c.name)))).collect();
+        cols.extend(["old", "new"].iter().flat_map(|r| crate::exec::scan::SYS_COLS.iter().map(move |(c, _)| format!("{r}.{c}"))));
         return deparse(&bind_shown(b, place, node)?, &cols, ctx, pretty);
     }
     // (System columns, `tableoid`, follow the table's: `bind_here_over`.)

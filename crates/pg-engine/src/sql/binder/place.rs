@@ -7,6 +7,7 @@
 use super::{Binder, Clause, Level, Scope, ast, derived_rel, table_rel};
 use crate::catalog::{Def, Table};
 use crate::error::Result;
+use crate::exec::scan::{NUM_SYS_COLS, TABLEOID};
 use crate::sql::expr::Expr;
 use crate::sql::plan::OutCol;
 use crate::types::DataType;
@@ -204,6 +205,10 @@ impl Binder<'_, '_> {
         let (n, width) = (over.columns.len(), t.columns.len());
         e.transform(&mut |x| {
             let Expr::Col(i, _) = x else { return Ok(x) };
+            // (OLD's and NEW's system columns.)
+            if i >= 2 * n {
+                return Ok(x.shift_cols(2 * (width as isize - n as isize)));
+            }
             let c = &over.columns[i % n];
             let at = t.column_index(&c.name).ok_or_else(|| crate::error::internal(format!("partition \"{}\" has no column \"{}\"", t.name, c.name)))?;
             let e = rel.cols[at].expr.clone();
@@ -213,8 +218,16 @@ impl Binder<'_, '_> {
 
     /// A trigger's WHEN condition: OLD's columns at 0.., NEW's after them. To fire it (`firing`), its
     /// virtual generated columns read as their expressions over the row, as ExecInitExpr gets them
-    /// expanded (what it depends on is the columns as written).
+    /// expanded (what it depends on is the columns as written). OLD's system columns come after both, NEW's after those: of them
+    /// tableoid can be read, the others are no columns here.
     pub(crate) fn bind_trigger_when(&mut self, t: &Arc<Table>, n: &Node, firing: bool) -> Result<Expr> {
+        let e = self.bind_when(t, n, firing, true)?;
+        let own = 2 * t.columns.len();
+        let known = |c: usize| c < own || (c - own) % NUM_SYS_COLS == TABLEOID;
+        if e.columns().into_iter().all(known) { Ok(e) } else { self.bind_when(t, n, firing, false) }
+    }
+
+    fn bind_when(&mut self, t: &Arc<Table>, n: &Node, firing: bool, sys: bool) -> Result<Expr> {
         let mut rels = Vec::new();
         for (name, at) in [("old", 0), ("new", t.columns.len())] {
             let mut rel = table_rel(t, name, None);
@@ -222,7 +235,9 @@ impl Binder<'_, '_> {
             if firing {
                 self.virtual_columns(t, &mut rel)?;
             }
-            rels.append(&mut Scope { rels: vec![rel] }.shifted(at).rels);
+            let mut one = Scope { rels: vec![rel] }.shifted(at).rels;
+            one[0].sys_col = sys.then_some(2 * t.columns.len() + if at == 0 { 0 } else { NUM_SYS_COLS });
+            rels.append(&mut one);
         }
         // (`OLD.a` in a trigger function's UPDATE isn't ambiguous: a level of its own.)
         self.level_of_its_own(Scope { rels }, |b| {

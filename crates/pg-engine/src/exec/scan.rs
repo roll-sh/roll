@@ -200,6 +200,9 @@ pub const SYS_COLS: [(&str, crate::types::DataType); NUM_SYS_COLS] = [
     ("tableoid", crate::types::DataType::Oid),
 ];
 
+/// Where tableoid is among `SYS_COLS`.
+pub const TABLEOID: usize = NUM_SYS_COLS - 1;
+
 /// A stable tuple id for a row key (rows don't move physically, so it's derived from the key).
 pub fn ctid_of(key: &[u8]) -> Value {
     let mut h: u64 = 0xcbf29ce484222325;

@@ -1,0 +1,45 @@
+-- tableoid in a trigger's WHEN: the row's own table when it fires, its name when it is printed.
+CREATE TABLE twt_log (tg text, tab text, id int);
+CREATE FUNCTION twt_f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO twt_log VALUES (tg_name, tg_table_name, coalesce(new.id, old.id)); RETURN NULL; END';
+CREATE TABLE twt_p (x int, id int, k int) PARTITION BY LIST (k);
+ALTER TABLE twt_p DROP COLUMN x;
+CREATE TABLE twt_p1 PARTITION OF twt_p FOR VALUES IN (1);
+CREATE TABLE twt_p2 (k int, id int);
+ALTER TABLE twt_p ATTACH PARTITION twt_p2 DEFAULT;
+CREATE TRIGGER a_ins AFTER INSERT ON twt_p FOR EACH ROW WHEN (new.tableoid = 'twt_p1'::regclass) EXECUTE FUNCTION twt_f();
+CREATE TRIGGER b_ins AFTER INSERT ON twt_p FOR EACH ROW WHEN (new.tableoid <> 'twt_p1'::regclass AND new.id > 0) EXECUTE FUNCTION twt_f();
+CREATE TRIGGER c_upd AFTER UPDATE ON twt_p FOR EACH ROW WHEN (old.tableoid = new.tableoid AND old.id < new.id) EXECUTE FUNCTION twt_f();
+CREATE TRIGGER d_del AFTER DELETE ON twt_p FOR EACH ROW WHEN (old.tableoid::regclass::text = 'twt_p2') EXECUTE FUNCTION twt_f();
+CREATE TRIGGER e_never AFTER INSERT ON twt_p FOR EACH ROW WHEN (new.tableoid = 'twt_p'::regclass) EXECUTE FUNCTION twt_f();
+INSERT INTO twt_p (id, k) VALUES (1, 1), (2, 2), (3, 1), (4, 9);
+UPDATE twt_p SET id = id + 10 WHERE id IN (1, 2);
+UPDATE twt_p SET id = id - 1 WHERE id = 3;
+DELETE FROM twt_p WHERE id > 3;
+SELECT * FROM twt_log ORDER BY tg, id;
+SELECT tgrelid::regclass, tgname, pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid IN ('twt_p'::regclass, 'twt_p2'::regclass) ORDER BY 1, 2;
+SELECT pg_get_triggerdef(oid, true) FROM pg_trigger WHERE tgrelid = 'twt_p'::regclass AND tgname = 'c_upd';
+-- Made again from its text it is the same trigger.
+CREATE SCHEMA twt_s;
+CREATE TABLE twt_s.twt_i (id int);
+CREATE TABLE twt_i (id int);
+CREATE TABLE twt_i1 (e int) INHERITS (twt_i);
+CREATE TRIGGER a AFTER INSERT OR UPDATE ON twt_i FOR EACH ROW WHEN (new.tableoid = 'twt_i'::regclass) EXECUTE FUNCTION twt_f();
+CREATE TRIGGER b AFTER UPDATE ON twt_i1 FOR EACH ROW WHEN (old.tableoid = 'twt_i1'::regclass AND new.e IS NULL) EXECUTE FUNCTION twt_f();
+CREATE TRIGGER c AFTER INSERT ON twt_s.twt_i FOR EACH ROW WHEN (new.tableoid::regclass::text = 'twt_s.twt_i') EXECUTE FUNCTION twt_f();
+DO $$ DECLARE r record; BEGIN FOR r IN SELECT tgrelid::regclass t, tgname, pg_get_triggerdef(oid) d FROM pg_trigger WHERE tgrelid IN ('twt_i'::regclass, 'twt_i1'::regclass, 'twt_s.twt_i'::regclass) LOOP EXECUTE format('DROP TRIGGER %I ON %s', r.tgname, r.t); EXECUTE r.d; END LOOP; END $$;
+TRUNCATE twt_log;
+INSERT INTO twt_i VALUES (1);
+INSERT INTO twt_i1 VALUES (2);
+INSERT INTO twt_s.twt_i VALUES (3);
+UPDATE twt_i SET id = id + 1;
+SELECT * FROM twt_log ORDER BY tg, id;
+ALTER TABLE twt_i RENAME TO twt_j;
+SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid = 'twt_j'::regclass;
+-- What 18.6 refuses.
+CREATE TRIGGER z BEFORE INSERT ON twt_j FOR EACH ROW WHEN (new.tableoid > 0) EXECUTE FUNCTION twt_f();
+CREATE TRIGGER z AFTER INSERT ON twt_j FOR EACH STATEMENT WHEN (new.tableoid > 0) EXECUTE FUNCTION twt_f();
+CREATE TRIGGER z AFTER INSERT ON twt_j FOR EACH ROW WHEN (old.tableoid > 0) EXECUTE FUNCTION twt_f();
+SET client_min_messages = warning;
+DROP SCHEMA twt_s CASCADE;
+DROP TABLE twt_p, twt_j, twt_log CASCADE;
+DROP FUNCTION twt_f();

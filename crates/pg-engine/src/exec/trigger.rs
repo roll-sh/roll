@@ -165,6 +165,13 @@ fn when_ok(
     // (NEW's columns start at n whatever OLD's row holds.)
     r.resize(n, Value::Null);
     r.extend(new.cloned().unwrap_or_else(|| vec![Value::Null; n]));
+    // (Then their system columns: tableoid is this table's, a partition's own.)
+    if w.columns().iter().any(|&c| c >= 2 * n) {
+        r.resize(2 * n, Value::Null);
+        for row in [old, new] {
+            r.extend((0..super::scan::NUM_SYS_COLS).map(|k| if k == super::scan::TABLEOID && row.is_some() { Value::Oid(t.oid) } else { Value::Null }));
+        }
+    }
     eval_bool(w, &r, ctx)
 }
 
