@@ -440,7 +440,9 @@ async fn changed_limit_cases(t: &Target) -> Vec<String> {
     let cases: &[(&str, &[&str])] = &[
         ("SET LOCAL in a DO block", &["DO $$ BEGIN SET LOCAL lock_timeout = 200; PERFORM pg_advisory_lock(7); END $$"]),
         ("SET LOCAL in a DO block, a row", &["DO $$ BEGIN SET LOCAL lock_timeout = 200; UPDATE t SET v = 1 WHERE id = 5; END $$"]),
-        ("SET LOCAL in a DO block, DDL", &["DO $$ BEGIN SET LOCAL lock_timeout = 200; ALTER TABLE t ADD z int; END $$"]),
+        // (A table of its own: on t it could queue before the case above, which would then wait for the table, not for the row,
+        // and rightly name none. 18.6 does the same.)
+        ("SET LOCAL in a DO block, DDL", &["DO $$ BEGIN SET LOCAL lock_timeout = 200; ALTER TABLE t2 ADD z int; END $$"]),
         ("set_config in the select list", &["SELECT set_config('lock_timeout', '200', false), pg_advisory_lock(7)"]),
         ("a function's SET clause", &["SELECT limited('pg_advisory_lock(7)')"]),
         ("a function's SET clause is over", &["DO $$ BEGIN PERFORM limited('1'); PERFORM pg_advisory_lock(7); END $$"]),
@@ -473,7 +475,8 @@ async fn changed_limit_cases(t: &Target) -> Vec<String> {
     holder.batch_execute("CREATE FUNCTION limited(q text) RETURNS void LANGUAGE plpgsql SET lock_timeout = 200 AS $$ BEGIN EXECUTE 'SELECT ' || q; END $$;
         CREATE FUNCTION ended(q text) RETURNS void LANGUAGE plpgsql SET transaction_timeout = 300 AS $$ BEGIN EXECUTE 'SELECT ' || q; END $$;
         CREATE FUNCTION unlimited(q text) RETURNS void LANGUAGE plpgsql SET transaction_timeout = 0 AS $$ BEGIN EXECUTE 'SELECT ' || q; END $$;").await.unwrap();
-    holder.batch_execute("BEGIN; SELECT pg_advisory_xact_lock(7); UPDATE t SET v = v WHERE id = 5").await.unwrap();
+    holder.batch_execute("CREATE TABLE t2 (v int); INSERT INTO t2 VALUES (0)").await.unwrap();
+    holder.batch_execute("BEGIN; SELECT pg_advisory_xact_lock(7); UPDATE t SET v = v WHERE id = 5; UPDATE t2 SET v = v").await.unwrap();
     let mut running = Vec::new();
     for &(name, steps) in cases {
         let (c, ended) = connect_watched(t).await;
