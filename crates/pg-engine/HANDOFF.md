@@ -49893,7 +49893,11 @@ transaction changed the catalog is made again at the Execute (`Perms::own_since`
 index or a CHECK made in between. **Open: a
 portal still sees what its own transaction changed between its Bind and its Execute** (a named portal, another statement's Execute, then its own: 18.6
 shows the rows as they were at the Bind, for FOR UPDATE leaves out the ones changed; `b4/own.py`'s seven cases); a suspended one doesn't. And one whose table its
-transaction renamed is refused (42P01: it is bound again by its text), where 18.6 runs the plan it has. Also open, older:
+transaction renamed is refused (42P01: it is bound again by its text), where 18.6 runs the plan it has. **On purpose otherwise:** if the transaction itself replaces or drops an SQL function between a portal's Bind and its
+Execute, the portal is bound again and sees that; 18.6 has the body inlined at the Bind and runs the old one (two cases of between.py's own-DDL half, 711
+of 854 as 18.6). Nothing is stored wrong. **Older than this:** a write to a partitioned table can be refused if another session's ATTACH PARTITION commits
+while the Execute itself is running (1 of 1,575 transactions beside endless DDL on a plain build, 2 of 1,582 without this change). An ATTACH between Bind
+and Execute is cured. Nothing is stored wrong. Also open, older:
 in a rule's condition 18.6 numbers the alias of a table the action reads too (`s1.u u_1`), we print it without. After another session's
 REVOKE USAGE ON SCHEMA, an EXECUTE in a transaction that has used the table already is refused at once; 18.6 answers it until the transaction ends. Tests: ddl_scenarios/protocol.txt; tools/random-sessions, area
 `parsed` (origin/wip/a371).
