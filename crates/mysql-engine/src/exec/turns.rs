@@ -25,8 +25,9 @@ const WAITING_NODE: usize = 128;
 const MORE: usize = 3;
 const MORE_NODE: usize = 2;
 /// Those whose call isn't worth an error, of a database or of all, counted by themselves: they never take a thread that a
-/// long one would have an error without. With so many waiting the next one computes at once.
-const SHORT: usize = 128;
+/// long one would have an error without. With so many waiting the next one computes at once. (250 connections in calls of a
+/// megabyte were as fast with 64, 128 and 256 of them.)
+const SHORT: usize = 64;
 /// Statements that have a place, beside those.
 const PLACES: usize = 16;
 const PLACES_NODE: usize = 64;
@@ -200,8 +201,10 @@ mod tests {
                 assert_eq!(next(&a, &node, killer).unwrap_err().code, 1041);
                 continue;
             }
-            let (killer, a, node) = (killer.clone(), a.clone(), node.clone());
-            calls.push(std::thread::spawn(move || ends(&a, &node, &killer)));
+            calls.push(std::thread::spawn({
+                let (killer, a, node) = (killer.clone(), a.clone(), node.clone());
+                move || ends(&a, &node, &killer)
+            }));
             while node.short.load(Relaxed) <= i {
                 std::thread::sleep(Duration::from_millis(1));
             }

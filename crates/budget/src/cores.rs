@@ -1506,40 +1506,44 @@ mod tests {
         }
     }
 
-    /// A thread that is busy after giving back its place keeps it from the others for a moment only, while theirs go on their way
-    /// all the time.
+    /// A place whose task is stuck is late, however many others go on their way meanwhile.
     #[tokio::test]
-    async fn one_busy_thread_doesnt_hide_a_place_behind_the_others() {
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(6).enable_all().build().unwrap();
-        let (cores, turns) = (Cores::new(2), Arc::new(AtomicUsize::new(0)));
-        let place = cores.runs(&who("gives", "d")).beside().await;
-        for n in 0..4 {
-            let (runs, turns) = (cores.runs(&who(&format!("o{n}"), "d")), turns.clone());
-            runtime.spawn(async move {
-                loop {
-                    let place = runs.beside().await;
-                    tokio::time::sleep(5 * MS).await;
-                    drop(place);
-                    turns.fetch_add(1, Relaxed);
+    async fn a_stuck_place_isnt_hidden_behind_the_others() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        // Two places, four who take turns of 5 ms: how many turns a second.
+        let within = async |stuck: bool| {
+            let (cores, turns) = (Cores::new(2), Arc::new(AtomicUsize::new(0)));
+            let place = cores.state.lock().free.pop().unwrap();
+            let all: Vec<_> = (0..4).map(|n| {
+                let (runs, turns) = (cores.runs(&who(&format!("o{n}"), "d")), turns.clone());
+                runtime.spawn(async move {
+                    loop {
+                        let place = runs.beside().await;
+                        tokio::time::sleep(5 * MS).await;
+                        drop(place);
+                        turns.fetch_add(1, Relaxed);
+                    }
+                })
+            }).collect();
+            tokio::time::sleep(50 * MS).await;
+            {
+                let mut state = cores.state.lock();
+                if stuck {
+                    // (Nothing brings back this number.)
+                    state.passing.push_back(Passing { n: 0, since: Instant::now(), runtime: None });
+                } else {
+                    state.settle(place.0, Instant::now(), 2);
                 }
-            });
-        }
-        let within = async |most: Duration| {
+            }
+            tokio::time::sleep(LOST + 100 * MS).await;
             let (was, began) = (turns.load(Relaxed), Instant::now());
-            tokio::time::sleep(most).await;
-            (turns.load(Relaxed) - was) as f64 / began.elapsed().as_secs_f64()
+            tokio::time::sleep(700 * MS).await;
+            let had = (turns.load(Relaxed) - was) as f64 / began.elapsed().as_secs_f64();
+            all.iter().for_each(|t| t.abort());
+            had
         };
-        within(200 * MS).await;
-        let busy = runtime.spawn(async move {
-            drop(place);
-            std::thread::sleep(1500 * MS);
-        });
-        within(100 * MS).await;
-        let beside = within(1200 * MS).await;
-        busy.await.unwrap();
-        within(100 * MS).await;
-        let after = within(1200 * MS).await;
-        assert!(beside > after * 0.75, "{beside:.0} turns a second beside a busy thread, {after:.0} without one");
+        let (with, without) = (within(true).await, within(false).await);
+        assert!(with > without * 0.75, "{with:.0} turns a second after a place was stuck, {without:.0} if none was");
         runtime.shutdown_background();
     }
 
