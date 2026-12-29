@@ -39,4 +39,13 @@ SELECT rs(); WITH q AS (UPDATE b SET x = 'c') UPDATE w1 SET x = 'z' WHERE id = 2
 SELECT rs(); WITH q AS (UPDATE b SET x = 'c' RETURNING id) DELETE FROM w1 WHERE id = 2; SELECT st(); SELECT rs(); WITH q AS (UPDATE b SET x = 'c' WHERE id = 1 RETURNING id), r AS (DELETE FROM b WHERE id = 3) DELETE FROM w1 USING q WHERE w1.id = q.id + 1; SELECT st(); SELECT rs(); WITH q AS (UPDATE b SET x = 'c') INSERT INTO w1 VALUES (9, 'n') RETURNING *; SELECT st();
 CREATE VIEW w2 AS SELECT * FROM b; CREATE RULE u2 AS ON UPDATE TO w2 DO INSTEAD WITH o AS (SELECT count(*) c FROM b WHERE x = 'c') UPDATE b SET x = new.x || (SELECT c FROM o) WHERE id = old.id; SELECT rs(); WITH q AS (UPDATE b SET x = 'c') UPDATE w2 SET x = 'z' WHERE id = 2; SELECT st();
 CREATE VIEW w3 AS SELECT * FROM b; CREATE RULE u3 AS ON UPDATE TO w3 DO INSTEAD WITH o3 AS (INSERT INTO l(t) VALUES ('o3')) UPDATE w1 SET x = new.x || '3' WHERE id = old.id; SELECT rs(); WITH q AS (UPDATE b SET x = 'c') UPDATE w3 SET x = 'z' WHERE id = 2; SELECT st();
+-- the WITH writes through the same rules (the reviewer's five of cand/a365-51)
+CREATE VIEW vp AS SELECT * FROM vi WHERE id < 50;
+SELECT rs(); WITH q AS (UPDATE vi SET x = 'c' WHERE id < 3 RETURNING id) UPDATE vi SET x = 'z' WHERE id = 2; SELECT st();
+SELECT rs(); WITH q AS (DELETE FROM vi WHERE id < 9 RETURNING id) DELETE FROM vi WHERE id = 2; SELECT st();
+SELECT rs(); WITH q AS (UPDATE vp SET x = 'c' WHERE id < 3 RETURNING id) UPDATE vp SET x = 'z' WHERE id = 2; SELECT st();
+SELECT rs(); WITH q AS (DELETE FROM vi) DELETE FROM vp WHERE id = 2; SELECT st();
+SELECT rs(); WITH q AS (DELETE FROM vp WHERE id < 9 RETURNING id) DELETE FROM vi WHERE id = 2; SELECT st();
+SELECT rs(); WITH q AS (INSERT INTO vi VALUES (8, 'n')) INSERT INTO vi VALUES (7, 'o') RETURNING *; SELECT st();
+SELECT rs(); WITH q AS (UPDATE vi SET x = 'c' WHERE id = 1 RETURNING *), r AS (DELETE FROM vp WHERE id = 3 RETURNING *) UPDATE vi SET x = (SELECT q.x || r.x FROM q, r) WHERE id = 2 RETURNING *; SELECT st();
 SET client_min_messages = error; DROP SCHEMA a365_wr CASCADE;

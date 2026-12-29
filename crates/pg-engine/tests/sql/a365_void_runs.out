@@ -999,6 +999,337 @@ pg_notify:void
 
 -- SELECT 1
 
+> CREATE SCHEMA a365void4
+-- CREATE SCHEMA
+
+> SET search_path = a365void4
+-- SET
+
+> CREATE SEQUENCE s
+-- CREATE SEQUENCE
+
+> CREATE TABLE t (id int)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1), (2), (3)
+-- INSERT 0 3
+
+> CREATE FUNCTION vo(int) RETURNS void LANGUAGE plpgsql AS 'BEGIN PERFORM nextval(''s''); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION so(int) RETURNS void LANGUAGE plpgsql STABLE AS 'BEGIN END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION io(int) RETURNS void LANGUAGE plpgsql IMMUTABLE AS 'BEGIN END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION vs(int) RETURNS void LANGUAGE plpgsql STRICT AS 'BEGIN PERFORM nextval(''s''); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION ois(int) RETURNS void LANGUAGE plpgsql IMMUTABLE STRICT AS 'BEGIN END'
+-- CREATE FUNCTION
+
+> CREATE TABLE shape (n serial, how text, calls text)
+-- CREATE TABLE
+
+> INSERT INTO shape (how, calls) SELECT h, c FROM unnest(ARRAY['VOLATILE', 'STABLE', 'IMMUTABLE', 'STRICT', 'STABLE STRICT', 'IMMUTABLE STRICT']) h, unnest(ARRAY['vo($1)', 'so($1)', 'io($1)', 'vs($1)', 'ois($1)', 'io($1 + 1)', 'so(length(now()::text) - $1)', 'io(CASE WHEN $1 > 1 THEN 1 ELSE 2 END)']) c
+-- INSERT 0 48
+
+> CREATE FUNCTION ask(q text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE n bigint; BEGIN EXECUTE q INTO n; RETURN n; EXCEPTION WHEN others THEN RETURN sqlerrm; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION nulls(q text) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r text := ''; w text; BEGIN EXECUTE q; FOREACH w IN ARRAY ARRAY['SELECT count(*) FROM t, v2(id) q WHERE q IS NULL', 'SELECT count(q) FROM t LEFT JOIN LATERAL v2(id) q ON true', 'SELECT count(*) FROM t WHERE v2(id) IS NULL', 'SELECT count(*) FROM t, LATERAL (SELECT v2(id) q OFFSET 0) x WHERE q IS NULL', 'SELECT count(*) FROM v2(1) q WHERE q IS NULL', 'SELECT count(*) FROM v2(NULL) q WHERE q IS NULL', 'SELECT count(v2(1))'] LOOP r := r || ask(w) || ' '; END LOOP; DROP FUNCTION v2(int); RETURN r; END $$
+-- CREATE FUNCTION
+
+> SELECT how, calls, nulls(format('CREATE FUNCTION v2(int) RETURNS void LANGUAGE sql %s AS %L', how, 'SELECT ' || calls)) FROM shape ORDER BY n
+how:text | calls:text | nulls:text
+VOLATILE | vo($1) | 0 3 0 0 0 0 1 
+VOLATILE | so($1) | 0 3 0 0 0 0 1 
+VOLATILE | io($1) | 0 3 0 0 0 0 1 
+VOLATILE | vs($1) | 0 3 0 0 0 1 1 
+VOLATILE | ois($1) | 0 3 0 0 0 1 1 
+VOLATILE | io($1 + 1) | 0 3 0 0 0 0 1 
+VOLATILE | so(length(now()::text) - $1) | 0 3 0 0 0 0 1 
+VOLATILE | io(CASE WHEN $1 > 1 THEN 1 ELSE 2 END) | 0 3 0 0 0 0 1 
+STABLE | vo($1) | 3 0 3 3 1 1 0 
+STABLE | so($1) | 0 3 0 0 0 0 1 
+STABLE | io($1) | 0 3 0 0 0 0 1 
+STABLE | vs($1) | 3 0 3 3 1 1 0 
+STABLE | ois($1) | 0 3 0 0 0 1 1 
+STABLE | io($1 + 1) | 0 3 0 0 0 0 1 
+STABLE | so(length(now()::text) - $1) | 0 3 0 0 0 0 1 
+STABLE | io(CASE WHEN $1 > 1 THEN 1 ELSE 2 END) | 0 3 0 0 0 0 1 
+IMMUTABLE | vo($1) | 3 0 3 3 1 1 0 
+IMMUTABLE | so($1) | 3 0 3 3 1 1 0 
+IMMUTABLE | io($1) | 0 3 0 0 1 1 0 
+IMMUTABLE | vs($1) | 3 0 3 3 1 1 0 
+IMMUTABLE | ois($1) | 0 3 0 0 1 1 0 
+IMMUTABLE | io($1 + 1) | 0 3 0 0 1 1 0 
+IMMUTABLE | so(length(now()::text) - $1) | 3 0 3 3 1 1 0 
+IMMUTABLE | io(CASE WHEN $1 > 1 THEN 1 ELSE 2 END) | 0 3 0 0 1 1 0 
+STRICT | vo($1) | 3 0 3 3 1 1 0 
+STRICT | so($1) | 3 0 3 3 1 1 0 
+STRICT | io($1) | 3 0 3 3 1 1 0 
+STRICT | vs($1) | 0 3 0 0 0 1 1 
+STRICT | ois($1) | 0 3 0 0 0 1 1 
+STRICT | io($1 + 1) | 3 0 3 3 1 1 0 
+STRICT | so(length(now()::text) - $1) | 3 0 3 3 1 1 0 
+STRICT | io(CASE WHEN $1 > 1 THEN 1 ELSE 2 END) | 3 0 3 3 1 1 0 
+STABLE STRICT | vo($1) | 3 0 3 3 1 1 0 
+STABLE STRICT | so($1) | 3 0 3 3 1 1 0 
+STABLE STRICT | io($1) | 3 0 3 3 1 1 0 
+STABLE STRICT | vs($1) | 3 0 3 3 1 1 0 
+STABLE STRICT | ois($1) | 0 3 0 0 0 1 1 
+STABLE STRICT | io($1 + 1) | 3 0 3 3 1 1 0 
+STABLE STRICT | so(length(now()::text) - $1) | 3 0 3 3 1 1 0 
+STABLE STRICT | io(CASE WHEN $1 > 1 THEN 1 ELSE 2 END) | 3 0 3 3 1 1 0 
+IMMUTABLE STRICT | vo($1) | 3 0 3 3 1 1 0 
+IMMUTABLE STRICT | so($1) | 3 0 3 3 1 1 0 
+IMMUTABLE STRICT | io($1) | 3 0 3 3 1 1 0 
+IMMUTABLE STRICT | vs($1) | 3 0 3 3 1 1 0 
+IMMUTABLE STRICT | ois($1) | 0 3 0 0 1 1 0 
+IMMUTABLE STRICT | io($1 + 1) | 3 0 3 3 1 1 0 
+IMMUTABLE STRICT | so(length(now()::text) - $1) | 3 0 3 3 1 1 0 
+IMMUTABLE STRICT | io(CASE WHEN $1 > 1 THEN 1 ELSE 2 END) | 3 0 3 3 1 1 0 
+-- SELECT 48
+
+> CREATE FUNCTION ov(int) RETURNS int LANGUAGE plpgsql AS 'BEGIN PERFORM nextval(''s''); RETURN 1; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION ov(text) RETURNS void LANGUAGE plpgsql AS 'BEGIN END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION o1(int) RETURNS void LANGUAGE sql AS 'SELECT ov($1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION os(int) RETURNS SETOF int LANGUAGE plpgsql AS 'BEGIN RETURN NEXT nextval(''s''); RETURN NEXT nextval(''s''); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION os(text) RETURNS void LANGUAGE plpgsql AS 'BEGIN END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION o2(int) RETURNS void LANGUAGE sql AS 'SELECT os($1)'
+-- CREATE FUNCTION
+
+> SELECT setval('s', 1, false)
+setval:int8
+1
+-- SELECT 1
+
+> SELECT 1 FROM o1(1)
+?column?:int4
+1
+-- SELECT 1
+
+> SELECT o1(1) IS NULL
+?column?:bool
+t
+-- SELECT 1
+
+> SELECT 1 FROM o2(1)
+?column?:int4
+1
+-- SELECT 1
+
+> SELECT o2(1) IS NULL
+?column?:bool
+t
+-- SELECT 1
+
+> SELECT nextval('s') - 1 AS ran
+ran:int8
+6
+-- SELECT 1
+
+> CREATE FUNCTION i2(int) RETURNS void LANGUAGE sql IMMUTABLE AS 'SELECT 1 / $1'
+-- CREATE FUNCTION
+
+> SELECT i2(0) FROM t WHERE id > 100
+ERROR 22012: division by zero
+CONTEXT: SQL function "i2" statement 1
+
+> EXPLAIN (COSTS OFF) SELECT i2(0) FROM t WHERE id > 100
+ERROR 22012: division by zero
+CONTEXT: SQL function "i2" statement 1
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT i2(1) FROM t
+QUERY PLAN:text
+Seq Scan on a365void4.t
+  Output: NULL::void
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT i2(id) FROM t
+QUERY PLAN:text
+Seq Scan on a365void4.t
+  Output: i2(id)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM i2(1)
+QUERY PLAN:text
+Result
+  Output: NULL::void
+-- EXPLAIN
+
+> SELECT * FROM i2(0) WHERE false
+ERROR 22012: division by zero
+CONTEXT: SQL function "i2" statement 1
+
+> SELECT CASE WHEN id > 100 THEN i2(0) END FROM t
+ERROR 22012: division by zero
+CONTEXT: SQL function "i2" statement 1
+
+> CREATE FUNCTION i3(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1; SELECT 6 / $1'
+-- CREATE FUNCTION
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT i3(2) FROM t
+QUERY PLAN:text
+Seq Scan on a365void4.t
+  Output: 3
+-- EXPLAIN
+
+> SELECT i3(0) FROM t WHERE id > 100
+ERROR 22012: division by zero
+CONTEXT: SQL function "i3" statement 2
+
+> SELECT i3(2), i3(id) FROM t
+i3:int4 | i3:int4
+3 | 2
+3 | 3
+3 | 6
+-- SELECT 3
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT i3(id) FROM t WHERE i3(3) = 2
+QUERY PLAN:text
+Seq Scan on a365void4.t
+  Output: i3(id)
+-- EXPLAIN
+
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> INSERT INTO t VALUES (1), (2)
+-- INSERT 0 2
+
+> CREATE FUNCTION pi(int) RETURNS void LANGUAGE plpgsql IMMUTABLE AS 'BEGIN PERFORM nextval(''s''); PERFORM 1 / $1; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION pv(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN PERFORM nextval(''s''); RETURN 6 / $1; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION qi(int) RETURNS void LANGUAGE sql IMMUTABLE AS 'SELECT nextval(''s'') / $1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION qr(int) RETURNS void LANGUAGE sql IMMUTABLE AS 'INSERT INTO t VALUES ($1) RETURNING id'
+-- CREATE FUNCTION
+
+> SELECT 1 FROM pi(0)
+ERROR 22012: division by zero
+CONTEXT: SQL statement "SELECT 1 / $1"
+CONTEXT: PL/pgSQL function pi(integer) line 1 at PERFORM
+
+> SELECT 1 FROM pv(0)
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function pv(integer) line 1 at RETURN
+
+> SELECT * FROM pv(0)
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function pv(integer) line 1 at RETURN
+
+> EXPLAIN (COSTS OFF) SELECT 1 FROM pv(0)
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function pv(integer) line 1 at RETURN
+
+> SELECT 1 FROM t, pv(0)
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function pv(integer) line 1 at RETURN
+
+> SELECT count(*) FROM pv(0)
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function pv(integer) line 1 at RETURN
+
+> SELECT EXISTS (SELECT 1 FROM pv(0))
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function pv(integer) line 1 at RETURN
+
+> INSERT INTO t SELECT 7 FROM pv(0)
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function pv(integer) line 1 at RETURN
+
+> WITH c AS (SELECT * FROM pv(0)) SELECT 1
+?column?:int4
+1
+-- SELECT 1
+
+> SELECT 1 FROM pv(0) WHERE false
+ERROR 22012: division by zero
+CONTEXT: PL/pgSQL function pv(integer) line 1 at RETURN
+
+> SELECT 1 FROM qi(0)
+ERROR 22012: division by zero
+CONTEXT: SQL function "qi" statement 1
+
+> SELECT * FROM qi(0)
+ERROR 22012: division by zero
+CONTEXT: SQL function "qi" statement 1
+
+> EXPLAIN (COSTS OFF) SELECT 1 FROM qi(0)
+ERROR 22012: division by zero
+CONTEXT: SQL function "qi" statement 1
+
+> SELECT 1 FROM t, qi(0)
+ERROR 22012: division by zero
+CONTEXT: SQL function "qi" statement 1
+
+> SELECT 1 FROM qr(1)
+ERROR 0A000: INSERT is not allowed in a non-volatile function
+CONTEXT: SQL function "qr" statement 1
+
+> SELECT * FROM qr(1)
+ERROR 0A000: INSERT is not allowed in a non-volatile function
+CONTEXT: SQL function "qr" statement 1
+
+> INSERT INTO t SELECT 7 FROM qr(1)
+ERROR 0A000: INSERT is not allowed in a non-volatile function
+CONTEXT: SQL function "qr" statement 1
+
+> SELECT EXISTS (SELECT 1 FROM qr(1))
+ERROR 0A000: INSERT is not allowed in a non-volatile function
+CONTEXT: SQL function "qr" statement 1
+
+> WITH c AS (SELECT * FROM qi(0)) SELECT 1
+?column?:int4
+1
+-- SELECT 1
+
+> SELECT 1 FROM qi(0) WHERE false
+ERROR 22012: division by zero
+CONTEXT: SQL function "qi" statement 1
+
+> TABLE t
+id:int4
+1
+2
+-- SELECT 2
+
+> TRUNCATE t
+-- TRUNCATE TABLE
+
+> INSERT INTO t VALUES (1), (2), (3)
+-- INSERT 0 3
+
+> CREATE FUNCTION v2(int) RETURNS void LANGUAGE sql STABLE AS 'SELECT vo($1)'
+-- CREATE FUNCTION
+
+> SELECT count(*) FROM t, v2(id) q WHERE q IS NULL
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(*), count(q) FROM t LEFT JOIN LATERAL v2(id) q ON true
+count:int8 | count:int8
+3 | 0
+-- SELECT 1
+
 > SET search_path = a365void
 -- SET
 
@@ -1049,6 +1380,9 @@ ERROR 42P02: there is no parameter $2 (at 62)
 -- DROP SCHEMA
 
 > DROP SCHEMA a365void3 CASCADE
+-- DROP SCHEMA
+
+> DROP SCHEMA a365void4 CASCADE
 -- DROP SCHEMA
 
 > DROP SCHEMA a365void CASCADE

@@ -42421,10 +42421,16 @@ decides on a row asks `eval_bool`.** One expression to PostgreSQL, so `eval`: a 
 
 - **A void SQL function's last statement is run to its end, every row and column of it computed, and nothing of it kept** (postquel_getnext is only lazy for a result): `SELECT f(x) FROM t` as its body raised 21000 from the second row on, and in FROM
   its select list wasn't computed at all, nor a RETURNING list: a function called there for what it checks or writes didn't run. Such a body (`runs_to_its_end`: a SELECT, a RETURNING, any of a SETOF one, an empty one) is no part of the calling statement
-  any more, which could leave out what it doesn't read: the call runs it (`Plan::PlCall`, `call_sql`). An INSERT, UPDATE or DELETE without RETURNING is bound as before, and so is `SELECT g(x)` with g void too, which 18.6 inlines (`gives_void`). The result is NULL (an inlined call's is the value
+  any more, which could leave out what it doesn't read: the call runs it (`Plan::PlCall`, `call_sql`). An INSERT, UPDATE or DELETE without RETURNING is bound as before, and so is `SELECT g(x)` with g void too, which 18.6 inlines (`gives_void`): only where nothing the body calls is less stable than the function says it is, or not strict where
+  the function is (contain_mutable_functions, contain_nonstrict_functions; by the functions' names). An
+  immutable one over constants, of several statements too, runs while the statement is planned (`fold::proc_fn`); in FROM one that fails is the statement's error whether its value is read or not: a PL/pgSQL one was skipped (`SELECT 1 FROM f(0)`),
+  and what it checks. Open: 18.6 analyses a body it tries to inline as it plans the call (a table that is gone is an error even if the call never runs, "during inlining"); an immutable call in a dead CASE arm or in the select list of an EXISTS
+  runs here while planning, not in 18.6. The result is NULL (an inlined call's is the value
   of the function called, PL/pgSQL's an empty one, in FROM as well); SETOF void gives no row, and its body runs in FROM too: it was left out there.
 - `call_sql` keeps only the last statement's rows, and none of a void function's: the others are dropped as they come.
 - **A statement in a WITH that writes the relation the statement itself writes, or one of the same views**, was refused as recursion (42P17) where that relation has rules. RewriteQuery rewrites the WITH's queries first, with the events of the statements around it alone: `events_around`.
+- How often a void function runs, where it isn't as 18.6 (21 of 2,779 forms, no wrong rows): an immutable one over constants in a dead CASE arm or in an EXISTS's select list runs while the statement is planned (one of several statements now too, as it folds); a view over `FROM f(1)` runs it as
+  the view is made and as its text is shown; EXPLAIN over an immutable one that writes shows a plan (18.6 fails planning it).
 Goldens a365_void_runs, a365_with_rules.
 
 ## Rules: the levels of the views above, and whose rights a condition reads with (agent 365, cand/a365-48, 2026-12-27)

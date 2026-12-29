@@ -6081,9 +6081,18 @@ impl Binder<'_, '_> {
                     _ => None,
                 }
             {
+                // (One that failed is in a condition as well, always true: whether the statement reads its value or
+                // not, planning finds it, a function's range table entry being simplified whatever is read of it.)
+                let input = match &e {
+                    Expr::Subquery(_) => Plan::Filter {
+                        input: Arc::new(Plan::One),
+                        pred: Expr::BoolTest(Box::new(Expr::IsNull(Box::new(e.clone()), false)), crate::sql::expr::BoolTest::IsNotUnknown),
+                    },
+                    _ => Plan::One,
+                };
                 let cols = vec![OutCol::new(name.clone(), e.ty())];
                 let plan = Plan::Project {
-                    input: Arc::new(Plan::One),
+                    input: Arc::new(input),
                     exprs: vec![e],
                 };
                 return Ok(Some((plan, cols, DataType::Unknown, false, true)));

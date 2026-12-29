@@ -48,7 +48,7 @@ fn foldable(e: &Expr) -> bool {
     }
 }
 
-/// The PL/pgSQL function of a scalar call (`Binder::user_call`'s sub-select over a
+/// The function of a scalar call that runs it (`Binder::user_call`'s sub-select over a
 /// `PlCall`) that evaluate_function runs while planning once its arguments are constants:
 /// immutable, returning neither a set nor a record (nor a domain, whose constant would lose
 /// it).
@@ -62,7 +62,7 @@ fn proc_fn(s: &Subquery) -> Option<&crate::catalog::Function> {
     }
     s.call.as_ref()?;
     let f = body(&s.plan)?;
-    (matches!(f.language.as_str(), "plpgsql" | "internal")
+    (matches!(f.language.as_str(), "plpgsql" | "internal" | "sql")
         && f.volatility == 'i'
         && !f.returns_set
         && !f.procedure

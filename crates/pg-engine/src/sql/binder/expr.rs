@@ -10047,7 +10047,7 @@ impl Binder<'_, '_> {
             FnPlace::Scalar => self.inlining.contains(&f.oid),
             _ => self.bodies.contains(&f.oid),
         };
-        let inlined = !evaluated && !recursive && inlines(f, body, args, place) && (f.ret != DataType::Void || self.gives_void(body));
+        let inlined = !evaluated && !recursive && inlines(f, body, args, place) && (f.ret != DataType::Void || self.gives_void(f, body));
         if !inlined && runs_to_its_end(f) {
             return None;
         }
@@ -10093,15 +10093,37 @@ impl Binder<'_, '_> {
         self.bind_user_body(f, args)
     }
 
-    /// Whether the one column of a void function's `body` is void too, a call of another such function: only then
-    /// does `inline_function` take it (its exprType check).
-    fn gives_void(&self, body: Option<&Node>) -> bool {
+    /// Whether the one column of void function `f`'s `body` is void too, a call of another such function: only then
+    /// does `inline_function` take it (its exprType check), and only if nothing it calls is less stable than `f` says
+    /// it is, or not strict where `f` is.
+    fn gives_void(&self, f: &crate::catalog::Function, body: Option<&Node>) -> bool {
         let Some(NodeEnum::SelectStmt(s)) = body.and_then(inner) else { return false };
         let Some(NodeEnum::ResTarget(t)) = s.target_list.first().and_then(inner) else { return false };
         let Some(NodeEnum::FuncCall(c)) = t.val.as_deref().and_then(inner) else { return false };
-        names(&c.funcname).last().is_some_and(|n| {
-            self.cat.functions_named(n).any(|f| f.ret == DataType::Void && !f.returns_set)
-                || func::registry().funcs.get(&**n).is_some_and(|d| d.iter().any(|d| matches!(d.ret, func::Ret::Fixed(DataType::Void))))
+        // (By name: of several functions of one, each. A call that isn't taken runs, which computes all there is.)
+        let void = names(&c.funcname).last().is_some_and(|n| {
+            let built_in = func::registry().funcs.get(&**n);
+            (built_in.is_some() || self.cat.functions_named(n).next().is_some())
+                && self.cat.functions_named(n).all(|f| f.ret == DataType::Void && !f.returns_set)
+                && built_in.is_none_or(|d| d.iter().all(|d| matches!(d.ret, func::Ret::Fixed(DataType::Void))))
+        });
+        let held = |volatility: char, strict: bool| {
+            (strict || !f.strict)
+                && match f.volatility {
+                    'v' => true,
+                    's' => volatility != 'v',
+                    _ => volatility == 'i',
+                }
+        };
+        void && t.val.as_deref().and_then(inner).is_some_and(|n| {
+            n.nodes().into_iter().all(|(n, ..)| match n {
+                pg_query::NodeRef::FuncCall(c) => names(&c.funcname).last().is_some_and(|n| {
+                    self.cat.functions_named(n).all(|f| held(f.volatility, f.strict))
+                        && func::registry().funcs.get(&**n).is_none_or(|d| d.iter().all(|d| held(d.volatility, d.strict)))
+                }),
+                pg_query::NodeRef::SqlvalueFunction(_) => held('s', false),
+                _ => true,
+            })
         })
     }
 
