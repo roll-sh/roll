@@ -1,0 +1,937 @@
+> set client_min_messages = error
+-- SET
+
+> create function bad(t text, r text) returns bigint language plpgsql as $$ declare n bigint; begin execute format('select count(*) from %s c where a is not null and not exists (select 1 from %s p where p.a::text=c.a::text)', t, r) into n; return n; end $$
+-- CREATE FUNCTION
+
+> create view keys as select conname, conrelid::regclass::text t, convalidated v, conenforced e from pg_constraint where contype='f' order by 2,1
+-- CREATE VIEW
+
+> create table pk(a int primary key)
+-- CREATE TABLE
+
+> insert into pk values (1),(2)
+-- INSERT 0 2
+
+> create table c(a int constraint k references pk)
+-- CREATE TABLE
+
+> alter table c disable trigger all
+-- ALTER TABLE
+
+> insert into c values (77)
+-- INSERT 0 1
+
+> alter table c enable trigger all
+-- ALTER TABLE
+
+> alter table c alter a type bigint
+ERROR 23503: insert or update on table "c" violates foreign key constraint "k"
+DETAIL: Key (a)=(77) is not present in table "pk".
+OBJECTS: schema=public table=c constraint=k
+
+> select bad('c','pk')
+bad:int8
+1
+-- SELECT 1
+
+> select * from keys
+conname:name | t:text | v:bool | e:bool
+k | c | t | t
+-- SELECT 1
+
+> alter table c alter a type int
+-- ALTER TABLE
+
+> alter table c alter a type numeric
+ERROR 42804: foreign key constraint "k" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table are of incompatible types: numeric and integer.
+
+> alter table c alter a type smallint using 1
+-- ALTER TABLE
+
+> select * from c
+a:int2
+1
+-- SELECT 1
+
+> alter table c alter a type smallint using 77
+ERROR 23503: insert or update on table "c" violates foreign key constraint "k"
+DETAIL: Key (a)=(77) is not present in table "pk".
+OBJECTS: schema=public table=c constraint=k
+
+> create table c2(a int constraint k2 references pk)
+-- CREATE TABLE
+
+> alter table c2 disable trigger all
+-- ALTER TABLE
+
+> insert into c2 values (78)
+-- INSERT 0 1
+
+> alter table c2 enable trigger all
+-- ALTER TABLE
+
+> alter table pk alter a type bigint
+ERROR 23503: insert or update on table "c2" violates foreign key constraint "k2"
+DETAIL: Key (a)=(78) is not present in table "pk".
+OBJECTS: schema=public table=c2 constraint=k2
+
+> select bad('c2','pk')
+bad:int8
+1
+-- SELECT 1
+
+> delete from c2
+-- DELETE 1
+
+> alter table pk alter a type bigint
+-- ALTER TABLE
+
+> select * from keys
+conname:name | t:text | v:bool | e:bool
+k | c | t | t
+k2 | c2 | t | t
+-- SELECT 2
+
+> create table c3(a int)
+-- CREATE TABLE
+
+> insert into c3 values (79)
+-- INSERT 0 1
+
+> alter table c3 add constraint k3 foreign key (a) references pk not valid
+-- ALTER TABLE
+
+> alter table c3 alter a type bigint
+-- ALTER TABLE
+
+> select * from keys where t='c3'
+conname:name | t:text | v:bool | e:bool
+k3 | c3 | f | t
+-- SELECT 1
+
+> create table c4(a int constraint k4 references pk not enforced)
+-- CREATE TABLE
+
+> insert into c4 values (80)
+-- INSERT 0 1
+
+> alter table c4 alter a type bigint
+-- ALTER TABLE
+
+> select * from keys where t='c4'
+conname:name | t:text | v:bool | e:bool
+k4 | c4 | f | f
+-- SELECT 1
+
+> create table vpk(a varchar(10) primary key)
+-- CREATE TABLE
+
+> insert into vpk values ('x')
+-- INSERT 0 1
+
+> create table vc(a varchar(10) constraint vk references vpk)
+-- CREATE TABLE
+
+> alter table vc disable trigger all
+-- ALTER TABLE
+
+> insert into vc values ('bad')
+-- INSERT 0 1
+
+> alter table vc enable trigger all
+-- ALTER TABLE
+
+> alter table vc alter a type varchar(20)
+-- ALTER TABLE
+
+> alter table vc alter a type text
+-- ALTER TABLE
+
+> alter table vc alter a type varchar(5)
+ERROR 23503: insert or update on table "vc" violates foreign key constraint "vk"
+DETAIL: Key (a)=(bad) is not present in table "vpk".
+OBJECTS: schema=public table=vc constraint=vk
+
+> alter table vc alter a type varchar(3) using a
+ERROR 23503: insert or update on table "vc" violates foreign key constraint "vk"
+DETAIL: Key (a)=(bad) is not present in table "vpk".
+OBJECTS: schema=public table=vc constraint=vk
+
+> alter table vc alter a type varchar(20) collate "C"
+ERROR 23503: insert or update on table "vc" violates foreign key constraint "vk"
+DETAIL: Key (a)=(bad) is not present in table "vpk".
+OBJECTS: schema=public table=vc constraint=vk
+
+> alter table vpk alter a type text
+-- ALTER TABLE
+
+> alter table vc alter a type char(8)
+ERROR 23503: insert or update on table "vc" violates foreign key constraint "vk"
+DETAIL: Key (a)=(bad     ) is not present in table "vpk".
+OBJECTS: schema=public table=vc constraint=vk
+
+> select * from keys where t='vc'
+conname:name | t:text | v:bool | e:bool
+vk | vc | t | t
+-- SELECT 1
+
+> create table c5(a int constraint k5 references pk, b int)
+-- CREATE TABLE
+
+> alter table c5 disable trigger all
+-- ALTER TABLE
+
+> insert into c5 values (81,1)
+-- INSERT 0 1
+
+> alter table c5 enable trigger all
+-- ALTER TABLE
+
+> alter table c5 alter b type bigint
+-- ALTER TABLE
+
+> select bad('c5','pk')
+bad:int8
+1
+-- SELECT 1
+
+> create table c6(a int constraint k6 references pk)
+-- CREATE TABLE
+
+> insert into c6 values (1)
+-- INSERT 0 1
+
+> alter table c6 alter a type int using a+100
+ERROR 23503: insert or update on table "c6" violates foreign key constraint "k6"
+DETAIL: Key (a)=(101) is not present in table "pk".
+OBJECTS: schema=public table=c6 constraint=k6
+
+> alter table c6 alter a type bigint using a+100
+ERROR 23503: insert or update on table "c6" violates foreign key constraint "k6"
+DETAIL: Key (a)=(101) is not present in table "pk".
+OBJECTS: schema=public table=c6 constraint=k6
+
+> alter table c6 alter a type int using a+1
+-- ALTER TABLE
+
+> select * from c6
+a:int4
+2
+-- SELECT 1
+
+> create table c7(a int constraint k7 references pk)
+-- CREATE TABLE
+
+> alter table c7 disable trigger all
+-- ALTER TABLE
+
+> insert into c7 values (90)
+-- INSERT 0 1
+
+> alter table c7 alter a type bigint using a-89
+-- ALTER TABLE
+
+> select * from c7
+a:int8
+1
+-- SELECT 1
+
+> create table p8(a int primary key)
+-- CREATE TABLE
+
+> insert into p8 values (1),(2)
+-- INSERT 0 2
+
+> create table c8(a int constraint k8 references p8 on delete cascade)
+-- CREATE TABLE
+
+> insert into c8 values (1)
+-- INSERT 0 1
+
+> alter table p8 alter a type bigint using a+10
+ERROR 23503: insert or update on table "c8" violates foreign key constraint "k8"
+DETAIL: Key (a)=(1) is not present in table "p8".
+OBJECTS: schema=public table=c8 constraint=k8
+
+> alter table p8 alter a type int using a+10
+ERROR 23503: insert or update on table "c8" violates foreign key constraint "k8"
+DETAIL: Key (a)=(1) is not present in table "p8".
+OBJECTS: schema=public table=c8 constraint=k8
+
+> select * from p8
+a:int4
+1
+2
+-- SELECT 2
+
+> select * from c8
+a:int4
+1
+-- SELECT 1
+
+> create table s(i int primary key, a int constraint sk references s)
+-- CREATE TABLE
+
+> insert into s values (1,1),(2,1)
+-- INSERT 0 2
+
+> alter table s disable trigger all
+-- ALTER TABLE
+
+> insert into s values (3,9)
+-- INSERT 0 1
+
+> alter table s enable trigger all
+-- ALTER TABLE
+
+> alter table s alter i type bigint
+ERROR 23503: insert or update on table "s" violates foreign key constraint "sk"
+DETAIL: Key (a)=(9) is not present in table "s".
+OBJECTS: schema=public table=s constraint=sk
+
+> alter table s alter a type bigint
+ERROR 23503: insert or update on table "s" violates foreign key constraint "sk"
+DETAIL: Key (a)=(9) is not present in table "s".
+OBJECTS: schema=public table=s constraint=sk
+
+> alter table s alter i type bigint, alter a type bigint
+ERROR 23503: insert or update on table "s" violates foreign key constraint "sk"
+DETAIL: Key (a)=(9) is not present in table "s".
+OBJECTS: schema=public table=s constraint=sk
+
+> select count(*) from s
+count:int8
+3
+-- SELECT 1
+
+> create table fk(a int constraint pk1 references pk, b int) partition by list(b)
+-- CREATE TABLE
+
+> create table f1 partition of fk for values in (1)
+-- CREATE TABLE
+
+> create table f2 partition of fk for values in (2)
+-- CREATE TABLE
+
+> insert into fk values (1,1),(2,2)
+-- INSERT 0 2
+
+> alter table f2 disable trigger all
+-- ALTER TABLE
+
+> insert into f2 values (91,2)
+-- INSERT 0 1
+
+> alter table f2 enable trigger all
+-- ALTER TABLE
+
+> alter table fk alter a type bigint
+ERROR 23503: insert or update on table "f2" violates foreign key constraint "pk1"
+DETAIL: Key (a)=(91) is not present in table "pk".
+OBJECTS: schema=public table=f2 constraint=pk1
+
+> select bad('fk','pk')
+bad:int8
+1
+-- SELECT 1
+
+> delete from fk where a=91
+-- DELETE 1
+
+> alter table fk alter a type bigint
+-- ALTER TABLE
+
+> select * from keys where t in ('fk','f1','f2')
+conname:name | t:text | v:bool | e:bool
+pk1 | f1 | t | t
+pk1 | f2 | t | t
+pk1 | fk | t | t
+-- SELECT 3
+
+> create table pp(a int primary key) partition by range(a)
+-- CREATE TABLE
+
+> create table pp1 partition of pp for values from (0) to (10)
+-- CREATE TABLE
+
+> create table pp2 partition of pp for values from (10) to (20)
+-- CREATE TABLE
+
+> insert into pp values (1),(11)
+-- INSERT 0 2
+
+> create table r(a int constraint rk references pp)
+-- CREATE TABLE
+
+> insert into r values (1),(11)
+-- INSERT 0 2
+
+> alter table r alter a type bigint
+-- ALTER TABLE
+
+> alter table r disable trigger all
+-- ALTER TABLE
+
+> insert into r values (5)
+-- INSERT 0 1
+
+> alter table r enable trigger all
+-- ALTER TABLE
+
+> alter table r alter a type int
+ERROR 23503: insert or update on table "r" violates foreign key constraint "rk"
+DETAIL: Key (a)=(5) is not present in table "pp".
+OBJECTS: schema=public table=r constraint=rk
+
+> select count(*) from r
+count:int8
+3
+-- SELECT 1
+
+> create table mp(a int, b int, primary key(a,b))
+-- CREATE TABLE
+
+> insert into mp values (1,1)
+-- INSERT 0 1
+
+> create table mc(a int, b int, constraint mk foreign key(a,b) references mp match full)
+-- CREATE TABLE
+
+> alter table mc disable trigger all
+-- ALTER TABLE
+
+> insert into mc values (1,null)
+-- INSERT 0 1
+
+> alter table mc enable trigger all
+-- ALTER TABLE
+
+> alter table mc alter a type bigint
+ERROR 23503: insert or update on table "mc" violates foreign key constraint "mk"
+DETAIL: MATCH FULL does not allow mixing of null and nonnull key values.
+OBJECTS: schema=public table=mc constraint=mk
+
+> alter table mc alter b type bigint
+ERROR 23503: insert or update on table "mc" violates foreign key constraint "mk"
+DETAIL: MATCH FULL does not allow mixing of null and nonnull key values.
+OBJECTS: schema=public table=mc constraint=mk
+
+> delete from mc
+-- DELETE 1
+
+> create table ms(a int, b int, constraint msk foreign key(a,b) references mp)
+-- CREATE TABLE
+
+> insert into ms values (1,null),(null,7)
+-- INSERT 0 2
+
+> alter table ms alter a type bigint
+-- ALTER TABLE
+
+> select count(*) from ms
+count:int8
+2
+-- SELECT 1
+
+> create role a375_rk
+-- CREATE ROLE
+
+> create table ap(a int primary key)
+-- CREATE TABLE
+
+> insert into ap values (1)
+-- INSERT 0 1
+
+> create table ac(a int constraint ak references ap)
+-- CREATE TABLE
+
+> insert into ac values (1)
+-- INSERT 0 1
+
+> alter table ac owner to a375_rk
+-- ALTER TABLE
+
+> set role a375_rk
+-- SET
+
+> alter table ac alter a type bigint
+ERROR 42501: permission denied for table ap
+
+> reset role
+-- RESET
+
+> select * from keys where t='ac'
+conname:name | t:text | v:bool | e:bool
+ak | ac | t | t
+-- SELECT 1
+
+> create table g(a int constraint gk references pk)
+-- CREATE TABLE
+
+> alter table g disable trigger all
+-- ALTER TABLE
+
+> insert into g values (95)
+-- INSERT 0 1
+
+> alter table g alter a type int
+-- ALTER TABLE
+
+> alter table g alter a type oid
+ERROR 42804: foreign key constraint "gk" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table are of incompatible types: oid and bigint.
+
+> select * from keys where t='g'
+conname:name | t:text | v:bool | e:bool
+gk | g | t | t
+-- SELECT 1
+
+> alter table g add column z int default random()
+-- ALTER TABLE
+
+> alter table g alter column a set not null
+-- ALTER TABLE
+
+> create table k(a int check (a<10), b int)
+-- CREATE TABLE
+
+> insert into k values (1,1)
+-- INSERT 0 1
+
+> alter table k alter a type bigint using a+100
+ERROR 23514: check constraint "k_a_check" of relation "k" is violated by some row
+OBJECTS: schema=public table=k constraint=k_a_check
+
+> alter table k alter a type int using a+100, alter b type bigint
+ERROR 23514: check constraint "k_a_check" of relation "k" is violated by some row
+OBJECTS: schema=public table=k constraint=k_a_check
+
+> select * from k
+a:int4 | b:int4
+1 | 1
+-- SELECT 1
+
+> create table d(a int)
+-- CREATE TABLE
+
+> create domain dd as int check (value<10)
+-- CREATE DOMAIN
+
+> insert into d values (5)
+-- INSERT 0 1
+
+> alter table d alter a type dd using a+100
+ERROR 23514: value for domain dd violates check constraint "dd_check"
+OBJECTS: schema=public datatype=dd constraint=dd_check
+
+> create table pa(a int, b int) partition by list(b)
+-- CREATE TABLE
+
+> create table pa1 partition of pa for values in (1)
+-- CREATE TABLE
+
+> alter table pa1 add check (a<10)
+-- ALTER TABLE
+
+> insert into pa values (1,1)
+-- INSERT 0 1
+
+> alter table pa alter a type bigint using a+100
+ERROR 23514: check constraint "pa1_a_check" of relation "pa1" is violated by some row
+OBJECTS: schema=public table=pa1 constraint=pa1_a_check
+
+> create table inh(a int check (a<10))
+-- CREATE TABLE
+
+> create table inh1() inherits(inh)
+-- CREATE TABLE
+
+> insert into inh1 values (1)
+-- INSERT 0 1
+
+> alter table inh alter a type bigint using a+100
+ERROR 23514: check constraint "inh_a_check" of relation "inh1" is violated by some row
+OBJECTS: schema=public table=inh1 constraint=inh_a_check
+
+> select * from inh
+a:int4
+1
+-- SELECT 1
+
+> create table w(a int primary key)
+-- CREATE TABLE
+
+> insert into w values (1),(2)
+-- INSERT 0 2
+
+> create table wc(a int references w)
+-- CREATE TABLE
+
+> insert into wc values (1),(2)
+-- INSERT 0 2
+
+> begin
+-- BEGIN
+
+> alter table w alter a type bigint using 3-a
+-- ALTER TABLE
+
+> select * from w order by 1
+a:int8
+1
+2
+-- SELECT 2
+
+> rollback
+-- ROLLBACK
+
+> alter table w alter a type bigint using a*2
+ERROR 23503: insert or update on table "wc" violates foreign key constraint "wc_a_fkey"
+DETAIL: Key (a)=(1) is not present in table "w".
+OBJECTS: schema=public table=wc constraint=wc_a_fkey
+
+> alter table wc alter a type bigint using a*1
+-- ALTER TABLE
+
+> alter table w add column z int, alter a type bigint using a+5
+ERROR 23503: insert or update on table "wc" violates foreign key constraint "wc_a_fkey"
+DETAIL: Key (a)=(1) is not present in table "w".
+OBJECTS: schema=public table=wc constraint=wc_a_fkey
+
+> alter table wc alter a type bigint using a+5, drop constraint wc_a_fkey
+-- ALTER TABLE
+
+> select * from wc
+a:int8
+6
+7
+-- SELECT 2
+
+> create table m1(a int primary key, b int unique)
+-- CREATE TABLE
+
+> create table m2(x int references m1(a), y int references m1(b))
+-- CREATE TABLE
+
+> insert into m1 values (1,2)
+-- INSERT 0 1
+
+> insert into m2 values (1,2)
+-- INSERT 0 1
+
+> alter table m1 alter a type bigint using a+1, alter b type bigint
+ERROR 23503: insert or update on table "m2" violates foreign key constraint "m2_x_fkey"
+DETAIL: Key (x)=(1) is not present in table "m1".
+OBJECTS: schema=public table=m2 constraint=m2_x_fkey
+
+> alter table m2 alter x type bigint using x+1, alter y type bigint
+ERROR 23503: insert or update on table "m2" violates foreign key constraint "m2_x_fkey"
+DETAIL: Key (x)=(2) is not present in table "m1".
+OBJECTS: schema=public table=m2 constraint=m2_x_fkey
+
+> alter table m2 alter y type bigint using y+1
+ERROR 23503: insert or update on table "m2" violates foreign key constraint "m2_y_fkey"
+DETAIL: Key (y)=(3) is not present in table "m1".
+OBJECTS: schema=public table=m2 constraint=m2_y_fkey
+
+> select * from m2
+x:int4 | y:int4
+1 | 2
+-- SELECT 1
+
+> create table ck(a int references w, check (a>0))
+-- CREATE TABLE
+
+> insert into ck values (1)
+-- INSERT 0 1
+
+> alter table ck alter a type int using -a
+ERROR 23514: check constraint "ck_a_check" of relation "ck" is violated by some row
+OBJECTS: schema=public table=ck constraint=ck_a_check
+
+> create table n1(a numeric(5,2) primary key)
+-- CREATE TABLE
+
+> create table n2(a numeric(5,2) constraint nk references n1)
+-- CREATE TABLE
+
+> alter table n2 disable trigger all
+-- ALTER TABLE
+
+> insert into n2 values (7)
+-- INSERT 0 1
+
+> alter table n2 enable trigger all
+-- ALTER TABLE
+
+> alter table n2 alter a type numeric(9,2)
+-- ALTER TABLE
+
+> alter table n2 alter a type numeric(9,3)
+ERROR 23503: insert or update on table "n2" violates foreign key constraint "nk"
+DETAIL: Key (a)=(7.000) is not present in table "n1".
+OBJECTS: schema=public table=n2 constraint=nk
+
+> alter table n2 alter a type numeric
+-- ALTER TABLE
+
+> alter table n1 alter a type numeric(9,2)
+-- ALTER TABLE
+
+> create table tt1(a timestamp primary key)
+-- CREATE TABLE
+
+> create table tt2(a timestamp constraint tk references tt1)
+-- CREATE TABLE
+
+> alter table tt2 disable trigger all
+-- ALTER TABLE
+
+> insert into tt2 values ('2020-01-01')
+-- INSERT 0 1
+
+> set timezone='UTC'
+-- SET
+
+> alter table tt2 alter a type timestamptz
+ERROR 23503: insert or update on table "tt2" violates foreign key constraint "tk"
+DETAIL: Key (a)=(2020-01-01 00:00:00+00) is not present in table "tt1".
+OBJECTS: schema=public table=tt2 constraint=tk
+
+> reset timezone
+-- RESET
+
+> alter table tt2 alter a type timestamptz
+ERROR 23503: insert or update on table "tt2" violates foreign key constraint "tk"
+DETAIL: Key (a)=(2020-01-01 00:00:00+00) is not present in table "tt1".
+OBJECTS: schema=public table=tt2 constraint=tk
+
+> alter table tt2 alter a type timestamp(0)
+ERROR 23503: insert or update on table "tt2" violates foreign key constraint "tk"
+DETAIL: Key (a)=(2020-01-01 00:00:00) is not present in table "tt1".
+OBJECTS: schema=public table=tt2 constraint=tk
+
+> create collation ci (provider=icu, locale='und-u-ks-level2', deterministic=false)
+-- CREATE COLLATION
+
+> create table l1(a text collate ci primary key)
+-- CREATE TABLE
+
+> insert into l1 values ('A')
+-- INSERT 0 1
+
+> create table l2(a text collate ci constraint lk references l1)
+-- CREATE TABLE
+
+> insert into l2 values ('a')
+-- INSERT 0 1
+
+> alter table l1 alter a type text collate "C"
+ERROR 42P21: foreign key constraint "lk" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table have incompatible collations: "ci" and "C".  If either collation is nondeterministic, then both collations have to be the same.
+
+> alter table l2 alter a type text collate "C"
+ERROR 42P21: foreign key constraint "lk" cannot be implemented
+DETAIL: Key columns "a" of the referencing table and "a" of the referenced table have incompatible collations: "C" and "ci".  If either collation is nondeterministic, then both collations have to be the same.
+
+> alter table l1 alter a type varchar collate ci
+-- ALTER TABLE
+
+> create type ct as (a int, b int)
+-- CREATE TYPE
+
+> create table cp(a int primary key)
+-- CREATE TABLE
+
+> insert into cp values (1)
+-- INSERT 0 1
+
+> create table ctt of ct
+-- CREATE TABLE
+
+> alter table ctt add constraint ctk foreign key (a) references cp
+-- ALTER TABLE
+
+> insert into ctt values (1, 1)
+-- INSERT 0 1
+
+> alter table ctt disable trigger all
+-- ALTER TABLE
+
+> insert into ctt values (9, 9)
+-- INSERT 0 1
+
+> alter table ctt enable trigger all
+-- ALTER TABLE
+
+> alter type ct alter attribute a type bigint cascade
+ERROR 23503: insert or update on table "ctt" violates foreign key constraint "ctk"
+DETAIL: Key (a)=(9) is not present in table "cp".
+OBJECTS: schema=public table=ctt constraint=ctk
+
+> alter type ct alter attribute b type bigint cascade
+-- ALTER TYPE
+
+> delete from ctt where a = 9
+-- DELETE 1
+
+> alter type ct alter attribute a type bigint cascade
+-- ALTER TYPE
+
+> select * from ctt
+a:int8 | b:int8
+1 | 1
+-- SELECT 1
+
+> create table oo(a int constraint ook references cp, check (a < 50))
+-- CREATE TABLE
+
+> insert into oo values (1)
+-- INSERT 0 1
+
+> alter table oo alter a type bigint using a + 100
+ERROR 23514: check constraint "oo_a_check" of relation "oo" is violated by some row
+OBJECTS: schema=public table=oo constraint=oo_a_check
+
+> alter table oo alter a type bigint using a + 10
+ERROR 23503: insert or update on table "oo" violates foreign key constraint "ook"
+DETAIL: Key (a)=(11) is not present in table "cp".
+OBJECTS: schema=public table=oo constraint=ook
+
+> alter table oo alter a type bigint using a + 0
+-- ALTER TABLE
+
+> select * from oo
+a:int8
+1
+-- SELECT 1
+
+> begin
+-- BEGIN
+
+> savepoint x
+-- SAVEPOINT
+
+> alter table oo alter a type int using a + 1
+ERROR 23503: insert or update on table "oo" violates foreign key constraint "ook"
+DETAIL: Key (a)=(2) is not present in table "cp".
+OBJECTS: schema=public table=oo constraint=ook
+
+> rollback to x
+-- ROLLBACK
+
+> insert into cp values (2)
+-- INSERT 0 1
+
+> alter table oo alter a type int using a + 1
+-- ALTER TABLE
+
+> delete from cp where a = 2
+ERROR 23503: update or delete on table "cp" violates foreign key constraint "ook" on table "oo"
+DETAIL: Key (a)=(2) is still referenced from table "oo".
+OBJECTS: schema=public table=oo constraint=ook
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> insert into cp values (2)
+-- INSERT 0 1
+
+> alter table oo alter a type int using a + 1
+-- ALTER TABLE
+
+> commit
+-- COMMIT
+
+> select * from oo
+a:int4
+2
+-- SELECT 1
+
+> delete from cp where a = 2
+ERROR 23503: update or delete on table "cp" violates foreign key constraint "ook" on table "oo"
+DETAIL: Key (a)=(2) is still referenced from table "oo".
+OBJECTS: schema=public table=oo constraint=ook
+
+> drop table ac
+-- DROP TABLE
+
+> drop role a375_rk
+-- DROP ROLE
+
+> create table kp(a int primary key, b varchar(5) unique)
+-- CREATE TABLE
+
+> create table kc(a int references kp, b varchar(5) references kp(b), c int)
+-- CREATE TABLE
+
+> create table kn(a int)
+-- CREATE TABLE
+
+> create view held as select relation::regclass as rel from pg_locks where pid = pg_backend_pid() and mode = 'AccessExclusiveLock' and relation in ('kp'::regclass, 'kc'::regclass, 'kn'::regclass) order by 1
+-- CREATE VIEW
+
+> begin
+-- BEGIN
+
+> alter table kc alter a type bigint
+-- ALTER TABLE
+
+> select * from held
+rel:regclass
+kc
+kp
+-- SELECT 2
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> alter table kp alter a type bigint
+-- ALTER TABLE
+
+> select * from held
+rel:regclass
+kc
+kp
+-- SELECT 2
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> alter table kp alter b type varchar(9)
+-- ALTER TABLE
+
+> select * from held
+rel:regclass
+kc
+kp
+-- SELECT 2
+
+> rollback
+-- ROLLBACK
+
+> begin
+-- BEGIN
+
+> alter table kc alter c type bigint
+-- ALTER TABLE
+
+> select * from held
+rel:regclass
+kc
+-- SELECT 1
+
+> rollback
+-- ROLLBACK
+
