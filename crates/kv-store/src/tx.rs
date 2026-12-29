@@ -886,6 +886,8 @@ impl Tx {
         let tx = self.0.clone();
         match self.commit_it().await {
             // That it failed, or that there was nothing to commit any more, is an answer too.
+            // (If what it saw is lost, `Gone` takes the error's place, which leaves open whether this commit is stored. It isn't:
+            // that is too careful then, and never wrong.)
             Err(e) if !matches!(e, Error::Gone(_)) => {
                 tx.end(Over::Finished);
                 tx.settle().await?;
