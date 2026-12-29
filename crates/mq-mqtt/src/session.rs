@@ -16,6 +16,7 @@ use mq_core::broker::{ChannelInfo, ConnectionInfo};
 use mq_core::error::{ACCESS_REFUSED, PRECONDITION_FAILED};
 use mq_core::exchange::Dest;
 use mq_core::queue::{ConfirmTicket, ConsumerSink, ConsumerSpec, Delivery, Outcome, QueueHandle, QueueRef, QueueType};
+use mq_core::transport::send;
 use mq_core::value::{FieldTable, FieldValue};
 use mq_core::vhost::DeclareQueue;
 use mq_core::{AmqpError, Broker, VHost};
@@ -185,7 +186,7 @@ async fn writer_loop<W: AsyncWrite + Unpin>(mut wr: W, mut rx: mpsc::UnboundedRe
         }
         shared.info.send_oct.fetch_add(buf.len() as u64, Ordering::Relaxed);
         shared.info.send_cnt.fetch_add(frames, Ordering::Relaxed);
-        if !buf.is_empty() && wr.write_all(&buf).await.is_err() {
+        if !buf.is_empty() && send(&mut wr, &buf).await.is_err() {
             break;
         }
         buf.clear();
@@ -203,8 +204,7 @@ async fn writer_loop<W: AsyncWrite + Unpin>(mut wr: W, mut rx: mpsc::UnboundedRe
 // ── connect ──
 
 async fn write_raw<W: AsyncWrite + Unpin>(wr: &mut W, p: &Packet, version: u8) {
-    let _ = wr.write_all(&p.to_bytes(version)).await;
-    let _ = wr.flush().await;
+    let _ = send(wr, &p.to_bytes(version)).await;
 }
 
 fn connack(version: u8, session_present: bool, code: u8, props: Props) -> Packet {
