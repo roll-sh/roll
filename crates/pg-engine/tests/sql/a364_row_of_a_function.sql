@@ -1,0 +1,26 @@
+-- the row of a built-in function in FROM whose result is a table's row is of the table's type
+CREATE TABLE ra(u int, w text, x int);
+CREATE TABLE rh(id int, arr ra[], one ra);
+INSERT INTO rh VALUES (1, ARRAY[ROW(1, 'a', 2)::ra, ROW(3, 'b', 4)::ra, NULL], ROW(5, 'c', 6));
+CREATE FUNCTION rx(ra) RETURNS int LANGUAGE sql AS 'SELECT $1.x';
+SELECT pg_typeof(k), k FROM rh, unnest(rh.arr) k;
+SELECT pg_typeof(k), k FROM unnest(ARRAY[ROW(1, 'a', 2)::ra]) WITH ORDINALITY k;
+SELECT pg_typeof(k), k FROM unnest(ARRAY[ROW(1, 'a', 2)::ra]) AS k(m, n);
+SELECT pg_typeof(k), k FROM ROWS FROM (unnest(ARRAY[ROW(1, 'a', 2)::ra]), generate_series(1, 2)) k;
+SELECT pg_typeof(k), k FROM json_populate_recordset(NULL::ra, '[{"u":1,"x":2}]') k;
+SELECT pg_typeof(k), k FROM jsonb_populate_record(NULL::ra, '{"u":1,"x":2}') k;
+SELECT rx(k), k.rx, (k).x FROM rh, unnest(rh.arr) k;
+SELECT array_agg(k) FROM rh, unnest(rh.arr) k;
+UPDATE rh SET one = (SELECT k FROM unnest(rh.arr) k WHERE k.u = 3);
+SELECT one FROM rh;
+CREATE VIEW rv1 AS SELECT k FROM rh, unnest(rh.arr) k;
+SELECT * FROM rv1;
+DROP VIEW rv1;
+CREATE VIEW rv2 AS SELECT (k).x FROM rh, unnest(rh.arr) k;
+ALTER TABLE ra DROP COLUMN x;
+DROP VIEW rv2;
+CREATE VIEW rv3 AS SELECT rx(k) FROM rh, unnest(rh.arr) k;
+DROP FUNCTION rx(ra);
+DROP VIEW rv3;
+DROP TABLE ra CASCADE;
+DROP TABLE rh;
