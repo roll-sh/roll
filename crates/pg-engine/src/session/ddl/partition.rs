@@ -1962,7 +1962,8 @@ impl Ddl<'_, '_> {
                     && match (&pcon, con) {
                         // (DefineIndex takes any constraint's, a UNIQUE one below a PRIMARY KEY too; ATTACH its own kind's.)
                         (Some(p), Some(c)) => {
-                            (!attaching || std::mem::discriminant(&p.kind) == std::mem::discriminant(&c.kind)) && p.period == c.period
+                            p.period.is_some() == c.period.is_some()
+                                && (!attaching || std::mem::discriminant(&p.kind) == std::mem::discriminant(&c.kind) && p.period == c.period)
                         }
                         // (A plain index takes a constraint's one: DefineIndex only wants
                         // a constraint below a constraint.)
