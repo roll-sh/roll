@@ -165,7 +165,7 @@ export function Queries() {
       <div className="pg-split">
         <div className="pg-queries">
           <section aria-label="Running now">
-            <Heard of={asleep ? { value: { all: nobody }, at: 0 } : now} what="what runs now">
+            <Heard of={asleep ? { ...now, value: { all: nobody } } : now} what="what runs now">
               {() => (
                 <Running all={all!} sessions={sessions!} texts={runSays.texts} waiting={waiting} item={asked.item} open={openRun}>
                   {!reads || !all!.some((s) => s.ours) ? null : !wanted ? (
