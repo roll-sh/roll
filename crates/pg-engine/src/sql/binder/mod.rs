@@ -29,6 +29,7 @@ pub(crate) mod place;
 mod rls;
 pub(crate) mod rules;
 mod select;
+pub(crate) use select::const_srf;
 mod sqljson;
 mod sublink;
 mod xml;

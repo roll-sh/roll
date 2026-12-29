@@ -1733,6 +1733,17 @@ fn bind_spec(b: &mut Binder, w: &pb::WindowDef) -> Option<Spec> {
 }
 
 impl Deparser<'_, '_> {
+    /// get_rule_expr_funccall: what stands in FROM and is no function's call, in a cast unless it looks like one.
+    fn from_expr(&mut self, e: &Expr) -> Option<()> {
+        if super::looks_like_function(e) {
+            return self.expr(e, true);
+        }
+        self.buf.push_str("CAST(");
+        self.expr(e, true)?;
+        self.buf.push_str(&format!(" AS {})", self.type_name(&e.ty())));
+        Some(())
+    }
+
     /// get_from_clause_coldeflist: each column with its type, a domain by its name.
     fn column_defs<'d>(&mut self, defs: impl Iterator<Item = &'d pb::ColumnDef>) -> Option<Vec<String>> {
         let mut shown = Vec::new();
@@ -2394,13 +2405,7 @@ impl Deparser<'_, '_> {
                 if rf.lateral {
                     self.buf.push_str("LATERAL ");
                 }
-                if super::looks_like_function(&e) {
-                    self.expr(&e, true)?;
-                } else {
-                    self.buf.push_str("CAST(");
-                    self.expr(&e, true)?;
-                    self.buf.push_str(&format!(" AS {})", self.type_name(&e.ty())));
-                }
+                self.from_expr(&e)?;
                 self.buf
                     .push_str(&format!(" {}({})", quote_ident(&refname), cols.join(", ")));
                 Some(())
@@ -2415,9 +2420,7 @@ impl Deparser<'_, '_> {
                     let NodeEnum::List(l) = f.node.as_ref()? else {
                         return None;
                     };
-                    let NodeEnum::FuncCall(fc) = l.items.first()?.node.as_ref()? else {
-                        return None;
-                    };
+                    let node = l.items.first()?;
                     let defs: Vec<&pb::ColumnDef> =
                         match l.items.get(1).and_then(|c| c.node.as_ref()) {
                             Some(NodeEnum::List(cd)) => cd
@@ -2433,23 +2436,33 @@ impl Deparser<'_, '_> {
                                 .collect::<Option<_>>()?,
                             _ => Vec::new(),
                         };
+                    // (`COALESCE(..)`, `CURRENT_DATE`: no function call to the parser.)
+                    let NodeEnum::FuncCall(fc) = node.node.as_ref()? else {
+                        items.push((Err(node), None, String::new(), defs));
+                        continue;
+                    };
                     let fname = ast::names(&fc.funcname);
                     let (schema, name) = match fname.as_slice() {
                         [n] => (None, n.clone()),
-                        [s, n] => (Some(s.clone()), n.clone()),
+                        // (With the database before the schema: this one's.)
+                        [s, n] | [_, s, n] => (Some(s.clone()), n.clone()),
                         _ => return None,
                     };
-                    items.push((fc, schema, name, defs));
+                    items.push((Ok(fc), schema, name, defs));
                 }
                 let coldefs =
                     !rf.coldeflist.is_empty() || (items.len() == 1 && !items[0].3.is_empty());
-                if items.is_empty() || (coldefs && rf.ordinality) {
+                if items.is_empty() {
                     return None;
                 }
+                // (get_from_clause_item: a function alone keeps ROWS FROM only with both, for its columns' definitions can't
+                // stand after WITH ORDINALITY.)
+                let both = coldefs && rf.ordinality;
                 // UNNEST(a, b) runs one unnest per argument.
-                let multi_unnest =
-                    items.len() == 1 && items[0].2 == "unnest" && items[0].0.args.len() > 1;
+                let multi_unnest = items.len() == 1 && items[0].2 == "unnest" && items[0].0.is_ok_and(|fc| fc.args.len() > 1);
                 let mut calls = Vec::new();
+                // What stands there and is no function's call, by its place in `calls` (whose entry is empty).
+                let mut others: std::collections::HashMap<usize, Expr> = Default::default();
                 // The item each call comes from (a many-argument unnest in ROWS FROM is one
                 // unnest per argument).
                 let mut call_items: Vec<usize> = Vec::new();
@@ -2458,11 +2471,21 @@ impl Deparser<'_, '_> {
                 self.nested.as_deref_mut()?.binder(&mut |b| {
                     b.in_clause(Clause::FromFunction, |b| {
                         if multi_unnest {
-                            for a in &items[0].0.args {
+                            for a in items[0].0.iter().flat_map(|fc| &fc.args) {
                                 unnest_args.push(b.bind_expr(a)?);
                             }
                         } else {
                             for (k, (fc, schema, name, _)) in items.iter().enumerate() {
+                                let fc = match *fc {
+                                    Ok(fc) => fc,
+                                    Err(node) => {
+                                        let e = b.bind_expr(node)?;
+                                        others.insert(calls.len(), e.clone());
+                                        calls.push((crate::sql::binder::const_srf(e.clone()).func, Vec::new(), e.ty()));
+                                        call_items.push(k);
+                                        continue;
+                                    }
+                                };
                                 if name == "unnest"
                                     && fc.args.len() > 1
                                     && schema.as_deref().is_none_or(|s| s == "pg_catalog")
@@ -2529,7 +2552,7 @@ impl Deparser<'_, '_> {
                 }
                 // A function reading earlier FROM items is LATERAL.
                 let mut lateral = rf.lateral;
-                for e in calls.iter().flat_map(|c| c.1.iter()).chain(&unnest_args) {
+                for e in calls.iter().flat_map(|c| c.1.iter()).chain(&unnest_args).chain(others.values()) {
                     e.walk(&mut |x| lateral |= matches!(x, Expr::Col(..)));
                 }
                 if lateral {
@@ -2546,15 +2569,23 @@ impl Deparser<'_, '_> {
                     self.buf.push_str("UNNEST(");
                     self.list(&args)?;
                     self.buf.push(')');
-                } else if let [(def, args, ret)] = calls.as_slice() {
-                    self.expr(&Expr::Call(def.clone(), args.clone(), ret.clone()), false)?;
+                } else if let [(def, args, ret)] = calls.as_slice()
+                    && !both
+                {
+                    match others.get(&0) {
+                        Some(e) => self.from_expr(e)?,
+                        None => self.expr(&Expr::Call(def.clone(), args.clone(), ret.clone()), false)?,
+                    }
                 } else {
                     self.buf.push_str("ROWS FROM(");
                     for (i, (def, args, ret)) in calls.into_iter().enumerate() {
                         if i > 0 {
                             self.buf.push_str(", ");
                         }
-                        self.expr(&Expr::Call(def, args, ret), false)?;
+                        match others.get(&i) {
+                            Some(e) => self.from_expr(e)?,
+                            None => self.expr(&Expr::Call(def, args, ret), false)?,
+                        }
                         let defs = &items[*call_items.get(i)?].3;
                         if !defs.is_empty() {
                             let shown = self.column_defs(defs.iter().copied())?;
@@ -2566,16 +2597,25 @@ impl Deparser<'_, '_> {
                 if rf.ordinality {
                     self.buf.push_str(" WITH ORDINALITY");
                 }
-                let cols: Vec<String> = if !coldefs {
+                let cols: Vec<String> = if !coldefs || both {
                     cols.iter().map(|(n, _)| quote_ident(n)).collect()
-                } else if rf.coldeflist.is_empty() {
-                    self.column_defs(items[0].3.iter().copied())?
                 } else {
                     let def = |n: &'_ pb::Node| match n.node.as_ref() {
                         Some(NodeEnum::ColumnDef(d)) => Some((**d).clone()),
                         _ => None,
                     };
-                    let defs: Vec<pb::ColumnDef> = rf.coldeflist.iter().map(def).collect::<Option<_>>()?;
+                    let mut defs: Vec<pb::ColumnDef> = match rf.coldeflist.is_empty() {
+                        true => items[0].3.iter().map(|d| (*d).clone()).collect(),
+                        false => rf.coldeflist.iter().map(def).collect::<Option<_>>()?,
+                    };
+                    // (get_from_clause_coldeflist: the definitions' types, and the names the columns have, which an alias'
+                    // list may have given them: by the definitions' own another column would be read.)
+                    if defs.len() != cols.len() {
+                        return None;
+                    }
+                    for (d, (name, _)) in defs.iter_mut().zip(&cols) {
+                        d.colname.clone_from(name);
+                    }
                     self.column_defs(defs.iter())?
                 };
                 self.buf

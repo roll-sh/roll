@@ -50671,3 +50671,10 @@ Not to be seen: a cast that was called and dropped again before the upgrade (tha
 
 Builds before format 7 took the oldest collation of a name for every one that has it, also where a definition wrote the schema. Indexes and partitions were looked at already (`old_collations::in_doubt`); a CHECK stayed valid though a row may break it, and a stored column kept its value without a word. `old_defs::Upgrade::namesakes` counts such a definition as in doubt. Upgrade data `old_namesakes`.
 Open, older: the planner proves nothing from a CHECK under a user's collation (constraint_exclusion), 18.6 does.
+
+### ROWS FROM with columns' definitions and WITH ORDINALITY (agent 367, cand/a367-75, 2026-12-29)
+
+A view, rule or BEGIN ATOMIC body over `ROWS FROM (f() AS (a int)) WITH ORDINALITY`, or over a function named with its database, couldn't be printed: what stands in its place fails when it is read, so a dump lost it (older builds showed the stored text). Printed as 18.6 does (get_from_clause_item), and `CURRENT_DATE`, `COALESCE(..)` in such a place. Without ORDINALITY an alias' column names were left out for the definitions' own: `ROWS FROM (f() AS (a int, b int)) x(b, a)` made again read the other column, in a policy too. After every CREATE and ALTER of 18.6's regression files nothing else is left unprinted.
+A catalog's row (pg_rewrite, pg_views, pg_policy ..) warns of nothing any more (`system::view_shown`, `def_shown`): it is of everybody's objects. pg_get_viewdef and its kin still do. Golden `a367_75_ordinality`, `what_cannot_be_printed_is_closed_and_fails`.
+Open: a function read in FROM without an alias, renamed: the stored definition fails with XX000 (the alias is its name then, `decisions::Ask::Column`).
+Open, older: COLLATE in such a column list is ignored, and not printed. CREATE VIEW and CREATE RULE look into a SQL function's body and fail where it names a table that search_path doesn't have, as in the restore of a dump; 18.6 doesn't look.
