@@ -76,6 +76,7 @@ async fn serve(State((s, api)): State<Front>, mut req: Request) -> Response {
         },
         (None, Some(id)) if opens_a_socket(&req) => match s.control.catalog.live(&id) {
             Ok(_) => id,
+            Err(e @ tenant_control::Error::Busy(_)) => return e.into_response(),
             Err(_) => return refused(StatusCode::NOT_FOUND, "not_found", "no such database"),
         },
         (None, _) => return refused(StatusCode::UNAUTHORIZED, "unauthorized", "a token of the database is needed: Authorization: Bearer rlsq_…"),

@@ -210,7 +210,7 @@ pub(super) struct Granted {
 /// org's or a service's token. Its org may keep its repos to its own machines
 /// ([`members_machines`]). The grant names who it stands on, checked again on every use ([`grant`]).
 fn granted_repo(code: &Code, caller: &Caller, m: &MachineRow, asked: &RepoRef, push: bool) -> Result<Granted> {
-    let r = repo_of(code, asked).map_err(|_| Error::NotFound(format!("repository {}/{}", asked.owner, asked.repo)))?;
+    let r = repo_of(code, asked).map_err(|e| e.or_not_found(|| format!("repository {}/{}", asked.owner, asked.repo)))?;
     if !Code::can_read(caller, &r) {
         return Err(Error::NotFound(format!("repository {}/{}", asked.owner, asked.repo)));
     }

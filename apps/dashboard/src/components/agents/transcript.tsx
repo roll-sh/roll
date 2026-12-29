@@ -317,7 +317,7 @@ function RunDetails({ run }: { run: Run }) {
         <ChartNoAxesColumn className="size-3.5" />
         {run.completed_at != null && <time><LocalTime at={run.completed_at} format={clock} /></time>}
       </PopoverTrigger>
-      <PopoverPopup side="top" align="start" sideOffset={6} aria-label="Run details" className="agent-picker w-60 flex-col gap-2.5 overflow-y-auto p-3 text-[12px]">
+      <PopoverPopup side="top" align="start" sideOffset={6} aria-label="Run details" className="w-60 flex-col gap-2.5 overflow-y-auto p-3 text-[12px]">
         <div className="flex items-center justify-between gap-3">
           <span className="font-medium">Run {run.ordinal}</span>
           <span className="text-muted">{runStatusLabel[run.status]}{duration && ` · ${duration}`}</span>

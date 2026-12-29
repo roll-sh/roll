@@ -714,6 +714,7 @@ export interface Blocker {
     | "secret_leak"
     | "secret_missing"
     | "secret_unstored"
+    | "secret_unread"
     | "strict"
     | "host_verdict"
     | (string & {});

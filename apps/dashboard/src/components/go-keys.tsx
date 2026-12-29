@@ -3,7 +3,10 @@ import { useNavigate, useLocation } from "@tanstack/react-router";
 import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { agentsSurface } from "@/lib/agents-surface";
+import { deskKey } from "@/lib/desk-keys";
+import { stepDesk } from "@/lib/desk-switch";
 import { useOffered, useOpened } from "@/lib/opened";
+import { openDesksOverview } from "./desks/overview-open";
 import { ShellDialogSheet as DialogSheet } from "./lazy-dialogs";
 
 /**
@@ -49,6 +52,11 @@ export function GoKeys() {
       const key = e.key.toLowerCase();
       if (armed.current && Date.now() - armed.current < WINDOW_MS) {
         armed.current = 0;
+        if (key === "d") {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          return openDesksOverview();
+        }
         const place = PLACES.find((p) => p.key === key);
         const href = place?.href(project);
         if (!href) return;
@@ -59,6 +67,12 @@ export function GoKeys() {
       }
       if (key === "g" && !e.shiftKey) {
         armed.current = Date.now();
+        return;
+      }
+      // The agents' canvas has its own [ and ], between its views: this has returned by then.
+      if ((e.key === "[" || e.key === "]") && !e.shiftKey) {
+        e.preventDefault();
+        stepDesk(e.key === "]" ? 1 : -1);
         return;
       }
       if (e.key === "?") {
@@ -104,6 +118,24 @@ export function GoKeys() {
             </span>
           </li>
         ))}
+        <li className="flex items-center justify-between gap-3">
+          <span className="text-muted">All spaces</span>
+          <span className="flex gap-1">
+            <Key>G</Key>
+            <Key>D</Key>
+          </span>
+        </li>
+        <li className="flex items-center justify-between gap-3">
+          <span className="text-muted">The space before, the next one</span>
+          <span className="flex gap-1">
+            <Key>[</Key>
+            <Key>]</Key>
+          </span>
+        </li>
+        <li className="flex items-center justify-between gap-3">
+          <span className="text-muted">A space by its number</span>
+          <Key>{`${deskKey(0)} to ${deskKey(8)}`}</Key>
+        </li>
         <li className="flex items-center justify-between gap-3">
           <span className="text-muted">Search or ask</span>
           <Key>⌘K</Key>

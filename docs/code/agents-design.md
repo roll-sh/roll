@@ -36,7 +36,7 @@ because Base UI popups portal to `<body>`.
 | conversation | `--conversation` | `#090909` | `#ffffff` | conversation panel |
 | 3 card | `--panel` = `--raised` | `#141518` | `#ffffff` | canvas cards and path cards |
 | 4 fill | `--panel-2` | `#1a1b1e` | `#f2f2f4` | inputs, fills inside cards, icon tiles |
-| floating | `--popover` (`pop`, `glass`), edge `--pop-line` | `#101114`, edge white 14% | `#ffffff`, edge 13% | menus, selects, hover cards, the palette, the card toolbar: near black, read by its firm edge and shadow, not by a greyer fill |
+| floating | `--popover` (`pop`, `glass`) | `#1a1b1f` | `#ffffff` | menus, selects, hover cards, the palette, the card toolbar: a clear step lighter than every panel, with a deep shadow and no line around it |
 | 5 pressed | `--panel-3` | `#222327` | `#e8e8eb` | pressed and active controls |
 | message | `--message` | `#1d1e22` | `#eeeef0` | the user's turn |
 
@@ -69,7 +69,7 @@ highlight on flat chrome.
 | `shadow-card` | `0 1px 2px /35%, 0 8px 20px -12px /70%` | canvas cards, the primary button |
 | `shadow-card-hover` | `0 1px 2px /40%, 0 16px 32px -14px /80%` | a hovered or selected card |
 | `shadow-float` | `0 1px 2px /35%, 0 14px 32px -18px /75%` | the composer (T3's `shadow-composer-dark`) |
-| `shadow-pop` | `0 4px 12px -2px /35%, 0 18px 44px -18px /80%` | menus, popovers, the card toolbar, the zoom bar |
+| `shadow-pop` | `0 2px 6px /30%, 0 12px 28px -8px /45%, 0 32px 64px -20px /65%` | menus, popovers, the card toolbar, the zoom bar |
 | `shadow-sheet` | `0 24px 72px -20px /90%` | the side panel, dialogs, the palette (T3's `dialog-glass`) |
 
 Shadows are deep and pulled in under the surface, never halos. Light mode uses the same shapes
@@ -396,8 +396,8 @@ state, or draw a project's logo inline (only in an `<img>`).
 - **Threads sidebar:** flush on the base with no rule. Rows are 30px; titles are 13px in
   `text-soft`, weight 510 when open. Hover is `fg/4%`; selected is `fg/7%` plus the highlight.
   Meta is 10.5–11px tabular.
-- **Popovers and menus:** `glass` with `border-pop`, `shadow-pop` and the highlight. Rows are
-  28px at 13px, the highlighted row is `bg-fg/[0.07]`, and icons are muted 14px at stroke 1.75.
+- **Popovers and menus:** `pop`, with no border: the popover fill, `shadow-pop` and the highlight. Rows are
+  32px at 13px, one lit ground glides from row to row (`.drop-rows`), and icons are muted 14px at stroke 1.75.
   `ui/cn.ts`'s `glass` is the one definition for Base UI popups.
 - **Dialogs and the palette:** a `--scrim` (black 60%, 2–3px blur), then a sheet that is
   `rounded-2xl border-line-2 bg-sheet shadow-sheet`, with a 17px/590 title and a 12.5px muted
@@ -428,10 +428,12 @@ state, or draw a project's logo inline (only in an `<img>`).
   subtle line; the dash goes accent on hover and focus), which opens "Add a machine". An empty view is one calm sentence with a text link back.
 
 - **The sidebar** (`components/workspace/sidebar.tsx`, 240px) is as little as it can be: the logo,
-  the org and a search icon (⌘K); Home, Inbox and Workspaces (32px, 13px, 16px icons); then two
+  the desk's name and a search icon (⌘K); Home, Inbox and Workspaces (32px, 13px, 16px icons); then two
   sections, Bots and Projects, each an 11px subtle heading with a +
-  (`components/workspace/side-section.tsx`). Everything the viewer has is in them: no "N more", no
-  picker of what shows. A heading's click folds its section (kept per browser), and folded it still
+  (`components/workspace/side-section.tsx`). Everything on the desk is in them, with no "N more". What
+  shows is chosen by desks (docs/desks.md, the user's request): each is a page of the sidebar beside the
+  next one, swiped between, with a mark for each (28px, a 15px icon, the lit one on a sliding tile) over the account; with one desk
+  there are none. A heading's click folds its section (kept per browser), and folded it still
   shows the row the viewer is in and a dot when something in it needs them. The account on one line.
   Every name starts on the same line: icons sit in a 26px slot, a bot's face width. Everything
   between the logo's line and the account scrolls as one (`SideScroll`, the user's request), Home and
@@ -440,18 +442,17 @@ state, or draw a project's logo inline (only in an `<img>`).
   account's menu; here, one danger line only when a payment failed or the usage ran out. Before
   adding a row, a count or a second line here, find where else it belongs.
 - **Projects:** rows the height of a bot's (36px), the icon at 24px, the name at 13px/medium, and at
-  the end only what's up (alerts, agents at work, previews, staged changes). Every project the
-  viewer reaches, the context's first. One that isn't the context's own says whose it is
+  the end only what's up (alerts, agents at work, previews, staged changes). Every project
+  on the desk. One that isn't the context's own says whose it is
   (`whoseProject`, `lib/org-scope.ts`): the owner's picture, 13px, on the icon's corner, and their
   name under the project's at 10.5px in faint text. Someone invited to one project of an org sees
-  that org there too. Opening one never moves the viewer to another context: the row, and the crumb
-  over the page, say where it lives. Its hover card is the canvas small, whose it is, what runs and
+  that org there too. The crumb over the page says where it lives too. Its hover card is the canvas small, whose it is, what runs and
   the month's spend; its "…" (and a right-click) has Settings and Move to top.
 - **Putting things in order** (`components/workspace/reorder.tsx`, `lib/arrange.ts`): projects, bots
   and the two sections themselves (by their headings) alike. Press and drag (5px makes it a drag,
   not a click); what's held lifts onto a `panel-2` surface with a soft shadow, the others slide out
   of its way (180ms), it settles where it's let go (180ms), Escape puts it back, and the list scrolls
-  at its edges. ⌥↑/⌥↓ move the focused one, said to a screen reader. Each context keeps its own order
+  at its edges. ⌥↑/⌥↓ move the focused one, said to a screen reader. Each desk keeps its own order
   of projects, per browser. A finger scrolls.
 - **Home** (`components/workspace/home.tsx`) is to read, never a place to run agents from: the
   sidebar is where things are opened (the user's request). What needs the viewer is a row of pills.
@@ -462,8 +463,7 @@ state, or draw a project's logo inline (only in an `<img>`).
   viewer's own and their orgs'), at list price, and "≥" when one couldn't be read. Where billing is
   off there's no spend. Beside it, as tall as the chart, the month against its plan and a ring of the models; under it each bot's 30 days as a small curve
   in its colour, all on one scale (`GET …/bots/usage`), and a ring of what each project costs with
-  what's up in it, then the resources by product. In the viewer's own view it all counts everything
-  they reach; in an org's, the org's. Only what roll counted: never a zero, an empty panel or a list
+  what's up in it, then the resources by product. It all counts what's on the desk (docs/desks.md). Only what roll counted: never a zero, an empty panel or a list
   of what isn't there.
 - **Home's charts** (`components/workspace/charts.tsx`, `lib/curve.ts`): SVG, no library. A curve is
   a monotone cubic, 2px (1.5px in a row) on a flat wash, so it never goes past a day; its last step
@@ -540,7 +540,7 @@ docs/dashboard-polish.md, "Accessibility"). Faint is for disabled text only, whi
 | threads sidebar (⌘B) | `EdgeSheet` (edge-sheet.tsx): the same gap from the left edge, 268px, both ways; not on the frame it opens because it was left open |
 | phone sheets | the conversation, settings and automations slide over the canvas from the right edge, the sidebar from the left; back out the same way |
 | a page in the automations sheet, a view in the ⌘K palette | `SlidePages` (slide-pages.tsx): deeper comes 16px in from the right, back from the left, fading in over 200ms on `--ease-out-soft`, while the page left behind slides the other way and fades over 150ms, out of the flow and inert; a quick back-and-forth turns the same page around; a tab on the same level doesn't move. The palette's height eases between views (`useHeightGlide`, 200ms) |
-| popovers and menus | scale 0.98 → 1 plus fade, 150ms, `--ease-out-soft` `(0.23,1,0.32,1)`, from the trigger; out over 120ms, inert. Hand-built ones (a field's suggestions, the composer's commands, the switcher, the filter editor) the same way through `Pop`; the filter editor stays put across tabs |
+| popovers and menus | scale 0.92 → 1 and 8px from the trigger over 240ms on `(0.16,1,0.3,1)`, a fade and a blur that clear sooner (`popupMotion`), a menu's rows one after another; out over 120ms, inert. Hand-built ones (a field's suggestions, the composer's commands, the switcher, the filter editor) the same way through `Pop`; the filter editor stays put across tabs |
 | palette and dialogs | scale 0.98 plus fade, 200ms on the drawer curve, growing from the press or control that opened it, with the scrim fading in over 200ms; out the same way over 170ms (`POP_OUT`), inert, however it closes. The launcher (new agent) is one too, in the surface; asked for elsewhere while open, it glides there. Add a machine springs instead (`entrance="spring"`): from scale 0.9, 12px lower and blurred 8px, on an out-expo curve over 420ms (opacity 200ms), its header, tabs and panel rising after it 50ms apart (`.stagger-in`); out over 170ms on ease-in |
 | what a dialog shows changing (add a project's form → Project added, a sandbox's form → its steps, the gateway wizard's steps, the add-machine sandbox's loading → form → setting up) | the sheet stays; its height eases to fit (`useContentGlide`, 200ms on the emphasized ease-out, from wherever it is, the scroller's bar hidden meanwhile) whenever its header, body or footer changes size; the content slides as `SlidePages` (a step on from the right, Back from the left, a change of state in place), and a title or lead that changes crossfades inside one `Title` (the dialog keeps its name). A part that only appears (a step's result, an error) fades in (`.fade-in`). A leaving page keeps its last render, so a form that held a secret empties it in a commit of its own (`flushSync`) before it gives way |
 | toasts and notices | in from the right edge (automation notices, 300ms ease-out quint) or rising 6px (the undo notice, a drop on the canvas that couldn't launch), out the way they came over 170ms, inert and no longer announced; the toasts left glide into place |
@@ -645,7 +645,7 @@ thread or machine — is the shared picker, `Picker` in `components/agents/ui/pi
   with its picture, colour or kind icon; a list is chips (each with its ×) and an "Add" at the end.
   A value nobody listed yet is looked up by id; one that resolves to nothing shows as itself, in
   mono. A variable shows as its `{{ path }}` in the accent.
-- **The list is T3's combobox** on a solid popover (the popover fill, hairline and pop shadow, not glass: rows of names must read over a busy form): search at the top (the platform filters it),
+- **The list is T3's combobox** on a solid popover (the popover fill and pop shadow, not glass: rows of names must read over a busy form): search at the top (the platform filters it),
   recents first (per device), then the field's own rows (`roll`, `No one`), then the platform's,
   grouped (a state's team). ↑↓ and Enter, Esc closes; picking several keeps it open, with a
   "N picked · Done" footer.

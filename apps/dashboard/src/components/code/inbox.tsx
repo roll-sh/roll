@@ -1,5 +1,5 @@
 import { ChevronDown, CircleCheck, CircleDot, GitPullRequest, Inbox, KeyRound, ListFilter, Mail, type LucideIcon } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { cn } from "@/components/agents/ui/cn";
 import { AppShell } from "@/components/app-shell";
 import { Loaded, LoadFailed, Skeleton } from "@/components/loading";
@@ -9,11 +9,24 @@ import { codeApi, type Change, type InboxItem, type WorkItem } from "@/lib/code-
 import { useReviewAsks, useSecretAsks, type ReviewAsk } from "@/lib/home-waiting";
 import { refreshInboxCount, useInboxCount, useInboxLatest } from "@/lib/inbox-count";
 import { noticeFailed, showNotice } from "@/lib/notice";
+import { useSession } from "@/lib/accounts-session";
+import { land } from "@/lib/desk-switch";
+import { deskName, PageOf, showOn, useDesk, useSpace, type Of } from "@/lib/desks";
+import { rowHref, rowsOf, useHere, useRepoOwner, useSpaceUnread } from "@/lib/on-space";
+import { useOrgs, whoseProject, type Whose as WhoseIs } from "@/lib/org-scope";
+import type { WorkspaceProject } from "@/lib/workspace-api";
+import { DeskIcon } from "../desks/desk-icon";
+import { Showing } from "../desks/showing";
+import { OwnerMark } from "../workspace/owner-mark";
 import { label, NotificationRow, ReviewRow, WorkRow } from "./inbox-rows";
 import { InboxActions, InboxViews, type InboxView } from "./inbox-bar";
 import { InvitationsStrip } from "./invitations";
 import { useNow } from "./shared";
 
+/** How many ids one mark names, at most (the server's). */
+const IDS = 200;
+/** A space's own can stand far down the list of everything: so many pages are looked through by themselves. */
+const LOOK = 4;
 const LIVE_MS = 15_000;
 const PAGE = 50;
 const heading = "flex min-h-8 items-center gap-1.5 border-b border-line bg-sheet px-4 text-[12px] font-medium tracking-[-0.01em] text-muted sm:px-5";
@@ -75,16 +88,19 @@ function LoadingRows() {
   );
 }
 
-function useInboxPage(done: boolean, unread: boolean | undefined, reason: string | undefined) {
+/** `here`: only the rows of the space, of all the server has. */
+function useInboxPage(done: boolean, unread: boolean | undefined, reason: string | undefined, here: ((repo: string) => boolean) | null, hereUnread: number) {
   const [items, setItems] = useState<InboxItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [more, setMore] = useState(false);
-  const count = useInboxCount();
+  const total = useInboxCount();
+  const count = here ? hereUnread : total;
   // Refresh only the first page in place. A filter change always starts a new list, even if a
   // previous visit loaded older pages or an "Older" request is still in flight.
   const [fresh, setFresh] = useState(0);
   const [loadingMore, setLoadingMore] = useState(false);
   const paged = useRef(false);
+  const looked = useRef(0);
   const request = useRef(0);
   useEffect(() => {
     const back = () => document.visibilityState === "visible" && setFresh((n) => n + 1);
@@ -104,6 +120,7 @@ function useInboxPage(done: boolean, unread: boolean | undefined, reason: string
 
   useEffect(() => {
     paged.current = false;
+    looked.current = 0;
     setLoadingMore(false);
     setItems(null);
     setError(null);
@@ -145,7 +162,12 @@ function useInboxPage(done: boolean, unread: boolean | undefined, reason: string
 
   // Keep the original page boundaries even when the last visible row is read or marked done.
   // Undo can then change just that row, without inserting a copy into a different filter.
-  const shown = items?.filter((i) => i.done === done && (!unread || !i.read)) ?? [];
+  const shown = items?.filter((i) => i.done === done && (!unread || !i.read) && (!here || here(i.repo))) ?? [];
+  useEffect(() => {
+    if (!here || !more || loadingMore || error || shown.length >= 8 || looked.current >= LOOK) return;
+    looked.current++;
+    void older();
+  });
   const totalUnread = items && !done && !reason && !more ? shown.filter((i) => !i.read).length : count;
   const undo = async (item: InboxItem, page: number) => {
     try {
@@ -167,7 +189,7 @@ function useInboxPage(done: boolean, unread: boolean | undefined, reason: string
     setItems((cur) => cur && cur.map((i) => i.id === item.id && i.done ? { ...i, done: false, read } : i));
     // A refresh while the notice was open may have dropped the row from the page.
     if (page !== request.current) setFresh((n) => n + 1);
-    refreshInboxCount();
+    refreshInboxCount(true);
   };
 
   const mark = async (kind: "read" | "unread" | "done", item?: InboxItem) => {
@@ -175,11 +197,14 @@ function useInboxPage(done: boolean, unread: boolean | undefined, reason: string
     const before = new Map((item ? [item] : shown).map((i) => [i.id, i]));
     const allUnread = !item && unread;
     setItems((cur) => cur && cur.map((i) => before.has(i.id) ? { ...i, read: kind !== "unread", done: kind === "done" || i.done } : i));
-    if (allUnread) setMore(false);
+    if (allUnread && !here) setMore(false);
     try {
       if (!item) {
+        // Of one space's: those alone, never what isn't shown.
+        const ids = here && shown.filter((i) => !i.read).map((i) => i.id);
+        for (let n = 0; ids && n < ids.length; n += IDS) await codeApi.inboxRead({ ids: ids.slice(n, n + IDS) });
         // Mark all stops at the newest cursor the server sent, even when a review moved above it.
-        await codeApi.inboxRead({ upto: items?.[0]?.cursor ?? 0, unread, reason });
+        if (!ids) await codeApi.inboxRead({ upto: items?.[0]?.cursor ?? 0, unread, reason });
       } else if (kind === "done") {
         await codeApi.inboxDone({ ids: [item.id] });
         showNotice({ text: `Done: ${label(item)}`, action: { label: "Undo", run: () => void undo(item, page) } });
@@ -196,7 +221,7 @@ function useInboxPage(done: boolean, unread: boolean | undefined, reason: string
       if (allUnread && page === request.current) setMore(more);
       noticeFailed("Couldn’t update your inbox", e);
     }
-    refreshInboxCount();
+    refreshInboxCount(true);
   };
   const toggleRead = (i: InboxItem) => mark(i.read ? "unread" : "read", i);
 
@@ -223,9 +248,34 @@ function useInboxPage(done: boolean, unread: boolean | undefined, reason: string
   return { shown, ready: items !== null, error, retry, more, loadingMore, older, totalUnread, mark, mute, toggleRead };
 }
 
-export function CodeInbox() {
-  const asks = useReviewAsks();
-  const secrets = useSecretAsks();
+export const CodeInbox = () => (
+  <Showing page="inbox">
+    <TheInbox />
+  </Showing>
+);
+
+function TheInbox() {
+  const space = useHere();
+  const desk = useSpace();
+  const of = useContext(PageOf)!.of;
+  const rows = rowsOf(desk, "inbox", useOrgs());
+  /** Another's in place of this one, or on to it where it has a row already. */
+  const show = (to: Of) => {
+    const next = rows.includes(to) ? rows : rows.map((x) => (x === of ? to : x));
+    showOn(desk.id, "inbox", next);
+    land(desk.id, rowHref("inbox", next, to));
+  };
+  const only = !space.whole;
+  const repoOwner = useRepoOwner();
+  // Whose each is, wherever several owners' stand in the list.
+  const several = space.mixed;
+  const whose = (repo: string) => (several ? repoOwner(repo) : undefined);
+  const spaceUnread = useSpaceUnread();
+  const [allAsks, allSecrets] = [useReviewAsks(), useSecretAsks()];
+  const asks = only ? allAsks.filter((a) => space.repo(a.repo)) : allAsks;
+  const secrets = only ? allSecrets.filter((s) => space.project(s.project)) : allSecrets;
+  // One change can both ask for a review and have a notification: it's one thing waiting.
+  const others = allSecrets.length - secrets.length + allAsks.filter((a) => !asks.includes(a) && !spaceUnread?.changes.has(a.change)).length + (spaceUnread?.elsewhere ?? 0);
   const [view, setView] = useState<InboxView>("inbox");
   const [folded, setFolded] = useState(false);
   const [reason, setReason] = useState("");
@@ -235,7 +285,7 @@ export function CodeInbox() {
   const filtered = unread || !!reason;
   const reviews = view === "inbox" && !reason ? asks : [];
   const yours = view === "inbox" && !reason ? secrets : [];
-  const { shown, ready, error, retry, more, loadingMore, older, totalUnread, mark, mute, toggleRead } = useInboxPage(done, unread || undefined, reason || undefined);
+  const { shown, ready, error, retry, more, loadingMore, older, totalUnread, mark, mute, toggleRead } = useInboxPage(done, unread || undefined, reason || undefined, only ? space.repo : null, spaceUnread?.here ?? 0);
   const now = useNow(60_000);
   const { matches, days, visible } = arrange(shown, reviews, folded, now);
 
@@ -285,6 +335,7 @@ export function CodeInbox() {
       index={positions.get(i.id)!}
       selected={atId === i.id}
       required={required}
+      whose={whose(i.repo)}
       onRead={() => void toggleRead(i)}
       onMute={() => void mute(i)}
       onDone={() => void mark("done", i)}
@@ -306,8 +357,9 @@ export function CodeInbox() {
     >
       <div key={`${view}/${reason}`} className="@container flex h-full flex-col overflow-y-auto overscroll-contain">
         <h1 className="sr-only">Inbox</h1>
+        {(only || of !== "own") && <Whose only={only} others={others} onChange={(all) => show(all ? "all" : "own")} />}
         {view === "changes" || view === "work" ? (
-          <YourWork kind={view} />
+          <YourWork kind={view} here={only ? space.repo : null} whose={whose} />
         ) : (
           <>
             <InvitationsStrip />
@@ -319,7 +371,8 @@ export function CodeInbox() {
                     <li key={s.key} className="transition-colors duration-150 hover:bg-fg/[0.035] motion-reduce:transition-none">
                       <Link href={s.href} className="flex min-h-14 items-center gap-2.5 py-3 pr-5 pl-6 text-[13.5px] leading-5 font-[550] tracking-[-0.013em] -outline-offset-2 @2xl:gap-3.5 @2xl:pl-8">
                         <KeyRound aria-hidden className="size-4 shrink-0 text-muted" />
-                        {s.text}
+                        <span className="min-w-0 flex-1">{s.text}</span>
+                        {several && <ProjectOwner project={s.project} />}
                       </Link>
                     </li>
                   ))}
@@ -339,7 +392,7 @@ export function CodeInbox() {
                   <ul className={list}>
                     {reviews.map((a) => {
                       const match = matches.get(a.change);
-                      return match ? row(match, a.required) : <ReviewRow key={a.change} ask={a} />;
+                      return match ? row(match, a.required) : <ReviewRow key={a.change} ask={a} whose={whose(a.repo)} />;
                     })}
                   </ul>
                 )}
@@ -383,9 +436,39 @@ export function CodeInbox() {
   );
 }
 
+/** Whose this is: the space's things alone, or everybody's of them all, with a press from one to the other. */
+function Whose({ only, others, onChange }: { only: boolean; others: number; onChange: (all: boolean) => void }) {
+  const desk = useDesk();
+  const space = useSpace();
+  const { orgs } = useOrgs();
+  const name = deskName(only ? desk : space, orgs);
+  return (
+    <p className="flex min-h-9 shrink-0 items-center gap-2 border-b border-line px-4 py-1 text-[12.5px] text-muted sm:px-5">
+      <span className="flex min-w-0 items-center gap-2">
+        {only && <DeskIcon desk={desk} size={14} />}
+        <span className="truncate">{only ? `Only what’s in ${name}` : "From all your spaces"}</span>
+      </span>
+      <button type="button" onClick={() => onChange(only)} className="-mr-1.5 ml-auto flex h-7 shrink-0 items-center gap-1.5 rounded-md px-1.5 font-medium text-soft transition-colors duration-150 hover:bg-fg/[0.06] hover:text-fg motion-reduce:transition-none pointer-coarse:h-9">
+        {only ? (others ? `${others > 99 ? "99+" : others} more in your other spaces` : "Show all spaces") : `Only ${name}`}
+      </button>
+    </p>
+  );
+}
+
+function ProjectOwner({ project }: { project: WorkspaceProject }) {
+  const orgs = useOrgs();
+  const session = useSession();
+  const whose = whoseProject(project, { orgs: orgs.orgs, scope: null }, session.status === "signed_in" ? session.user : null);
+  return whose && (
+    <span className="flex shrink-0 items-center gap-1.5 text-[12px] font-normal text-subtle">
+      <OwnerMark whose={whose} size={14} /> {whose.label}
+    </span>
+  );
+}
+
 /** Your own open pull requests or issues across repos, the most recently moved first. */
-function YourWork({ kind }: { kind: "changes" | "work" }) {
-  const [rows, setRows] = useState<(Change | WorkItem)[] | null>(null);
+function YourWork({ kind, here, whose }: { kind: "changes" | "work"; here: ((repo: string) => boolean) | null; whose: (repo: string) => WhoseIs | undefined }) {
+  const [read, setRows] = useState<(Change | WorkItem)[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => {
@@ -399,6 +482,7 @@ function YourWork({ kind }: { kind: "changes" | "work" }) {
     };
   }, [kind, retry]);
   const issues = kind === "work";
+  const rows = here && read ? read.filter((r) => here(r.repo)) : read;
   return (
     <Loaded className="flex-1" ready={!!rows || !!error} skeleton={<LoadingRows />}>
       {error ? (
@@ -407,7 +491,7 @@ function YourWork({ kind }: { kind: "changes" | "work" }) {
         <section>
           <h2 className={heading}>{issues ? "Assigned to you" : "Opened by you"}</h2>
           <ul className={list}>
-            {rows.map((r) => <WorkRow key={r.id} row={r} kind={kind} />)}
+            {rows.map((r) => <WorkRow key={r.id} row={r} kind={kind} whose={whose(r.repo)} />)}
           </ul>
         </section>
       ) : issues ? (
