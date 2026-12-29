@@ -220,7 +220,8 @@ mod tests {
         assert_eq!((node.short.load(Relaxed), node.waiting.load(Relaxed)), (SHORT, 1));
         short.iter().for_each(Killer::kill_query);
         assert!(calls.into_iter().all(|c| c.join().unwrap() == 1317));
-        first.runs().unwrap().end();
+        // Its place goes to the long one.
+        drop(first);
         assert_eq!(call.join().unwrap(), Ok(()));
     }
 

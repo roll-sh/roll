@@ -1537,13 +1537,17 @@ mod tests {
             }
             tokio::time::sleep(LOST + 100 * MS).await;
             let (was, began) = (turns.load(Relaxed), Instant::now());
-            tokio::time::sleep(700 * MS).await;
+            tokio::time::sleep(400 * MS).await;
             let had = (turns.load(Relaxed) - was) as f64 / began.elapsed().as_secs_f64();
             all.iter().for_each(|t| t.abort());
             had
         };
-        let (with, without) = (within(true).await, within(false).await);
-        assert!(with > without * 0.75, "{with:.0} turns a second after a place was stuck, {without:.0} if none was");
+        let without = within(false).await;
+        // (Three times: on a busy machine whoever is late may bring it back by chance.)
+        for _ in 0..3 {
+            let with = within(true).await;
+            assert!(with > without * 0.75, "{with:.0} turns a second after a place was stuck, {without:.0} if none was");
+        }
         runtime.shutdown_background();
     }
 
