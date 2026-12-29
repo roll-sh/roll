@@ -653,10 +653,10 @@ async fn who_has_locks_waits_for_their_turn() {
     assert_eq!(run(&mut s, "SELECT COUNT(*) FROM u WHERE n = 7").await, "6\n");
 }
 
-/// But not for one who has the memory and waits for just these locks: then it goes long before its ten seconds.
+/// But not when somebody waits for these locks, who may have the memory: then it goes after a second.
 /// Killed, or when its client has gone, it goes at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn who_has_locks_goes_when_the_queue_stands() {
+async fn who_has_locks_that_are_wanted_goes_soon() {
     let n = Node::with(16 << 20).await;
     let mut s = n.session(Some("test")).await;
     assert_eq!(run(&mut s, "INSERT INTO u SELECT id, n FROM t").await, "");
@@ -702,7 +702,7 @@ async fn who_has_locks_goes_when_the_queue_stands() {
         let stood = ended.elapsed();
         println!("{ends}: everything stood still for {stood:.1?}");
         match (ends, waits.await) {
-            ("by itself", Ok((said, took))) => assert!(said.starts_with("1041 ") && took > Duration::from_secs(3) && stood < Duration::from_secs(8), "{said} after {took:?}, {stood:?}"),
+            ("by itself", Ok((said, took))) => assert!(said.starts_with("1041 ") && took > Duration::from_secs(1) && stood < Duration::from_secs(5), "{said} after {took:?}, {stood:?}"),
             ("killed", Ok((said, _))) => assert!(said.starts_with("1317 ") && stood < Duration::from_secs(2), "{said}, {stood:?}"),
             (_, gone) => assert!(gone.is_err_and(|e| e.is_cancelled()) && stood < Duration::from_secs(2), "{stood:?}"),
         }
@@ -710,9 +710,10 @@ async fn who_has_locks_goes_when_the_queue_stands() {
     assert!(n.room.0.held() < before + (1 << 20), "{}", n.room.0.held());
 }
 
-/// Nor does it for DDL that waits for a table it uses, as everybody who comes to that table then waits behind the DDL.
+/// Nor when DDL waits for a table it uses, as everybody who comes to that table then waits behind the DDL. One that has only read
+/// keeps its table and its turn: it isn't refused as long as others get on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn who_keeps_a_table_from_ddl_goes_when_the_queue_stands() {
+async fn who_has_locks_goes_soon_when_ddl_wants_its_table() {
     let n = Node::with(16 << 20).await;
     let mut s = n.session(Some("test")).await;
     assert_eq!(run(&mut s, "INSERT INTO u SELECT id, n FROM t").await, "");
@@ -729,12 +730,19 @@ async fn who_keeps_a_table_from_ddl_goes_when_the_queue_stands() {
         // 6 MB of the node are left, and it needs more.
         let mut others = n.room.0.nothing(&Who::new("others", "others"));
         others.must_grow(250 << 20);
+        let gone = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            drop(others);
+        });
         let began = Instant::now();
         let said = run(&mut a, &format!("SELECT COUNT(*) FROM t WHERE n IN ({list})")).await;
         let took = began.elapsed();
-        println!("{uses}: went after {took:.1?}");
-        assert!(said.starts_with("1041 ") && took > Duration::from_secs(3) && took < Duration::from_secs(8), "{said} after {took:?}");
-        drop(others);
+        println!("{uses}: {said} after {took:.1?}");
+        match column {
+            0 => assert!(said.starts_with("1041 ") && took > Duration::from_secs(1) && took < Duration::from_secs(5), "{said} after {took:?}"),
+            _ => assert!(said.trim().parse::<u32>().is_ok() && took > Duration::from_secs(5), "{said} after {took:?}"),
+        }
+        gone.await.unwrap();
         run(&mut a, "ROLLBACK").await;
         assert_eq!(ddl.await.unwrap(), "");
     }

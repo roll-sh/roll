@@ -16,8 +16,6 @@
 //!    something back.
 //! 6. **In the queue** the last one goes, after [`STILL`] and then every [`NEXT`], when only the texts of those who wait there are
 //!    in the way of the first. (As many are answered without that, but in twice the time.)
-//!    Whoever has a lock that somebody waits for goes when nobody ahead of them has got a place for [`MOVES`] ([`InQueue::stands`]): who
-//!    has the memory may be waiting for just this lock. Otherwise it's only not their turn yet.
 //! 7. **Several databases.** Who would close a circle over databases goes at once ([`Stays`]).
 //!
 //! How long each may wait is their own business, and what they hear. `tests/waiting.rs` tries the rule in virtual time, on what
@@ -25,7 +23,8 @@
 //! as long as somebody tries it looks as if help were coming, and nobody ever goes.
 //!
 //! Row locks aren't seen here. If who has the memory waits for a row that somebody in the middle has locked, only the time ends
-//! that, and whoever wants such a row waits so much longer.
+//! that, and whoever wants such a row waits so much longer. Whoever stands in the queue with a lock that others want has to go
+//! soon by themselves: `tests/waiting.rs` does as roll mysql does.
 
 use crate::{Hold, InUse, Stays};
 use parking_lot::Mutex;
@@ -36,8 +35,6 @@ pub const LEAST: usize = 2 << 20;
 /// So long only the texts of those in the queue have to be in the way before the last one goes, and between two who go.
 pub const STILL: Duration = Duration::from_millis(500);
 pub const NEXT: Duration = Duration::from_millis(100);
-/// So long after the last place that somebody ahead got the queue stands, for those who have a lock that is wanted.
-pub const MOVES: Duration = Duration::from_secs(3);
 
 /// Those of one database who wait.
 #[derive(Default)]
@@ -69,8 +66,6 @@ struct Queued {
     /// What it keeps, and what it asks for.
     text: usize,
     asks: usize,
-    /// When somebody ahead last got a place.
-    moved: Option<Instant>,
 }
 
 /// What a statement was refused, and what it is about to ask for.
@@ -100,7 +95,7 @@ impl Line {
         let mut l = self.0.lock();
         l.came += 1;
         let number = l.came;
-        l.queue.push(Queued { number, text, asks, moved: None });
+        l.queue.push(Queued { number, text, asks });
         InQueue { line: self, number }
     }
 
@@ -262,17 +257,6 @@ impl InQueue<'_> {
         }
         l.next = Some(now + NEXT);
         true
-    }
-
-    /// It has its place: those behind are that much nearer to theirs.
-    pub fn got(&self, now: Instant) {
-        self.line.0.lock().queue.iter_mut().filter(|q| q.number > self.number).for_each(|q| q.moved = Some(now));
-    }
-
-    /// Whether nobody ahead has got a place for [`MOVES`], since it came at `since`.
-    pub fn stands(&self, since: Instant, now: Instant) -> bool {
-        let moved = self.line.0.lock().queue.iter().find(|q| q.number == self.number).and_then(|q| q.moved);
-        now.saturating_duration_since(moved.unwrap_or(since)) > MOVES
     }
 }
 
@@ -481,19 +465,6 @@ mod tests {
         has.must_grow(60);
         assert!(!b.goes(&has, 40, at(900)) && !b.goes(&has, 40, at(9000)));
         drop((a, b));
-    }
-
-    /// Whoever comes later and gets a place all the same brings nobody nearer to theirs.
-    #[test]
-    fn the_queue_stands_when_nobody_ahead_has_got_a_place_for_a_while() {
-        let line = Line::default();
-        let [a, b, c] = [(); 3].map(|()| line.queue(20, 250));
-        let at = |ms| began() + Duration::from_millis(ms);
-        assert!(!b.stands(at(0), at(3000)) && b.stands(at(0), at(3001)));
-        a.got(at(2900));
-        c.got(at(5000));
-        drop((a, c));
-        assert!(!b.stands(at(0), at(5900)) && b.stands(at(0), at(5901)));
     }
 
     fn began() -> Instant {
