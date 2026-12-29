@@ -132,13 +132,17 @@ async fn a_node_answers_while_the_system_database_doesnt() {
     }
     let token = format!("rlc_{}", "0".repeat(48));
     // By now nobody waits for it any more, and who asks for what is in it is to ask again: also a login, which nobody can tell to be
-    // wrong (git would forget it).
+    // wrong (git would forget it). (Every ten seconds one call goes through all the same and waits. That may be one of these, not two.)
+    let mut one_waited = false;
     for ask in [
         each_new.get(format!("{api}/v1/code/owners")).bearer_auth(ADMIN),
         each_new.get(format!("{api}/v1/code/owners")).bearer_auth(&token),
         each_new.get(format!("{api}/git/acme/app.git/info/refs?service=git-upload-pack")).basic_auth("ada", Some(&token)),
     ] {
-        let r = ask.send().await.unwrap();
+        let r = match ask.try_clone().unwrap().send().await {
+            Err(e) if e.is_timeout() && !std::mem::replace(&mut one_waited, true) => ask.send().await.unwrap(),
+            r => r.unwrap(),
+        };
         let (status, again) = (r.status(), r.headers().contains_key("retry-after"));
         assert!(status == 503 && again, "{status} {}\n{}", r.text().await.unwrap(), started.tail());
     }

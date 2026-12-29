@@ -3206,7 +3206,9 @@ impl Access {
             a.store.mark(&g, mark, &w)?;
             // A bot's turn's roll code token, and the turn itself for good, marked the same before
             // the answer that set it goes out (docs/code/bots.md §5.14).
-            a.told_marked(&g, m == "untrusted", &w);
+            if !a.told_marked(&g, m == "untrusted", &w) {
+                return Err(crate::Error::Internal("a turn couldn't be marked as its grant is".into()));
+            }
             Ok::<(), crate::Error>(())
         })
         .await;

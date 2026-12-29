@@ -160,7 +160,8 @@ pub(crate) fn wanted_limits(code: &Code, bot: &BotRow, plan: &GatewayPlan, perso
         let person = l.per_person.then(|| person.to_string());
         return KeyLimits { person, ..l };
     }
-    let org = code.db.owner_by_id(&bot.owner_id).ok().flatten().is_some_and(|o| o.kind == OwnerKind::Org);
+    // (An owner that can't be read has an org's limits.)
+    let org = !matches!(code.db.owner_by_id(&bot.owner_id), Ok(o) if o.as_ref().is_none_or(|o| o.kind != OwnerKind::Org));
     let daily_tokens = daily_tokens(bot);
     KeyLimits { models: if org { plan.member_limits.models.clone() } else { Vec::new() }, daily_tokens, per_person: daily_tokens.is_some(), ..KeyLimits::default() }
 }

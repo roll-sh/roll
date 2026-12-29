@@ -85,7 +85,7 @@ pub struct PatienceArgs {
     /// Milliseconds between two questions from then on, until it answers.
     #[arg(long, env = "ROLL_SYSTEM_DB_AGAIN_MS", default_value_t = ms(code_sql::Patience::DEFAULT.again))]
     pub system_db_again_ms: u64,
-    /// Calls that may wait for it at a time. One more is refused.
+    /// Calls that may wait for it at a time once it's asked whether it's there. One more is refused.
     #[arg(long, env = "ROLL_SYSTEM_DB_WAITING", default_value_t = code_sql::Patience::DEFAULT.waiting)]
     pub system_db_waiting: usize,
     /// Milliseconds a statement is waited for beyond what it may take there (a minute).

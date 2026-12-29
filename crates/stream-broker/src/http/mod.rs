@@ -95,7 +95,10 @@ async fn produce_here(b: &Arc<Broker>, stream: &Arc<Stream>, topic: &Arc<Topic>,
 
 /// `POST /internal/streams/{s}/topics/{t}/record`: [`produce_one`] from another node (signed).
 async fn internal_record(State(api): S, Path((s, t)): Path<(String, String)>, Json(one): Json<OneRecord>) -> Response {
-    let Some(stream) = api.b.find_stream(&s) else { return ApiError::not_found(format!("stream {s} not found")).into_response() };
+    let stream = match stream_of(&api, &s) {
+        Ok(stream) => stream,
+        Err(e) => return e.into_response(),
+    };
     let Some(topic) = stream.topic(&t) else { return ApiError::not_found(format!("topic {t} not found")).into_response() };
     match produce_here(&api.b, &stream, &topic, one).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -317,7 +320,7 @@ pub fn data_stream(api: &Api, headers: &Caller, key: &str) -> ApiResult<Arc<Stre
 /// [`data_stream`], and the key it was opened with.
 fn data_stream_as(api: &Api, headers: &Caller, key: &str) -> ApiResult<(Arc<Stream>, Option<String>)> {
     let cred = principal(api, headers)?;
-    let stream = api.b.find_stream(key).ok_or_else(|| ApiError::not_found(format!("stream {key} not found")))?;
+    let stream = stream_of(api, key)?;
     match &cred {
         Some(c) if c.stream_id == stream.id => {}
         Some(_) => return Err(ApiError::new(StatusCode::FORBIDDEN, "forbidden", "this API key belongs to another stream")),
@@ -337,7 +340,7 @@ async fn body(req: Request) -> ApiResult<bytes::Bytes> {
 }
 
 fn stream_of(api: &Api, key: &str) -> ApiResult<Arc<Stream>> {
-    api.b.find_stream(key).ok_or_else(|| ApiError::not_found(format!("stream {key} not found")))
+    api.b.look_up_stream(key).map_err(KafkaError::stored)?.ok_or_else(|| ApiError::not_found(format!("stream {key} not found")))
 }
 
 fn topic_of(stream: &Stream, name: &str) -> ApiResult<Arc<Topic>> {

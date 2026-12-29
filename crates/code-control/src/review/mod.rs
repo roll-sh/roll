@@ -334,7 +334,24 @@ pub struct ReviewConfig {
 
 /// What a change, or a direct landing, can't pass while its repo's review files can't be read.
 fn rules_unread() -> Blocker {
-    Blocker::new("rules_unread", "couldn't read the review rules (.roll/review.yaml, CODEOWNERS) at the default branch's head: try again in a moment")
+    Blocker::new(UNREAD, "couldn't read the review rules (.roll/review.yaml, CODEOWNERS) at the default branch's head: try again in a moment")
+}
+
+/// A landing rule whose facts can't be read just now: nothing lands past it until they can.
+pub(crate) fn unread(what: &str) -> Blocker {
+    Blocker::new(UNREAD, format!("couldn't read {what} just now: try again in a moment"))
+}
+
+/// A blocker's kind when a rule can't be read ([`unread`], [`rules_unread`]).
+pub(crate) const UNREAD: &str = "rules_unread";
+
+/// A blocker's kind while roll secrets can't say whether a change adds the value of a secret. The operator alone lands over it,
+/// saying so (`bypass`), and it's in the audit log.
+pub(crate) const UNASKED: &str = "secret_unread";
+
+/// Whether a blocker says that something can't be read, not that the change may not land.
+pub(crate) fn is_unread(b: &Blocker) -> bool {
+    b.kind == UNREAD || b.kind == UNASKED
 }
 
 /// A thread to open: on `path`, lines `start_line..=line` of `side`, or (`subject: "file"`) the
@@ -845,7 +862,10 @@ impl Code {
         }
         match self.review_status_cached(r, c, reads) {
             Ok(s) => s.blockers,
-            Err(e) => vec![Blocker::new("review", format!("couldn't check reviews: {e}"))],
+            Err(e) => {
+                tracing::warn!(change = %c.id, error = %e, "reading a change's reviews");
+                vec![unread("its reviews")]
+            }
         }
     }
 

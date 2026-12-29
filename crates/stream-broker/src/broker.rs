@@ -455,13 +455,13 @@ impl Broker {
     }
 
     /// The fleet: a stream another node created, from the catalog.
-    fn stream_from_catalog(&self, key: &str) -> Option<Arc<Stream>> {
-        let row = self.store.stream(key).ok().flatten()?;
+    fn stream_from_catalog(&self, key: &str) -> anyhow::Result<Option<Arc<Stream>>> {
+        let Some(row) = self.store.stream(key)? else { return Ok(None) };
         // (It's kept with its topics, or not at all.)
-        let topics = self.store.topics_of(&row.id).ok()?;
+        let topics = self.store.topics_of(&row.id)?;
         let s = Arc::new(self.stream_from(row));
         *s.topics.write().unwrap() = self.topic_map(topics);
-        Some(self.streams.write().unwrap().entry(s.id.clone()).or_insert(s).clone())
+        Ok(Some(self.streams.write().unwrap().entry(s.id.clone()).or_insert(s).clone()))
     }
 
     /// The fleet: bring the streams list in line with the catalog (streams created or deleted on
@@ -522,13 +522,21 @@ impl Broker {
 
     /// By id. On the fleet, a stream another node created is read from the catalog.
     pub fn stream(&self, id: &str) -> Option<Arc<Stream>> {
-        self.stream_cached(id).or_else(|| self.fleet.as_ref().and_then(|_| self.stream_from_catalog(id)))
+        self.stream_cached(id).or_else(|| self.fleet.as_ref().and_then(|_| self.stream_from_catalog(id).ok().flatten()))
     }
 
     /// By id or name.
     pub fn find_stream(&self, key: &str) -> Option<Arc<Stream>> {
+        self.look_up_stream(key).ok().flatten()
+    }
+
+    /// [`Broker::find_stream`]. An error: whether there is one can't be told just now.
+    pub fn look_up_stream(&self, key: &str) -> anyhow::Result<Option<Arc<Stream>>> {
         let cached = self.stream_cached(key).or_else(|| self.streams.read().unwrap().values().find(|s| s.name() == key).cloned());
-        cached.or_else(|| self.fleet.as_ref().and_then(|_| self.stream_from_catalog(key)))
+        match (cached, &self.fleet) {
+            (None, Some(_)) => self.stream_from_catalog(key),
+            (cached, _) => Ok(cached),
+        }
     }
 
     /// Create a stream and its first API key: `(stream, credential, secret)`.

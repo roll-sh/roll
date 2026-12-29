@@ -717,7 +717,7 @@ impl Catalog for Unread {
 async fn a_login_that_cant_be_looked_up_is_to_be_tried_again() {
     let node = Node::new(Arc::new(Unread), store("unread").await, NodeConfig::default());
     let addr = net::start(node as Arc<dyn Directory>, ListenOptions::default()).await.unwrap();
-    let e = server_error(Client::connect(user(addr, "cassandra@n1", "pw1")).await.err().expect("nobody is let in"));
+    let e = server_error(Client::connect(user(addr, "cassandra@n1", "pw1")).await.expect_err("nobody is let in"));
     assert_eq!(e.code, code::SERVER_ERROR, "{e:?}");
 }
 
