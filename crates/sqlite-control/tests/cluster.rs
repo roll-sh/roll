@@ -296,9 +296,21 @@ async fn a_database_whose_worker_stands_still_moves_as_any_other() {
             let a = a.clone();
             tokio::spawn(async move { a.data(&t, endless).await })
         }).collect();
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let still = workers(&mark).into_iter().filter(|w| stopped(*w)).count();
-        assert!(if places == 1 { (3..=6).contains(&still) } else { still == 0 }, "{still}");
+        // (One without a statement stands still too, and they take turns while they are looked at one by one: so this waits for a look
+        // at all six that shows it.)
+        let mut saw = (0, 0);
+        let seen = async {
+            loop {
+                let all = workers(&mark);
+                saw = (all.len(), all.iter().filter(|w| stopped(**w)).count());
+                if saw.0 == 6 && if places == 1 { saw.1 >= 3 } else { saw.1 == 0 } {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let seen = tokio::time::timeout(Duration::from_secs(10), seen).await;
+        assert!(seen.is_ok(), "{places} places: at the last look {} of {} workers stood still", saw.1, saw.0);
         // (It's its own that stands still at this moment.)
         while places == 1 && !stopped(worker) {
             tokio::time::sleep(Duration::from_millis(1)).await;

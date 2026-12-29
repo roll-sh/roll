@@ -491,6 +491,7 @@ async fn a_size_belongs_to_the_data_and_not_to_who_had_it() {
     n.sqlite.engine.close(id).await.unwrap();
     let (new, old) = (stored(id).await, stored(&small).await);
     assert!(new < 100_000 && old > 2_000_000, "{new} and {old}");
+    assert_eq!(c.catalog.find(&small).unwrap().unwrap().last_used_ms, None, "nobody used the one in the trash");
     let gone = tenant_control::Closed { tenant: "sqlite/sq-gone".into(), size_bytes: Some(9_000_000), stored_bytes: Some(9_000_000) };
     c.usage.add(id, tenant_control::Used { closed: vec![gone], ..Default::default() });
     assert_eq!((stored(id).await, stored(&small).await), (new, old));

@@ -327,11 +327,15 @@ impl Catalog {
                 there = lock(c, &ids, &tenants)?;
             }
             let size = |tenant: &String| closed.get(tenant.as_str());
-            let sizes: Vec<_> = there.iter().map(|(id, t)| (id, size(t).and_then(|c| c.size_bytes))).collect();
-            let n = table(c.backend(), &["size"]);
-            c.execute(&format!("{n} UPDATE databases SET last_used_ms = ?2, size_bytes = COALESCE(n.size, databases.size_bytes) FROM n WHERE databases.id = n.id"), params![json(&sizes), now])?;
-            let did = |id: &String| used.binary_search_by(|u| u.0.cmp(id)).map_or(&none, |i| &used[i].1);
-            add(c, there.iter().map(|(id, t)| (id.as_str(), did(id), size(t).and_then(|c| c.stored_bytes))))
+            let did = |id: &String| used.binary_search_by(|u| u.0.cmp(id)).ok().map(|i| &used[i].1);
+            // (One in the trash that only got the size of its data wasn't used.)
+            let rows: Vec<_> = there.iter().map(|(id, t)| (id, size(t).and_then(|c| c.size_bytes), did(id).map(|_| now))).collect();
+            let n = table(c.backend(), &["size", "used_ms"]);
+            c.execute(
+                &format!("{n} UPDATE databases SET last_used_ms = COALESCE(n.used_ms, databases.last_used_ms), size_bytes = COALESCE(n.size, databases.size_bytes) FROM n WHERE databases.id = n.id"),
+                [json(&rows)],
+            )?;
+            add(c, there.iter().map(|(id, t)| (id.as_str(), did(id).unwrap_or(&none), size(t).and_then(|c| c.stored_bytes))))
         })
     }
 
