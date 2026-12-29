@@ -10,7 +10,7 @@
 //! [`LogConfig::remote`] (the fleet, where a node's disk is only a cache) durable means in object
 //! storage instead: nothing is fsynced, appended batches queue for the owner's write-ahead log
 //! ([`Log::take_wal`]), and the high watermark moves when the caller says they're stored
-//! ([`Log::set_durable`], or an uploaded chunk).
+//! ([`Log::set_durable`]). Uploads go up to there, too: a chunk holds what the write-ahead log has.
 
 use crate::batch::{self, BatchError, Header};
 use crate::producer::{AbortedTxn, ProducerStates, SeqCheck};
@@ -43,7 +43,7 @@ pub struct LogConfig {
     pub tail_budget: Option<Arc<TailBudget>>,
     pub leader_epoch: i32,
     /// Durability is object storage's, not the local disk's (see the module docs): `fsync` is
-    /// ignored and the high watermark only moves with [`Log::set_durable`] and uploads.
+    /// ignored, and the high watermark and uploads only go up to [`Log::set_durable`].
     pub remote: bool,
 }
 
@@ -99,6 +99,11 @@ impl LogConfig {
     /// Whether appends are fsynced locally, and only synced bytes are read.
     fn local_sync(&self) -> bool {
         self.fsync && !self.remote
+    }
+
+    /// Whether only durable bytes ([`Segment::synced`]) are uploaded.
+    fn uploads_durable(&self) -> bool {
+        self.fsync || self.remote
     }
 
     /// Whether appended data is visible (durable) as soon as it's written.
@@ -310,7 +315,7 @@ struct Segment {
     path: PathBuf,
     file: Arc<File>,
     size: u64,
-    /// Bytes known to be on stable storage.
+    /// Bytes known to be on stable storage (with [`LogConfig::remote`]: in the write-ahead log).
     synced: u64,
     /// Bytes already in object storage.
     uploaded: u64,
@@ -404,6 +409,8 @@ struct Inner {
     wal: Vec<Bytes>,
     wal_bytes: usize,
     wal_first: i64,
+    /// Where each take that isn't durable yet ends: the offset, the segment's base and the position in it.
+    wal_taken: VecDeque<(i64, i64, u64)>,
 }
 
 pub struct Log {
@@ -588,6 +595,7 @@ impl Log {
             wal: Vec::new(),
             wal_bytes: 0,
             wal_first: leo,
+            wal_taken: VecDeque::new(),
         };
         if let Some(b) = &inner.config.tail_budget {
             b.open.fetch_add(1, Ordering::Relaxed);
@@ -632,7 +640,7 @@ impl Log {
             }
             let h = if validate {
                 let whole = read_at(&seg.file, pos, size as u64)?;
-                match batch::validate(&whole) {
+                match batch::validate_stored(&whole) {
                     Ok(h) => h,
                     Err(e) => {
                         warn!(path = %path.display(), pos, error = %e, "corrupt batch; truncating");
@@ -906,6 +914,9 @@ impl Log {
         }
         let take = WalTake { batches: std::mem::take(&mut g.wal), first: g.wal_first, end: g.leo, bytes: std::mem::take(&mut g.wal_bytes) };
         g.wal_first = g.leo;
+        if let Some((base, size)) = g.segments.last().map(|s| (s.base, s.size)) {
+            g.wal_taken.push_back((take.end, base, size));
+        }
         Some(take)
     }
 
@@ -914,9 +925,16 @@ impl Log {
         self.lock().wal_bytes
     }
 
-    /// Everything below `end` is durable (remote durability): move the high watermark there.
+    /// Everything below `end` is durable (remote durability): move the high watermark there, and
+    /// let it be uploaded.
     pub fn set_durable(&self, end: i64) {
         let mut g = self.lock();
+        while let Some(&(_, base, pos)) = g.wal_taken.front().filter(|t| t.0 <= end) {
+            g.wal_taken.pop_front();
+            for s in g.segments.iter_mut().take_while(|s| s.base <= base) {
+                s.synced = if s.base == base { s.synced.max(pos) } else { s.size };
+            }
+        }
         let hw = end.min(g.leo);
         if hw > g.high_watermark {
             g.high_watermark = hw;
@@ -941,13 +959,32 @@ impl Log {
         if h.base_offset != g.leo {
             return Err(AppendError::InvalidRecord("a gap before a replayed batch"));
         }
-        g.write(&self.dir, &mut h, data.clone(), now_ms)?;
-        g.observe(&h, &data);
+        self.write_replayed(g, &mut h, data, now_ms)?;
+        Ok(true)
+    }
+
+    /// Between replayed batches: nothing is left of what was between the log's end and `to`.
+    pub fn fill(&self, to: i64, now_ms: i64) -> Result<(), AppendError> {
+        let g = self.lock();
+        if to <= g.leo {
+            return Ok(());
+        }
+        let data = batch::empty(g.leo, to - 1);
+        let mut h = batch::parse_header(&data)?;
+        self.write_replayed(g, &mut h, data, now_ms)
+    }
+
+    fn write_replayed(&self, mut g: MutexGuard<'_, Inner>, h: &mut Header, data: Bytes, now_ms: i64) -> Result<(), AppendError> {
+        g.write(&self.dir, h, data.clone(), now_ms)?;
+        if let Some(s) = g.segments.last_mut() {
+            s.synced = s.size;
+        }
+        g.observe(h, &data);
         g.high_watermark = g.leo;
         let hw = g.high_watermark;
         drop(g);
         self.hw.send_replace(hw);
-        Ok(true)
+        Ok(())
     }
 
     /// fsync everything appended so far and advance the high watermark. Blocking; concurrent
@@ -1131,14 +1168,14 @@ impl Log {
         self.lock().uploaded_end
     }
 
-    /// The next range to upload, if one is due: sealed segments as soon as they're durable, the
+    /// The next range to upload, if one is due. Durable bytes only: sealed segments' at once, the
     /// active one once `min_bytes` accumulate or its oldest pending byte is `max_age_ms` old.
     pub fn upload_plan(&self, min_bytes: u64, max_bytes: u64, max_age_ms: i64, now_ms: i64) -> Option<UploadPlan> {
         let g = self.lock();
-        let fsync = g.config.local_sync();
+        let durable = g.config.uploads_durable();
         let n = g.segments.len();
         for (i, s) in g.segments.iter().enumerate() {
-            let end = s.readable(fsync);
+            let end = s.readable(durable);
             if s.uploaded >= end {
                 continue;
             }
@@ -1175,17 +1212,9 @@ impl Log {
             s.pending_since_ms = now_ms;
         }
         g.uploaded_end = g.uploaded_end.max(chunk.last + 1);
-        let end = chunk.last + 1;
         if chunk.last >= g.log_start {
             let i = g.chunks.partition_point(|c| c.first < chunk.first);
             g.chunks.insert(i, chunk);
-        }
-        // Remote durability: what object storage has is durable.
-        if g.config.remote && end.min(g.leo) > g.high_watermark {
-            g.high_watermark = end.min(g.leo);
-            let hw = g.high_watermark;
-            drop(g);
-            self.hw.send_replace(hw);
         }
     }
 
@@ -1956,6 +1985,83 @@ mod tests {
         log.clean(1_600, keep(500), None);
         assert!(log.next_due_ms(keep(500), None) > 1_500);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Remote durability: a chunk holds what the write-ahead log has, whatever was appended since,
+    /// and across segments.
+    #[test]
+    fn chunks_hold_what_the_write_ahead_log_has() {
+        let remote = || LogConfig { remote: true, segment_bytes: 400, ..cfg() };
+        let dir = tmp("remote-chunks");
+        let log = Log::open(&dir, remote(), Recovered::default(), 0).unwrap();
+        let mut seq = 0;
+        let upload = || {
+            while let Some(plan) = log.upload_plan(1, 300, 0, 0) {
+                let data = Log::read_upload(&plan).unwrap();
+                let span = batch::summarize(&data).unwrap();
+                let chunk = Chunk { first: span.first, last: span.last, max_timestamp: 0, bytes: data.len() as u64, key: format!("c{}", span.first) };
+                log.uploaded(&plan, chunk, 0);
+            }
+            log.uploaded_end()
+        };
+        for round in 0..12 {
+            for _ in 0..round % 4 + 1 {
+                log.append(&[idem(7, seq, 2, 0)], AppendOptions::at(0)).unwrap();
+                seq += 2;
+            }
+            let taken = log.take_wal().unwrap();
+            // Appended while the write-ahead log's object is on its way.
+            log.append(&[idem(7, seq, 1, 0)], AppendOptions::at(0)).unwrap();
+            seq += 1;
+            assert_eq!(upload(), taken.first, "nothing is uploaded before it's stored");
+            log.set_durable(taken.end);
+            assert_eq!(upload(), taken.end, "all of it is after that");
+            assert_eq!(log.high_watermark(), taken.end);
+        }
+        assert!(log.stats().segments > 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Replaying starts anywhere in the write-ahead log: a producer it has only a marker of goes on
+    /// with whatever comes next, and from there in order.
+    #[test]
+    fn a_producer_of_whom_only_a_marker_is_left_goes_on() {
+        let remote = || LogConfig { remote: true, ..cfg() };
+        let (dir, dir2) = (tmp("remote-marker"), tmp("remote-marker-new"));
+        let log = Log::open(&dir, remote(), Recovered::default(), 0).unwrap();
+        log.append(&[idem(8, 0, 4, TRANSACTIONAL)], AppendOptions::at(0)).unwrap();
+        log.append_marker(8, 0, true, 0, 0).unwrap();
+        let w = log.take_wal().unwrap();
+        let chunk = Chunk { first: 0, last: 3, max_timestamp: 0, bytes: w.batches[0].len() as u64, key: "c".into() };
+        let new = Log::open(&dir2, remote(), Recovered { log_start: 0, chunks: vec![chunk], aborted: vec![] }, 0).unwrap();
+        assert!(new.replay(w.batches[1].clone(), 0).unwrap());
+        assert!(matches!(new.append(&[idem(8, 4, 1, 0)], AppendOptions::at(0)), Ok(a) if a.base_offset == 5));
+        assert!(new.append(&[idem(8, 4, 1, 0)], AppendOptions::at(0)).unwrap().duplicate);
+        assert!(matches!(new.append(&[idem(8, 7, 1, 0)], AppendOptions::at(0)), Err(AppendError::OutOfOrder)));
+        for d in [dir, dir2] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    /// Offsets of which nothing is left stay given out, also once the log is opened again.
+    #[test]
+    fn an_empty_batch_has_the_offsets_in_between() {
+        let remote = || LogConfig { remote: true, ..cfg() };
+        let (from, to) = (tmp("fill-from"), tmp("fill"));
+        let old = Log::open(&from, remote(), Recovered { log_start: 5, ..Default::default() }, 0).unwrap();
+        old.append(&[batch_of(2, 1)], AppendOptions::at(1)).unwrap();
+        let next = old.take_wal().unwrap().batches[0].clone();
+        let chunk = || Recovered { log_start: 0, chunks: vec![Chunk { first: 0, last: 1, max_timestamp: 0, bytes: 1, key: "c".into() }], aborted: vec![] };
+        let log = Log::open(&to, remote(), chunk(), 0).unwrap();
+        assert!(log.replay(next.clone(), 0).is_err());
+        log.fill(5, 0).unwrap();
+        assert_eq!((log.log_end(), log.high_watermark()), (5, 5));
+        assert!(log.replay(next, 0).unwrap());
+        drop(log);
+        assert_eq!(Log::open(&to, remote(), chunk(), 0).unwrap().log_end(), 7);
+        for d in [from, to] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 
     /// Remote durability: nothing is visible until the write-ahead log has it; a new owner

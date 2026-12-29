@@ -13,6 +13,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
+/// Whether a transaction's records may still wait for its end.
+pub(crate) fn is_open(state: &str) -> bool {
+    [ONGOING, PREPARE_COMMIT, PREPARE_ABORT].contains(&state)
+}
+
 pub const EMPTY: &str = "Empty";
 pub const ONGOING: &str = "Ongoing";
 pub const PREPARE_COMMIT: &str = "PrepareCommit";
