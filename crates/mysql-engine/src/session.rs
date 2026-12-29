@@ -357,7 +357,7 @@ impl Session {
     }
 
     /// `kept` had no room: a place is kept for it, unless it is part of a program's statement.
-    async fn waits_for_room(&self, kept: &mut Kept, tries: u32) -> Result<bool> {
+    pub(crate) async fn waits_for_room(&self, kept: &mut Kept, tries: u32) -> Result<bool> {
         let wanted = kept.give_up();
         if wanted == 0 || self.programs.nested.is_some() {
             return Ok(false);

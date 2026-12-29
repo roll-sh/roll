@@ -842,8 +842,7 @@ impl Session {
         };
         let statements = || self.engine.held.load(std::sync::atomic::Ordering::Relaxed);
         let line = &self.engine.turns.line;
-        // (Nothing is kept to spare yet that could be in use.)
-        let refused = budget::line::Refused { wanted, text: place.holds(), again: tries > 1, all, in_use: 0 };
+        let refused = budget::line::Refused { wanted, text: place.holds(), again: tries > 1, all, in_use: hold.spare_in_use() };
         let n = line.asks(refused, &hold, statements());
         let began = std::time::Instant::now();
         let until = tokio::time::Instant::now() + place.patience_left();

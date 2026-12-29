@@ -2,11 +2,9 @@
 //! that made them which changes what the text means. They run with that, never with their caller's.
 
 use super::StoredType;
+use super::shelf::Compiled;
 use crate::names::Name;
-use crate::programs::Program;
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::sync::{Arc, OnceLock};
 
 /// What a text was read with when it was made.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -191,29 +189,3 @@ pub fn is_function(n: &Name) -> bool {
     n.name.starts_with("\0f")
 }
 
-/// What a text was compiled to, the first time it ran: every copy of its definition shares it.
-#[derive(Clone, Default)]
-pub struct Compiled(Arc<OnceLock<Arc<Program>>>);
-
-impl Compiled {
-    pub fn get(&self, make: impl FnOnce() -> Result<Program, mysql_types::Error>) -> Result<Arc<Program>, mysql_types::Error> {
-        if let Some(p) = self.0.get() {
-            return Ok(p.clone());
-        }
-        let made = Arc::new(make()?);
-        Ok(self.0.get_or_init(|| made).clone())
-    }
-}
-
-impl PartialEq for Compiled {
-    /// It is made of what stands beside it.
-    fn eq(&self, _: &Compiled) -> bool {
-        true
-    }
-}
-
-impl fmt::Debug for Compiled {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Compiled")
-    }
-}

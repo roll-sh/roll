@@ -406,6 +406,8 @@ one budget holds everything that clients make the node keep in memory:
 | Row locks | before each is given, for the whole database, 64 MB at most (1206) |
 | Temporary tables' definitions, warnings | after each statement |
 | What names stand for: views, those in them, and the columns of every table | while the statement is planned |
+| Definitions that were read (tables, views, routines), and what functions, procedures and triggers were compiled to | as long as they are kept, by what the allocator says they take. They are kept for the next use and go when anybody finds no room: first those not used for longest, never one in use. Before that nobody is refused or waits |
+| Compiling one | as a part of the statement that needs it. One statement compiles it, and the others that need it wait as long as that computes |
 | The words of a row in a `FULLTEXT` index | while they are written: 32 MB at a time, a longer row in several rounds |
 | What `MATCH` looks for and finds | until the statement is over; it can't go to disk |
 | `information_schema`'s rows | as other rows: with 32 MB they go to disk |
@@ -450,6 +452,14 @@ counts for both, down to 32 MB, which any database has.
     connections that insert with a list of 20,000 numbers and a trigger of 80,000: half of the SELECTs with a list of 100 KB
     took no longer than 94 ms, but one of a hundred 2.2 s, and of the INSERTs of 4,000 rows about 3 of 100 were refused. Its small
     statements and other databases don't wait for that.
+  - **A crowd on a database that has just woken up:** many connections at one moment, whose trigger has a list of some 60,000 numbers or
+    more that nobody has compiled yet. One compiles it for all; then all of them are in the middle at once and keep the room from each
+    other. Those who find none hear 1041: that the database has too much in progress at once, mostly after 10 to 20 s; or, when
+    others hold much of the node, that the node is busy, and that within half a second. Measured with 40 connections that insert two
+    rows each, four times, on a node that is empty otherwise (29 December 2026): 126 of 160 were answered with 60,000 numbers and 64
+    of 160 with 100,000. When those who were refused asked again, all 34 were answered with 60,000 and 73 of 96 with 100,000. With
+    triggers of up to 20,000 numbers nobody was refused. Functions with such lists that call one another do the same: of 20
+    connections with ten in one another 15 were answered.
   - **With 96 MB for the database,** in the model that is tested (`crates/budget/tests/waiting.rs`): twenty lists of
     150,000 numbers at once are all answered, and three of 185,000 (about 89 MB each), but of eight of these about six, as
     what waits keeps its text (1.2 MB there). With others holding 40 % of the node, 18 of 20 small statements at once are

@@ -1,12 +1,13 @@
 //! Running a program: one step after the other, and which handler an error goes to.
 
 use super::conditions::{NO_DATA, class_of};
-use super::steps::{self, Condition, Place, Step, What};
-use super::{Cursor, Entry, Frame, Handling, Program, Scope, Variable, read};
+use super::steps::{self, Condition, Place, Step, Steps, What};
+use super::{Body, Cursor, Entry, Frame, Handling, Program, Scope, Variable};
 use crate::access::privilege::Privileges;
 use crate::api::{Column, Done, Sink};
 use crate::catalog::programs::Kind;
-use crate::catalog::{ParamMode, Routine};
+use crate::catalog::shelf::Compiled;
+use crate::catalog::{Made, ParamMode, Routine};
 use crate::ddl;
 use crate::family::name_of;
 use crate::names::Mode;
@@ -19,7 +20,6 @@ use mysql_parser::ast::{self, ExprKind, Ident, IntoVar, StatementKind};
 use mysql_types::error::{Level, Warning};
 use mysql_types::{Coercibility, Error, Result, Row, Type, Value, cast};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 
 /// Steps between two looks at what else the node has to do.
@@ -105,16 +105,25 @@ enum Next {
     Returned(Value),
 }
 
-impl Routine {
-    pub fn compiled(&self) -> Result<Arc<Program>> {
-        self.program.get(|| {
-            let (kind, returns) = if self.returns.is_some() { ("FUNCTION", " RETURNS INT") } else { ("PROCEDURE", "") };
-            let source = format!("CREATE {kind} p({}){returns} {}", self.params_text, self.body).into_bytes();
-            let StatementKind::CreateRoutine(c) = read(&source, &self.made)?.kind else { return Err(broken()) };
-            let names: Vec<String> = self.params.iter().map(|p| p.name.clone()).collect();
-            let place = if self.returns.is_some() { Place::Function } else { Place::Procedure };
-            Ok(Program { steps: steps::compile(&c.body, place, &names)?, source })
-        })
+impl Body for Routine {
+    fn compiled(&self) -> &Compiled {
+        &self.program
+    }
+
+    fn made(&self) -> &Made {
+        &self.made
+    }
+
+    fn source(&self) -> Vec<u8> {
+        let (kind, returns) = if self.returns.is_some() { ("FUNCTION", " RETURNS INT") } else { ("PROCEDURE", "") };
+        format!("CREATE {kind} p({}){returns} {}", self.params_text, self.body).into_bytes()
+    }
+
+    fn steps(&self, s: &StatementKind) -> Result<Steps> {
+        let StatementKind::CreateRoutine(c) = s else { return Err(broken()) };
+        let names: Vec<String> = self.params.iter().map(|p| p.name.clone()).collect();
+        let place = if self.returns.is_some() { Place::Function } else { Place::Procedure };
+        steps::compile(&c.body, place, &names)
     }
 }
 
@@ -162,7 +171,7 @@ impl Session {
             };
             given.push(Variable { name: p.name.clone(), ty, value });
         }
-        let program = r.compiled()?;
+        let program = self.compiled(&*r).await?;
         let entry = Entry { name: key, procedure: Some(&r.name), made: &r.made, schema: &r.schema, invoker: r.invoker, returns: None, held: Some(held) };
         self.enter(entry, program, Frame::with(given)?)?;
         self.row_count = 0;
@@ -237,7 +246,7 @@ impl Session {
             // In a view it is the view's definer who calls it.
             let caller = call.by.as_ref().map(|by| self.rights.of_definer(&self.accounts, by)).transpose()?;
             let before = caller.map(|c| std::mem::replace(&mut self.rights, c));
-            let entered = r.compiled().and_then(|p| self.enter(entry, p, Frame::with(given)?));
+            let entered = self.called(r).await.and_then(|p| self.enter(entry, p, Frame::with(given)?));
             let out = match entered {
                 Ok(()) => {
                     let out = self.steps(&mut Answers::nobody("function")).await;
