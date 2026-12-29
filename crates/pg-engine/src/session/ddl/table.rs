@@ -7759,7 +7759,8 @@ impl Ddl<'_, '_> {
             return;
         }
         let old_cols = old.columns.iter().map(|c| (c.ty.clone(), c.collation.clone())).collect();
-        self.retyped.push(Retyped { table: old.oid, columns: columns.to_vec(), rewritten, old_cols });
+        let was = self.retyped.first().map_or_else(|| self.synced.clone(), |r| r.was.clone());
+        self.retyped.push(Retyped { table: old.oid, columns: columns.to_vec(), rewritten, old_cols, was });
     }
 
     /// The end of an ALTER TABLE that gave columns other types, once every table of the statement has its new rows and indexes:
@@ -7769,6 +7770,7 @@ impl Ddl<'_, '_> {
     pub(super) fn check_retyped_keys(&mut self) -> Result<()> {
         // (Table, constraint, whether its table or the referenced one was written anew.)
         let mut keys: Vec<(u32, u32, bool)> = Vec::new();
+        let Some(before) = self.retyped.first().map(|r| r.was.clone()) else { return Ok(()) };
         for r in std::mem::take(&mut self.retyped) {
             let Some(t) = self.cat.tables.get(&r.table).cloned() else { continue };
             let on = |cols: &[usize]| cols.iter().any(|c| r.columns.contains(c));
@@ -7787,7 +7789,6 @@ impl Ddl<'_, '_> {
             let refs = self.cat.referencing_fks(t.oid).into_iter();
             keys.extend(refs.filter(|(_, c)| matches!(&c.kind, ConstraintKind::ForeignKey { ref_columns, .. } if on(ref_columns))).map(|(t, c)| (t.oid, c.oid, r.rewritten)));
         }
-        let before = self.synced.clone();
         let mut checks: Vec<(u32, u32, bool)> = Vec::new();
         for (oid, con, rewritten) in keys {
             let Some(t) = self.cat.tables.get(&oid).cloned() else { continue };
@@ -11119,6 +11120,8 @@ pub struct Retyped {
     rewritten: bool,
     /// Its columns' types and collations before the statement.
     old_cols: Vec<(DataType, Option<String>)>,
+    /// The catalog before the statement, which saves its own before the keys are looked at.
+    was: Arc<Catalog>,
 }
 
 /// The position of table `oid`'s working copy in `tables`, taken from the table in hand or the
