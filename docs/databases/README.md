@@ -803,8 +803,9 @@ two products only once there are prices.
   aren't in it. For roll mysql neither are rolling back what a connection leaves open when it ends, and compressing an answer.
 - **To be settled before working time gets a price:** roll mysql bills the first piece of a command, until it first gives its
   thread back, by the clock on the wall, and what comes after by the processor's. On a node with more to do than processors a
-  piece may wait in the middle, and that wait is billed: commands of 4 ms were told as five times what they had beside three
-  times as many busy threads as processors. To read the processor's clock from the start would cost point reads 2 to 3% (28
+  piece may wait in the middle, and that wait is billed: commands of 4 ms were told as five to six times what they had beside three
+  times as many busy threads as processors, and commands of 40 ms in eight pieces as about twice (debug build, one machine, a clock of
+  10 ms). To read the processor's clock from the start would cost point reads 2 to 3% (28
   December 2026, x86-64 and arm64).
 - **Once rows have a price, working time needs one too.** A long function over few rows reads next to nothing and works for half a
   minute. And where roll can't learn how many rows a request read (roll sqlite's, whose process had to be ended), its working time is
