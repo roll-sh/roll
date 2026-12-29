@@ -218,7 +218,9 @@ impl Ddl<'_, '_> {
         }
         let when = match s.when_clause.as_deref() {
             Some(w) => {
-                self.binder().bind_trigger_when(&t, w, false)?;
+                let mut b = self.binder();
+                b.unplanned = true;
+                b.bind_trigger_when(&t, w, false)?;
                 self.check_when_refs(&t, w, s.row, s.timing, events)?;
                 Some(self.store_at(crate::sql::binder::place::Place::When(&t), w)?)
             }

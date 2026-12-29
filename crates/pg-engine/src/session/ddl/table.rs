@@ -2298,17 +2298,13 @@ impl Ddl<'_, '_> {
                     }
                     // Only CREATE TABLE's errors point into the statement (ALTER TABLE's
                     // carry no position).
-                    let bound = match &def {
-                        CheckExpr::Written(n) if !existing => self.bind_check_written(&t, n)?,
-                        def => {
-                            // (As written first: it is the one who writes it that has to have the right to look its names up.)
-                            if let CheckExpr::Written(n) = def {
-                                self.bind_check_written(&t, n).map_err(Error::without_position)?;
-                            }
-                            self.bind_check(&t, expr.as_ref().map_err(Clone::clone)?)?
-                        }
-                    };
+                    if let CheckExpr::Written(n) = &def {
+                        let r = self.bind_check_written(&t, n);
+                        if existing { r.map_err(Error::without_position)? } else { r? };
+                    }
                     let expr = expr?;
+                    // (Planned to look at the rows, no sooner: a function it calls may not be ready to run here.)
+                    let bound = if existing && !not_valid && enforced { Some(self.bind_check(&t, &expr)?) } else { None };
                     let name = match name {
                         Some(n) => {
                             // (AddRelationNewConstraints: two of the statement's own.)
@@ -2335,8 +2331,8 @@ impl Ddl<'_, '_> {
                             self.constraint_name(&t, &refs, "check")
                         }
                     };
-                    if existing && !not_valid && enforced {
-                        self.validate_check(&t, &name, &bound)?;
+                    if let Some(bound) = &bound {
+                        self.validate_check(&t, &name, bound)?;
                     }
                     let oid = self.cat.alloc_oid();
                     let mut c = Constraint::new(
@@ -3072,9 +3068,9 @@ impl Ddl<'_, '_> {
         let mut b = self.binder();
         // (CREATE / ALTER analyzes the constraint as written without planning it: its
         // PL/pgSQL calls run only when a statement checks it.)
-        b.skip_procs = true;
+        (b.skip_procs, b.unplanned) = (true, true);
         let e = no_subquery(b.bind_over_table(&Arc::new(t.clone()), n, Clause::Check)?)?;
-        b.coerce_bool(e, "CHECK")
+        b.coerce_bool_at(e, "CHECK", n)
     }
 
     pub(super) fn validate_check(&self, t: &Table, name: &str, e: &Expr) -> Result<()> {

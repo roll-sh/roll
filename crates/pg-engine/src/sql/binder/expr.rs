@@ -9641,6 +9641,8 @@ impl Binder<'_, '_> {
             // (`or_when_called`: the call as it is.)
             Err(_) if (self.unplanned || self.nothing_runs) && fdef.language == "sql" => {
                 self.fn_perms = None;
+                // (Of several OUT parameters: a row of them.)
+                let ret = if fdef.out_cols.len() > 1 { DataType::row(out_fields(&fdef)) } else { ret };
                 return Ok(Expr::Call(func::display_def(&self.cat, &fdef), coerced, ret));
             }
             Err(e) => return Err(e),
