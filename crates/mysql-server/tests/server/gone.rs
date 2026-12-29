@@ -174,6 +174,22 @@ async fn a_statement_in_long_calls_ends_with_its_client() {
     assert!(late.is_empty(), "{late:#?}");
 }
 
+/// And one that waits for a row somebody has locked, to write there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statement_that_waits_to_write_ends_with_its_client() {
+    let node = alone(None).await;
+    prepared(&node).await;
+    let mut has = Client::connect(node.addr, "app.my-1").await;
+    has.query("BEGIN").await.unwrap();
+    has.query("SELECT v FROM d.t WHERE id = 2 FOR UPDATE").await.unwrap();
+    for way in [Way::Close, Way::Reset, Way::Half] {
+        let c = Client::connect(node.addr, "app.my-1").await;
+        let (after, _) = goes(&node, c, |io| io, "INSERT INTO d.t VALUES (9, 0), (2, 0)", way, Duration::from_secs(5)).await;
+        assert!(after.iter().all(|a| a.is_some_and(|a| a < Duration::from_secs(2))), "{way:?}: {after:?}");
+        assert_eq!(Client::connect(node.addr, "app.my-1").await.query("SELECT COUNT(*) FROM d.t WHERE id = 9").await.unwrap(), ["0"]);
+    }
+}
+
 /// What such a client had committed stays, and the rest is undone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_a_client_that_went_had_committed_stays() {
