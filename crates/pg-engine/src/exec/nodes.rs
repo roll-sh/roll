@@ -428,6 +428,7 @@ fn open_append(inputs: &[Arc<Plan>], inh: bool, ctx: &ExecCtx) -> BoxNode {
 
 pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<BoxNode> {
     use super::need as nd;
+    ctx.unjudged()?;
     Ok(match &**plan {
         Plan::One => Box::new(VecNode::new(vec![Vec::new()])),
         Plan::Empty { .. } => Box::new(VecNode::new(Vec::new())),

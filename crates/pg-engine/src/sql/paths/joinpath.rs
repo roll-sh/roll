@@ -7439,10 +7439,10 @@ impl Search<'_, '_, '_> {
     }
 
     /// Group column `g` has no place where the plan being made reads it: planning fails with
-    /// an error (`ExecCtx::take_estimate_error`), as nothing else would show that the column
+    /// an error (`ExecCtx::bad_plan`), as nothing else would show that the column
     /// read in its stead is another one.
     fn misplaced(&self, g: usize) -> usize {
-        self.pl.ctx.fail_estimate(|| crate::error::internal(format!("a join reads column {g}, which its input doesn't return")));
+        self.pl.ctx.bad_plan(|| crate::error::internal(format!("a join reads column {g}, which its input doesn't return")));
         g
     }
 

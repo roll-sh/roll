@@ -10183,14 +10183,14 @@ impl Binder<'_, '_> {
         b.sql_fn_statement = true;
         let prev = b.fold_err.replace(Vec::new());
         b.fold_args = true;
-        let r = match &c.place {
+        let r = ctx.planning(|| match &c.place {
             SqlFnPlace::Scalar => b.scalar_fn_body(f, &consts),
             SqlFnPlace::Srf => b.srf_fn_body(f, &consts),
             SqlFnPlace::From { name } => b.range_fn_body(f, &consts, name, &mut None),
             SqlFnPlace::FromCols { cols, record } => {
                 b.coldef_fn_body(f, &consts, cols.clone(), *record, &mut None)
             }
-        };
+        });
         let pending = std::mem::replace(&mut b.fold_err, prev).unwrap_or_default();
         let (plan, _) = r?;
         if !pending.is_empty()

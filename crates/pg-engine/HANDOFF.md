@@ -50738,3 +50738,14 @@ is written with its arguments apart; 18.6 writes the array. It means the same.
 
 `CREATE RULE .. DO ALSO INSERT INTO log SELECT p.tableoid, .. FROM p` over a partitioned p stored the parent's oid for the partition's, in silence, and `a.ctid` in an action was 42703: `want_sys` was the running statement's, which doesn't name the action's columns. It is the action's own now, as it is checked (`check_rule`) and as it runs
 (`bind_rule_action`). Golden `a368_rule_system_columns`. **Open**: new.tableoid and old.ctid (42703).
+
+## A plan known to be wrong fails its statement, however its levels were planned (agent 368, cand/a368-36b, 2026-12-29)
+
+Two checks of a finished level fail in every build, since its rows would be wrong in silence: a join reads a column its input doesn't return (`misplaced`), an index-only scan hasn't a column read of it (`uncovered`). On plain builds they were dropped for a statement with a
+sub-select, a UNION or a WITH, whose levels are planned as they are bound (`Step::Planned`): they went the way of the errors functions raise for an estimate, and those aren't taken there. They have their own now (`ExecCtx::bad_plan`):
+- **The whole statement fails, before it does anything**, whether a run would come to that plan or not: a writing WITH query nothing reads runs all the same, and which of a join's trees runs is chosen later. A level that a query above plans again with its own tables fails it too: that is a statement lost to a bug of the planner, not a wrong answer.
+- **Whoever makes a plan to be run judges it** (`ExecCtx::judged`, `planning`): a statement, a SQL function's, a call's custom plan, an expression bound by itself, a partition's rules bound late. Each has its own: one that is planned while another is, in a function the planner runs for an estimate, neither takes the other's error nor gets it. An EXCEPTION block that catches it goes on.
+- **What nobody judged fails whatever is opened next** in its context (`ExecCtx::unjudged`).
+- Tests: `sql/paths/wrong_plan_tests.rs` calls a level wrong by its table's name, as no statement known makes one.
+- The functions' errors stay dropped there: the levels include some 18.6 never plans (golden `a368_planned_unread`; taking them all failed 7 of its statements and CREATE VIEW). **Open**: `SELECT count(*) FROM t WHERE id < 0 AND x > boom() AND EXISTS (..)`, boom() STABLE and raising, answers 0 where 18.6 raises.
+- **Open, older**: `CREATE VIEW v AS SELECT count(*) FROM t WHERE x > boom()` raises here (a view's query without a sub-select is planned when it is made); 18.6 creates it.

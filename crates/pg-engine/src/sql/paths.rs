@@ -21,6 +21,8 @@ use crate::types::{DataType, Value};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+#[cfg(test)]
+mod wrong_plan_tests;
 pub(crate) mod analyzejoins;
 mod reducejoins;
 pub(crate) use reducejoins::strict_cols;
@@ -8245,6 +8247,8 @@ fn plan_level_ordered(
     if left_out(plan) {
         sorts_again(plan);
     }
+    #[cfg(test)]
+    wrong_plan_tests::break_level(ctx, plan, true);
     let p = Planner::new(ctx);
     p.group_dirs.replace(dirs);
     #[cfg(debug_assertions)]
@@ -8319,8 +8323,10 @@ fn plan_level_ordered(
         && let Some(what) = uncovered(plan, needed)
     {
         debug_assert!(false, "{what}");
-        ctx.fail_estimate(|| crate::error::internal(what));
+        ctx.bad_plan(|| crate::error::internal(what));
     }
+    #[cfg(test)]
+    wrong_plan_tests::break_level(ctx, plan, false);
     p.removed.get()
 }
 

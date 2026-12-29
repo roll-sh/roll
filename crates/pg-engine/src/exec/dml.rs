@@ -619,7 +619,7 @@ fn router_now(routing: &PartRouting, oid: u32, ctx: &ExecCtx) -> Result<PartRout
     let table = b.cat.table(oid).cloned().ok_or_else(|| crate::error::internal(format!("could not open relation with OID {oid}")))?;
     let root = &routing.router.table;
     let mut leaves = Vec::new();
-    let mut r = b.router(root, &table, &mut leaves)?;
+    let mut r = ctx.planning(|| b.router(root, &table, &mut leaves))?;
     let mut now = ctx.routes_now.borrow_mut();
     let found = now.get_or_insert_default().found.entry(routing.id).or_default();
     let to: Vec<usize> = (leaves.into_iter())
@@ -740,7 +740,7 @@ fn lock_leaf(routing: &PartRouting, i: usize, ctx: &ExecCtx) -> Result<()> {
     let newer = ctx.names_stale().then(|| ctx.resynced());
     let mut b = crate::sql::binder::Binder::new(newer.as_ref().unwrap_or(ctx), Vec::new());
     let now = b.cat.table(table.oid).cloned().ok_or_else(|| crate::error::internal(format!("could not open relation with OID {}", table.oid)))?;
-    let mut leaf = b.part_leaf(&routing.router.table, &now)?;
+    let mut leaf = ctx.planning(|| b.part_leaf(&routing.router.table, &now))?;
     routing.extra.put(&mut leaf, &routing.router.table);
     ctx.routes_now.borrow_mut().get_or_insert_default().leaves.insert((routing.id, i), std::rc::Rc::new(leaf));
     Ok(())
