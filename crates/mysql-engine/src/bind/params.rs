@@ -449,6 +449,9 @@ impl Binder<'_> {
             ("greatest" | "least" | "nullif", _) => self.open_operands(&all, wanted, text, By::Together),
             ("if", [c, a, b]) => {
                 let mut two = self.looking_later(|s| { s.sits = s.judged(Sits::Among); s.open_operands(&[a, b], wanted, text, By::Together) })?;
+                if std::mem::take(&mut self.looks_up) {
+                    looked_up(two.iter_mut(), self.types.env.collation);
+                }
                 two.insert(0, self.keeping(false, |s| s.truth(c))?);
                 Ok(two)
             }
@@ -550,6 +553,21 @@ impl Binder<'_> {
         let mut bound = self.keeping(true, |s| s.expr_as(e, to))?;
         typing::with_its_digits(&mut bound);
         Ok(bound)
+    }
+}
+
+/// `SET z = IF(id > ?, ? / ?, ?) IN (SELECT …)`, where a text was sent for the last one: MySQL looks for the number with all its digits, and then
+/// compares its text. So a quotient that has more digits than it shows is nowhere among numbers, and here it becomes a text that isn't either.
+pub(super) fn looked_up<'e>(answers: impl Iterator<Item = &'e mut Expr>, collation: mysql_types::Collation) {
+    let mut answers: Vec<_> = answers.collect();
+    if !answers.iter().any(|e| e.ty.is_string()) {
+        return;
+    }
+    for e in &mut answers {
+        if let ExprKind::Const(Value::Decimal(d)) = &e.kind && let Ok(shown) = d.round(e.ty.scale) && shown != *d {
+            let beside = shown.to_f64().next_up().to_string();
+            **e = typing::constant(Value::bytes(beside.clone().into_bytes()), Type::varchar(beside.len() as u32, collation));
+        }
     }
 }
 

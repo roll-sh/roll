@@ -10527,5 +10527,1814 @@
   = Table | Op | Msg_type | Msg_text
   test.w | analyze | status | OK
   rows 1
->>> 9df2b632 s1 DROP TABLE r, t, w
+>>> cf36b842 s1 CREATE TABLE l (id INT PRIMARY KEY, s DECIMAL(14,4), a DECIMAL(20,9), d DOUBLE, v VARCHAR(20), n INT
+  ok 0
+>>> fc70290b s1 INSERT INTO l VALUES (1, 0.3333, 0.333333333, 0.3333, '0.3333', 1, 3, 0), (2, 0.125, 0.125, 0.125, '
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> b47e01a3 s1 INSERT INTO l WITH RECURSIVE q (n) AS (SELECT 4 UNION ALL SELECT n + 1 FROM q WHERE n < 150) SELECT 
+  ok 147 Records: 147  Duplicates: 0  Warnings: 0
+>>> 7075527e s1 CREATE TABLE m (id INT PRIMARY KEY, z INT, g INT)
+  ok 0
+>>> 0e5a6751 s1 INSERT INTO m SELECT id, 0, 0 FROM l
+  ok 150 Records: 150  Duplicates: 0  Warnings: 0
+>>> 46198123 s1 ANALYZE TABLE l, m
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.l | analyze | status | OK
+  test.m | analyze | status | OK
+  rows 2
+>>> e2c030ac s1 SET @o = 1, @n = 1, @k = 3, @k8 = 8, @t = '5.5', @z = 0
+  ok 0
+>>> 6a424244 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT s FROM l)'
+  ok 0 Statement prepared
+>>> 07424df6 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 2402462b s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 245d6233 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 6b4243d7 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT s FROM l)'
+  ok 0 Statement prepared
+>>> f88a067a s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 23024498 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 235d60a0 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> d51d1d19 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT s FROM l)'
+  ok 0 Statement prepared
+>>> 08424f89 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 26024951 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 265d6559 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> d41d1b86 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT s FROM l)'
+  ok 0 Statement prepared
+>>> f98a080d s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 250247be s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 255d63c6 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 3d0e389e s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT a FROM l)'
+  ok 0 Statement prepared
+>>> 05424ad0 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 28024c77 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 285d687f s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 3e0e3a31 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT a FROM l)'
+  ok 0 Statement prepared
+>>> f68a0354 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 27024ae4 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 275d66ec s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> b62d908b s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT a FROM l)'
+  ok 0 Statement prepared
+>>> 06424c63 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 2a024f9d s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 2a5d6ba5 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> b52d8ef8 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT a FROM l)'
+  ok 0 Statement prepared
+>>> f78a04e7 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 29024e0a s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 295d6a12 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 22a88423 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT d FROM l)'
+  ok 0 Statement prepared
+>>> 0b425442 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 1c023993 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 2c5d6ecb s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 21a88290 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT d FROM l)'
+  ok 0 Statement prepared
+>>> f48a002e s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 1b023800 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 2b5d6d38 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 8d50f166 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT d FROM l)'
+  ok 0 Statement prepared
+>>> 0c4255d5 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> c4921478 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 3bff02b0 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 8e50f2f9 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT d FROM l)'
+  ok 0 Statement prepared
+>>> f58a01c1 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> c592160b s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 3cff0443 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> bf2540d1 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT v FROM l)'
+  ok 0 Statement prepared
+>>> 0942511c s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> c692179e s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 3dff05d6 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> be253f3e s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT v FROM l)'
+  ok 0 Statement prepared
+>>> f289fd08 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> c7921931 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 3eff0769 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> ebc0e8cc s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT v FROM l)'
+  ok 0 Statement prepared
+>>> 0a4252af s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> c8921ac4 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 3fff08fc s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> ecc0ea5f s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT v FROM l)'
+  ok 0 Statement prepared
+>>> f389fe9b s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> c9921c57 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 40ff0a8f s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> b7bfbd1d s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 0f425a8e s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> ca921dea s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 41ff0c22 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> b6bfbb8a s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT n / k FROM l)'
+  ok 0 Statement prepared
+>>> f089f9e2 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> cb921f7d s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 42ff0db5 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> ba141f00 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 10425c21 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> bc9207e0 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 43ff0f48 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> bb142093 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT n / k FROM l)'
+  ok 0 Statement prepared
+>>> f189fb75 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> bd920973 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 44ff10db s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 69e59033 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT DISTINCT n / k FROM l)'
+  ok 0 Statement prepared
+>>> b963803b s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 369983b3 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> ce06a44b s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 68e58ea0 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT DISTINCT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 114af807 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 35998220 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> cd06a2b8 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 75d7c368 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT DISTINCT n / k FROM l)'
+  ok 0 Statement prepared
+>>> b8637ea8 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 389986d9 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> d006a771 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 76d7c4fb s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT DISTINCT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 104af674 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 37998546 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> cf06a5de s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 6ce11ea4 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT s FROM l UNION SELECT 7)'
+  ok 0 Statement prepared
+>>> bb638361 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 3a9989ff s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> d206aa97 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 6de12037 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT s FROM l UNION SELECT 7)'
+  ok 0 Statement prepared
+>>> 134afb2d s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 3999886c s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> d106a904 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> d6ac1c93 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT s FROM l UNION SELECT 7)'
+  ok 0 Statement prepared
+>>> ba6381ce s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 3c998d25 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> d406adbd s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> d5ac1b00 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT s FROM l UNION SELECT 7)'
+  ok 0 Statement prepared
+>>> 124af99a s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 3b998b92 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> d306ac2a s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 32cbf083 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT s FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> bd638687 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 3e99904b s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> c60697b3 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 31cbeef0 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT s FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> 0d4af1bb s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 3d998eb8 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> c5069620 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 32d2c176 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT s FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> bc6384f4 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> d096a48a s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> c8045c42 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 33d2c309 s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT s FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> 0c4af028 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> d196a61d s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> c9045dd5 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 0ea0650a s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT n / k FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> bf6389ad s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> ce96a164 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> c604591c s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 0fa0669d s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) IN (SELECT n / k FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> 0f4af4e1 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> cf96a2f7 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> c7045aaf s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 90c451df s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT n / k FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> be63881a s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> cc969e3e s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> c40455f6 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 8fc4504c s1 PREPARE p FROM 'UPDATE m SET z = IF(? = ?, ? / ?, ?) NOT IN (SELECT n / k FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> 0e4af34e s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> cd969fd1 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> c5045789 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> cfa227f2 s1 PREPARE p FROM 'SELECT SUM(IF(? = ?, ? / ?, ?) IN (SELECT s FROM l)) x FROM m'
+  ok 0 Statement prepared
+>>> b16373a3 s1 EXECUTE p USING @o, @o, @n, @k, @t
+# x newdecimal(24) charset 63 binary
+  = x
+  0
+  rows 1
+>>> 3c2522ba s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT s FROM l)'
+  ok 0 Statement prepared
+>>> 66d2935c s1 EXECUTE p USING @z, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> ca969b18 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> c20452d0 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 3d25244d s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT s FROM l)'
+  ok 0 Statement prepared
+>>> 7490136c s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> cb969cab s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> c3045463 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 924546bf s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT s FROM l)'
+  ok 0 Statement prepared
+>>> 67d294ef s1 EXECUTE p USING @z, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> c89697f2 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> d00468da s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 9145452c s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT s FROM l)'
+  ok 0 Statement prepared
+>>> 759014ff s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> c9969985 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> d1046a6d s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> b9c6d220 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT a FROM l)'
+  ok 0 Statement prepared
+>>> 68d29682 s1 EXECUTE p USING @z, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 429e13c5 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> da0b345d s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> bac6d3b3 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT a FROM l)'
+  ok 0 Statement prepared
+>>> 76901692 s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 419e1232 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> d90b32ca s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 58196cbd s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT a FROM l)'
+  ok 0 Statement prepared
+>>> 69d29815 s1 EXECUTE p USING @z, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 409e109f s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> d80b3137 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 57196b2a s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT a FROM l)'
+  ok 0 Statement prepared
+>>> 77901825 s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 3f9e0f0c s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> d70b2fa4 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 349461e5 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT d FROM l)'
+  ok 0 Statement prepared
+>>> 62d28d10 s1 EXECUTE p USING @z, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 3e9e0d79 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> d60b2e11 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 33946052 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT d FROM l)'
+  ok 0 Statement prepared
+>>> 70900d20 s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 3d9e0be6 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> d50b2c7e s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 02184438 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT d FROM l)'
+  ok 0 Statement prepared
+>>> 63d28ea3 s1 EXECUTE p USING @z, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 3c9e0a53 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> d40b2aeb s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 031845cb s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT d FROM l)'
+  ok 0 Statement prepared
+>>> 71900eb3 s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 3b9e08c0 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> d30b2958 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 22cbb6e7 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT v FROM l)'
+  ok 0 Statement prepared
+>>> 64d29036 s1 EXECUTE p USING @z, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 4a9e205d s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> d20b27c5 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 21cbb554 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT v FROM l)'
+  ok 0 Statement prepared
+>>> 72901046 s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 499e1eca s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> d10b2632 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> bbb46932 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT v FROM l)'
+  ok 0 Statement prepared
+>>> 65d291c9 s1 EXECUTE p USING @z, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 3c9bcbbc s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> d408ec54 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> bcb46ac5 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT v FROM l)'
+  ok 0 Statement prepared
+>>> 739011d9 s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 3d9bcd4f s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> d508ede7 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 98d99e1b s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 6ed29ff4 s1 EXECUTE p USING @z, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 3e9bcee2 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> d608ef7a s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 97d99c88 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 7c902004 s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 3f9bd075 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> d708f10d s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 0183f92e s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 6fd2a187 s1 EXECUTE p USING @z, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 389bc570 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> d008e608 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 0283fac1 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 7d902197 s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 399bc703 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> d108e79b s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 9ffb1941 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT DISTINCT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 4f805b0d s1 EXECUTE p USING @z, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 3a9bc896 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> d208e92e s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 9efb17ae s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT DISTINCT n / k FROM l)'
+  ok 0 Statement prepared
+>>> e0d0c1dd s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 3b9bca29 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> d308eac1 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> ccb50906 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT DISTINCT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 4e80597a s1 EXECUTE p USING @z, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 449bd854 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> cc08dfbc s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> cdb50a99 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT DISTINCT n / k FROM l)'
+  ok 0 Statement prepared
+>>> dfd0c04a s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 459bd9e7 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> cd08e14f s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> b7628206 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT s FROM l UNION SELECT 7)'
+  ok 0 Statement prepared
+>>> 4d8057e7 s1 EXECUTE p USING @z, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> cea36d57 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 46105b8f s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> b8628399 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT s FROM l UNION SELECT 7)'
+  ok 0 Statement prepared
+>>> ded0beb7 s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> cda36bc4 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 451059fc s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> a35b09e5 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT s FROM l UNION SELECT 7)'
+  ok 0 Statement prepared
+>>> 4c805654 s1 EXECUTE p USING @z, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> d0a3707d s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 48105eb5 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> a25b0852 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT s FROM l UNION SELECT 7)'
+  ok 0 Statement prepared
+>>> ddd0bd24 s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> cfa36eea s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 47105d22 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 5b3dac91 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT s FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> 4b8054c1 s1 EXECUTE p USING @z, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> caa3670b s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 42105543 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 5a3daafe s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT s FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> dcd0bb91 s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> c9a36578 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 411053b0 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 7996b15c s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT s FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> 4a80532e s1 EXECUTE p USING @z, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> cca36a31 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 44105869 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 7a96b2ef s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT s FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> dbd0b9fe s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> cba3689e s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 431056d6 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 9a8f4d28 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT n / k FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> 4980519b s1 EXECUTE p USING @z, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> c6a360bf s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 4e106827 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 9b8f4ebb s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) IN (SELECT n / k FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> dad0b86b s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> c5a35f2c s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 4d106694 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 9dbe5cb5 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT n / k FROM l WHERE l.g = m.g)
+  ok 0 Statement prepared
+>>> 48805008 s1 EXECUTE p USING @z, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> c8a1254e s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 400e1386 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 9cbe5b22 s1 PREPARE p FROM 'UPDATE m SET z = IF(m.id > ?, ? / ?, ?) NOT IN (SELECT n / k FROM l WHERE l.g = m.g)
+  ok 0 Statement prepared
+>>> d9d0b6d8 s1 EXECUTE p USING @z, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> c9a126e1 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 410e1519 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> aa7d95dc s1 PREPARE p FROM 'SELECT SUM(IF(m.id > ?, ? / ?, ?) IN (SELECT s FROM l)) x FROM m'
+  ok 0 Statement prepared
+>>> 47804e75 s1 EXECUTE p USING @z, @n, @k, @t
+# x newdecimal(24) charset 63 binary
+  = x
+  0
+  rows 1
+>>> fbce05d1 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT s FROM l)'
+  ok 0 Statement prepared
+>>> b0637210 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> c6a12228 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 3e0e1060 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> face043e s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT s FROM l)'
+  ok 0 Statement prepared
+>>> 094aeb6f s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> c7a123bb s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 3f0e11f3 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 26473088 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT s FROM l)'
+  ok 0 Statement prepared
+>>> 275bdea0 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> cca12b9a s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 440e19d2 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 2747321b s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT s FROM l)'
+  ok 0 Statement prepared
+>>> 084ae9dc s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> cda12d2d s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 450e1b65 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 5f514923 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT a FROM l)'
+  ok 0 Statement prepared
+>>> 285be033 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> caa12874 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 420e16ac s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 5e514790 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT a FROM l)'
+  ok 0 Statement prepared
+>>> 7f43566c s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> cba12a07 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 430e183f s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 9ac55862 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT a FROM l)'
+  ok 0 Statement prepared
+>>> 295be1c6 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> c0a118b6 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 480e201e s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 9bc559f5 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT a FROM l)'
+  ok 0 Statement prepared
+>>> 804357ff s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> c1a11a49 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 490e21b1 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 79b6fd9e s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT d FROM l)'
+  ok 0 Statement prepared
+>>> 2a5be359 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> ba80bb99 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> d215b521 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 7ab6ff31 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT d FROM l)'
+  ok 0 Statement prepared
+>>> 81435992 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> b980ba06 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> d115b38e s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 0053c56f s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT d FROM l)'
+  ok 0 Statement prepared
+>>> 2b5be4ec s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> b880b873 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> d015b1fb s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> ff53c3dc s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT d FROM l)'
+  ok 0 Statement prepared
+>>> 82435b25 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> b780b6e0 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> cf15b068 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> a6eb0744 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT v FROM l)'
+  ok 0 Statement prepared
+>>> 2c5be67f s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> be80c1e5 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> d615bb6d s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> a7eb08d7 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT v FROM l)'
+  ok 0 Statement prepared
+>>> 7b435020 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> bd80c052 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> d515b9da s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 92b8f0cd s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT v FROM l)'
+  ok 0 Statement prepared
+>>> 2d5be812 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> bc80bebf s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> d415b847 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 91b8ef3a s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT v FROM l)'
+  ok 0 Statement prepared
+>>> 7c4351b3 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> bb80bd2c s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> d315b6b4 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> ed46cbe8 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 2e5be9a5 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> c280c831 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> ca15a889 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> ee46cd7b s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 7d435346 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> c180c69e s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> c915a6f6 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> abea75a1 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 2f5beb38 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> b47e7390 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 4c12a398 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> aaea740e s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 7e4354d9 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> b57e7523 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 4d12a52b s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 0c531a90 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT DISTINCT n / k FRO
+  ok 0 Statement prepared
+>>> 305beccb s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> b67e76b6 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 4e12a6be s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 0d531c23 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT DISTINCT n / k FRO
+  ok 0 Statement prepared
+>>> 87436304 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> b77e7849 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 4f12a851 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> c8cff70f s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT DISTINCT n / k
+  ok 0 Statement prepared
+>>> 2d5e26a9 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> b87e79dc s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 5012a9e4 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> c7cff57c s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT DISTINCT n / k
+  ok 0 Statement prepared
+>>> 88436497 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> b97e7b6f s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 5112ab77 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> c4efc80b s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT s FROM l UNION SEL
+  ok 0 Statement prepared
+>>> 2c5e2516 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> ba7e7d02 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 5212ad0a s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> c3efc678 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT s FROM l UNION SEL
+  ok 0 Statement prepared
+>>> 85459e75 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> bb7e7e95 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 5312ae9d s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> f862b498 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT s FROM l UNION
+  ok 0 Statement prepared
+>>> 2b5e2383 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> bc7e8028 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 44129700 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> f962b62b s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT s FROM l UNION
+  ok 0 Statement prepared
+>>> 84459ce2 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> bd7e81bb s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 45129893 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 89a1154e s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT s FROM l WHERE l.g
+  ok 0 Statement prepared
+>>> 2a5e21f0 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> b9f5ed58 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> f270ef80 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 8aa116e1 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT s FROM l WHERE l.g
+  ok 0 Statement prepared
+>>> 83459b4f s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> baf5eeeb s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> f370f113 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 2a8cbfc7 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT s FROM l WHERE
+  ok 0 Statement prepared
+>>> 315e2cf5 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> bbf5f07e s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> f470f2a6 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 298cbe34 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT s FROM l WHERE
+  ok 0 Statement prepared
+>>> 824599bc s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> bcf5f211 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> f570f439 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 5fc0eae7 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT n / k FROM l WHERE
+  ok 0 Statement prepared
+>>> 305e2b62 s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> bdf5f3a4 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> f670f5cc s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 5ec0e954 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT n / k FROM l WHERE
+  ok 0 Statement prepared
+>>> 81459829 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> bef5f537 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> f770f75f s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 3959a07e s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT n / k FROM l W
+  ok 0 Statement prepared
+>>> 2f5e29cf s1 EXECUTE p USING @o, @o, @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> bff5f6ca s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> f870f8f2 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 3a59a211 s1 PREPARE p FROM 'UPDATE m SET z = CASE WHEN ? = ? THEN ? / ? ELSE ? END NOT IN (SELECT n / k FROM l W
+  ok 0 Statement prepared
+>>> 80459696 s1 EXECUTE p USING @o, @o, @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> c0f5f85d s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> f970fa85 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 1ca3ee27 s1 PREPARE p FROM 'SELECT SUM(CASE WHEN ? = ? THEN ? / ? ELSE ? END IN (SELECT s FROM l)) x FROM m'
+  ok 0 Statement prepared
+>>> 2e5e283c s1 EXECUTE p USING @o, @o, @n, @k, @t
+# x newdecimal(24) charset 63 binary
+  = x
+  0
+  rows 1
+>>> e19bedfd s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT s FROM l)'
+  ok 0 Statement prepared
+>>> f6af6d26 s1 EXECUTE p USING @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> b1f5e0c0 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> fa70fc18 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> e09bec6a s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT s FROM l)'
+  ok 0 Statement prepared
+>>> 72dc8e6a s1 EXECUTE p USING @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> b2f5e253 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> fb70fdab s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 0dfd943c s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT s FROM l)'
+  ok 0 Statement prepared
+>>> f7af6eb9 s1 EXECUTE p USING @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 3ff8fee1 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 78740109 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 0efd95cf s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT s FROM l)'
+  ok 0 Statement prepared
+>>> 73dc8ffd s1 EXECUTE p USING @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 3ef8fd4e s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 7773ff76 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 9a5c7bff s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT a FROM l)'
+  ok 0 Statement prepared
+>>> f4af6a00 s1 EXECUTE p USING @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 3df8fbbb s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 7673fde3 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 995c7a6c s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT a FROM l)'
+  ok 0 Statement prepared
+>>> 70dc8b44 s1 EXECUTE p USING @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 3cf8fa28 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 7573fc50 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 817a7036 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT a FROM l)'
+  ok 0 Statement prepared
+>>> f5af6b93 s1 EXECUTE p USING @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 43f9052d s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 7c740755 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 827a71c9 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT a FROM l)'
+  ok 0 Statement prepared
+>>> 71dc8cd7 s1 EXECUTE p USING @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 42f9039a s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 7b7405c2 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> f34c2272 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT d FROM l)'
+  ok 0 Statement prepared
+>>> faaf7372 s1 EXECUTE p USING @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 41f90207 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 7a74042f s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> f44c2405 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT d FROM l)'
+  ok 0 Statement prepared
+>>> 6edc881e s1 EXECUTE p USING @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 40f90074 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 7974029c s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 3699bb1b s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT d FROM l)'
+  ok 0 Statement prepared
+>>> fbaf7505 s1 EXECUTE p USING @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 37f8f249 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 80740da1 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 3599b988 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT d FROM l)'
+  ok 0 Statement prepared
+>>> 6fdc89b1 s1 EXECUTE p USING @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 36f8f0b6 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 7f740c0e s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> fabb2078 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT v FROM l)'
+  ok 0 Statement prepared
+>>> f8af704c s1 EXECUTE p USING @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 45fb46ea s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 7e764912 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> fbbb220b s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT v FROM l)'
+  ok 0 Statement prepared
+>>> 6cdc84f8 s1 EXECUTE p USING @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 46fb487d s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 7f764aa5 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 5efb87c9 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT v FROM l)'
+  ok 0 Statement prepared
+>>> f9af71df s1 EXECUTE p USING @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 43fb43c4 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 7c7645ec s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 5dfb8636 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT v FROM l)'
+  ok 0 Statement prepared
+>>> 6ddc868b s1 EXECUTE p USING @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 44fb4557 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 7d76477f s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> f57a38f4 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT n / k FROM l)'
+  ok 0 Statement prepared
+>>> feaf79be s1 EXECUTE p USING @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 41fb409e s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 7a7642c6 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> f67a3a87 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 6adc81d2 s1 EXECUTE p USING @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 42fb4231 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 7b764459 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> c8fcbda5 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT n / k FROM l)'
+  ok 0 Statement prepared
+>>> ffaf7b51 s1 EXECUTE p USING @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 3ffb3d78 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 78763fa0 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> c7fcbc12 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 6bdc8365 s1 EXECUTE p USING @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 40fb3f0b s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 79764133 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 27d8c364 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT DISTINCT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 722b01ab s1 EXECUTE p USING @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 3dfb3a52 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 867655aa s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 28d8c4f7 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT DISTINCT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 31365fb7 s1 EXECUTE p USING @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 3efb3be5 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 8776573d s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 05eda61b s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT DISTINCT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 712b0018 s1 EXECUTE p USING @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 2bfd5c93 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 8478911b s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 04eda488 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT DISTINCT n / k FROM l)'
+  ok 0 Statement prepared
+>>> 30365e24 s1 EXECUTE p USING @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 1
+  note 1265 Data truncated for column 'n / k' at row 1
+>>> 2afd5b00 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 83788f88 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 2f11e6a7 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT s FROM l UNION SELECT 7)'
+  ok 0 Statement prepared
+>>> 742b04d1 s1 EXECUTE p USING @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 2dfd5fb9 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 86789441 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 2e11e514 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT s FROM l UNION SELECT 7)'
+  ok 0 Statement prepared
+>>> 333662dd s1 EXECUTE p USING @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 2cfd5e26 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 857892ae s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 6329d93c s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT s FROM l UNION SELECT 7)'
+  ok 0 Statement prepared
+>>> 732b033e s1 EXECUTE p USING @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 2ffd62df s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 88789767 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 6429dacf s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT s FROM l UNION SELECT 7)'
+  ok 0 Statement prepared
+>>> 3236614a s1 EXECUTE p USING @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 2efd614c s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 877895d4 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 4a0906aa s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT s FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> 762b07f7 s1 EXECUTE p USING @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 31fd6605 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 8a789a8d s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 4b09083d s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT s FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> 2d36596b s1 EXECUTE p USING @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 30fd6472 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 897898fa s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> be1ec85b s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT s FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> 752b0664 s1 EXECUTE p USING @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 33fd692b s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 7c788483 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> bd1ec6c8 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT s FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> 2c3657d8 s1 EXECUTE p USING @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 32fd6798 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 7b7882f0 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 54602693 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT n / k FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> 782b0b1d s1 EXECUTE p USING @n, @k, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> b2006e1c s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 8a7ad924 s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 53602500 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) IN (SELECT n / k FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> 2f365c91 s1 EXECUTE p USING @n, @k8, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> b3006faf s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 8b7adab7 s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 681ed992 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT n / k FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> 772b098a s1 EXECUTE p USING @n, @k, @t
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> b4007142 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  150 | 150
+  rows 1
+>>> 8c7adc4a s1 UPDATE m SET z = 0
+  ok 150 Rows matched: 150  Changed: 150  Warnings: 0
+>>> 691edb25 s1 PREPARE p FROM 'UPDATE m SET z = COALESCE(? / ?, ?) NOT IN (SELECT n / k FROM l WHERE l.g = m.g)'
+  ok 0 Statement prepared
+>>> 2e365afe s1 EXECUTE p USING @n, @k8, @t
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> b50072d5 s1 SELECT SUM(z), COUNT(z) FROM m
+# SUM(z) newdecimal(33) charset 63 binary
+# COUNT(z) longlong(21) charset 63 not_null binary
+  = SUM(z) | COUNT(z)
+  0 | 150
+  rows 1
+>>> 8d7adddd s1 UPDATE m SET z = 0
+  ok 0 Rows matched: 150  Changed: 0  Warnings: 0
+>>> 58ddb213 s1 PREPARE p FROM 'SELECT SUM(COALESCE(? / ?, ?) IN (SELECT s FROM l)) x FROM m'
+  ok 0 Statement prepared
+>>> 6a2af513 s1 EXECUTE p USING @n, @k, @t
+# x newdecimal(24) charset 63 binary
+  = x
+  150
+  rows 1
+>>> 18bd008d s1 DROP TABLE r, t, w, l, m
   ok 0
