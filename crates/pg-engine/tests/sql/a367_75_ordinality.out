@@ -1,0 +1,147 @@
+> CREATE TABLE a367_75_t(a int, b text)
+-- CREATE TABLE
+
+> INSERT INTO a367_75_t VALUES (1, 'x'), (2, 'y')
+-- INSERT 0 2
+
+> CREATE FUNCTION a367_75_r(int) RETURNS SETOF record LANGUAGE sql AS 'SELECT a, b FROM a367_75_t'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a367_75_one() RETURNS record LANGUAGE sql AS 'SELECT a, b FROM a367_75_t ORDER BY a LIMIT 1'
+-- CREATE FUNCTION
+
+> CREATE VIEW a367_75_v1 AS SELECT * FROM ROWS FROM (a367_75_r(1) AS (a int, b text)) WITH ORDINALITY
+-- CREATE VIEW
+
+> CREATE VIEW a367_75_v2 AS SELECT * FROM ROWS FROM (a367_75_r(1) AS (a int, b text)) WITH ORDINALITY AS x(p, q, o)
+-- CREATE VIEW
+
+> CREATE VIEW a367_75_v3 AS SELECT x.b, y.o FROM a367_75_t x, LATERAL ROWS FROM (a367_75_r(x.a) AS (a int, b text)) WITH ORDINALITY y(m, n, o) WHERE y.o > 1
+-- CREATE VIEW
+
+> CREATE VIEW a367_75_v4 AS SELECT ordinality FROM ROWS FROM (a367_75_one() AS (c int, d text)) WITH ORDINALITY
+-- CREATE VIEW
+
+> CREATE VIEW a367_75_v5 AS SELECT z.* FROM ROWS FROM (a367_75_r(1) AS (a int, b text)) WITH ORDINALITY z(a, b)
+-- CREATE VIEW
+
+> CREATE VIEW a367_75_v6 AS SELECT * FROM ROWS FROM (a367_75_r(1) AS (a int, b text))
+-- CREATE VIEW
+
+> CREATE FUNCTION a367_75_b() RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT count(*) FROM ROWS FROM (a367_75_r(1) AS (a int, b text)) WITH ORDINALITY; END
+-- CREATE FUNCTION
+
+> SELECT viewname, definition FROM pg_views WHERE viewname LIKE 'a367_75_v%' ORDER BY 1
+viewname:name | definition:text
+a367_75_v1 |  SELECT a,
+    b,
+    ordinality
+   FROM ROWS FROM(a367_75_r(1) AS (a integer, b text)) WITH ORDINALITY a367_75_r(a, b, ordinality);
+a367_75_v2 |  SELECT p,
+    q,
+    o
+   FROM ROWS FROM(a367_75_r(1) AS (a integer, b text)) WITH ORDINALITY x(p, q, o);
+a367_75_v3 |  SELECT x.b,
+    y.o
+   FROM a367_75_t x,
+    LATERAL ROWS FROM(a367_75_r(x.a) AS (a integer, b text)) WITH ORDINALITY y(m, n, o)
+  WHERE (y.o > 1);
+a367_75_v4 |  SELECT ordinality
+   FROM ROWS FROM(a367_75_one() AS (c integer, d text)) WITH ORDINALITY a367_75_one(c, d, ordinality);
+a367_75_v5 |  SELECT a,
+    b,
+    ordinality
+   FROM ROWS FROM(a367_75_r(1) AS (a integer, b text)) WITH ORDINALITY z(a, b, ordinality);
+a367_75_v6 |  SELECT a,
+    b
+   FROM a367_75_r(1) a367_75_r(a integer, b text);
+-- SELECT 6
+
+> SELECT count(ev_action) > 0 AS rules, (SELECT count(definition) > 0 FROM pg_views) AS views FROM pg_rewrite
+rules:bool | views:bool
+t | t
+-- SELECT 1
+
+> SELECT pg_get_viewdef('a367_75_v3'::regclass, true)
+pg_get_viewdef:text
+ SELECT x.b,
+    y.o
+   FROM a367_75_t x,
+    LATERAL ROWS FROM(a367_75_r(x.a) AS (a integer, b text)) WITH ORDINALITY y(m, n, o)
+  WHERE y.o > 1;
+-- SELECT 1
+
+> SELECT pg_get_function_sqlbody('a367_75_b'::regproc)
+pg_get_function_sqlbody:text
+BEGIN ATOMIC
+ SELECT count(*) AS count
+    FROM ROWS FROM(a367_75_r(1) AS (a integer, b text)) WITH ORDINALITY a367_75_r(a, b, ordinality);
+END
+-- SELECT 1
+
+> SELECT * FROM a367_75_v2 ORDER BY o
+p:int4 | q:text | o:int8
+1 | x | 1
+2 | y | 2
+-- SELECT 2
+
+> DO $$ BEGIN EXECUTE format('CREATE VIEW a367_75_v7 AS SELECT * FROM %I.public.a367_75_one() AS (c int, d text)', current_database()); END $$
+-- DO
+
+> SELECT pg_get_viewdef('a367_75_v7'::regclass)
+pg_get_viewdef:text
+ SELECT c,
+    d
+   FROM a367_75_one() a367_75_one(c integer, d text);
+-- SELECT 1
+
+> DO $$ DECLARE v text; BEGIN
+>   FOR v IN SELECT viewname FROM pg_views WHERE viewname LIKE 'a367_75_v%' ORDER BY 1 LOOP
+>     EXECUTE format('CREATE VIEW %I AS %s', 'again_' || v, pg_get_viewdef(v::regclass));
+>   END LOOP;
+>   EXECUTE replace(pg_get_functiondef('a367_75_b'::regproc), 'a367_75_b', 'a367_75_b2');
+> END $$
+-- DO
+
+> SELECT v.viewname, v.definition = a.definition AS same FROM pg_views v JOIN pg_views a ON a.viewname = 'again_' || v.viewname ORDER BY 1
+viewname:name | same:bool
+a367_75_v1 | t
+a367_75_v2 | t
+a367_75_v3 | t
+a367_75_v4 | t
+a367_75_v5 | t
+a367_75_v6 | t
+a367_75_v7 | t
+-- SELECT 7
+
+> SELECT pg_get_function_sqlbody('a367_75_b'::regproc) = pg_get_function_sqlbody('a367_75_b2'::regproc) AS same, a367_75_b(), a367_75_b2()
+same:bool | a367_75_b:int8 | a367_75_b2:int8
+t | 2 | 2
+-- SELECT 1
+
+> ALTER VIEW a367_75_v1 RENAME ordinality TO n
+-- ALTER VIEW
+
+> SELECT pg_get_viewdef('a367_75_v1'::regclass)
+pg_get_viewdef:text
+ SELECT a,
+    b,
+    ordinality AS n
+   FROM ROWS FROM(a367_75_r(1) AS (a integer, b text)) WITH ORDINALITY a367_75_r(a, b, ordinality);
+-- SELECT 1
+
+> DROP FUNCTION a367_75_b(), a367_75_b2()
+-- DROP FUNCTION
+
+> DROP VIEW again_a367_75_v1, again_a367_75_v2, again_a367_75_v3, again_a367_75_v4, again_a367_75_v5, again_a367_75_v6, again_a367_75_v7
+-- DROP VIEW
+
+> DROP VIEW a367_75_v1, a367_75_v2, a367_75_v3, a367_75_v4, a367_75_v5, a367_75_v6, a367_75_v7
+-- DROP VIEW
+
+> DROP FUNCTION a367_75_r(int), a367_75_one()
+-- DROP FUNCTION
+
+> DROP TABLE a367_75_t
+-- DROP TABLE
+

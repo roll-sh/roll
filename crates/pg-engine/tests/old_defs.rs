@@ -178,6 +178,15 @@ fn what_cannot_be_printed_is_closed_and_fails() {
     for text in &shown {
         assert!(text.contains("can't be printed: this is how it is stored */ <>"), "{text}");
     }
+    // Whoever reads a catalog, of every object, is told nothing of others'; whoever asks for the one is.
+    s.notices.clear();
+    let read = ["count(ev_action) from pg_rewrite", "count(definition) from pg_views", "count(definition) from pg_matviews", "count(definition) from pg_rules", "count(qual) from pg_policies", "count(polqual) from pg_policy"];
+    for q in read {
+        s.query(&format!("select {q}")).unwrap();
+    }
+    assert!(s.notices.is_empty(), "{:?}", s.notices.iter().map(|n| n.message.to_string()).collect::<Vec<_>>());
+    ask(&mut s, "select pg_get_viewdef('m'::regclass)");
+    assert!(s.notices.iter().any(|n| n.message.contains("can't be printed")));
     // Read alone, it fails; read before another statement, it fails and nothing of it is left open.
     assert_eq!(ask(&mut s, &format!("create policy p3 on l using ({p1})")), "syntax error at or near \")\"");
     assert!(ask(&mut s, &shown[2]).starts_with("syntax error at or near \"'INSERT INTO"), "{}", shown[2]);

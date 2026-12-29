@@ -2436,16 +2436,20 @@ impl Deparser<'_, '_> {
                     let fname = ast::names(&fc.funcname);
                     let (schema, name) = match fname.as_slice() {
                         [n] => (None, n.clone()),
-                        [s, n] => (Some(s.clone()), n.clone()),
+                        // (With the database before the schema: this one's.)
+                        [s, n] | [_, s, n] => (Some(s.clone()), n.clone()),
                         _ => return None,
                     };
                     items.push((fc, schema, name, defs));
                 }
                 let coldefs =
                     !rf.coldeflist.is_empty() || (items.len() == 1 && !items[0].3.is_empty());
-                if items.is_empty() || (coldefs && rf.ordinality) {
+                if items.is_empty() {
                     return None;
                 }
+                // (get_from_clause_item: a function alone keeps ROWS FROM only with both, for its columns' definitions can't
+                // stand after WITH ORDINALITY.)
+                let both = coldefs && rf.ordinality;
                 // UNNEST(a, b) runs one unnest per argument.
                 let multi_unnest =
                     items.len() == 1 && items[0].2 == "unnest" && items[0].0.args.len() > 1;
@@ -2546,7 +2550,9 @@ impl Deparser<'_, '_> {
                     self.buf.push_str("UNNEST(");
                     self.list(&args)?;
                     self.buf.push(')');
-                } else if let [(def, args, ret)] = calls.as_slice() {
+                } else if let [(def, args, ret)] = calls.as_slice()
+                    && !both
+                {
                     self.expr(&Expr::Call(def.clone(), args.clone(), ret.clone()), false)?;
                 } else {
                     self.buf.push_str("ROWS FROM(");
@@ -2566,7 +2572,7 @@ impl Deparser<'_, '_> {
                 if rf.ordinality {
                     self.buf.push_str(" WITH ORDINALITY");
                 }
-                let cols: Vec<String> = if !coldefs {
+                let cols: Vec<String> = if !coldefs || both {
                     cols.iter().map(|(n, _)| quote_ident(n)).collect()
                 } else if rf.coldeflist.is_empty() {
                     self.column_defs(items[0].3.iter().copied())?
