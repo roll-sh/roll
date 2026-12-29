@@ -2308,3 +2308,61 @@ s1: DROP TABLE other
 s1: DROP FUNCTION public.was, public.pwas
   s1 <- ok
 F1
+== a function that another session replaced runs with the rights of the one that runs, not of the one the Bind saw
+s1: CREATE ROLE replaced_owner
+  s1 <- ok
+s1: CREATE TABLE seen(a int)
+  s1 <- ok
+s1: CREATE TABLE said(x text)
+  s1 <- ok
+s1: CREATE TABLE other(a int)
+  s1 <- ok
+s1: GRANT SELECT ON seen TO replaced_owner
+  s1 <- ok
+s1: CREATE FUNCTION public.who_d() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT ''old '' || current_user || count(*) FROM seen'
+  s1 <- ok
+s1: CREATE FUNCTION public.who_i() RETURNS text LANGUAGE sql AS 'SELECT ''old '' || current_user || count(*) FROM seen'
+  s1 <- ok
+s1: ALTER FUNCTION public.who_d() OWNER TO replaced_owner
+  s1 <- ok
+s1: \parse a SELECT public.who_d()
+  s1 <- ok
+s1: \parse b SELECT public.who_i()
+  s1 <- ok
+s1: \parse c INSERT INTO said SELECT public.who_i() RETURNING x
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: \bind a pa
+  s1 <- ok
+s1: \bind b pb
+  s1 <- ok
+s1: \bind c pc
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: CREATE OR REPLACE FUNCTION public.who_d() RETURNS text LANGUAGE sql SECURITY INVOKER AS 'SELECT ''new '' || current_user || count(*) FROM seen'
+  s2 <- ok
+s2: CREATE OR REPLACE FUNCTION public.who_i() RETURNS text LANGUAGE sql SECURITY DEFINER AS 'SELECT ''new '' || current_user || count(*) FROM seen'
+  s2 <- ok
+s2: ALTER FUNCTION public.who_i() OWNER TO replaced_owner
+  s2 <- ok
+s1: SELECT * FROM other
+  s1 <- ok
+s1: \execute pa
+  s1 <- new postgres0
+s1: \execute pb
+  s1 <- new postgres0
+s1: \execute pc
+  s1 <- new replaced_owner0
+s1: \sync
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+s1: DROP FUNCTION public.who_d, public.who_i
+  s1 <- ok
+s1: DROP TABLE seen, other, said
+  s1 <- ok
+s1: DROP ROLE replaced_owner
+  s1 <- ok
+F1
