@@ -50734,6 +50734,11 @@ NULLIF and the JSON functions in FROM have a text to be stored as (`deparse::fun
 Goldens `a367_76_unread_bodies`, `a367_76_call_names`, `a367_76_in_from`.
 Open: `FROM treat(x AS int)` names its column `?column?` (18.6: int4); stored definitions say so, the name can't change without them. `FROM CAST(f(1) AS int)` over a set-returning f is refused. A rule's `FROM f(new.a)` prints without LATERAL.
 
+### Definitions made by one build and used by the next (agent 367, cand/a367-77, 2026-12-29)
+
+A stored definition keeps the answers to what its names asked. A build that asks something else of the same text (VALUE of a domain over a domain is of that domain's type: another question for every operator over it) finds no answer: XX000, or a text that can't be printed. No golden sees it. `tools/across-builds.py` does, in every full suite: the maker is the build of the last sync to main (`full/maker`, `maker.synced`), until there is one the last green head's.
+After that first sync a commit that changes a question raises DECISIONS_VERSION or carries the old answers over. Changing how a FROM item's column is called is such a change too.
+
 ## The row a hash join reads before its build (agent 365, cand/a365-83, 2026-12-28)
 
 ExecHashJoin reads the outer side's first row before it hashes the inner one, where the outer side starts cheaper (`JoinMeta::outer_first`). An inner side without rows ended the join here without that read, and an error in it, or a function it calls, was lost.
