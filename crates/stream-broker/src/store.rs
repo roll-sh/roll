@@ -762,9 +762,15 @@ impl Store {
         })
     }
 
-    pub fn insert_chunk(&self, stream: &str, topic: &Uuid, partition: i32, ch: &Chunk, now: i64) -> anyhow::Result<()> {
+    /// `false`: there is no such topic any more, and nothing is stored.
+    pub fn insert_chunk(&self, stream: &str, topic: &Uuid, partition: i32, ch: &Chunk, now: i64) -> anyhow::Result<bool> {
         let id = topic.to_string();
-        self.fenced(stream, |c| c.execute(UPSERT_CHUNK, params![id, partition, ch.first, ch.last, ch.max_timestamp, ch.bytes as i64, ch.key, now]).map(drop))
+        self.fenced(stream, |c| {
+            if c.query_row("SELECT 1 FROM topics WHERE id = ?1", [&id], |_| Ok(())).optional()?.is_none() {
+                return Ok(false);
+            }
+            c.execute(UPSERT_CHUNK, params![id, partition, ch.first, ch.last, ch.max_timestamp, ch.bytes as i64, ch.key, now]).map(|_| true)
+        })
     }
 
     /// Replace the chunks starting at `firsts` with `added`, atomically (compaction). Returns
@@ -1232,8 +1238,10 @@ mod tests {
         stream(&a, "st_a");
         let id = Uuid::from_u128(1);
         let ch = |first| Chunk { first, last: first, max_timestamp: 0, bytes: 1, key: format!("k{first}") };
+        let topic = |s: &Store| s.insert_topic(&TopicRow { id, stream_id: "st_a".into(), name: "t".into(), partitions: 1, configs: BTreeMap::new(), created_at: 1 });
         assert!(is_fenced(&a.insert_chunk("st_a", &id, 0, &ch(0), 0).unwrap_err()), "nothing is written before a claim");
         let ga = a.claim("st_a", "a").unwrap();
+        topic(&a).unwrap();
         a.insert_chunk("st_a", &id, 0, &ch(0), 0).unwrap();
         let gb = b.claim("st_a", "b").unwrap();
         assert!(gb > ga);

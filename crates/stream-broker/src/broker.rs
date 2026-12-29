@@ -1019,7 +1019,9 @@ impl Broker {
             let mut n = 0;
             while let Some(plan) = log.upload_plan(min, cfg.max_bytes, age, now_ms()) {
                 match self.upload(&s, &t, &p, &log, &plan).await {
-                    Ok(()) => n += 1,
+                    Ok(true) => n += 1,
+                    // Its topic is gone: there is nothing left to upload.
+                    Ok(false) => break,
                     Err(e) => {
                         warn!(topic = %t.name, partition = p.index, error = %e, "upload failed; will retry");
                         break;
@@ -1032,7 +1034,8 @@ impl Broker {
         futures::stream::iter(futs).buffer_unordered(at_once.max(1)).collect::<Vec<_>>().await.into_iter().sum()
     }
 
-    async fn upload(&self, s: &Stream, t: &Topic, p: &Partition, log: &Log, plan: &stream_log::UploadPlan) -> anyhow::Result<()> {
+    /// `false`: its topic was deleted meanwhile, and nothing is kept of it.
+    async fn upload(&self, s: &Stream, t: &Topic, p: &Partition, log: &Log, plan: &stream_log::UploadPlan) -> anyhow::Result<bool> {
         let plan_c = plan.clone();
         let data = tokio::task::spawn_blocking(move || Log::read_upload(&plan_c)).await??;
         let span = batch::summarize(&data).ok_or_else(|| anyhow::anyhow!("nothing to upload"))?;
@@ -1040,12 +1043,16 @@ impl Broker {
         let chunk = Chunk { first: span.first, last: span.last, max_timestamp: span.max_timestamp, bytes: data.len() as u64, key };
         self.objects.put(&chunk.key, data).await?;
         s.usage.puts.fetch_add(1, Ordering::Relaxed);
-        if t.deleted.load(Ordering::SeqCst) {
-            return Ok(());
+        if t.deleted.load(Ordering::SeqCst) || !self.store.insert_chunk(&s.id, &t.id, p.index, &chunk, now())? {
+            // Nor its object, unless something refers to it after all.
+            let (store, key) = (self.store.clone(), chunk.key.clone());
+            if crate::fleet::blocking(move || store.referenced(&[key])).await?.is_empty() {
+                self.objects.delete(&chunk.key).await?;
+            }
+            return Ok(false);
         }
-        self.store.insert_chunk(&s.id, &t.id, p.index, &chunk, now())?;
         log.uploaded(plan, chunk, now_ms());
-        Ok(())
+        Ok(true)
     }
 
     async fn cleaner(self: Arc<Self>) {
