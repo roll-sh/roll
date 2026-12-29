@@ -525,15 +525,33 @@ fn statement_timeout_covers_a_concurrent_index_builds_waits() {
     });
 }
 
+/// Until the one client's statement waits, and goes on doing so: for its client to read (its socket's buffers full, which the
+/// kernel may still enlarge), for a lock or in pg_sleep. (A fixed time was too short on a busy machine: what was canceled then
+/// was still being computed.)
+fn wait_until_it_waits(ctl: &mut Session, sql: &str) {
+    let (started, mut seen) = (Instant::now(), 0);
+    while seen < 10 {
+        assert!(started.elapsed() < Duration::from_secs(60), "it doesn't wait: {sql}");
+        let waits = rows(ctl, "SELECT wait_event FROM pg_stat_activity WHERE backend_type = 'client backend' AND state = 'active' AND pid <> pg_backend_pid()");
+        seen = match waits.first().map(String::as_str) {
+            Some("ClientWrite") => seen + 1,
+            Some("PgSleep" | "advisory") => return,
+            _ => 0,
+        };
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// A session that sends to a client that doesn't read waits for it, and a cancel changes nothing about that. A termination
 /// ends it at once, as in 18.6: pg_terminate_backend's, DROP DATABASE's and the server's stop. (It stayed for good, with its locks.)
 /// A client that is slow gets all there is.
 #[test]
 fn a_client_that_does_not_read_holds_its_session_until_a_termination() {
+    // (Each message is more than the socket's buffers ever hold: a cancel ends the statement between two of them, as in 18.6.)
     const SENDS: [&str; 3] = [
-        "SELECT repeat('x', 1000) FROM generate_series(1, 100000)",
-        "COPY (SELECT repeat('x', 1000) FROM generate_series(1, 100000)) TO STDOUT",
-        "DO $$ BEGIN FOR i IN 1..100000 LOOP RAISE NOTICE '%', repeat('x', 1000); END LOOP; END $$",
+        "SELECT repeat('x', 30000000) FROM generate_series(1, 4)",
+        "COPY (SELECT repeat('x', 30000000) FROM generate_series(1, 4)) TO STDOUT",
+        "DO $$ BEGIN FOR i IN 1..4 LOOP RAISE NOTICE '%', repeat('x', 30000000); END LOOP; END $$",
     ];
     let dir = tempfile::tempdir().unwrap();
     let e = open(dir.path());
@@ -547,8 +565,8 @@ fn a_client_that_does_not_read_holds_its_session_until_a_termination() {
         let mut c = connect(db);
         c.simple_query("CREATE TEMP TABLE left_here (a int); CREATE TYPE pg_temp.left_type AS ENUM ('a')").unwrap();
         c.send_query(sql).unwrap();
-        std::thread::sleep(Duration::from_millis(400));
-        assert!(there(ctl), "{sql}");
+        wait_until_it_waits(ctl, sql);
+        assert_eq!(rows(ctl, "SELECT wait_event_type, wait_event FROM pg_stat_activity WHERE state = 'active' AND pid <> pg_backend_pid()"), ["Client | ClientWrite"], "{sql}");
         c
     };
     let gone = |ctl: &mut Session, what: &str| {
@@ -579,7 +597,7 @@ fn a_client_that_does_not_read_holds_its_session_until_a_termination() {
     drop(c);
     let mut slow = sending(&mut ctl, "postgres", SENDS[0]);
     let got = slow.results().unwrap();
-    assert!(matches!(&got[..], [common::Event::Result { rows, .. }] if rows.len() == 100_000), "a slow client gets less");
+    assert!(matches!(&got[..], [common::Event::Result { rows, .. }] if rows.len() == 4 && rows.iter().all(|r| r[0].as_ref().is_some_and(|v| v.len() == 30_000_000))), "a slow client gets less");
     let c = sending(&mut ctl, "postgres", SENDS[0]);
     drop((ctl, slow));
     e.terminate_client_backends();
@@ -634,7 +652,7 @@ fn what_the_client_was_not_sent_is_not_committed() {
         for (end, want) in [("pg_terminate_backend", terminated), ("", gone), ("pg_cancel_backend", canceled)] {
             let mut c = PgClient::connect(&addr, "postgres", "pw", "postgres").unwrap();
             c.send_query(sql).unwrap();
-            std::thread::sleep(Duration::from_millis(300));
+            wait_until_it_waits(&mut ctl, sql);
             if !end.is_empty() {
                 rows(&mut ctl, &format!("SELECT {end}(pid) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()"));
                 std::thread::sleep(Duration::from_millis(50));
@@ -678,7 +696,7 @@ fn what_the_client_was_not_sent_is_not_committed() {
     for sql in [format!("SELECT {WIDE}"), format!("COPY (SELECT {WIDE}) TO STDOUT")] {
         let mut c = PgClient::connect(&addr, "postgres", "pw", "postgres").unwrap();
         c.send_query(&sql).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
+        wait_until_it_waits(&mut ctl, &sql);
         rows(&mut ctl, "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()");
         assert!(matches!(c.results().unwrap().last(), Some(common::Event::Error(f)) if f.code == "57014"), "{sql}");
     }
