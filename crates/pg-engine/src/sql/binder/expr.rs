@@ -949,7 +949,7 @@ impl Binder<'_, '_> {
         if let (Some(pl), Some(super::VarConflict::UseVariable)) = (pl, conflict)
             && let Some(e) = self.pl_variable(pl, qual, col)
         {
-            self.fn_args_used = true;
+            self.uses_fn_arg(pl);
             if let Some(c) = self.inline_arg(pl, &e) {
                 return Ok(Some(c));
             }
@@ -1303,7 +1303,7 @@ impl Binder<'_, '_> {
                     });
                 }
                 if self.levels[lvl].fn_args.is_some() && is_arg_ref(&e) {
-                    self.fn_args_used = true;
+                    self.uses_fn_arg(lvl);
                 }
                 if let Some(c) = self.inline_arg(lvl, &e) {
                     return Ok(Some(c));
@@ -1665,6 +1665,12 @@ impl Binder<'_, '_> {
         }
     }
 
+    /// A variable or argument of the function whose names are at level `lvl` is used.
+    fn uses_fn_arg(&mut self, lvl: usize) {
+        self.fn_args_used = true;
+        self.caller_vars_used |= lvl == 0 && self.ctx.caller_vars.is_some();
+    }
+
     pub(crate) fn bind_param(&mut self, number: i32, loc: i32) -> Result<Expr> {
         if number < 1 {
             return Err(with_pos(
@@ -1690,7 +1696,7 @@ impl Binder<'_, '_> {
                 }
             };
             let e = Expr::Outer(1, i, ty);
-            self.fn_args_used = true;
+            self.uses_fn_arg(fl);
             if let Some(c) = self.inline_arg(fl, &e) {
                 return Ok(c);
             }
@@ -8931,7 +8937,7 @@ impl Binder<'_, '_> {
     }
 
     /// The collation of each parameter of SQL function `fdef` in its body, called with `args` (`Level::param_colls`).
-    fn param_collations(&self, fdef: &crate::catalog::Function, args: &[Expr]) -> Vec<Option<String>> {
+    pub(crate) fn param_collations(&self, fdef: &crate::catalog::Function, args: &[Expr]) -> Vec<Option<String>> {
         let mut input = super::Coll::None;
         if fdef.sql_body.is_none() {
             for a in args.iter().filter(|a| a.ty().collatable()) {
