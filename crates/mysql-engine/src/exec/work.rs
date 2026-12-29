@@ -495,12 +495,14 @@ mod tests {
         let work = Work::new(WorkOptions::new(dir.path())).unwrap();
         let room: Arc<dyn Room> = Arc::new(Of(budget::Budget::new(Share { node: 2048 * MB, owner: 512 * MB, database: 300 * MB }), Who::new("a", "a")));
         let (all, turns, node) = (All::default(), Arc::new(Turns::default()), Turns::of_node());
+        let cores = budget::cores::Cores::new(4);
         let mut others = vec![];
         for _ in 0..15 {
             others.push(crate::exec::turns::place(&turns, &node, Duration::from_secs(1)).await.unwrap());
         }
         let statement = |mb: usize| {
             let killer = Killer::default();
+            killer.computes(cores.runs(&Who::new("a", "a")));
             let budget = Budget::with(work.clone(), Some(room.clone()), killer.clone(), Some((all.clone(), turns.clone())));
             killer.place().begin(false, &all);
             killer.place().long();

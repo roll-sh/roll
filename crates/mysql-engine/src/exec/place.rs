@@ -52,11 +52,21 @@ pub struct Place {
     began_again: AtomicBool,
     /// It has begun again as often as it may, for whatever.
     last: AtomicBool,
-    turn: Mutex<Option<Placed>>,
+    /// Taken before its functions are computed, and given back whenever it waits for anything ([`Killer::computes`]).
+    turn: Mutex<Turn>,
     /// So many milliseconds the statement has waited for a larger place, in all: to be parsed, and to run, maybe more than once.
     waited: AtomicU64,
     /// And in the middle of its work.
     waited_midway: AtomicU64,
+}
+
+#[derive(Default)]
+enum Turn {
+    #[default]
+    No,
+    Has(#[expect(dead_code, reason = "given back when it is dropped")] Placed),
+    /// It has waited for one for as long as it may.
+    InVain,
 }
 
 /// What a database's statements hold of the memory, and what is kept for them. The rest that is held stays however
@@ -95,12 +105,9 @@ impl Place {
     }
 
     /// It waits where it is, with what it has taken: what is kept for it beside that is for others. (It was given twice what it
-    /// had wanted, and many who wait would keep all of the memory from each other.) So is its turn for long calls: whoever has
-    /// the memory may be waiting for one. It asks for another before its next batch, and may hold memory then: whoever has a turn
-    /// waits for no memory, so they come free.
+    /// had wanted, and many who wait would keep all of the memory from each other.)
     pub fn keeps_no_more(&self) {
         *self.kept.lock().unwrap() = None;
-        self.rest();
     }
 
     /// Everything that it has goes back.
@@ -180,26 +187,33 @@ impl Place {
     }
 
     pub fn is_placed(&self) -> bool {
-        self.turn.lock().unwrap().is_some()
+        matches!(*self.turn.lock().unwrap(), Turn::Has(_))
     }
 
     pub fn is_long(&self) -> bool {
         self.long.load(Relaxed)
     }
 
-    /// It isn't about to call anything: it waits for its client, or a lock.
+    /// It doesn't compute: whatever it waits for, a lock, storage, memory, its client, somebody else has the turn meanwhile. So who
+    /// has one waits for nothing, and they come free.
     pub fn rest(&self) {
         if self.is_long() {
-            *self.turn.lock().unwrap() = None;
+            let turn = std::mem::take(&mut *self.turn.lock().unwrap());
+            drop(turn);
         }
     }
 
-    /// Before a batch of one that has long calls: a place among them. Without one it goes on as others do.
+    /// Before functions are computed of one that has long calls: a turn among them. Without one it goes on as others do, until it
+    /// next waits.
     #[cold]
     pub async fn take_turn(&self, database: &Turns, node: &Turns, killer: &Killer) -> Result<bool> {
-        if !self.is_placed() {
+        // (Who has no share of the cores takes none: nothing would tell when to give it back.)
+        if killer.runs().is_none() {
+            return Ok(true);
+        }
+        if matches!(*self.turn.lock().unwrap(), Turn::No) {
             let placed = killer.wait("Waiting for its turn", std::pin::pin!(turns::place(database, node, self.patience()))).await?;
-            *self.turn.lock().unwrap() = placed;
+            *self.turn.lock().unwrap() = placed.map_or(Turn::InVain, Turn::Has);
         }
         Ok(self.is_placed())
     }

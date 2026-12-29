@@ -6,7 +6,8 @@
 //! node's cores (`budget::cores`): there others wait too, whatever they do. It keeps a thread of
 //! the runtime's pool while it waits, so that there is a bound on those. A statement that finds it reached
 //! begins again when it can ([`super::place`]), and waits for a place of its own without a thread. One that
-//! had a long call once asks for such a place before each batch ([`place`]).
+//! had a long call once asks for such a place before its functions are computed ([`place`]), and gives it back whenever it waits
+//! for anything, or lets others have the thread: sixteen that sleep would keep everybody else's calls waiting.
 
 use crate::api::Killer;
 use mysql_types::{Error, Result};

@@ -346,7 +346,7 @@ impl Cores {
         drop(state);
         let mut owner = std::hash::DefaultHasher::new();
         who.owner.hash(&mut owner);
-        Arc::new(Runs { cores: self.clone(), who: who.clone(), owner: owner.finish() as usize | 1, had, now: Mutex::default() })
+        Arc::new(Runs { cores: self.clone(), who: who.clone(), owner: owner.finish() as usize | 1, had, now: Mutex::default(), goes_back: Mutex::default() })
     }
 
     /// Somebody waits for a place: who has one gives it back after a slice.
@@ -732,7 +732,11 @@ pub struct Runs {
     /// What its owner had, and its database.
     had: [Arc<Had>; 2],
     now: Mutex<Now>,
+    /// Called when others have the thread ([`Runs::with_its_place`]).
+    goes_back: Mutex<Option<GoesBack>>,
 }
+
+type GoesBack = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct Now {
@@ -851,6 +855,17 @@ impl Runs {
         if let Some(place) = now.place.take() {
             self.cores.leave(&self.who, place, at);
         }
+        drop(now);
+        let goes_back = self.goes_back.lock().clone();
+        if let Some(give) = goes_back {
+            give();
+        }
+    }
+
+    /// Something else that is only for who computes: `give` is called each time that others have the thread, whatever is waited for,
+    /// as its place goes back then. (Not in [`Runs::go_on`], which waits for a place and nothing else.)
+    pub fn with_its_place(&self, give: impl Fn() + Send + Sync + 'static) {
+        *self.goes_back.lock() = Some(Arc::new(give));
     }
 
     /// The one way to a place.
