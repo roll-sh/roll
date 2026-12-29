@@ -5865,7 +5865,15 @@ impl Binder<'_, '_> {
         // (A function whose body calls it again recurses here, inlined.)
         self.perms.call_marks.push(self.perms.funcs.len());
         let stored = std::mem::replace(&mut self.stored_call, f.funcformat == super::pin::STORED_CALL);
-        let r = crate::stack::guard(|| self.bind_func_call_inner(f)).map_err(|mut e| {
+        let outermost = self.shared_calls.is_none();
+        if outermost {
+            self.shared_calls = Some(Default::default());
+        }
+        let r = crate::stack::guard(|| self.bind_func_call_inner(f));
+        if outermost {
+            self.shared_calls = None;
+        }
+        let r = r.map_err(|mut e| {
             // (Named without a schema where it was written.)
             if super::pin::is_pinned(&f.funcname) {
                 e.message = e.message.replacen("function pg_catalog.", "function ", 1);
@@ -5936,7 +5944,13 @@ impl Binder<'_, '_> {
             }
             return Err(with_pos(e, f.location));
         }
-        if f.over.is_some() {
+        let plain = self.plain_call(schema, name, f)? == Some(true);
+        let for_aggregates = f.agg_star || f.agg_distinct || f.agg_within_group || !f.agg_order.is_empty() || f.agg_filter.is_some();
+        if f.over.is_some() && !(plain && for_aggregates) {
+            if plain {
+                let e = Error::new(code::WRONG_OBJECT_TYPE, format!("OVER specified, but {name} is not a window function nor an aggregate function"));
+                return Err(with_pos(e, f.location));
+            }
             return self.bind_window_call(schema, name, f);
         }
         // rank() and friends without arguments are the window functions, not the hypothetical-set
@@ -5948,6 +5962,7 @@ impl Binder<'_, '_> {
                     .all(|d| d.kind == crate::exec::agg::AggKind::Hypothetical)
             });
         if !window_only
+            && !plain
             && let (builtin, users) = self.aggregates_named(schema, name, &f.funcname)?
             && (builtin || !users.is_empty())
         {
@@ -5955,6 +5970,7 @@ impl Binder<'_, '_> {
         }
         if schema.is_none_or(|s| s == "pg_catalog")
             && !f.agg_star
+            && !plain
             && let Some(cands) = window_sigs().funcs.get(name)
         {
             let types = f
@@ -5981,6 +5997,7 @@ impl Binder<'_, '_> {
         {
             let mut plain = f.clone();
             plain.agg_star = false;
+            plain.over = None;
             plain.agg_distinct = false;
             plain.agg_filter = None;
             if plain.agg_within_group {
@@ -6022,12 +6039,12 @@ impl Binder<'_, '_> {
         {
             let what = if f.agg_distinct {
                 "DISTINCT"
-            } else if f.agg_filter.is_some() {
-                "FILTER"
             } else if f.agg_within_group {
                 "WITHIN GROUP"
-            } else {
+            } else if !f.agg_order.is_empty() {
                 "ORDER BY"
+            } else {
+                "FILTER"
             };
             return Err(with_pos(
                 Error::new(
@@ -6601,6 +6618,123 @@ impl Binder<'_, '_> {
     }
 
     // ── aggregates ──
+
+    /// Whether call `f` is of a user's function that is neither an aggregate nor a window function, though one of those has the name
+    /// too. As func_get_detail: the best of all that have it, of equal arguments the one of the schema searched first, and only
+    /// then what it is. None: the name isn't shared, or a stored definition's build didn't ask (it took the aggregate).
+    pub(crate) fn plain_call(&mut self, schema: Option<&str>, name: &str, f: &pb::FuncCall) -> Result<Option<bool>> {
+        if let Some(calls) = self.shared_calls.as_ref().filter(|c| !c.is_empty())
+            && let Some(known) = calls.get(&(f.location, name.to_string()))
+        {
+            return Ok(*known);
+        }
+        let plain = self.is_plain_call(schema, name, f)?;
+        // (A place that isn't one of the text's says nothing.)
+        if let Some(calls) = self.shared_calls.as_mut().filter(|_| plain.is_some() && f.location >= 0) {
+            calls.insert((f.location, name.to_string()), plain);
+        }
+        Ok(plain)
+    }
+
+    fn is_plain_call(&mut self, schema: Option<&str>, name: &str, f: &pb::FuncCall) -> Result<Option<bool>> {
+        use super::decisions::{Answer, Ask, Mode};
+        // (A procedure too: calling one like a function says so.)
+        let is_plain = |u: &crate::catalog::Function| u.agg.is_none() && !u.window;
+        let shared = || Ask::Shared { schema: schema.map(str::to_string), name: name.to_string() };
+        let mut schemas = Vec::new();
+        if let Mode::Stored(d) = &self.mode {
+            // (Not by the name, which a rename changes.)
+            if d.known(&shared())?.is_none() {
+                return Ok(None);
+            }
+        } else {
+            let mut named = self.cat.functions_named(name).peekable();
+            if named.peek().is_none() || crate::catalog::old_defs::reading() {
+                return Ok(None);
+            }
+            let (mut plain, mut other) = (false, crate::exec::agg::is_aggregate(name) || is_window_function(name));
+            named.for_each(|u| if is_plain(u) { plain = true } else { other = true });
+            if !plain || !other {
+                return Ok(None);
+            }
+            schemas = self.names_path().routine_schemas(&self.cat, schema).map_err(|e| with_pos(e, f.location))?;
+            if !self.cat.functions_named(name).any(|u| is_plain(u) && schemas.contains(&u.schema)) {
+                return Ok(None);
+            }
+            self.write_down(shared(), Answer::Yes)?;
+        }
+        // (Those of WITHIN GROUP follow the direct ones. An argument that can't be bound says so where it is bound.)
+        let ordered = f.agg_order.iter().filter(|_| f.agg_within_group).filter_map(|s| match inner(s) {
+            Some(NodeEnum::SortBy(sb)) => sb.node.as_deref(),
+            _ => None,
+        });
+        let nodes: Vec<&Node> = f.args.iter().chain(ordered).collect();
+        let Some((args, names)) = self.on_trial(&nodes) else { return Ok(None) };
+        let ask = Ask::Routine {
+            kind: super::decisions::Routine::Function,
+            schema: schema.map(str::to_string),
+            name: name.to_string(),
+            args: args.iter().map(|a| self.ask_input(a)).collect(),
+            named: if names.iter().any(Option::is_some) { names.clone() } else { Vec::new() },
+            variadic: f.func_variadic,
+        };
+        if let Mode::Stored(d) = &self.mode {
+            return Ok(d.known(&ask)?.map(|a| matches!(a, Answer::User(_))));
+        }
+        let types: Vec<DataType> = args.iter().map(|a| a.ty()).collect();
+        let given: Vec<&str> = names.iter().map(|n| n.as_deref().unwrap_or("")).collect();
+        let at = |s: u32| schemas.iter().position(|x| *x == s);
+        let mut cands: Vec<(usize, Arc<FuncDef>)> = Vec::new();
+        // (No built-in has names for its arguments that a call could use here.)
+        if let Some(i) = at(crate::catalog::PG_CATALOG_OID).filter(|_| given.iter().all(|n| n.is_empty())) {
+            let registry = |r: &func::Registry| r.funcs.get(name).cloned().unwrap_or_default();
+            let builtin = registry(func::registry()).into_iter().chain(agg_registry().sigs(name)).chain(registry(window_sigs()));
+            cands.extend(builtin.map(|d| (i, d)));
+        }
+        for u in self.cat.functions_named(name) {
+            if let Some(i) = at(u.schema)
+                && let Some(args) = crate::sql::ruleutils::filled_args(u, types.len(), &given)
+            {
+                let mut d = (*func::candidate_def(u.oid, args, u.ret.clone())).clone();
+                d.variadic = u.is_variadic() && !f.func_variadic;
+                cands.push((i, Arc::new(d)));
+            }
+        }
+        let hidden = |i: usize, d: &FuncDef| cands.iter().any(|(j, e)| *j < i && func::params_for(e, types.len()) == func::params_for(d, types.len()));
+        let seen: Vec<Arc<FuncDef>> = cands.iter().filter(|(i, d)| !hidden(*i, d)).map(|(_, d)| d.clone()).collect();
+        let plain = match select_candidate(&seen, &types, false) {
+            Ok(Some(r)) => r.def.name.is_empty() && self.cat.functions.get(&r.def.oid).is_some_and(|u| is_plain(u)),
+            _ => false,
+        };
+        if !plain {
+            self.write_down(ask, Answer::Nothing)?;
+        }
+        Ok(Some(plain))
+    }
+
+    /// A call's arguments and the names they are given by, bound to be looked at only: nothing in them is evaluated, and what binding
+    /// them leaves is taken back. (Beside no aggregate or GROUP BY of their query: which columns they may name is asked where they
+    /// are bound.) None: they can't be bound.
+    fn on_trial(&mut self, nodes: &[&Node]) -> Option<(Vec<Expr>, Vec<Option<String>>)> {
+        let levels: Vec<_> = self.levels.iter_mut().map(|l| (l.params.len(), std::mem::take(&mut l.st))).collect();
+        let (refs, agg_refs, perms) = (self.refs.clone(), self.agg_refs.clone(), self.perms.clone());
+        let unplanned = std::mem::replace(&mut self.unplanned, true);
+        let args = nodes
+            .iter()
+            .map(|n| match inner(n) {
+                Some(NodeEnum::NamedArgExpr(na)) => self.bind_expr(na.arg.as_deref().unwrap()),
+                _ => self.bind_expr(n),
+            })
+            .collect::<Result<Vec<_>>>();
+        self.unplanned = unplanned;
+        (self.refs, self.agg_refs, self.perms) = (refs, agg_refs, perms);
+        for (l, (params, st)) in self.levels.iter_mut().zip(levels) {
+            l.params.truncate(params);
+            l.st = st;
+        }
+        let names = nodes.iter().map(|n| if let Some(NodeEnum::NamedArgExpr(na)) = inner(n) { Some(na.name.clone()) } else { None }).collect();
+        Some((args.ok()?, names))
+    }
 
     /// Whether `name` is a built-in aggregate's here, and the users' ones it may mean. (`written`: the call's name.)
     pub(crate) fn aggregates_named(&mut self, schema: Option<&str>, name: &str, written: &[Node]) -> Result<(bool, Vec<Arc<crate::catalog::Function>>)> {
@@ -11098,11 +11232,11 @@ fn _unused(_: CastContext, _: Option<&str>) {
 
 /// The built-in window functions' signatures, to tell a call missing OVER from a wrong call.
 /// Whether `name` is a built-in window function.
-pub(super) fn is_window_function(name: &str) -> bool {
+pub(crate) fn is_window_function(name: &str) -> bool {
     window_sigs().funcs.contains_key(name)
 }
 
-fn window_sigs() -> &'static func::Registry {
+pub(crate) fn window_sigs() -> &'static func::Registry {
     static R: std::sync::OnceLock<func::Registry> = std::sync::OnceLock::new();
     R.get_or_init(|| {
         use DataType::{AnyCompatible, AnyElement, Float8, Int4, Int8};

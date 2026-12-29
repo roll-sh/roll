@@ -12,7 +12,7 @@ mod expr;
 pub(crate) use expr::{domain_tag, numeric_const};
 pub(crate) mod fold;
 pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, indeterminate_eq, is_indeterminate};
-pub(crate) use expr::{check_sql_retval, sql_fn_frame};
+pub(crate) use expr::{check_sql_retval, is_window_function, sql_fn_frame, window_sigs};
 pub use expr::{check_folds, is_whole_row, nullable_whole_row};
 pub mod inherit;
 pub(crate) mod decisions;
@@ -1020,6 +1020,9 @@ pub struct Binder<'b, 'a> {
     pub(crate) target_refs: Option<Vec<i32>>,
     /// What it needs of its target is noted already: binding it notes that aside (`Binder::target_as`).
     pub(crate) target_noted: bool,
+    /// While a call is bound: what `plain_call` said of those in it, by their place in the text and name. Each is asked for as its
+    /// arguments are looked at and again as they are bound, by the call around it too.
+    pub(crate) shared_calls: Option<std::collections::HashMap<(i32, String), Option<bool>>>,
     /// Both of the last statement bound that writes.
     pub(crate) own_target: (bool, Vec<i32>),
     /// Whose rights the texts of views in a rewritten statement have (`rules::as_role`).
@@ -1391,6 +1394,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             target_read: false,
             target_refs: None,
             target_noted: false,
+            shared_calls: None,
             own_target: Default::default(),
             view_roles: Vec::new(),
             view_texts: Vec::new(),
@@ -2627,6 +2631,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         let bound_before = self.bound_before;
         self.bound_before |= stored;
         let text_at = std::mem::take(&mut self.text_at);
+        let shared_calls = self.shared_calls.take();
         // (A stored definition has no part in the statement that uses it, whoever binds it.)
         let reach = stored.then(|| self.leave_statement());
         let text = self.enter_text();
@@ -2639,6 +2644,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         self.bound_before = bound_before;
         self.following = following;
         self.text_at = text_at;
+        self.shared_calls = shared_calls;
         drop(sealed);
         if stored && let Some(m) = crate::catalog::seal::take_broken() {
             r = Err(decisions::missed(m));

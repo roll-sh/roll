@@ -916,7 +916,7 @@ fn poly_elem(t: &DataType) -> Option<DataType> {
 }
 
 /// Expand a variadic candidate's parameter list to `n` arguments.
-fn params_for(def: &FuncDef, n: usize) -> Option<Vec<DataType>> {
+pub(crate) fn params_for(def: &FuncDef, n: usize) -> Option<Vec<DataType>> {
     if def.variadic {
         let fixed = def.args.len() - 1;
         if n < def.min_args.max(fixed) {

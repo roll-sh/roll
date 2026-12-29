@@ -228,7 +228,7 @@ impl Deparser<'_, '_> {
 
 /// The types of `f`'s parameters that a call with these arguments (`names`: of the last ones, those given by
 /// name) fills, the others having defaults; None when it doesn't fit (FuncnameGetCandidates, MatchNamedCall).
-fn filled_args(f: &crate::catalog::Function, given: usize, names: &[&str]) -> Option<Vec<DataType>> {
+pub(crate) fn filled_args(f: &crate::catalog::Function, given: usize, names: &[&str]) -> Option<Vec<DataType>> {
     if names.iter().all(|n| n.is_empty()) {
         if f.is_variadic() || given == f.args.len() {
             return Some(f.args.iter().map(|a| a.1.clone()).collect());
@@ -251,10 +251,10 @@ fn filled_args(f: &crate::catalog::Function, given: usize, names: &[&str]) -> Op
 /// or empty): its bare name when that finds it along the path, else qualified.
 pub(crate) fn shown_function(cat: &crate::catalog::Catalog, search_path: &[String], oid: u32, schema: u32, name: &str, inputs: &[DataType], names: &[&str]) -> String {
     let _open = crate::catalog::seal::seal(false);
-    use crate::sql::func::{FuncDef, candidate_def, registry, select_candidate};
+    use crate::sql::func::{FuncDef, candidate_def, params_for, registry, select_candidate};
     use std::sync::Arc;
     let builtin = schema == crate::catalog::PG_CATALOG_OID;
-    if cat.functions_named(name).len() <= usize::from(!builtin) && (builtin || !registry().funcs.contains_key(name) && !crate::exec::agg::is_aggregate(name)) {
+    if cat.functions_named(name).len() <= usize::from(!builtin) && (builtin || !registry().funcs.contains_key(name) && !crate::exec::agg::is_aggregate(name) && !crate::sql::binder::is_window_function(name)) {
         return quote_ident(name);
     }
     let path = cat.routine_path(search_path);
@@ -262,7 +262,8 @@ pub(crate) fn shown_function(cat: &crate::catalog::Catalog, search_path: &[Strin
     let mut cands: Vec<(usize, Arc<FuncDef>)> = Vec::new();
     if let Some(i) = at(crate::catalog::PG_CATALOG_OID) {
         let aggs = crate::exec::agg::agg_registry().sigs(name);
-        cands.extend(registry().funcs.get(name).into_iter().flatten().cloned().chain(aggs).map(|d| (i, d)));
+        let windows = crate::sql::binder::window_sigs().funcs.get(name).into_iter().flatten().cloned();
+        cands.extend(registry().funcs.get(name).into_iter().flatten().cloned().chain(aggs).chain(windows).map(|d| (i, d)));
     }
     for f in cat.functions_named(name) {
         if let Some(i) = at(f.schema)
@@ -273,7 +274,7 @@ pub(crate) fn shown_function(cat: &crate::catalog::Catalog, search_path: &[Strin
             cands.push((i, Arc::new(d)));
         }
     }
-    let seen = |i: usize, d: &FuncDef| !cands.iter().any(|(j, e)| *j < i && e.args == d.args && e.variadic == d.variadic);
+    let seen = |i: usize, d: &FuncDef| !cands.iter().any(|(j, e)| *j < i && params_for(e, inputs.len()) == params_for(d, inputs.len()));
     let visible: Vec<Arc<FuncDef>> = cands.iter().filter(|(i, d)| seen(*i, d)).map(|(_, d)| d.clone()).collect();
     let found = crate::types::cast::in_world(crate::types::cast::CastWorld::Catalog, || select_candidate(&visible, inputs, false));
     // (Two of a schema that differ in what they have defaults for: the call would be ambiguous.)

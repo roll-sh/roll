@@ -1,0 +1,324 @@
+> create schema a369sn
+-- CREATE SCHEMA
+
+> create table a369sn.t (i int, j int, s text)
+-- CREATE TABLE
+
+> insert into a369sn.t values (1, 10, 'a'), (2, 20, 'b'), (2, 30, 'c')
+-- INSERT 0 3
+
+> create function a369sn.max(int) returns int language sql as 'select $1 + 1000'
+-- CREATE FUNCTION
+
+> create function a369sn.count(int, int) returns text language sql as 'select ''two'''
+-- CREATE FUNCTION
+
+> create function a369sn.sum(variadic int[]) returns text language sql as 'select ''var '' || array_length($1, 1)'
+-- CREATE FUNCTION
+
+> create function a369sn.lead(text) returns text language sql as 'select ''lead '' || $1'
+-- CREATE FUNCTION
+
+> create function a369sn.rank() returns int language sql as 'select 77'
+-- CREATE FUNCTION
+
+> create function a369sn.mode(int) returns text language sql as 'select ''mode '' || $1'
+-- CREATE FUNCTION
+
+> create function a369sn.min(a int, b int default 5) returns text language sql as 'select ''def '' || a || ''/'' || b'
+-- CREATE FUNCTION
+
+> set search_path = a369sn, pg_catalog
+-- SET
+
+> select max(i) from t
+max:int4
+1001
+1002
+1002
+-- SELECT 3
+
+> select max(max(i)) from t
+max:int4
+2001
+2002
+2002
+-- SELECT 3
+
+> select max(i::bigint) from t
+max:int8
+2
+-- SELECT 1
+
+> select max(s) from t
+max:text
+c
+-- SELECT 1
+
+> select i, max(i) from t group by i order by i
+i:int4 | max:int4
+1 | 1001
+2 | 1002
+-- SELECT 2
+
+> select max(j) from t group by i
+ERROR 42803: column "t.j" must appear in the GROUP BY clause or be used in an aggregate function (at 12)
+
+> select sum(i) from t
+sum:text
+var 1
+var 1
+var 1
+-- SELECT 3
+
+> select sum(1, 2, 3)
+sum:text
+var 3
+-- SELECT 1
+
+> select sum(i::bigint) from t
+sum:numeric
+5
+-- SELECT 1
+
+> select count(i, j) from t
+count:text
+two
+two
+two
+-- SELECT 3
+
+> select count(i) from t
+count:int8
+3
+-- SELECT 1
+
+> select min(i) from t
+min:text
+def 1/5
+def 2/5
+def 2/5
+-- SELECT 3
+
+> select min(b => 1, a => 3)
+min:text
+def 3/1
+-- SELECT 1
+
+> select min(s) from t
+min:text
+a
+-- SELECT 1
+
+> select max(distinct i) from t
+ERROR 42809: DISTINCT specified, but max is not an aggregate function (at 8)
+
+> select max(i order by i) from t
+ERROR 42809: ORDER BY specified, but max is not an aggregate function (at 8)
+
+> select max(i) filter (where true) from t
+ERROR 42809: FILTER specified, but max is not an aggregate function (at 8)
+
+> select max(i) over () from t
+ERROR 42809: OVER specified, but max is not a window function nor an aggregate function (at 8)
+
+> select mode(i) from t
+mode:text
+mode 1
+mode 2
+mode 2
+-- SELECT 3
+
+> select mode() within group (order by i) from t
+ERROR 42809: WITHIN GROUP specified, but mode is not an aggregate function (at 8)
+
+> select mode() within group (order by s) from t
+mode:text
+a
+-- SELECT 1
+
+> select rank()
+rank:int4
+77
+-- SELECT 1
+
+> select rank() over () from t
+ERROR 42809: OVER specified, but rank is not a window function nor an aggregate function (at 8)
+
+> select lead(s) from t order by 1
+lead:text
+lead a
+lead b
+lead c
+-- SELECT 3
+
+> select lead(s) over (order by j) from t
+ERROR 42809: OVER specified, but lead is not a window function nor an aggregate function (at 8)
+
+> select lead(i) over (order by j) from t
+lead:int4
+2
+2
+NULL
+-- SELECT 3
+
+> select max(max(max(max(max(max(max(max(max(max(max(max(max(max(max(max(max(max(max(max(max(max(max(max(max(1)))))))))))))))))))))))))
+max:int4
+25001
+-- SELECT 1
+
+> select * from max(5)
+max:int4
+1005
+-- SELECT 1
+
+> select * from t, max(t.i) m order by j
+i:int4 | j:int4 | s:text | m:int4
+1 | 10 | a | 1001
+2 | 20 | b | 1002
+2 | 30 | c | 1002
+-- SELECT 3
+
+> select * from max(5::bigint)
+ERROR 42803: aggregate functions are not allowed in functions in FROM (at 15)
+
+> select (select max(t.i)) from t order by 1
+max:int4
+1001
+1002
+1002
+-- SELECT 3
+
+> select i from t where max(i) > 1001
+i:int4
+2
+2
+-- SELECT 2
+
+> create view v as select max(i) as a, max(j::bigint) over () as b, pg_catalog.max(i) over () as c from t
+-- CREATE VIEW
+
+> create function f(int) returns int language sql begin atomic select max($1); end
+-- CREATE FUNCTION
+
+> create table d (a int default max(3), b int check (max(b) > 1004))
+-- CREATE TABLE
+
+> insert into d (b) values (7) returning *
+a:int4 | b:int4
+1003 | 7
+-- INSERT 0 1
+
+> insert into d (b) values (1)
+ERROR 23514: new row for relation "d" violates check constraint "d_b_check"
+DETAIL: Failing row contains (1003, 1).
+OBJECTS: schema=a369sn table=d constraint=d_b_check
+
+> reset search_path
+-- RESET
+
+> select * from a369sn.v order by 1
+a:int4 | b:int8 | c:int4
+1001 | 30 | 2
+1002 | 30 | 2
+1002 | 30 | 2
+-- SELECT 3
+
+> select a369sn.f(1)
+f:int4
+1001
+-- SELECT 1
+
+> select pg_get_viewdef('a369sn.v'::regclass)
+pg_get_viewdef:text
+ SELECT a369sn.max(i) AS a,
+    max((j)::bigint) OVER () AS b,
+    max(i) OVER () AS c
+   FROM a369sn.t;
+-- SELECT 1
+
+> select pg_get_functiondef('a369sn.f(int)'::regprocedure)
+pg_get_functiondef:text
+CREATE OR REPLACE FUNCTION a369sn.f(integer)
+ RETURNS integer
+ LANGUAGE sql
+BEGIN ATOMIC
+ SELECT a369sn.max($1) AS max;
+END
+
+-- SELECT 1
+
+> set search_path = a369sn
+-- SET
+
+> select max(5)
+max:int4
+5
+-- SELECT 1
+
+> select max(i) from t
+max:int4
+2
+-- SELECT 1
+
+> select max(i) over () from t
+max:int4
+2
+2
+2
+-- SELECT 3
+
+> select pg_get_viewdef('v'::regclass)
+pg_get_viewdef:text
+ SELECT a369sn.max(i) AS a,
+    max((j)::bigint) OVER () AS b,
+    max(i) OVER () AS c
+   FROM t;
+-- SELECT 1
+
+> reset search_path
+-- RESET
+
+> alter function a369sn.max(int) rename to big
+-- ALTER FUNCTION
+
+> select * from a369sn.v order by 1
+a:int4 | b:int8 | c:int4
+1001 | 30 | 2
+1002 | 30 | 2
+1002 | 30 | 2
+-- SELECT 3
+
+> select a369sn.f(1)
+f:int4
+1001
+-- SELECT 1
+
+> select pg_get_viewdef('a369sn.v'::regclass)
+pg_get_viewdef:text
+ SELECT a369sn.big(i) AS a,
+    max((j)::bigint) OVER () AS b,
+    max(i) OVER () AS c
+   FROM a369sn.t;
+-- SELECT 1
+
+> insert into a369sn.d (b) values (8) returning *
+a:int4 | b:int4
+1003 | 8
+-- INSERT 0 1
+
+> drop schema a369sn cascade
+NOTICE 00000: drop cascades to 11 other objects
+DETAIL: drop cascades to table a369sn.t
+DETAIL: drop cascades to function a369sn.big(integer)
+DETAIL: drop cascades to function a369sn.count(integer,integer)
+DETAIL: drop cascades to function a369sn.sum(integer[])
+DETAIL: drop cascades to function a369sn.lead(text)
+DETAIL: drop cascades to function a369sn.rank()
+DETAIL: drop cascades to function a369sn.mode(integer)
+DETAIL: drop cascades to function a369sn.min(integer,integer)
+DETAIL: drop cascades to view a369sn.v
+DETAIL: drop cascades to function a369sn.f(integer)
+DETAIL: drop cascades to table a369sn.d
+-- DROP SCHEMA
+

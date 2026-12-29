@@ -6035,6 +6035,10 @@ impl Binder<'_, '_> {
         }
         let (r, params) = self.in_level(|b| {
             let Some((fdef, args)) = b.in_clause(Clause::FromFunction, |b| {
+                // (An aggregate that has the name too is what is meant: `bind_from_function` refuses it.)
+                if b.plain_call(schema.as_deref(), &name, f)? == Some(false) {
+                    return Ok(None);
+                }
                 b.resolve_user_function(schema.as_deref(), &name, f)
             })?
             else {
@@ -6315,7 +6319,9 @@ impl Binder<'_, '_> {
         let fname = names(&f.funcname);
         let name = fname.last().cloned().unwrap_or_default();
         let schema = (fname.len() > 1).then(|| fname[fname.len() - 2].as_str());
-        if super::super::super::exec::agg::is_aggregate(&name) || !self.aggregates_named(schema, &name, &f.funcname).map_err(|e| with_pos(e, f.location))?.1.is_empty() {
+        if self.plain_call(schema, &name, f)? != Some(true)
+            && (super::super::super::exec::agg::is_aggregate(&name) || !self.aggregates_named(schema, &name, &f.funcname).map_err(|e| with_pos(e, f.location))?.1.is_empty())
+        {
             return Err(with_pos(
                 Error::new(
                     code::GROUPING_ERROR,

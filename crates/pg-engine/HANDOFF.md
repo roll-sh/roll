@@ -50680,6 +50680,11 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
 - An aggregate's functions are asked of the aggregate's owner (`Perms::agg_funcs`), those for a moving frame where one moves (`window::moves`). Built-in
   aggregates and window functions are asked for as well.
 - Logical apply asks for a default's and a generated column's functions as the table's owner (`apply_rows::may_fill`): its rules are bound before the switch.
+- **A name can be an aggregate's or a window function's and a user's plain function's** (`Binder::plain_call`): the best of all that have it is taken, of equal arguments the one of the
+  schema searched first, and only then it is looked at what it is, as func_get_detail. The built-in was taken, without a sign, in stored views too. Whoever tells an aggregate by its
+  name asks this first (a call, one with OVER, one in FROM). The arguments are bound on trial for it (`on_trial`, which takes everything back; `shared_calls` keeps nested calls from
+  being asked twice at each level). A definition records that the name was shared (`Ask::Shared`): one of an older build has no answer and keeps the aggregate. Open: CALL of a
+  procedure that a built-in aggregate of the same arguments hides runs it (18.6: not a procedure). Golden `a369_shared_names`.
 - What planning takes away (a branch that is never reached, a CTE nobody reads, an EXISTS' list, a strict call over NULL) isn't asked for, if it is a PL/pgSQL or SQL
   function called by its name: such a call runs as a `PlCall` or not at all, and that asks. They are looked for in the finished plan (`binder/reached.rs`; `Perms::refused`,
   `Perms::needed`), or in the expressions that are run by themselves (`Perms::expressions`). **Never relax this for an operator's function, a C function or a renamed

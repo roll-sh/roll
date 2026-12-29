@@ -91,6 +91,9 @@ pub enum Ask {
     /// asked before the arguments are bound, which would bind them once more at each level of
     /// nested calls.
     Users { schema: Option<String>, name: String },
+    /// Whether the name is a user's plain function's and an aggregate's or a window function's too (`Binder::plain_call`).
+    /// Written down only where it is.
+    Shared { schema: Option<String>, name: String },
     TypeNamed { schema: Option<String>, name: String },
     /// `name(x)` of one argument: whether it is a cast to the type of that name.
     CastCall { schema: Option<String>, name: String, from: Input },
@@ -810,6 +813,7 @@ impl Ask {
             | Ask::Constructor { schema, .. }
             | Ask::Window { schema, .. }
             | Ask::Users { schema, .. }
+            | Ask::Shared { schema, .. }
             | Ask::TypeNamed { schema, .. }
             | Ask::CastCall { schema, .. }
             | Ask::Type { schema, .. }
@@ -829,6 +833,7 @@ impl Ask {
             | Ask::Constructor { name, .. }
             | Ask::Window { name, .. }
             | Ask::Users { name, .. }
+            | Ask::Shared { name, .. }
             | Ask::TypeNamed { name, .. }
             | Ask::CastCall { name, .. }
             | Ask::Type { name, .. }
@@ -876,6 +881,7 @@ impl Ask {
             | Ask::Constructor { schema, name }
             | Ask::Window { schema, name }
             | Ask::Users { schema, name }
+            | Ask::Shared { schema, name }
             | Ask::TypeNamed { schema, name }
             | Ask::CastCall { schema, name, .. }
             | Ask::Type { schema, name }
