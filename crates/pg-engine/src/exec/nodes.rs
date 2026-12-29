@@ -4685,7 +4685,7 @@ pub fn sort_rows_bounded(
             }
             Ok(Ordering::Equal)
         };
-        if let Some(order) = super::fastsort::order(rows.len(), keys, |i, k| &rows[i][cols[k]], |i| &rows[i], bound) {
+        if let Some(order) = super::fastsort::order(&|| ctx.check_now(), rows.len(), keys, |i, k| &rows[i][cols[k]], |i| &rows[i], bound)? {
             return Ok(super::fastsort::permute(rows, &order));
         }
         let mut cmp = super::pgsort::Cmp::new(&mut f);
@@ -4699,7 +4699,7 @@ pub fn sort_rows_bounded(
     for r in rows {
         keyed.push((key_values(keys, &r, ctx)?, r));
     }
-    if let Some(order) = super::fastsort::order(keyed.len(), keys, |i, k| &keyed[i].0[k], |i| &keyed[i].1, bound) {
+    if let Some(order) = super::fastsort::order(&|| ctx.check_now(), keyed.len(), keys, |i, k| &keyed[i].0[k], |i| &keyed[i].1, bound)? {
         let rows: Vec<Row> = keyed.into_iter().map(|(_, r)| r).collect();
         return Ok(super::fastsort::permute(rows, &order));
     }

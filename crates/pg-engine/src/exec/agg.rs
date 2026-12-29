@@ -3251,7 +3251,7 @@ impl AggNode {
             // Sort node's rows): the quicksort's order below, without `compare_values` for
             // each of its comparisons. No two groups are told the same: with keys that
             // compare equal the quicksort itself runs there, over the bytes.)
-            if let Some(order) = super::fastsort::order_with(n, &sk, |i, k| &keys[i].0[k], |_, _| false, None) {
+            if let Some(order) = super::fastsort::order_with(&|| ctx.check_now(), n, &sk, |i, k| &keys[i].0[k], |_, _| false, None)? {
                 return Ok(order);
             }
             let mut idx: Vec<usize> = (0..n).collect();
@@ -3324,7 +3324,7 @@ impl AggNode {
             // q10's 40,162 groups by (c_custkey, n_name) cost 0.11 G through `compare_values`,
             // 2.5% of the query.)
             let by: Vec<SortKey> = sk.iter().map(|(_, k)| k.clone()).collect();
-            if let Some(order) = super::fastsort::order_with(n, &by, |g, k| &keys[g].0[sk[k].0], |_, _| false, None) {
+            if let Some(order) = super::fastsort::order_with(&|| ctx.check_now(), n, &by, |g, k| &keys[g].0[sk[k].0], |_, _| false, None)? {
                 return Ok(order);
             }
             let mut f = |a: &usize, b: &usize| -> Result<Ordering> {
