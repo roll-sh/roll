@@ -44,6 +44,18 @@ impl Drop for Writable<'_, '_> {
     }
 }
 
+/// DISCARD TEMP: the session's own temporary objects, whoever the current user is.
+pub(crate) fn discard(ctx: &ExecCtx) -> Result<()> {
+    let own = ctx.sess.proc.number();
+    if temporary_objects(&ctx.catalog(), |s| s == own).is_empty() {
+        return Ok(());
+    }
+    ctx.sess.definer.borrow_mut().push(crate::catalog::BOOTSTRAP_SUPERUSER_OID);
+    let r = drop_temporary(ctx, &TempDrop::Slots(vec![own]));
+    ctx.sess.definer.borrow_mut().pop();
+    r
+}
+
 pub(crate) fn drop_temporary(ctx: &ExecCtx, what: &TempDrop) -> Result<()> {
     let _writable = Writable::new(ctx);
     // (As before any command: `execute`.)
