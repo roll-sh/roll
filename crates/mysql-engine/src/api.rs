@@ -170,12 +170,6 @@ pub enum Change {
     Variable(String, String),
 }
 
-/// Where a statement's answers go. For each result: `columns` then `rows` any number of times then
-/// `done`, or `done` alone when the statement answers no rows. An error ends the text:
-/// `execute` returns it, and nothing more is called.
-///
-/// Awaiting `rows` is the back-pressure: the engine makes no more rows until it returns.
-/// An `Err` from any call stops the statement (the client is gone) and is returned as it is.
 /// Whether what a statement read is stored ([`Sink::rows_of`]).
 #[derive(Clone, Copy)]
 pub struct Sure<'a>(pub(crate) &'a kv_store::Tx);
@@ -192,6 +186,12 @@ impl Sure<'_> {
     }
 }
 
+/// Where a statement's answers go. For each result: `columns` then `rows` any number of times then
+/// `done`, or `done` alone when the statement answers no rows. An error ends the text:
+/// `execute` returns it, and nothing more is called.
+///
+/// Awaiting `rows` is the back-pressure: the engine makes no more rows until it returns.
+/// An `Err` from any call stops the statement (the client is gone) and is returned as it is.
 #[async_trait]
 pub trait Sink: Send {
     async fn columns(&mut self, columns: &[Column]) -> Result<()>;

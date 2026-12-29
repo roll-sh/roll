@@ -411,10 +411,11 @@ async fn a_long_locking_read_waits_for_what_it_read() {
     let node = &all[owner(&all, &id).await];
     let values: Vec<String> = (0..150).map(|n| format!("({}, REPEAT('x', 10000))", n + 100)).collect();
     let fill = format!("REPLACE INTO l VALUES {}", values.join(", "));
-    set_up(node, &url, &["CREATE TABLE IF NOT EXISTS l (a INT PRIMARY KEY, b TEXT)", &fill]).await;
+    let procedure = "CREATE PROCEDURE reads() SELECT a, b FROM l FOR SHARE";
+    set_up(node, &url, &["CREATE TABLE IF NOT EXISTS l (a INT PRIMARY KEY, b TEXT)", &fill, "DROP PROCEDURE IF EXISTS reads", procedure]).await;
     let connect = async || node.node.connect(&url).await.unwrap();
     let (mut writes, mut locks, mut plain) = (connect().await, connect().await, connect().await);
-    let reads = [connect().await, connect().await, connect().await];
+    let reads = [connect().await, connect().await, connect().await, connect().await];
     node.bucket.hold(Some("dblog/"));
     let writes = tokio::spawn(async move { writes.query_drop("INSERT INTO l VALUES (1, REPEAT('y', 10000))").await });
     begin_with_a_lock(&mut locks, "l", 151).await;
@@ -426,6 +427,7 @@ async fn a_long_locking_read_waits_for_what_it_read() {
             let answer = match n {
                 0 => c.query_iter("SELECT a, b FROM l FOR SHARE").await.unwrap().map(|r| told.send((n, r.len())).unwrap()).await.unwrap().len(),
                 1 => c.exec_iter("SELECT a, b FROM l WHERE a >= ? FOR SHARE", (0,)).await.unwrap().map(|r| told.send((n, r.len())).unwrap()).await.unwrap().len(),
+                2 => c.query_iter("CALL reads()").await.unwrap().map(|r| told.send((n, r.len())).unwrap()).await.unwrap().len(),
                 // The same rows by way of a transaction may go: it hears how it ends.
                 _ => {
                     c.query_drop("BEGIN").await.unwrap();
@@ -437,17 +439,17 @@ async fn a_long_locking_read_waits_for_what_it_read() {
     }
     drop(told);
     assert_eq!(timeout(MS * 5000, plain.query::<(i64, String), _>("SELECT a, b FROM l")).await.expect("a plain read waits for nothing").unwrap().len(), 150);
-    let mut before = [0; 3];
+    let mut before = [0; 4];
     while let Ok(Some((n, _))) = timeout(MS * 700, hears.recv()).await {
         before[n] += 1;
     }
-    assert_eq!(before, [0, 0, 151], "rows that came before their commit was stored: as text, prepared, in a transaction");
+    assert_eq!(before, [0, 0, 0, 151], "rows that came before their commit was stored: as text, prepared, by a procedure, in a transaction");
     node.bucket.hold(None);
     let mut after = before;
     while let Some((n, _)) = timeout(MS * 15_000, hears.recv()).await.expect("they end") {
         after[n] += 1;
     }
-    assert_eq!(after, [151; 3]);
+    assert_eq!(after, [151; 4]);
     writes.await.unwrap().unwrap();
 }
 
