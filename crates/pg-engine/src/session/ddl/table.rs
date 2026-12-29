@@ -1392,6 +1392,17 @@ impl Ddl<'_, '_> {
         }
     }
 
+    /// A domain's default and its text: none of a bare NULL, as a column's (`is_null_default`), but over a
+    /// domain, `parent`, it is that domain's value.
+    pub(super) fn domain_default(&self, e: &pb::Node, base: &DataType, name: &str, parent: Option<u32>) -> Result<(Option<crate::catalog::Def>, Option<String>)> {
+        if parent.is_none() && self.is_null_default(e, base) {
+            return Ok((None, None));
+        }
+        let def = self.store_column_default(e, base, parent, name)?;
+        let text = crate::sql::ruleutils::def_text(self.ctx, Place::Default(base, name), &def, false)?;
+        Ok((Some(def), Some(text)))
+    }
+
     pub(super) fn check_default(&self, e: &pb::Node, ty: &DataType, domain: Option<u32>, colname: &str) -> Result<()> {
         // Over the catalog as the statement has it so far: names (regclass input) of a
         // relation being created resolve.

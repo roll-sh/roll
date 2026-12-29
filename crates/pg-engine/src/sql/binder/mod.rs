@@ -1133,6 +1133,11 @@ pub struct Binder<'b, 'a> {
     /// Binding a call the executor makes through fmgr (a partition key's support
     /// function): a SQL function's body is never inlined into it.
     pub(crate) fmgr_call: bool,
+    /// Binding a view's query for a write through it: the level its relation is in scope at, and the
+    /// columns read of that relation.
+    pub(crate) view_reads: Option<(usize, std::collections::BTreeSet<i16>)>,
+    /// The level whose relations' columns alone are noted as read, while a rule's dropped RETURNING is bound.
+    pub(crate) noted_level: Option<usize>,
     /// A custom plan: `$n` is its value.
     pub param_consts: bool,
     /// A custom plan's value cast by a routine that isn't immutable was left to run
@@ -1431,6 +1436,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             insert_locs: Vec::new(),
             insert_domains: Vec::new(),
             fmgr_call: false,
+            view_reads: None,
+            noted_level: None,
             param_consts: false,
             mode: decisions::Mode::Free,
             stale_rows: Vec::new(),

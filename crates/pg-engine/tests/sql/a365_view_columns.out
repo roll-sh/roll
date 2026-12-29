@@ -1,0 +1,362 @@
+> CREATE ROLE a365t_a
+-- CREATE ROLE
+
+> CREATE ROLE a365t_b
+-- CREATE ROLE
+
+> CREATE SCHEMA a365t
+-- CREATE SCHEMA
+
+> GRANT ALL ON SCHEMA a365t TO PUBLIC
+-- GRANT
+
+> SET search_path = a365t
+-- SET
+
+> CREATE TABLE t (id int PRIMARY KEY, x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 1, 7)
+-- INSERT 0 1
+
+> GRANT INSERT, UPDATE, DELETE, SELECT (id, x) ON t TO a365t_a
+-- GRANT
+
+> CREATE TABLE v (id int PRIMARY KEY, x int, y int, g int GENERATED ALWAYS AS (y + 1) VIRTUAL)
+-- CREATE TABLE
+
+> INSERT INTO v VALUES (1, 1, 7)
+-- INSERT 0 1
+
+> GRANT INSERT, UPDATE, DELETE, SELECT (id, x) ON v TO a365t_a
+-- GRANT
+
+> SET ROLE a365t_a
+-- SET
+
+> CREATE VIEW s1 AS SELECT id, x, (SELECT max(t2.y) FROM t t2) m FROM t
+-- CREATE VIEW
+
+> UPDATE s1 SET x = x RETURNING id
+id:int4
+1
+-- UPDATE 1
+
+> DELETE FROM s1 WHERE id = 77
+-- DELETE 0
+
+> UPDATE s1 SET x = 1
+-- UPDATE 1
+
+> UPDATE s1 SET x = x RETURNING m
+ERROR 42501: permission denied for table t
+
+> CREATE VIEW s2 AS SELECT id, x, (SELECT max(t2.x) FROM t t2 WHERE t2.id = t.id) m FROM t
+-- CREATE VIEW
+
+> UPDATE s2 SET x = x RETURNING id, m
+id:int4 | m:int4
+1 | 1
+-- UPDATE 1
+
+> SELECT max(v2.x) FROM v v2
+max:int4
+1
+-- SELECT 1
+
+> CREATE VIEW s3 AS SELECT id, x, (SELECT max(v2.x) FROM v v2) m FROM v
+-- CREATE VIEW
+
+> UPDATE s3 SET x = x RETURNING id
+id:int4
+1
+-- UPDATE 1
+
+> UPDATE s3 SET x = x RETURNING m
+m:int4
+1
+-- UPDATE 1
+
+> UPDATE s3 SET x = 1
+-- UPDATE 1
+
+> CREATE VIEW s4 AS SELECT id, x FROM v
+-- CREATE VIEW
+
+> UPDATE s4 SET x = x RETURNING id
+id:int4
+1
+-- UPDATE 1
+
+> CREATE VIEW s8 AS SELECT id, x FROM t ORDER BY y
+-- CREATE VIEW
+
+> SELECT id FROM s8
+ERROR 42501: permission denied for table t
+
+> UPDATE s8 SET x = x RETURNING id
+ERROR 42501: permission denied for table t
+
+> INSERT INTO s8 VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET x = 1
+ERROR 42501: permission denied for table t
+
+> CREATE VIEW h AS SELECT id, y FROM t
+-- CREATE VIEW
+
+> CREATE VIEW s9 AS SELECT id, x, (SELECT max(h.y) FROM h) m FROM t
+-- CREATE VIEW
+
+> UPDATE s9 SET x = x RETURNING id
+id:int4
+1
+-- UPDATE 1
+
+> CREATE VIEW s10 AS SELECT id, x FROM t WHERE x >= (SELECT min(t2.id) FROM t t2 WHERE t2.y IS NOT NULL)
+-- CREATE VIEW
+
+> UPDATE s10 SET x = 1
+ERROR 42501: permission denied for table t
+
+> UPDATE s10 SET x = x
+ERROR 42501: permission denied for table t
+
+> CREATE VIEW n AS SELECT id, x FROM t
+-- CREATE VIEW
+
+> GRANT INSERT, UPDATE, DELETE ON n TO a365t_b
+-- GRANT
+
+> SET ROLE a365t_b
+-- SET
+
+> MERGE INTO n USING (VALUES (1)) k(k) ON n.id = k.k WHEN NOT MATCHED THEN DO NOTHING
+ERROR 42501: permission denied for view n
+
+> MERGE INTO n USING (VALUES (1)) k(k) ON true WHEN MATCHED THEN DO NOTHING
+ERROR 42501: permission denied for view n
+
+> RESET ROLE
+-- RESET
+
+> GRANT SELECT ON n TO a365t_b
+-- GRANT
+
+> SET ROLE a365t_b
+-- SET
+
+> MERGE INTO n USING (VALUES (1)) k(k) ON n.id = k.k WHEN NOT MATCHED THEN DO NOTHING RETURNING n::text
+n:text
+-- MERGE 0
+
+> RESET ROLE
+-- RESET
+
+> GRANT SELECT (id) ON n TO a365t_b
+-- GRANT
+
+> REVOKE SELECT ON n FROM a365t_b
+-- REVOKE
+
+> GRANT SELECT (id, x) ON n TO a365t_b
+-- GRANT
+
+> SET ROLE a365t_b
+-- SET
+
+> MERGE INTO n USING (VALUES (1)) k(k) ON n.id = k.k WHEN NOT MATCHED THEN DO NOTHING RETURNING n::text
+n:text
+-- MERGE 0
+
+> UPDATE n SET x = x RETURNING n::text
+n:text
+(1,1)
+-- UPDATE 1
+
+> RESET ROLE
+-- RESET
+
+> CREATE VIEW s5 AS SELECT id, x, ctid AS c FROM t
+-- CREATE VIEW
+
+> SET ROLE a365t_a
+-- SET
+
+> UPDATE s5 SET x = 1
+ERROR 42501: permission denied for view s5
+
+> RESET ROLE
+-- RESET
+
+> ALTER VIEW s5 OWNER TO a365t_a
+-- ALTER VIEW
+
+> SET ROLE a365t_a
+-- SET
+
+> UPDATE s5 SET x = 1
+-- UPDATE 1
+
+> UPDATE s5 SET x = x RETURNING id
+ERROR 42501: permission denied for table t
+
+> CREATE VIEW s11 AS SELECT id, x FROM t ORDER BY id, 2
+-- CREATE VIEW
+
+> UPDATE s11 SET x = x RETURNING id
+id:int4
+1
+-- UPDATE 1
+
+> RESET ROLE
+-- RESET
+
+> CREATE TABLE b (id int, x int)
+-- CREATE TABLE
+
+> INSERT INTO b VALUES (1, 1)
+-- INSERT 0 1
+
+> GRANT ALL ON b TO a365t_a
+-- GRANT
+
+> SET ROLE a365t_a
+-- SET
+
+> CREATE FUNCTION it() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN coalesce(NEW, OLD); END'
+-- CREATE FUNCTION
+
+> CREATE VIEW iv AS SELECT id, x FROM b
+-- CREATE VIEW
+
+> CREATE TRIGGER t INSTEAD OF INSERT OR UPDATE OR DELETE ON iv FOR EACH ROW EXECUTE FUNCTION it()
+-- CREATE TRIGGER
+
+> CREATE VIEW av AS SELECT id, x FROM b
+-- CREATE VIEW
+
+> GRANT INSERT, UPDATE, DELETE, SELECT (id, x) ON iv, av TO a365t_b
+-- GRANT
+
+> SET ROLE a365t_b
+-- SET
+
+> CREATE VIEW o1 AS SELECT id, x, iv AS w FROM iv
+-- CREATE VIEW
+
+> CREATE VIEW o2 AS SELECT id, x, av AS w FROM av
+-- CREATE VIEW
+
+> UPDATE iv SET x = 2 RETURNING iv
+iv:user
+(1,2)
+-- UPDATE 1
+
+> UPDATE o1 SET x = 2 RETURNING id
+id:int4
+1
+-- UPDATE 1
+
+> UPDATE o1 SET x = 2 RETURNING w
+w:user
+(1,2)
+-- UPDATE 1
+
+> UPDATE o2 SET x = 2 RETURNING id
+id:int4
+1
+-- UPDATE 1
+
+> UPDATE o2 SET x = 2 RETURNING w
+w:user
+(1,2)
+-- UPDATE 1
+
+> SELECT iv FROM iv
+iv:user
+(1,2)
+-- SELECT 1
+
+> SELECT av FROM av
+av:user
+(1,2)
+-- SELECT 1
+
+> RESET ROLE
+-- RESET
+
+> CREATE TABLE c (id int)
+-- CREATE TABLE
+
+> INSERT INTO c VALUES (1)
+-- INSERT 0 1
+
+> CREATE TABLE l (id int, x int)
+-- CREATE TABLE
+
+> INSERT INTO l VALUES (1, 1), (2, 2)
+-- INSERT 0 2
+
+> GRANT SELECT, UPDATE ON l TO a365t_a
+-- GRANT
+
+> GRANT SELECT ON c TO a365t_a
+-- GRANT
+
+> SET ROLE a365t_a
+-- SET
+
+> CREATE VIEW l1 AS SELECT * FROM l WHERE id IN (SELECT id FROM c)
+-- CREATE VIEW
+
+> CREATE VIEW l2 AS SELECT l.*, (SELECT max(id) FROM c) m FROM l
+-- CREATE VIEW
+
+> CREATE VIEW l3 AS SELECT l.* FROM l, c WHERE l.id = c.id
+-- CREATE VIEW
+
+> CREATE VIEW l4 AS WITH q AS (SELECT id FROM c) SELECT l.* FROM l JOIN q USING (id)
+-- CREATE VIEW
+
+> CREATE VIEW l5 AS SELECT q.* FROM (SELECT * FROM l WHERE EXISTS (SELECT FROM c)) q
+-- CREATE VIEW
+
+> SELECT * FROM l1 FOR SHARE
+id:int4 | x:int4
+1 | 1
+-- SELECT 1
+
+> SELECT * FROM l2 FOR UPDATE
+id:int4 | x:int4 | m:int4
+1 | 1 | 1
+2 | 2 | 1
+-- SELECT 2
+
+> SELECT * FROM l3 FOR SHARE
+ERROR 42501: permission denied for table c
+
+> SELECT * FROM l4 FOR SHARE
+id:int4 | x:int4
+1 | 1
+-- SELECT 1
+
+> SELECT * FROM l5 FOR UPDATE
+id:int4 | x:int4
+1 | 1
+2 | 2
+-- SELECT 2
+
+> SELECT * FROM (SELECT * FROM c) q FOR SHARE
+ERROR 42501: permission denied for table c
+
+> RESET ROLE
+-- RESET
+
+> SET client_min_messages = warning
+-- SET
+
+> DROP SCHEMA a365t CASCADE
+-- DROP SCHEMA
+
+> DROP ROLE a365t_a, a365t_b
+-- DROP ROLE
+

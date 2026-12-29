@@ -6,11 +6,11 @@ use super::ast::{self, inner};
 use super::perms::Perms;
 use super::{Binder, Level, Scope, ScopeRel, derived_rel, table_rel};
 use crate::catalog::{Relation, Table, ViewDef};
-use crate::error::{Error, Result, code};
+use crate::error::Result;
 use crate::sql::expr::Expr;
 use crate::sql::plan::OutCol;
 use pg_query::NodeEnum;
-use pg_query::protobuf as pb;
+use pg_query::protobuf::{self as pb, Node};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -87,56 +87,12 @@ pub(crate) const NON_COLUMN: &str =
     "View columns that are not columns of their base relation are not updatable.";
 const SYSTEM_COLUMN: &str = "View columns that refer to system columns are not updatable.";
 
-/// What a view's column takes by default, and the column of the base table that is.
-struct ViewDefault {
-    view: Arc<ViewDef>,
-    column: usize,
-    base: Option<usize>,
-    name: String,
-    ty: crate::types::DataType,
-    def: crate::catalog::Def,
-}
-
-/// Whether an INSERT may have a value for column `col` that is no DEFAULT.
-fn takes_a_value(col: &crate::catalog::Column, overriding: bool) -> Result<()> {
-    let always = |detail: String| Error::new(code::GENERATED_ALWAYS, format!("cannot insert a non-DEFAULT value into column \"{}\"", col.name)).detail(detail);
-    if col.generated.is_some() {
-        return Err(always(format!("Column \"{}\" is a generated column.", col.name)));
-    }
-    if col.identity == Some(crate::catalog::Identity::Always) && !overriding {
-        return Err(always(format!("Column \"{}\" is an identity column defined as GENERATED ALWAYS.", col.name)).hint("Use OVERRIDING SYSTEM VALUE to override."));
-    }
-    Ok(())
-}
-
 impl ViewBase {
-    /// What the columns of the views written through take by default (build_column_default at each), the outermost first:
-    /// the view's own default, else that of the column's domain.
-    fn defaults(&self, cat: &crate::catalog::Catalog) -> Vec<ViewDefault> {
-        let mut out = Vec::new();
-        for (k, (v, ..)) in self.layers.iter().enumerate() {
-            for (c, (name, ty)) in v.columns.iter().enumerate() {
-                let base = self.layers[k..].iter().try_fold(c, |c, l| l.1.get(c).copied().flatten());
-                let domain = || cat.domains.get(&self.base.columns.get(base?)?.domain?)?.default.clone();
-                if let Some(def) = v.defaults.get(c).cloned().flatten().or_else(domain) {
-                    out.push(ViewDefault { view: v.clone(), column: c, base, name: name.clone(), ty: ty.clone(), def });
-                }
-            }
+    /// What its columns `read` need, to `perms`.
+    fn add_needs(&self, read: &BTreeSet<i16>, perms: &mut Perms) {
+        for (_, c) in self.cols.iter().enumerate().filter(|(k, _)| read.contains(&(*k as i16 + 1))) {
+            perms.add(&c.needs);
         }
-        out
-    }
-
-    /// An INSERT (`verb`: it, or a MERGE's) gives the views' columns with a default a value, whether they are
-    /// written or not, and the rewriter treats it as one: it can't go to what isn't a column, or is generated.
-    pub(crate) fn defaults_insertable(&self, cat: &crate::catalog::Catalog, verb: &str, overriding: bool) -> Result<()> {
-        for ViewDefault { view: v, column: c, base, .. } in self.defaults(cat) {
-            let Some(i) = base else {
-                let why = self.layers.iter().find(|l| l.0.oid == v.oid).and_then(|l| l.2.get(c)).copied().unwrap_or(NON_COLUMN);
-                return Err(Error::new(code::FEATURE_NOT_SUPPORTED, format!("cannot {verb} column \"{}\" of view \"{}\"", v.columns[c].0, v.name)).detail(why));
-            };
-            takes_a_value(&self.base.columns[i], overriding)?;
-        }
-        Ok(())
     }
 
     /// The view's columns as a FROM item named `alias` (expressions over the base row).
@@ -167,10 +123,20 @@ impl ViewBase {
 
     /// `view_cols_are_auto_updatable` view by view, outermost first: the first of the
     /// `required` top-level columns a view doesn't have as a plain column of the relation
-    /// under it (in its column order): the view, its column, and why.
-    pub fn first_not_updatable(&self, required: &[usize]) -> Option<(String, String, &'static str)> {
+    /// under it (in its column order): the view, its column, and why. An INSERT writes the columns
+    /// a view has a default for, too (`has_default`).
+    pub fn first_not_updatable(
+        &self,
+        required: &[usize],
+        has_default: &dyn Fn(&ViewDef, usize) -> bool,
+    ) -> Option<(String, String, &'static str)> {
         let mut req = required.to_vec();
         for (view, map, why) in &self.layers {
+            for k in 0..map.len() {
+                if !req.contains(&k) && has_default(view, k) {
+                    req.push(k);
+                }
+            }
             for (k, m) in map.iter().enumerate() {
                 if m.is_none() && req.contains(&k) {
                     let name = view.columns.get(k).map_or_else(String::new, |c| c.0.clone());
@@ -178,6 +144,56 @@ impl ViewBase {
                 }
             }
             req = req.iter().filter_map(|k| map.get(*k).copied().flatten()).collect();
+        }
+        None
+    }
+
+    /// The name two columns of the first view that are written, `a` and `b`, have at the relation they are first one
+    /// column of, where rewriteTargetListIU finds them.
+    pub fn met(&self, a: usize, b: usize) -> String {
+        let (mut a, mut b) = (Some(a), Some(b));
+        for (view, map, _) in self.layers.iter() {
+            let under = |k: Option<usize>| k.and_then(|k| map.get(k).copied().flatten());
+            match a {
+                Some(k) if a == b => return view.columns.get(k).map(|c| c.0.clone()).unwrap_or_default(),
+                _ => (a, b) = (under(a), under(b)),
+            }
+        }
+        a.and_then(|k| self.base.columns.get(k)).map(|c| c.name.clone()).unwrap_or_default()
+    }
+
+    /// rewriteTargetListIU at each relation under the first view: the name of a column an INSERT that names `given` of
+    /// the first's writes twice, one of them (or both) by a view's default for a column it shows. (Two that are
+    /// named are found before.)
+    pub fn written_twice(&self, given: &[usize], has_default: &dyn Fn(&ViewDef, usize) -> bool) -> Option<String> {
+        // (Whether by a default.)
+        let mut req: Vec<(usize, bool)> = Vec::new();
+        for k in given {
+            if !req.iter().any(|r| r.0 == *k) {
+                req.push((*k, false));
+            }
+        }
+        for (l, (view, map, _)) in self.layers.iter().enumerate() {
+            for k in 0..map.len() {
+                if !req.iter().any(|r| r.0 == k) && has_default(view, k) {
+                    req.push((k, true));
+                }
+            }
+            let mut below: Vec<(usize, bool)> = Vec::new();
+            for (k, by_default) in &req {
+                let Some(u) = map.get(*k).copied().flatten() else { continue };
+                match below.iter_mut().find(|b| b.0 == u) {
+                    Some(b) if b.1 || *by_default => {
+                        return match self.layers.get(l + 1) {
+                            Some((under, ..)) => under.columns.get(u).map(|c| c.0.clone()),
+                            None => self.base.columns.get(u).map(|c| c.name.clone()),
+                        };
+                    }
+                    Some(_) => {}
+                    None => below.push((u, *by_default)),
+                }
+            }
+            req = below;
         }
         None
     }
@@ -219,7 +235,7 @@ impl ViewBase {
 
 /// Whether a select-list item names a system column of the base relation (`t`'s, when it
 /// has no user column of that name).
-fn system_column_ref(n: &pb::Node, t: &Table, alias: &str) -> Option<crate::types::DataType> {
+fn system_column_ref(n: &pb::Node, t: &Table, alias: &str) -> Option<(i16, crate::types::DataType)> {
     let Some(NodeEnum::ResTarget(rt)) = inner(n) else {
         return None;
     };
@@ -239,12 +255,38 @@ fn system_column_ref(n: &pb::Node, t: &Table, alias: &str) -> Option<crate::type
         return None;
     }
     if col == "tableoid" {
-        return Some(crate::types::DataType::Oid);
+        return Some((-6, crate::types::DataType::Oid));
     }
     crate::exec::scan::SYS_COLS
         .iter()
-        .find(|(n, _)| *n == col)
-        .map(|(_, ty)| ty.clone())
+        .zip(1i16..)
+        .find(|((n, _), _)| *n == col)
+        .map(|((_, ty), i)| (-i, ty.clone()))
+}
+
+/// The column of the relation `alias` that an item of a view's select list is, by name, by a field of its whole row,
+/// or as a cast to a type (its own, if it is to be the column's: the caller compares what they are bound to).
+fn column_shown(n: &Node, alias: &str, index: &dyn Fn(&str) -> Option<usize>) -> Option<usize> {
+    fn names(c: &pb::ColumnRef) -> Option<Vec<&str>> {
+        c.fields.iter().map(ast::sval).collect()
+    }
+    match inner(n)? {
+        NodeEnum::ColumnRef(c) => match names(c)?.as_slice() {
+            [n] => index(n),
+            [.., q, n] if *q == alias => index(n),
+            _ => None,
+        },
+        NodeEnum::TypeCast(c) => column_shown(c.arg.as_deref()?, alias, index),
+        NodeEnum::AIndirection(i) => {
+            let ([field], Some(NodeEnum::ColumnRef(c))) = (i.indirection.as_slice(), i.arg.as_deref().and_then(inner)) else { return None };
+            let row = match c.fields.split_last()? {
+                (last, q) if matches!(inner(last), Some(NodeEnum::AStar(_))) => q.last().is_none_or(|q| ast::sval(q) == Some(alias)),
+                (last, _) => ast::sval(last) == Some(alias) && index(alias).is_none(),
+            };
+            index(ast::sval(field)?).filter(|_| row)
+        }
+        _ => None,
+    }
 }
 
 impl Binder<'_, '_> {
@@ -383,6 +425,7 @@ impl Binder<'_, '_> {
         // they read, but can't be written.
         let mut targets_list = s.target_list.clone();
         let mut sys_cols: Vec<usize> = Vec::new();
+        let mut sys_reads: Vec<i16> = Vec::new();
         // Over a view: which of its columns each item names (a plain reference).
         let mut names_under: Vec<Option<usize>> = Vec::new();
         {
@@ -414,21 +457,11 @@ impl Binder<'_, '_> {
                     continue;
                 }
                 names_under.push(match inner(t) {
-                    Some(NodeEnum::ResTarget(rt)) => match rt.val.as_deref().and_then(inner) {
-                        Some(NodeEnum::ColumnRef(c)) => {
-                            let names: Vec<&str> = c.fields.iter().filter_map(ast::sval).collect();
-                            match names.as_slice() {
-                                [n] => col_index(n),
-                                [q, n] if *q == alias => col_index(n),
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    },
+                    Some(NodeEnum::ResTarget(rt)) => rt.val.as_deref().and_then(|v| column_shown(v, &alias, &col_index)),
                     _ => None,
                 });
                 if inner_view.is_none()
-                    && system_column_ref(t, &base, &alias).is_some()
+                    && let Some((attnum, _)) = system_column_ref(t, &base, &alias)
                     && let Some(NodeEnum::ResTarget(rt)) = t.node.as_mut()
                 {
                     rt.val = Some(Box::new(ast::mk(NodeEnum::AConst(pb::AConst {
@@ -437,6 +470,7 @@ impl Binder<'_, '_> {
                         val: None,
                     }))));
                     sys_cols.push(pos);
+                    sys_reads.push(attnum);
                 }
                 pos += 1;
             }
@@ -445,7 +479,6 @@ impl Binder<'_, '_> {
         // reads don't count as SELECTs here (`require_view_reads`); what else each output and the
         // WHERE need is kept for the statement (`require_view_bodies`).
         let saved_perms = std::mem::take(&mut self.perms);
-        let base_oid = inner_view.as_ref().map_or(base.oid, |iv| iv.view.oid);
         let saved_as = self.check_as;
         self.check_as = self.view_role(v);
         let mut lvl = Level::new();
@@ -460,7 +493,7 @@ impl Binder<'_, '_> {
             let (mut targets, mut col_reads, mut cond_reads) = (Vec::new(), Vec::new(), BTreeSet::new());
             for item in &targets_list {
                 let mut reads = BTreeSet::new();
-                let (bound, needs) = self.needing(base_oid, inner_view.as_ref(), &mut reads, |b| {
+                let (bound, needs) = self.needing(inner_view.as_ref(), &mut reads, |b| {
                     b.in_clause(super::Clause::Select, |b| b.bind_targets(std::slice::from_ref(item)))
                 })?;
                 let needs = Arc::new(needs);
@@ -469,13 +502,34 @@ impl Binder<'_, '_> {
             }
             let st = std::mem::take(&mut self.level().st);
             let cond = match s.where_clause.as_deref() {
-                Some(w) => Some(self.needing(base_oid, inner_view.as_ref(), &mut cond_reads, |b| {
+                Some(w) => Some(self.needing(inner_view.as_ref(), &mut cond_reads, |b| {
                     let e = b.in_clause(super::Clause::Where, |b| b.bind_expr(w))?;
                     b.coerce_bool(e, "WHERE")
                 })?),
                 None => None,
             };
-            let reads: BTreeSet<i16> = col_reads.iter().chain([&cond_reads]).flatten().copied().collect();
+            let mut reads: BTreeSet<i16> = col_reads.iter().chain([&cond_reads]).flatten().copied().collect();
+            // (Read though the write has no use for them: its system columns, and what ORDER BY names besides
+            // the outputs. One that can't be bound here is the reading statement's to report.)
+            reads.extend(&sys_reads);
+            for by in &s.sort_clause {
+                let Some(e) = (match inner(by) {
+                    Some(NodeEnum::SortBy(b)) => b.node.as_deref(),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                let output = match inner(e) {
+                    Some(NodeEnum::AConst(_)) => true,
+                    Some(NodeEnum::ColumnRef(c)) => {
+                        matches!(c.fields.as_slice(), [f] if ast::sval(f).is_some_and(|n| v.columns.iter().any(|x| x.0 == n)))
+                    }
+                    _ => false,
+                };
+                if !output {
+                    let _ = self.needing(inner_view.as_ref(), &mut reads, |b| b.in_clause(super::Clause::OrderBy, |b| b.bind_expr(e)));
+                }
+            }
             Ok((targets, st, cond, reads, (col_reads, cond_reads)))
         })();
         (self.target_read, self.target_refs, self.target_noted) = saved_target;
@@ -502,7 +556,8 @@ impl Binder<'_, '_> {
             .enumerate()
             .map(|(k, (t, _))| match &inner_view {
                 _ if sys_cols.contains(&k) => None,
-                Some(_) => names_under.get(k).copied().flatten(),
+                // (A cast to the column's own type is the column; one to another is none.)
+                Some(iv) => names_under.get(k).copied().flatten().filter(|i| iv.cols.get(*i).is_some_and(|c| c.expr.same_as(&t.expr))),
                 None => match &t.expr {
                     Expr::Col(c, _) if *c < n => Some(*c),
                     _ => None,
@@ -571,21 +626,18 @@ impl Binder<'_, '_> {
         }))
     }
 
-    /// Binds a part of a view's query over the relation under it, `oid`, with what it needs besides that
+    /// Binds a part of a view's query over the relation under it, with what it needs besides that
     /// relation, whose columns read go to `reads`. If that is a view, `under`: what each column of it
-    /// needs which is read, too. (Of a relation nothing is noted unless it is required: an entry for it
-    /// is put in to note its columns.)
-    fn needing<R>(&mut self, oid: u32, under: Option<&ViewBase>, reads: &mut BTreeSet<i16>, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<(R, Perms)> {
-        let outer = std::mem::take(&mut self.perms);
-        let at = self.require_rel(oid, 0);
+    /// needs which is read, too.
+    fn needing<R>(&mut self, under: Option<&ViewBase>, reads: &mut BTreeSet<i16>, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<(R, Perms)> {
+        let outer = (std::mem::take(&mut self.perms), self.view_reads.replace((self.levels.len() - 1, BTreeSet::new())));
         let r = f(self);
-        reads.extend(&self.perms.rels[at].select_cols);
+        let read = std::mem::replace(&mut self.view_reads, outer.1).map(|r| r.1).unwrap_or_default();
+        let mut needs = std::mem::replace(&mut self.perms, outer.0);
         if let Some(u) = under {
-            let of = self.check_as;
-            self.require_view_outputs(u, of);
+            u.add_needs(&read, &mut needs);
         }
-        self.perms.rels.retain(|p| p.privs != 0);
-        let needs = std::mem::replace(&mut self.perms, outer);
+        reads.extend(read);
         Ok((r?, needs))
     }
 
@@ -594,11 +646,7 @@ impl Binder<'_, '_> {
         let Some(read) = self.perms.rels.iter().find(|p| p.oid == vb.view.oid && p.as_user == as_user).map(|p| p.select_cols.clone()) else {
             return;
         };
-        for (k, c) in vb.cols.iter().enumerate() {
-            if read.contains(&(k as i16 + 1)) {
-                self.perms.add(&c.needs);
-            }
-        }
+        vb.add_needs(&read, &mut self.perms);
     }
 
     /// What a write through updatable view `vb`, all of it bound, needs of the views' queries, whose
@@ -627,53 +675,24 @@ impl Binder<'_, '_> {
     }
 }
 
+/// Where a view's column has its default from: an expression, or a made base type's text.
+pub(crate) enum ViewDefault<'a> {
+    Stored(&'a crate::catalog::Def),
+    Text(&'a str),
+}
+
+/// The default of a view's column `k` (build_column_default): its own, else its type's.
+pub(crate) fn view_default<'a>(cat: &'a crate::catalog::Catalog, v: &'a ViewDef, k: usize) -> Option<ViewDefault<'a>> {
+    let own = v.defaults.get(k).and_then(|d| d.as_ref());
+    let of_domain = || cat.domains.get(&v.domains.get(k).copied().flatten()?)?.default.as_ref();
+    let of_type = || match &v.columns.get(k)?.1 {
+        crate::types::DataType::Base(b) => cat.base_types.get(&b.oid)?.default.as_deref(),
+        _ => None,
+    };
+    own.or_else(of_domain).map(ViewDefault::Stored).or_else(|| of_type().map(ViewDefault::Text))
+}
+
 impl Binder<'_, '_> {
-    /// The defaults of a statement's columns through views (rewriteTargetListIU): each view's own come
-    /// before those of the relation under it, the outermost first. `rules`: the base table's. `over_user`:
-    /// OVERRIDING USER VALUE, under which an identity column takes its own.
-    pub(crate) fn apply_view_defaults(&mut self, rules: &mut crate::sql::plan::TableRules, view: Option<&ViewBase>, over_user: bool) -> Result<()> {
-        let mut done = vec![false; rules.defaults.len()];
-        let cat = self.cat.clone();
-        for d in view.into_iter().flat_map(|v| v.defaults(&cat)) {
-            if let Some(i) = d.base.filter(|i| !(over_user && rules.table.columns[*i].identity.is_some()) && !std::mem::replace(&mut done[*i], true)) {
-                rules.defaults[i] = Some(self.bind_def_at(super::place::Place::Default(&d.ty, &d.name), &d.def)?);
-            }
-        }
-        Ok(())
-    }
-
-    /// `SET column = DEFAULT` through a view: the default of the view that is named, or of the column's domain, else NULL,
-    /// whatever the column under it has (rewriteTargetListIU, before the view is written through).
-    pub(crate) fn set_view_default(&mut self, vb: &ViewBase, column: &str) -> Result<Expr> {
-        let cat = self.cat.clone();
-        match vb.defaults(&cat).into_iter().find(|d| d.view.oid == vb.view.oid && d.name == column) {
-            Some(d) => self.bind_def_at(super::place::Place::Default(&d.ty, &d.name), &d.def),
-            None => Ok(Expr::null(crate::types::DataType::Unknown)),
-        }
-    }
-
-    /// `apply_view_defaults`, and `defaults_insertable`, for the views an INSERT was rewritten through before it came to
-    /// this relation, `view` or a table.
-    pub(crate) fn apply_defaults_above(&mut self, rules: &mut crate::sql::plan::TableRules, view: Option<&ViewBase>, (over_system, over_user): (bool, bool)) -> Result<()> {
-        for (name, value) in self.written_through.defaults.clone() {
-            let i = match view {
-                Some(v) => match v.cols.iter().find(|c| c.name == name) {
-                    Some(ViewCol { base: Some(i), .. }) => *i,
-                    c => {
-                        return Err(Error::new(code::FEATURE_NOT_SUPPORTED, format!("cannot insert into column \"{name}\" of view \"{}\"", v.view.name))
-                            .detail(c.map_or(NON_COLUMN, |c| c.why)));
-                    }
-                },
-                None => rules.table.column_index(&name).ok_or_else(|| crate::error::internal("a view's default for no column"))?,
-            };
-            takes_a_value(&rules.table.columns[i], over_system || over_user)?;
-            if !(over_user && rules.table.columns[i].identity.is_some()) {
-                rules.defaults[i] = Some(self.bind_expr(&value)?);
-            }
-        }
-        Ok(())
-    }
-
     /// Whether view `oid` has INSTEAD OF row triggers for every event being written
     /// (`view_events`).
     fn instead_triggers_for(&self, oid: u32) -> bool {

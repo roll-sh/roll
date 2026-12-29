@@ -509,9 +509,9 @@ fn command(n: &Node) -> char {
 /// Remove a DML statement's RETURNING (the triggering statement doesn't ask for one).
 fn strip_returning(n: &mut Node) {
     match n.node.as_mut() {
-        Some(NodeEnum::InsertStmt(s)) => s.returning_clause = None,
-        Some(NodeEnum::UpdateStmt(s)) => s.returning_clause = None,
-        Some(NodeEnum::DeleteStmt(s)) => s.returning_clause = None,
+        Some(NodeEnum::InsertStmt(s)) => ast::drop_returning(&mut s.returning_clause),
+        Some(NodeEnum::UpdateStmt(s)) => ast::drop_returning(&mut s.returning_clause),
+        Some(NodeEnum::DeleteStmt(s)) => ast::drop_returning(&mut s.returning_clause),
         _ => {}
     }
 }
@@ -1421,12 +1421,15 @@ impl Binder<'_, '_> {
         // What a view's column takes by default (build_column_default at the view).
         let cat = self.cat.clone();
         let default = |name: &str| -> Option<Node> {
+            use super::views::ViewDefault;
             let k = v.columns.iter().position(|c| c.0 == name)?;
-            // (Its own, or its domain's: build_column_default.)
-            let domain = || cat.domains.get(&v.domains.get(k).copied().flatten()?)?.default.clone();
-            let def = v.defaults.get(k).cloned().flatten().or_else(domain)?;
+            let ty = v.columns[k].1.clone();
+            let text = match super::views::view_default(&cat, &v, k)? {
+                ViewDefault::Stored(d) => ViewText::Default { def: d.clone(), ty, name: name.to_string() },
+                ViewDefault::Text(d) => ViewText::Value { text: d.to_string(), ty },
+            };
             let mut texts = texts.borrow_mut();
-            texts.push(ViewText::Default { def, ty: v.columns[k].1.clone(), name: name.to_string() });
+            texts.push(text);
             Some(text_node(first_text + texts.len() - 1))
         };
         let is_default = |n: &Node| matches!(inner(n), Some(NodeEnum::SetToDefault(_)));
@@ -1482,7 +1485,8 @@ impl Binder<'_, '_> {
         }
         match node.node.as_mut() {
             Some(NodeEnum::InsertStmt(s)) => {
-                let names: Vec<String> = if s.cols.is_empty() {
+                // (Each column with the element or field of it that is given.)
+                let names: Vec<(String, Vec<Node>)> = if s.cols.is_empty() {
                     let width = match s.select_stmt.as_deref().and_then(inner) {
                         Some(NodeEnum::SelectStmt(sel)) => match sel.values_lists.first().and_then(inner) {
                             Some(NodeEnum::List(l)) => l.items.len(),
@@ -1491,12 +1495,12 @@ impl Binder<'_, '_> {
                         },
                         _ => 0,
                     };
-                    v.columns.iter().take(width).map(|c| c.0.clone()).collect()
+                    v.columns.iter().take(width).map(|c| (c.0.clone(), Vec::new())).collect()
                 } else {
                     s.cols
                         .iter()
                         .filter_map(|c| match inner(c) {
-                            Some(NodeEnum::ResTarget(rt)) => Some(rt.name.clone()),
+                            Some(NodeEnum::ResTarget(rt)) => Some((rt.name.clone(), rt.indirection.clone())),
                             _ => None,
                         })
                         .collect()
@@ -1505,8 +1509,9 @@ impl Binder<'_, '_> {
                 if let Some(NodeEnum::SelectStmt(sel)) = s.select_stmt.as_deref_mut().and_then(|n| n.node.as_mut()) {
                     for row in &mut sel.values_lists {
                         let Some(NodeEnum::List(l)) = row.node.as_mut() else { continue };
-                        for (item, name) in l.items.iter_mut().zip(&names) {
+                        for (item, (name, path)) in l.items.iter_mut().zip(&names) {
                             if is_default(item)
+                                && path.is_empty()
                                 && let Some(d) = default(name)
                             {
                                 *item = d;
@@ -1516,24 +1521,37 @@ impl Binder<'_, '_> {
                 }
                 let mut missing = std::mem::take(&mut through.defaults);
                 for (c, _) in &v.columns {
-                    if !names.contains(c)
+                    if !names.iter().any(|n| n.0 == *c)
                         && !missing.iter().any(|m| m.0 == *c)
                         && let Some(d) = default(c)
                     {
                         missing.push((c.clone(), d));
                     }
                 }
+                let mut below: Vec<(String, Node)> = Vec::with_capacity(missing.len());
                 for (name, d) in missing {
                     let Some(u) = under(&name) else { return Ok(None) };
-                    through.defaults.push((u, d));
+                    let given = names.iter().any(|n| under(&n.0).as_ref() == Some(&u));
+                    if given || below.iter().any(|b| b.0 == u) {
+                        return Err(super::dml::assigned_twice(&u));
+                    }
+                    below.push((u, d));
                 }
-                let mut cols = Vec::new();
-                for name in &names {
+                through.defaults = below;
+                let mut cols: Vec<Node> = Vec::new();
+                let mut taken: Vec<(String, &str, bool)> = Vec::new();
+                for (name, path) in &names {
                     let Some(u) = under(name) else {
                         return Ok(None);
                     };
+                    // (The view shows it twice: rewriteTargetListIU at the relation under it.)
+                    if taken.iter().any(|t| t.0 == u && t.1 != name && !(t.2 && !path.is_empty())) {
+                        return Err(super::dml::assigned_twice(&u));
+                    }
+                    taken.push((u.clone(), name, !path.is_empty()));
                     cols.push(ast::mk(NodeEnum::ResTarget(Box::new(pb::ResTarget {
                         name: u,
+                        indirection: path.clone(),
                         location: -1,
                         ..Default::default()
                     }))));
@@ -2428,7 +2446,8 @@ impl Binder<'_, '_> {
             // Bind it over OLD / NEW.
             let saved_src = self.rule_src.replace(dummy.clone());
             let saved_reach = self.leave_statement();
-            let saved_v = std::mem::replace(&mut self.rule_validate, true);
+            // (Analysed, never planned: no call in it runs.)
+            let saved_v = (std::mem::replace(&mut self.rule_validate, true), std::mem::replace(&mut self.unplanned, true));
             let mut lvl = Level::new();
             lvl.barrier = true;
             self.levels.push(lvl);
@@ -2440,7 +2459,7 @@ impl Binder<'_, '_> {
                 _ => Err(crate::error::unsupported("this rule action")),
             };
             self.levels.pop();
-            self.rule_validate = saved_v;
+            (self.rule_validate, self.unplanned) = saved_v;
             self.back_in_statement(saved_reach);
             self.rule_src = saved_src;
             let (_, cols) = r?;
@@ -2545,6 +2564,8 @@ pub(crate) enum ViewText {
     },
     /// The default of its column `name`.
     Default { def: Def, ty: DataType, name: String },
+    /// The default of a made base type, as its input takes it.
+    Value { text: String, ty: DataType },
 }
 
 /// Which of `Binder::view_texts` a reference at `loc` stands for.
@@ -2655,6 +2676,7 @@ impl Binder<'_, '_> {
         let Some(text) = text_number(loc).and_then(|k| self.view_texts.get(k)).cloned() else { return Ok(None) };
         match text {
             ViewText::Default { def, ty, name } => self.bind_def_at(Place::Default(&ty, &name), &def),
+            ViewText::Value { text, ty } => crate::types::text::parse_value(&text, &ty, self.ctx.fmt()).map(|v| Expr::Const(v, ty)),
             ViewText::Part { node, cond, of, mode, mut over, reads, at } => {
                 // (A column may be read further in.)
                 let is = |r: &&ScopeRel| r.alias == of && (r.qualified_only || of == TARGET_NAME);

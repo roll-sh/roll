@@ -262,7 +262,7 @@ impl Binder<'_, '_> {
     ) -> Result<(Plan, Vec<OutCol>)> {
         // (A FOR UPDATE pushed down into this level from a query above locks its FROM
         // items, not its CTEs: markQueryForLocking skips RTE_CTE.)
-        let saved_push = self.pushed_lock.take();
+        let saved_push = (self.pushed_lock.take(), std::mem::take(&mut self.view_lock));
         // (Statements of their own, that write through the statement's view or beside its rules as any does: what is done with
         // the statement now, its rows bound for its rules' actions or a rule applied, isn't done with them.)
         let events = self.rule_events.split_off(self.events_around.min(self.rule_events.len()));
@@ -270,7 +270,7 @@ impl Binder<'_, '_> {
         let defined = self.define_ctes(w);
         self.rule_target = target;
         self.rule_events.extend(events);
-        self.pushed_lock = saved_push;
+        (self.pushed_lock, self.view_lock) = saved_push;
         let (mut plans, mut cte_names) = defined?;
         // (The body is planned now: its CTE Scans' sizes are the queries' estimates.)
         self.planned_in_analysis += 1;
@@ -3625,8 +3625,9 @@ impl Binder<'_, '_> {
             }
             let of_target = self.scope().rels.iter().any(|r| r.target && !r.qualified_only);
             self.note_target(of_target, loc);
+            let lvl = self.levels.len() - 1;
             for (t, (_, of_target)) in out.iter_mut().zip(&rowtype_cols) {
-                self.note_col_of(*of_target, t.table, t.attnum);
+                self.note_col_at(lvl, *of_target, t.table, t.attnum);
                 t.domain = self.declared_domain(&t.expr);
             }
             for (c, _) in rowtype_cols {
@@ -3672,7 +3673,7 @@ impl Binder<'_, '_> {
             self.note_target(of_target, loc);
             for c in cols {
                 let e = self.lift(lvl, c.expr.clone());
-                self.note_col_of(of_target, c.table, c.attnum);
+                self.note_col_at(lvl, of_target, c.table, c.attnum);
                 self.note_rowtype_col(c.rowtype_col);
                 let domain = self.declared_domain(&e);
                 out.push(Target {

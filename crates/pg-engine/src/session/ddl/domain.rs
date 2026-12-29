@@ -201,10 +201,7 @@ impl Ddl<'_, '_> {
                     // (Cooked without the statement's text: errors carry no position.)
                     let x = b.bind_scalar(e, Clause::Default).map_err(|e| super::table::default_error(e).without_position())?;
                     b.coerce_default(x, &d.base, d.parent.or(d.base_domain), &d.name).map_err(Error::without_position)?;
-                    let place = Place::Default(&d.base, &d.name);
-                    let def = self.store_at(place, e)?;
-                    nd.default_text = Some(crate::sql::ruleutils::def_text(self.ctx, place, &def, false)?);
-                    nd.default = Some(def);
+                    (nd.default, nd.default_text) = self.domain_default(e, &d.base, &d.name, d.parent)?;
                 }
                 None => (nd.default, nd.default_text) = (None, None),
             },

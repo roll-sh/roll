@@ -1265,7 +1265,7 @@ impl Binder<'_, '_> {
                 // Capture the named column before a virtual generation expression
                 // or an updatable view's RETURNING expression hides its identity.
                 *origin = used;
-                self.note_col_of(of_target, used.0, used.1);
+                self.note_col_at(lvl, of_target, used.0, used.1);
                 self.note_target(of_target, loc);
                 self.note_rowtype_col(rowtype_used);
                 if let Some((src, refname)) = hit
@@ -1455,7 +1455,7 @@ impl Binder<'_, '_> {
             {
                 let e = e.clone();
                 for (t, a) in used {
-                    self.note_col_of(of_target, t, a);
+                    self.note_col_at(lvl, of_target, t, a);
                 }
                 return Ok(Some(self.lift(lvl, e)));
             }
@@ -1473,11 +1473,11 @@ impl Binder<'_, '_> {
                     if oid >= crate::catalog::FIRST_USER_OID
                         && used.iter().all(|(t, _)| *t == oid) =>
                 {
-                    self.note_col_of(of_target, oid, 0)
+                    self.note_col_at(lvl, of_target, oid, 0)
                 }
                 _ => {
                     for (t, a) in used {
-                        self.note_col_of(of_target, t, a);
+                        self.note_col_at(lvl, of_target, t, a);
                     }
                 }
             }
@@ -5357,7 +5357,10 @@ impl Binder<'_, '_> {
             self.defer_level = Some(self.levels.len() + 1);
         }
         let rt_lo = self.fresh_id();
+        // (A view's row lock isn't its sub-links': markQueryForLocking goes into FROM only.)
+        let lock = std::mem::take(&mut self.view_lock);
         let r = self.bind_subquery(s.subselect.as_deref().unwrap());
+        self.view_lock = lock;
         let rt_up = (rt_lo, self.fresh_id(), self.last_rt_flat, kind == T::ExistsSublink);
         let written = self.last_written;
         self.level().sublinks.push(rt_up);
