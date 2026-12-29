@@ -1,4 +1,4 @@
-import { Boxes, Cable, Database, GitBranch, Inbox, ListChecks, Package, Server, TextSearch, Waves, Zap, type LucideIcon } from "lucide-react";
+import { Boxes, Cable, CirclePlay, Database, GitBranch, Inbox, ListChecks, Package, Server, TextSearch, Waves, Zap, type LucideIcon } from "lucide-react";
 import type { ResourceKind } from "@/lib/workspace-api";
 
 export const KIND_ICON: Record<ResourceKind, LucideIcon> = {
@@ -15,6 +15,7 @@ export const KIND_ICON: Record<ResourceKind, LucideIcon> = {
   repo: GitBranch,
   service: Server,
   mcp_upstream: Cable,
+  ci: CirclePlay,
 };
 
 /** The family a kind belongs to, as on the marketing pages: `data-family` sets its colour (`--family`, globals.css). */
@@ -32,6 +33,7 @@ export const KIND_FAMILY: Record<ResourceKind, "data" | "build" | "messaging" | 
   repo: "build",
   service: "build",
   mcp_upstream: "platform",
+  ci: "build",
 };
 
 /** A resource kind's icon on a tile of its family's colour. */

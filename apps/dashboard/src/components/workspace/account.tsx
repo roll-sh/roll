@@ -1,4 +1,5 @@
-import { Cable, ChartNoAxesColumn, Check, ChevronsUpDown, KeyRound, LogOut, Plus, Settings, UserRound, Users } from "lucide-react";
+import { Cable, ChartNoAxesColumn, Check, ChevronsUpDown, CircleUserRound, KeyRound, LogOut, Plus, Settings, UserRound, Users } from "lucide-react";
+import { useLocation } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { Owner } from "@/lib/code-api";
 import { codeShell } from "@/lib/code-shell";
@@ -52,6 +53,8 @@ export function AccountMenu() {
   const ref = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const signin = useSigninHref();
+  const home = user?.handle ? `/${user.handle}` : null;
+  const here = useLocation({ select: (l) => l.pathname }) === home;
   useDismiss(open, useCallback(() => setOpen(false), []), ref, trigger);
   // Up or Down on the closed menu's button opens it; then the arrows walk its items.
   const keys = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -86,7 +89,9 @@ export function AccountMenu() {
         ref={trigger}
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
-        className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.04] ${open ? "bg-fg/[0.05]" : ""}`}
+        data-account
+        aria-current={here ? "page" : undefined}
+        className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.04] ${open ? "bg-fg/[0.05]" : here ? "bg-fg/[0.06]" : ""}`}
       >
         <PersonAvatar name={user?.name || owner} />
         <span title={user?.email} className="min-w-0 flex-1 truncate text-[13px] font-medium">
@@ -132,6 +137,11 @@ export function AccountMenu() {
             </div>
             <div className="my-1 h-px bg-line" />
           </>
+        )}
+        {home && (
+          <Link href={home} onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
+            <CircleUserRound className="size-3.5" /> Your profile
+          </Link>
         )}
         {user && (
           <Link href="/dashboard/account" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>

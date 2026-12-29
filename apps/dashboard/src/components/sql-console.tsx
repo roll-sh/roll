@@ -14,13 +14,10 @@ const SHOWN_ROWS = 200;
 const HISTORY_MAX = 20;
 const historyKey = (scope: string) => `roll.sql.history.${scope}`;
 
-/** A statement to start from, and the button that puts it in. */
-export type SqlExample = { label: string; sql: string };
-
 /**
  * A SQL console: what's typed (kept as a draft), what ran before (never a password), a question
  * before what can't be undone, and the last statement's rows with the others' counts. `run` is
- * where it goes: an endpoint's `/query` on the Databases page, a preview's branch on its sheet.
+ * where it goes: a preview's branch, on its sheet.
  * `scope` keys the draft and the history; `target` is named in the question and the CSV's name.
  */
 export function SqlConsole({
@@ -28,7 +25,6 @@ export function SqlConsole({
   target,
   run,
   first,
-  examples = [],
   ready = true,
   waking = false,
   className = "flex min-w-0 flex-col rounded-2xl border border-line bg-panel lg:col-span-3",
@@ -37,7 +33,6 @@ export function SqlConsole({
   target: string;
   run: (sql: string) => Promise<QueryOutput>;
   first: string;
-  examples?: SqlExample[];
   ready?: boolean;
   /** Its compute is asleep: a run wakes it first. */
   waking?: boolean;
@@ -115,11 +110,6 @@ export function SqlConsole({
               ))}
             </select>
           )}
-          {examples.map((e) => (
-            <button key={e.sql} onClick={() => setSql(e.sql)} className="inline-flex min-h-6 items-center rounded px-1.5 font-mono text-[11px] text-subtle hover:text-fg">
-              {e.label}
-            </button>
-          ))}
         </div>
       </div>
       <div className="relative">

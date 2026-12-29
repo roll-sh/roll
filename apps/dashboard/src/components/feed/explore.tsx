@@ -58,10 +58,10 @@ export function Explore() {
   const people = useKnown<TrendingPeople>(view.tab === "people" ? trendingPeoplePath(view.window) : null);
 
   return (
-    <AppShell wide crumb={<HomeCrumb />} crumbOnPhone>
+    <AppShell crumb={<HomeCrumb />} crumbOnPhone>
       <h1 className="sr-only">Explore</h1>
       <div className="@container">
-        <div className="grid gap-x-14 @4xl:grid-cols-[minmax(0,880px)_minmax(0,320px)] @4xl:justify-between">
+        <div className="grid gap-x-14 @4xl:grid-cols-[minmax(0,1fr)_minmax(0,320px)]">
           <div className="min-w-0">
             <div className="mb-5 flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
               <Views view={view} />

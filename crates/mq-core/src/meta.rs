@@ -56,6 +56,33 @@ pub struct Change {
     pub value: Option<Value>,
 }
 
+/// The log a queue's row names.
+pub fn generation_of(row: &Value) -> &str {
+    row["generation"].as_str().unwrap_or("0")
+}
+
+/// The logs a queue was given since it was last deleted, by its row's [`MetaStore::history`], the
+/// one it has now last.
+pub fn generations(history: &[Option<Value>]) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for row in history {
+        match row {
+            None => all.clear(),
+            Some(v) => {
+                all.retain(|x| x != generation_of(v));
+                all.push(generation_of(v).into());
+            }
+        }
+    }
+    all
+}
+
+/// Whether the queue on the log `generation` is still the one the row stands for. Only a deletion
+/// ends that: its declaration may be older than what's kept of the changes.
+pub fn same_queue(history: &[Option<Value>], generation: &str) -> bool {
+    history.iter().all(Option::is_some) || generations(history).iter().any(|g| g == generation)
+}
+
 #[async_trait]
 pub trait MetaStore: Send + Sync {
     async fn get(&self, kind: &str, key: &str) -> anyhow::Result<Option<Value>>;
@@ -72,10 +99,36 @@ pub trait MetaStore: Send + Sync {
     /// Compare-and-set on the row version (`None`: the key must not exist). Returns the new
     /// version, or `None` if someone else won.
     async fn cas(&self, kind: &str, key: &str, expected: Option<i64>, value: &Value) -> anyhow::Result<Option<i64>>;
+    /// Delete a row that is at `version`. Whether it was.
+    async fn delete_at(&self, kind: &str, key: &str, version: i64) -> anyhow::Result<bool> {
+        if self.get_versioned(kind, key).await?.is_none_or(|(_, v)| v != version) {
+            return Ok(false);
+        }
+        self.delete(kind, key).await?;
+        Ok(true)
+    }
+    /// Delete a queue's row if it's at `version`, and its bindings' rows with it: from then on another
+    /// node may declare it anew and bind that one. Whether it was.
+    async fn delete_queue(&self, vhost: &str, name: &str, version: i64) -> anyhow::Result<bool> {
+        let bindings = self.list_vhost(kind::BINDING, vhost).await?;
+        if !self.delete_at(kind::QUEUE, &key(&[vhost, name]), version).await? {
+            return Ok(false);
+        }
+        for (k, _) in bindings {
+            if matches!(split_key(&k)[..], [_, _, "q", to, ..] if to == name) {
+                self.delete(kind::BINDING, &k).await?;
+            }
+        }
+        Ok(true)
+    }
     /// Current value and version.
     async fn get_versioned(&self, kind: &str, key: &str) -> anyhow::Result<Option<(Value, i64)>>;
     /// Changes after `version` (deletes included), oldest first, and the latest version.
     async fn changes_since(&self, version: i64) -> anyhow::Result<(Vec<Change>, i64)>;
+    /// What a row said, oldest first, as far back as the changes are kept. `None`: deleted.
+    async fn history(&self, kind: &str, key: &str) -> anyhow::Result<Vec<Option<Value>>> {
+        Ok(self.changes_since(0).await?.0.into_iter().filter(|c| c.kind == kind && c.key == key).map(|c| c.value).collect())
+    }
     /// Bumped when another node may have written a change, for a store that can say so (Postgres:
     /// `LISTEN`). A follower then reads [`MetaStore::changes_since`] on a bump instead of on a short
     /// timer. `None`: poll.
@@ -311,6 +364,17 @@ mod tests {
         assert_eq!(keys(m.list_vhost("e", "v").await.unwrap()), [key(&["v", "x"]), key(&["v", "y", "z"])]);
         assert_eq!(keys(m.list_vhost("e", "").await.unwrap()), [key(&["", "x"])]);
         assert!(m.list_vhost("q", "v").await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_queue_deleted_since_has_only_its_new_log() {
+        let row = |g: &str| Some(json!({ "generation": g }));
+        assert_eq!(generations(&[row("a"), row("b")]), ["a", "b"]);
+        assert_eq!(generations(&[row("a"), row("b"), row("a")]), ["b", "a"], "the last one named");
+        assert_eq!(generations(&[row("a"), None, row("b")]), ["b"]);
+        assert!(generations(&[row("a"), None]).is_empty());
+        assert!(same_queue(&[row("a"), row("b")], "a") && same_queue(&[row("b")], "a"));
+        assert!(!same_queue(&[row("a"), None, row("b")], "a") && !same_queue(&[None, row("b")], "a"));
     }
 
     #[tokio::test]

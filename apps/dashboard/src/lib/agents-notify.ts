@@ -7,7 +7,7 @@
 
 import { useEffect, useRef } from "react";
 import type { Thread } from "./agents-api";
-import { rolling } from "./agents-graph";
+import { rolling } from "./agents-rolling";
 import type { AgentsData } from "./agents-store";
 import { desktop, desktopStatus } from "./desktop";
 import type { NotifyMode } from "./owner-settings";

@@ -28,6 +28,8 @@ pub struct Kept {
     /// `None`: nobody limits it.
     hold: Option<Hold>,
     bytes: usize,
+    /// Of a statement's tree: what of it is for the plan and the rows that are made of it.
+    plan: usize,
     /// How much it was to be when there was no room for it.
     refused: usize,
     /// It is a part of what the statement holds.
@@ -40,7 +42,7 @@ const LITTLE: usize = 4 << 10;
 
 impl Kept {
     pub fn new(room: Option<Arc<dyn Room>>) -> Kept {
-        Kept { hold: room.map(|r| r.hold()), bytes: 0, refused: 0, place: None }
+        Kept { hold: room.map(|r| r.hold()), bytes: 0, plan: 0, refused: 0, place: None }
     }
 
     /// Of the statement that the killer ends: a place that is kept for that is kept for this too, and others know that
@@ -63,6 +65,10 @@ impl Kept {
 
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    pub fn plan(&self) -> usize {
+        self.plan
     }
 
     /// It is to be `bytes`. 1041 if there is no room for them, and nothing changed.
@@ -179,7 +185,12 @@ pub fn parse(sql: &[u8], mode: &mysql_parser::Mode, tree: &mut Kept) -> std::res
 
 /// The bytes of literals are there once for all that is made of them.
 fn room(tree: &mut Kept) -> impl FnMut(usize, usize) -> bool {
-    |n, literals| tree.set(tree.bytes() + n * WITH_PLAN + literals).is_ok()
+    tree.plan = 0;
+    |n, literals| {
+        let fits = tree.set(tree.bytes() + n * WITH_PLAN + literals).is_ok();
+        tree.plan += if fits { n * (WITH_PLAN - 1) } else { 0 };
+        fits
+    }
 }
 
 /// [`parse`] of a text that is shared, and counted, by whoever has it: long strings are parts of it.

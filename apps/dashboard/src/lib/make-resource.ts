@@ -51,5 +51,7 @@ export async function createResource(kind: ResourceKind, name: string, projectId
       throw new Error("A service needs a source: make it with New service.");
     case "mcp_upstream":
       throw new Error("An MCP server is registered with its own form: Add, then MCP server.");
+    case "ci":
+      throw new Error("CI is set up with its own popup: Add, then CI.");
   }
 }

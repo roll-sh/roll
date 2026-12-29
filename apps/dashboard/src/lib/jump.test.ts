@@ -30,6 +30,9 @@ it("⌘K has a row for all of a kind that has no page for them, and only for mor
   const all = (...names: string[]) => findJumps(jumpTargets([], new Map(names.map((n) => [`redis:${n}`, { ...cache, ref: n, name: n }])), new Set(["redis"])), "redis").find((j) => "kind" in j && j.id === "kind:redis");
   expect(all("a", "b")).toMatchObject({ label: "Redis", hint: "All 2", kind: "redis" });
   expect(all("a")).toBeUndefined();
+  // The only one there is opens by its kind's words.
+  const db = { kind: "postgres", ref: "prj_9", name: "orders" } as ResourceView;
+  expect(findJumps(jumpTargets([], new Map([["postgres:prj_9", db]]), new Set(["postgres"])), "databases").map((j) => j.label)).toEqual(["orders"]);
 });
 
 /** The same project with an app in it, on a rolld that runs them. */

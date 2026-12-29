@@ -67,6 +67,9 @@ has the same as chips. Only that page changes: the sidebar's lists, the app's co
   the person's own. The page names whose it shows and lets them pick another they run. Notifications stay about
   the person's own agents while they're on any other page, and so does the desktop app's Agents window.
 
+Beside a public page (`components/sheet/`) the slim sidebar holds the open desk's with no swiping; a mark, once it's open, goes to
+that desk's page in the dashboard.
+
 ## Going from one to another
 
 | how | where |

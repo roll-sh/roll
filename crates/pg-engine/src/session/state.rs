@@ -17,6 +17,10 @@ pub trait Cluster: Send + Sync {
     fn activity(&self) -> Vec<Activity>;
     fn cancel_backend(&self, pid: i32) -> bool;
     fn terminate_backend(&self, pid: i32) -> bool;
+    /// The server is shutting down.
+    fn is_stopping(&self) -> bool {
+        false
+    }
     /// Create database `name` from `template` (None: template1) with `locale` (what
     /// CREATE DATABASE settled from its options and the template's) and `options`
     /// (IS_TEMPLATE, ALLOW_CONNECTIONS, CONNECTION LIMIT).
@@ -992,6 +996,7 @@ impl SessionState {
             self.db.catalog_generation(),
             self.settings.borrow().generation(),
             self.definer.borrow().last().copied(),
+            self.proc.number(),
         );
         if let Some((k, path)) = &*self.path_memo.borrow()
             && *k == key
@@ -1004,7 +1009,7 @@ impl SessionState {
             let user = cat.roles.get(&oid).map_or(self.user.as_str(), |r| r.name.as_str());
             self.settings
                 .borrow()
-                .session_search_path(user, self.pid, || self.temp_schema())
+                .session_search_path(user, self.proc.number(), || self.temp_schema())
         });
         *self.path_memo.borrow_mut() = Some((key, path.clone()));
         path
@@ -1068,8 +1073,9 @@ impl Drop for Acting<'_> {
     }
 }
 
-/// `SessionState::path_memo`'s key: (catalog generation, settings generation, definer).
-type PathKey = (u64, u64, Option<u32>);
+/// `SessionState::path_memo`'s key: (catalog generation, settings generation, definer, proc array slot: the temporary
+/// schema is the slot's, and a session may change it as it connects).
+type PathKey = (u64, u64, Option<u32>, i32);
 
 /// `SessionState::usable_path_memo`: (catalog version, role, database owner, path, usable part).
 pub type UsablePath = (u64, u32, u32, crate::catalog::names::RawPath, crate::catalog::names::SearchPath);

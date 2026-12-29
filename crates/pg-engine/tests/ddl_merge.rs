@@ -975,10 +975,11 @@ fn an_extension_has_only_what_its_script_made() {
 }
 
 /// A session's temporary objects go without the extension they are members of (PERFORM_DELETION_SKIP_EXTENSIONS): at its end,
-/// by DISCARD, and when they were left by a server that was killed. (A temporary table's row type took the extension along,
+/// and by DISCARD. (What a killed server left: tests/temp_objects.rs. A temporary table's row type took the extension along,
 /// and that the columns of its types in everybody's tables, without a word.) ON COMMIT DROP does take it, as in PostgreSQL.
 #[test]
 fn a_sessions_end_leaves_the_extension_its_temporary_objects_are_in() {
+    const LEFT: &str = "SELECT (SELECT count(*) FROM pg_class WHERE relname = 'tt') + (SELECT count(*) FROM pg_type WHERE typname IN ('tt', '_tt')) + (SELECT count(*) FROM pg_proc WHERE proname = 'tt')";
     const KEPT: &str = "SELECT (SELECT count(*) FROM pg_extension WHERE extname = 'hstore'), (SELECT string_agg(attname, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'keep'::regclass AND attnum > 0 AND NOT attisdropped), (SELECT count(*) FROM keep k WHERE k::text LIKE '(1,%1%')";
     let dir = tempfile::tempdir().unwrap();
     let (engine, srv) = open(dir.path());
@@ -997,6 +998,7 @@ fn a_sessions_end_leaves_the_extension_its_temporary_objects_are_in() {
         for end in ["DISCARD TEMP", "DISCARD ALL", ""] {
             fresh(&mut c);
             let mut b = srv.connect("postgres");
+            let pid = ask(&mut b, "SELECT pg_backend_pid()");
             run(&mut b, &format!("{make}; ALTER EXTENSION hstore ADD {member}"));
             // (What isn't temporary still needs its extension while one of these is there.)
             assert!(ask(&mut b, "DROP FUNCTION akeys(hstore) CASCADE").contains("ERR 2BP01"));
@@ -1005,16 +1007,171 @@ fn a_sessions_end_leaves_the_extension_its_temporary_objects_are_in() {
             }
             drop(b);
             let t0 = Instant::now();
-            while ask(&mut c, "SELECT count(*) FROM pg_class WHERE relname = 'tt'") != "0" {
+            // (Until it has gone, whatever it made: the next DROP EXTENSION beside its removal of a member would fail.)
+            while ask(&mut c, &format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {pid}")) != "0" {
                 assert!(t0.elapsed() < Duration::from_secs(30), "{end}, {member}: still there");
                 std::thread::sleep(Duration::from_millis(10));
             }
+            assert_eq!(ask(&mut c, LEFT), "0", "{end}, {member}: left behind");
             assert_eq!(ask(&mut c, KEPT), "1|a,h|1", "{end}, {member}");
         }
     }
     fresh(&mut c);
     run(&mut c, "BEGIN; CREATE TEMP TABLE tt(a int) ON COMMIT DROP; ALTER EXTENSION hstore ADD TYPE pg_temp.tt; COMMIT");
     assert_eq!(ask(&mut c, KEPT), "0|a|0", "ON COMMIT DROP");
+    drop(c);
+    engine.shutdown();
+}
+
+/// The server's own drops of temporary objects aren't commands (`ddl::temp`): at a session's end, by DISCARD and ON COMMIT DROP every
+/// kind goes, whatever an event trigger says, from a read-only transaction too, and as a step of the transaction it is in.
+/// (They were DROP commands: a trigger that refused kept them there after the session, or failed the COMMIT of a transaction with
+/// an ON COMMIT DROP table; kinds without such a command there stayed, and DISCARD TEMP committed what was before it in its string.)
+#[test]
+fn temporary_objects_go_whatever_their_kind_and_whatever_event_triggers_say() {
+    const LEFT: &str = "SELECT string_agg(pg_describe_object(d.classid, d.objid, 0), ', ' ORDER BY d.objid) FROM pg_depend d WHERE d.refclassid = 'pg_namespace'::regclass AND d.refobjid::regnamespace::text LIKE 'pg_temp%'";
+    const KINDS: &[&str] = &[
+        "CREATE TEMP TABLE x(a serial PRIMARY KEY, b text)",
+        "CREATE TEMP TABLE x(a int) PARTITION BY LIST (a); CREATE TEMP TABLE x1 PARTITION OF x DEFAULT; CREATE INDEX ON x(a)",
+        "CREATE TEMP TABLE x(a int GENERATED ALWAYS AS IDENTITY); CREATE TEMP VIEW v AS SELECT * FROM x; CREATE FUNCTION pg_temp.f(x) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE TEMP SEQUENCE x; CREATE PROCEDURE pg_temp.p() LANGUAGE sql AS 'SELECT 1'; CREATE AGGREGATE pg_temp.a(int) (sfunc = int4pl, stype = int)",
+        "CREATE TYPE pg_temp.e AS ENUM ('a'); CREATE DOMAIN pg_temp.x AS pg_temp.e; CREATE DOMAIN pg_temp.x1 AS pg_temp.x; CREATE TYPE pg_temp.c AS (a pg_temp.x1)",
+        "CREATE TYPE pg_temp.x AS RANGE (subtype = int)",
+        "CREATE TYPE pg_temp.x",
+        "CREATE TYPE pg_temp.x; CREATE FUNCTION pg_temp.xi(cstring) RETURNS pg_temp.x LANGUAGE internal STRICT IMMUTABLE AS 'int4in'; CREATE FUNCTION pg_temp.xo(pg_temp.x) RETURNS cstring LANGUAGE internal STRICT IMMUTABLE AS 'int4out'; CREATE TYPE pg_temp.x (input = pg_temp.xi, output = pg_temp.xo, like = int4)",
+        "CREATE OPERATOR pg_temp.### (function = int4pl, leftarg = int, rightarg = int)",
+        "CREATE OPERATOR CLASS pg_temp.x FOR TYPE int USING btree AS FUNCTION 1 btint4cmp(int, int); CREATE OPERATOR FAMILY pg_temp.y USING btree",
+        "CREATE COLLATION pg_temp.x FROM \"C\"; CREATE CONVERSION pg_temp.x FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8; CREATE STATISTICS pg_temp.x ON a, b FROM perm",
+        "CREATE TEXT SEARCH DICTIONARY pg_temp.x (template = simple); CREATE TEXT SEARCH CONFIGURATION pg_temp.x (copy = pg_catalog.simple); CREATE TEXT SEARCH TEMPLATE pg_temp.x (lexize = dsimple_lexize); CREATE TEXT SEARCH PARSER pg_temp.x (start = prsd_start, gettoken = prsd_nexttoken, end = prsd_end, lextypes = prsd_lextype)",
+        "CREATE TYPE pg_temp.x AS ENUM ('a'); CREATE TABLE permc(a int, b pg_temp.x)",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, srv) = open(dir.path());
+    let mut c = srv.connect("postgres");
+    run(&mut c, "CREATE TABLE perm(a int, b int); CREATE FUNCTION refuse() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN IF tg_tag LIKE 'DROP%' THEN RAISE EXCEPTION 'refused'; END IF; END $$");
+    let ended = |c: &mut PgClient, pid: &str| {
+        let t0 = Instant::now();
+        while ask(c, &format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {pid}")) != "0" {
+            assert!(t0.elapsed() < Duration::from_secs(30), "session {pid} is still there");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    for event in ["", "sql_drop", "ddl_command_start", "ddl_command_end"] {
+        for make in KINDS {
+            for end in ["DISCARD TEMP", "DISCARD ALL", "SET default_transaction_read_only = on", ""] {
+                let mut b = srv.connect("postgres");
+                let pid = ask(&mut b, "SELECT pg_backend_pid()");
+                run(&mut b, make);
+                if !event.is_empty() {
+                    run(&mut c, &format!("CREATE EVENT TRIGGER refuses ON {event} EXECUTE FUNCTION refuse()"));
+                }
+                if !end.is_empty() {
+                    assert_eq!(ask(&mut b, end), "", "{end}, {event}: {make}");
+                }
+                if end.starts_with("DISCARD") {
+                    assert_eq!(ask(&mut c, LEFT), "NULL", "{end}, {event}: {make}");
+                }
+                drop(b);
+                ended(&mut c, &pid);
+                assert_eq!(ask(&mut c, LEFT), "NULL", "the session's end after {end:?}, {event}: {make}");
+                assert_eq!(ask(&mut c, "SELECT count(*) FROM pg_attribute WHERE attrelid = to_regclass('permc') AND attnum > 0 AND NOT attisdropped"), if make.contains("permc") { "1" } else { "0" });
+                run(&mut c, "SET event_triggers = off; DROP EVENT TRIGGER IF EXISTS refuses; DROP TABLE IF EXISTS permc; RESET event_triggers");
+            }
+        }
+    }
+    // A step of its transaction, which goes on; and what the trigger says of ON COMMIT DROP doesn't matter.
+    run(&mut c, "CREATE EVENT TRIGGER refuses ON sql_drop EXECUTE FUNCTION refuse()");
+    let mut b = srv.connect("postgres");
+    run(&mut b, "BEGIN; CREATE TEMP TABLE x(a int) ON COMMIT DROP; INSERT INTO perm VALUES (1, 1); COMMIT");
+    assert_eq!(ask(&mut b, "SELECT (SELECT count(*) FROM perm), to_regclass('pg_temp.x')"), "1|NULL");
+    for sql in ["CREATE TEMP TABLE x(a int)", "BEGIN; DISCARD TEMP; ROLLBACK", "BEGIN READ ONLY; SAVEPOINT s; DISCARD TEMP; ROLLBACK TO s; COMMIT", "INSERT INTO x VALUES (1)"] {
+        run(&mut b, sql);
+    }
+    assert_eq!(ask(&mut b, "INSERT INTO perm VALUES (2, 2); DISCARD TEMP; SELECT 1 / 0"), "ERR 22012 division by zero");
+    assert_eq!(ask(&mut b, "SELECT (SELECT count(*) FROM perm), (SELECT count(*) FROM x)"), "1|1", "the whole string is undone");
+    run(&mut b, "BEGIN READ ONLY; DISCARD TEMP; COMMIT");
+    assert_eq!(ask(&mut b, "SELECT to_regclass('pg_temp.x')"), "NULL");
+    // (A read-only transaction still is one afterwards.)
+    assert!(ask(&mut b, "BEGIN READ ONLY; DISCARD TEMP; INSERT INTO perm VALUES (3, 3)").contains("ERR 25006"));
+    drop((b, c));
+    engine.shutdown();
+}
+
+/// A session's end waits for whoever has a lock on what depends on its temporary objects, as long as it takes: its settings, a
+/// cancel and pg_terminate_backend don't end that. (It gave up, and the slot's next session read the rows.) The server's end does.
+#[test]
+fn a_sessions_end_is_not_stopped_while_it_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, srv) = open(dir.path());
+    let mut c = srv.connect("postgres");
+    let there = |c: &mut PgClient, pid: &str| ask(c, &format!("SELECT (SELECT count(*) FROM pg_stat_activity WHERE pid = {pid}), (SELECT count(*) FROM pg_class WHERE relname = 'secret')"));
+    let begin = |c: &mut PgClient| {
+        run(c, "DROP TABLE IF EXISTS shop");
+        let mut b = srv.connect("postgres");
+        run(&mut b, "CREATE TEMP TABLE secret(s text); INSERT INTO secret VALUES ('row'); CREATE TYPE pg_temp.e AS ENUM ('a'); CREATE TABLE shop(a int, b pg_temp.e); INSERT INTO shop VALUES (1, 'a')");
+        run(&mut b, "SET lock_timeout = 1; SET default_transaction_read_only = on");
+        b
+    };
+    let mut b = begin(&mut c);
+    let pid = ask(&mut b, "SELECT pg_backend_pid()");
+    let mut reader = srv.connect("postgres");
+    run(&mut reader, "BEGIN; SELECT a FROM shop");
+    drop(b);
+    for how in ["cancel", "terminate", "cancel", "terminate"] {
+        std::thread::sleep(Duration::from_millis(300));
+        run(&mut c, &format!("SELECT pg_{how}_backend({pid})"));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(there(&mut c, &pid), "1|1", "{how}");
+    }
+    // (Logins don't wait for it, and find nothing.)
+    let t0 = Instant::now();
+    for _ in 0..20 {
+        assert!(ask(&mut srv.connect("postgres"), "SELECT * FROM secret").contains("ERR 42P01"));
+    }
+    assert!(t0.elapsed() < Duration::from_secs(4), "20 logins took {:?}", t0.elapsed());
+    run(&mut reader, "COMMIT");
+    let t0 = Instant::now();
+    while there(&mut c, &pid) != "0|0" {
+        assert!(t0.elapsed() < Duration::from_secs(30), "{}", there(&mut c, &pid));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(ask(&mut c, "SELECT * FROM shop"), "1", "its row, without the column");
+    // A prepared transaction has the lock as the server stops.
+    let b = begin(&mut c);
+    run(&mut reader, "BEGIN; SELECT a FROM shop");
+    run(&mut reader, "PREPARE TRANSACTION 'reader'");
+    drop(b);
+    std::thread::sleep(Duration::from_millis(500));
+    drop((c, reader));
+    let t0 = Instant::now();
+    engine.shutdown();
+    assert!(t0.elapsed() < Duration::from_secs(20), "the server took {:?} to stop", t0.elapsed());
+}
+
+/// DISCARD TEMP's transaction can't be prepared once a temporary relation went (it would have the session's schema until it ends),
+/// and a COMMIT holds or closes its cursors before its ON COMMIT tables go.
+#[test]
+fn commit_and_prepare_beside_temporary_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, srv) = open(dir.path());
+    let mut c = srv.connect("postgres");
+    for make in ["TABLE x(a int)", "VIEW x AS SELECT 1 a", "SEQUENCE x"] {
+        run(&mut c, &format!("CREATE TEMP {make}"));
+        run(&mut c, "BEGIN; DISCARD TEMP");
+        assert!(ask(&mut c, "PREPARE TRANSACTION 'p'").contains("ERR 0A000 cannot PREPARE a transaction that has operated on temporary objects"), "{make}");
+        run(&mut c, "DISCARD TEMP");
+    }
+    run(&mut c, "CREATE TABLE kept(a int)");
+    run(&mut c, "BEGIN; CREATE TEMP TABLE od(a int) ON COMMIT DROP; INSERT INTO od VALUES (1), (2), (3); INSERT INTO kept VALUES (1); DECLARE p CURSOR FOR SELECT * FROM od; DECLARE h CURSOR WITH HOLD FOR SELECT * FROM od");
+    run(&mut c, "FETCH 1 FROM p");
+    run(&mut c, "FETCH 1 FROM h");
+    run(&mut c, "COMMIT");
+    assert_eq!(ask(&mut c, "FETCH ALL FROM h").replace("\n    ", ","), "2,3");
+    run(&mut c, "CLOSE h; CREATE TEMP TABLE dl(a int) ON COMMIT DELETE ROWS");
+    run(&mut c, "BEGIN; INSERT INTO dl VALUES (1), (2); INSERT INTO kept VALUES (2); DECLARE p CURSOR FOR SELECT * FROM dl");
+    run(&mut c, "FETCH 1 FROM p");
+    run(&mut c, "COMMIT");
+    assert_eq!(ask(&mut c, "SELECT (SELECT count(*) FROM kept), (SELECT count(*) FROM dl), to_regclass('pg_temp.od')"), "2|0|NULL");
     drop(c);
     engine.shutdown();
 }

@@ -7,6 +7,10 @@ use mysql_engine::{Access, Awake, Param};
 use mysql_types::{Kind, Type, Value};
 use support::Server;
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 #[tokio::test]
 async fn rows_are_there_after_the_database_was_unloaded() {
     let s = Server::start().await;
@@ -2544,4 +2548,25 @@ async fn views_of_long_sums_keep_their_index() {
         let plan = c.run(&format!("EXPLAIN {sql}")).await;
         assert!(!plan.contains("derived") && plan.lines().last().unwrap().contains(&format!("|{key}|")), "{sql}: {plan}");
     }
+}
+
+/// The list of an IN is there once for all copies of its condition: what one of them makes of it is its own.
+#[tokio::test]
+async fn a_list_is_the_same_for_everybody_who_reads_it() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    let long = (0..40).map(|i| (i * 2).to_string()).collect::<Vec<_>>().join(", ");
+    c.run("CREATE TABLE l (id INT PRIMARY KEY, n INT, KEY n (n)); INSERT INTO l VALUES (1, 1), (2, 4), (3, 3), (4, 10), (5, 6)").await;
+    // Constants alone, and one with columns and a parameter, run twice with other values.
+    c.run(&format!("PREPARE a FROM 'SELECT GROUP_CONCAT(id ORDER BY id) FROM l WHERE n IN ({long}) AND id > ?'; PREPARE b FROM 'SELECT GROUP_CONCAT(id ORDER BY id) FROM l WHERE n IN (id, ?, id + 2)'")).await;
+    for (x, a, b) in [(1, "2,4,5", "1,2,3"), (4, "5", "1,2,3"), (10, "NULL", "1,2,3,4"), (2, "4,5", "1,2,3")] {
+        c.run(&format!("SET @x = {x}")).await;
+        assert_eq!([c.run("EXECUTE a USING @x").await, c.run("EXECUTE b USING @x").await], [a, b], "{x}");
+    }
+    c.run(&format!("CREATE FUNCTION f(x INT, y INT) RETURNS INT DETERMINISTIC RETURN (x IN ({long})) + 10 * (x IN (y, y + 1, 7))")).await;
+    assert_eq!(c.run("SELECT GROUP_CONCAT(f(n, id) ORDER BY id), GROUP_CONCAT(f(id, n) ORDER BY id) FROM l").await, "10,1,10,1,11|10,1,10,1,0");
+    // A view that is taken into its reader twice: its columns stand elsewhere for each.
+    c.run(&format!("CREATE VIEW v AS SELECT id, n, n IN (id, id + 2, 6) AS x, n IN ({long}) AS y FROM l")).await;
+    assert_eq!(c.run("SELECT GROUP_CONCAT(a.x, b.x, a.y, b.y ORDER BY a.id) FROM v a JOIN v b ON b.id = a.id + 1").await, "1101,1110,1001,0111");
+    assert_eq!(c.run("SELECT GROUP_CONCAT(id ORDER BY id) FROM v WHERE x AND y").await, "2,5");
 }

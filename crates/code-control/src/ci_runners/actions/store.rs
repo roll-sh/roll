@@ -161,6 +161,23 @@ pub fn on_of_owner(db: &Db, owner_id: &str) -> code_sql::Result<Vec<On>> {
     db.query(&format!("{ON} WHERE a.owner_id = ?"), [owner_id], on_row)
 }
 
+/// A GitHub account an owner is connected to, and whether its jobs run here.
+pub struct Account {
+    pub owner_id: String,
+    pub account: String,
+    pub on: bool,
+}
+
+/// Every one there is, an owner's together.
+pub fn accounts(db: &Db) -> code_sql::Result<Vec<Account>> {
+    db.query(
+        "SELECT b.owner_id, b.account, a.owner_id IS NOT NULL FROM github_bindings b \
+         LEFT JOIN gh_actions a ON a.installation_id = b.installation_id AND a.owner_id = b.owner_id AND a.going = 0 ORDER BY b.owner_id, b.account",
+        (),
+        |r| Ok(Account { owner_id: r.get(0)?, account: r.get(1)?, on: r.get(2)? }),
+    )
+}
+
 /// In the caller's write.
 pub fn turn_on(c: &Conn<'_>, installation: u64, owner_id: &str, by: &str) -> code_sql::Result<()> {
     c.execute(
@@ -309,6 +326,36 @@ pub fn finish(db: &Db, id: &str, at: i64, billed: bool) -> code_sql::Result<bool
         }
         Ok(true)
     })
+}
+
+/// A repository's time on one day: thousandths of a vCPU by milliseconds.
+pub struct Ran {
+    pub owner_id: String,
+    pub repo: String,
+    /// Days since 1970, UTC.
+    pub day: i64,
+    pub millicpu_ms: i64,
+    /// When its last job ended, to ten minutes.
+    pub last_at: i64,
+}
+
+/// What those owners' GitHub jobs have run since `from`, a repository and a day at a time.
+pub fn ran(db: &Db, owners: &[String], from: i64) -> code_sql::Result<Vec<Ran>> {
+    const DAY: i64 = 86_400_000;
+    let mut out = Vec::new();
+    for owner in owners {
+        out.extend(db.query(
+            &format!("SELECT owner_id, MAX(repo_name), at_ms / {DAY}, SUM(millicpu_ms), MAX(at_ms) FROM ci_blocks WHERE owner_id = ? AND at_ms >= ? AND repo_id LIKE 'github:%' GROUP BY owner_id, repo_id, at_ms / {DAY} ORDER BY 3, 2"),
+            params![owner, from],
+            |r| Ok(Ran { owner_id: r.get(0)?, repo: r.get(1)?, day: r.get(2)?, millicpu_ms: r.get(3)?, last_at: r.get(4)? }),
+        )?);
+    }
+    Ok(out)
+}
+
+/// An owner's jobs that run now, by repository.
+pub fn running(db: &Db, owner_id: &str) -> code_sql::Result<Vec<(String, i64)>> {
+    db.query("SELECT repo, COUNT(*) FROM gh_runners WHERE owner_id = ? AND state = 'busy' AND repo IS NOT NULL GROUP BY repo ORDER BY repo", [owner_id], |r| Ok((r.get(0)?, r.get(1)?)))
 }
 
 /// vCPU-milliseconds an owner's jobs have run that haven't ended yet: on no bill so far.

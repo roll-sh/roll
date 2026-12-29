@@ -865,7 +865,7 @@ impl crate::txn::TxnState {
         self._pin = None;
         self.xmin = None;
         self.cancel = Arc::new(AtomicBool::new(false));
-        self.lock_timeout = None;
+        self.limits = Default::default();
         self.deadline = None;
         self.lo_descs.clear();
         drop(std::mem::take(&mut self.journal));

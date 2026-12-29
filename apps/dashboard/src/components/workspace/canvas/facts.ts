@@ -93,6 +93,8 @@ function about(v: ResourceView): Pick<Says, "figure" | "line" | "branches" | "fi
       return { figure: count(stat("pull requests"), "pull request"), line: many(stat("issues"), "open issue"), note: v.meta };
     case "mcp_upstream":
       return { figure: count(stat("tools"), "tool"), line: stat("calls carry") === "each sign-in" ? "With each person's sign-in" : "With the project's key" };
+    case "ci":
+      return { figure: [stat("minutes"), "min this month"], line: stat("last ran") ? "Last ran " + stat("last ran") : stat("running") === "0" ? "No jobs yet" : "Its first jobs are running" };
     case "service":
       return { figure: [stat("memory"), stat("CPU")], line: v.live ? join("Deployed " + agoMs(v.live.at), v.live.revision?.slice(0, 7)) : v.state === "starting" ? "" : "Not deployed yet" };
     case "tasks":

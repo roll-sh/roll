@@ -40,7 +40,7 @@ const SECTIONS = ["bots", "projects"] as const;
  * places, with the way back over them. Search is the icon at the top (⌘K); the month's
  * spend is on Home and in the account's menu, and here only when it stopped something.
  */
-export function Sidebar({ inside = null }: { /** What's opened, whose places it holds instead (side-places.tsx). */ inside?: ReactNode }) {
+export function Sidebar({ inside = null, slim = false }: { /** What's opened, whose places it holds instead (side-places.tsx). */ inside?: ReactNode; /** Beside a public page, where it can show only its icons (sheet/side.tsx): search has a row, and there's no swiping. */ slim?: boolean }) {
   const place = useLocation({ select: (l) => l.pathname + (l.searchStr ?? "") });
   const { current } = useDesks();
   const away = useDeskAway();
@@ -68,23 +68,29 @@ export function Sidebar({ inside = null }: { /** What's opened, whose places it 
       </div>
 
       <DeskMarks top />
-      <DeskPager>
-        {(desk) => {
-          const here = desk.id === current && !away;
-          return (
-            <Slide inside={here ? inside : null} keeps={here}>
-              {here ? (
-                <Middle place={place} />
-              ) : (
-                // It stands on the page it opens on, with what's opened there.
-                <SideAsLeft id={desk.id}>
-                  <Middle place={pageFor(desk.id)} />
-                </SideAsLeft>
-              )}
-            </Slide>
-          );
-        }}
-      </DeskPager>
+      {slim ? (
+        <Slide inside={inside}>
+          <Middle place={place} slim />
+        </Slide>
+      ) : (
+        <DeskPager>
+          {(desk) => {
+            const here = desk.id === current && !away;
+            return (
+              <Slide inside={here ? inside : null} keeps={here}>
+                {here ? (
+                  <Middle place={place} />
+                ) : (
+                  // It stands on the page it opens on, with what's opened there.
+                  <SideAsLeft id={desk.id}>
+                    <Middle place={pageFor(desk.id)} />
+                  </SideAsLeft>
+                )}
+              </Slide>
+            );
+          }}
+        </DeskPager>
+      )}
       <DeskMarks />
 
       <BillingTrouble />
@@ -96,7 +102,7 @@ export function Sidebar({ inside = null }: { /** What's opened, whose places it 
 }
 
 /** One desk's middle: where to go, and its bots and projects. */
-function Middle({ place }: { place: string }) {
+function Middle({ place, slim = false }: { place: string; slim?: boolean }) {
   const pathname = place.split("?")[0];
   const desk = useDesk();
   const sections = inOrder(SECTIONS, useArranged("sections"), (x) => x);
@@ -113,6 +119,15 @@ function Middle({ place }: { place: string }) {
               </SideLink>
             )}
           </Place>
+          {slim && (
+            <button type="button" onClick={(e) => openPalette(e.currentTarget)} aria-label="Search or ask" className={`sheet-search w-full text-left ${navRow(false).replace("flex ", "")}`}>
+              <Slot>
+                <Search className="size-4" />
+              </Slot>
+              Search
+              <kbd className="ml-auto font-mono text-[11px] text-subtle">⌘K</kbd>
+            </button>
+          )}
           <Place page="inbox" at={place} on={inbox}>
             {(href) => <InboxLink href={href} active={inbox} />}
           </Place>
@@ -121,7 +136,7 @@ function Middle({ place }: { place: string }) {
           </Place>
         </nav>
         {/* Its two sections, in the order the viewer drags them into. */}
-        <div {...reorder.list} className="mt-6 flex flex-col gap-5">
+        <div {...reorder.list} data-sections className="mt-6 flex flex-col gap-5">
           {sections.map((id) => (
             <div key={id} data-row={id} className="empty:hidden">
               {id === "bots" ? <SidebarBots /> : <Projects pathname={pathname} />}

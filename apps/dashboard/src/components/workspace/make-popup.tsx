@@ -6,8 +6,9 @@ import type { WorkspaceProject } from "@/lib/workspace-api";
 import type { Staged } from "@/lib/workspace-store";
 import type { UpstreamStart } from "../access/mcp-upstream-admin";
 import type { ServicePreset } from "../apps/new-service";
+import type { CiProject } from "../ci/ci-setup";
 import { MakeDialog, MakeLoading } from "./make-dialog";
-import { NewMcpServerSheet, NewRepoSheet, NewServiceSheet } from "./make-sheets";
+import { CiSheet, NewMcpServerSheet, NewRepoSheet, NewServiceSheet } from "./make-sheets";
 import { StagedSheet } from "./staged-sheet";
 
 type Spot = { x: number; y: number };
@@ -17,10 +18,12 @@ export type Making =
   | { what: "repo"; at: Spot }
   | { what: "service"; at: Spot; /** What it was asked for with, from a card or Add. */ preset?: ServicePreset }
   | { what: "mcp"; at: Spot; /** What was typed or picked in Add. */ start?: UpstreamStart }
+  /** A repository's CI; without a spot its card goes beside what the repository runs. */
+  | { what: "ci"; at: Spot }
   /** A resource whose card is there already: its name, before it's made. */
   | { what: "staged"; staged: Staged; /** The service it's linked to once made. */ linked?: string };
 
-const LABEL = { repo: "Add a repository", service: "New service", mcp: "Add an MCP server", staged: "New resource" } as const;
+const LABEL = { repo: "Add a repository", service: "New service", mcp: "Add an MCP server", ci: "CI", staged: "New resource" } as const;
 
 /** The canvas's one popup for making things: whichever `making` says. */
 export function MakePopup({
@@ -37,6 +40,7 @@ export function MakePopup({
   onRename,
   onRemove,
   onCreate,
+  ci,
 }: {
   project: WorkspaceProject;
   making: Making;
@@ -53,6 +57,8 @@ export function MakePopup({
   onRename: (id: string, name: string) => void;
   onRemove: (id: string) => void;
   onCreate: (id: string) => void;
+  /** Whose GitHub, and what the canvas does with a repository of it. */
+  ci: CiProject & { owners: readonly string[] };
 }) {
   return (
     <MakeDialog open={open} label={LABEL[making.what]} width={making.what === "staged" ? 400 : undefined} onClose={onClose} onExited={onExited} finalFocus={finalFocus}>
@@ -63,6 +69,8 @@ export function MakePopup({
           <NewServiceSheet project={project} spot={making.at} preset={making.preset} onClose={onClose} onImported={onImported} onCreated={(s) => onService(s, making.at)} />
         ) : making.what === "mcp" ? (
           <NewMcpServerSheet project={project} start={making.start} onClose={onClose} onMade={(u) => onMcp(u, making.at)} />
+        ) : making.what === "ci" ? (
+          <CiSheet owners={ci.owners} returnTo={`/dashboard/projects/${project.id}?add=ci`} project={ci} onClose={onClose} />
         ) : (
           <StagedSheet
             staged={making.staged}

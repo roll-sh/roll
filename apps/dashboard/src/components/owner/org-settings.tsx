@@ -1,6 +1,6 @@
 import { LoadFailed } from "../loading";
 import { useNavigate } from "@tanstack/react-router";
-import { ArrowUpRight, Eye, EyeOff, Link2, Mail, RotateCw, Trash2, Unlink, UserMinus, X } from "lucide-react";
+import { Eye, EyeOff, Link2, Mail, RotateCw, Trash2, Unlink, UserMinus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Field, Segmented, useAction } from "@/components/code/shared";
 import { Link } from "@/components/link";
@@ -8,7 +8,6 @@ import { Select } from "@/components/agents/ui/select";
 import { Portrait } from "@/components/repo/avatar";
 import { useSession } from "@/lib/accounts-session";
 import { appHref } from "@/lib/app-path";
-import { billingPage } from "@/lib/billing-api";
 import {
   BASE_PROJECT_ROLES,
   BASE_REPO_PERMISSIONS,
@@ -35,17 +34,6 @@ import { useSiteHost } from "@/lib/site";
 import { workspaceApi, type Group } from "@/lib/workspace-api";
 import { OrgTokens } from "./org-tokens";
 import type { Goes } from "./out-of-org";
-
-/** The org-only settings sections, in the settings nav's order (`OwnerSettings`). */
-export const ORG_SECTIONS = [
-  ["members", "Members"],
-  ["invites", "Invitations"],
-  ["groups", "Identity provider groups"],
-  ["base", "Base permissions"],
-  ["tokens", "Tokens"],
-  ["rename", "Rename"],
-  ["danger", "Delete"],
-] as const;
 
 const OutOfOrg = whenOpened(() => import("./out-of-org").then((m) => m.OutOfOrg), ({ who }) => who !== null);
 
@@ -78,7 +66,7 @@ function Section({ id, title, lead, brief = false, children }: { id: string; tit
  * the base permissions, renaming and deleting it. What each control offers is what the API allows
  * the viewer's role, so a refusal is rare; the API decides either way.
  */
-export function OrgSettings({ org, onChanged }: { org: Org; onChanged: () => void }) {
+export function OrgSettings({ org, onChanged, place }: { org: Org; onChanged: () => void; /** Which place of the settings: its sections only (`OwnerSettings`). */ place: string }) {
   const [members, setMembers] = useState<OrgMember[] | null>(null);
   const [invites, setInvites] = useState<OrgInvite[] | null>(null);
   // A members read that failed says so with Retry, never an empty list ("No member matches").
@@ -94,18 +82,25 @@ export function OrgSettings({ org, onChanged }: { org: Org; onChanged: () => voi
 
   return (
     <>
-      {members === null && membersError ? <LoadFailed what={`${org.name}'s members`} error={membersError} onRetry={() => (setMembersError(null), load())} className="mb-8" /> : <Members org={org} members={members} reload={reload} />}
-      <Invitations org={org} invites={invites} reload={reload} />
-      <GroupLinks org={org} reloadMembers={reload} />
-      <BasePermissions org={org} onChanged={onChanged} />
-      <Section id="org-billing" title="Billing" lead={`${org.name}'s plan, this month's usage, its spend cap and statements.`}>
-        <Link href={billingPage({ org: org.name })} className={btn}>
-          Open billing <ArrowUpRight className="size-3.5" strokeWidth={1.5} />
-        </Link>
-      </Section>
-      {managesOrg(org.role) && <OrgTokens org={org} />}
-      <Rename org={org} />
-      {(org.role == null || org.role === "owner") && <DeleteOrg org={org} />}
+      {place === "people" && (
+        <>
+          {members === null && membersError ? <LoadFailed what={`${org.name}'s members`} error={membersError} onRetry={() => (setMembersError(null), load())} className="mb-8" /> : <Members org={org} members={members} reload={reload} />}
+          <Invitations org={org} invites={invites} reload={reload} />
+        </>
+      )}
+      {place === "permissions" && (
+        <>
+          <BasePermissions org={org} onChanged={onChanged} />
+          <GroupLinks org={org} reloadMembers={reload} />
+        </>
+      )}
+      {place === "agents" && managesOrg(org.role) && <OrgTokens org={org} />}
+      {place === "more" && (
+        <>
+          <Rename org={org} />
+          {(org.role == null || org.role === "owner") && <DeleteOrg org={org} />}
+        </>
+      )}
     </>
   );
 }
@@ -122,7 +117,7 @@ export function Members({ org, members, reload, brief }: { org: Org; members: Or
   const q = find.trim().toLowerCase().replace(/^@/, "");
   const shown = members && q ? members.filter((m) => m.handle.toLowerCase().includes(q) || (m.email ?? "").toLowerCase().includes(q) || m.role === q) : members;
   return (
-    <Section brief={brief} id="members" title={brief ? "People" : "Members"} lead={`Owners and admins manage ${org.name}; members get the base permissions below.`}>
+    <Section brief={brief} id="members" title={brief ? "People" : "Members"} lead={`Owners and admins manage ${org.name}; members get what Permissions gives everyone.`}>
       {members !== null && members.length > 8 && (
         <input
           type="search"

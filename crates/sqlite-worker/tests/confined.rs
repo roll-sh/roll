@@ -183,11 +183,21 @@ async fn a_worker_as_the_kernel_sees_it() {
     };
     let pool = pool(|c| c.limits.connections = 9);
     let db = open(&pool).await;
-    let _c = db.connect().await.unwrap();
+    let mut c = db.connect().await.unwrap();
+    // (A connection is there before its worker is. Once that has answered, all of its threads must be, for its filter is set after them.)
+    run(&mut c, "SELECT 1").await.unwrap();
     // (Other tests have theirs. This one's has another number of threads: 9 connections, 4 more, and the one for orders.)
     let workers: Vec<u32> = children(std::process::id()).into_iter().flat_map(children).filter(|pid| status(*pid, "Threads") == Some(14)).collect();
     println!("workers with 14 threads: {workers:?}, and at most {} at a time", pool.most_workers());
     assert_eq!(workers.len(), 1);
+    // Each of them is held by the filter. (Where the system says so.)
+    for thread in std::fs::read_dir(format!("/proc/{}/task", workers[0])).unwrap().flatten() {
+        let said = std::fs::read_to_string(thread.path().join("status")).unwrap_or_default();
+        for (what, is) in [("NoNewPrivs:", "1"), ("Seccomp:", "2")] {
+            let has = said.lines().find_map(|l| l.strip_prefix(what)).map(str::trim);
+            assert!(has.is_none_or(|h| h == is), "{:?}: {what} {has:?}", thread.file_name());
+        }
+    }
     // (Not every sandbox has it.)
     if std::path::Path::new("/proc/self/oom_score_adj").exists() {
         assert_eq!(std::fs::read_to_string(format!("/proc/{}/oom_score_adj", workers[0])).unwrap().trim(), "1000");
@@ -290,7 +300,9 @@ async fn a_client_that_leaves_during_its_commit() {
     // (A transaction this small has layers of its own, which its commit writes first.)
     let log = tenant_log::Log::start("test", bucket.objects(), common::bucket::quick()).await.unwrap();
     let store = sqlite_store::Store::start(log, sqlite_store::StoreConfig { spill_bytes: 16 << 10, ..Default::default() }).unwrap();
-    let db = Db::open(&pool(|_| {}), common::create(&store, "sqlite/a").await, |_| {}).unwrap();
+    let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let sum = written.clone();
+    let db = Db::open(&pool(|_| {}), common::create(&store, "sqlite/a").await, move |u| _ = sum.fetch_add(u.rows_written, std::sync::atomic::Ordering::Relaxed)).unwrap();
     let mut c = db.connect().await.unwrap();
     run(&mut c, "CREATE TABLE t(b)").await.unwrap();
     let mut leaves = db.connect().await.unwrap();
@@ -303,6 +315,8 @@ async fn a_client_that_leaves_during_its_commit() {
     run(&mut c, "INSERT INTO t VALUES (0)").await.unwrap();
     assert_eq!(one(&mut c, "SELECT count(*) FROM t").await, "2");
     assert_eq!(one(&mut c, "PRAGMA integrity_check").await, "ok");
+    // (Who leaves then doesn't write for nothing.)
+    assert_eq!(written.load(std::sync::atomic::Ordering::Relaxed), 2);
 }
 
 /// What object storage hasn't taken is never said to be stored, and is gone when the node is.

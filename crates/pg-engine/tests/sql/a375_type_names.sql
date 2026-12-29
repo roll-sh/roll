@@ -1,0 +1,87 @@
+-- DROP TYPE and DROP DOMAIN take the type that is named: an array type isn't its element type, which went, with the
+-- columns that used it. What belongs to another type or a relation goes only with that.
+create schema a375tn;
+set search_path = a375tn;
+create type en as enum ('a', 'b');
+create domain dm as int check (value > 0);
+create type co as (a int);
+create type ra as range (subtype = int4);
+create table keep (id int, e en, d dm, c co, r ra, es en[]);
+insert into keep values (1, 'a', 1, row(1), '[1,2)', '{a,b}');
+create type lone as enum ('x');
+create view vw as select 1 as a;
+drop type en[] cascade;
+drop type if exists en[] cascade;
+drop type _en cascade;
+drop type en[][];
+drop type dm[] cascade;
+drop domain dm[] cascade;
+drop domain if exists dm[] cascade;
+drop type co[] cascade;
+drop type ra[] cascade;
+drop type ra_multirange cascade;
+drop type ra_multirange[] cascade;
+drop type lone[];
+drop type a375tn.lone[] restrict;
+drop type lone, en[] cascade;
+select * from keep;
+-- A relation's row type.
+drop type keep;
+drop type keep cascade;
+drop type if exists keep;
+drop type keep[];
+drop type vw;
+drop domain keep;
+-- Together with what they belong to.
+begin;
+drop type lone[], lone;
+drop type ra_multirange, ra, ra[] cascade;
+select typname from pg_type where typnamespace = 'a375tn'::regnamespace and typname ~ 'lone|ra' order by 1;
+rollback;
+-- Built-in ones, and none.
+drop type int4;
+drop type if exists int4[];
+drop type pg_class;
+drop type "any";
+drop type information_schema.tables cascade;
+drop domain int4;
+drop type nosuch[];
+drop type if exists nosuch[], nosuch;
+drop type if exists nosuch.t[];
+drop domain if exists nosuch[];
+select * from keep;
+-- An array type's owner is its element's, for casts too.
+create role a375_tn_owner;
+create role a375_tn_other;
+grant usage, create on schema a375tn to a375_tn_owner, a375_tn_other;
+set role a375_tn_owner;
+create type mine as enum ('m');
+create function mine_int(mine[]) returns int language sql as 'select 1';
+set role a375_tn_other;
+drop type mine[];
+drop type mine;
+drop type keep;
+create cast (mine[] as int) with function mine_int(mine[]);
+create cast (mine[] as bigint) with inout;
+set role a375_tn_owner;
+create cast (mine[] as int) with function mine_int(mine[]);
+create cast (mine[] as text) without function;
+create cast (bigint as mine[]) with inout;
+select '{m}'::mine[]::int;
+drop type mine[];
+drop cast (mine[] as int);
+drop cast (bigint as mine[]);
+drop function mine_int(mine[]);
+drop type mine;
+-- The owner of the schema may drop it as well.
+reset role;
+create schema a375tn2 authorization a375_tn_other;
+create type a375tn2.theirs as enum ('t');
+create type a375tn2.shell;
+set role a375_tn_other;
+drop type a375tn2.theirs[];
+drop type a375tn2.shell[];
+drop type a375tn2.shell, a375tn2.theirs;
+reset role;
+drop schema a375tn, a375tn2 cascade;
+drop role a375_tn_owner, a375_tn_other;

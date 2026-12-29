@@ -414,6 +414,8 @@
   --kind-secrets-mark: oklch(var(--lang-l) 0.13 228);
   --kind-tasks: oklch(var(--lang-l) 0.13 322);
   --kind-tasks-mark: oklch(var(--lang-l) 0.16 322);
+  --kind-ci: oklch(var(--lang-l) 0.12 168);
+  --kind-ci-mark: oklch(var(--lang-l) 0.15 168);
   --kind-repo: oklch(calc(var(--lang-l) + 0.04) 0.13 122);
   --kind-repo-mark: oklch(calc(var(--lang-l) + 0.04) 0.17 122);
 }

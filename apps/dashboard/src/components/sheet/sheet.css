@@ -1,0 +1,103 @@
+/* A public page for someone signed in: a sheet over the dashboard (public-sheet.tsx). */
+
+/* The sidebar, whole or slim. Slim: 62px with every icon on its middle, 31px. The page beside it is a
+   sheet lying on it: under the pointer the sheet slides 178px over and the names are there. The edge
+   of the names and the page move as one, so both have the same time and curve. */
+[data-shell]:has(> .sheet-side) { overflow-x: clip; --side-move: 260ms cubic-bezier(0.32, 0.72, 0, 1); }
+[data-shell]:has(> .sheet-side[data-open]) { --side-move: 340ms cubic-bezier(0.22, 1, 0.36, 1); }
+[data-shell]:has(> .sheet-side[data-still]) { --side-move: 0s; }
+.sheet-side { position: sticky; top: 0; z-index: 30; width: 240px; height: 100svh; flex: none; transition: width var(--side-move); }
+.sheet-side[data-slim] { width: 62px; }
+.sheet-whole { position: absolute; inset-block: 0; left: 0; width: 240px; clip-path: inset(0); transition: clip-path var(--side-move); }
+.sheet-side[data-slim]:not([data-open]) .sheet-whole { clip-path: inset(0 178px 0 0); }
+.sheet-page { transition: translate var(--side-move); }
+.sheet-side[data-open] ~ .sheet-page { translate: 178px 0; }
+
+/* One button, always in the same place: it keeps the sidebar open, and folds it again. */
+.sheet-pin { position: absolute; top: 13px; left: 202px; display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; color: var(--muted); opacity: 0; pointer-events: none; transition: opacity 160ms, color 150ms, background-color 150ms; }
+.sheet-pin:hover { color: var(--fg); background: color-mix(in srgb, var(--fg) 6%, transparent); }
+.sheet-side[data-open] .sheet-pin, .sheet-side:not([data-slim]) .sheet-pin, .sheet-pin:focus-visible { opacity: 1; pointer-events: auto; }
+.sheet-side[data-open] .sheet-pin { transition-delay: 80ms, 0s, 0s; }
+.sheet-pin:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* Slim, open or kept open: search is a row of its own, and the groups stand close. Nothing in here may
+   differ between them, or the icons would jump. */
+.sheet-search { display: flex; }
+.sheet-side [aria-label="Search or ask"]:not(.sheet-search) { visibility: hidden; }
+.sheet-side [data-sections] { margin-top: 6px; gap: 6px; }
+.sheet-side [data-head] button[data-grip] { height: 24px; }
+
+/* Closed: a heading is a short line, and what a row says at its end is a dot on its icon. */
+.sheet-side [data-head] > * { transition: opacity 160ms; }
+.sheet-side [data-head]::before { content: ""; position: absolute; left: 12px; top: 50%; width: 18px; height: 1px; background: var(--line-2); transition: opacity 160ms; }
+.sheet-side:is([data-open], :not([data-slim])) [data-head]::before { opacity: 0; }
+.sheet-side[data-slim]:not([data-open]) :is([data-head] > *, li[data-row] > span) { opacity: 0; }
+/* The mark is wider than an icon and stands on the same middle. */
+.sheet-side a[aria-label="roll home"] { margin-left: 2.3px; }
+.sheet-side a[aria-label="roll home"] { transition: clip-path var(--side-move); clip-path: inset(-6px 0 -6px -6px); }
+.sheet-side[data-slim]:not([data-open]) a[aria-label="roll home"] { clip-path: inset(-6px calc(100% - 28px) -6px -6px); }
+.sheet-side :is(.side-scroll a, .sheet-search, [data-account]) { transition: clip-path var(--side-move), background-color 150ms, color 150ms; clip-path: inset(0 0 0 0 round 10px); }
+.sheet-side[data-slim]:not([data-open]) :is(.side-scroll a, .sheet-search, [data-account]) { clip-path: inset(0 calc(100% - 42px) 0 0 round 10px); }
+.sheet-side :is(nav a, li[data-row]) { position: relative; }
+.sheet-side[data-slim]:not([data-open]) :is(li[data-row]:is(:has(i.bg-danger), :has(i.bg-accent), :has(.rounded-full.bg-accent)), nav a:is(:has([aria-label$="unread"]), :has([aria-label$="waiting for you"])))::after { content: ""; position: absolute; top: 4px; left: 28px; z-index: 2; box-sizing: content-box; width: 6px; height: 6px; border: 2px solid var(--bg); border-radius: 50%; background: var(--accent); pointer-events: none; }
+.sheet-side[data-slim]:not([data-open]) li[data-row]:has(i.bg-danger)::after { background: var(--danger) !important; }
+
+/* A place's row holds more than its link (whose it is), so the row is what's cut and what a dot stands on. */
+.sheet-side [data-place] { transition: clip-path var(--side-move); clip-path: inset(0 0 0 0 round 10px); }
+.sheet-side[data-slim]:not([data-open]) [data-place] { clip-path: inset(0 calc(100% - 42px) 0 0 round 10px); }
+.sheet-side [data-place] > a, .sheet-side[data-slim]:not([data-open]) [data-place] > a { position: static; clip-path: none; }
+.sheet-side[data-slim]:not([data-open]) [aria-label="Your spaces"] { opacity: 0; pointer-events: none; }
+.sheet-side [aria-label="Your spaces"] { transition: opacity 160ms; }
+
+.sheet-side [data-account] { padding-left: 10px; }
+
+/* The sheet, and what shows of the page it lies on. */
+.sheet-panel { background: var(--canvas); --bg: var(--canvas); }
+@media (min-width: 768px) {
+  .sheet-panel { margin-top: 38px; box-shadow: 0 -12px 40px -8px rgb(0 0 0 / 50%); view-transition-name: roll-sheet; }
+}
+@media (min-width: 768px) and (prefers-color-scheme: light) { .sheet-panel { box-shadow: 0 -8px 28px -10px rgb(0 0 0 / 14%); } }
+/* A bot's chat beside it takes a third of the window: the tabs go back to their own row and the pins to one column. */
+.sheet-beside :is(nav, nav a) { height: 48px; }
+@media (min-width: 1400px) and (max-width: 1720px) {
+  .sheet-panel[data-tight] .sheet-beside { display: none; }
+  .sheet-panel[data-tight] .sheet-tabs { display: flex; }
+  .sheet-panel[data-tight] > #main { --public-top: 5.75rem; }
+  .sheet-panel[data-tight] ul[class~="md:grid-cols-2"] { grid-template-columns: minmax(0, 1fr); }
+}
+.sheet-under { position: absolute; top: 8px; left: 14px; right: 22px; height: 60px; display: flex; align-items: flex-start; border: 1px solid var(--line); border-radius: 12px 12px 0 0; background: color-mix(in srgb, var(--canvas) 72%, var(--bg)); color: var(--muted); font-size: 12.5px; font-weight: 500; outline: none; transition: translate 220ms var(--ease-drawer), color 150ms, border-color 150ms; }
+.sheet-under > span { display: flex; align-items: center; gap: 8px; height: 37px; padding-inline: 14px; }
+.sheet-under > span:last-child { margin-left: auto; font-weight: 400; color: var(--subtle); opacity: 0; transition: opacity 150ms; }
+.sheet-under:is(:hover, :focus-visible) { translate: 0 -3px; color: var(--fg); border-color: var(--line-2); }
+.sheet-under:is(:hover, :focus-visible) > span:last-child { opacity: 1; }
+.sheet-under:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
+
+/* A repository's tabs have the row: its live numbers are in About, and two of its buttons keep their icons. */
+@media (min-width: 768px) {
+  .sheet-tabs nav + div > span:first-child { display: none; }
+  .sheet-tabs nav + div button[aria-label="Connect an agent"] > span { display: none; }
+}
+
+/* It slides up over the page it's opened from, and down off it again. */
+html:active-view-transition-type(sheet-up, sheet-down)::view-transition-group(*) { animation-duration: 380ms; animation-timing-function: var(--ease-drawer); }
+html:active-view-transition-type(sheet-up, sheet-down)::view-transition-image-pair(root) { isolation: auto; }
+html:active-view-transition-type(sheet-up, sheet-down)::view-transition-old(root) { animation: none; mix-blend-mode: normal; }
+html:active-view-transition-type(sheet-up, sheet-down)::view-transition-new(root) { animation: sheet-settle 420ms linear both; mix-blend-mode: normal; }
+html:active-view-transition-type(sheet-up)::view-transition-new(roll-sheet) { animation: sheet-rise 420ms var(--ease-drawer) both; mix-blend-mode: normal; }
+html:active-view-transition-type(sheet-down)::view-transition-new(root) { animation: none; }
+html:active-view-transition-type(sheet-down)::view-transition-old(roll-sheet) { animation: sheet-rise 320ms cubic-bezier(0.4, 0, 0.7, 0.2) reverse both; mix-blend-mode: normal; }
+/* The sidebar folds to its icons as the sheet comes, and out again as it goes: cut at its edge, never squeezed. */
+html:active-view-transition-type(sheet-up, sheet-down) [data-shell-sidebar] { view-transition-name: roll-side; }
+html:active-view-transition-type(sheet-up, sheet-down)::view-transition-group(roll-side) { overflow: clip; }
+html:active-view-transition-type(sheet-up, sheet-down)::view-transition-old(roll-side), html:active-view-transition-type(sheet-up, sheet-down)::view-transition-new(roll-side) { height: 100%; object-fit: none; object-position: left top; }
+@keyframes sheet-settle { from, 45% { opacity: 0; } }
+@keyframes sheet-rise { from { transform: translateY(100vh); } }
+
+@media (max-width: 767px) { .sheet-side { display: none; } }
+@media (prefers-reduced-motion: reduce) { .sheet-side, .sheet-side *, .sheet-side *::before, .sheet-page, .sheet-under { animation: none !important; transition: none !important; } }
+
+/* A person's, an organisation's and Explore's page for everyone: the greys they have in the dashboard. */
+[data-public] { background: var(--bg); color: var(--fg); --bg: var(--canvas); --fg: #f7f8f8; --muted: #989da6; --subtle: #81858c; --panel: #141518; --panel-2: #1a1b1e; --line: rgb(255 255 255 / 5.5%); --line-2: rgb(255 255 255 / 8.5%); }
+@media (prefers-color-scheme: light) {
+  [data-public] { --fg: #121316; --muted: #55585f; --subtle: #696c73; --panel: #ffffff; --panel-2: #f2f2f4; --line: rgb(16 17 20 / 6.5%); --line-2: rgb(16 17 20 / 10%); }
+}
