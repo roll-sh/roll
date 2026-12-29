@@ -50,6 +50,7 @@ pub(crate) fn body_tree(b: &mut Binder, f: &Function, stmts: &[pb::RawStmt]) -> 
         .map(|(i, (_, t))| Expr::Param(i, t.clone()))
         .collect();
     lvl.fn_args = Some(f.args.clone());
+    lvl.fn_arg_domains = (0..f.args.len()).map(|i| f.arg_domain(i)).collect();
     b.levels.push(lvl);
     b.fn_levels.push(1);
     let mut t = Tree {
