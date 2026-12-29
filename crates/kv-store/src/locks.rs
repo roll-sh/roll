@@ -611,6 +611,11 @@ impl Locks {
         self.wake(tx);
     }
 
+    /// Whether anybody waits for a lock now.
+    pub fn has_waits(&self) -> bool {
+        !self.waits.is_empty()
+    }
+
     /// Stop waiting (a timeout, or nobody is interested any more).
     pub fn cancel(&mut self, tx: TxId) {
         if self.unwait(tx).is_some() {
