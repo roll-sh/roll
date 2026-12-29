@@ -9967,13 +9967,16 @@ fn keys_by_value(p: &Plan, keys: &[Expr], dirs: &[(bool, bool, Option<Arc<crate:
 }
 
 /// Whether what `p` says of its order agrees with `keys`, which the plan takes it to come sorted by: each by the values, or neither.
-/// The Sort a merge join has its outer side in is by the values, an ORDER BY or a set operation above the join by the column's
-/// collation or enum. Whoever leaves a sort out because of its input's order asks this first.
+/// The Sort a merge join has its outer side in is by the values, or by the collation it compares under (`merge_dirs`), a window's
+/// by the column's; an ORDER BY or a set operation above by either. Whoever leaves a sort out because of its input's order asks
+/// this first.
 fn same_orders(p: &Plan, keys: &[SortKey], ctx: &ExecCtx) -> bool {
     keys.iter().all(|k| match ordered_by_value(p, &k.expr, ctx) {
         Some(v) => v == key_by_value(k),
-        // (Not found: a merge join may have sorted them by the values.)
-        None => key_by_value(k) || !over_merge(p, ctx),
+        // (Not found. By the values: only certain of a column that sorts by them whoever sorts it. Else: a merge join may have
+        // sorted them by the values.)
+        None if key_by_value(k) => matches!(column_order(p, &k.expr, ctx), Some(None)),
+        None => !over_merge(p, ctx),
     })
 }
 
@@ -10050,14 +10053,17 @@ fn ordered_by_value(p: &Plan, e: &Expr, ctx: &ExecCtx) -> Option<bool> {
         }
         Plan::Project { input, exprs } => ordered_by_value(input, &super::agg::through_projection(e, exprs)?, ctx),
         Plan::Filter { input, .. } | Plan::Barrier { input, .. } | Plan::Limit { input, .. } => ordered_by_value(input, e, ctx),
-        Plan::Join { left, hash, nleft, .. } => {
+        Plan::Join { left, hash, nleft, meta, .. } => {
+            // (A key it compares under a collation: its rows come in that one's order.)
+            let collated = |i: usize| meta.method == Some(crate::sql::plan::JoinMethod::Merge) && meta.merge_dirs.get(i).is_some_and(|d| d.2.is_some());
             if e.columns().iter().all(|c| c < nleft) {
-                return ordered_by_value(left, e, ctx);
+                let key = hash.as_ref().and_then(|(l, _)| l.iter().position(|x| x.uncollated().same_as(e)));
+                return if key.is_some_and(collated) { Some(false) } else { ordered_by_value(left, e, ctx) };
             }
             // (A column of the inner side comes in the order of the outer's that it equals.)
             let (l, r) = hash.as_ref()?;
             let i = r.iter().position(|x| x.clone().remap_cols(&|c| c + nleft).uncollated().same_as(e))?;
-            ordered_by_value(left, &l[i], ctx)
+            if collated(i) { Some(false) } else { ordered_by_value(left, &l[i], ctx) }
         }
         Plan::CteScan { id, .. } => ctx.cte_plans.borrow().get(id).cloned().and_then(|p| ordered_by_value(p.plan(), e, ctx)),
         // (A system table's columns: a name, an oid, a number.)
@@ -10091,6 +10097,9 @@ fn column_collation(p: &Plan, c: usize, ctx: &ExecCtx) -> Option<String> {
         | Plan::LockRows { input, .. }
         | Plan::Barrier { input, .. }
         | Plan::Context { input, .. } => column_collation(input, c, ctx),
+        // (Its input's columns, then its calls'.)
+        Plan::Window { input, .. } if c < crate::sql::binder::plan_width(input) => column_collation(input, c, ctx),
+        Plan::With { body, .. } => column_collation(body, c, ctx),
         Plan::Agg { input, groups, .. } => match groups.get(c)? {
             Expr::Col(j, _) => column_collation(input, *j, ctx),
             _ => None,
