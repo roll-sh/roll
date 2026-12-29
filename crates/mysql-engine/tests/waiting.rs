@@ -656,7 +656,8 @@ async fn who_has_locks_goes_when_the_queue_stands() {
     let n = Node::with(16 << 20).await;
     let mut s = n.session(Some("test")).await;
     assert_eq!(run(&mut s, "INSERT INTO u SELECT id, n FROM t").await, "");
-    let (list, before) = (list(18_000), n.room.0.held());
+    // (What the second one needs fits alone, and not beside what the first one keeps while it waits.)
+    let (list, larger, before) = (list(18_000), list(28_000), n.room.0.held());
     for ends in ["by itself", "killed", "its client goes"] {
         let (mut a, mut b) = (n.session(Some("test")).await, n.session(Some("test")).await);
         let id = run(&mut a, "BEGIN; UPDATE u SET n = 2 WHERE id = 1; SELECT CONNECTION_ID()").await;
@@ -669,7 +670,7 @@ async fn who_has_locks_goes_when_the_queue_stands() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let began = Instant::now();
-        let wants = format!("SELECT COUNT(*) FROM t WHERE n IN ({list})");
+        let wants = format!("SELECT COUNT(*) FROM t WHERE n IN ({larger})");
         let waits = tokio::spawn(async move {
             let said = run(&mut a, &wants).await;
             let took = began.elapsed();
