@@ -754,33 +754,32 @@ impl Groups {
             let pt = b.store.group(stream, &g).ok().flatten().map(|(p, _)| p).filter(|p| !p.is_empty()).unwrap_or_else(|| "consumer".into());
             out.insert(g, (pt, State::Empty.name()));
         }
-        for ((s, id), group) in code_sql::lock(&self.groups).iter() {
-            if s != stream {
-                continue;
-            }
+        // (Copied first: nobody waits for the map while one group is asked.)
+        let groups: Vec<(String, Arc<Mutex<Group>>)> = code_sql::lock(&self.groups).iter().filter(|((s, _), _)| s == stream).map(|((_, id), g)| (id.clone(), g.clone())).collect();
+        for (id, group) in groups {
             let g = code_sql::lock(&group);
             if g.state == State::Dead {
                 continue;
             }
             let pt = g.protocol_type.clone().filter(|p| !p.is_empty()).unwrap_or_else(|| "consumer".into());
-            out.insert(id.clone(), (pt, g.state.name()));
+            out.insert(id, (pt, g.state.name()));
         }
         out.into_iter().map(|(id, (pt, st))| (id, pt, st)).collect()
     }
 
     pub fn delete(&self, b: &Broker, stream: &str, group_id: &str) -> Result<(), ResponseError> {
         let known = b.store.offset_groups(stream).map_err(|_| ResponseError::CoordinatorNotAvailable)?.iter().any(|g| g == group_id);
-        let mut map = code_sql::lock(&self.groups);
-        if let Some(group) = map.get(&key(stream, group_id)) {
-            let g = code_sql::lock(&group);
+        if let Some(group) = self.get(stream, group_id) {
+            let mut g = code_sql::lock(&group);
             if !g.members.is_empty() || g.state != State::Empty {
                 return Err(ResponseError::NonEmptyGroup);
             }
+            // (Whoever joins it at this moment looks for it again.)
+            g.state = State::Dead;
+            code_sql::lock(&self.groups).remove(&key(stream, group_id));
         } else if !known {
             return Err(ResponseError::GroupIdNotFound);
         }
-        map.remove(&key(stream, group_id));
-        drop(map);
         b.store.delete_offsets(stream, group_id, None).map_err(|_| ResponseError::CoordinatorNotAvailable)?;
         Ok(())
     }
