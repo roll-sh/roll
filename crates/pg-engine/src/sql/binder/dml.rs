@@ -1011,10 +1011,7 @@ impl Binder<'_, '_> {
                         })
                     }
                     Some(sel) if s.cols.is_empty() && super::rules::has_star(sel) => {
-                        let bound = self.in_sibling(|b| {
-                            b.keep_unknown = true;
-                            b.bind_select_stmt(sel)
-                        })?;
+                        let bound = self.bind_rows_query(sel)?;
                         Some(analyzed.insert(bound).1.len())
                     }
                     Some(sel) => Some(super::rules::first_arm(sel).target_list.len()),
@@ -1179,10 +1176,7 @@ impl Binder<'_, '_> {
                 // Untyped literals in the select list take the target columns' types.
                 let (plan, cols) = match analyzed.take() {
                     Some(bound) => bound,
-                    None => self.in_sibling(|b| {
-                        b.keep_unknown = true;
-                        b.bind_select_stmt(sel)
-                    })?,
+                    None => self.bind_rows_query(sel)?,
                 };
                 if cols.len() > target.len() {
                     let loc = sel
@@ -1392,6 +1386,32 @@ impl Binder<'_, '_> {
         Ok((Plan::Insert(Box::new(plan)), cols))
     }
 
+    /// Binds the query `sel` of an INSERT. For a rule's action that updates or deletes (`row_marks`) one that is pulled up brings
+    /// it its relations: they are marked as the action's.
+    fn bind_rows_query(&mut self, sel: &pb::SelectStmt) -> Result<(Plan, Vec<OutCol>)> {
+        use pb::SetOperation as Op;
+        let plain = matches!(Op::try_from(sel.op).unwrap_or(Op::SetopNone), Op::SetopNone | Op::Undefined)
+            && sel.values_lists.is_empty()
+            && sel.sort_clause.is_empty()
+            && sel.distinct_clause.is_empty()
+            && sel.group_clause.is_empty()
+            && sel.having_clause.is_none()
+            && sel.window_clause.is_empty()
+            && sel.locking_clause.is_empty()
+            && sel.limit_count.is_none()
+            && sel.limit_offset.is_none()
+            && sel.with_clause.is_none();
+        let marked = plain && self.row_marks && self.rule_target.is_some();
+        self.in_sibling(|b| {
+            b.keep_unknown = true;
+            let saved = (b.marked_cte, b.row_marks);
+            (b.marked_cte, b.row_marks) = (marked.then_some(b.levels.len()), marked);
+            let r = b.bind_select_stmt(sel);
+            (b.marked_cte, b.row_marks) = saved;
+            r
+        })
+    }
+
     /// The query `sel` of an INSERT, bound to `plan`, as its rules' actions join it: one of their relations, "*SELECT*". Where
     /// it isn't pulled up it is a level of its own, whose whole row an action that updates or deletes carries along: each of
     /// its columns is computed.
@@ -1403,6 +1423,7 @@ impl Binder<'_, '_> {
             && (super::optimize::window_unsafe(&plan).is_some()
                 || super::select::grouping_sets_subquery(&plan)
                 || super::optimize::unsafe_outputs(&plan).iter().any(|u| *u)
+                || self.row_marks && crate::sql::paths::union_apart(&plan)
                 || super::select::own_query_level_stmt(sel, &plan));
         if !apart {
             return plan;

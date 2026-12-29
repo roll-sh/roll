@@ -1,0 +1,3958 @@
+> CREATE SCHEMA a365_mq
+-- CREATE SCHEMA
+
+> SET search_path = a365_mq
+-- SET
+
+> CREATE TABLE b(id int, x text)
+-- CREATE TABLE
+
+> CREATE TABLE s(id int, z int)
+-- CREATE TABLE
+
+> INSERT INTO s VALUES (1, 0), (2, 0), (3, 1)
+-- INSERT 0 3
+
+> CREATE TABLE l(n int)
+-- CREATE TABLE
+
+> CREATE TABLE r0(id int, x bigint)
+-- CREATE TABLE
+
+> CREATE FUNCTION rs() RETURNS void LANGUAGE sql AS $$TRUNCATE b, l; INSERT INTO b VALUES (1, 'a'), (2, 'b'), (3, 'c')$$
+-- CREATE FUNCTION
+
+> CREATE VIEW vo AS SELECT id, 1 / z q FROM s ORDER BY id
+-- CREATE VIEW
+
+> CREATE VIEW vd AS SELECT DISTINCT id, 1 / z q FROM s
+-- CREATE VIEW
+
+> CREATE VIEW vp AS SELECT id, 1 / z q FROM s
+-- CREATE VIEW
+
+> CREATE VIEW vu AS SELECT id, 1 / z q FROM s UNION ALL SELECT 2, 1::bigint
+-- CREATE VIEW
+
+> CREATE VIEW vb WITH (security_barrier) AS SELECT id, 1 / z q FROM s
+-- CREATE VIEW
+
+> CREATE VIEW vv AS SELECT id FROM vo
+-- CREATE VIEW
+
+> CREATE VIEW vg AS SELECT id, sum(1 / z) q FROM s GROUP BY id
+-- CREATE VIEW
+
+> CREATE FUNCTION fs() RETURNS TABLE(id int, q int) LANGUAGE sql STABLE AS $$SELECT id, 1 / z FROM s ORDER BY id$$
+-- CREATE FUNCTION
+
+> CREATE VIEW rv AS SELECT * FROM r0
+-- CREATE VIEW
+
+> CREATE VIEW bv AS SELECT * FROM b
+-- CREATE VIEW
+
+> DROP RULE IF EXISTS r ON r0
+NOTICE 00000: rule "r" for relation "r0" does not exist, skipping
+-- DROP RULE
+
+> DROP RULE IF EXISTS r ON rv
+NOTICE 00000: rule "r" for relation "rv" does not exist, skipping
+-- DROP RULE
+
+> CREATE RULE r AS ON INSERT TO r0 DO INSTEAD DELETE FROM b WHERE id = new.id
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vo
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vd
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vp
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+-- SELECT 0
+
+> SELECT * FROM l ORDER BY n
+n:int4
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vb
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vv
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vg
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM fs()
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) a) k
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM (SELECT id, (SELECT 1 / z FROM s t WHERE t.id = s.id) FROM s ORDER BY id) k
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT k.id FROM s, LATERAL (SELECT s.id, 1 / s.z ORDER BY 1) k
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT s.id FROM s JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT s.id FROM s LEFT JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM s WHERE id IN (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) k)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM s WHERE EXISTS (SELECT 1 FROM (SELECT id, 1 / z FROM s ORDER BY id) k WHERE k.id = s.id)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM (VALUES (1, 1 / (SELECT min(z) FROM s)), (2, 1)) k(id, q)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM (TABLE vo) k
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH w AS (SELECT id, 1 / z q FROM s) INSERT INTO r0(id) SELECT id FROM w
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+-- SELECT 0
+
+> SELECT * FROM l ORDER BY n
+n:int4
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH w AS MATERIALIZED (SELECT id, 1 / z q FROM s ORDER BY id) INSERT INTO r0(id) SELECT id FROM w
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> DROP RULE IF EXISTS r ON rv
+NOTICE 00000: rule "r" for relation "rv" does not exist, skipping
+-- DROP RULE
+
+> CREATE RULE r AS ON INSERT TO r0 DO INSTEAD UPDATE b SET x = 'u' WHERE id = new.id
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vo
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vd
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vp
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | u
+2 | u
+3 | u
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vb
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vv
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vg
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM fs()
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) a) k
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM (SELECT id, (SELECT 1 / z FROM s t WHERE t.id = s.id) FROM s ORDER BY id) k
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT k.id FROM s, LATERAL (SELECT s.id, 1 / s.z ORDER BY 1) k
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT s.id FROM s JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT s.id FROM s LEFT JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM s WHERE id IN (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) k)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM s WHERE EXISTS (SELECT 1 FROM (SELECT id, 1 / z FROM s ORDER BY id) k WHERE k.id = s.id)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM (VALUES (1, 1 / (SELECT min(z) FROM s)), (2, 1)) k(id, q)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM (TABLE vo) k
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH w AS (SELECT id, 1 / z q FROM s) INSERT INTO r0(id) SELECT id FROM w
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | u
+2 | u
+3 | u
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH w AS MATERIALIZED (SELECT id, 1 / z q FROM s ORDER BY id) INSERT INTO r0(id) SELECT id FROM w
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> DROP RULE IF EXISTS r ON rv
+NOTICE 00000: rule "r" for relation "rv" does not exist, skipping
+-- DROP RULE
+
+> CREATE RULE r AS ON INSERT TO r0 DO INSTEAD INSERT INTO l VALUES (new.id)
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vo
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vd
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vp
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vb
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vv
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vg
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM fs()
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) a) k
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM (SELECT id, (SELECT 1 / z FROM s t WHERE t.id = s.id) FROM s ORDER BY id) k
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT k.id FROM s, LATERAL (SELECT s.id, 1 / s.z ORDER BY 1) k
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT s.id FROM s JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT s.id FROM s LEFT JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM s WHERE id IN (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) k)
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM s WHERE EXISTS (SELECT 1 FROM (SELECT id, 1 / z FROM s ORDER BY id) k WHERE k.id = s.id)
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM (VALUES (1, 1 / (SELECT min(z) FROM s)), (2, 1)) k(id, q)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM (TABLE vo) k
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH w AS (SELECT id, 1 / z q FROM s) INSERT INTO r0(id) SELECT id FROM w
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH w AS MATERIALIZED (SELECT id, 1 / z q FROM s ORDER BY id) INSERT INTO r0(id) SELECT id FROM w
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> DROP RULE IF EXISTS r ON rv
+NOTICE 00000: rule "r" for relation "rv" does not exist, skipping
+-- DROP RULE
+
+> CREATE RULE r AS ON INSERT TO rv DO INSTEAD DELETE FROM b WHERE id = new.id
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO rv(id) SELECT id FROM vo
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO rv(id) SELECT id FROM vd
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO rv(id) SELECT id FROM vp
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+-- SELECT 0
+
+> SELECT * FROM l ORDER BY n
+n:int4
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO rv(id) SELECT id FROM vb
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO rv(id) SELECT id FROM vv
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO rv(id) SELECT id FROM vg
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO rv(id) SELECT id FROM fs()
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO rv(id) SELECT id FROM (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) a) k
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO rv(id) SELECT id FROM (SELECT id, (SELECT 1 / z FROM s t WHERE t.id = s.id) FROM s ORDER BY id) k
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO rv(id) SELECT k.id FROM s, LATERAL (SELECT s.id, 1 / s.z ORDER BY 1) k
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO rv(id) SELECT s.id FROM s JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO rv(id) SELECT s.id FROM s LEFT JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO rv(id) SELECT id FROM s WHERE id IN (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) k)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO rv(id) SELECT id FROM s WHERE EXISTS (SELECT 1 FROM (SELECT id, 1 / z FROM s ORDER BY id) k WHERE k.id = s.id)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO rv(id) SELECT id FROM (VALUES (1, 1 / (SELECT min(z) FROM s)), (2, 1)) k(id, q)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO rv(id) SELECT id FROM (TABLE vo) k
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH w AS (SELECT id, 1 / z q FROM s) INSERT INTO rv(id) SELECT id FROM w
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+-- SELECT 0
+
+> SELECT * FROM l ORDER BY n
+n:int4
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH w AS MATERIALIZED (SELECT id, 1 / z q FROM s ORDER BY id) INSERT INTO rv(id) SELECT id FROM w
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+NOTICE 00000: rule "r" for relation "r0" does not exist, skipping
+-- DROP RULE
+
+> DROP RULE IF EXISTS r ON rv
+-- DROP RULE
+
+> CREATE RULE r AS ON INSERT TO r0 DO INSTEAD DELETE FROM bv WHERE id = new.id
+-- CREATE RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vo
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vd
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vp
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+-- SELECT 0
+
+> SELECT * FROM l ORDER BY n
+n:int4
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vb
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vv
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM vg
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM fs()
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) a) k
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM (SELECT id, (SELECT 1 / z FROM s t WHERE t.id = s.id) FROM s ORDER BY id) k
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT k.id FROM s, LATERAL (SELECT s.id, 1 / s.z ORDER BY 1) k
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT s.id FROM s JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT s.id FROM s LEFT JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM s WHERE id IN (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) k)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM s WHERE EXISTS (SELECT 1 FROM (SELECT id, 1 / z FROM s ORDER BY id) k WHERE k.id = s.id)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM (VALUES (1, 1 / (SELECT min(z) FROM s)), (2, 1)) k(id, q)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO r0(id) SELECT id FROM (TABLE vo) k
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH w AS (SELECT id, 1 / z q FROM s) INSERT INTO r0(id) SELECT id FROM w
+-- INSERT 0 0
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+-- SELECT 0
+
+> SELECT * FROM l ORDER BY n
+n:int4
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> WITH w AS MATERIALIZED (SELECT id, 1 / z q FROM s ORDER BY id) INSERT INTO r0(id) SELECT id FROM w
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP RULE IF EXISTS r ON r0
+-- DROP RULE
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING (SELECT id FROM vo) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE b SET x = 'u' FROM (SELECT id FROM vo) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING (SELECT id FROM vo) u ON u.id = b.id WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO l SELECT id FROM vo
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING (SELECT id FROM vd) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE b SET x = 'u' FROM (SELECT id FROM vd) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING (SELECT id FROM vd) u ON u.id = b.id WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO l SELECT id FROM vd
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING (SELECT id FROM vp) u WHERE u.id = b.id
+-- DELETE 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+-- SELECT 0
+
+> SELECT * FROM l ORDER BY n
+n:int4
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE b SET x = 'u' FROM (SELECT id FROM vp) u WHERE u.id = b.id
+-- UPDATE 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | u
+2 | u
+3 | u
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING (SELECT id FROM vp) u ON u.id = b.id WHEN MATCHED THEN DELETE
+-- MERGE 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+-- SELECT 0
+
+> SELECT * FROM l ORDER BY n
+n:int4
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO l SELECT id FROM vp
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING (SELECT id FROM vb) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE b SET x = 'u' FROM (SELECT id FROM vb) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING (SELECT id FROM vb) u ON u.id = b.id WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO l SELECT id FROM vb
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING (SELECT id FROM vv) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE b SET x = 'u' FROM (SELECT id FROM vv) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING (SELECT id FROM vv) u ON u.id = b.id WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO l SELECT id FROM vv
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING (SELECT id FROM vg) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE b SET x = 'u' FROM (SELECT id FROM vg) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING (SELECT id FROM vg) u ON u.id = b.id WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO l SELECT id FROM vg
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING (SELECT id FROM fs()) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE b SET x = 'u' FROM (SELECT id FROM fs()) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING (SELECT id FROM fs()) u ON u.id = b.id WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO l SELECT id FROM fs()
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING (SELECT id FROM (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) a) k) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE b SET x = 'u' FROM (SELECT id FROM (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) a) k) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING (SELECT id FROM (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) a) k) u ON u.id = b.id WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO l SELECT id FROM (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) a) k
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING (SELECT id FROM (SELECT id, (SELECT 1 / z FROM s t WHERE t.id = s.id) FROM s ORDER BY id) k) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE b SET x = 'u' FROM (SELECT id FROM (SELECT id, (SELECT 1 / z FROM s t WHERE t.id = s.id) FROM s ORDER BY id) k) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING (SELECT id FROM (SELECT id, (SELECT 1 / z FROM s t WHERE t.id = s.id) FROM s ORDER BY id) k) u ON u.id = b.id WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO l SELECT id FROM (SELECT id, (SELECT 1 / z FROM s t WHERE t.id = s.id) FROM s ORDER BY id) k
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING (SELECT k.id FROM s, LATERAL (SELECT s.id, 1 / s.z ORDER BY 1) k) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE b SET x = 'u' FROM (SELECT k.id FROM s, LATERAL (SELECT s.id, 1 / s.z ORDER BY 1) k) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING (SELECT k.id FROM s, LATERAL (SELECT s.id, 1 / s.z ORDER BY 1) k) u ON u.id = b.id WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO l SELECT k.id FROM s, LATERAL (SELECT s.id, 1 / s.z ORDER BY 1) k
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING (SELECT s.id FROM s JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE b SET x = 'u' FROM (SELECT s.id FROM s JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING (SELECT s.id FROM s JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)) u ON u.id = b.id WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO l SELECT s.id FROM s JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING (SELECT s.id FROM s LEFT JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE b SET x = 'u' FROM (SELECT s.id FROM s LEFT JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING (SELECT s.id FROM s LEFT JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)) u ON u.id = b.id WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO l SELECT s.id FROM s LEFT JOIN (SELECT id, 1 / z FROM s ORDER BY id) k USING (id)
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING (SELECT id FROM s WHERE id IN (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) k)) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE b SET x = 'u' FROM (SELECT id FROM s WHERE id IN (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) k)) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING (SELECT id FROM s WHERE id IN (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) k)) u ON u.id = b.id WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO l SELECT id FROM s WHERE id IN (SELECT id FROM (SELECT id, 1 / z FROM s ORDER BY id) k)
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING (SELECT id FROM s WHERE EXISTS (SELECT 1 FROM (SELECT id, 1 / z FROM s ORDER BY id) k WHERE k.id = s.id)) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE b SET x = 'u' FROM (SELECT id FROM s WHERE EXISTS (SELECT 1 FROM (SELECT id, 1 / z FROM s ORDER BY id) k WHERE k.id = s.id)) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING (SELECT id FROM s WHERE EXISTS (SELECT 1 FROM (SELECT id, 1 / z FROM s ORDER BY id) k WHERE k.id = s.id)) u ON u.id = b.id WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO l SELECT id FROM s WHERE EXISTS (SELECT 1 FROM (SELECT id, 1 / z FROM s ORDER BY id) k WHERE k.id = s.id)
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING (SELECT id FROM (VALUES (1, 1 / (SELECT min(z) FROM s)), (2, 1)) k(id, q)) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE b SET x = 'u' FROM (SELECT id FROM (VALUES (1, 1 / (SELECT min(z) FROM s)), (2, 1)) k(id, q)) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING (SELECT id FROM (VALUES (1, 1 / (SELECT min(z) FROM s)), (2, 1)) k(id, q)) u ON u.id = b.id WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO l SELECT id FROM (VALUES (1, 1 / (SELECT min(z) FROM s)), (2, 1)) k(id, q)
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING (SELECT id FROM (TABLE vo) k) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> UPDATE b SET x = 'u' FROM (SELECT id FROM (TABLE vo) k) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING (SELECT id FROM (TABLE vo) k) u ON u.id = b.id WHEN MATCHED THEN DELETE
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> INSERT INTO l SELECT id FROM (TABLE vo) k
+-- INSERT 0 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | a
+2 | b
+3 | c
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+1
+2
+3
+-- SELECT 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING vo u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING vo u ON u.id = b.id WHEN MATCHED THEN UPDATE SET x = 'm'
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING vd u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING vd u ON u.id = b.id WHEN MATCHED THEN UPDATE SET x = 'm'
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING vp u WHERE u.id = b.id
+-- DELETE 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+-- SELECT 0
+
+> SELECT * FROM l ORDER BY n
+n:int4
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING vp u ON u.id = b.id WHEN MATCHED THEN UPDATE SET x = 'm'
+-- MERGE 3
+
+> SELECT * FROM b ORDER BY id
+id:int4 | x:text
+1 | m
+2 | m
+3 | m
+-- SELECT 3
+
+> SELECT * FROM l ORDER BY n
+n:int4
+-- SELECT 0
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING vu u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING vu u ON u.id = b.id WHEN MATCHED THEN UPDATE SET x = 'm'
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING vb u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING vb u ON u.id = b.id WHEN MATCHED THEN UPDATE SET x = 'm'
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING vv u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING vv u ON u.id = b.id WHEN MATCHED THEN UPDATE SET x = 'm'
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> DELETE FROM b USING vg u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT rs()
+rs:void
+NULL
+-- SELECT 1
+
+> MERGE INTO b USING vg u ON u.id = b.id WHEN MATCHED THEN UPDATE SET x = 'm'
+ERROR 22012: division by zero
+
+> SELECT * FROM b ORDER BY id
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> SELECT * FROM l ORDER BY n
+ERROR 25P02: current transaction is aborted, commands ignored until end of transaction block
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE SCHEMA a365_mq2
+-- CREATE SCHEMA
+
+> SET search_path = a365_mq2
+-- SET
+
+> CREATE TABLE b(id int, x text)
+-- CREATE TABLE
+
+> INSERT INTO b VALUES (1, 'a'), (2, 'b'), (3, 'c')
+-- INSERT 0 3
+
+> CREATE TABLE s(id int, z int)
+-- CREATE TABLE
+
+> INSERT INTO s VALUES (1, 0), (2, 0), (3, 1)
+-- INSERT 0 3
+
+> CREATE FUNCTION fo() RETURNS TABLE(id int, q int) LANGUAGE sql STABLE AS $$SELECT id, 1 / z FROM s ORDER BY id$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fp() RETURNS TABLE(id int, q int) LANGUAGE sql STABLE AS $$SELECT id, 1 / z FROM s$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fn() RETURNS TABLE(id int, q int) LANGUAGE sql VOLATILE AS $$SELECT id, 1 / z FROM s ORDER BY id$$
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM b USING fo() u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM b USING fp() u WHERE u.id = b.id
+-- DELETE 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM b USING fn() u WHERE u.id = b.id
+ERROR 22012: division by zero
+CONTEXT: SQL function "fn" statement 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM b USING (SELECT id FROM fo()) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> SELECT b.id FROM b, fo() u WHERE u.id = b.id FOR UPDATE OF b
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT b.id FROM b, fo() u WHERE u.id = b.id
+id:int4
+1
+2
+3
+-- SELECT 3
+
+> CREATE FUNCTION fa(k int) RETURNS TABLE(id int, q int) LANGUAGE sql STABLE AS $$SELECT id, k / z FROM s WHERE id <= k ORDER BY id$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fu() RETURNS TABLE(id int, q bigint) LANGUAGE sql STABLE AS $$SELECT id, 1 / z FROM s UNION ALL SELECT 2, 1::bigint$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fd() RETURNS SETOF int LANGUAGE sql STABLE AS $$SELECT id FROM (SELECT DISTINCT id, 1 / z FROM s) k$$
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM b USING fa(3) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM b USING s, LATERAL fa(s.id) u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM b USING fu() u WHERE u.id = b.id
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM b USING fd() u WHERE u = b.id
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM b USING fo() u(k, v) WHERE u.k = b.id
+ERROR 22012: division by zero
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM b USING fo() WITH ORDINALITY u WHERE u.id = b.id
+ERROR 22012: division by zero
+CONTEXT: SQL function "fo" statement 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM b USING fp() u WHERE u.id = b.id RETURNING b.*, u.id
+id:int4 | x:text | id:int4
+1 | a | 1
+2 | b | 2
+3 | c | 3
+-- DELETE 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> UPDATE s SET z = 1
+-- UPDATE 3
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM b USING fo() u WHERE u.id = b.id RETURNING b.*, u.*, u
+id:int4 | x:text | id:int4 | q:int4 | u:record
+1 | a | 1 | 1 | (1,1)
+2 | b | 2 | 1 | (2,1)
+3 | c | 3 | 1 | (3,1)
+-- DELETE 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> MERGE INTO b USING fo() u ON u.id = b.id WHEN MATCHED THEN UPDATE SET x = u.q WHEN NOT MATCHED THEN DO NOTHING RETURNING b.*, u.*
+id:int4 | x:text | id:int4 | q:int4
+1 | 1 | 1 | 1
+2 | 1 | 2 | 1
+3 | 1 | 3 | 1
+-- MERGE 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT b.id, u FROM b, fo() u WHERE u.id = b.id ORDER BY 1 FOR UPDATE OF b
+id:int4 | u:record
+1 | (1,1)
+2 | (2,1)
+3 | (3,1)
+-- SELECT 3
+
+> EXPLAIN (COSTS OFF) DELETE FROM b USING fo() u WHERE u.id = b.id
+QUERY PLAN:text
+Delete on b
+  ->  Merge Join
+        Merge Cond: (u.id = b.id)
+        ->  Subquery Scan on u
+              ->  Sort
+                    Sort Key: s.id
+                    ->  Seq Scan on s
+        ->  Sort
+              Sort Key: b.id
+              ->  Seq Scan on b
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) DELETE FROM b USING fp() u WHERE u.id = b.id
+QUERY PLAN:text
+Delete on b
+  ->  Merge Join
+        Merge Cond: (b.id = s.id)
+        ->  Sort
+              Sort Key: b.id
+              ->  Seq Scan on b
+        ->  Sort
+              Sort Key: s.id
+              ->  Seq Scan on s
+-- EXPLAIN
+

@@ -4506,6 +4506,7 @@ impl Binder<'_, '_> {
                     && (windowed
                         || grouping_sets_subquery(&plan)
                         || optimize::unsafe_outputs(&plan).iter().any(|u| *u)
+                        || self.row_marks && crate::sql::paths::union_apart(&plan)
                         || own_query_level(rs.subquery.as_deref().unwrap(), &plan))
                 {
                     // (A subquery Postgres doesn't pull up: its whole row stays a Var to
@@ -5456,7 +5457,7 @@ impl Binder<'_, '_> {
                         if deferred
                             && (node.as_ref().is_some_and(|n| n.own_query_level(&plan))
                                 || optimize::unsafe_outputs(&plan).iter().any(|u| *u)
-                                || self.row_marks && optimize::window_unsafe(&plan).is_some())
+                                || self.row_marks && (optimize::window_unsafe(&plan).is_some() || crate::sql::paths::union_apart(&plan)))
                         {
                             self.planned_in_analysis += 1;
                             self.hidden_rtes += crate::sql::paths::plan_query_limited(self.ctx, &mut plan, None);
@@ -5558,7 +5559,7 @@ impl Binder<'_, '_> {
                     && let Ok(node) = v.query.look()
                     && (node.own_query_level(&plan)
                         || optimize::unsafe_outputs(&plan).iter().any(|u| *u)
-                        || self.row_marks && optimize::window_unsafe(&plan).is_some())
+                        || self.row_marks && (optimize::window_unsafe(&plan).is_some() || crate::sql::paths::union_apart(&plan)))
                 {
                     // (A view Postgres keeps a query level of its own: its Subquery Scan.)
                     let sorted = match node.kind() {
@@ -6204,6 +6205,21 @@ impl Binder<'_, '_> {
                     width: 0,
                 })
             });
+            // (inline_set_returning_function puts a subquery in its place: one that isn't pulled up is a level of its own, whose
+            // whole row is carried along where rows are marked.)
+            let inlined = fdef.language == "sql" && fdef.returns_set && at.is_some_and(|c| c.inlined());
+            if inlined && b.row_marks && !b.unplanned && !b.deparse && b.deps.is_none() && b.refs.is_none() && inlined_apart(&fdef, &body) {
+                body = Plan::Barrier {
+                    input: Arc::new(body),
+                    alias: name.clone(),
+                    cols: cols.iter().map(|c| c.name.clone()).collect(),
+                    secure: false,
+                    path: None,
+                    sorted: None,
+                    rti: b.next_rti(),
+                    copies: Vec::new(),
+                };
+            }
             // Inlined over arguments put in its body: nothing to pass it.
             let args = if fdef.language == "sql"
                 && fdef.returns_set
@@ -6316,6 +6332,7 @@ impl Binder<'_, '_> {
             fc.width = cols.iter().map(|c| crate::sql::costs::type_width(&c.ty)).sum();
         }
         // An inlined set-returning SQL function: a FROM subquery under its name.
+        let mut apart = false;
         if let Plan::Join {
             left, right, meta, ..
         } = &mut plan
@@ -6323,10 +6340,16 @@ impl Binder<'_, '_> {
             && matches!(&**left, Plan::One)
         {
             let info = Arc::new((rel_name.clone(), cols.iter().map(|c| c.name.clone()).collect()));
-            mark_subquery_windows(Arc::make_mut(right), &info);
+            let right = Arc::make_mut(right);
+            mark_subquery_windows(right, &info);
+            if let Plan::Barrier { alias, cols: shown, .. } = right {
+                (*alias, *shown) = (*info).clone();
+                apart = true;
+            }
         }
         let mut rel = derived_rel(&rel_name, &cols, 0);
         rel.scalar_row = cols.len() == 1 && scalar;
+        rel.whole_var |= apart;
         if let DataType::Row(rt) = &ret
             && rt.oid != 0
         {
@@ -9320,6 +9343,23 @@ fn void_rows(body: Plan, cols: &[OutCol]) -> Plan {
         _ => Expr::Const(Value::Null, DataType::Void),
     };
     Plan::Project { input: Arc::new(body), exprs: vec![v] }
+}
+
+/// Whether the subquery made of set-returning SQL function `f`'s call in FROM, planned as `body`, isn't pulled up
+/// (is_simple_subquery, is_simple_union_all).
+fn inlined_apart(f: &crate::catalog::Function, body: &Plan) -> bool {
+    let mut own = body;
+    while let Plan::Project { input, .. } = own
+        && matches!(&**input, Plan::Project { .. } | Plan::Append { .. } | Plan::SetOp { .. })
+    {
+        own = input;
+    }
+    optimize::window_unsafe(body).is_some()
+        || grouping_sets_subquery(body)
+        || optimize::unsafe_outputs(body).iter().any(|u| *u)
+        || crate::sql::paths::union_apart(own)
+        || crate::sql::parse::parse_body_quiet(f)
+            .is_ok_and(|s| s.first().and_then(|s| s.stmt.as_deref()).is_some_and(|n| own_query_level(n, own)))
 }
 
 /// A FROM call's body: its executor's frames are a function scan's too

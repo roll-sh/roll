@@ -4330,6 +4330,11 @@ fn nested_setop(mut p: &Plan) -> Option<&Plan> {
     }
 }
 
+/// A UNION ALL that isn't merged into the query it is in the FROM of (is_simple_union_all): a query level of its own.
+pub(crate) fn union_apart(p: &Plan) -> bool {
+    matches!(p, Plan::Append { inh: None, pw: None, .. }) && !simple_union_all(p)
+}
+
 /// is_simple_union_all_recurse: nothing but UNION ALLs down to the leaf queries, each of the operation's own types.
 fn simple_union_all(p: &Plan) -> bool {
     let arm = |a: &Arc<Plan>| nested_setop(a).is_none_or(simple_union_all);

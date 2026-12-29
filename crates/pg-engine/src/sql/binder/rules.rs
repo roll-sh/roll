@@ -85,8 +85,8 @@ impl NewRead {
 
 /// `plan`'s outputs that aren't `read`, as nothing: they aren't computed. What a query gives (not the statement's `own` target
 /// list, nor its one row of `values`) still calls what is volatile in it (remove_unused_subquery_outputs); several rows of
-/// VALUES are computed whole.
-fn leave_unread(plan: Plan, own: bool, values: bool, read: &dyn Fn(usize) -> bool) -> Plan {
+/// VALUES are computed whole, and so are the arms of a UNION ALL that an action joins to update or delete (`joined`).
+fn leave_unread(plan: Plan, own: bool, values: bool, joined: bool, read: &dyn Fn(usize) -> bool) -> Plan {
     let bare = |e: &Expr| matches!(e, Expr::Col(..) | Expr::Const(..));
     let volatile = |e: &Expr| {
         let mut v = false;
@@ -104,7 +104,7 @@ fn leave_unread(plan: Plan, own: bool, values: bool, read: &dyn Fn(usize) -> boo
     match plan {
         Plan::With { ctes, body, names } => {
             let body = Arc::try_unwrap(body).unwrap_or_else(|a| (*a).clone());
-            Plan::With { ctes, body: Arc::new(leave_unread(body, own, values, read)), names }
+            Plan::With { ctes, body: Arc::new(leave_unread(body, own, values, joined, read)), names }
         }
         Plan::Values { rows, ncols, rti } if rows.len() == 1 => {
             let rows = rows.into_iter().map(|r| r.into_iter().enumerate().map(|(i, e)| none(i, e, values)).collect()).collect();
@@ -118,59 +118,37 @@ fn leave_unread(plan: Plan, own: bool, values: bool, read: &dyn Fn(usize) -> boo
                 below.extend(e.columns());
             }
             let input = match &*input {
-                Plan::Project { .. } | Plan::Values { .. } => {
+                Plan::Project { .. } | Plan::Values { .. } | Plan::Append { inh: None, .. } => {
                     let input = Arc::try_unwrap(input).unwrap_or_else(|a| (*a).clone());
-                    Arc::new(leave_unread(input, false, own, &|i| below.contains(&i)))
+                    Arc::new(leave_unread(input, false, own, joined, &|i| below.contains(&i)))
                 }
                 _ => input,
             };
             Plan::Project { input, exprs }
         }
+        Plan::Append { inputs, inh: None, alias, pw, tree } => {
+            // (Merged into the action: pull_up_simple_union_all. One that isn't is a set operation's subquery, computed whole.)
+            let plan = Plan::Append { inputs, inh: None, alias, pw, tree };
+            if joined || crate::sql::paths::union_apart(&plan) {
+                return plan;
+            }
+            let Plan::Append { inputs, inh, alias, pw, tree } = plan else { unreachable!() };
+            let arm = |p: Arc<Plan>| Arc::new(leave_unread(Arc::try_unwrap(p).unwrap_or_else(|a| (*a).clone()), false, false, joined, read));
+            Plan::Append { inputs: inputs.into_iter().map(arm).collect(), inh, alias, pw, tree }
+        }
         plan => plan,
-    }
-}
-
-/// The query of the INSERT these rows are of, where it is a level of its own (`Binder::query_of_rows`).
-fn rows_query(p: &Plan) -> Option<&Arc<Plan>> {
-    match p {
-        Plan::With { body, .. } => rows_query(body),
-        Plan::Project { input, .. } => rows_query(input),
-        Plan::Barrier { input, alias, .. } if alias == ROWS_QUERY => Some(input),
-        _ => None,
-    }
-}
-
-fn query_apart(p: &Plan) -> bool {
-    rows_query(p).is_some()
-}
-
-/// `p` with that query among its own relations.
-fn query_joined(p: Plan) -> Plan {
-    let own = |p: Arc<Plan>| Arc::try_unwrap(p).unwrap_or_else(|a| (*a).clone());
-    match p {
-        Plan::With { ctes, body, names } => Plan::With { ctes, body: Arc::new(query_joined(own(body))), names },
-        Plan::Project { input, exprs } => Plan::Project { input: Arc::new(query_joined(own(input))), exprs },
-        Plan::Barrier { input, alias, .. } if alias == ROWS_QUERY => own(input),
-        p => p,
     }
 }
 
 impl RuleSource {
     /// Its rows for an action that reads `read` of NEW: the statement's target list is put where NEW is
-    /// (ReplaceVarsFromTargetList), so what isn't read isn't there. `cmd`: the action's.
-    fn for_reader(mut self, read: &NewRead, cmd: char) -> RuleSource {
+    /// (ReplaceVarsFromTargetList), so what isn't read isn't there. (A query of its own level is a relation of the action's: `Binder::query_of_rows`.)
+    fn for_reader(mut self, read: &NewRead, joined: bool) -> RuleSource {
         let Some(new) = self.new else { return self };
-        // (An action that updates or deletes carries the whole row of a query that isn't pulled up along, and each of its
-        // columns is computed: the planner would leave out what nothing reads of a level of its own.)
-        if matches!(cmd, 'u' | 'd') && query_apart(&self.plan) {
-            let plan = Arc::try_unwrap(self.plan).unwrap_or_else(|a| (*a).clone());
-            self.plan = Arc::new(query_joined(plan));
-            return self;
-        }
         let table = self.table.clone();
         let is_read = |i: usize| i.checked_sub(new).and_then(|i| table.columns.get(i)).is_none_or(|c| read.has(&c.name));
         let plan = Arc::try_unwrap(self.plan).unwrap_or_else(|a| (*a).clone());
-        self.plan = Arc::new(leave_unread(plan, self.own_list, true, &is_read));
+        self.plan = Arc::new(leave_unread(plan, self.own_list, true, joined, &is_read));
         self
     }
 
@@ -1095,7 +1073,8 @@ impl Binder<'_, '_> {
         };
         let noted = own.is_some() || self.written_through.needs.is_some();
         // The statement's rows, as the actions see them.
-        let mut full: Option<RuleSource> = None;
+        // (For an action that updates or deletes, and for another: what it joins has row marks, or not.)
+        let mut full: [Option<RuleSource>; 2] = [None, None];
         let (w_refs, has_from) = match inner(n) {
             Some(NodeEnum::UpdateStmt(s)) => (
                 s.where_clause.as_deref().is_some_and(|w| {
@@ -1200,13 +1179,15 @@ impl Binder<'_, '_> {
                             "conditional UNION/INTERSECT/EXCEPT statements are not implemented",
                         ));
                     }
+                    let joined = matches!(command(&node), 'u' | 'd');
                     let source = if tg.event == '3' || needed {
-                        if full.is_none() {
-                            full = Some(self.over_target(noted, |b| b.statement_rows(n, &table, oid, true))?);
+                        let of = &mut full[usize::from(joined)];
+                        match of {
+                            Some(rows) => rows.clone(),
+                            None => of.insert(self.over_target(noted, |b| b.statement_rows(n, &table, oid, true, joined))?).clone(),
                         }
-                        full.clone().unwrap()
                     } else {
-                        self.over_target(noted, |b| b.statement_rows(n, &table, oid, false))?
+                        self.over_target(noted, |b| b.statement_rows(n, &table, oid, false, joined))?
                     };
                     let mut read = NewRead::default();
                     read.add(&node, false);
@@ -1214,7 +1195,7 @@ impl Binder<'_, '_> {
                     read.whole |= asked.whole;
                     read.add_generated(&table)?;
                     refuse_multiple(&read)?;
-                    let source = source.for_reader(&read, command(&node));
+                    let source = source.for_reader(&read, joined);
                     let source = match &r.qual {
                         Some(q) => {
                             let (n, mode) = q.look_expr()?.apart();
@@ -1904,14 +1885,16 @@ impl Binder<'_, '_> {
 
     /// The statement's rows as its rules' actions read them. `full`: the target's rows
     /// (OLD, and for UPDATE, NEW); otherwise only what else limits the statement (its FROM
-    /// items and WHERE), for actions that don't read the target.
-    fn statement_rows(
-        &mut self,
-        n: &Node,
-        table: &Arc<Table>,
-        oid: u32,
-        full: bool,
-    ) -> Result<RuleSource> {
+    /// items and WHERE), for actions that don't read the target. `joined`: for one that updates or deletes, which
+    /// has row marks for its relations.
+    fn statement_rows(&mut self, n: &Node, table: &Arc<Table>, oid: u32, full: bool, joined: bool) -> Result<RuleSource> {
+        let marks = std::mem::replace(&mut self.row_marks, joined);
+        let r = self.statement_rows_here(n, table, oid, full);
+        self.row_marks = marks;
+        r
+    }
+
+    fn statement_rows_here(&mut self, n: &Node, table: &Arc<Table>, oid: u32, full: bool) -> Result<RuleSource> {
         let ncols = table.columns.len();
         match inner(n) {
             Some(NodeEnum::InsertStmt(s)) => {
