@@ -1152,13 +1152,20 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>, coll: Option<&str>) -
                                 ..f.clone()
                             };
                             let bind = |custom: bool| {
-                                let mut b = Binder::new(ctx, Vec::new());
-                                b.sql_fn_statement = true;
-                                // A custom plan: the arguments are constants, folded while
-                                // planning (and while inlining the calls over them).
-                                b.fold_args = custom;
-                                let (plan, cols) =
-                                    crate::sql::scs::quietly(|| b.bind_sql_fn_statement(&one, &consts))?;
+                                let bound = |fold: bool| {
+                                    let mut b = Binder::new(ctx, Vec::new());
+                                    b.sql_fn_statement = true;
+                                    // A custom plan: the arguments are constants, folded while
+                                    // planning (and while inlining the calls over them).
+                                    b.fold_args = fold;
+                                    let r = crate::sql::scs::quietly(|| b.bind_sql_fn_statement(&one, &consts));
+                                    (b, r)
+                                };
+                                let (mut b, mut r) = bound(custom);
+                                if b.domain_lost.get() {
+                                    (b, r) = bound(false);
+                                }
+                                let (plan, cols) = r?;
                                 let rtes = b.hidden_rtes;
                                 Ok((b, plan, cols, rtes))
                             };

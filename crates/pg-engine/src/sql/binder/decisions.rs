@@ -6,7 +6,8 @@
 //! function, operator, cast, collation, type, relation), and the answer. While a stored definition
 //! is bound NOTHING IS LOOKED UP BY NAME AND NOTHING IS CHOSEN BY TYPE MATCHING: each question is
 //! read from the table. One the table has no answer to is an internal error, in every build: a
-//! search there could find an object somebody else made since.
+//! search there could find an object somebody else made since. (A question that differs from those in
+//! the table only by its inputs' domains takes their answer, if they have one: `but_for_domains`.)
 //!
 //! The mode is the binder's (`Mode`) and ends where the definition ends: the string body of a
 //! function it calls is `Free` (its caller's path, or its SET), a view or SQL-standard body
@@ -415,8 +416,23 @@ impl Decisions {
         })
     }
 
+    /// The answer to `ask` but for the domains of its inputs, where every question here of its names and types has the same one. A text
+    /// that is bound again asks what was asked when it was stored, and no search is made for it; but whether a value is known to be of a
+    /// domain differs: a parameter can be a constant by now, and builds learn more of it.
+    fn but_for_domains(&self, ask: &Ask) -> Option<&Answer> {
+        let plain = ask.but_for_domains()?;
+        let mut same = self.answers.iter().filter(|(a, _)| a.but_for_domains().as_ref() == Some(&plain)).map(|(_, x)| x);
+        let one = same.next()?;
+        same.all(|x| x == one).then_some(one)
+    }
+
+    /// Whether a question here has another answer for a value of a domain than for one of its base type, or of another domain.
+    pub fn tells_domains_apart(&self) -> bool {
+        self.answers.iter().any(|(a, _)| a.but_for_domains().is_some() && self.but_for_domains(a).is_none())
+    }
+
     pub fn answer(&self, ask: &Ask) -> Result<&Answer> {
-        self.find(ask).ok_or_else(|| {
+        self.find(ask).or_else(|| self.but_for_domains(ask)).ok_or_else(|| {
             missed(format!("a stored definition has no answer to {ask:?}"))
         })
     }
@@ -770,10 +786,18 @@ impl Reading {
         }
     }
 
+    /// `Decisions::tells_domains_apart`.
+    pub fn tells_domains_apart(&self) -> bool {
+        match self {
+            Reading::Table(d) | Reading::Trace(d, _) => d.tells_domains_apart(),
+            Reading::Follow { .. } => true,
+        }
+    }
+
     /// `answer`, None when there is none: of what a printer asks beyond what binding does.
     pub fn known(&self, ask: &Ask) -> Result<Option<&Answer>> {
         let there = match self {
-            Reading::Table(d) | Reading::Trace(d, _) => d.find(ask).is_some(),
+            Reading::Table(d) | Reading::Trace(d, _) => d.answer(ask).is_ok(),
             Reading::Follow { trace, at, .. } => trace.get(at.load(Ordering::Relaxed)).is_some_and(|(was, _)| was.unnamed() == ask.unnamed()),
         };
         there.then(|| self.answer(ask)).transpose()
@@ -802,6 +826,18 @@ impl Reading {
 }
 
 impl Ask {
+    /// The question without its inputs' domains; None for one that has no inputs.
+    fn but_for_domains(&self) -> Option<Ask> {
+        let mut a = self.clone();
+        match &mut a {
+            Ask::Routine { args, .. } => args.iter_mut().for_each(|i| i.1 = 0),
+            Ask::Operator { left, right, .. } => left.iter_mut().chain([right]).for_each(|i| i.1 = 0),
+            Ask::CastCall { from, .. } => from.1 = 0,
+            _ => return None,
+        }
+        Some(a)
+    }
+
     fn schema_mut(&mut self) -> Option<&mut Option<String>> {
         match self {
             Ask::Routine { schema, .. }
@@ -1137,11 +1173,20 @@ mod tests {
         d.record(equals(23, 23), Answer::Builtin("=".into(), vec![23, 23])).unwrap();
         d.record(equals(23, 23), Answer::Builtin("=".into(), vec![23, 23])).unwrap();
         assert!(d.record(equals(23, 23), Answer::User(16_400)).is_err());
-        // An untyped literal, a domain, a schema: other questions.
+        // An untyped literal, a schema: other questions.
         d.record(equals(23, 705), Answer::User(16_400)).unwrap();
-        let Ask::Operator { schema, name, right, .. } = equals(23, 23) else { unreachable!() };
-        let over_domain = Ask::Operator { schema, name, left: Some(Input(23, 16_500)), right };
-        assert!(d.answer(&over_domain).unwrap_err().message.contains("no answer"));
+        // Of a domain: the same one, until the table has an answer that differs by it.
+        let of_domain = |d: u32| {
+            let Ask::Operator { schema, name, right, .. } = equals(23, 23) else { unreachable!() };
+            Ask::Operator { schema, name, left: Some(Input(23, d)), right }
+        };
+        assert_eq!(d.answer(&of_domain(16_500)).unwrap(), &Answer::Builtin("=".into(), vec![23, 23]));
+        assert!(!d.tells_domains_apart());
+        let mut apart = d.clone();
+        apart.record(of_domain(16_500), Answer::User(16_401)).unwrap();
+        assert!(apart.tells_domains_apart());
+        assert_eq!(apart.answer(&of_domain(16_500)).unwrap(), &Answer::User(16_401));
+        assert!(apart.answer(&of_domain(16_600)).unwrap_err().message.contains("no answer"));
         let Ask::Operator { name, left, right, .. } = equals(23, 23) else { unreachable!() };
         assert!(d.answer(&Ask::Operator { schema: Some("s".into()), name, left, right }).is_err());
         assert_eq!(d.users().map(|u| u.1).collect::<Vec<_>>(), [16_400]);

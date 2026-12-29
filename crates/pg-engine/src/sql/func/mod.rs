@@ -797,6 +797,34 @@ pub struct Resolved {
     pub ret: DataType,
 }
 
+impl Resolved {
+    /// This call of `inputs`, what its `anycompatible` parameters stand for a type of no length (select_common_type): the result has
+    /// none, and a literal beside a varchar(2)[] isn't cut to it. (Not where the arguments are of one domain: that type has its length,
+    /// `Binder::one_domain`.)
+    pub fn of_no_length(mut self, inputs: &[DataType]) -> Resolved {
+        if !self.def.args.iter().any(is_compatible) {
+            return self;
+        }
+        let Some(params) = params_for(&self.def, inputs.len()) else { return self };
+        let bare: Vec<DataType> =
+            params.iter().zip(inputs).map(|(p, i)| if is_compatible(p) { i.without_typmod() } else { i.clone() }).collect();
+        if let Some((concrete, poly)) = resolve_poly(&params, &bare) {
+            self.ret = ret_type(&self.def, &concrete, &poly, &bare);
+            self.arg_types = concrete;
+        }
+        self
+    }
+}
+
+/// Whether `t` is of the `anycompatible` family.
+pub fn is_compatible(t: &DataType) -> bool {
+    use DataType as T;
+    matches!(
+        t,
+        T::AnyCompatible | T::AnyCompatibleNonArray | T::AnyCompatibleArray | T::AnyCompatibleRange | T::AnyCompatibleMultirange
+    )
+}
+
 fn is_unknown(t: &DataType) -> bool {
     matches!(t, DataType::Unknown)
 }
@@ -874,7 +902,7 @@ fn poly_elem(t: &DataType) -> Option<DataType> {
 }
 
 /// Expand a variadic candidate's parameter list to `n` arguments.
-fn params_for(def: &FuncDef, n: usize) -> Option<Vec<DataType>> {
+pub(crate) fn params_for(def: &FuncDef, n: usize) -> Option<Vec<DataType>> {
     if def.variadic {
         let fixed = def.args.len() - 1;
         if n < def.min_args.max(fixed) {

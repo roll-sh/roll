@@ -752,6 +752,8 @@ pub(crate) struct Level {
     /// together; its declared type's own, a domain's, where they derive none, and in a BEGIN ATOMIC or RETURN body, which was parsed
     /// when the function was made. None: of no collatable type.
     pub param_colls: Option<Vec<Option<String>>>,
+    /// Its parameters' domains, declared or what a polymorphic one stands for in this call.
+    pub fn_arg_domains: Vec<Option<u32>>,
     /// PL/pgSQL variables' collations and declared domains, by argument index.
     pub pl_vars: Vec<(Option<String>, Option<u32>)>,
     pub fn_name: String,
@@ -856,6 +858,7 @@ impl Level {
             barrier: false,
             fn_args: None,
             param_colls: None,
+            fn_arg_domains: Vec::new(),
             pl_vars: Vec::new(),
             fn_name: String::new(),
             fn_quals: Vec::new(),
@@ -969,6 +972,11 @@ pub struct Binder<'b, 'a> {
     bound_before: bool,
     /// The path names are looked up through where it isn't the statement's: a command's, after a wait for a lock.
     pub path: Option<crate::catalog::names::SearchPath>,
+    /// `ask_input` asks for a domain (`Decisions::but_for_domains`).
+    asked: std::cell::Cell<bool>,
+    /// The domain of a constant was asked for in the body of a function that has parameters of domains and is bound over constants
+    /// (`Level::inline_args`): it may be such a parameter, and doesn't say so.
+    pub(crate) domain_lost: std::cell::Cell<bool>,
     /// Binding a function's body as it is made: a parse tree's names are asked for now, and not again.
     pub creating: bool,
     bound_names: std::cell::OnceCell<Box<BoundNames>>,
@@ -1385,6 +1393,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             ctx,
             bound_before: false,
             path: None,
+            asked: Default::default(),
+            domain_lost: Default::default(),
             creating: false,
             bound_names: std::cell::OnceCell::new(),
             params,
@@ -3341,6 +3351,14 @@ impl<'b, 'a> Binder<'b, 'a> {
             // (A composite's fields' checks: the value is what it was.)
             Expr::CoerceToDomain(x, d) if !d.fields.is_empty() => return self.declared_domain_at(x, depth),
             Expr::CoerceToDomain(_, d) => return Some(d.oid),
+            Expr::Const(_, ty) => {
+                let of_domains = |l: &Level| l.inline_args && l.fn_arg_domains.iter().any(Option::is_some);
+                if *ty != DataType::Unknown && !self.asked.get() && self.levels.iter().any(of_domains) {
+                    self.domain_lost.set(true);
+                }
+                return None;
+            }
+            Expr::Collate(x, ..) => return self.declared_domain_at(x, depth),
             // A parameter declared (by Parse) or cast to a domain.
             Expr::Param(i, _) => return self.param_domains.iter().find(|(j, _)| j == i).map(|(_, d)| *d),
             Expr::Col(i, _) => (depth.checked_sub(1)?, *i),
@@ -3361,10 +3379,16 @@ impl<'b, 'a> Binder<'b, 'a> {
                 return self.declared_domain_at(p, depth - 1);
             }
             // (A function's parameter is what it is declared as, whatever column of the caller's stands at its number.)
-            Expr::Outer(up, ..) if self.is_parameter(*up, depth) => return None,
+            Expr::Outer(up, i, _) if self.is_parameter(*up, depth) => {
+                return self.levels[depth - *up].fn_arg_domains.get(*i).copied().flatten();
+            }
             Expr::Outer(up, i, _) => (depth.checked_sub(1 + *up)?, *i),
-            Expr::Call(f, _, _) if f.oid >= crate::catalog::FIRST_USER_OID => {
-                return self.cat.functions.get(&f.oid)?.ret_domain;
+            Expr::Call(f, args, _) if f.oid >= crate::catalog::FIRST_USER_OID => {
+                return self.call_domain(f.oid, args, depth);
+            }
+            // (An array function that gives its argument back, changed: of the array type.)
+            Expr::Call(f, args, _) if let crate::sql::func::Ret::Arg(i) = f.ret && f.args.get(i).is_some_and(DataType::is_polymorphic) => {
+                return self.array_domain(self.declared_domain_at(args.get(i)?, depth)?);
             }
             Expr::Call(f, args, _)
                 if matches!(f.ret, crate::sql::func::Ret::Poly | crate::sql::func::Ret::PolyArray) =>
@@ -3373,25 +3397,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             }
             // A polymorphic aggregate (array_agg).
             Expr::Agg(i, _) => {
-                let a = self.levels.get(depth.checked_sub(1)?)?.st.aggs.get(*i)?;
-                if a.user.is_some() {
-                    return None;
-                }
-                let sig = &a.def.sig;
-                return match &sig.ret {
-                    crate::sql::func::Ret::Poly | crate::sql::func::Ret::PolyArray => {
-                        self.poly_result_domain(sig, &a.args, depth)
-                    }
-                    // anyarray in, anyarray out: the argument's (flattened) array type.
-                    crate::sql::func::Ret::Fixed(DataType::AnyArray) => {
-                        let d = self.declared_domain_at(a.args.first()?, depth)?;
-                        match self.cat.domain_type(d)? {
-                            (_, true) => Some(d),
-                            (x, false) => self.cat.domain_array_base(x),
-                        }
-                    }
-                    _ => None,
-                };
+                return self.aggregate_domain(self.levels.get(depth.checked_sub(1)?)?.st.aggs.get(*i)?, depth);
             }
             // A field of a composite type: the domain the type declares it as (`(r).f`, and
             // each column of `(r).*`).
@@ -3405,23 +3411,24 @@ impl<'b, 'a> Binder<'b, 'a> {
             Expr::Srf(i, _) => {
                 let c = self.levels.get(depth.checked_sub(1)?)?.st.srfs.get(*i)?;
                 if c.func.oid >= crate::catalog::FIRST_USER_OID {
-                    return self.cat.functions.get(&c.func.oid)?.ret_domain;
+                    return self.call_domain(c.func.oid, &c.args, depth);
                 }
                 return match c.func.ret {
                     crate::sql::func::Ret::Poly | crate::sql::func::Ret::PolyArray => self.poly_result_domain(&c.func, &c.args, depth),
                     _ => None,
                 };
             }
-            // lag / lead (without a default: with one they are anycompatible's, a base type)
-            // and first_value / last_value / nth_value return their anyelement argument's type.
+            // lag / lead (with a default they are anycompatible's: its type and theirs) and first_value / last_value /
+            // nth_value return their anyelement argument's type.
             Expr::Window(i, _) => {
                 use crate::sql::plan::{WinFunc, WinKind};
                 let w = self.levels.get(depth.checked_sub(1)?)?.st.windows.get(*i)?;
                 return match &w.func {
-                    WinFunc::Builtin(WinKind::Lag | WinKind::Lead) if w.args.len() <= 2 => self.declared_domain_at(w.args.first()?, depth),
+                    WinFunc::Builtin(WinKind::Lag | WinKind::Lead) => common(&mut w.args.iter().step_by(2)),
                     WinFunc::Builtin(WinKind::FirstValue | WinKind::LastValue | WinKind::NthValue) => {
                         self.declared_domain_at(w.args.first()?, depth)
                     }
+                    WinFunc::Agg(a) => self.aggregate_domain(a, depth),
                     _ => None,
                 };
             }
@@ -3435,8 +3442,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             }
             // A call of a user function (its body run as a subquery).
             Expr::Subquery(sq) if sq.call.is_some() => {
-                let f = sq.call.as_ref()?.def.oid;
-                return self.cat.functions.get(&f)?.ret_domain;
+                return self.call_domain(sq.call.as_ref()?.def.oid, &sq.params, depth);
             }
             Expr::Subquery(sq) => return self.sub_domains.get(&sq.id).copied(),
             // A STRICT one: NULL for NULL arguments.
@@ -3448,9 +3454,12 @@ impl<'b, 'a> Binder<'b, 'a> {
                 return self.declared_domain_at(e, depth);
             }
             Expr::Case { whens, else_, .. } => {
-                // (A missing ELSE is a NULL of unknown type: no common domain.)
-                let else_ = else_.as_deref()?;
-                return common(&mut whens.iter().map(|(_, r)| r).chain([else_]));
+                let results = whens.iter().map(|(_, r)| r);
+                // (A missing ELSE is a NULL of unknown type. select_common_type goes by the base types then, and an array of a domain has none.)
+                let Some(else_) = else_.as_deref() else {
+                    return common(&mut { results }).filter(|&d| self.cat.domain_type(d).is_some_and(|(_, array)| array));
+                };
+                return common(&mut results.chain([else_]));
             }
             // ARRAY[...] of a domain: its array type; of an array of one (a sub-array): that.
             Expr::Array(items, _) => {
@@ -3492,6 +3501,76 @@ impl<'b, 'a> Binder<'b, 'a> {
         None
     }
 
+    /// The domain that the polymorphic parameters among `params` stand for, those of the `anyelement` family and of the `anycompatible`
+    /// one: the one all their arguments are of (an array's elements), untyped literals aside. None: a type of no length.
+    pub(crate) fn one_domain(&self, params: &[DataType], args: &[&Expr]) -> [Option<u32>; 2] {
+        [false, true].map(|compatible| self.family_domain(compatible, params.iter().zip(args.iter().copied()), self.levels.len()))
+    }
+
+    fn family_domain<'x>(&self, compatible: bool, args: impl Iterator<Item = (&'x DataType, &'x Expr)>, depth: usize) -> Option<u32> {
+        let mut one = None;
+        for (p, a) in args {
+            let ty = a.ty();
+            if !p.is_polymorphic() || crate::sql::func::is_compatible(p) != compatible || ty == DataType::Unknown {
+                continue;
+            }
+            let d = match (p, &ty) {
+                (DataType::AnyArray | DataType::AnyCompatibleArray, _) => {
+                    // (A domain over an array is that array here.)
+                    let array = self.array_domain(self.declared_domain_at(a, depth)?)?;
+                    self.cat.domain_type(array)?.0.oid
+                }
+                (_, DataType::Range(rt) | DataType::Multirange(rt)) if !matches!(p, DataType::AnyElement | DataType::AnyNonArray | DataType::AnyCompatible | DataType::AnyCompatibleNonArray) => rt.subtype_domain?,
+                _ => self.declared_domain_at(a, depth)?,
+            };
+            if one.is_some_and(|o| o != d) {
+                return None;
+            }
+            one = Some(d);
+        }
+        one
+    }
+
+    /// The array-of-domain type that `d` is, or is a domain over.
+    fn array_domain(&self, d: u32) -> Option<u32> {
+        match self.cat.domain_type(d)? {
+            (_, true) => Some(d),
+            (x, false) => self.cat.domain_array_base(x),
+        }
+    }
+
+    /// The type that polymorphic `p` is where its family stands for domain `d`.
+    pub(crate) fn of_domain(&self, p: &DataType, d: Option<u32>) -> Option<u32> {
+        match p {
+            DataType::AnyArray | DataType::AnyCompatibleArray => self.cat.domain_type(d?).filter(|x| !x.1).map(|(x, _)| x.array_oid).filter(|&a| a != 0),
+            DataType::AnyElement | DataType::AnyNonArray | DataType::AnyEnum | DataType::AnyCompatible | DataType::AnyCompatibleNonArray => d,
+            _ => None,
+        }
+    }
+
+    /// The domain a call of user function `oid` with `args` gives: what it is declared to return, or what its polymorphic result stands for.
+    fn call_domain(&self, oid: u32, args: &[Expr], depth: usize) -> Option<u32> {
+        let f = self.cat.functions.get(&oid)?;
+        if f.ret_domain.is_some() || !f.ret.is_polymorphic() {
+            return f.ret_domain;
+        }
+        let compatible = crate::sql::func::is_compatible(&f.ret);
+        self.of_domain(&f.ret, self.family_domain(compatible, f.args.iter().map(|a| &a.1).zip(args), depth))
+    }
+
+    fn aggregate_domain(&self, a: &crate::sql::plan::AggCall, depth: usize) -> Option<u32> {
+        if a.user.is_some() {
+            return None;
+        }
+        let sig = &a.def.sig;
+        match &sig.ret {
+            crate::sql::func::Ret::Poly | crate::sql::func::Ret::PolyArray => self.poly_result_domain(sig, &a.args, depth),
+            // anyarray in, anyarray out: the argument's (flattened) array type.
+            crate::sql::func::Ret::Fixed(DataType::AnyArray) => self.array_domain(self.declared_domain_at(a.args.first()?, depth)?),
+            _ => None,
+        }
+    }
+
     /// The domain (or array-of-domain) type a polymorphic built-in's result is declared as
     /// (enforce_generic_type_consistency): an `anyelement` / `anycompatible` argument's
     /// type as it is, an `anyarray` argument's element type once a domain over an array is
@@ -3502,38 +3581,11 @@ impl<'b, 'a> Binder<'b, 'a> {
         args: &[Expr],
         depth: usize,
     ) -> Option<u32> {
-        // (Some(None): a type that's no domain.)
-        let mut elem: Option<Option<u32>> = None;
-        let mut mixed = false;
-        for (t, a) in f.args.iter().zip(args) {
-            let d = self.declared_domain_at(a, depth);
-            let e = match t {
-                DataType::AnyElement
-                | DataType::AnyNonArray
-                | DataType::AnyCompatible
-                | DataType::AnyCompatibleNonArray => d,
-                DataType::AnyArray | DataType::AnyCompatibleArray => {
-                    let arr = d.and_then(|d| match self.cat.domain_type(d)? {
-                        (_, true) => Some(d),
-                        (x, false) => self.cat.domain_array_base(x),
-                    });
-                    arr.and_then(|a| self.cat.domain_type(a).map(|(x, _)| x.oid))
-                }
-                _ => continue,
-            };
-            match elem {
-                None => elem = Some(e),
-                Some(x) if x != e => mixed = true,
-                _ => {}
-            }
-        }
-        let e = elem.flatten().filter(|_| !mixed)?;
+        let compatible = f.args.iter().any(crate::sql::func::is_compatible);
+        let d = self.family_domain(compatible, f.args.iter().zip(args), depth);
         match f.ret {
-            crate::sql::func::Ret::Poly => Some(e),
-            _ => match self.cat.domain_type(e)? {
-                (x, false) => Some(x.array_oid).filter(|&a| a != 0),
-                (_, true) => None,
-            },
+            crate::sql::func::Ret::Poly => d,
+            _ => self.of_domain(&DataType::AnyArray, d),
         }
     }
 
@@ -3543,6 +3595,10 @@ impl<'b, 'a> Binder<'b, 'a> {
     /// against an int4range's element type is no match (`int4range @> d` finds no operator).
     /// The inputs' types as `oper` / `func_get_detail` name them when it isn't consistent.
     pub(crate) fn poly_domain_conflict(&self, params: &[DataType], args: &[&Expr]) -> Option<Vec<String>> {
+        // (A stored definition's call is decided. An older build's is as that one took it: it may have had calls that don't exist.)
+        if matches!(self.mode, decisions::Mode::Stored(_)) || crate::catalog::old_defs::reading() {
+            return None;
+        }
         // (Most calls take no polymorphic argument: nothing to look up.)
         if params.iter().filter(|p| p.is_polymorphic()).count() < 2 {
             return None;
@@ -4171,7 +4227,16 @@ impl<'b, 'a> Binder<'b, 'a> {
     }
 
     /// Resolve a common type for `exprs` (CASE, COALESCE, UNION, ARRAY[], VALUES) and coerce.
-    pub fn unify(&mut self, exprs: Vec<Expr>, context: &str) -> Result<(Vec<Expr>, DataType)> {
+    pub fn unify(&mut self, mut exprs: Vec<Expr>, context: &str) -> Result<(Vec<Expr>, DataType)> {
+        // (select_common_type: beside values of one array type an untyped literal takes it, of a domain's array too. Beside those of a
+        // domain it takes the base type.)
+        if exprs.iter().any(|e| e.ty() == DataType::Unknown) {
+            let mut typed = exprs.iter().filter(|e| e.ty() != DataType::Unknown).map(|e| self.declared_domain(e));
+            let one = typed.next().flatten().filter(|&d| typed.all(|o| o == Some(d)) && self.cat.domain_type(d).is_some_and(|x| x.1));
+            if let Some(d) = one {
+                exprs.iter_mut().try_for_each(|e| self.literal_as(e, d))?;
+            }
+        }
         let types: Vec<DataType> = exprs.iter().map(|e| e.ty()).collect();
         let ty = match unify_types(&types, context) {
             Ok(ty) => ty,

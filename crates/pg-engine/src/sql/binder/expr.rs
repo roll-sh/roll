@@ -1943,6 +1943,52 @@ impl Binder<'_, '_> {
         })
     }
 
+    /// The untyped literals among `args` coerced to the domains their polymorphic `params` stand for (`one_domain`), as
+    /// enforce_generic_type_consistency has them: checked, and what is made of them is of the domain too. A literal with a type
+    /// (`2.55`) is of that type, and there is no such domain.
+    fn literals_of_domain(&mut self, params: &[DataType], mut args: Vec<&mut Expr>) -> Result<[Option<u32>; 2]> {
+        if !params.iter().any(DataType::is_polymorphic) {
+            return Ok([None; 2]);
+        }
+        let one = self.one_domain(params, &args.iter().map(|a| &**a).collect::<Vec<_>>());
+        for (p, a) in params.iter().zip(&mut args) {
+            self.literal_of_domain(p, a, one)?;
+        }
+        Ok(one)
+    }
+
+    fn literal_of_domain(&mut self, p: &DataType, a: &mut Expr, one: [Option<u32>; 2]) -> Result<()> {
+        match self.of_domain(p, one[func::is_compatible(p) as usize]) {
+            Some(d) => self.literal_as(a, d),
+            None => Ok(()),
+        }
+    }
+
+    /// `a`, where it is an untyped literal, as a value of domain (or array-of-domain) type `d`.
+    pub(crate) fn literal_as(&mut self, a: &mut Expr, d: u32) -> Result<()> {
+        if a.ty() == DataType::Unknown
+            && let Some((x, array)) = self.cat.domain_type(d)
+        {
+            let ty = if array { DataType::array_of(x.base.clone()) } else { x.base.clone() };
+            if let Expr::Param(i, _) = a {
+                self.param_domains.push((*i, d));
+            }
+            let e = self.coerce_implicit(a.clone(), &ty)?;
+            let e = self.literal_domain_check(a, e, Some(d))?;
+            *a = if matches!(&e, Expr::CoerceToDomain(_, x) if x.oid == d) { e } else { self.domain_check(e, d)? };
+        }
+        Ok(())
+    }
+
+    /// Argument `a` as the call takes it, for a parameter `p` that became `t`. One of the domain that `p` stands for is that already: a
+    /// conversion to its base type of no length would make it a value of that.
+    fn argument(&mut self, a: Expr, p: Option<&DataType>, t: &DataType, one: [Option<u32>; 2]) -> Result<Expr> {
+        match p {
+            Some(p) if p.is_polymorphic() && self.of_domain(p, one[func::is_compatible(p) as usize]).is_some() => Ok(a),
+            _ => self.coerce_implicit(a, t),
+        }
+    }
+
     /// A string literal read as an array of a domain: the array type's input checks the
     /// elements while parsing, errors pointing at the literal. `lit`: the expression before
     /// coercion; `out`: after.
@@ -2617,7 +2663,12 @@ impl Binder<'_, '_> {
     pub(crate) fn ask_input(&self, e: &Expr) -> super::decisions::Input {
         let domain = match e {
             Expr::CaseTest(_) => CASE_TEST_DOMAIN.get(),
-            e => self.declared_domain(e),
+            e => {
+                let was = self.asked.replace(true);
+                let d = self.declared_domain(e);
+                self.asked.set(was);
+                d
+            }
         };
         super::decisions::Input(crate::catalog::system::type_oid(&self.cat, &e.ty()), domain.unwrap_or(0))
     }
@@ -2671,6 +2722,14 @@ impl Binder<'_, '_> {
     /// The built-in operator `op` over `l` and `r`, where no user's is meant (`user_operator`
     /// found none): `resolve_binop`, a stored definition's from its table.
     fn builtin_op(&mut self, schema: Option<&str>, op: &str, l: &Expr, r: &Expr, loc: i32) -> Result<Resolved> {
+        let res = self.builtin_op_of(schema, op, l, r, loc)?;
+        Ok(match self.one_domain(&res.def.args, &[l, r]) {
+            [_, Some(_)] => res,
+            _ => res.of_no_length(&[l.ty(), r.ty()]),
+        })
+    }
+
+    fn builtin_op_of(&mut self, schema: Option<&str>, op: &str, l: &Expr, r: &Expr, loc: i32) -> Result<Resolved> {
         let (lt, rt) = (l.ty(), r.ty());
         // (Composite values: record_eq and its like, for every such type. No question.)
         let row = |t: &DataType| matches!(t, DataType::Row(_) | DataType::Record);
@@ -3002,10 +3061,11 @@ impl Binder<'_, '_> {
 
     /// Coerce arguments to a resolved function's parameter types and build the call,
     /// folding immutable calls over constants.
-    pub(crate) fn call_resolved(&mut self, res: Resolved, args: Vec<Expr>) -> Result<Expr> {
+    pub(crate) fn call_resolved(&mut self, res: Resolved, mut args: Vec<Expr>) -> Result<Expr> {
+        let one = self.literals_of_domain(&res.def.args, args.iter_mut().collect())?;
         let mut out = Vec::with_capacity(args.len());
-        for (a, t) in args.into_iter().zip(res.arg_types.iter()) {
-            out.push(self.coerce_implicit(a, t)?);
+        for (i, (a, t)) in args.into_iter().zip(res.arg_types.iter()).enumerate() {
+            out.push(self.argument(a, res.def.args.get(i), t, one)?);
         }
         let e = Expr::Call(res.def.clone(), out, res.ret);
         self.fold(e)
@@ -6359,7 +6419,10 @@ impl Binder<'_, '_> {
         }
         .map_err(|e| with_pos(self.call_error(e, &args), loc));
         let res = match res {
-            Ok(res) => res,
+            Ok(res) => match self.one_domain(&res.def.args, &args.iter().collect::<Vec<_>>()) {
+                [_, Some(_)] => res,
+                _ => res.of_no_length(&types),
+            },
             Err(e) => {
                 if let (Some(ask), super::decisions::Mode::Record(_)) = (ask, &self.mode) {
                     self.write_down(ask, super::decisions::Answer::Nothing)?;
@@ -6410,9 +6473,11 @@ impl Binder<'_, '_> {
         }
         let def = res.def.clone();
         let ret = res.ret.clone();
+        let mut args = args;
+        let one = self.literals_of_domain(&def.args, args.iter_mut().collect())?;
         let mut out = Vec::with_capacity(args.len());
-        for (a, t) in args.into_iter().zip(res.arg_types.iter()) {
-            out.push(self.coerce_implicit(a, t)?);
+        for (i, (a, t)) in args.into_iter().zip(res.arg_types.iter()).enumerate() {
+            out.push(self.argument(a, def.args.get(i), t, one)?);
         }
         Ok((def, out, ret))
     }
@@ -7002,8 +7067,9 @@ impl Binder<'_, '_> {
             d2.push(self.coerce_implicit(a, t)?);
         }
         let mut a2 = Vec::new();
-        for (a, t) in args.into_iter().zip(res.arg_types[nd..].iter()) {
-            a2.push(self.coerce_implicit(a, t)?);
+        let one = if user.is_none() && nd == 0 { self.one_domain(&res.def.args, &args.iter().collect::<Vec<_>>()) } else { [None; 2] };
+        for (i, (a, t)) in args.into_iter().zip(res.arg_types[nd..].iter()).enumerate() {
+            a2.push(self.argument(a, res.def.args.get(nd + i), t, one)?);
         }
         // A VARIADIC user-defined aggregate: the trailing arguments make up its array.
         if user.is_some() && res.def.variadic && !ordered_set && !res.def.args.is_empty() {
@@ -7502,7 +7568,7 @@ impl Binder<'_, '_> {
                 .collect();
             let strict = f.strict;
             let written: Vec<DataType> = args.iter().map(Expr::ty).collect();
-            let f = resolve_polymorphic(f, &params, &args, &written)?;
+            let f = resolve_polymorphic(f, &params, &args, &written, None)?;
             let mut coerced = Vec::with_capacity(args.len());
             for (a, (_, t)) in args.into_iter().zip(&f.args) {
                 coerced.push(self.coerce_implicit(a, t)?);
@@ -7878,6 +7944,9 @@ impl Binder<'_, '_> {
                         if n == 3 {
                             // (lag(anycompatible, integer, anycompatible): values that
                             // have no common type match no function.)
+                            if let [value, _, default] = &mut args[..] {
+                                self.literals_of_domain(&[DataType::AnyCompatible, DataType::AnyCompatible], vec![value, default])?;
+                            }
                             let (u, t) =
                                 self.unify(vec![args[0].clone(), args[2].clone()], "lag").map_err(|_| {
                                     let types: Vec<DataType> = args.iter().map(Expr::ty).collect();
@@ -8591,7 +8660,7 @@ impl Binder<'_, '_> {
             let parts: Vec<String> = types
                 .iter()
                 .zip(&declared)
-                .map(|(t, d)| d.clone().unwrap_or_else(|| t.display()))
+                .map(|(t, d)| d.clone().unwrap_or_else(|| t.without_typmod().display()))
                 .zip(&arg_names)
                 .map(|(t, n)| match n {
                     Some(n) => format!("{n} => {t}"),
@@ -8633,6 +8702,9 @@ impl Binder<'_, '_> {
             Vec<Option<Expr>>,
             Vec<DataType>,
         )> = None;
+        // (Per family of polymorphic parameters, anyelement's and anycompatible's: whether its arguments are of one domain, which is a
+        // type with its length.)
+        let mut one = None;
         if arg_names.iter().all(Option::is_none) {
             let defs: Vec<Arc<FuncDef>> = cands
                 .iter()
@@ -8666,12 +8738,31 @@ impl Binder<'_, '_> {
                 })
                 .collect();
             let mut defs = defs;
+            // (check_generic_type_consistency: an `anyelement` family of a domain and another type is of neither.)
+            let given: Vec<&Expr> = args.iter().collect();
+            defs.retain(|d| func::params_for(d, types.len()).is_none_or(|ps| self.poly_domain_conflict(&ps, &given).is_none()));
             let nuser = defs.len();
             defs.extend(builtin.iter().cloned());
             match select_candidate(&defs, &types, false) {
                 // (A built-in of pg_catalog's matches best: it's the caller's to bind.)
                 Ok(Some(r)) if nuser < defs.len() && !r.def.name.is_empty() => return Ok(None),
                 Ok(Some(r)) => {
+                    // (Each argument as it is written, before those of a VARIADIC parameter are one array.)
+                    let ps = func::params_for(&r.def, types.len()).unwrap_or_default();
+                    let same = self.literals_of_domain(&ps, args.iter_mut().collect())?;
+                    one = Some(same);
+                    let mut r = if same[1].is_some() { r } else { r.of_no_length(&types) };
+                    if same[0].is_some() {
+                        let of = ps.iter().zip(&types).filter(|(p, t)| p.is_polymorphic() && !func::is_compatible(p) && **t != DataType::Unknown);
+                        let of = of.clone().find_map(|(p, t)| if *p == DataType::AnyArray { t.elem().cloned() } else { Some(t.clone()) });
+                        for (t, p) in r.arg_types.iter_mut().zip(&ps) {
+                            match (p, &of) {
+                                (DataType::AnyElement | DataType::AnyNonArray | DataType::AnyEnum, Some(of)) => *t = of.clone(),
+                                (DataType::AnyArray, Some(of)) => *t = DataType::array_of(of.clone()),
+                                _ => {}
+                            }
+                        }
+                    }
                     let fdef = cands.iter().find(|c| c.oid == r.def.oid).cloned().unwrap();
                     let n = params(&fdef).len();
                     let mut arg_types = r.arg_types;
@@ -8751,7 +8842,11 @@ impl Binder<'_, '_> {
                 {
                     continue;
                 }
-                let types = ps.iter().map(|p| p.1.clone()).collect();
+                let types: Vec<DataType> = ps.iter().map(|p| p.1.clone()).collect();
+                let (of, given): (Vec<_>, Vec<_>) = types.iter().zip(&slots).filter_map(|(t, s)| Some((t.clone(), s.as_ref()?))).unzip();
+                if self.poly_domain_conflict(&of, &given).is_some() {
+                    continue;
+                }
                 fits.push((c.clone(), slots, types));
             }
             if fits.len() > 1 {
@@ -8851,6 +8946,15 @@ impl Binder<'_, '_> {
         } else {
             (0..ps.len()).map(|i| fdef.arg_domain(i)).collect()
         };
+        let mut slots = slots;
+        let one = match one {
+            Some(one) => one,
+            None => {
+                // (Named arguments.)
+                let (types, given) = ps.iter().zip(&mut slots).filter_map(|(p, s)| s.as_mut().map(|e| (p.1.clone(), e))).unzip::<_, _, Vec<_>, Vec<_>>();
+                self.literals_of_domain(&types, given)?
+            }
+        };
         let mut out = Vec::with_capacity(ps.len());
         // The arguments' own types (unknown literals don't resolve polymorphic types).
         let mut written = Vec::with_capacity(ps.len());
@@ -8877,7 +8981,11 @@ impl Binder<'_, '_> {
                 }
             };
             written.push(e.ty());
-            let t = arg_types.get(i).unwrap_or(&p.1).clone();
+            let mut t = arg_types.get(i).unwrap_or(&p.1).clone();
+            // (An argument of the type is what it is, its length too: `CREATE TABLE .. AS SELECT f(c)` of a body that is `$1`.)
+            if func::is_compatible(&p.1) && one[1].is_none() {
+                t = if e.ty().same_base(&t) { e.ty() } else { t.without_typmod() };
+            }
             // Where a positional argument was written, for coercion errors.
             let at = if arg_names.iter().all(Option::is_none) {
                 arg_nodes.get(i).map_or(-1, super::ast::location)
@@ -8897,7 +9005,7 @@ impl Binder<'_, '_> {
                     at,
                 ));
             }
-            let e = self.coerce_implicit(e, &t).map_err(|err| {
+            let e = self.argument(e, Some(&p.1), &t, one).map_err(|err| {
                 if err.position.is_none() {
                     with_pos(err, at)
                 } else {
@@ -8913,7 +9021,27 @@ impl Binder<'_, '_> {
             };
             out.push(e);
         }
-        Ok(Some((resolve_polymorphic(fdef, &ps, &out, &written)?, out)))
+        let of = |t: &DataType| if t.is_polymorphic() { self.of_domain(t, one[func::is_compatible(t) as usize]) } else { None };
+        // (What a polymorphic parameter or result stands for is the domain: its values are checked, and are of it.)
+        let (ret, outs) = (of(&fdef.ret), fdef.out_cols.iter().map(|c| of(&c.1)).collect::<Vec<_>>());
+        let params: Vec<_> = fdef.args.iter().map(|a| of(&a.1)).collect();
+        let mut f = resolve_polymorphic(fdef, &ps, &out, &written, Some(one))?;
+        // (A literal given by name, or a default: only now it is known what its parameter stands for.)
+        if !call {
+            for (i, e) in out.iter_mut().enumerate().filter(|(i, e)| e.ty() == DataType::Unknown && ps[*i].1.is_polymorphic()) {
+                self.literal_of_domain(&ps[i].1, e, one)?;
+                *e = self.argument(e.clone(), Some(&ps[i].1), &f.args[i].1, one)?;
+            }
+        }
+        if ret.is_some() || params.iter().chain(&outs).any(Option::is_some) {
+            let f = Arc::make_mut(&mut f);
+            f.ret_domain = f.ret_domain.or(ret);
+            for (now, of) in [(&mut f.arg_domains, params), (&mut f.out_domains, outs)] {
+                now.resize(of.len(), None);
+                now.iter_mut().zip(of).for_each(|(d, o)| *d = d.or(o));
+            }
+        }
+        Ok(Some((f, out)))
     }
 
     /// The input collation (`fn_input_collation`) of a call with `args`: what its collatable
@@ -9089,7 +9217,10 @@ impl Binder<'_, '_> {
         lvl.barrier = true;
         lvl.fn_name = fdef.name.clone();
         lvl.params = args.to_vec();
-        lvl.inline_args = std::mem::take(&mut self.fold_args);
+        lvl.fn_arg_domains = (0..args.len()).map(|i| fdef.arg_domain(i)).collect();
+        // (A constant doesn't say that it is of a domain, `domain_lost`.)
+        let apart = |mode: &super::decisions::Mode| matches!(mode, super::decisions::Mode::Stored(d) if d.tells_domains_apart());
+        lvl.inline_args = std::mem::take(&mut self.fold_args) && !(lvl.fn_arg_domains.iter().any(Option::is_some) && apart(&self.mode));
         lvl.param_colls = Some(self.param_collations(fdef, args));
         lvl.fn_args = Some(
             fdef.args
@@ -10077,9 +10208,14 @@ impl Binder<'_, '_> {
                     cols[0].ty = ty.clone();
                     Expr::Row(vec![e], ty)
                 }
+                // (coerce_type leaves a value of the type as it is, a char(4) that a function returning char gives too: a table made
+                // from the call has the length.)
+                DataType::Bpchar(-1) if col.same_base(&ret) => e,
                 _ => b.coerce_result(e, &ret, "result")?,
             };
-            if let Some(d) = fdef.ret_domain {
+            if let Some(d) = fdef.ret_domain
+                && cols.first().is_none_or(|c| c.domain != Some(d))
+            {
                 e = b.domain_check(e, d)?;
             }
             Plan::Project {
@@ -10285,19 +10421,26 @@ impl Binder<'_, '_> {
         use crate::sql::plan::SqlFnPlace;
         let f = &*c.func;
         let consts = argument_values(args, &c.arg_types, c.coll.as_deref());
-        let mut b = Binder::new(ctx, Vec::new());
-        b.sql_fn_statement = true;
-        let prev = b.fold_err.replace(Vec::new());
-        b.fold_args = true;
-        let r = match &c.place {
-            SqlFnPlace::Scalar => b.scalar_fn_body(f, &consts),
-            SqlFnPlace::Srf => b.srf_fn_body(f, &consts),
-            SqlFnPlace::From { name } => b.range_fn_body(f, &consts, name, &mut None),
-            SqlFnPlace::FromCols { cols, record } => {
-                b.coldef_fn_body(f, &consts, cols.clone(), *record, &mut None)
-            }
+        let bound = |fold: bool| {
+            let mut b = Binder::new(ctx, Vec::new());
+            b.sql_fn_statement = true;
+            let prev = b.fold_err.replace(Vec::new());
+            b.fold_args = fold;
+            let r = match &c.place {
+                SqlFnPlace::Scalar => b.scalar_fn_body(f, &consts),
+                SqlFnPlace::Srf => b.srf_fn_body(f, &consts),
+                SqlFnPlace::From { name } => b.range_fn_body(f, &consts, name, &mut None),
+                SqlFnPlace::FromCols { cols, record } => {
+                    b.coldef_fn_body(f, &consts, cols.clone(), *record, &mut None)
+                }
+            };
+            let pending = std::mem::replace(&mut b.fold_err, prev).unwrap_or_default();
+            (b, r, pending)
         };
-        let pending = std::mem::replace(&mut b.fold_err, prev).unwrap_or_default();
+        let (mut b, mut r, mut pending) = bound(true);
+        if b.domain_lost.get() {
+            (b, r, pending) = bound(false);
+        }
         let (plan, _) = r?;
         if !pending.is_empty()
             && let Some(e) = super::fold::first_error(&super::settled(&plan), &pending, ctx)
@@ -10641,6 +10784,8 @@ fn resolve_polymorphic(
     params: &[(Option<String>, DataType, Option<crate::catalog::Def>)],
     args: &[Expr],
     written: &[DataType],
+    // (`Binder::one_domain`. What isn't one stands for a type of no length: `f(v, 'long')` over a varchar(2) isn't cut to it. None: not asked.)
+    one_domain: Option<[Option<u32>; 2]>,
 ) -> Result<Arc<crate::catalog::Function>> {
     use DataType as D;
     use crate::types::range::{RangeType, builtin_for_subtype};
@@ -10667,7 +10812,10 @@ fn resolve_polymorphic(
             D::AnyCompatibleMultirange => (family2, compat_mrng) = (true, true),
             _ => continue,
         }
-        let t = a.ty();
+        let t = match one_domain {
+            Some(one) if one[func::is_compatible(&p.1) as usize].is_none() => a.ty().without_typmod(),
+            _ => a.ty(),
+        };
         if matches!(t, D::Unknown) || matches!(written.get(i), Some(D::Unknown)) {
             continue;
         }
