@@ -758,6 +758,9 @@ pub struct ExecCtx<'a> {
     /// The first error a user function's call raised while the planner ran it for an
     /// estimate (`estimate_call`): the planning's error (`take_estimate_error`).
     est_error: RefCell<Option<Error>>,
+    /// The first fault of the planner's own (`fail_estimate`): a plan it made is wrong, and nobody may run it. Apart from
+    /// `est_error`, which says nothing of the plan: a function's error is the statement's only where 18.6 plans that part too.
+    plan_fault: RefCell<Option<Error>>,
     /// The tree made for the plan this statement runs, for what its nodes ask of it
     /// (`explain::KeptLevel`).
     pub(crate) kept_level: RefCell<Option<crate::sql::explain::KeptLevel>>,
@@ -1463,6 +1466,7 @@ impl<'a> ExecCtx<'a> {
             subq_cache: RefCell::new(HashMap::default()),
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
+            plan_fault: RefCell::new(None),
             subquery_estimates: Default::default(),
             kept_level: Default::default(),
             est_defer: Default::default(),
@@ -1690,6 +1694,7 @@ impl<'a> ExecCtx<'a> {
             subq_cache: RefCell::new(HashMap::default()),
             bound_calls: RefCell::new(HashMap::default()),
             est_error: RefCell::new(None),
+            plan_fault: RefCell::new(None),
             subquery_estimates: Default::default(),
             kept_level: Default::default(),
             est_defer: Default::default(),
@@ -2341,18 +2346,24 @@ impl<'a> ExecCtx<'a> {
     /// Whether an estimate made now is the statement's: not while it is only prepared
     /// (`defer_estimates`), nor once a function's call failed (`estimate_call`).
     pub(crate) fn estimates_settled(&self) -> bool {
-        !self.est_defer.get().0 && self.est_error.borrow().is_none()
+        !self.est_defer.get().0 && self.est_error.borrow().is_none() && self.plan_fault.borrow().is_none()
     }
 
-    /// Planning can't go on: it fails with `e` (`take_estimate_error`).
+    /// Planning can't go on: it fails with `e` (`take_plan_fault`).
     pub(crate) fn fail_estimate(&self, e: impl FnOnce() -> Error) {
-        self.est_error.borrow_mut().get_or_insert_with(e);
+        self.plan_fault.borrow_mut().get_or_insert_with(e);
+    }
+
+    /// The planner's own fault (`fail_estimate`), taken: every plan it may be in fails with it, one of a part of the statement
+    /// 18.6 doesn't plan too.
+    pub(crate) fn take_plan_fault(&self) -> Option<Error> {
+        self.plan_fault.borrow_mut().take()
     }
 
     /// The error a user function's call raised while the planner ran it for an estimate
     /// (`estimate_call`), taken: the statement's planning fails with it.
     pub fn take_estimate_error(&self) -> Option<Error> {
-        self.est_error.borrow_mut().take()
+        self.take_plan_fault().or_else(|| self.est_error.borrow_mut().take())
     }
 
     /// The error a partition key's comparison function raised while the statement was planned
