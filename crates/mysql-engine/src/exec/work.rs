@@ -296,11 +296,16 @@ pub(crate) struct Evaluation {
     turns: Arc<Turns>,
     /// When others last had the thread.
     given: Mutex<Instant>,
+    /// When the last call began that isn't worth an error.
+    short: Mutex<Option<Instant>>,
 }
+
+/// So long such a call is a short one, however often it gives its thread to others meanwhile. (16 MB take a function up to a second.)
+pub(super) const SHORT_CALL: Duration = Duration::from_secs(1);
 
 impl Evaluation {
     pub fn new(budget: Arc<Budget>, killer: Killer, turns: Arc<Turns>) -> Evaluation {
-        Evaluation { budget, killer, turns, given: Mutex::new(Instant::now()) }
+        Evaluation { budget, killer, turns, given: Mutex::new(Instant::now()), short: Mutex::new(None) }
     }
 
     /// Whatever else this worker thread has to do goes on on another one, and this one keeps the call.
@@ -357,7 +362,7 @@ impl Host for Evaluation {
         let held = self.given.lock().unwrap().elapsed();
         if held < turns::HOLD {
             Ok(())
-        } else if self.killer.place().is_without() {
+        } else if self.killer.place().is_without() || self.short.lock().unwrap().is_some_and(|began| began.elapsed() < SHORT_CALL) {
             self.give_way_if_there_is_room()
         } else {
             self.give_way()
@@ -365,10 +370,12 @@ impl Host for Evaluation {
     }
 
     fn aside_if_there_is_room(&self) -> Result<()> {
+        *self.short.lock().unwrap() = Some(Instant::now());
         self.give_way_if_there_is_room()
     }
 
     fn aside(&self) -> Result<()> {
+        *self.short.lock().unwrap() = None;
         self.killer.place().is_short(false);
         self.give_way()
     }

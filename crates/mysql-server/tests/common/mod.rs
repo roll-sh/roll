@@ -547,6 +547,12 @@ pub async fn with_tls<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(i
     c
 }
 
+tokio::task_local! {
+    /// So long this task's clients wait for a packet, if it isn't [`IN_TIME`].
+    pub static PATIENCE: Duration;
+}
+const IN_TIME: Duration = Duration::from_secs(20);
+
 /// A client by hand.
 pub struct Client<S = TcpStream> {
     pub io: S,
@@ -642,7 +648,7 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Client<S> {
             self.io.read_exact(&mut p).await.ok()?;
             Some(p)
         };
-        tokio::time::timeout(Duration::from_secs(20), read).await.expect("an answer in time")
+        tokio::time::timeout(PATIENCE.try_with(|p| *p).unwrap_or(IN_TIME), read).await.expect("an answer in time")
     }
 
     pub async fn command(&mut self, payload: &[u8]) {

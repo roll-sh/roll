@@ -570,6 +570,11 @@ functions as many as before. One customer alone gets nearly twice as many of tho
 before. 99% of the calls take less than 0.5 s with eight at once and 2 s with thirty-two, where it was 2.4 to 7.7 s (two processors,
 29 December 2026, medians of eight runs).
 
+**Where a machine has far too much to do, answers take longer than without all this**: about a quarter, for clients in long calls of
+functions with three such nodes on one machine of four processors (a debug build, x86-64 and arm64, 29 December 2026; half under
+19 s where it was 15.6 on x86-64, and 13.9 where it was 11.6 on arm64). Nobody stands still there: while somebody waited, the
+next was let in after 3 s at most, when all places were in long calls.
+
 Beside customers whose statements are long calls of functions, with pieces of 60 to 300 ms (`QUOTE` 18 times in one another), a
 customer's join takes 1.09 and 1.12 times as long as its fair share of two processors would let it, beside six such customers
 and beside thirty (arm64; on x86-64 1.21 and 1.23 in one measurement and 1.61 and 1.76 in another, on other machines; medians of
