@@ -18,6 +18,8 @@ import type { Plugin, Rolldown } from "vite";
 const A_FILE = 4 * 1024;
 /** How much each first load counts: one with a budget (weight-budget.json), what people open most, a page (what Home opens by itself too), and what's loaded when it's needed. */
 const BUDGET = 60;
+/** A repository's page: public, what someone outside the team sees first, so it takes on the least that only other pages need. */
+const REPO = 90;
 const OFTEN = 6;
 const PAGE = 1;
 const LATER = 0.2;
@@ -73,7 +75,7 @@ function plan(any: string, get: Get): Map<string, string> {
     const is = (match: RegExp) => match.test(r);
     const [under, weight] =
       r === entry || is(/\/routes\/(?:dashboard\/index|\$owner\/\$repo\/(?:index|changes\/\$number))\.tsx\?/)
-        ? [[], BUDGET]
+        ? [[], is(/\/\$repo\/index\.tsx\?/) ? REPO : BUDGET]
         : is(/\/routes\/dashboard\/projects\/\$id\.tsx\?/)
           ? [[], OFTEN]
           : is(/\/components\/resource\/\w+\/page\.tsx$/)

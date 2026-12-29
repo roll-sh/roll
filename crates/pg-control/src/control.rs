@@ -37,6 +37,12 @@ pub enum ControlError {
     Conflict(String),
     #[error("{0}")]
     Forbidden(String),
+    /// Its compute sleeps, and whoever asked didn't want it woken.
+    #[error("{0}")]
+    Asleep(String),
+    /// The database can't answer right now (a lock, or it ran out of time).
+    #[error("{0}")]
+    Busy(String),
     /// Another node's to do, or nobody's right now ([`crate::cluster`]).
     #[error("{0}")]
     Elsewhere(String),
@@ -566,6 +572,9 @@ impl Control {
         let _held = lock.lock().await;
         let ep = self.endpoint_or_404(endpoint_id)?;
         self.pooler_ready.lock().unwrap().remove(endpoint_id);
+        if self.runs(&ep.project_id) {
+            self.keep_schema(&ep).await;
+        }
         self.driver.stop(endpoint_id).await?;
         if ep.is_primary() {
             // A clean shutdown streams its final WAL to the safekeeper before the socket closes.
@@ -776,10 +785,15 @@ impl Control {
             data_dir: None,
             app_password: None,
         };
+        // (An emptied branch's tables have none of the parent's rows or sizes.)
+        let as_it_is = matches!(at, None | Some(Target::Latest)) && !schema_only;
         if self.driver.engine().is_some() {
             self.fork_branch(&parent, &parent_ep, &branch, at, schema_only).await?;
             self.store.insert_branch(&branch)?;
             self.insert_endpoint(project_id, &branch.id, READ_WRITE)?;
+            if as_it_is {
+                self.hand_down_schema(&parent.id, &branch.id).await;
+            }
             return Ok(branch);
         }
         let dest = self.config.data_path(branch.dir_name());
@@ -814,6 +828,9 @@ impl Control {
         }
         self.store.insert_branch(&branch)?;
         self.insert_endpoint(project_id, &branch.id, READ_WRITE)?;
+        if as_it_is {
+            self.hand_down_schema(&parent.id, &branch.id).await;
+        }
         Ok(branch)
     }
 
@@ -1704,16 +1721,16 @@ async fn read_only(reader: &tokio_postgres::Client, sql: &str, bound: Option<Bou
 /// What [`run_sql`] runs: `sql`, as `as_`, shown as `app`. `first`: a batch run on the same
 /// session before it ([`Control::query_internal_after`]); only roll's own SQL has one. `db`: the
 /// database, `main` but for roll's own SQL in another ([`Control::query_internal_in`]).
-struct Run<'a> {
-    first: Option<&'a str>,
-    sql: &'a str,
-    as_: SqlAs,
-    app: &'a str,
-    db: &'a str,
-    bound: Option<Bound>,
+pub(crate) struct Run<'a> {
+    pub(crate) first: Option<&'a str>,
+    pub(crate) sql: &'a str,
+    pub(crate) as_: SqlAs,
+    pub(crate) app: &'a str,
+    pub(crate) db: &'a str,
+    pub(crate) bound: Option<Bound>,
 }
 
-async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, run: Run<'_>, notices: &mut Vec<String>) -> Result<(Vec<tokio_postgres::SimpleQueryMessage>, bool)> {
+pub(crate) async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, run: Run<'_>, notices: &mut Vec<String>) -> Result<(Vec<tokio_postgres::SimpleQueryMessage>, bool)> {
     let Run { first, sql, as_, app, db, bound } = run;
     let db = if as_ == SqlAs::Internal { db } else { "main" };
     let conn = |user: &str, password: &str| {

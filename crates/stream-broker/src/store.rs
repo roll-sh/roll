@@ -1312,4 +1312,48 @@ mod tests {
         assert!(s.tenure("st_a").is_none(), "whoever takes the stream next starts from what's there");
         assert_eq!(s.wal("st_a").unwrap().len(), 2);
     }
+    /// What an owner writes while the next one claims is read by that one, or never there.
+    /// (Postgres only: SQLite has one writer at a time.)
+    #[test]
+    fn a_claim_sees_every_write_that_stands() {
+        if std::env::var_os(code_sql::TEST_DATABASE_ENV).is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("stream.db")), "streams").unwrap();
+        let (a, b) = (Store::on(db.clone(), true).unwrap(), Store::on(db, true).unwrap());
+        for (table, insert) in [
+            ("wal", "INSERT INTO wal (stream_id, seq, key, ends, bytes, created_at) VALUES (?1, 1, 'k', '[]', 1, 1)"),
+            ("topics", "INSERT INTO topics (id, stream_id, name, partitions, configs, created_at) VALUES ('00000000-0000-0000-0000-000000000009', ?1, 'late', 1, '{}', 1)"),
+            ("txns", "INSERT INTO txns (stream_id, txn_id, producer_id, epoch, state, timeout_ms, partitions, groups, started_at, updated_at) VALUES (?1, 't', 1, 0, 'Ongoing', 1, '{}', '[]', 1, 1)"),
+        ] {
+            let id = format!("st_{table}");
+            stream(&a, &id);
+            a.claim(&id, "a").unwrap();
+            let count = || b.read(|c| c.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE stream_id = ?1"), params![id], |r| r.get::<_, i64>(0))).unwrap();
+            let (wrote, has_written) = std::sync::mpsc::channel();
+            let (go_on, goes_on) = std::sync::mpsc::channel();
+            std::thread::scope(|sc| {
+                let (a, id) = (&a, &id);
+                let old = sc.spawn(move || {
+                    let mut first = true;
+                    a.fenced(id, |c| {
+                        c.execute(insert, params![id])?;
+                        if std::mem::take(&mut first) {
+                            wrote.send(()).unwrap();
+                            // (Not for ever: a claim may as well wait for this write.)
+                            let _ = goes_on.recv_timeout(std::time::Duration::from_secs(5));
+                        }
+                        Ok(())
+                    })
+                });
+                has_written.recv().unwrap();
+                b.claim(id, "b").unwrap();
+                let seen = count();
+                let _ = go_on.send(());
+                let stands = old.join().unwrap().is_ok() as i64;
+                assert_eq!((seen, count()), (stands, stands), "{table}: what the next owner saw, and what's there");
+            });
+        }
+    }
 }

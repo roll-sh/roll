@@ -12,7 +12,7 @@
  */
 
 import type { BotColor, BotCreate, BotOptions, HomeOption } from "./bots-api";
-import { roleInstructions, TEMPLATES, type BotTemplate } from "./bot-templates";
+import { roleInstructions, TEMPLATES, withJob, type BotTemplate } from "./bot-templates";
 
 export interface Look {
   name: string;
@@ -24,6 +24,8 @@ export interface Look {
   /** Its role (the engineer when none is picked). */
   template: BotTemplate["id"] | null;
   fullAccess: boolean;
+  /** Exactly what it has to do, in the maker's words: it opens its job description. */
+  job?: string;
 }
 
 /** The home a new bot starts on: the Management role when a machine has it (docs/code/agents.md, "Roles"). */
@@ -50,7 +52,7 @@ export function newBotDraft(look: Look, options: BotOptions, personal: boolean):
     effort: t && model?.efforts.includes(t.effort) ? t.effort : effort,
     credential: "inherit",
     home: home?.home ?? { kind: "sandbox" },
-    instructions: t && (!role || t.role === role) ? t.instructions : roleInstructions(role),
+    instructions: withJob(look.job ?? "", t && (!role || t.role === role) ? t.instructions : roleInstructions(role)),
     access: look.fullAccess ? { mode: "full" } : [],
   };
 }

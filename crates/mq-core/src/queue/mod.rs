@@ -79,6 +79,10 @@ pub trait ConsumerSink: Send + Sync {
     fn deliver(&self, d: Delivery);
     /// The broker cancelled the consumer (queue deleted, moved, or failed over).
     fn cancelled(&self, tag: &str);
+    /// Of what it was handed, what its client hasn't got as far as is known here: that isn't a delivery yet.
+    fn unseen(&self) -> Vec<u64> {
+        Vec::new()
+    }
     /// Single active consumer: this consumer became (in)active.
     fn activated(&self, _tag: &str, _active: bool) {}
     /// A delivery wasn't acknowledged within the consumer timeout.

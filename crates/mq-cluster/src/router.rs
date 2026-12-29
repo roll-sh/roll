@@ -104,6 +104,8 @@ struct Reg {
     /// Remote subscriptions: deliveries waiting for channel credit, and where to grant more.
     buf: Mutex<VecDeque<Delivery>>,
     sub: Mutex<Option<(u64, Weak<Peer>)>>,
+    /// The client doesn't want any more: what still comes stays in `buf`, and goes back.
+    cancelled: AtomicBool,
     ctl: mpsc::UnboundedSender<Ctl>,
 }
 
@@ -114,7 +116,7 @@ impl Reg {
     fn drain(&self) {
         let mut n = 0;
         loop {
-            if !self.spec.sink.has_credit() {
+            if self.cancelled.load(Ordering::Acquire) || !self.spec.sink.has_credit() {
                 break;
             }
             let Some(d) = self.buf.lock().pop_front() else { break };
@@ -821,11 +823,20 @@ impl Router {
     /// Returns true when the router should stop.
     async fn handle(&mut self, cmd: QueueCmd) -> bool {
         if matches!(self.target, Target::None) {
-            if let QueueCmd::Wake = cmd {
-                if let Some(me) = self.me.upgrade() {
-                    me.woke();
+            match cmd {
+                QueueCmd::Wake => {
+                    if let Some(me) = self.me.upgrade() {
+                        me.woke();
+                    }
+                    return false;
                 }
-                return false;
+                // Nothing runs here, and it doesn't matter where it does. (A node's queues stop one
+                // after the other: with a lease store that doesn't answer, each would wait for that.)
+                QueueCmd::Stop { reply } => {
+                    let _ = reply.send(());
+                    return true;
+                }
+                _ => {}
             }
             let _ = self.resolve(false).await;
         }
@@ -845,7 +856,7 @@ impl Router {
                 }
             }
             (_, QueueCmd::Consume { spec, reply }) => {
-                let reg = Arc::new(Reg { spec: (*spec).clone(), me: self.me.clone(), buf: Mutex::default(), sub: Mutex::default(), ctl: self.ctl_tx.clone() });
+                let reg = Arc::new(Reg { spec: (*spec).clone(), me: self.me.clone(), buf: Mutex::default(), sub: Mutex::default(), cancelled: AtomicBool::new(false), ctl: self.ctl_tx.clone() });
                 let r = self.register(&reg).await;
                 if r.is_ok() {
                     self.regs.insert((spec.channel, spec.tag.clone()), reg);
@@ -863,9 +874,20 @@ impl Router {
                     }
                     Target::Remote(peer) => {
                         let sub = reg.as_ref().and_then(|r| r.sub.lock().take()).map(|s| s.0).unwrap_or(0);
-                        peer.unsubscribe(sub);
-                        let req = Req::Cancel { q: self.key.clone(), sub, channel: c.ns(channel), tag: tag.to_string() };
+                        if let Some(r) = &reg {
+                            r.cancelled.store(true, Ordering::Release);
+                        }
+                        let (q, channel, owner) = (self.key.clone(), c.ns(channel), peer.clone());
+                        let req = Req::Cancel { q: q.clone(), sub, channel, tag: tag.to_string() };
                         let fut = self.remote(&peer, req, vec![], move |rep| {
+                            // What the owner had sent before it heard of this is here now. It counts as
+                            // handed out there, and the client's channel doesn't know of it: this
+                            // node gives it back.
+                            owner.unsubscribe(sub);
+                            let seqs: Vec<u64> = reg.map(|r| r.buf.lock().drain(..).map(|d| d.seq).collect()).unwrap_or_default();
+                            if !seqs.is_empty() {
+                                owner.send(&Req::Release { q, channel, seqs });
+                            }
                             if let Some(reply) = reply {
                                 let _ = reply.send(matches!(rep, Reply::Ok(..)));
                             }
@@ -1399,9 +1421,18 @@ pub(crate) struct RemoteSink {
     pub tx: mpsc::Sender<crate::rpc::Frame>,
     pub credit: AtomicU32,
     pub paused: Arc<AtomicBool>,
+    /// Sent, and not granted anew yet: waiting at that node, or on the way there. The client has the ones before.
+    pub sent: Mutex<VecDeque<u64>>,
 }
 
 impl RemoteSink {
+    /// The client has got `n` more.
+    pub(crate) fn grant(&self, n: u32) {
+        let mut sent = self.sent.lock();
+        let n = (n as usize).min(sent.len());
+        sent.drain(..n);
+    }
+
     fn push(&self, ev: Push, blobs: Vec<Bytes>) {
         let head = serde_json::to_value(ev).unwrap_or(Value::Null);
         let _ = self.tx.try_send(crate::rpc::Frame { kind: crate::rpc::PUSH, id: 0, head, blobs });
@@ -1414,6 +1445,7 @@ impl ConsumerSink for RemoteSink {
     }
     fn deliver(&self, d: Delivery) {
         let _ = self.credit.try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
+        self.sent.lock().push_back(d.seq);
         let ev = Push::Deliver { sub: self.sub, seq: d.seq, redelivered: d.redelivered, delivery_count: d.delivery_count, remaining: d.remaining };
         self.push(ev, vec![encode_msg(&d.msg)]);
     }
@@ -1421,6 +1453,9 @@ impl ConsumerSink for RemoteSink {
         if !self.paused.load(Ordering::Acquire) {
             self.push(Push::Cancelled { sub: self.sub }, vec![]);
         }
+    }
+    fn unseen(&self) -> Vec<u64> {
+        self.sent.lock().iter().copied().collect()
     }
     fn activated(&self, _tag: &str, active: bool) {
         self.push(Push::Activated { sub: self.sub, active }, vec![]);

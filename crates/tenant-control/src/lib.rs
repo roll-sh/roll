@@ -12,6 +12,7 @@
 //! - A lease is taken by the first request that needs the data and given back once it's unused.
 
 pub mod api;
+mod batch;
 mod billing;
 mod catalog;
 mod cluster;
@@ -31,7 +32,7 @@ pub use error::{Error, Result, UNOPENED, unopened};
 pub use history::{Cuts, Shorter};
 pub use limits::{Allowance, Allowances, For, Held, Limits, Room, Standing};
 pub use notice::{Mail, Notify};
-pub use usage::{Day, Totals, Usage, Used, count};
+pub use usage::{Closed, Day, Totals, Usage, Used, count};
 
 /// What tells the two products apart here.
 #[derive(Clone, Copy, Debug)]

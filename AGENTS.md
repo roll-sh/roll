@@ -12,7 +12,10 @@ Monorepo for roll, serverless infrastructure. Use pnpm for the web side (`apps/*
   - The same mark is used in the header, sidebar, favicon, avatar and every other place where the logo appears. Don't invent variants.
   - It has to be recognisable at 16px.
 - **The dot globe (`RollMark`) is a hero/status visual, not the logo.** Use it big: hero sections, loading screens and status. Never put it in a header.
-- **A bot's avatar is a face in a hexagon** (`BotAvatar`, `apps/dashboard/src/lib/bot-face.ts`), never a field of dots like a person's or an org's, and it always has the "bot" chip beside its name.
+- **A bot's avatar is a face in a hexagon** (`BotAvatar`, `apps/dashboard/src/lib/bot-face.ts`), never blocks like a person's or an org's, and it always has the "bot" chip beside its name.
+- **A person's or an org's default picture is blocks** (at the user's request; `Portrait`, `apps/dashboard/src/lib/portrait.ts`):
+  one solid mirrored figure on a 5×5 grid, in one of ten colours, both from the name. A person's is
+  round, an org's a rounded square. It's the same everywhere and at every size: never a letter or an icon instead, never grey.
 - Geometry lives in `packages/brand/src/geometry.ts`.
   - Never redraw the mark by hand.
   - For static output, use `horizonSvg`, `avatarSvg` and `markSvg`.
