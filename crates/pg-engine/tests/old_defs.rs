@@ -171,7 +171,10 @@ fn what_cannot_be_printed_is_closed_and_fails() {
          create function f() returns setof int begin atomic select k.x from h, unnest(h.arr) k; end",
     )
     .unwrap();
-    s.query("alter table a drop column x").unwrap();
+    // (Refused, for all five read it: `scoped_dependents` finds what reads a field of a row by the name of the table that holds
+    // it. Without what pg_depend says of it, it goes.)
+    assert_eq!(ask(&mut s, "alter table a drop column x"), "cannot drop column x of table a because other objects depend on it");
+    s.query("delete from pg_depend where refobjid = 'a'::regclass and refobjsubid = 3; alter table a drop column x").unwrap();
     let policy = |s: &mut Session, name: &str| ask(s, &format!("select pg_get_expr(polqual, polrelid) from pg_policy where polname = '{name}'"));
     let (p1, p2) = (policy(&mut s, "p1"), policy(&mut s, "p2"));
     let shown = [p1.clone(), ask(&mut s, "select substr(pg_get_viewdef('m'::regclass), 9)"), ask(&mut s, "select pg_get_ruledef(oid) from pg_rewrite where rulename = 'r'")];
