@@ -2,8 +2,8 @@
 //! answered must not get less, nor how long it takes much longer. What they need and how long they compute was measured (roll mysql, 28 Dec 2026, a node of 512 MB,
 //! 96 for a database); what a place does with its memory is `mysql-engine/src/exec/place.rs`, here in a few lines.
 //!
-//! Not in it: row locks, what sessions and transactions keep, and transactions that have only two seconds. The processors are
-//! four, shared evenly.
+//! Of row locks there is only one, that somebody who has the memory wants; not in it is what sessions and transactions keep.
+//! The processors are four, shared evenly.
 
 use budget::line::{InMiddle, InQueue, Line, NEXT, Refused};
 use budget::{Budget, Full, Hold, Share, Spares, Who};
@@ -17,11 +17,14 @@ const MB: f64 = (1 << 20) as f64;
 const STEP: f64 = 0.01;
 /// So many seconds one place is waited for in the queue, all of them, and in the middle.
 const ONE: f64 = 30.0;
+/// For places, and in the middle, if its transaction has locks.
+const WITH_LOCKS: (f64, f64) = (10.0, 0.7);
+const NO_LOCKS: usize = usize::MAX;
 const IN_ALL: f64 = 40.0;
 const MIDDLE: f64 = 10.0;
 
 /// In MB and seconds: its text, what it needs until it can't begin again, and what its trigger needs then; how long it computes
-/// for either, and sleeps in the end.
+/// for either, and sleeps in the end; below 0, it wants a row then, which the first of the next kind has locked.
 #[derive(Clone, Copy)]
 struct Kind(f64, f64, f64, f64, f64, f64);
 
@@ -35,6 +38,12 @@ const COMPILED: Kind = Kind(0.03, 2.4, 0.6, 0.05, 0.02, 0.1);
 /// Two large lists, one of them in the trigger: 80,000 and 85,000; 40,000 and 60,000.
 const TWO: Kind = Kind(0.5, 38.0, 37.0, 1.0, 1.0, 0.1);
 const MID: Kind = Kind(0.25, 19.0, 26.0, 0.5, 0.8, 0.1);
+/// A sort of long rows on a slow machine; one that needs 20 MB; and one that has 85 MB and wants a row then.
+const SORTS: Kind = Kind(0.0, 3.3, 0.0, 0.29, 0.0, 0.0);
+/// One of many that have their memory at once, share the processors and are through at the same moment, on a very slow machine.
+const TOGETHER: Kind = Kind(0.0, 3.1, 0.0, 0.01, 0.0, 3.2);
+const TWENTY: Kind = Kind(0.0, 20.0, 0.0, 0.4, 0.0, 0.0);
+const WANTS: Kind = Kind(0.0, 85.0, 0.0, 0.3, 0.0, -1.0);
 /// A SELECT with a list of so many thousand.
 const fn list(n: f64) -> Kind {
     Kind(n * 0.0068, n * 0.482, 0.0, n / 185.0, 0.0, 0.0)
@@ -47,6 +56,7 @@ enum Does<'a> {
     Queues { got: Pin<Box<dyn Future<Output = Result<Hold, Full>> + 'a>>, waits: InQueue<'a>, since: f64, looks: f64 },
     Middle(f64),
     Sleeps(f64),
+    Wants,
     Over(bool),
 }
 
@@ -64,6 +74,8 @@ struct Statement<'a> {
     waited: f64,
     /// When it came, until it's counted.
     came: Option<f64>,
+    /// Which kind of the case it is.
+    of: usize,
 }
 
 impl Statement<'_> {
@@ -131,6 +143,8 @@ struct Case {
     /// What they hold is definitions that are all in use.
     definitions: bool,
     says: &'static [(Kind, usize, usize)],
+    /// The kinds from this one on have locks; they come half a second after those that have none.
+    locks: usize,
     /// Held by no statement all the while, in the first database: a compiled trigger in use, or what sessions keep.
     spare: usize,
     /// Each connection says it again and again for so many seconds.
@@ -165,11 +179,11 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
     let who = |d: usize| Who::new(&format!("d{d}"), &format!("d{d}"));
     let spare = node.take(&who(0), case.spare << 20).unwrap();
     let mut all: Vec<Statement<'_>> = vec![];
-    for &(k, databases, each) in case.says {
+    for (of, &(k, databases, each)) in case.says.iter().enumerate() {
         for database in (0..databases).flat_map(|d| (0..each).map(move |_| d)) {
             let kind = Kind(k.0, random.about(k.1, 0.05), random.about(k.2, 0.05), random.about(k.3, 0.4), random.about(k.4, 0.4), k.5);
             let who = who(database);
-            all.push(Statement { kind, database, has: node.nothing(&who), who, does: Does::Comes(random.next() * 0.05), kept: None, waits: None, since: 0.0, lacks: 0, tries: 0, waited: 0.0, came: None });
+            all.push(Statement { kind, database, has: node.nothing(&who), who, does: Does::Comes(random.next() * 0.05 + if of >= case.locks && of > 0 { 0.5 } else { 0.0 }), of, kept: None, waits: None, since: 0.0, lacks: 0, tries: 0, waited: 0.0, came: None });
         }
     }
     let (began, mut t, mut last, mut answered) = (Instant::now(), 0.0, 0.0f64, 0);
@@ -194,8 +208,11 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
                 }
             }
         }
+        let is_wanted = all.iter().find(|s| s.of == 1).is_some_and(|s| !matches!(s.does, Does::Over(_)));
+        let lock_waits = all.iter().any(|s| matches!(s.does, Does::Wants));
         for i in order {
-            let database = all[i].database;
+            let (database, has_locks) = (all[i].database, all[i].of >= case.locks);
+            let (one, in_all, middle) = if has_locks { (WITH_LOCKS.0, WITH_LOCKS.0, WITH_LOCKS.1) } else { (ONE, IN_ALL, MIDDLE) };
             let line = &lines[database];
             let theirs = all.iter().filter(|s| s.database == database).map(Statement::holds).sum::<usize>();
             let s = &mut all[i];
@@ -217,7 +234,7 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
                             (false, false) => Does::Computes(true, 0.0),
                             (false, true) => {
                                 s.waits = None;
-                                Does::Sleeps(t + sleeps)
+                                if sleeps < 0.0 { Does::Wants } else { Does::Sleeps(t + sleeps) }
                             }
                         };
                     } else if in_trigger {
@@ -240,27 +257,29 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
                         let (wanted, text) = (mb(needs * far), mb(text));
                         // (What is in use of the spare is held by no statement here.)
                         let all = (96usize << 20).saturating_sub(text + if database == 0 { spare.size() } else { 0 });
-                        if all <= wanted || s.waited >= IN_ALL {
+                        if all <= wanted || s.waited >= in_all {
                             s.is_over(false);
                             continue;
                         }
                         let refused = Refused { wanted, text, again: s.tries > 1, all, in_use: s.has.spare_in_use() };
                         let asks = line.asks(refused, &s.has, theirs - before + text);
                         let room = node.nothing(&s.who);
-                        let until = tokio::time::Instant::now() + Duration::from_secs_f64((IN_ALL - s.waited).min(ONE));
+                        let until = tokio::time::Instant::now() + Duration::from_secs_f64((in_all - s.waited).min(one));
                         s.does = Does::Queues { waits: line.queue(text, asks), got: Box::pin(async move { room.wait_for_place(asks, until).await }), since: t, looks: t };
                     }
                 }
                 Does::Queues { got, waits, since, looks } => match got.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
                     Poll::Ready(Ok(place)) => {
                         s.waited += t - *since;
+                        waits.got(began + Duration::from_secs_f64(t));
                         s.kept = Some(place);
                         s.does = Does::Computes(false, 0.0);
                     }
                     Poll::Ready(Err(_)) => s.is_over(false),
                     Poll::Pending if t >= *looks => {
                         *looks = t + NEXT.as_secs_f64();
-                        if waits.goes(&s.has, theirs, began + Duration::from_secs_f64(t)) {
+                        let at = |t| began + Duration::from_secs_f64(t);
+                        if waits.goes(&s.has, theirs, at(t)) || has_locks && lock_waits && waits.stands(at(*since), at(t)) {
                             s.is_over(false);
                         }
                     }
@@ -269,13 +288,14 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
                 Does::Middle(looks) if t >= *looks => {
                     *looks = t + 0.02;
                     let (waits, has) = (s.waits.as_mut().unwrap(), s.has.size());
-                    if t - s.since > MIDDLE || !waits.may(has, s.lacks, &s.has, theirs) {
+                    if t - s.since > middle || !waits.may(has, s.lacks, &s.has, theirs) {
                         s.is_over(false);
                     } else if waits.is_its_turn(i, s.lacks, |n| s.has.fits(n)) {
                         s.does = Does::Computes(true, 0.0);
                     }
                 }
                 Does::Sleeps(until) if *until <= t => s.is_over(true),
+                Does::Wants if !is_wanted => s.is_over(true),
                 _ => {}
             }
         }
@@ -290,7 +310,7 @@ async fn run(case: &Case, seed: u64) -> (usize, f64) {
 const NONE: (usize, f64) = (0, 0.0);
 
 const fn case(name: &'static str, others: (usize, f64), says: &'static [(Kind, usize, usize)], least: f64, within: f64) -> Case {
-    Case { name, others, definitions: false, says, spare: 0, again: 0.0, least, within }
+    Case { name, others, definitions: false, says, locks: NO_LOCKS, spare: 0, again: 0.0, least, within }
 }
 
 /// `least` is a little under what the rule of 28 Dec 2026 does with the first eight seeds, and `within` a fifth over it. The one
@@ -317,15 +337,23 @@ const CASES: &[Case] = &[
     case("ten databases with a list of 185,000 each", NONE, &[(list(185.0), 10, 1)], 10.0, 7.0),
     case("ten databases with three of two large lists each", NONE, &[(TWO, 10, 3)], 24.0, 43.0),
     case("ten databases with two of two lists and two of 150,000 each", NONE, &[(MID, 10, 2), (list(150.0), 10, 2)], 38.5, 25.0),
-    Case { name: "20 whose trigger is compiled and in use", others: NONE, definitions: false, says: &[(COMPILED, 1, 20)], spare: 24, again: 0.0, least: 20.0, within: 2.0 },
-    Case { name: "10 lists of 60,000 beside a compiled trigger in use", others: NONE, definitions: false, says: &[(list(60.0), 1, 10)], spare: 24, again: 0.0, least: 10.0, within: 5.0 },
-    Case { name: "sessions keep 36 MB: 8 lists of 100,000", others: NONE, definitions: false, says: &[(list(100.0), 1, 8)], spare: 36, again: 0.0, least: 7.9, within: 7.0 },
-    Case { name: "again and again, sessions keep 36 MB: 8 lists of 100,000", others: NONE, definitions: false, says: &[(list(100.0), 1, 8)], spare: 36, again: 40.0, least: 74.0, within: 8.0 },
+    Case { name: "20 whose trigger is compiled and in use", others: NONE, definitions: false, says: &[(COMPILED, 1, 20)], locks: NO_LOCKS, spare: 24, again: 0.0, least: 20.0, within: 2.0 },
+    Case { name: "10 lists of 60,000 beside a compiled trigger in use", others: NONE, definitions: false, says: &[(list(60.0), 1, 10)], locks: NO_LOCKS, spare: 24, again: 0.0, least: 10.0, within: 5.0 },
+    Case { name: "sessions keep 36 MB: 8 lists of 100,000", others: NONE, definitions: false, says: &[(list(100.0), 1, 8)], locks: NO_LOCKS, spare: 36, again: 0.0, least: 7.9, within: 7.0 },
+    Case { name: "again and again, sessions keep 36 MB: 8 lists of 100,000", others: NONE, definitions: false, says: &[(list(100.0), 1, 8)], locks: NO_LOCKS, spare: 36, again: 40.0, least: 74.0, within: 8.0 },
     // What everybody at one moment doesn't show: whether somebody is left standing while others come and go. (The first of
     // these is worse on a server than here: there about half of the lists are refused, whatever the order in the queue, as the
     // quick ones take all room that comes free.)
-    Case { name: "again and again: 12 quick beside 12 lists of 100,000", others: NONE, definitions: false, says: &[(QUICK, 1, 12), (list(100.0), 1, 12)], spare: 0, again: 40.0, least: 440.0, within: 25.0 },
-    Case { name: "again and again, others have 40 %: 6 small beside 6 lists of 30,000", others: (203, 0.0), definitions: false, says: &[(SMALL, 1, 6), (list(30.0), 1, 6)], spare: 0, again: 40.0, least: 150.0, within: 20.0 },
+    Case { name: "again and again: 12 quick beside 12 lists of 100,000", others: NONE, definitions: false, says: &[(QUICK, 1, 12), (list(100.0), 1, 12)], locks: NO_LOCKS, spare: 0, again: 40.0, least: 440.0, within: 25.0 },
+    // Those with locks wait for their turn (60 on a machine four times as slow; with two seconds for a place 44 were answered), but not
+    // when who has the memory wants a row of theirs (with ten seconds for a place that took 10.8 s).
+    Case { name: "with locks: 60 sorts of 3.3 MB", others: NONE, definitions: false, says: &[(SORTS, 1, 60)], locks: 0, spare: 0, again: 0.0, least: 60.0, within: 9.0 },
+    // Nobody gets a place for over three seconds here, and yet nothing stands still: nobody waits for a lock. (30 are answered if only
+    // the places are looked at. On a server that was up to 27 refused of 60, with 15 % of a processor.)
+    Case { name: "with locks: 60 of 3 MB, of whom those that fit are through at the same moment", others: NONE, definitions: false, says: &[(TOGETHER, 1, 60)], locks: 0, spare: 0, again: 0.0, least: 58.0, within: 16.0 },
+    Case { name: "with locks: 20 of 20 MB", others: NONE, definitions: false, says: &[(TWENTY, 1, 20)], locks: 0, spare: 0, again: 0.0, least: 19.5, within: 8.5 },
+    Case { name: "with locks: 6 of 20 MB, and who has 85 MB wants the row of one", others: NONE, definitions: false, says: &[(WANTS, 1, 1), (TWENTY, 1, 6)], locks: 1, spare: 0, again: 0.0, least: 2.5, within: 6.0 },
+    Case { name: "again and again, others have 40 %: 6 small beside 6 lists of 30,000", others: (203, 0.0), definitions: false, says: &[(SMALL, 1, 6), (list(30.0), 1, 6)], locks: NO_LOCKS, spare: 0, again: 40.0, least: 150.0, within: 20.0 },
 ];
 
 #[test]

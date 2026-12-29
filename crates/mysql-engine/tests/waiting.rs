@@ -417,7 +417,7 @@ async fn two_databases_never_wait_for_each_other() {
     }
 }
 
-/// A statement that waits to be parsed, and once more to run, has one time for both.
+/// A statement that waits to be parsed, and once more to run. With locks it has ten seconds for both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_that_waits_twice_waits_no_longer() {
     let n = Node::start().await;
@@ -432,13 +432,12 @@ async fn one_that_waits_twice_waits_no_longer() {
         much.shrink_to(26 << 20);
         much
     });
-    // (With locks it has two seconds.)
     assert_eq!(run(&mut s, "BEGIN; UPDATE t SET n = 1 WHERE id = 1").await, "");
     let began = Instant::now();
     let said = run(&mut s, &format!("SELECT COUNT(*) FROM t WHERE n IN ({})", list(150_000))).await;
     println!("one that waits twice: {said} after {:.1?}", began.elapsed());
     assert!(said.starts_with("1041 ") && said.contains("this node is busy"), "{said}");
-    assert!((1900..3200).contains(&began.elapsed().as_millis()), "after {:?}", began.elapsed());
+    assert!((9900..12000).contains(&began.elapsed().as_millis()), "after {:?}", began.elapsed());
     drop((gone.await.unwrap(), rest));
     assert_eq!(run(&mut s, "ROLLBACK").await, "");
 }
@@ -631,4 +630,76 @@ async fn one_whose_functions_never_fit_is_told_so() {
     let said = run(&mut n.session(Some("test")).await, "SELECT f9(1)").await;
     assert!(said.starts_with("1041") && said.contains("too large"), "{said}");
     assert_eq!(run(&mut n.session(Some("test")).await, "SELECT f1(1)").await, "1\n");
+}
+
+/// Who has locks waits for a place until it's their turn: six of whom one fits at a time, for most of a second each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_has_locks_waits_for_their_turn() {
+    let n = Node::with(16 << 20).await;
+    let mut s = n.session(Some("test")).await;
+    assert_eq!(run(&mut s, "INSERT INTO u SELECT id, n FROM t; INSERT INTO u SELECT id + 2, n FROM u; INSERT INTO u SELECT id + 4, n FROM u").await, "");
+    let list = list(18_000);
+    let one = |i| format!("BEGIN; UPDATE u SET n = 7 WHERE id = {}; SELECT COUNT(*) FROM t WHERE id = 1 AND SLEEP(0.8) = 0 AND n IN ({list}); COMMIT", i + 1);
+    let (said, took) = n.at_once(6, one).await;
+    println!("six with locks, one after the other: {took:.1?}");
+    assert_eq!(said, vec!["1\n"; 6], "after {took:?}");
+    assert!(took > Duration::from_secs(4), "they didn't wait for each other: {took:?}");
+    assert_eq!(run(&mut s, "SELECT COUNT(*) FROM u WHERE n = 7").await, "6\n");
+}
+
+/// But not for one who has the memory and waits for just these locks: then it goes long before its ten seconds.
+/// Killed, or when its client has gone, it goes at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_has_locks_goes_when_the_queue_stands() {
+    let n = Node::with(16 << 20).await;
+    let mut s = n.session(Some("test")).await;
+    assert_eq!(run(&mut s, "INSERT INTO u SELECT id, n FROM t").await, "");
+    let (list, before) = (list(18_000), n.room.0.held());
+    for ends in ["by itself", "killed", "its client goes"] {
+        let (mut a, mut b) = (n.session(Some("test")).await, n.session(Some("test")).await);
+        let id = run(&mut a, "BEGIN; UPDATE u SET n = 2 WHERE id = 1; SELECT CONNECTION_ID()").await;
+        // It finds no room at first, so that a place is kept for it, and then it waits for the row.
+        let mut others = n.room.0.nothing(&n.room.who());
+        others.must_grow(12 << 20);
+        let has = format!("UPDATE u SET n = n + 0 WHERE id = 1 AND n IN ({list})");
+        let has = tokio::spawn(async move { run(&mut b, &has).await });
+        let until = Instant::now() + Duration::from_secs(10);
+        while !run(&mut s, "SHOW PROCESSLIST").await.contains("Waiting for memory") {
+            assert!(!has.is_finished() && Instant::now() < until, "it doesn't wait");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(others);
+        while n.room.0.held() < before + (8 << 20) {
+            assert!(!has.is_finished() && Instant::now() < until, "it holds {} KB", n.room.0.held() >> 10);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let began = Instant::now();
+        let wants = format!("SELECT COUNT(*) FROM t WHERE n IN ({list})");
+        let waits = tokio::spawn(async move {
+            let said = run(&mut a, &wants).await;
+            let took = began.elapsed();
+            run(&mut a, "ROLLBACK").await;
+            (said, took)
+        });
+        while !run(&mut s, "SHOW PROCESSLIST").await.contains("Waiting for memory") {
+            assert!(!waits.is_finished() && began.elapsed() < Duration::from_secs(3), "it doesn't wait");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let ended = Instant::now();
+        match ends {
+            "killed" => assert_eq!(run(&mut s, &format!("KILL QUERY {}", id.trim())).await, ""),
+            "its client goes" => waits.abort(),
+            _ => {}
+        }
+        // Whoever had the memory has the row then, and is through.
+        assert_eq!(has.await.unwrap(), "");
+        let stood = ended.elapsed();
+        println!("{ends}: everything stood still for {stood:.1?}");
+        match (ends, waits.await) {
+            ("by itself", Ok((said, took))) => assert!(said.starts_with("1041 ") && took > Duration::from_secs(3) && stood < Duration::from_secs(8), "{said} after {took:?}, {stood:?}"),
+            ("killed", Ok((said, _))) => assert!(said.starts_with("1317 ") && stood < Duration::from_secs(2), "{said}, {stood:?}"),
+            (_, gone) => assert!(gone.is_err_and(|e| e.is_cancelled()) && stood < Duration::from_secs(2), "{stood:?}"),
+        }
+    }
+    assert!(n.room.0.held() < before + (1 << 20), "{}", n.room.0.held());
 }

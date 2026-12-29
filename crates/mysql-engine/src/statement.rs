@@ -852,9 +852,17 @@ impl Session {
             let mut got = std::pin::pin!(hold.wait_for_place(n, until));
             loop {
                 match tokio::time::timeout(budget::line::NEXT, &mut got).await {
-                    Ok(got) => return got,
-                    Err(_) if waits.goes(&hold, statements(), std::time::Instant::now()) => return Err(budget::Full::Database),
-                    Err(_) => {}
+                    Ok(got) => return got.inspect(|_| waits.got(std::time::Instant::now())),
+                    Err(_) => {
+                        let now = std::time::Instant::now();
+                        if waits.goes(&hold, statements(), now) {
+                            return Err(budget::Full::Database);
+                        }
+                        // Now or not at all: whose room is lacking is said there.
+                        if place.has_locks() && waits.stands(began, now) && self.engine.has_lock_waits() {
+                            return hold.wait_for_place(n, tokio::time::Instant::now()).await;
+                        }
+                    }
                 }
             }
         };

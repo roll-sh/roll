@@ -445,11 +445,14 @@ counts for both, down to 32 MB, which any database has.
     refused goes at once, so that the others get on.
   - **How long:** 10 s for each wait in the middle, not for each statement, and 40 s for all of these together; 30 s for one
     place in the queue, and 40 s for all places a statement needs, however often it is parsed again. In a transaction that
-    has locks it's 0.7 s, and 2 s for each of the others. `KILL` ends that, and
+    has locks it's 0.7 s for each wait in the middle and 2 s for all of them. For places it waits 10 s in all the statements
+    of the transaction, but goes earlier when somebody in the database waits for a lock (of a row, a table or a name) and nobody in
+    the queue has got a place for 3 s: whoever has the memory may be waiting for just its locks. `KILL` ends that, and
     `max_execution_time` for a query that had begun. `SHOW PROCESSLIST` says `Waiting for memory`.
   - **What isn't seen:** row locks, and what sessions and open transactions keep in other databases. Somebody in the middle
     keeps their row locks while they wait, so whoever wants such a row waits longer, by up to 10 s each time; and if who has the memory
-    waits for such a row, only the time ends it.
+    waits for such a row, only the time ends it. When it's the row of one in the queue, that takes a little over 3 s, and up to 10 s
+    as long as others get places.
   - **Who is starved:** when small statements whose triggers need much come again and again, they use up what comes free, and
     a large one in the queue may never find its place. Measured with 12 connections that insert without a pause, with a
     trigger of 20,000 numbers, beside 12 that ask with lists of 100,000: about half of the large ones were refused, after 30
