@@ -270,8 +270,8 @@ async fn anothers_long_calls_dont_wait_behind_all_of_one_owners() {
     let mut c = connect(11).await;
     tokio::time::sleep(Duration::from_secs(10)).await;
     let began = Instant::now();
-    let asks = c.query(&format!("SELECT COUNT(*) FROM d.s a STRAIGHT_JOIN d.s b ON b.n < 2 AND {long} WHERE a.n < 6"));
-    let answer = PATIENCE.scope(Duration::from_secs(60), asks).await;
+    let sql = format!("SELECT COUNT(*) FROM d.s a STRAIGHT_JOIN d.s b ON b.n < 2 AND {long} WHERE a.n < 6");
+    let answer = PATIENCE.scope(Duration::from_secs(60), c.query(&sql)).await;
     println!("beside 160 of another owner's: {answer:?} after {:.1?}", began.elapsed());
     assert_eq!(answer, Ok(vec!["5".into()]));
     assert!(began.elapsed() < Duration::from_secs(30), "{:?}", began.elapsed());
