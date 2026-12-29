@@ -614,7 +614,7 @@ impl Session {
                     say("note", "Table does not support optimize on partitions. All partitions will be rebuilt and analyzed.");
                 }
                 if matches!(what, T::Analyze | T::Optimize) && let Some(Relation::Table(t)) = self.engine.catalog.relation(&name.schema, &name.name).await?.as_deref() {
-                    self.engine.catalog.analyze(t).await?;
+                    self.engine.catalog.analyze(t, crate::exec::work::Budget::reads(&self.engine, &self.killer)).await?;
                 }
                 say("status", "OK");
             }

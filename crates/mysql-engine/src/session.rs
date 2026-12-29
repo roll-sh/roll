@@ -937,6 +937,7 @@ impl Session {
             lock_wait: Duration::from_secs(self.vars.number("innodb_lock_wait_timeout")),
             tally: self.tally.clone(),
             grow: Some(self.grow()),
+            reads: Some(crate::exec::work::Budget::reads(&self.engine, &self.killer)),
         };
         let tx = self.engine.db.begin(options).map_err(from_store)?;
         self.transaction.in_use = Some(tx.in_use().map_err(from_store)?);

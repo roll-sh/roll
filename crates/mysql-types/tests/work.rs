@@ -147,6 +147,14 @@ fn a_value_holds_its_memory_until_its_last_copy_is_gone() {
     assert_eq!((held(), part.heap_size()), (2 * MB, 2 * MB - 2));
     drop(part);
     assert_eq!(held(), 0);
+    // The smaller half of it is a text of its own, and counted before it's there.
+    let a = call("repeat", &[text("ab"), Value::Int(MB as i64)], &mut env).unwrap();
+    for (name, args) in [("left", vec![Value::Int(300_000)]), ("right", vec![Value::Int(300_000)]), ("substring", vec![Value::Int(3), Value::Int(300_000)])] {
+        let part = call(name, &[&[a.clone()][..], &args].concat(), &mut env).unwrap();
+        assert_eq!((held(), part.heap_size()), (2 * MB + 300_000, 300_000), "{name}");
+    }
+    drop(a);
+    assert_eq!(held(), 0);
     let doc = call("json_array", &[text("x".repeat(MB)), Value::Int(1)], &mut env).unwrap();
     let counted = held();
     assert!((MB..2 * MB).contains(&counted), "{counted}");

@@ -27,11 +27,11 @@ use crate::exec::Cx;
 use crate::exec::work::{Budget, Charge};
 use crate::fulltext::Care;
 use crate::names::{Held, Mode, Name};
-use crate::rows::{Rows, Wanted};
+use crate::rows::{LARGE, Rows, Wanted};
 use crate::session::Session;
 use crate::{ddl, dml};
 use bytes::Bytes;
-use kv_store::{Counter, InUse, Isolation, KeyRange, ScanOptions, Tx, TxOptions};
+use kv_store::{Counter, InUse, Isolation, KeyRange, Pieces, ScanOptions, Tx, TxOptions};
 use mysql_parser::ast::{self, AlterAction as A, AlterAlgorithm, AlterLock};
 use mysql_types::{Env, Error, Kind, Result, Row, Type, Value, cast};
 use std::collections::{HashMap, HashSet};
@@ -323,7 +323,9 @@ impl Drop for Watch<'_> {
 struct Entry {
     index: usize,
     key: Bytes,
-    value: Bytes,
+    value: Pieces,
+    /// What was made for it.
+    _held: Option<Charge>,
     /// No other row may have this key.
     alone: bool,
 }
@@ -390,7 +392,8 @@ impl<'a> Maker<'a> {
                     _ => None,
                 };
                 let key = self.to.key(&row, hidden)?;
-                out.push(Entry { index: 0, key: Bytes::copy_from_slice(&key), value: self.to.encode(&row), alone: true });
+                let (value, _held) = self.to.pieces(&row, &cx.budget)?;
+                out.push(Entry { index: 0, key: Bytes::copy_from_slice(&key), value, _held, alone: true });
                 (row, key)
             }
             None => {
@@ -401,7 +404,7 @@ impl<'a> Maker<'a> {
         };
         for &index in self.made.iter().filter(|n| **n > 0 && !self.is_fulltext(**n)) {
             let (k, v) = self.to.entry(index, &row, &key)?;
-            out.push(Entry { index, key: k.into(), value: v.into(), alone: self.to.indexes[index].whole_key_is_unique(&row) });
+            out.push(Entry { index, key: k.into(), value: Bytes::from(v).into(), _held: None, alone: self.to.indexes[index].whole_key_is_unique(&row) });
         }
         Ok((row, key, out))
     }
@@ -467,13 +470,18 @@ impl<'a> Maker<'a> {
             if batch.is_empty() {
                 return Ok((rows, count));
             }
+            let mut flight = cx.charge();
+            let bytes: usize = (0..batch.len()).map(|n| batch.value(n).len()).sum();
+            if bytes >= LARGE {
+                flight.add(bytes)?;
+            }
             for n in 0..batch.len() {
                 rows += 1;
                 cx.env.row = rows;
                 let (row, key, entries) = self.entries(cx, batch.key(n), batch.value(n)).await?;
                 for e in entries {
                     count[e.index] += 1;
-                    into.load(e.key, Some(e.value)).await.map_err(from_store)?;
+                    into.load_pieces(e.key, Some(e.value)).await.map_err(from_store)?;
                 }
                 self.words(cx, into, &row, &key, true).await?;
             }
@@ -544,11 +552,26 @@ struct Moment {
 }
 
 impl Moment {
-    fn now(engine: &Engine) -> Result<Moment> {
-        let tx = engine.db.begin(TxOptions { isolation: Isolation::RepeatableRead, ..TxOptions::default() }).map_err(from_store)?;
+    fn now(engine: &Engine, killer: &crate::Killer) -> Result<Moment> {
+        let tx = engine.db.begin(TxOptions { isolation: Isolation::RepeatableRead, reads: Some(Budget::reads(engine, killer)), ..TxOptions::default() }).map_err(from_store)?;
         tx.take_snapshot().map_err(from_store)?;
         let _in_use = tx.in_use().map_err(from_store)?;
         Ok(Moment { tx, _in_use })
+    }
+}
+
+/// How many rows are read at once: a few megabytes of them, by those before.
+struct Few(usize);
+
+impl Few {
+    fn of<'k>(&self, left: &mut &'k [Bytes]) -> Option<&'k [Bytes]> {
+        let n = self.0.min(left.len());
+        left.split_off(..n).filter(|some| !some.is_empty())
+    }
+
+    fn were(&mut self, rows: &[Option<Bytes>]) {
+        let bytes: usize = rows.iter().flatten().map(|r| r.len() + 64).sum();
+        self.0 = ((2 << 20) / (bytes / rows.len().max(1) + 1)).clamp(1, (self.0 * 8).min(256));
     }
 }
 
@@ -584,9 +607,11 @@ impl Made {
         keys.sort_unstable();
         let now = self.moments.len() - 1;
         let mut changed = Vec::new();
-        for some in keys.chunks(256) {
+        let (mut left, mut few) = (&keys[..], Few(1));
+        while let Some(some) = few.of(&mut left) {
             cx.killer.check()?;
             let (before, after) = (self.before(some).await?, self.moments[now].tx.multi_get(some).await.map_err(from_store)?);
+            few.were(&after);
             for ((k, before), after) in some.iter().zip(before).zip(after) {
                 if before == after {
                     continue;
@@ -605,9 +630,11 @@ impl Made {
             }
             tokio::task::yield_now().await;
         }
-        for some in changed.chunks(256) {
+        let (mut left, mut few) = (&changed[..], Few(1));
+        while let Some(some) = few.of(&mut left) {
             cx.killer.check()?;
             let after = self.moments[now].tx.multi_get(some).await.map_err(from_store)?;
+            few.were(&after);
             for (k, stored) in some.iter().zip(after) {
                 let Some(stored) = stored else { continue };
                 let (row, key, entries) = m.entries(cx, k, &stored).await?;
@@ -617,7 +644,7 @@ impl Made {
                         taken = Some(n);
                         break;
                     }
-                    into.load(e.key.clone(), Some(e.value.clone())).await.map_err(from_store)?;
+                    into.load_pieces(e.key.clone(), Some(e.value.clone())).await.map_err(from_store)?;
                 }
                 let Some(n) = taken else {
                     m.words(cx, into, &row, &key, true).await?;
@@ -676,7 +703,7 @@ impl Session {
         let mut none = crate::kept::UserVars::default();
         // From here on writers note what they change; and all that was changed before is in the snapshot.
         let watch = Watch::new(engine, old.id);
-        let mut made = Made { moments: vec![Moment::now(engine)?], at: HashMap::new(), waiting: HashSet::new() };
+        let mut made = Made { moments: vec![Moment::now(engine, &self.killer)?], at: HashMap::new(), waiting: HashSet::new() };
         let shared = self.lock_name(name.clone(), lock).await?;
         held.retain(|h| h.name() != name);
 
@@ -689,18 +716,18 @@ impl Session {
         // A row that is gone through again says nothing again.
         let warnings = env.warnings.clone();
         {
-            let look = engine.db.begin(TxOptions::default()).map_err(from_store)?;
+            let look = engine.db.begin(TxOptions { reads: Some(Budget::reads(engine, &self.killer)), ..TxOptions::default() }).map_err(from_store)?;
             let mut cx = Cx::new(&look, env, &mut none, &self.killer, engine);
             m.no_twins(&mut cx, &made.moments[0].tx, &look, &count).await?;
         }
         if !x.new_keys.is_empty() && self.vars.on("foreign_key_checks") {
-            let look = engine.db.begin(TxOptions::default()).map_err(from_store)?;
+            let look = engine.db.begin(TxOptions { reads: Some(Budget::reads(engine, &self.killer)), ..TxOptions::default() }).map_err(from_store)?;
             self.check_rows(&look, x).await?;
         }
         for _ in 0..ROUNDS {
             let Some(mut keys) = watch.notes.ready(FEW, m.name())? else { break };
             keys.extend(std::mem::take(&mut made.waiting));
-            made.moments.push(Moment::now(engine)?);
+            made.moments.push(Moment::now(engine, &self.killer)?);
             let into = engine.db.begin(TxOptions::default()).map_err(from_store)?;
             let mut cx = Cx::new(&into, env, &mut none, &self.killer, engine);
             made.renew(&m, &mut cx, keys, &into, false).await?;
@@ -711,7 +738,7 @@ impl Session {
         drop(shared);
         let mut keys = watch.notes.rest(m.name())?;
         keys.extend(std::mem::take(&mut made.waiting));
-        made.moments.push(Moment::now(engine)?);
+        made.moments.push(Moment::now(engine, &self.killer)?);
         let change = engine.catalog.change()?;
         {
             let mut cx = Cx::new(&change.tx, env, &mut none, &self.killer, engine);

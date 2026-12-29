@@ -105,6 +105,18 @@ impl Budget {
         Budget::with(engine.work.clone(), engine.room.clone(), killer.clone(), Some((engine.held.clone(), engine.turns.clone())))
     }
 
+    /// The store asks the running statement for the room of large values before it reads them.
+    pub fn reads(engine: &crate::engine::Engine, killer: &Killer) -> kv_store::Reads {
+        // (Not the engine itself: its database has the transaction.)
+        let (work, room, killer) = (engine.work.clone(), engine.room.clone(), killer.clone());
+        let database = (engine.held.clone(), engine.turns.clone());
+        kv_store::Reads(Arc::new(move |bytes| {
+            let mut c = Charge::new(&Budget::with(work.clone(), room.clone(), killer.clone(), Some(database.clone())));
+            c.add(bytes)?;
+            Ok(Box::new(c))
+        }))
+    }
+
     fn with(work: Arc<Work>, room: Option<Arc<dyn Room>>, killer: Killer, database: Option<(All, Arc<Turns>)>) -> Arc<Budget> {
         Arc::new(Budget { work, room, memory: AtomicUsize::new(0), disk: AtomicU64::new(0), taken: Mutex::default(), has: AtomicUsize::new(0), has_disk: AtomicU64::new(0), short: AtomicBool::new(false), killer, database })
     }
@@ -240,8 +252,16 @@ impl Charge {
         self.bytes
     }
 
+    /// A row whose texts are its own: it was made here, or taken in by [`Charge::keep`] before.
     pub fn row(&mut self, row: &[Value]) -> Result<()> {
         self.add(row_size(row))
+    }
+
+    /// The same of a row that stays when its batch is gone. **Whoever keeps rows takes them in by this**: a text that was read
+    /// is a part of the block it was read from, and would keep all of that (`tests/kept.rs`).
+    pub fn keep(&mut self, row: &mut [Value]) -> Result<()> {
+        row.iter_mut().for_each(own_short);
+        self.row(row)
     }
 
     /// It is time to go to disk with what this operator keeps.
@@ -329,7 +349,7 @@ impl Host for Evaluation {
 
 /// The same of a file.
 pub struct DiskCharge {
-    budget: Arc<Budget>,
+    pub(super) budget: Arc<Budget>,
     bytes: u64,
 }
 
@@ -352,6 +372,18 @@ impl DiskCharge {
 impl Drop for DiskCharge {
     fn drop(&mut self) {
         self.budget.disk.fetch_sub(self.bytes, Relaxed);
+    }
+}
+
+/// A text shorter than this keeps more than four times itself, if it's a part of a block (32 KB). A longer one stays as it is.
+const SHORT: usize = 8 << 10;
+
+/// A short text in memory of its own, for as long as it is kept.
+pub fn own_short(v: &mut Value) {
+    if let Value::Bytes(b) = v
+        && (1..SHORT).contains(&b.len())
+    {
+        *b = bytes::Bytes::copy_from_slice(b);
     }
 }
 
