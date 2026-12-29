@@ -572,6 +572,9 @@ asked of 8.4.13, over the protocol and with `EXECUTE … USING`, which do the sa
 - `SET column = ?` stores what was sent, as a literal would be stored.
 - A quotient has the digits that the sent values give it, as with literals: `c = ? / ?` with 1 and 3 is `c = 0.333333333` beside a DECIMAL.
   By themselves two sent values are doubles: `SET d = ? / ?` stores 0.3333333333333333 in a DOUBLE.
+- Beside a subquery it depends on what is done with it, as in MySQL. `? / ? IN (SELECT …)` as a condition is a join and goes by the column; `NOT IN`,
+  a UNION in the subquery, an UPDATE or DELETE with ORDER BY or LIMIT and a select list calculate with what was sent. Two texts are doubles
+  then, and 0.3333333333333333 isn't among 0.333333333: a driver that sends numbers as texts deletes other rows there.
 - What a statement calculates goes into a column as it is, and not as a query would show it: `INSERT INTO stats SELECT id, hits / total`
   stores 0.333333333 in a DOUBLE, though the query shows 0.3333. An INTEGER is rounded once.
 - So a DECIMAL that goes straight into a text column keeps the digits its value has, written or sent: `v = COALESCE(n, 0)` stores `0` and
