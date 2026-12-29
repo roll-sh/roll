@@ -51161,3 +51161,10 @@ ADD FOREIGN KEY has (`fk_columns_fit`), for either side of the key and before a 
 variable. EXPLAIN in a FOR loop and a SQL function's CREATE TABLE AS over its parameters were the same: the command was bound as if nobody ran it. PostgreSQL analyzes such a query with the function's parser hooks; `ExecCtx::caller_vars` has
 what they know, the values as the constants of a custom plan, and `Binder::of_caller` is a binder with them (`Ddl::query_binder`, explain_spi). A materialized view refuses them. Golden a371_command_in_a_function. **Open**: PREPARE in PL/pgSQL.
 The planner's own fault (a371-73) is looked at in a simple expression's sub-selects too (`bind_simple`).
+
+### The order of a grouping whose key's collation isn't found is nobody's (a371-81)
+
+**Rows were lost and doubled**, in a database whose collation is ICU's (before a371-40 too): `SELECT k FROM (SELECT DISTINCT k, n FROM (SELECT e k, n FROM p OFFSET 0) a) l INTERSECT SELECT e FROM q`, e under a collation and p
+partitioned, gave A and B of a, A, b, B. The DISTINCT sorted by bytes, as it didn't find its column's collation through a partitioned table (nor through a set-returning select list), and the set operation took what it couldn't name for its own
+order. Now a grouping's sort, a merge's and `same_orders` ask one lookup (paths/colls.rs, `Around::Run` with the statement's CTEs), and a grouping's order nobody can name (`blind`) is sorted again. Test locale a371_order_over_joins.
+**Known, not cured**: 18.6 sorts by a set-returning SQL function's body's collation once it's inlined, we by the call's; a PL/pgSQL function's column in FROM ignores the collation it is called with (`pg_collation_for`).
