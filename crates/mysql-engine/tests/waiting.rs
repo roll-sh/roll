@@ -548,7 +548,8 @@ async fn when_the_one_who_compiles_is_killed_the_others_go_on() {
     let n = fresh(16 << 20).await;
     let (mut first, mut kills) = (n.session(Some("test")).await, n.session(None).await);
     let id = run(&mut first, "SELECT CONNECTION_ID()").await;
-    let first = tokio::spawn(async move { run(&mut first, "INSERT INTO fires VALUES (100, 0)").await });
+    // (Its connection stays until it was killed, which may be too late.)
+    let first = tokio::spawn(async move { (run(&mut first, "INSERT INTO fires VALUES (100, 0)").await, first) });
     tokio::time::sleep(Duration::from_millis(20)).await;
     let killed = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -556,7 +557,7 @@ async fn when_the_one_who_compiles_is_killed_the_others_go_on() {
     });
     let (said, took) = n.at_once(8, |i| format!("INSERT INTO fires VALUES ({i}, 0)")).await;
     assert_eq!(killed.await.unwrap(), "");
-    let first = first.await.unwrap();
+    let (first, _) = first.await.unwrap();
     println!("the first: {first:?}, the others after {took:.1?}");
     assert!(first.is_empty() || first.starts_with("1317 "), "{first}");
     assert!(said.iter().all(String::is_empty), "{said:?} after {took:?}");
