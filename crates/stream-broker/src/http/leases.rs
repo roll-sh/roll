@@ -54,6 +54,8 @@ struct Group {
     tenure: Option<i64>,
     /// `(topic, partition) → lease`.
     leases: HashMap<(String, i32), Lease>,
+    /// When it was last recorded that the group is in use.
+    recorded: Option<Instant>,
     /// Consumers and when their lease window ends.
     consumers: HashMap<String, Instant>,
 }
@@ -148,6 +150,15 @@ impl Leases {
             })
             .collect();
         (out, rows(commit))
+    }
+
+    /// Whether it's time to record that `group` is in use, which keeps its offsets though it commits
+    /// nothing new.
+    fn record_due(&self, stream: &Stream, group: &str, every: Duration) -> bool {
+        let mut map = self.0.lock().unwrap();
+        let Some(g) = present(&mut map, stream, group).filter(|g| g.recorded.is_none_or(|t| t.elapsed() >= every)) else { return false };
+        g.recorded = Some(Instant::now());
+        true
     }
 
     /// Offsets were committed explicitly: nothing is pending below them any more.
@@ -319,6 +330,12 @@ pub async fn consume(api: &Api, stream: &Stream, topic: &Topic, group: &str, q: 
     let reading = Reading { leases: &api.leases, stream, tenure, group, consumer: &consumer, topic: &topic.name, parts: parts.clone() };
     if !first_commit.is_empty() {
         b.store.commit_offsets(&stream.id, tenure, group, &first_commit).map_err(KafkaError::stored)?;
+    }
+    let every = b.config.groups.in_use_every();
+    if api.leases.record_due(stream, group, every)
+        && let Err(e) = b.store.groups_in_use(&stream.id, tenure, &[group.to_string()], now() - every.as_secs() as i64, now())
+    {
+        tracing::debug!(stream = %stream.id, group, error = %e, "recording that a group is in use");
     }
     let (records, pos) = {
         let mut pos = BTreeMap::new();

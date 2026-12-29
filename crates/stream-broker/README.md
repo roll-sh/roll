@@ -215,7 +215,8 @@ acknowledgement gets `NOT_LEADER_OR_FOLLOWER`, a fetch parked on the partition g
 `NOT_LEADER_OR_FOLLOWER`, and a group request waiting for a rebalance or committing offsets gets
 `NOT_COORDINATOR`, as Kafka answers when leadership moves; clients refresh their metadata and retry
 on the new owner. Group membership isn't carried over: consumers rejoin, from their committed
-offsets.
+offsets. Those expire 7 days after the group was last in use (`offsets.retention.minutes`), which its
+owner records at least every 6 hours, so a move doesn't shorten it.
 
 **When a takeover fails** it's tried again, at least every 5 s. Until it succeeds none of the stream's
 topics is served: Kafka connections close, and HTTP answers 503. The log says why (`taking the stream over

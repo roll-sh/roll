@@ -640,3 +640,32 @@ async fn a_branch_starts_from_the_parents_records_and_offsets() {
     assert!(offsets_and_values(&c, &parent, "orders", 1, "").await.contains(&(10, "open".to_string())), "committed in the parent");
     assert_eq!(offsets_and_values(&c, &branch, "orders", 1, "").await.len(), 10, "still aborted in the branch");
 }
+
+/// A consumer that has read everything keeps its place for as long as it asks, and a while longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_in_use_keeps_its_offsets() {
+    let tb = TestBroker::start_with("http-in-use", |c| {
+        c.groups.offsets_retention_ms = 2_000;
+        c.groups.max_session_timeout_ms = 500;
+    })
+    .await;
+    let c = client();
+    create_topic(&c, &tb.http, "test", "quiet", 1).await;
+    let url = format!("{}/v1/streams/test/topics/quiet/records", tb.http);
+    ok(c.post(&url).json(&json!({ "value": 0 }))).await;
+    let row = stream_broker::store::OffsetRow { topic: "quiet".into(), partition: 0, offset: 1, leader_epoch: -1, metadata: None, committed_at: stream_broker::ids::now() - 3600 };
+    let (b, stream) = (tb.broker.clone(), tb.stream_id.clone());
+    b.store.commit_offsets(&stream, None, "g", &[row]).unwrap();
+    let left = || {
+        b.groups.expire_offsets(&b);
+        b.store.offsets(&stream, "g").unwrap().len()
+    };
+    // (Its first read commits its place once more. After that nothing is new.)
+    for _ in 0..8 {
+        assert!(values(&ok(c.get(format!("{url}?group=g&consumer=c&wait_ms=100"))).await).is_empty());
+        assert_eq!(left(), 1);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    assert_eq!(left(), 0);
+}

@@ -314,7 +314,7 @@ async fn a_batch_without_records_is_read_past() {
 async fn offsets_expire_once_a_group_stays_empty() {
     let session = Duration::from_secs(7);
     let tb = TestBroker::start_with("rdk-expire", |c| {
-        c.groups.offsets_retention_ms = 60_000;
+        c.groups.offsets_retention_ms = 4_000;
         c.groups.max_session_timeout_ms = session.as_millis() as i32;
     })
     .await;
@@ -324,8 +324,8 @@ async fn offsets_expire_once_a_group_stays_empty() {
         let p = producer(&addr, &[]);
         send(&p, "quiet", "k", "v");
         p.flush(T).unwrap();
-        let row = OffsetRow { topic: "quiet".into(), partition: 0, offset: 0, leader_epoch: -1, metadata: None, committed_at: stream_broker::ids::now() - 3600 };
-        b.store.commit_offsets(&stream, None, "g", &[row]).unwrap();
+        let row = |at| OffsetRow { topic: "quiet".into(), partition: 0, offset: 0, leader_epoch: -1, metadata: None, committed_at: at };
+        b.store.commit_offsets(&stream, None, "g", &[row(stream_broker::ids::now() - 3600)]).unwrap();
         let left = || {
             b.groups.expire_offsets(&b);
             b.store.offsets(&stream, "g").unwrap().len()
@@ -336,7 +336,12 @@ async fn offsets_expire_once_a_group_stays_empty() {
         let c = consumer(&addr, "g", &[]);
         c.subscribe(&["quiet"]).unwrap();
         drain(&c, 1);
+        // It has committed nothing for long, but it's in use. Its next owner knows that too.
+        let hour_ago = stream_broker::ids::now() - 3600;
+        b.store.save_group(&stream, None, "g", "consumer", 1, hour_ago).unwrap();
+        b.store.commit_offsets(&stream, None, "g", &[row(hour_ago)]).unwrap();
         assert_eq!(left(), 1);
+        assert_eq!(b.store.expire_offsets(&stream, None, &["g".into()], stream_broker::ids::now() - 4).unwrap(), 0);
         drop(c);
         std::thread::sleep(session / 2 + Duration::from_millis(200));
         // (A member was there since it was first seen empty.)
