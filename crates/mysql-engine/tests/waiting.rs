@@ -711,7 +711,7 @@ async fn who_has_locks_that_are_wanted_goes_soon() {
 }
 
 /// Nor when DDL waits for a table it uses, as everybody who comes to that table then waits behind the DDL. One that has only read
-/// keeps its table and its turn: it isn't refused as long as others get on.
+/// has five seconds then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn who_has_locks_goes_soon_when_ddl_wants_its_table() {
     let n = Node::with(16 << 20).await;
@@ -731,7 +731,7 @@ async fn who_has_locks_goes_soon_when_ddl_wants_its_table() {
         let mut others = n.room.0.nothing(&Who::new("others", "others"));
         others.must_grow(250 << 20);
         let gone = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(6)).await;
+            tokio::time::sleep(Duration::from_secs(7)).await;
             drop(others);
         });
         let began = Instant::now();
@@ -740,10 +740,54 @@ async fn who_has_locks_goes_soon_when_ddl_wants_its_table() {
         println!("{uses}: {said} after {took:.1?}");
         match column {
             0 => assert!(said.starts_with("1041 ") && took > Duration::from_secs(1) && took < Duration::from_secs(5), "{said} after {took:?}"),
-            _ => assert!(said.trim().parse::<u32>().is_ok() && took > Duration::from_secs(5), "{said} after {took:?}"),
+            _ => assert!(said.starts_with("1041 ") && took > Duration::from_secs(5) && took < Duration::from_millis(6900), "{said} after {took:?}"),
         }
         gone.await.unwrap();
         run(&mut a, "ROLLBACK").await;
         assert_eq!(ddl.await.unwrap(), "");
     }
+}
+
+/// What a session locks beyond its transactions somebody may want all the time, and nobody gets it when a statement is refused: a
+/// dump that is loaded between LOCK TABLES and UNLOCK TABLES, say, and somebody who reads the table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_has_locked_tables_or_a_job_waits_for_their_turn() {
+    let n = Node::with(16 << 20).await;
+    let mut s = n.session(Some("test")).await;
+    assert_eq!(run(&mut s, "CREATE TABLE v LIKE u; CREATE TABLE w LIKE u").await, "");
+    let ask = format!("SELECT COUNT(*) FROM t WHERE n IN ({})", list(18_000));
+    let ways = [
+        ("LOCK TABLES u WRITE, t READ", "SELECT n FROM u"),
+        ("SET autocommit = 0; LOCK TABLES v WRITE, t READ; INSERT INTO v VALUES (1, 1)", "SELECT n FROM v"),
+        ("SELECT GET_LOCK('job', 0)", "SELECT GET_LOCK('job', 60)"),
+        ("BEGIN; INSERT INTO w VALUES (1, 1); SELECT GET_LOCK('other', 0)", "SELECT GET_LOCK('other', 60)"),
+    ];
+    let (mut have, mut want) = (vec![], vec![]);
+    for (has, wants) in ways {
+        let (mut a, mut b) = (n.session(Some("test")).await, n.session(Some("test")).await);
+        assert!(["", "1\n"].contains(&run(&mut a, has).await.as_str()), "{has}");
+        have.push(a);
+        want.push(tokio::spawn(async move { run(&mut b, wants).await }));
+    }
+    let until = Instant::now() + Duration::from_secs(10);
+    while run(&mut s, "SHOW PROCESSLIST").await.lines().filter(|l| l.contains("metadata lock") || l.contains("User lock")).count() < ways.len() {
+        assert!(Instant::now() < until, "they don't wait: {}", run(&mut s, "SHOW PROCESSLIST").await);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // 6 MB of the node are left for seven seconds, and each needs more.
+    let mut others = n.room.0.nothing(&Who::new("others", "others"));
+    others.must_grow(250 << 20);
+    let began = Instant::now();
+    let have: Vec<_> = have.into_iter().map(|mut a| {
+        let ask = ask.clone();
+        tokio::spawn(async move { (run(&mut a, &ask).await, began.elapsed()) })
+    }).collect();
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    drop(others);
+    for ((has, _), got) in ways.iter().zip(have) {
+        let (said, took) = got.await.unwrap();
+        println!("{has}: {said} after {took:.1?}");
+        assert!(said == "2\n" && took > Duration::from_secs(7), "{has}: {said} after {took:?}");
+    }
+    want.iter().for_each(|w| w.abort());
 }
