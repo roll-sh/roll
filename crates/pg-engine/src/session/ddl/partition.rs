@@ -1398,6 +1398,11 @@ pub(super) fn is_primary(c: &Constraint) -> bool {
     matches!(c.kind, ConstraintKind::PrimaryKey { .. }) || c.period == Some('p')
 }
 
+/// Whether an index of `t` is unique for the catalogs (indisunique): so is one of a key WITHOUT OVERLAPS.
+fn is_unique(t: &Table, ix: &crate::catalog::Index) -> bool {
+    ix.unique || ix.primary || t.constraints.iter().any(|c| c.kind.index() == Some(ix.oid) && c.without_overlaps())
+}
+
 /// An error about a partition pending detach, with Postgres's hint.
 pub(super) fn pending_detach_error(msg: String, detail: Option<&str>) -> Error {
     let e = Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, msg);
@@ -1854,7 +1859,7 @@ impl Ddl<'_, '_> {
             if self
                 .table_index_list(parent)
                 .iter()
-                .any(|ix| ix.unique || ix.primary)
+                .any(|ix| is_unique(parent, ix))
             {
                 return Err(if attach {
                     Error::new(
@@ -1901,7 +1906,7 @@ impl Ddl<'_, '_> {
         use crate::catalog::{Constraint, ConstraintKind, Index};
         // DefineIndex skips foreign partitions, which can't have a unique one.
         if part.is_foreign() {
-            if pix.unique || pix.primary {
+            if is_unique(parent, pix) {
                 return Err(Error::new(
                     code::WRONG_OBJECT_TYPE,
                     format!(
