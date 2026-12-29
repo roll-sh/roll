@@ -1393,6 +1393,11 @@ fn keep_checks_enabled(c: &mut Constraint) {
     c.ri_enabled.retain(|e| (before + 1..=before + 2).contains(&e.0));
 }
 
+/// Whether a constraint is its table's primary key, of either kind: one WITHOUT OVERLAPS is kept as an exclusion constraint.
+pub(super) fn is_primary(c: &Constraint) -> bool {
+    matches!(c.kind, ConstraintKind::PrimaryKey { .. }) || c.period == Some('p')
+}
+
 /// An error about a partition pending detach, with Postgres's hint.
 pub(super) fn pending_detach_error(msg: String, detail: Option<&str>) -> Error {
     let e = Error::new(code::OBJECT_NOT_IN_PREREQUISITE_STATE, msg);
@@ -1724,7 +1729,8 @@ impl Ddl<'_, '_> {
         use crate::catalog::{Constraint, ConstraintKind, Index};
         for six in self.table_index_list(src) {
             self.copyable_index(src, &six)?;
-            if six.primary && t.pkey.is_some() {
+            let copies = six.primary || src.constraints.iter().any(|c| c.kind.index() == Some(six.oid) && is_primary(c));
+            if copies && (t.pkey.is_some() || t.constraints.iter().any(is_primary)) {
                 return Err(Error::new(
                     code::INVALID_TABLE_DEFINITION,
                     format!("multiple primary keys for table \"{}\" are not allowed", t.name),
@@ -2010,14 +2016,7 @@ impl Ddl<'_, '_> {
             // DefineIndex on the partition: one primary key, and on a partitioned
             // partition, a unique or exclusion key covering its own partition key.
             if let Some(c) = &pcon {
-                let is_pk = matches!(c.kind, ConstraintKind::PrimaryKey { .. });
-                if is_pk
-                    && (part.pkey.is_some()
-                        || part
-                            .constraints
-                            .iter()
-                            .any(|k| matches!(k.kind, ConstraintKind::PrimaryKey { .. })))
-                {
+                if is_primary(c) && (part.pkey.is_some() || part.constraints.iter().any(is_primary)) {
                     return Err(Error::new(
                         code::INVALID_TABLE_DEFINITION,
                         format!(
@@ -2327,16 +2326,16 @@ impl Ddl<'_, '_> {
                     && a.opclass == b.opclass
                     && a.collation == b.collation
             });
-        // (CompareIndexInfo compares exclusion operators too.)
+        // (CompareIndexInfo compares exclusion operators too, and WITHOUT OVERLAPS, which refuses an empty range.)
         let excl = |t: &Table, ix: u32| {
             t.constraints.iter().find_map(|c| match &c.kind {
-                ConstraintKind::Exclusion { index, ops } if *index == ix => Some(ops.clone()),
+                ConstraintKind::Exclusion { index, ops } if *index == ix => Some((ops.clone(), c.period.is_some())),
                 _ => None,
             })
         };
         let same = same
             && match (excl(&pt, parent.oid), excl(&ct, child.oid)) {
-                (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a.same_as(b)),
+                (Some((a, p)), Some((b, q))) => p == q && a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a.same_as(b)),
                 (a, b) => a.is_none() && b.is_none(),
             };
         if !same {
