@@ -53,11 +53,12 @@ impl Sorter {
         Sorter { keep, rows: Vec::new(), charge: Charge::new(budget), runs: Vec::new(), last: None }
     }
 
-    pub async fn push(&mut self, key: Row, row: Row, by: &[Order]) -> Result<()> {
+    pub async fn push(&mut self, mut key: Row, mut row: Row, by: &[Order]) -> Result<()> {
         if self.last.as_ref().is_some_and(|l| compare(&key, l, by).is_ge()) {
             return Ok(());
         }
-        self.charge.add(row_size(&key) + row_size(&row))?;
+        self.charge.keep(&mut key)?;
+        self.charge.keep(&mut row)?;
         self.rows.push((key, row));
         // Twice what is wanted and some: sorting then costs a few comparisons for each row.
         let twice = self.keep.saturating_mul(2);

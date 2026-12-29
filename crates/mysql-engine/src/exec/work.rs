@@ -244,6 +244,13 @@ impl Charge {
         self.add(row_size(row))
     }
 
+    /// The same of a row that stays when its batch is gone. **Whoever keeps rows takes them in by this**: a text that was read
+    /// is a part of the block it was read from, and would keep all of that (`tests/kept.rs`).
+    pub fn keep(&mut self, row: &mut [Value]) -> Result<()> {
+        row.iter_mut().for_each(own_short);
+        self.row(row)
+    }
+
     /// It is time to go to disk with what this operator keeps.
     pub fn is_full(&self) -> bool {
         let (o, b) = (&self.budget.work.options, &self.budget);
@@ -352,6 +359,18 @@ impl DiskCharge {
 impl Drop for DiskCharge {
     fn drop(&mut self) {
         self.budget.disk.fetch_sub(self.bytes, Relaxed);
+    }
+}
+
+/// A text shorter than this keeps more than four times itself, if it's a part of a block (32 KB). A longer one stays as it is.
+const SHORT: usize = 8 << 10;
+
+/// A short text in memory of its own, for as long as it is kept.
+pub fn own_short(v: &mut Value) {
+    if let Value::Bytes(b) = v
+        && (1..SHORT).contains(&b.len())
+    {
+        *b = bytes::Bytes::copy_from_slice(b);
     }
 }
 
