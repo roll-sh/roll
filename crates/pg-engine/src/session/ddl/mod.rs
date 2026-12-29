@@ -197,6 +197,27 @@ pub fn execute_typed(ctx: &ExecCtx, node: &NodeEnum, sql: &str, params: &[crate:
             crate::session::routine_set(ctx, s)?;
             return Ok("SET".into());
         }
+        // (DISCARD in a routine. A client's own is `Session::discard_stmt`.)
+        NodeEnum::DiscardStmt(s) => {
+            use pb::DiscardMode as M;
+            return Ok(match M::try_from(s.target).unwrap_or(M::DiscardAll) {
+                // (Every plan that is kept is looked at again before it runs.)
+                M::DiscardPlans => "DISCARD PLANS",
+                M::DiscardSequences => {
+                    ctx.sess.forget_sequences();
+                    "DISCARD SEQUENCES"
+                }
+                M::DiscardTemp => {
+                    temp::discard(ctx)?;
+                    "DISCARD TEMP"
+                }
+                _ => {
+                    prevent_in_block("DISCARD ALL")?;
+                    return Err(crate::error::internal("DISCARD ALL in a routine"));
+                }
+            }
+            .into());
+        }
         _ => {}
     }
     if let Some(r) = crate::session::cursor::spi_cursor_stmt(ctx, node, sql, &[]) {
