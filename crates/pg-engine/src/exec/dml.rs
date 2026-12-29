@@ -2780,6 +2780,36 @@ pub fn check_fk_period(
     Ok(())
 }
 
+/// Whether a row of `ft` with `vals` in the columns of its foreign key `con` refers to a row of `part`, a partition of the table the
+/// key refers to (`con`: what it has for that partition). Not for one with PERIOD.
+pub(crate) fn refers_into(part: &Arc<Table>, ft: &Table, con: &crate::catalog::Constraint, vals: &[Value], ctx: &ExecCtx) -> Result<bool> {
+    let ConstraintKind::ForeignKey { columns, ref_columns, .. } = &con.kind else { return Ok(false) };
+    if vals.iter().any(Value::is_null) {
+        return Ok(false);
+    }
+    find_parent_tree(part, ref_columns, vals, &column_types(ft, columns), false, ctx)
+}
+
+/// The key of one of `refs`, rows of `ft`, that refers to one of `rows` of `part` by foreign key `con` with PERIOD (as `refers_into`):
+/// the periods overlap, the rest is equal.
+pub(crate) fn refers_to_period(part: &Table, rows: &[Row], ft: &Table, refs: &[Row], con: &crate::catalog::Constraint, ctx: &ExecCtx) -> Result<Option<Vec<Value>>> {
+    let ConstraintKind::ForeignKey { columns, ref_columns, .. } = &con.kind else { return Ok(None) };
+    let n = columns.len() - 1;
+    let (from, nondet) = (column_types(part, &ref_columns[..n]), ri_colls(ft, &columns[..n], ctx));
+    let _coll = period_coll(part, ref_columns[n], ctx);
+    for r in rows {
+        ctx.txn.borrow().check_cancel()?;
+        let vals: Vec<Value> = ref_columns.iter().map(|c| r[*c].clone()).collect();
+        for f in refs {
+            let p = &f[columns[n]];
+            if !p.is_null() && has_key_under(nondet.as_deref(), ft, &columns[..n], &vals[..n], &from, f, ctx)? && period_overlaps(&vals[n], p) {
+                return Ok(Some(columns.iter().map(|c| f[*c].clone()).collect()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// ri_restrict (NO ACTION) for a foreign key using PERIOD, after a referenced row with key
 /// `oldvals` was deleted or updated: the referencing rows overlapping its old period must
 /// still have that part covered by the referenced rows now there.
