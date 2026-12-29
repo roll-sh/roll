@@ -137,8 +137,9 @@ fn nothing_large_is_built_that_there_is_no_memory_for() {
 /// A call that goes through a megabyte in one piece lets others have its thread before it begins, whatever it is.
 #[test]
 fn others_have_the_thread_before_a_long_text() {
+    /// Only its thread, and as a long call.
     #[derive(Default)]
-    struct Aside(AtomicUsize);
+    struct Aside([AtomicUsize; 2]);
     impl Host for Aside {
         fn take(&self, _: usize) -> Result<()> {
             Ok(())
@@ -150,20 +151,24 @@ fn others_have_the_thread_before_a_long_text() {
         fn tick(&self) -> Result<()> {
             Ok(())
         }
+        fn hand_on(&self) {
+            self.0[0].fetch_add(1, Relaxed);
+        }
         fn aside(&self) -> Result<()> {
-            self.0.fetch_add(1, Relaxed);
+            self.0[1].fetch_add(1, Relaxed);
             Ok(())
         }
     }
     let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
-    for (bytes, times) in [(MB, 1), (MB / 2, 0)] {
+    for (bytes, times) in [(MB / 2, [0, 0]), (MB, [1, 0]), (16 * MB, [0, 1])] {
         let host = Arc::new(Aside::default());
         let mut env = Env { work: Work::on(host.clone()), max_allowed_packet: 1 << 30, ..Env::default() };
         call("quote", &[text("'".repeat(bytes))], &mut env).unwrap();
-        assert_eq!(host.0.swap(0, Relaxed), times, "QUOTE of {bytes}");
+        let seen = || host.0.each_ref().map(|n| n.swap(0, Relaxed));
+        assert_eq!(seen(), times, "QUOTE of {bytes}");
         let from = Type::varchar(bytes as u32, Collation::DEFAULT);
         mysql_types::cast::convert_lossy(&text("x".repeat(bytes)), &from, Collation::by_name("latin1_swedish_ci").unwrap(), &mut env).unwrap();
-        assert_eq!(host.0.load(Relaxed), times, "CONVERT of {bytes}");
+        assert_eq!(seen(), times, "CONVERT of {bytes}");
     }
 }
 

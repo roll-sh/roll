@@ -306,6 +306,10 @@ impl Host for Evaluation {
         if held < turns::HOLD { Ok(()) } else { self.give_way() }
     }
 
+    fn hand_on(&self) {
+        turns::hand_on();
+    }
+
     fn aside(&self) -> Result<()> {
         self.give_way()
     }
