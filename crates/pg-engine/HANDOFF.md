@@ -50938,3 +50938,8 @@ Found by the farm's area types: pg_lsn + and - NaN are 0A000, overlay of a bit s
 
 A database that closes when idle has a session of the engine's own since a371-26, which reads the last commits into the GIN models it keeps (`keep_models`). It took a client's slot (`procs`), so the next clients' virtual
 transaction ids and temporary schemas were two numbers further than PostgreSQL's: wire::virtual_transaction_ids failed. `proc_of(0)` gives such a session one of the slots outside the server's.
+
+### A command that only analyzes a query runs no function for an estimate (a371-74)
+
+`CREATE VIEW v AS SELECT .. WHERE tenant = tenant()` failed where tenant(), STABLE, raises until a setting is made, and so did CREATE TABLE AS and CREATE MATERIALIZED VIEW .. WITH NO DATA, a dump's restore among them: we plan a view's
+query to check it, and the plan's estimates ran the function. What is only analyzed (`Binder::unplanned`) holds them back now (`ExecCtx::hold_estimates`), as a PREPARE does. Golden a371_raising_estimate.
