@@ -400,6 +400,47 @@ mod tests {
         assert_eq!((g.free, g.owners.len()), (2, 0));
     }
 
+    /// A hundred and sixty statements in ten databases of one owner who only compute, without an end, and one of another owner's: that one
+    /// has a turn between their pieces. If they kept theirs until they are through, it would wait for as long as it may; and behind all who
+    /// came before it if it were first come, first served.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn who_computes_without_an_end_leaves_turns_to_others() {
+        let (cores, node) = (budget::cores::Cores::new(2), Arc::new(Turns::of_node()));
+        // Computes in pieces of 2 ms, and says how long it waited for a turn at most.
+        let statement = |owner: &str, database: &Arc<Turns>, pieces: usize| {
+            let (killer, database, node) = (Killer::default(), database.clone(), node.clone());
+            let runs = cores.runs(&budget::Who::new(owner, owner));
+            killer.computes(runs.clone());
+            killer.place().begin(false, &Default::default());
+            killer.place().long();
+            async move {
+                let mut longest = Duration::ZERO;
+                let work = Box::pin(async {
+                    for _ in 0..pieces {
+                        let began = Instant::now();
+                        killer.place().take_turn(&database, &node, &killer).await.unwrap();
+                        longest = longest.max(began.elapsed());
+                        std::thread::sleep(Duration::from_millis(2));
+                        tokio::task::yield_now().await;
+                    }
+                });
+                budget::cores::Timed::new(&runs, None, work).await;
+                longest
+            }
+        };
+        let mut others = vec![];
+        for _ in 0..10 {
+            let database = Arc::new(Turns::default());
+            others.extend((0..16).map(|_| tokio::spawn(statement("a", &database, usize::MAX))));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let longest = tokio::time::timeout(Duration::from_secs(20), statement("b", &Default::default(), 50)).await;
+        others.iter().for_each(|o| o.abort());
+        // (Behind the ninety-six who wait it would be 100 ms each time and more.)
+        println!("without a turn for {longest:?} at most");
+        assert!(longest.is_ok_and(|l| l < Duration::from_secs(1)), "{longest:?}");
+    }
+
     /// A turn goes back whenever its statement waits. Who has had one waits for the next as long as it takes. Who has waited for the
     /// first in vain goes on without until it next waits, or it would wait before each row.
     #[tokio::test(start_paused = true)]
