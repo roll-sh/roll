@@ -363,6 +363,11 @@ impl Peer {
             return rx;
         }
         self.pending.lock().insert(id, tx);
+        // Closed since: whoever closes it may have been through `pending` before.
+        if self.is_closed() {
+            self.pending.lock().remove(&id);
+            return rx;
+        }
         let head = serde_json::to_value(req).unwrap_or(Value::Null);
         if self.tx.send(Frame { kind: REQ, id, head, blobs }).await.is_err() {
             self.pending.lock().remove(&id);
@@ -402,6 +407,13 @@ impl Peer {
             return;
         }
         self.subs.lock().insert(sub, h);
+        // As in `start`. Told once: by whoever takes it out.
+        if self.is_closed() {
+            let h = self.subs.lock().remove(&sub);
+            if let Some(h) = h {
+                h.disconnected();
+            }
+        }
     }
 
     pub fn unsubscribe(&self, sub: u64) {
