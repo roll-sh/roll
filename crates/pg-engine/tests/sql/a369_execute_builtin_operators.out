@@ -1,0 +1,252 @@
+> create role a369b_u
+-- CREATE ROLE
+
+> create schema a369b
+-- CREATE SCHEMA
+
+> grant usage, create on schema a369b to a369b_u
+-- GRANT
+
+> set search_path = a369b
+-- SET
+
+> create table t (i int, j int, s text, n numeric)
+-- CREATE TABLE
+
+> insert into t select g, g % 3, 'a' || g, g from generate_series(1, 5) g
+-- INSERT 0 5
+
+> create index on t (i)
+-- CREATE INDEX
+
+> analyze t
+-- ANALYZE
+
+> grant all on t to a369b_u
+-- GRANT
+
+> create view v as select i + j as a from t
+-- CREATE VIEW
+
+> grant select on v to a369b_u
+-- GRANT
+
+> create function sq(int) returns int language sql as 'select $1 + 1'
+-- CREATE FUNCTION
+
+> create function pl(int) returns int language plpgsql as 'begin return $1 + 1; end'
+-- CREATE FUNCTION
+
+> create table dc (i int default 1 + 1, c int check (c = c))
+-- CREATE TABLE
+
+> grant all on dc to a369b_u
+-- GRANT
+
+> create domain dm as int check (value = value)
+-- CREATE DOMAIN
+
+> revoke execute on function int4pl(int, int), int4eq(int, int), int4ne(int, int), int4um(int), textlike(text, text), pg_catalog.normalize(text, text), is_normalized(text, text) from public
+-- REVOKE
+
+> set role a369b_u
+-- SET
+
+> select 1 + 1
+ERROR 42501: permission denied for function int4pl
+
+> select i + j from t
+ERROR 42501: permission denied for function int4pl
+
+> select i + 1 from t where false
+ERROR 42501: permission denied for function int4pl
+
+> select sum(i + 1) from t
+ERROR 42501: permission denied for function int4pl
+
+> select -i from t
+ERROR 42501: permission denied for function int4um
+
+> select n + 1 from t order by 1 limit 1
+?column?:numeric
+2
+-- SELECT 1
+
+> select i - 1 from t order by 1 limit 1
+?column?:int4
+0
+-- SELECT 1
+
+> select s like 'a%' from t
+ERROR 42501: permission denied for function textlike
+
+> select count(*) from t where s like 'a1%'
+ERROR 42501: permission denied for function textlike
+
+> select normalize(s) from t
+ERROR 42501: permission denied for function normalize
+
+> select s is normalized from t
+ERROR 42501: permission denied for function is_normalized
+
+> select * from t where i = 1
+ERROR 42501: permission denied for function int4eq
+
+> select i in (1, 2) from t
+ERROR 42501: permission denied for function int4eq
+
+> select i in (select j from t) from t
+ERROR 42501: permission denied for function int4eq
+
+> select i <> 1 from t
+ERROR 42501: permission denied for function int4ne
+
+> select i not in (1, 2) from t
+ERROR 42501: permission denied for function int4ne
+
+> select i = any (array[1]) from t
+ERROR 42501: permission denied for function int4eq
+
+> select nullif(i, j) from t
+ERROR 42501: permission denied for function int4eq
+
+> select i is distinct from j from t
+ERROR 42501: permission denied for function int4eq
+
+> select case i when 1 then 2 end from t
+ERROR 42501: permission denied for function int4eq
+
+> select (i, j) = (1, 2) from t
+ERROR 42501: permission denied for function int4eq
+
+> select count(*) from t a join t b on a.i = b.i
+ERROR 42501: permission denied for function int4eq
+
+> select count(*) from t a join t b using (i)
+ERROR 42501: permission denied for function int4eq
+
+> update t set j = 1 where i = 1
+ERROR 42501: permission denied for function int4eq
+
+> delete from t where i = 77
+ERROR 42501: permission denied for function int4eq
+
+> merge into t using (values (1)) v(k) on i = k when matched then do nothing
+ERROR 42501: permission denied for function int4eq
+
+> select j from t group by j
+ERROR 42501: permission denied for function int4eq
+
+> select distinct j from t
+ERROR 42501: permission denied for function int4eq
+
+> select j from t union select i from t
+ERROR 42501: permission denied for function int4eq
+
+> select row_number() over (partition by j) from t
+ERROR 42501: permission denied for function int4eq
+
+> select count(distinct j) from t
+count:int8
+3
+-- SELECT 1
+
+> select i from t order by i
+i:int4
+1
+2
+3
+4
+5
+-- SELECT 5
+
+> select distinct s from t order by s limit 1
+s:text
+a1
+-- SELECT 1
+
+> select * from v
+ERROR 42501: permission denied for function int4pl
+
+> select pl(1)
+ERROR 42501: permission denied for function int4pl
+CONTEXT: PL/pgSQL function pl(integer) line 1 at RETURN
+
+> insert into dc default values
+ERROR 42501: permission denied for function int4pl
+
+> insert into dc (i, c) values (1, 1)
+ERROR 42501: permission denied for function int4eq
+
+> insert into dc (i) values (1)
+ERROR 42501: permission denied for function int4eq
+
+> select 1::dm
+ERROR 42501: permission denied for function int4eq
+
+> explain (costs off) select i + 1 from t
+ERROR 42501: permission denied for function int4pl
+
+> prepare p as select i + 1 from t
+-- PREPARE
+
+> execute p
+ERROR 42501: permission denied for function int4pl
+
+> reset role
+-- RESET
+
+> grant execute on function int4pl(int, int) to a369b_u
+-- GRANT
+
+> set role a369b_u
+-- SET
+
+> select 1 + 1
+?column?:int4
+2
+-- SELECT 1
+
+> select a from v order by 1 limit 1
+a:int4
+2
+-- SELECT 1
+
+> select sq(1)
+sq:int4
+2
+-- SELECT 1
+
+> execute p
+?column?:int4
+2
+3
+4
+5
+6
+-- SELECT 5
+
+> reset role
+-- RESET
+
+> deallocate p
+-- DEALLOCATE
+
+> revoke execute on function int4pl(int, int) from a369b_u
+-- REVOKE
+
+> grant execute on function int4pl(int, int), int4eq(int, int), int4ne(int, int), int4um(int), textlike(text, text), pg_catalog.normalize(text, text), is_normalized(text, text) to public
+-- GRANT
+
+> set client_min_messages = warning
+-- SET
+
+> reset search_path
+-- RESET
+
+> drop schema a369b cascade
+-- DROP SCHEMA
+
+> drop role a369b_u
+-- DROP ROLE
+

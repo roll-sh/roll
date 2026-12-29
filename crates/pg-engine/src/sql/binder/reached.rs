@@ -15,7 +15,7 @@ use std::collections::HashSet;
 /// What `plan`, or `exprs` run by themselves, need of functions: the refused ones they call, and those that say which rows
 /// are equal where rows are grouped (`Catalog::grouping_function`).
 pub(super) fn needs(plan: Option<&Plan>, exprs: &[Expr], cat: &Catalog) -> (HashSet<u32>, Vec<u32>) {
-    let mut r = Reached { cat, funcs: HashSet::new(), grouping: Vec::new(), read: HashSet::new() };
+    let mut r = Reached { cat, builtin_acls: cat.has_builtin_function_acls(), funcs: HashSet::new(), grouping: Vec::new(), read: HashSet::new() };
     plan.into_iter().for_each(|p| r.plan(p));
     exprs.iter().for_each(|e| r.expr(e));
     (r.funcs, r.grouping)
@@ -23,6 +23,7 @@ pub(super) fn needs(plan: Option<&Plan>, exprs: &[Expr], cat: &Catalog) -> (Hash
 
 struct Reached<'a> {
     cat: &'a Catalog,
+    builtin_acls: bool,
     funcs: HashSet<u32>,
     /// Asked for as such a node starts, whatever rows there are (ExecBuildGroupingEqual, ExecBuildParamSetEqual).
     grouping: Vec<u32>,
@@ -123,7 +124,13 @@ impl Reached<'_> {
     }
 
     fn equality(&mut self, ty: &DataType) {
-        if let Some(f) = self.cat.grouping_function(ty)
+        // (A built-in type's own `=`, where it isn't everybody's to run.)
+        let builtin = || {
+            let _open = crate::catalog::seal::seal(false);
+            let f = crate::sql::func::resolve_binop("=", ty, ty).ok()?.def.oid;
+            self.cat.acl(crate::catalog::acl::ObjKind::Function, f, 0).is_some().then_some(f)
+        };
+        if let Some(f) = self.cat.grouping_function(ty).or_else(|| if self.builtin_acls { builtin() } else { None })
             && !self.grouping.contains(&f)
         {
             self.grouping.push(f);

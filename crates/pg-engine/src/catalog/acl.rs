@@ -587,6 +587,12 @@ pub fn parse_item(s: &str, lookup: &dyn Fn(&str) -> Option<u32>) -> Result<(AclI
 }
 
 impl Catalog {
+    /// Whether something was granted or revoked on a built-in function.
+    pub fn has_builtin_function_acls(&self) -> bool {
+        let class = ObjKind::Function.class_oid();
+        self.acls.iter().any(|a| a.class == class && a.oid < super::FIRST_USER_OID)
+    }
+
     /// The stored ACL of an object (`None`: the default).
     pub fn acl(&self, kind: ObjKind, oid: u32, sub: i32) -> Option<&Acl> {
         if let Some(m) = self.acl_lookup() {

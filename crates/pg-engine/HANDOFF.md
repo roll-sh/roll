@@ -50715,6 +50715,8 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
   defaults that name it have somewhere to go: taken out, each use of one is an internal error.)
 - Stricter than 18.6: a function in FROM or a set-returning one is asked for where the plan has lost it, so is one in an argument of a CALL outside PL/pgSQL
   (`bind_call` binds without planning).
+- **Not as 18.6, on purpose, don't align it**: the rights of a sub-select, a table's too, are asked for though planning drops it whole (a constant false AND EXISTS or a scalar sub-select, a CASE or COALESCE that
+  never gets there, a WITH query or an output column nobody reads). 18.6 loses them with the sub-select, but asks where it is `IN (SELECT ..)`. (Decided 2026-12-29.)
 - **Not as 18.6, on purpose, don't align it**: a plan that a role made who may run a function gives another role of the session, who may not, nothing of it: not the
   constant it was folded to, nor its body in place of the call. 18.6 answers there, because the call is gone from the plan it keeps; where the function would run again it
   refuses as ours does. A right isn't relaxed without a proof that nothing crosses with it, and there is none. So with a domain's CHECK over an SQL function: 18.6 keeps the check for the
@@ -50722,10 +50724,12 @@ functions with the rights of whoever writes, and EXECUTE on them is asked for. (
   kept_plans::a_kept_plan_gives_nothing_of_a_function_its_runner_may_not_call.)
 - Open: an UPDATE that sets a column to itself checks its domain again (18.6 coerces nothing there: seen with a NOT VALID constraint only); PL/pgSQL's `new := row` is checked as the
   row is stored, not at the assignment; an immutable call in a SECURITY DEFINER SQL function runs twice at its first call, and one over constants at PREPARE, not at EXECUTE; a CONTEXT line keeps a PL/pgSQL function's name as it was
-  before a GRANT or REVOKE on it, 18.6 writes it again; a built-in function revoked under its operator isn't asked for, nor normalize()'s and IS NORMALIZED's, nor the `=` of a built-in type that rows are grouped by; a composite's field that is a domain over a composite isn't looked into when a literal is read, in plain statements too: neither its CHECK nor EXECUTE on what that calls; a foreign table's column of a domain is read without its CHECK, and what that calls isn't asked for; a refused aggregate as a window function is called an aggregate in the error (18.6: a function); a statement refused as a PL/pgSQL FOR loop opens it has no CONTEXT line of its own; a SQL function that returns a composite of
+  before a GRANT or REVOKE on it, 18.6 writes it again; a built-in function revoked under a cast to a length (varchar(1)) isn't asked for; a composite's field that is a domain over a composite isn't looked into when a literal is read, in plain statements too: neither its CHECK nor EXECUTE on what that calls; a foreign table's column of a domain is read without its CHECK, and what that calls isn't asked for; a refused aggregate as a window function is called an aggregate in the error (18.6: a function); a statement refused as a PL/pgSQL FOR loop opens it has no CONTEXT line of its own; a SQL function that returns a composite of
   one column gives that column where 18.6 uses a made cast to the composite.
 - Cost, thousand instructions a one-row insert (10,000 in one loop), before / with this: plain 29.27 / 29.35, a built-in CHECK 30.81 / 30.88, a user's functions in CHECK, DEFAULT and
   index 80.41 / 82.71, a domain whose check calls one 69.61 / 71.69. `Catalog::may_execute` answers from the function's own grants where it can; the role's memberships are the dear part.
+- A built-in operator's function is asked for where something was granted or revoked on it (`note_builtin_operator`, from `builtin_op` and `prefix_op`: every construct that holds an operator resolves it there), and
+  so is a built-in type's `=` where rows are grouped by it (`Reached::equality`). Stricter: also where planning takes the operator away. Golden `a369_execute_builtin_operators`.
 - A node that groups rows (Agg, DISTINCT, a set operation but UNION ALL, a recursive UNION, a window's keys, Memoize) asks for the `=` of its keys' type when that is
   an extension's or a user's (`Catalog::grouping_function`), found on the finished plan by the same walk (`Reached::groups`): it is never run, so nothing else would ask. An
   aggregate's own DISTINCT and ORDER BY don't ask, nor what an EXISTS drops, as in 18.6. An INTERSECT or EXCEPT with

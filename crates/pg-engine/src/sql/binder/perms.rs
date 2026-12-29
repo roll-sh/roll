@@ -175,7 +175,7 @@ impl Perms {
 
     /// What the finished `plan`, or `exprs` that are run by themselves, still need of functions (`reached`).
     fn finished(&mut self, plan: Option<&Plan>, exprs: &[crate::sql::expr::Expr], cat: &crate::catalog::Catalog) {
-        if self.refused.is_empty() && cat.opclasses.is_empty() {
+        if self.refused.is_empty() && cat.opclasses.is_empty() && !cat.has_builtin_function_acls() {
             return;
         }
         let (reached, grouping) = super::reached::needs(plan, exprs, cat);
@@ -464,6 +464,14 @@ impl Binder<'_, '_> {
         if acl::builtin_proc_acl(oid).is_some() || self.cat.acl(ObjKind::Function, oid, 0).is_some()
         {
             self.require_function(oid);
+        }
+    }
+
+    /// EXECUTE on `oid`, a built-in operator's function: only where somebody has granted or revoked something on it is there a
+    /// question. (Whatever planning makes of the operator: it may compare a join's or an index's keys without a call.)
+    pub(crate) fn note_builtin_operator(&mut self, oid: u32) {
+        if self.deps.is_none() && self.cat.acl(ObjKind::Function, oid, 0).is_some() {
+            self.require_always(oid);
         }
     }
 

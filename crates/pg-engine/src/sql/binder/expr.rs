@@ -2746,8 +2746,29 @@ impl Binder<'_, '_> {
     }
 
     /// The built-in operator `op` over `l` and `r`, where no user's is meant (`user_operator`
-    /// found none): `resolve_binop`, a stored definition's from its table.
+    /// found none): `resolve_binop`, a stored definition's from its table. Its function is asked for, whatever holds the operator
+    /// then (a call, an IN, ANY, NULLIF, a join's key).
     fn builtin_op(&mut self, schema: Option<&str>, op: &str, l: &Expr, r: &Expr, loc: i32) -> Result<Resolved> {
+        let res = self.builtin_op_found(schema, op, l, r, loc)?;
+        self.note_builtin_operator(res.def.oid);
+        Ok(res)
+    }
+
+    /// The built-in `=` that an IN list compares by. NOT IN is `<>` of all: the engine compares by `=` there too, but it is the
+    /// function of `<>` that is asked for.
+    fn in_list_op(&mut self, not: bool, l: &Expr, r: &Expr, loc: i32) -> Result<Resolved> {
+        if !not {
+            return self.builtin_op(None, "=", l, r, loc);
+        }
+        let res = self.builtin_op_found(None, "=", l, r, loc)?;
+        let _open = crate::catalog::seal::seal(false);
+        if let Ok(ne) = resolve_binop("<>", &l.ty(), &r.ty()) {
+            self.note_builtin_operator(ne.def.oid);
+        }
+        Ok(res)
+    }
+
+    fn builtin_op_found(&mut self, schema: Option<&str>, op: &str, l: &Expr, r: &Expr, loc: i32) -> Result<Resolved> {
         let (lt, rt) = (l.ty(), r.ty());
         // (Composite values: record_eq and its like, for every such type. No question.)
         let row = |t: &DataType| matches!(t, DataType::Row(_) | DataType::Record);
@@ -3077,6 +3098,7 @@ impl Binder<'_, '_> {
             }
             _ => resolve_prefix(op, &r.ty()).map_err(|e| with_pos(self.qualify_op_error(e, op, None, &r), loc))?,
         };
+        self.note_builtin_operator(res.def.oid);
         self.call_resolved(res, vec![r])
     }
 
@@ -3739,7 +3761,7 @@ impl Binder<'_, '_> {
         let types: Vec<DataType> = all.iter().map(|e| e.ty()).collect();
         let probe = |t: DataType| Expr::Const(Value::Null, t);
         if let Ok(ty) = super::unify_types(&types, "IN")
-            && let Ok(res) = self.builtin_op(None, "=", &probe(ty.clone()), &probe(ty.clone()), loc)
+            && let Ok(res) = self.in_list_op(not, &probe(ty.clone()), &probe(ty.clone()), loc)
         {
             // (Values not all constants, of a common type the operator takes only coerced
             // (varchar's `=` is text's): the array of them coerced as a whole, as the
@@ -3875,7 +3897,7 @@ impl Binder<'_, '_> {
         let mut left = l;
         for it in items {
             self.user_op_def("=", &left.ty(), &it.ty(), loc)?;
-            let res = self.builtin_op(None, "=", &probe(left.ty()), &probe(it.ty()), loc)?;
+            let res = self.in_list_op(not, &probe(left.ty()), &probe(it.ty()), loc)?;
             left = self.coerce_implicit(left, &res.arg_types[0])?;
             let it = self.coerce_implicit(it, &res.arg_types[1])?;
             let def = self.collated(res.def, &[&left, &it]);
@@ -6139,7 +6161,12 @@ impl Binder<'_, '_> {
                     })?
             }
         };
-        self.note_builtin_call_first(def.oid);
+        // (Without a form they are the functions with one, its default.)
+        self.note_builtin_call_first(match (def.name, def.args.len()) {
+            ("normalize", 1) => 4350,
+            ("is_normalized", 1) => 4351,
+            _ => def.oid,
+        });
         let def = func::json::scalar_populate(&def).map_or(def, Arc::new);
         if def.is_srf() {
             self.check_srf_placement(f.location)?;
