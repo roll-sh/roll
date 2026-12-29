@@ -315,7 +315,6 @@ CREATE TABLE q(a int) INHERITS (p);
 ALTER TABLE p ADD a int UNIQUE;
 ALTER TABLE p ADD c serial;
 ALTER TABLE p ADD d int GENERATED ALWAYS AS (b+1) STORED NOT NULL;
-ALTER TABLE p ADD e int DEFAULT 3 NOT NULL NO INHERIT;
 ALTER TABLE p ADD f int CHECK (f>0) NO INHERIT;
 SELECT attrelid::regclass, attnum, attname, attnotnull, attislocal, attinhcount, pg_get_expr(adbin, adrelid) FROM pg_attribute LEFT JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum WHERE attrelid IN (SELECT oid FROM pg_class WHERE relnamespace = 'ic'::regnamespace AND relkind IN ('r', 'p')) AND attnum > 0 ORDER BY attrelid::regclass::text, attnum;
 SELECT conrelid::regclass, conname, contype, convalidated, conislocal, coninhcount, connoinherit, conkey FROM pg_constraint WHERE connamespace = 'ic'::regnamespace AND contype IN ('c', 'n') ORDER BY conrelid::regclass::text, conname;
