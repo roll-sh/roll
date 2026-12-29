@@ -3100,6 +3100,7 @@ impl ExecCtx<'_> {
         };
         let outer = self.stable_snap.replace(snap);
         let _own = NoTransitions::enter(self);
+        let _caller = self.sess.still_uses();
         let r = crate::catalog::partition::apart(f);
         *self.stable_snap.borrow_mut() = outer;
         r
