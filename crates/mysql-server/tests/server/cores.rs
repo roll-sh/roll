@@ -192,7 +192,7 @@ async fn who_waits_for_something_else_keeps_no_turn_for_long_calls() {
     for (what, holds, waits) in [
         ("SLEEP", vec![], "SLEEP(60 * b.n) = 0"),
         ("GET_LOCK", vec!["SELECT GET_LOCK('l', 0)"], "GET_LOCK('l', 60 * b.n) = 1"),
-        ("a row", vec!["BEGIN", "UPDATE d.t SET v = 1 WHERE n = 2"], ""),
+        ("a row", vec!["BEGIN", "INSERT INTO d.t VALUES (9, 0)"], ""),
         ("a table", vec!["LOCK TABLES d.u WRITE"], "d.f(b.n) = 1"),
     ] {
         let (mut held, mut waiting) = (vec![], vec![]);
@@ -205,9 +205,9 @@ async fn who_waits_for_something_else_keeps_no_turn_for_long_calls() {
             for _ in 0..16 {
                 // First a long call, and then what it waits for.
                 let sql = if waits.is_empty() {
-                    format!("UPDATE d.t JOIN d.s b ON b.n = 1 SET d.t.v = d.t.v + 0 WHERE {}", long.replace("a.n", "d.t.n"))
+                    format!("INSERT INTO d.t SELECT 9, {long} FROM d.s a STRAIGHT_JOIN d.s b ON b.n < 2 WHERE a.n < 2")
                 } else {
-                    format!("SELECT COUNT(*) FROM d.s a JOIN d.s b ON b.n = 1 AND IF(a.n = 1, {long}, {waits}) WHERE a.n < 3")
+                    format!("SELECT COUNT(*) FROM d.s a STRAIGHT_JOIN d.s b ON b.n < 2 AND IF(a.n = 1, {long}, {waits}) WHERE a.n < 3")
                 };
                 let mut c = connect(n).await;
                 c.command(&[b"\x03", sql.as_bytes()].concat()).await;
@@ -217,7 +217,7 @@ async fn who_waits_for_something_else_keeps_no_turn_for_long_calls() {
         tokio::time::sleep(Duration::from_secs(4)).await;
         for (whose, n) in [("one of them", 1), ("another owner's", 5)] {
             let (mut c, began) = (connect(n).await, Instant::now());
-            c.command(&[b"\x03", format!("SELECT COUNT(*) FROM d.s a JOIN d.s b ON {long}").as_bytes()].concat()).await;
+            c.command(&[b"\x03", format!("SELECT COUNT(*) FROM d.s a STRAIGHT_JOIN d.s b ON {long}").as_bytes()].concat()).await;
             let answer = tokio::time::timeout(Duration::from_secs(12), c.result()).await.map(|r| String::from_utf8_lossy(&r[2][1..]).into_owned());
             println!("{what}, a statement in {whose}: {answer:?} after {:.1?}", began.elapsed());
             if answer != Ok("9".into()) {
