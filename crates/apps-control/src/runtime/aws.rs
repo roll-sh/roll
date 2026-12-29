@@ -51,6 +51,9 @@ pub struct FleetConfig {
     /// The CodeBuild project builds run in (privileged, its role may push to `ecr_repo/*`, read
     /// `<prefix>builds/*` and the build secrets).
     pub codebuild_project: String,
+    /// The role a build pushes with, assumed by the project's for the build's own repository
+    /// alone ([`super::codebuild`]): a Dockerfile naming another service's image can't read it.
+    pub push_role: String,
     /// The ECR repository prefix: a service's images are `<ecr_repo>/<service>`.
     pub ecr_repo: String,
     /// The stack's bucket: `<prefix>env/…` (instances' environment files) and
@@ -78,7 +81,7 @@ impl FleetConfig {
     /// `None` unless `ROLL_APPS_RUNTIME=fargate` (`docker`, the default, runs and builds
     /// everything on this host). Settings: `ROLL_APPS_FARGATE_CLUSTER`, `_SUBNETS` (comma
     /// separated), `_SECURITY_GROUP`, `_EXECUTION_ROLE`, `_TASK_ROLE` (optional), `_LOG_GROUP`,
-    /// `_PUBLIC_IP` (`1`), `_ARCH` (`ARM64`), `ROLL_APPS_CODEBUILD_PROJECT`, `ROLL_APPS_ECR_REPO`
+    /// `_PUBLIC_IP` (`1`), `_ARCH` (`ARM64`), `ROLL_APPS_CODEBUILD_PROJECT`, `ROLL_APPS_CODEBUILD_PUSH_ROLE`, `ROLL_APPS_ECR_REPO`
     /// (`apps`), `ROLL_APPS_BUCKET` (default `ROLL_S3_BUCKET`), `ROLL_APPS_PREFIX` (`apps/`), and
     /// `AWS_REGION`.
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>, scratch: PathBuf) -> anyhow::Result<Option<FleetConfig>> {
@@ -113,6 +116,7 @@ impl FleetConfig {
             log_group: need("ROLL_APPS_FARGATE_LOG_GROUP")?,
             arch,
             codebuild_project: need("ROLL_APPS_CODEBUILD_PROJECT")?,
+            push_role: need("ROLL_APPS_CODEBUILD_PUSH_ROLE")?,
             ecr_repo: get("ROLL_APPS_ECR_REPO").unwrap_or_else(|| "apps".into()).trim_matches('/').to_string(),
             bucket: get("ROLL_APPS_BUCKET").or_else(|| get("ROLL_S3_BUCKET")).ok_or_else(|| anyhow!("ROLL_APPS_RUNTIME=fargate needs ROLL_APPS_BUCKET or ROLL_S3_BUCKET"))?,
             prefix,
@@ -171,6 +175,13 @@ impl FleetConfig {
         }
         Ok(Bucket(b.build().context("the apps bucket")?))
     }
+}
+
+/// Whether `host` is the ECR of the account `role` (an IAM ARN) is in, in any region and by any
+/// of ECR's names (`<account>.dkr.ecr.…`, `.dkr.ecr-fips.…`, `.dkr-ecr.….on.aws`).
+pub(crate) fn own_registry(role: &str, host: &str) -> bool {
+    let account = role.split(':').nth(4).unwrap_or_default();
+    !account.is_empty() && host.trim().to_ascii_lowercase().strip_prefix(account).is_some_and(|rest| rest.starts_with(".dkr"))
 }
 
 /// The stack's bucket.
@@ -249,6 +260,7 @@ mod tests {
                 ("ROLL_APPS_FARGATE_EXECUTION_ROLE", "arn:aws:iam::1:role/apps-exec"),
                 ("ROLL_APPS_FARGATE_LOG_GROUP", "/roll-cloud/apps"),
                 ("ROLL_APPS_CODEBUILD_PROJECT", "roll-cloud-apps"),
+                ("ROLL_APPS_CODEBUILD_PUSH_ROLE", "arn:aws-us-gov:iam::1:role/apps-push"),
                 ("ROLL_S3_BUCKET", "data"),
                 ("AWS_REGION", "us-gov-west-1"),
             ]),

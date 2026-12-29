@@ -284,7 +284,7 @@ export const stackOf = (plan: Pick<Plan, "provider" | "framework">) => (plan.fra
 
 /** What code turns into here: an app, only its repository's card, or nothing. */
 export type Takes = "app" | "card" | undefined;
-export type Things = { tiles: readonly Tile[]; /** They may not open the secrets themselves. */ asks: boolean; takes: Takes; /** An app can be made from code here. */ own?: boolean; code: readonly Item[]; templates: boolean; /** A starter makes a repository too. */ starters: boolean; servers: boolean; loose: readonly ResourceView[]; here: readonly ResourceView[]; /** The Postgres versions there are. */ versions?: readonly unknown[] };
+export type Things = { tiles: readonly Tile[]; /** They may not open the secrets themselves. */ asks: boolean; takes: Takes; /** An app can be made from code here. */ own?: boolean; code: readonly Item[]; templates: boolean; /** The templates that run here: all of them, unless it says. */ ready?: readonly Template[]; /** A starter makes a repository too. */ starters: boolean; servers: boolean; loose: readonly ResourceView[]; here: readonly ResourceView[]; /** The Postgres versions there are. */ versions?: readonly unknown[] };
 const score = (item: Item, text: string) => {
   const title = item.title.toLowerCase();
   if (title.startsWith(text) || title.split("/").pop()!.startsWith(text)) return 3;
@@ -296,7 +296,7 @@ const versionIn = (words: string, versions: readonly unknown[] = []): Like | und
   return versions.includes(said) ? { pg_version: said } : undefined;
 };
 /** What the typed words find: the kinds first, then code, then what's ready to run. `service` and what else people call one leads to their own code. `postgres orders` is a Postgres called that, `postgres 17` one of that version, and `cassandra` a NoSQL that works like it. */
-export function find(typed: string, { tiles, asks, takes, own, code, templates, starters, servers: agents, loose, here, versions }: Things): Item[] {
+export function find(typed: string, { tiles, asks, takes, own, code, templates, ready = TEMPLATES, starters, servers: agents, loose, here, versions }: Things): Item[] {
   const text = typed.trim().toLowerCase();
   if (!text) return [];
   const [, first = "", called = ""] = /^(\S+)\s+(.+)$/.exec(text) ?? [];
@@ -312,7 +312,7 @@ export function find(typed: string, { tiles, asks, takes, own, code, templates, 
   const bare = text.replace(/:[\w.-]*$/, "");
   // A repository in no project is offered once, to deploy.
   const rest = loose.filter((v) => v.kind !== "repo" || !code.some((c) => c.title === v.ref));
-  const all = [...here.map(joinItem), ...kinds, ...(own ? [ownCode[1], aFile] : []), ...rest.map(looseItem), ...code, ...(templates ? TEMPLATES.map(templateItem) : []), ...(templates && starters ? [starter] : []), ...(agents ? KNOWN_SERVERS.map((s) => ({ ...serverItem(s), sub: "MCP server" })) : [])];
+  const all = [...here.map(joinItem), ...kinds, ...(own ? [ownCode[1], aFile] : []), ...rest.map(looseItem), ...code, ...(templates ? ready.map(templateItem) : []), ...(templates && starters ? [starter] : []), ...(agents ? KNOWN_SERVERS.map((s) => ({ ...serverItem(s), sub: "MCP server" })) : [])];
   const found = all
     // What's here already comes before another one like it.
     .map((item) => ({ item, score: score(item, bare) + (item.does.type === "join" ? 2 : 0) }))
@@ -351,7 +351,7 @@ export function absent(typed: string, off: ReadonlySet<ResourceKind> = new Set()
 export const notYet = (names: readonly string[]) => (names.length ? `${names.join(" and ").replace(/^./, (c) => c.toUpperCase())} ${names.length > 1 || names[0] === "apps" ? "aren't" : "isn't"} available here yet.` : undefined);
 
 /** What there is besides: what's been made and is on no canvas, and what's ready to run. */
-export const more = ({ loose, templates, starters }: Pick<Things, "loose" | "templates" | "starters">): Item[] => [...(templates ? [...TEMPLATES.map(templateItem), ...(starters ? [starter] : [])].map((i) => ({ ...i, under: "Ready to run" })) : []), ...loose.map((v) => ({ ...looseItem(v), hint: undefined, under: "In no project" }))];
+export const more = ({ loose, templates, ready = TEMPLATES, starters }: Pick<Things, "loose" | "templates" | "ready" | "starters">): Item[] => [...(templates ? [...ready.map(templateItem), ...(starters ? [starter] : [])].map((i) => ({ ...i, under: "Ready to run" })) : []), ...loose.map((v) => ({ ...looseItem(v), hint: undefined, under: "In no project" }))];
 
 /** Which repository, for a card of its own: one that's on roll, one of GitHub's, a link to one anywhere, or a new one by that name. */
 export function sources(typed: string, { repos, github, owner, project, named }: { repos: readonly Repo[]; github: readonly { repo: GithubRepo; installation: number }[]; owner: string; project: ReadonlySet<string>; named: string }): Item[] {

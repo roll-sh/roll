@@ -5,10 +5,13 @@
 //! nothing wakes or deploys, and visitors get a 402 page, until the month turns or the limit is
 //! raised. One node (`apps:spend`) decides; every node keeps the capped services in memory.
 
-use crate::{Apps, Code, Error, Result};
+use crate::integrations::Payer;
+use crate::store::Store;
+use crate::{Apps, AppsConfig, Code, Error, Result};
 use chrono::{Datelike, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 /// `(month, its first millisecond)`: the month as `year * 12 + month - 1`, UTC.
@@ -27,6 +30,39 @@ pub struct Limits {
     pub alerted: Option<i64>,
     /// The month it's capped for.
     pub capped: Option<i64>,
+}
+
+/// Where [`Accounts`] is kept.
+const ACCOUNTS: &str = "accounts";
+
+/// Who pays for each project that used anything this month (or has services), and which accounts
+/// used their allowance: one node writes it, every node reads it.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Accounts {
+    month: i64,
+    projects: BTreeMap<String, String>,
+    over: BTreeSet<String>,
+}
+
+impl Accounts {
+    fn read(s: &Store) -> Result<Accounts> {
+        match s.get_state(ACCOUNTS)? {
+            Some(v) => serde_json::from_str(&v).map_err(|e| Error::Internal(format!("accounts' use: {e}"))),
+            None => Ok(Accounts::default()),
+        }
+    }
+}
+
+impl AppsConfig {
+    /// Whether this deployment runs `run`: its region, and how much it may take at once.
+    pub fn check_run(&self, run: &crate::model::Run) -> Result<()> {
+        self.regions.check(run)?;
+        let vcpus = (run.cpu + run.sidecars.iter().map(|s| s.cpu).sum::<f64>()) * f64::from(run.max_instances);
+        match self.service_vcpus {
+            Some(most) if vcpus > most => Err(Error::BadRequest(format!("cpu times max_instances is at most {most} vCPUs here, and this asks for {vcpus}: lower one of them"))),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Apps {
@@ -92,11 +128,13 @@ impl Apps {
         let (month, start) = month_of(code_sql::now_ms());
         let p = project.to_string();
         let used = self.db(move |s| s.project_usage(&p, start / 3_600_000)).await?;
+        let account = self.allowance(project).await?;
         Ok(json!({
             "alert_usd": l.alert_usd,
             "hard_usd": l.hard_usd,
             "month_usd": round(self.cfg.prices.cost(&used)),
             "capped": l.capped == Some(month),
+            "account": account.map(|(usd, over)| json!({ "limit_usd": self.cfg.account_usd, "month_usd": round(usd), "capped": over })),
         }))
     }
 
@@ -198,8 +236,11 @@ impl Apps {
     }
 
     pub(crate) fn refuse_capped(&self, service: &str) -> Result<()> {
+        if self.over_allowance.lock().contains(service) {
+            return Err(self.allowance_used());
+        }
         if self.capped(service) {
-            return Err(Error::Refused(Code::SpendLimit, "this project reached its spending limit for the month: raise the limit to deploy".into()));
+            return Err(Error::Refused(Code::SpendLimit, "this project reached its spending limit for the month: raise the limit to go on".into()));
         }
         Ok(())
     }
@@ -211,6 +252,7 @@ impl Apps {
         loop {
             if self.deps.cluster.singleton("apps:spend") {
                 self.judge_spend().await;
+                self.judge_accounts().await;
             }
             self.refresh_capped().await;
             tokio::select! {
@@ -249,6 +291,77 @@ impl Apps {
             }
             self.judge_spike(&project, &name, code_sql::now_ms() / 3_600_000 - 1).await;
         }
+    }
+
+    /// Each account's use this month over all its projects, against its allowance: who is over it is
+    /// written once for every node ([`Accounts`]).
+    async fn judge_accounts(self: &Arc<Self>) {
+        let (Some(limit), Some(payers)) = (self.cfg.account_usd, self.payers.get().cloned()) else { return };
+        let (month, start) = month_of(code_sql::now_ms());
+        let prices = self.cfg.prices;
+        let judged = self
+            .db(move |s| {
+                let before = Accounts::read(s)?;
+                let mut now = Accounts { month, ..Default::default() };
+                let mut spent: BTreeMap<String, f64> = BTreeMap::new();
+                for (project, used) in s.usage_by_project(start / 3_600_000)? {
+                    let account = match payers.payer(&project) {
+                        Ok(Payer::Account(a)) => a,
+                        Ok(Payer::Roll) => continue,
+                        // A deleted project's use stays its account's: deleting it and making another
+                        // never starts the month again. So does one whose account can't be read now.
+                        Ok(Payer::Gone) | Err(_) => match before.projects.get(&project).filter(|_| before.month == month) {
+                            Some(a) => a.clone(),
+                            None => continue,
+                        },
+                    };
+                    *spent.entry(account.clone()).or_default() += prices.cost(&used);
+                    now.projects.insert(project, account);
+                }
+                now.over = spent.iter().filter(|(_, usd)| **usd >= limit).map(|(a, _)| a.clone()).collect();
+                if now != before {
+                    s.set_state(ACCOUNTS, &serde_json::to_string(&now).map_err(|e| Error::Internal(e.to_string()))?)?;
+                }
+                Ok(now.over.difference(&before.over).cloned().collect::<Vec<_>>())
+            })
+            .await;
+        match judged {
+            Ok(over) => over.iter().for_each(|account| tracing::warn!(%account, limit, "apps: an account used its allowance for the month; its services are stopped")),
+            Err(e) => tracing::warn!(error = %e, "apps: accounts' use couldn't be read"),
+        }
+    }
+
+    fn allowance_used(&self) -> Error {
+        Error::Refused(Code::SpendLimit, format!("this account has used the ${:.2} of apps it may use in a month: they start again when the month turns", self.cfg.account_usd.unwrap_or_default()))
+    }
+
+    /// Nothing new in a project whose account used its allowance.
+    pub(crate) async fn refuse_over_allowance(self: &Arc<Self>, project: &str) -> Result<()> {
+        match self.allowance(project).await? {
+            Some((_, true)) => Err(self.allowance_used()),
+            _ => Ok(()),
+        }
+    }
+
+    /// What `project`'s account used this month over all its projects, and whether that's its
+    /// allowance; `None`: nothing limits it.
+    async fn allowance(self: &Arc<Self>, project: &str) -> Result<Option<(f64, bool)>> {
+        let (Some(_), Some(payers)) = (self.cfg.account_usd, self.payers.get().cloned()) else { return Ok(None) };
+        let (month, start) = month_of(code_sql::now_ms());
+        let (project, prices) = (project.to_string(), self.cfg.prices);
+        self.db(move |s| {
+            let Payer::Account(account) = payers.payer(&project).map_err(Error::Internal)? else { return Ok(None) };
+            let a = Accounts::read(s)?;
+            if a.month != month {
+                return Ok(Some((0.0, false)));
+            }
+            let mut usd = 0.0;
+            for (p, _) in a.projects.iter().filter(|(_, who)| **who == account) {
+                usd += prices.cost(&s.project_usage(p, start / 3_600_000)?);
+            }
+            Ok(Some((usd, a.over.contains(&account))))
+        })
+        .await
     }
 
     /// A spend spike (AWS Cost Anomaly Detection's): `hour`'s cost at least [`SPIKE_USD`] and
@@ -296,7 +409,22 @@ impl Apps {
         let _one = self.capped_refresh.lock().await;
         let (month, _) = month_of(code_sql::now_ms());
         let Ok(ids) = self.db(move |s| s.capped_services(month)).await else { return };
-        let ids: HashSet<String> = ids.into_iter().collect();
+        let mut ids: HashSet<String> = ids.into_iter().collect();
+        // An account's allowance, as the node that judges it last wrote it. One that can't be read
+        // leaves what this node knows.
+        if self.cfg.account_usd.is_some() {
+            let over = self.db(move |s| {
+                let a = Accounts::read(s)?;
+                let over: HashSet<&String> = a.projects.iter().filter(|(_, who)| a.month == month && a.over.contains(*who)).map(|(p, _)| p).collect();
+                Ok(match over.is_empty() {
+                    true => HashSet::new(),
+                    false => s.services_by_project()?.into_iter().filter(|(_, p)| over.contains(p)).map(|(id, _)| id).collect::<HashSet<String>>(),
+                })
+            });
+            let Ok(over) = over.await else { return };
+            ids.extend(over.iter().cloned());
+            *self.over_allowance.lock() = over;
+        }
         for l in self.lives() {
             l.set_capped(ids.contains(&l.service));
         }
