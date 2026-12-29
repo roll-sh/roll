@@ -463,20 +463,33 @@ pub fn relocked(plan: &Arc<Plan>, copies: &crate::sql::paths::Copies, row: &Row,
 }
 
 fn relocked_now(plan: &Arc<Plan>, copies: &crate::sql::paths::Copies, row: &Row, tests: Vec<Test>, ctx: &ExecCtx) -> Result<Option<Row>> {
-    // (A volatile SQL function in it isn't counted: its rows are the statement's, `exec::kept`.)
-    let found = crate::sql::paths::pulled_up(plan) && !crate::sql::paths::plan_volatile_but_sql(plan) && !crate::sql::paths::locks_rows(plan);
-    let Some((joined, marks)) = found.then(|| crate::sql::paths::with_rows(plan)).flatten() else {
-        return run(&Arc::new(crate::sql::paths::pinned(plan, copies, row)), tests, ctx, |_| Ok(true));
-    };
-    let joined = Arc::new(joined);
-    let col = |r: &Row, c: usize| marks.column(c).map_or(Value::Null, |k| r[k].clone());
-    let read: Vec<Test> = tests.iter().map(|t| match t {
-        Test::Row(k, _) => Test::Row(k.clone(), None),
-        t => t.clone(),
-    }).collect();
-    let same = |r: &Row| Ok((0..row.len()).all(|c| col(r, c) == row[c]));
-    let Some(found) = run(&joined, marks.tests(&read, |_| Test::Reads), ctx, same)? else { return Ok(None) };
-    let pinned = Arc::new(crate::sql::paths::pinned(&joined, &marks.copies, &found));
-    let now = run(&pinned, marks.tests(&tests, |col| Test::of(&found[col])), ctx, |_| Ok(true))?;
-    Ok(now.map(|r| (0..row.len()).map(|c| col(&r, c)).collect()))
+    let found = crate::sql::paths::pulled_up(plan) && !crate::sql::paths::locks_rows(plan);
+    if let Some((joined, marks)) = found.then(|| crate::sql::paths::with_rows(plan)).flatten() {
+        let joined = Arc::new(joined);
+        let col = |r: &Row, c: usize| marks.column(c).map_or(Value::Null, |k| r[k].clone());
+        let read: Vec<Test> = tests.iter().map(|t| match t {
+            Test::Row(k, _) => Test::Row(k.clone(), None),
+            t => t.clone(),
+        }).collect();
+        // (Which rows it was joined with: by those the statement has, functions' too, and without the conditions that are volatile. Several may
+        // have given this row then, and the conditions tell.)
+        let all = asks_volatile(plan);
+        let mut rows = Vec::new();
+        let was = Arc::new(steady(&joined));
+        ctx.as_statement(|| ctx.again(|| run(&was, marks.tests(&read, |_| Test::Reads), ctx, |r| {
+            if (0..row.len()).all(|c| col(r, c) == row[c]) {
+                rows.push(r.clone());
+            }
+            Ok(!all && !rows.is_empty())
+        })))?;
+        let beside = |r: &Row, tests: &[Test]| {
+            let pinned = Arc::new(crate::sql::paths::pinned(&joined, &marks.copies, r));
+            run(&pinned, marks.tests(tests, |col| Test::of(&r[col])), ctx, |_| Ok(true))
+        };
+        // (None: a volatile column, which has another value now.)
+        if let Some(was) = the_one(&rows, |r| ctx.as_statement(|| ctx.again(|| Ok(beside(r, &read)?.is_some()))))? {
+            return Ok(beside(was, &tests)?.map(|r| (0..row.len()).map(|c| col(&r, c)).collect()));
+        }
+    }
+    run(&Arc::new(crate::sql::paths::pinned(plan, copies, row)), tests, ctx, |_| Ok(true))
 }

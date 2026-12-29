@@ -38,11 +38,6 @@ pub(crate) fn plan_volatile_deep(p: &Plan) -> bool {
     unused::plan_volatile(p) || sql_volatile(p)
 }
 
-/// `plan_volatile_deep` that doesn't tell a volatile SQL function in a FROM.
-pub(crate) fn plan_volatile_but_sql(p: &Plan) -> bool {
-    unused::plan_volatile(p)
-}
-
 /// Whether `p` calls a volatile SQL function in a FROM, at any level: its call is the join its body was made (`JoinMeta::from_call`).
 fn sql_volatile(p: &Plan) -> bool {
     if matches!(p, Plan::Join { meta, .. } if meta.from_call.as_ref().is_some_and(|c| c.def.volatility == 'v')) {
