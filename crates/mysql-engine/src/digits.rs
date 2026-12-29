@@ -145,6 +145,9 @@ pub fn with_all(query: &mut Query, further: bool) {
         let input = if let Op::Filter { input, .. } = &mut Arc::make_mut(input).op { input } else { input };
         if let Op::Aggregate { input: rows, keys, aggregates, rollup: false, .. } = &input.op && aggregates.is_empty() {
             *input = Arc::new(planner::project(Node::clone(rows), keys.clone()));
+        } else if let Op::Aggregate { aggregates, rollup: false, shown, .. } = &mut Arc::make_mut(input).op && aggregates.iter().all(|a| a.func.is_none()) {
+            // (Its columns beside the keys, one row's of each group.)
+            *shown = false;
         }
     }
     if further && let Op::Project { input, exprs } = &mut query.root.op && matches!(exprs[0].kind, ExprKind::Slot(_)) {
@@ -183,7 +186,7 @@ fn takes_conditions(query: &Query) -> bool {
             let of_decimals = !matches!(&exprs[0].kind, ExprKind::Cast(its) if its.ty.kind != Kind::Decimal);
             let input = if let Op::Filter { input, .. } = &input.op { input } else { input };
             of_decimals && match &input.op {
-                Op::Aggregate { keys, aggregates, .. } => keys.is_empty() || aggregates.is_empty(),
+                Op::Aggregate { keys, aggregates, .. } => keys.is_empty() || aggregates.iter().all(|a| a.func.is_none()),
                 Op::Window { .. } | Op::Limit { .. } | Op::Sort { .. } => false,
                 _ => true,
             }
