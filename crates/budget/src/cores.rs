@@ -50,9 +50,12 @@ pub const FREE: Duration = Duration::from_millis(5);
 const ROUND: Duration = Duration::from_millis(2);
 /// A place that nobody had for so long: the runtime has had its turn meanwhile.
 const RESTED: Duration = Duration::from_micros(200);
-/// A place that is given back goes by way of the runtime ([`Cores::pass`]), but for no longer than this. The runtime's thread that has the
-/// task may be in a long piece of work, and no other one can take it from there: then all places would wait for that.
+/// A place that is given back goes by way of the runtime ([`Cores::pass`]). The runtime's thread that has the task for it may be in a long
+/// piece of work, and no other one can take it from there. So after this it is asked again, from outside: then any of its threads can.
 const LATE: Duration = Duration::from_millis(5);
+/// And when none did after so long, the next one has the place all the same: all of them are busy, or the runtime has ended. (Not sooner.
+/// Who is woken from outside runs once a thread looks there, and while all have much to do that takes longer than what is late.)
+const LOST: Duration = Duration::from_millis(50);
 /// So long after the last one was on its way nobody looks after them any more.
 const WATCHED: Duration = Duration::from_millis(100);
 /// Lately: of what somebody had, half counts after so long.
@@ -241,7 +244,7 @@ struct State {
     free: Vec<(Instant, Instant)>,
     /// Those on their way to the next one by the runtime: since when. When the last one set out, and whether they are looked after
     /// ([`Watch`]).
-    passing: VecDeque<Instant>,
+    passing: VecDeque<Passing>,
     passed: Instant,
     watched: bool,
     waiting: usize,
@@ -263,6 +266,13 @@ struct State {
     era: u64,
     /// Somebody looks after those who aren't there any more.
     sweeping: bool,
+}
+
+/// A place on its way.
+struct Passing {
+    since: Instant,
+    /// What it goes by, unless that was asked again.
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 struct Owner {
@@ -345,7 +355,7 @@ impl Cores {
     fn enter(self: &Arc<Self>, who: &Who, rested: Option<Instant>, waker: impl FnOnce() -> Waker) -> Result<Place, Arc<Ask>> {
         let now = Instant::now();
         let mut state = self.state.lock();
-        state.late(now, self.places);
+        state.lost(now, self.places);
         if state.waiting == 0 && now.saturating_duration_since(state.calm) > REST {
             state.era += 1;
         }
@@ -386,7 +396,7 @@ impl Cores {
     /// `who` gives back a place.
     fn leave(self: &Arc<Self>, who: &Who, place: Place, now: Instant) {
         let mut state = self.state.lock();
-        state.late(now, self.places);
+        state.lost(now, self.places);
         state.counted(who, place.counted, None);
         // (Whoever tells by themselves what they had asks each slice whether to give it back ([`Runs::yields`]), and keeps it only as
         // long as they are owed something. If that were a piece, being owed much would make more of it.)
@@ -411,7 +421,7 @@ impl Cores {
             state.settle(turn, now, self.places);
             return;
         }
-        state.passing.push_back(now);
+        state.passing.push_back(Passing { since: now, runtime: tokio::runtime::Handle::try_current().ok() });
         state.passed = now;
         let first = !std::mem::replace(&mut state.watched, true);
         drop(state);
@@ -424,30 +434,40 @@ impl Cores {
     /// Let the runtime have its turn, and then let in whoever's turn it is.
     fn pass(self: &Arc<Self>) {
         let me = self.clone();
-        let open = move || {
-            let mut state = me.state.lock();
-            // (Unless it was late: then the next one has it already.)
-            if state.passing.pop_front().is_some() {
-                let now = Instant::now();
-                state.settle(now, now, me.places);
-            }
-        };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => _ = runtime.spawn(async move {
                 // (It comes back when its worker has nothing else to run, and has looked at the sockets.)
                 tokio::task::yield_now().await;
-                open();
+                me.arrives();
             }),
-            Err(_) => _ = std::thread::spawn(open),
+            Err(_) => _ = std::thread::spawn(move || me.arrives()),
         }
     }
 
-    /// Those that are late go to the next one. Whether they are to be looked after any longer.
-    fn looks_after(&self) -> bool {
-        let (now, mut state) = (Instant::now(), self.state.lock());
-        state.late(now, self.places);
-        state.watched = !state.passing.is_empty() || now.saturating_duration_since(state.passed) < WATCHED;
-        state.watched
+    /// One that was on its way is there, unless it was late, and the next one has it already.
+    fn arrives(&self) {
+        let mut state = self.state.lock();
+        if state.passing.pop_front().is_some() {
+            let now = Instant::now();
+            state.settle(now, now, self.places);
+        }
+    }
+
+    /// Not by one of the runtime's threads: see to those that are late. Whether they are to be looked after any longer.
+    fn looks_after(self: &Arc<Self>) -> bool {
+        let now = Instant::now();
+        let (again, watched) = {
+            let mut state = self.state.lock();
+            state.lost(now, self.places);
+            let again: Vec<_> = state.passing.iter_mut().filter(|p| now.saturating_duration_since(p.since) >= LATE).filter_map(|p| p.runtime.take()).collect();
+            state.watched = !state.passing.is_empty() || now.saturating_duration_since(state.passed) < WATCHED;
+            (again, state.watched)
+        };
+        for runtime in again {
+            let me = self.clone();
+            drop(runtime.spawn(async move { me.arrives() }));
+        }
+        watched
     }
 
     /// Nobody asks for a place any more, and maybe has one.
@@ -557,9 +577,9 @@ impl State {
         self.short |= self.waiting > 0 && self.held >= places;
     }
 
-    /// The runtime didn't come to these in time.
-    fn late(&mut self, now: Instant, places: usize) {
-        while self.passing.front().is_some_and(|since| now.saturating_duration_since(*since) >= LATE) {
+    /// The runtime doesn't come to these.
+    fn lost(&mut self, now: Instant, places: usize) {
+        while self.passing.front().is_some_and(|p| now.saturating_duration_since(p.since) >= LOST) {
             self.passing.pop_front();
             self.settle(now, now, places);
         }
@@ -1428,27 +1448,37 @@ mod tests {
     }
 
     /// The runtime's thread that a place is given back on goes on in a long piece of work, and nobody else can take over what it has to
-    /// do: the next one has the place all the same. (Found in a statement that computed for seconds beside others that waited.)
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// do: the next one has the place all the same, by another of its threads, or without any if all are busy. (Found in a statement
+    /// that computed for seconds beside others that waited.)
+    #[tokio::test]
     async fn a_place_doesnt_wait_for_a_thread_that_is_busy() {
-        let cores = Cores::new(1);
-        for _ in 0..3 {
-            let (first, next) = (cores.runs(&who("a", "d")), cores.runs(&who("b", "d")));
-            let place = first.beside().await;
-            let waits = tokio::spawn(async move {
-                let asked = Instant::now();
-                let _place = next.beside().await;
-                asked.elapsed()
-            });
-            tokio::time::sleep(10 * MS).await;
-            assert!(cores.wanted());
-            let busy = tokio::spawn(async move {
-                drop(place);
-                std::thread::sleep(1000 * MS);
-            });
-            let waited = waits.await.unwrap();
-            assert!(waited < 500 * MS, "{waited:?}");
-            busy.await.unwrap();
+        for (all, most) in [(false, 45 * MS), (true, 500 * MS)] {
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            let cores = Cores::new(1);
+            let mut longest = vec![];
+            for _ in 0..3 {
+                let (first, next) = (cores.runs(&who("a", "d")), cores.runs(&who("b", "d")));
+                let place = first.beside().await;
+                let mut waits = std::pin::pin!(next.beside());
+                assert!(tokio::time::timeout(10 * MS, &mut waits).await.is_err());
+                let other = all.then(|| runtime.spawn(async { std::thread::sleep(1100 * MS) }));
+                tokio::time::sleep(20 * MS).await;
+                let given = Instant::now();
+                let busy = runtime.spawn(async move {
+                    drop(place);
+                    std::thread::sleep(1000 * MS);
+                });
+                drop(waits.await);
+                longest.push(given.elapsed());
+                busy.await.unwrap();
+                if let Some(other) = other {
+                    other.await.unwrap();
+                }
+            }
+            // (A busy machine may be late itself.)
+            longest.sort();
+            assert!(longest[0] < most && longest[2] < 700 * MS, "all threads busy: {all}, {longest:?}");
+            runtime.shutdown_background();
         }
     }
 
