@@ -40,6 +40,8 @@ const TWO: Kind = Kind(0.5, 38.0, 37.0, 1.0, 1.0, 0.1);
 const MID: Kind = Kind(0.25, 19.0, 26.0, 0.5, 0.8, 0.1);
 /// A sort of long rows on a slow machine; one that needs 20 MB; and one that has 85 MB and wants a row then.
 const SORTS: Kind = Kind(0.0, 3.3, 0.0, 0.29, 0.0, 0.0);
+/// One of many that have their memory at once, share the processors and are through at the same moment, on a very slow machine.
+const TOGETHER: Kind = Kind(0.0, 3.1, 0.0, 0.01, 0.0, 3.2);
 const TWENTY: Kind = Kind(0.0, 20.0, 0.0, 0.4, 0.0, 0.0);
 const WANTS: Kind = Kind(0.0, 85.0, 0.0, 0.3, 0.0, -1.0);
 /// A SELECT with a list of so many thousand.
@@ -346,6 +348,9 @@ const CASES: &[Case] = &[
     // Those with locks wait for their turn (60 on a machine four times as slow; with two seconds for a place 44 were answered), but not
     // when who has the memory wants a row of theirs (with ten seconds for a place that took 10.8 s).
     Case { name: "with locks: 60 sorts of 3.3 MB", others: NONE, definitions: false, says: &[(SORTS, 1, 60)], locks: 0, spare: 0, again: 0.0, least: 60.0, within: 9.0 },
+    // Nobody gets a place for over three seconds here, and yet nothing stands still: nobody waits for a lock. (30 are answered if only
+    // the places are looked at. On a server that was up to 27 refused of 60, with 15 % of a processor.)
+    Case { name: "with locks: 60 of 3 MB, of whom those that fit are through at the same moment", others: NONE, definitions: false, says: &[(TOGETHER, 1, 60)], locks: 0, spare: 0, again: 0.0, least: 58.0, within: 16.0 },
     Case { name: "with locks: 20 of 20 MB", others: NONE, definitions: false, says: &[(TWENTY, 1, 20)], locks: 0, spare: 0, again: 0.0, least: 19.5, within: 8.5 },
     Case { name: "with locks: 6 of 20 MB, and who has 85 MB wants the row of one", others: NONE, definitions: false, says: &[(WANTS, 1, 1), (TWENTY, 1, 6)], locks: 1, spare: 0, again: 0.0, least: 2.5, within: 6.0 },
     Case { name: "again and again, others have 40 %: 6 small beside 6 lists of 30,000", others: (203, 0.0), definitions: false, says: &[(SMALL, 1, 6), (list(30.0), 1, 6)], locks: NO_LOCKS, spare: 0, again: 40.0, least: 150.0, within: 20.0 },
