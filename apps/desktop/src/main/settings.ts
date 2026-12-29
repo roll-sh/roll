@@ -23,7 +23,7 @@ export interface Settings {
   daemon: boolean;
   /** Closing the window keeps roll (and the agents) running in the tray. */
   closeToTray: boolean;
-  /** electron-updater against a generic feed. Off until there is an update server. */
+  /** Updates itself from roll's releases, or from another feed at `url`. */
   autoUpdate: { enabled: boolean; url: string | null };
 }
 
@@ -33,7 +33,7 @@ export const defaults: Settings = {
   extraOrigins: [],
   daemon: true,
   closeToTray: true,
-  autoUpdate: { enabled: false, url: null },
+  autoUpdate: { enabled: true, url: null },
 };
 
 export interface Resolved extends Settings {

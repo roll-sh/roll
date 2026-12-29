@@ -47,6 +47,7 @@ export const RESERVED_NAMES = [
   "contact",
   "customers",
   "docs",
+  "download",
   "enterprise",
   "explore",
   "features",

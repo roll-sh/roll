@@ -3095,6 +3095,7 @@ login tests drive a fake `roll` process (`apps/desktop/test/fake-roll.mjs`).
 | the frame: the document is marked before the first paint (never in a browser), a hidden sidebar stays hidden | `apps/dashboard/src/lib/desktop.test.tsx` |
 | roll Tasks: adding an app that's at another address asks first, names both hosts and what would go, only a yes moves it, and a no leaves the address that was typed | `apps/dashboard/src/components/tasks/functions.test.tsx` |
 | bridge types identical in the desktop app and the dashboard | `src/main/bridge-parity.test.ts` |
+| roll.sh/download: a release's files as each system's downloads, and the visitor's computer from their browser | `apps/dashboard/src/lib/desktop-release.test.ts` |
 
 ## Agents (daemon) (`crates/agent-host`)
 
@@ -3714,8 +3715,9 @@ Every provider URL goes to one mock; no test reaches a real provider.
 - **The desktop app's Electron wiring** (`apps/desktop/src/main/main.ts`: the two windows, tray, badge,
   notifications, IPC sender checks, single-instance and `open-url` routing, quit stopping the
   daemon). It's type-checked and its decisions are the tested modules above, but a window can't
-  start on the dev server (no GTK; Xvfb alone isn't enough). Packaging is checked by building the
-  Linux AppImage and deb (`pnpm --filter @roll/desktop dist --linux`).
+  start on the dev server (no GTK; Xvfb alone isn't enough). Packaging is checked by
+  `release-desktop.yml`, which builds every installer and the update feed on a pull request that
+  touches the app.
 - **Windows access lists** (`roll-cli/src/sys.rs`'s `acl`: the service's directories under
   `%ProgramData%` refused when someone else made them or may change them, a token someone else made
   replaced). Linux CI can't cover them: `roll-cli/src/sys.rs::a_directory_someone_else_owns_or_may_change_isnt_trusted_for_the_machine`

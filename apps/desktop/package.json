@@ -8,6 +8,7 @@
   "license": "Apache-2.0",
   "type": "module",
   "main": "dist/main.cjs",
+  "rollCli": "0.1.2",
   "scripts": {
     "icons": "node scripts/icons.ts",
     "build": "node scripts/icons.ts && node scripts/build.ts",
