@@ -56,14 +56,30 @@ export function Spending({ project, may, kept, address, services = [], runs = tr
   if (!runs) return <Whole project={project} />;
   return (
     <>
-      {l?.capped && (
+      {l?.account?.capped ? (
+        <p className="ps-stopped" role="status">
+          <CircleAlert />
+          {`Its apps are stopped: this account's projects used all of the ${amount(l.account.limit_usd)} its apps have a month. They start again in ${named(monthBy(thisMonth(), 1))}.`}
+        </p>
+      ) : l?.capped ? (
         <p className="ps-stopped" role="status">
           <CircleAlert />
           {`Its apps are stopped: they reached ${amount(l.hard_usd ?? l.month_usd)} this month. They start again in ${named(monthBy(thisMonth(), 1))}, or once ${may ? "you raise" : "an admin raises"} it.`}
         </p>
+      ) : null}
+      {costsMore(project) && <Whole project={project} capped={l?.capped || l?.account?.capped} />}
+      <Month project={project} address={address} services={services} limit={l?.hard_usd ?? null} capped={l?.capped || l?.account?.capped} asked={asked} pick={pick} />
+      {!asked && l?.account && (
+        <Setting
+          name="Every project's apps"
+          hint={`This account's apps have ${amount(l.account.limit_usd)} a month together. Once that's used, they stop until ${named(monthBy(thisMonth(), 1))}.`}
+          control={
+            <span className="ps-sum">
+              <b>{money(l.account.month_usd)}</b> of {amount(l.account.limit_usd)}
+            </span>
+          }
+        />
       )}
-      {costsMore(project) && <Whole project={project} capped={l?.capped} />}
-      <Month project={project} address={address} services={services} limit={l?.hard_usd ?? null} capped={l?.capped} asked={asked} pick={pick} />
       {asked ? null : l ? <Bounds project={project} may={may} kept={kept} address={address} path={path} l={l} /> : limits.error ? <Unread name="Limits" again={() => void limits.again()} /> : [<Setting key="tell" name="Tell people at" />, <Setting key="stop" name="Stop at" />]}
     </>
   );

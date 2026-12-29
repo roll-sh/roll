@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { costSaid } from "@/lib/app-cost";
 import { CI_RAN, type CiRan } from "@/lib/ci-ran";
+import { useTemplates } from "@/lib/use-templates";
 import { useKnown } from "@/lib/known";
 import { callQuiet } from "@/lib/roll-api";
 import { appsApi, type Service } from "@/lib/apps-api";
@@ -128,6 +129,7 @@ export function Add({ adding, ws, project, may, services: listed, envs, spot, la
   const coming = useMemo(() => (ws.staged[project.id] ?? []).filter((s) => s.phase !== "failed"), [ws.staged, project.id]);
   const apps = ws.kinds.has("service") && makes("service");
   const repositories = ws.kinds.has("repo") && makes("repo");
+  const ready = useTemplates();
   const takes: Takes = apps ? "app" : repositories ? "card" : undefined;
   // An MCP server is no kind to make like the rest: it's offered wherever its product is on.
   const agents = !ws.off?.has("mcp_upstream") && !ws.refused?.has("mcp_upstream") && makes("mcp_upstream");
@@ -187,13 +189,14 @@ export function Add({ adding, ws, project, may, services: listed, envs, spot, la
       code: takes && kindOf !== "service" && kindOf !== "repo" ? code : [],
       recent: takes ? code.filter((i) => i.does.type !== "show" && !used.has(repoName(i)) && !empty.has(repoName(i))).sort((a, b) => Number(here.has(repoName(b))) - Number(here.has(repoName(a)))).slice(0, 4).map((i) => ({ ...i, under: "Repositories" })) : [],
       templates: apps && !from,
+      ready,
       starters: repositories,
       servers: !from && agents,
       loose: from || !may.arranges ? [] : [...ws.inventory.values()].filter((v) => !placed.has(resourceKey(v)) && v.state !== "missing"),
       versions: choices.postgres?.of.map((o) => o.value),
       here: !from || kindOf === "repo" ? [] : kindOf === "service" ? byFit([...views.filter((v) => v.kind !== "service" && LINKABLE[v.kind] && !linked.has(resourceKey(v)) && may.lends(resourceKey(v))), ...coming.filter((s) => LINKABLE[s.kind] && !s.link && may.joins(s.kind)).map((s): ResourceView => ({ kind: s.kind, ref: s.id, name: s.name, sub: "", state: "starting", stateLabel: "Creating", meta: "", stats: [], facts: [] }))]) : views.filter((v) => v.kind === "service" && may.on(resourceKey(v), "write") && !services.find((s) => s.id === v.ref)?.links?.some((l) => `${l.kind}:${l.ref}` === adding.from)),
     };
-  }, [repos, github, brought, services, project.resources, ws.projects, ws.inventory, ws.kinds, agents, views, from?.kind, from?.ref, adding.from, apps, repositories, takes, lands.secret, lands.askSecret, may, choices.postgres, coming, ci]);
+  }, [repos, github, brought, services, project.resources, ws.projects, ws.inventory, ws.kinds, agents, views, from?.kind, from?.ref, adding.from, apps, ready, repositories, takes, lands.secret, lands.askSecret, may, choices.postgres, coming, ci]);
 
   /** A link or an image, as it's typed. A repository roll has already, or GitHub lets it have, is that one. */
   const link = useMemo((): Item | null => {

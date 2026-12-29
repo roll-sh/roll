@@ -1,5 +1,5 @@
 import type { Change, ChangesetSummary, Repo } from "@/lib/code-api";
-import { firstLine } from "@/lib/code-names";
+import { authorName, firstLine } from "@/lib/code-names";
 import type { App, Deploy, Pull } from "./data";
 
 /** Its first commit, unless it's still being brought in. */
@@ -50,7 +50,7 @@ export function landingsOf(log: readonly ChangesetSummary[], pulls: readonly Pul
     all.push({
       id: cs.id,
       title: pull?.title ?? (title || "A commit without a message"),
-      who: pull?.author ?? cs.author.name,
+      who: pull?.author ?? authorName(cs.author),
       bot: pull?.bot,
       at: pull?.ended_at ?? cs.author.time,
       exact: !!pull?.ended_at,

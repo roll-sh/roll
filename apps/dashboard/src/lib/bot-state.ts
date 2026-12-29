@@ -294,7 +294,7 @@ const ROLL_TOOLS: Record<string, [present: string, past: string]> = {
   resize_agent_sandbox_disk: ["Requesting a disk change", "Requested a disk change"],
   update_agent_sandbox: ["Requesting an image update", "Requested an image update"],
   delete_agent_sandbox: ["Requesting sandbox deletion", "Requested sandbox deletion"],
-  set_bot_instructions: ["Writing the instructions of", "Wrote the instructions of"],
+  set_bot_instructions: ["Writing the job description of", "Wrote the job description of"],
   pause_bot: ["Pausing", "Paused"],
   resume_bot: ["Resuming", "Resumed"],
   make_routine: ["Making a routine", "Made a routine"],

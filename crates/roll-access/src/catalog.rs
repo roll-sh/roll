@@ -2596,9 +2596,19 @@ static ROWS: &[Row] = &[
         .capable(&[Action::Admin, Action::Delete])
         .reads_with("read_only", "`roll db sql --read-only`, the postgres_query tool, or `\"read_only\": true` in the body")
         .raises(Action::Write),
+    // Tables, columns, indexes and links, never a row; a compute that sleeps isn't woken for it
+    // with `wake=false`. One table's defaults, enum words, comments and definitions
+    // (`definitions=true`) can hold a value: roll Postgres leaves them out for a caller who may
+    // not reveal (`capable`).
+    row("GET", "/v1/endpoints/{id}/schema", "postgres", R, one(PG, "endpoint")),
+    row("GET", "/v1/endpoints/{id}/schema/{table}", "postgres", R, one(PG, "endpoint")).capable(&[Action::Reveal]),
     // Makes one of roll's short list of extensions that need a superuser (pg_stat_statements), as
     // roll's own SQL: a schema change, never the superuser in the caller's hands.
     row("POST", "/v1/endpoints/{id}/extensions", "postgres", W, one(PG, "endpoint")),
+    // What the dashboard's Advice is judged from: tables', indexes' and counters' names, sizes and
+    // counts, never a value. As the schema and the two below, `wake=false` answers for a compute
+    // that sleeps from what roll kept.
+    row("GET", "/v1/endpoints/{id}/advice", "postgres", R, one(PG, "endpoint")),
     // The slowest statements the database's own roles ran, with their text, read as roll's own
     // SQL (read-only SQL's role can't see others' text in pg_stat_statements).
     row("GET", "/v1/endpoints/{id}/slow-queries", "postgres", R, one(PG, "endpoint")),

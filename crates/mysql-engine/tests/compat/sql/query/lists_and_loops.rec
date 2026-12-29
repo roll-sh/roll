@@ -24,6 +24,14 @@
   error 1292 22007 Truncated incorrect DOUBLE value: 'x'
 >>> dd529370 s1 ROLLBACK
   ok 0
+>>> 38a09b5e s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> 81496b0e s1 SELECT id FROM n WHERE i IN (1, 2, 'x') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -43,13 +51,19 @@
   ok 0 Records: 0  Duplicates: 0  Warnings: 0
 >>> de529503 s1 ROLLBACK
   ok 0
+>>> 39a09cf1 s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> 7ac9eb70 s1 SELECT id FROM n WHERE i IN ('x', 1) ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
   1
   rows 1
-  warning 1292 Truncated incorrect DOUBLE value: 'x'
-  warning 1292 Truncated incorrect DOUBLE value: 'x'
   warning 1292 Truncated incorrect DOUBLE value: 'x'
 >>> 369f15cb s1 BEGIN
   ok 0
@@ -63,6 +77,14 @@
   error 1292 22007 Truncated incorrect DOUBLE value: 'x'
 >>> df529696 s1 ROLLBACK
   ok 0
+>>> 36a09838 s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> 05a9926a s1 SELECT id FROM n WHERE i IN ('x', 'y') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -81,6 +103,14 @@
   error 1292 22007 Truncated incorrect DOUBLE value: 'x'
 >>> e0529829 s1 ROLLBACK
   ok 0
+>>> 37a099cb s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> 58950b40 s1 SELECT id FROM n WHERE i IN ('1', 'x') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -99,6 +129,14 @@
   error 1292 22007 Truncated incorrect DOUBLE value: 'x'
 >>> e15299bc s1 ROLLBACK
   ok 0
+>>> 3ca0a1aa s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> 444b44d6 s1 SELECT id FROM n WHERE i IN ('1', '2') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -117,13 +155,19 @@
   ok 0 Records: 0  Duplicates: 0  Warnings: 0
 >>> e2529b4f s1 ROLLBACK
   ok 0
+>>> 3da0a33d s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> 00a1d3bf s1 SELECT id FROM n WHERE i IN (1, NULL, 'x') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
   1
   rows 1
-  warning 1292 Truncated incorrect DOUBLE value: 'x'
-  warning 1292 Truncated incorrect DOUBLE value: 'x'
 >>> 3a9f1c17 s1 BEGIN
   ok 0
 >>> c9ee8413 s1 UPDATE n SET s = 'z' WHERE i IN (1, NULL, 'x')
@@ -136,6 +180,14 @@
   ok 0 Records: 0  Duplicates: 0  Warnings: 0
 >>> e3529ce2 s1 ROLLBACK
   ok 0
+>>> 3aa09e84 s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> 1adbd3fb s1 SELECT id FROM n WHERE i NOT IN (1, 'x') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -157,6 +209,14 @@
   error 1292 22007 Truncated incorrect DOUBLE value: 'x'
 >>> e4529e75 s1 ROLLBACK
   ok 0
+>>> 3ba0a017 s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> cf6818c0 s1 SELECT id FROM n WHERE m IN (1.5, '', 5) ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -174,6 +234,14 @@
   ok 0 Records: 0  Duplicates: 0  Warnings: 0
 >>> e552a008 s1 ROLLBACK
   ok 0
+>>> 30a08ec6 s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> a528b821 s1 SELECT id FROM n WHERE m IN ('1.5', '') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -191,6 +259,14 @@
   ok 0 Records: 0  Duplicates: 0  Warnings: 0
 >>> e652a19b s1 ROLLBACK
   ok 0
+>>> 31a09059 s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> 86dba6de s1 SELECT id FROM n WHERE id = 1 AND i IN (1, 'x') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -208,6 +284,14 @@
   ok 0 Records: 0  Duplicates: 0  Warnings: 0
 >>> 2f00df49 s1 ROLLBACK
   ok 0
+>>> 78d6c3d3 s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> c5bb8757 s1 SELECT id FROM n WHERE id = 2 AND i IN (1, 'x') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -225,6 +309,14 @@
   error 1292 22007 Truncated incorrect DOUBLE value: 'x'
 >>> 2e00ddb6 s1 ROLLBACK
   ok 0
+>>> 77d6c240 s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> 81161da8 s1 SELECT id FROM n WHERE id = 9 AND i IN (7, 'x') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -241,6 +333,14 @@
   ok 0 Records: 0  Duplicates: 0  Warnings: 0
 >>> 2d00dc23 s1 ROLLBACK
   ok 0
+>>> 7ad6c6f9 s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> 91715942 s1 SELECT id FROM n WHERE d IN ('2024-01-01', 'x') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -260,6 +360,14 @@
   error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
 >>> 2c00da90 s1 ROLLBACK
   ok 0
+>>> 79d6c566 s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> 91a2efd5 s1 SELECT id FROM n WHERE d IN ('x', 'y') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -279,6 +387,14 @@
   error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
 >>> 3300e595 s1 ROLLBACK
   ok 0
+>>> 7cd6ca1f s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> 4e0e45b4 s1 SELECT id FROM n WHERE d IN (20240101, 'x') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -300,6 +416,14 @@
   error 1292 22007 Incorrect date value: 'x' for column 'd' at row 2
 >>> 3200e402 s1 ROLLBACK
   ok 0
+>>> 7bd6c88c s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> de09c716 s1 SELECT id FROM n WHERE d IN (DATE'2024-01-01', 'x') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -319,6 +443,14 @@
   error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
 >>> 3100e26f s1 ROLLBACK
   ok 0
+>>> 7ed6cd45 s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> 31e7ad4a s1 SELECT id FROM n WHERE id = 1 AND d IN (DATE'2024-01-01', 'x') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -337,6 +469,14 @@
   error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
 >>> 3000e0dc s1 ROLLBACK
   ok 0
+>>> 7dd6cbb2 s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> 71c23949 s1 SELECT id FROM n WHERE t IN ('2024-01-01', '2024-02-30') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -355,6 +495,14 @@
   error 1292 22007 Incorrect datetime value: '2024-02-30' for column 't' at row 1
 >>> 3700ebe1 s1 ROLLBACK
   ok 0
+>>> 80d6d06b s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> d4fd0fe4 s1 SELECT id FROM n WHERE t IN (20240101, 'x') ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -374,6 +522,14 @@
   error 1292 22007 Incorrect datetime value: 'x' for column 't' at row 1
 >>> 3600ea4e s1 ROLLBACK
   ok 0
+>>> 7fd6ced8 s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> 40b861c2 s1 SELECT id FROM n WHERE s IN (1, 2) ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -392,6 +548,14 @@
   error 1292 22007 Truncated incorrect DOUBLE value: 'a'
 >>> 35032752 s1 ROLLBACK
   ok 0
+>>> 06cf5498 s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> 6447266c s1 SELECT id FROM n WHERE s IN ('a', 2) ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -410,6 +574,14 @@
   error 1292 22007 Truncated incorrect DOUBLE value: 'z'
 >>> 360328e5 s1 ROLLBACK
   ok 0
+>>> 07cf562b s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> c1278186 s1 SELECT id FROM n WHERE i = 'x' OR id = 1 ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -428,6 +600,14 @@
   error 1292 22007 Truncated incorrect DOUBLE value: 'x'
 >>> 3303242c s1 ROLLBACK
   ok 0
+>>> 08cf57be s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> 6149d89a s1 SELECT id FROM n WHERE id = 1 OR i = 'x' ORDER BY id
 # id long(11) charset 63 not_null pri_key no_default_value part_key from test.n
   = id
@@ -446,6 +626,14 @@
   error 1292 22007 Truncated incorrect DOUBLE value: 'x'
 >>> 340325bf s1 ROLLBACK
   ok 0
+>>> 09cf5951 s1 ANALYZE TABLE n
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.n | analyze | status | OK
+  rows 1
 >>> c5e28257 s1 CREATE TABLE s (id INT PRIMARY KEY, up INT, FOREIGN KEY (up) REFERENCES s (id))
   ok 0
 >>> 03e6e612 s1 INSERT INTO s VALUES (1, 1), (2, NULL), (3, 3), (4, 3)

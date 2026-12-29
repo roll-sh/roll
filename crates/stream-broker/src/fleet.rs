@@ -254,8 +254,8 @@ pub enum Routed {
 /// Where a client's connection for a stream goes on.
 pub enum Reached {
     Here(Lease),
-    /// At its owner: the open connection there, on which nothing was sent yet.
-    Owner(Box<dyn Io>),
+    /// At its owner, this node: the open connection there, on which nothing was sent yet.
+    Owner(Node, Box<dyn Io>),
     /// No owner took it within [`RIDE_OUT`].
     Nowhere,
 }
@@ -290,7 +290,10 @@ impl Broker {
                 Routed::Unavailable => return Reached::Nowhere,
             };
             match self.fleet().splicer.connect(&node, hop.clone()).await {
-                Ok(owner) => return Reached::Owner(Box::new(cluster.attach(&node.url, owner))),
+                Ok(owner) => {
+                    let owner = cluster.attach(&node.url, owner);
+                    return Reached::Owner(node, Box::new(owner));
+                }
                 Err(e) => debug!(stream = %stream.id, to = %node.id, error = %e, "the stream's owner didn't take a connection; asking again who it is"),
             }
             cluster.forget(&key(&stream.id));
@@ -635,24 +638,35 @@ impl Broker {
     }
 
     /// Compacted chunks may end before the first batch replayed, or within it: what came after them is
-    /// gone, and an empty batch has its offsets. Any other gap means that something is missing, and is
-    /// an error.
+    /// gone, and an empty batch has its offsets. The log's own start may be within it as well, then the
+    /// log begins with the whole batch ([`stream_log::Log::replay`]). Any other gap means that something
+    /// is missing, and is an error.
     async fn bridge(self: &Arc<Self>, t: &Topic, p: &Partition, log: &stream_log::Log, batch: &Bytes) -> anyhow::Result<()> {
         let (from, h) = (log.log_end(), stream_log::batch::parse_header(batch)?);
-        let to = if h.base_offset < from { h.next_offset() } else { h.base_offset };
-        if to <= from || from != log.uploaded_end() {
+        let straddles = h.base_offset < from;
+        let to = if straddles { h.next_offset() } else { h.base_offset };
+        if to <= from {
             return Ok(());
         }
-        let (b, id, index) = (self.clone(), t.id, p.index);
-        let compacted = match blocking(move || b.store.chunks(&id, index)).await?.last() {
-            Some(c) => crate::config::is_compacted_key(&c.key),
-            // Retention took them since.
-            None => from > 0 && t.effective().compact,
-        };
-        if compacted {
-            error!(topic = %t.name, partition = p.index, from, to, "compacted chunks end before the write-ahead log goes on; an empty batch fills the gap");
-            log.fill(to, crate::ids::now_ms())?;
+        // (README, "When a takeover fails".)
+        let refused = |what: String| Err(anyhow::anyhow!("topic {} ({}), partition {}: {what}", t.name, t.id, p.index));
+        if from != log.uploaded_end() {
+            return if straddles { Ok(()) } else { refused(format!("offsets {from} to {} are missing within the write-ahead log", to - 1)) };
         }
+        let (b, id, index, start) = (self.clone(), t.id, p.index, log.log_start());
+        // (Those below the start are gone, though their rows may still be there.)
+        let last = blocking(move || b.store.chunks(&id, index)).await?.pop().filter(|c| c.last >= start);
+        match last {
+            Some(c) if crate::config::is_compacted_key(&c.key) => {}
+            Some(_) => return refused(format!("offsets {from} to {} are neither in chunks nor in the write-ahead log", to - 1)),
+            None if straddles => return Ok(()),
+            // Retention took them, whatever the topic's policy is by now: only that moves the start of a log. Or
+            // compaction left nothing at all. (A write-ahead log object goes once chunks have what's in it.)
+            None if from > 0 || t.effective().compact => {}
+            None => return refused(format!("no chunk is left and the write-ahead log begins at offset {to}")),
+        }
+        error!(topic = %t.name, partition = p.index, from, to, "compacted chunks end before the write-ahead log goes on; an empty batch fills the gap");
+        log.fill(to, crate::ids::now_ms())?;
         Ok(())
     }
 

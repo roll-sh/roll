@@ -91,9 +91,18 @@ pub struct GroupConfig {
     pub initial_rebalance_delay_ms: u64,
     pub min_session_timeout_ms: i32,
     pub max_session_timeout_ms: i32,
-    /// Offsets of empty groups expire after this long.
+    /// Offsets expire this long after their group became empty. (Up to a 28th later: see
+    /// [`GroupConfig::in_use_every`].)
     pub offsets_retention_ms: i64,
     pub max_size: usize,
+}
+
+impl GroupConfig {
+    /// How often it's recorded that a group is in use, which its next owner counts from if its
+    /// members never come back.
+    pub fn in_use_every(&self) -> Duration {
+        Duration::from_millis(self.offsets_retention_ms.max(0) as u64 / 28)
+    }
 }
 
 #[derive(Clone, Debug)]

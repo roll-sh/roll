@@ -4,11 +4,12 @@
 
 mod common;
 
+use roll_cluster::backend::{Backend, Confirmed, Given, Holder, Member, Registration, Timing};
 use roll_cluster::{Cluster, Ownership, Route, placement};
 use common::*;
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 fn rt() -> tokio::runtime::Runtime {
@@ -402,6 +403,134 @@ fn a_connection_to_a_node_that_is_gone_ends() {
         to_c.read_exact(&mut one).await.unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(300), to_c.read(&mut one)).await.is_err(), "c is there");
         drop(c);
+    });
+}
+
+/// A node that is no member and leaves one question unanswered isn't gone: its machine may be busy for a moment. One that answers
+/// none any more is.
+#[test]
+fn one_question_without_an_answer_doesnt_make_a_node_gone() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = Env::new(Kind::Memory, "one_question").unwrap();
+    let a = env.join("a");
+    rt().block_on(async {
+        let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", door.local_addr().unwrap());
+        let (asked, silent) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        tokio::spawn({
+            let (asked, silent) = (asked.clone(), silent.clone());
+            async move {
+                let mut held = vec![];
+                while let Ok((mut s, _)) = door.accept().await {
+                    if asked.fetch_add(1, Ordering::SeqCst) == 0 || silent.load(Ordering::SeqCst) {
+                        held.push(s);
+                        continue;
+                    }
+                    let _ = s.read(&mut [0; 4096]).await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+                }
+            }
+        });
+        let (io, _other_end) = tokio::io::duplex(64);
+        let mut io = a.attach(&url, io);
+        let mut one = [0];
+        assert!(tokio::time::timeout(Duration::from_secs(4), io.read(&mut one)).await.is_err(), "it answered again");
+        assert!(asked.load(Ordering::SeqCst) > 2, "it was asked");
+        silent.store(true, Ordering::SeqCst);
+        assert!(tokio::time::timeout(Duration::from_secs(20), io.read(&mut one)).await.expect("it ends").is_err());
+    });
+}
+
+/// A node's lease store, and how often it was asked who holds something.
+struct Counts(Box<dyn Backend>, Arc<AtomicUsize>);
+
+impl Backend for Counts {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+    fn join(&self, me: &Registration, t: Timing) -> roll_cluster::Result<()> {
+        self.0.join(me, t)
+    }
+    fn heartbeat(&self, draining: bool) -> roll_cluster::Result<()> {
+        self.0.heartbeat(draining)
+    }
+    fn members(&self) -> roll_cluster::Result<Vec<Member>> {
+        self.0.members()
+    }
+    fn set_draining(&self, draining: bool) -> roll_cluster::Result<()> {
+        self.0.set_draining(draining)
+    }
+    fn renew(&self) -> roll_cluster::Result<Confirmed> {
+        self.0.renew()
+    }
+    fn acquire(&self, keys: &[String]) -> roll_cluster::Result<Confirmed> {
+        self.0.acquire(keys)
+    }
+    fn release(&self, leases: &[(String, i64)]) -> roll_cluster::Result<Given> {
+        self.0.release(leases)
+    }
+    fn delete(&self, leases: &[(String, i64)]) -> roll_cluster::Result<Given> {
+        self.0.delete(leases)
+    }
+    fn sweep(&self, page: usize) -> roll_cluster::Result<(Vec<String>, bool)> {
+        self.0.sweep(page)
+    }
+    fn lookup(&self, key: &str) -> roll_cluster::Result<Holder> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.lookup(key)
+    }
+    fn leave(&self, released_all: bool) -> roll_cluster::Result<()> {
+        self.0.leave(released_all)
+    }
+    fn cleanup(&self) -> roll_cluster::Result<()> {
+        self.0.cleanup()
+    }
+    fn holder(&self, key: &str) -> roll_cluster::Result<Option<(String, i64)>> {
+        self.0.holder(key)
+    }
+}
+
+/// An owner dies with 500 connections waiting for it, each of which asks five times a second who has the key now: they share the
+/// questions, however many they are, and all of them find the next owner.
+#[test]
+fn who_waits_for_a_dead_nodes_key_asks_together() {
+    let env = Env::new(Kind::Memory, "together").unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let a = Cluster::join(Box::new(Counts(env.backend(), asked.clone())), env.config("a")).unwrap();
+    let b = env.join("b");
+    converge(&[a.clone(), b.clone()]);
+    let key = key_for(&["a", "b"], "b", "together");
+    assert!(eventually(Duration::from_secs(20), || matches!(b.route(&key), Ok(Route::Local(_)))));
+    rt().block_on(async {
+        assert!(matches!(a.route_async(&key).await, Ok(Route::Forward(n)) if n.id == "b"));
+        b.fault_kill();
+        let (before, began) = (asked.load(Ordering::Relaxed), Instant::now());
+        let all: Vec<_> = (0..500).map(|_| tokio::spawn({
+            let (a, key) = (a.clone(), key.clone());
+            async move {
+                let mut tries = 0;
+                loop {
+                    tries += 1;
+                    match a.route_async(&key).await.unwrap() {
+                        Route::Local(_) => return tries,
+                        // Nobody answers there.
+                        Route::Forward(_) => {
+                            a.forget(&key);
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                        Route::Unavailable { retry_after } => tokio::time::sleep(retry_after.min(Duration::from_millis(200))).await,
+                    }
+                }
+            }
+        })).collect();
+        let mut tries = 0;
+        for one in all {
+            tries += tokio::time::timeout(Duration::from_secs(20), one).await.expect("it finds the next owner").unwrap();
+        }
+        let (questions, took) = (asked.load(Ordering::Relaxed) - before, began.elapsed());
+        println!("{questions} questions for {tries} tries of 500 in {took:?}");
+        assert!(tries >= 1000, "they waited for it");
+        assert!(questions as f64 <= 3.0 + took.as_secs_f64() * 10.0, "{questions} questions for {tries} tries in {took:?}");
     });
 }
 

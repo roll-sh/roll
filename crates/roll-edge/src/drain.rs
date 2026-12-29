@@ -12,13 +12,14 @@
 //!    supervisor holds the socket open: the delay has to outlast the NLB). The HTTP connections
 //!    they took are still served: one with an answer under way closes behind it, and one that
 //!    hasn't asked yet, or that a proxy keeps open, may have a request on the way. It closes with
-//!    its next answer, or without one after a few seconds ([`HANDOVER_LINGER`]);
+//!    its next answer, or without one after a few seconds ([`HANDOVER_LINGER`]). A request that
+//!    may do something, and an answer under way, get as long as the stop has ([`Asked`]);
 //! 3. meanwhile the products drain: each hands its tenants to other nodes and closes those tenants'
 //!    connections itself, gradually, as it lets each one go;
 //! 4. the edge closes the connections still open: the ones no product here owns (spliced on to
 //!    another node's tenant, or never past their first message).
 
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use std::future::Future;
 use std::sync::Arc;
@@ -39,6 +40,55 @@ pub const HANDOVER_LINGER: Duration = Duration::from_secs(10);
 
 /// How long a closed HTTP connection waits for its client to close it too: a round trip, and some.
 pub(crate) const GOODBYE: Duration = Duration::from_secs(1);
+
+/// Requests that a stop waits for, beyond the few seconds it gives every connection: their answer is what says that they were
+/// done. One that asks for something to be done (neither `GET` nor `HEAD`), from its start; every other from its
+/// answer's start; each until its answer's last byte. Not an event stream or a WebSocket: they don't end by themselves.
+#[derive(Clone)]
+pub struct Asked(Arc<watch::Sender<usize>>);
+
+impl Default for Asked {
+    fn default() -> Self {
+        Self(Arc::new(watch::channel(0).0))
+    }
+}
+
+/// One of them, until it's dropped.
+pub struct Held(Asked);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.0.send_modify(|n| *n -= 1);
+    }
+}
+
+impl Asked {
+    fn hold(&self) -> Held {
+        self.0.send_modify(|n| *n += 1);
+        Held(self.clone())
+    }
+
+    /// A request came.
+    pub fn request(&self, method: &Method) -> Option<Held> {
+        (!matches!(*method, Method::GET | Method::HEAD)).then(|| self.hold())
+    }
+
+    /// Its answer begins: what holds until its last byte.
+    pub fn answer(&self, held: Option<Held>, status: StatusCode, headers: &HeaderMap) -> Option<Held> {
+        let endless = status == StatusCode::SWITCHING_PROTOCOLS
+            || headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("text/event-stream"));
+        (!endless).then(|| held.unwrap_or_else(|| self.hold()))
+    }
+
+    pub fn count(&self) -> usize {
+        *self.0.borrow()
+    }
+
+    /// Resolves once there is none.
+    pub async fn none(&self) {
+        let _ = self.0.subscribe().wait_for(|n| *n == 0).await;
+    }
+}
 
 /// Where a stop is, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -90,9 +140,9 @@ impl Drop for Open {
 
 /// Shared by everything that needs to know: the health check, the listeners, the products' own
 /// drains. The second is how many HTTP connections are open: apart, so that one coming or going
-/// wakes nobody but a stop.
+/// wakes nobody but a stop. The third is those of their requests a stop waits for.
 #[derive(Clone)]
-pub struct Drain(Arc<watch::Sender<State>>, Arc<watch::Sender<usize>>);
+pub struct Drain(Arc<watch::Sender<State>>, Arc<watch::Sender<usize>>, Asked);
 
 impl Default for Drain {
     fn default() -> Self {
@@ -111,7 +161,7 @@ impl Drain {
     /// Not serving yet, not draining.
     pub fn new() -> Self {
         let state = State { serving: false, held: false, waiting: None, relieved: false, phase: Phase::Running, listening: 0 };
-        Self(Arc::new(watch::channel(state).0), Arc::new(watch::channel(0).0))
+        Self(Arc::new(watch::channel(state).0), Arc::new(watch::channel(0).0), Asked::default())
     }
 
     /// The listeners are up (or, `false`, down).
@@ -178,6 +228,11 @@ impl Drain {
         Open(self.clone())
     }
 
+    /// The requests a stop waits for.
+    pub fn asked(&self) -> &Asked {
+        &self.2
+    }
+
     /// Resolves once no listener accepts any more (every [`Listening`] guard dropped).
     async fn listeners_closed(&self) {
         let mut rx = self.0.subscribe();
@@ -190,26 +245,40 @@ impl Drain {
     }
 
     /// Give the HTTP connections still open time for their last answer, then have the silent ones
-    /// closed, and wait for that: the process ends soon after the stop.
-    async fn last_answers(&self) {
+    /// closed, and wait for that: the process ends soon after the stop. The requests that count ([`Asked`]) are waited for until
+    /// `until`.
+    async fn last_answers(&self, until: tokio::time::Instant) {
         let linger = if self.0.borrow().relieved { HANDOVER_LINGER } else { LINGER };
         let mut open = self.1.subscribe();
         let _ = tokio::time::timeout(linger, open.wait_for(|n| *n == 0)).await;
         self.reach(Phase::Finishing);
+        let (asked, began) = (self.2.count(), tokio::time::Instant::now());
+        if asked > 0 {
+            let _ = tokio::time::timeout_at(until, self.2.none()).await;
+            let (left, waited_ms) = (self.2.count(), began.elapsed().as_millis() as u64);
+            match left {
+                0 => tracing::info!(asked, waited_ms, "edge: waited for the requests under way"),
+                _ => tracing::warn!(asked, left, waited_ms, "edge: requests still under way at the end of a stop; they get no answer"),
+            }
+        }
         let _ = tokio::time::timeout(GOODBYE, open.wait_for(|n| *n == 0)).await;
     }
 
     /// The stop, in order (see the module docs): fail health checks, keep accepting for `delay`,
     /// stop accepting, run `products` (their drains, which close their own connections) while HTTP
     /// connections get their last answer, then close what's left. Returns what `products` returned.
-    pub async fn stop<T>(&self, delay: Duration, products: impl Future<Output = T>) -> T {
+    ///
+    /// Requests under way ([`Asked`]) are waited for until `most` after the call, however soon `products` is done: a node that only
+    /// passes them on has little to drain.
+    pub async fn stop<T>(&self, delay: Duration, most: Duration, products: impl Future<Output = T>) -> T {
+        let until = tokio::time::Instant::now() + most;
         self.start();
         tokio::time::sleep(delay).await;
         self.stop_accepting();
         // Closed before the products let go of anything (an accept loop stuck elsewhere doesn't
         // hold the stop up for long).
         let _ = tokio::time::timeout(Duration::from_secs(2), self.listeners_closed()).await;
-        let (out, ()) = tokio::join!(products, self.last_answers());
+        let (out, ()) = tokio::join!(products, self.last_answers(until));
         self.close();
         out
     }

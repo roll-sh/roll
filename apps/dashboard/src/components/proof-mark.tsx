@@ -1,6 +1,6 @@
 import { Check } from "lucide-react";
 import type { ReactNode } from "react";
-import { PersonAvatar } from "./workspace/account";
+import { Portrait } from "./repo/avatar";
 
 /**
  * "Confirm it's you" as a picture: the person, what vouches for them, and the dots between. The
@@ -9,7 +9,7 @@ import { PersonAvatar } from "./workspace/account";
 export function ProofMark({ name, by, state }: { name: string; by: ReactNode; state: "still" | "waiting" | "done" }) {
   return (
     <div aria-hidden className="proof-mark flex items-center justify-center" data-state={state}>
-      <PersonAvatar name={name} size={56} />
+      <Portrait name={name} size={56} />
       <span className="relative flex w-24 items-center justify-center gap-[9px]">
         {[0, 1, 2, 3, 4].map((i) => (
           <i key={i} style={{ animationDelay: `${i * 130}ms` }} />

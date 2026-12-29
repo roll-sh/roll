@@ -260,7 +260,7 @@ impl Control {
                 Ok(Route::Local(_)) => return Located::Here,
                 // Sent here, and it moved on meanwhile (or the two nodes disagree for a moment).
                 Ok(Route::Forward(_)) if spliced => {
-                    cluster.forget(&key);
+                    cluster.forget_now(&key);
                     Duration::from_millis(50)
                 }
                 Ok(Route::Forward(n)) => match connect(HopTo { node: n.url.clone(), host: host.to_string(), client: somewhere(peer) }).await {

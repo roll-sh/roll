@@ -56,7 +56,8 @@ pub struct Session {
 
 #[allow(clippy::large_enum_variant)]
 enum Out {
-    Response { correlation_id: i32, api: ApiKey, version: i16, body: Body },
+    /// (`_until` is let go once it's written.)
+    Response { correlation_id: i32, api: ApiKey, version: i16, body: Body, _until: Option<Arc<()>> },
     Raw(Bytes),
     Close,
     /// Write what's queued and hand the transport back (the connection is spliced elsewhere).
@@ -216,6 +217,11 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
     let cut = Cut::default();
     // Resolves when the stream moves off this node: the connection then closes.
     let mut leaving: BoxFuture<'static, ()> = Box::pin(std::future::pending());
+    // Resolves once this node no longer serves the stream: what's still unanswered then won't be.
+    let mut over: BoxFuture<'static, ()> = Box::pin(std::future::pending());
+    let mut moving = false;
+    // Held by every produce that has no answer yet.
+    let produces = Arc::new(());
     loop {
         let max = match session.stream {
             Some(_) => {
@@ -226,7 +232,10 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
         };
         let len = tokio::select! {
             biased;
-            _ = &mut leaving => break,
+            _ = &mut leaving => {
+                moving = true;
+                break;
+            }
             r = cut.or(in_time(&signing_in, reader.read_u32())) => match r {
                 Some(Some(Ok(len))) => len as usize,
                 Some(_) => break,
@@ -279,7 +288,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
             if api == ApiKey::ApiVersions {
                 // Answer at v0 with what we support so the client can pick a version.
                 let resp = handlers::api_versions_unsupported();
-                let out = Out::Response { correlation_id, api, version: 0, body: Body::Now(resp) };
+                let out = Out::Response { correlation_id, api, version: 0, body: Body::Now(resp), _until: None };
                 match cut.or(in_time(&signing_in, tx.send(out))).await {
                     Some(Some(Ok(()))) => continue,
                     Some(_) => break,
@@ -317,10 +326,15 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
             match reached {
                 Reached::Here(lease) => {
                     leaving = leave_when_moving(&b, &lease);
+                    let ended = lease.tenure_ended();
+                    over = Box::pin(async move {
+                        ended.await;
+                        tokio::time::sleep(LAST_ANSWERS).await;
+                    });
                     session.lease = Some(lease);
                     session.pinned = true;
                 }
-                Reached::Owner(mut owner) => {
+                Reached::Owner(node, mut owner) => {
                     let _ = tx.send(Out::Detach).await;
                     drop(tx);
                     let Ok(Some(w)) = writer.await else { return };
@@ -329,7 +343,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
                     first.put_slice(&raw);
                     first.put_slice(reader.buffer());
                     let mut io = reader.into_inner().unsplit(w.into_inner());
-                    debug!(%peer, stream = %stream.id, "splicing the connection to the stream's owner");
+                    debug!(%peer, stream = %stream.id, to = %node.id, "splicing the connection to the stream's owner");
                     // From the first byte on the connection is this owner's: when that fails it closes, and nothing is sent to another.
                     let spliced = async {
                         owner.write_all(&first).await?;
@@ -337,7 +351,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
                         tokio::io::copy_bidirectional(&mut io, &mut owner).await
                     };
                     if let Err(e) = spliced.await {
-                        debug!(%peer, stream = %stream.id, error = %e, "a spliced connection ended with an error");
+                        debug!(%peer, stream = %stream.id, to = %node.id, error = %e, "a spliced connection ended with an error");
                     }
                     return;
                 }
@@ -368,8 +382,11 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
             s.usage.requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let out = match reply {
-            Reply::Now(r) => Out::Response { correlation_id, api, version, body: Body::Now(r) },
-            Reply::Later(f) => Out::Response { correlation_id, api, version, body: Body::Later(tokio::spawn(f)) },
+            Reply::Now(r) => Out::Response { correlation_id, api, version, body: Body::Now(r), _until: None },
+            Reply::Later(f) => {
+                let _until = (api == ApiKey::Produce).then(|| produces.clone());
+                Out::Response { correlation_id, api, version, body: Body::Later(tokio::spawn(f)), _until }
+            }
             Reply::None => continue,
             Reply::Close => Out::Close,
         };
@@ -386,13 +403,34 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
     }
     drop(tx);
     // What was answered still goes out, but nobody who never signed in is waited for past their
-    // time, and nobody whose key was deleted at all.
-    if !matches!(cut.or(in_time(&signing_in, &mut writer)).await, Some(Some(_))) {
+    // time, and nobody whose key was deleted at all. When the stream moves, requests that may wait for
+    // anything (a group's other members, say) hold up neither the move nor what the client has sent
+    // since, which nobody reads any more: it asks the next owner. A produce is waited for as long as the
+    // stream is here: a producer that isn't idempotent writes twice if it isn't answered.
+    let waited = async {
+        tokio::time::sleep(LEAVES_WITHIN).await;
+        while Arc::strong_count(&produces) > 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let answered = tokio::select! {
+        r = cut.or(in_time(&signing_in, &mut writer)) => matches!(r, Some(Some(_))),
+        () = &mut over => false,
+        () = waited, if moving => false,
+    };
+    if !answered {
         writer.abort();
     }
     // Requests in flight are answered before the lease's guard goes (a handoff waits for it).
     drop(session);
 }
+
+/// How long a connection stays for its answers when its stream moves to another node. (Longer for a
+/// produce.)
+const LEAVES_WITHIN: Duration = Duration::from_secs(2);
+
+/// How long requests have to say that the stream moved, once it has.
+const LAST_ANSWERS: Duration = Duration::from_millis(200);
 
 /// Resolves when the connection should close because its stream is leaving this node: at once
 /// if the lease is lost, or at a random moment within a short spread on a handoff, so the
@@ -430,16 +468,25 @@ async fn write_loop<W: AsyncWrite + Unpin>(mut w: BufWriter<W>, mut rx: mpsc::Re
                 buf.put_u32(data.len() as u32);
                 buf.put_slice(&data);
             }
-            Out::Response { correlation_id, api, version, body } => {
+            Out::Response { correlation_id, api, version, body, _until } => {
                 let resp = match body {
                     Body::Now(r) => r,
-                    Body::Later(h) => match h.await {
-                        Ok(r) => r,
-                        Err(e) => {
-                            warn!(error = %e, ?api, "request handler failed");
-                            break;
+                    Body::Later(h) => {
+                        // What's ready doesn't wait for what isn't.
+                        if !h.is_finished() && !buf.is_empty() {
+                            if w.write_all(&buf).await.is_err() || w.flush().await.is_err() {
+                                return None;
+                            }
+                            buf.clear();
                         }
-                    },
+                        match h.await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                warn!(error = %e, ?api, "request handler failed");
+                                break;
+                            }
+                        }
+                    }
                 };
                 if let Err(e) = encode_response(&mut buf, correlation_id, api, version, &resp) {
                     warn!(error = %e, ?api, version, "encoding response");

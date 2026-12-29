@@ -73,6 +73,25 @@ export const TEMPLATES: BotTemplate[] = [
   },
 ];
 
+/** The job someone wrote for it, ahead of how its role works: the bot reads both at every turn. */
+export const withJob = (job: string, instructions: string) => (job.trim() ? `## Your job\n\n${job.trim()}\n\n${instructions}` : instructions);
+
+/** Whether these instructions still open with a job someone wrote. */
+export const hasJob = (instructions: string) => /^## Your job\n+(?!#)\S/.test(instructions);
+
+/**
+ * When a new bot does its job, settled in its chat: what each choice puts in the composer. The bot
+ * makes the routine itself (`make_routine`); it isn't told the person's time zone, so the words say it.
+ */
+export const whenItWorks = (zone: string): { label: string; text: string }[] => {
+  const at = (when: string) => `Do your job on your own ${when} (${zone} time). If anything in your job description isn't clear, ask me before you set that up.`;
+  return [
+    { label: "Every weekday at 9:00", text: at("every weekday at 9:00") },
+    { label: "Every Monday at 9:00", text: at("every Monday at 9:00") },
+    { label: "Help me decide", text: `Read your job description and suggest when you should do it on your own. Ask me about anything that isn't clear, and set it up once I say yes. My time zone is ${zone}.` },
+  ];
+};
+
 /** A role someone wrote in their own words: it opens the instructions. */
 export const roleInstructions = (role: string) => (role.trim() ? `${role.trim()}\n\n${BLANK}` : BLANK);
 

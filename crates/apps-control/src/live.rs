@@ -2080,11 +2080,18 @@ impl EnvLive {
         Ok(Prepared { made, took: began.elapsed(), hold })
     }
 
-    /// An environment that was asleep stays asleep: the new deployment's healthy instances stop
-    /// (created, so the next request is only a start) before anything switches, so a deploy that
-    /// reads as done has nothing of it still running.
+    /// Whether a deploy to an environment with `awake` instances up leaves its own asleep. Not on
+    /// a runtime that can't freeze one (Fargate): each start there is a new task, some 20 seconds,
+    /// and a deploy is opened right after it. There it stays up until `sleep_after_s`.
+    fn rests(&self, tpl: &Template, awake: usize) -> bool {
+        tpl.run.kind == RunType::Web && tpl.run.min_instances == 0 && awake == 0 && self.runtime.can_suspend()
+    }
+
+    /// An environment that was asleep stays asleep ([`Self::rests`]): the new deployment's healthy
+    /// instances stop (created, so the next request is only a start) before anything switches, so
+    /// a deploy that reads as done has nothing of it still running.
     pub async fn rest_if_asleep(&self, tpl: &Template, prepared: &Prepared) {
-        if tpl.run.kind != RunType::Web || tpl.run.min_instances > 0 || self.awake_count() > 0 {
+        if !self.rests(tpl, self.awake_count()) {
             return;
         }
         for i in &prepared.made {
@@ -2138,7 +2145,7 @@ impl EnvLive {
             old
         };
         // Asleep before: asleep after (the deploy path did this before its switch already).
-        if tpl.run.kind == RunType::Web && was_awake == 0 && tpl.run.min_instances == 0 {
+        if self.rests(&tpl, was_awake) {
             for i in made.iter().filter(|i| matches!(i.phase(), Phase::Running(_))) {
                 let _ = self.runtime.stop(&i.name, Duration::from_secs(5)).await;
                 *i.phase.lock() = Phase::Created;

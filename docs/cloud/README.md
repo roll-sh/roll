@@ -183,6 +183,7 @@ search paths and prepared statements all rely on session state.
 | `s3.us-east-1.roll.site`, `<bucket>.s3.us-east-1.roll.site` | S3 API (path and virtual-host style) | DNS only |
 | `<bucket>.roll.site`, custom domains | public buckets and sites (the CDN Worker) | proxied |
 | `chg-<id>.roll.site` | code previews | proxied |
+| `<slug>.up.roll.site` | roll apps' services (docs/apps/README.md; served with `Apps=true`) | DNS only |
 | `sbx-<machine>-<port>.roll.site` | sandboxes' previews | proxied |
 | `origin.us-east-1.roll.sh` | the region's NLB, the target of every DNS-only record above | DNS only |
 
@@ -271,8 +272,9 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
   the hop. Until then nothing of the client's was sent, so the product asks again who the owner
   is, for about a lease, and then closes the connection; after the first byte it is never sent
   to another. A connection that was passed on ends once the owner's node is gone
-  (`roll_cluster::Cluster::attach`: no member, and no answer from it, 11 to 14 s after it died),
-  and the client comes back. The owner hands the stream to the handler its product registered:
+  (`roll_cluster::Cluster::attach`: no member, and no answer from it, 9 to 14 s after it died),
+  and the client comes back. However many wait for an owner, a node asks the lease store for it once at
+  a time and each answer holds for a tenth of a second or a little longer (`Cluster::route_async`). The owner hands the stream to the handler its product registered:
   Postgres's (the proxy, with the endpoint as named), Redis's, CQL's and Kafka's (`kafka`:
   spliced after SASL, the tenant is the stream the connection authenticated as, the server name
   carries the `host:port` the client was told). The route is on every cluster node's internal
@@ -732,6 +734,7 @@ The contract between the stack, the image and rolld. Each setting is a flag with
 | `ROLL_PG_ENGINE` | `s3://<DataBucket>` | roll's own engine for Postgres' computes: a built `roll-engine`'s path, or `s3://<data bucket>` for the build this rolld names ("Postgres on the fleet"). Unset: PostgreSQL in Docker, on a node of its own only |
 | `ROLL_PG_TRIAL` | `1` | Postgres answers anyone but roll's admins as a product that's off |
 | `ROLL_SQLITE_TRIAL`, `ROLL_MYSQL_TRIAL` | unset (the first `1` with `Sqlite=true`, until `SqliteTrial=false`) | the same for roll sqlite and roll mysql, everywhere a product shows (docs/databases/switching-on.md, "A trial first") |
+| `ROLL_APPS_TRIAL` | unset (`1` with the stack's `Apps=true`, until `AppsTrial=false`) | the same for roll apps |
 | `ROLL_MEM_PER_CU` | `256` | a Postgres compute's memory per CU, in MB: one that takes more than its largest size allows is ended |
 | `ROLL_POSTGRES_TENANT_SUPERUSER` | unset (off behind the edge) | whether tenants may hold a Postgres project's superuser; off here: SQL runs as the branch's own role and the proxy refuses the superuser's logins (docs/permissions.md, "Postgres SQL") |
 | `ROLL_PG_COMPUTE_NETWORKS` | `10.251.0.0/16` | the range Postgres projects' networks take a /26 each from; one the nodes don't route ("Postgres computes' networks") |

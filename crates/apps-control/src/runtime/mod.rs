@@ -254,6 +254,12 @@ pub trait Runtime: Send + Sync {
     async fn addresses(&self, _network: &str) -> AddressMap {
         AddressMap::new()
     }
+    /// Whether `host` is the registry roll keeps every service's images in, which its own roles
+    /// read (Fargate: the account's ECR, by any of its names). A tenant never names an image
+    /// there: the task's execution role would pull another tenant's.
+    fn holds_images(&self, _host: &str) -> bool {
+        false
+    }
     /// Whether [`Runtime::suspend`] freezes (Docker's pause) rather than stops.
     fn can_suspend(&self) -> bool;
     /// Pull an image (with `login` for a private registry) and answer it pinned by digest

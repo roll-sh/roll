@@ -1,6 +1,7 @@
 //! Forwarding requests to a key's owner, and accepting forwarded requests.
 
-use crate::cluster::{Cluster, Guard, Node, Route};
+use crate::cluster::{Ask, Cluster, Guard, Node, Route, Said};
+use crate::hop::answer;
 use crate::sign::{self, ACTING_HEADER, CLIENT_HEADER, Carried, DECIDED_HEADER, HEADERS, HOP_HEADER, INDEXING_HEADER, MARK_HEADER, MCP_HEADER, PIN_HEADER, UNAVAILABLE_HEADER, VerifyError};
 use crate::{Error, Result};
 use axum::body::{Body, HttpBody};
@@ -319,7 +320,7 @@ impl Cluster {
             if let (Route::Forward(n), Some(f)) = (&route, &from)
                 && n.id == *f
             {
-                self.forget(key);
+                self.forget_now(key);
                 let (inner, k) = (self.inner.clone(), key.to_string());
                 route = match tokio::task::spawn_blocking(move || inner.route(&k)).await {
                     Ok(Ok(r)) => r,
@@ -416,7 +417,7 @@ impl Cluster {
             if let Ok(Route::Forward(n)) = self.route_async(key).await
                 && n.id == from
             {
-                self.forget(key);
+                self.forget_now(key);
                 return unavailable(Duration::from_millis(50));
             }
         }
@@ -443,7 +444,7 @@ impl Cluster {
             let wait = match unavailable_for(&resp) {
                 Some(w) => w,
                 None if resp.status() == StatusCode::LOOP_DETECTED => {
-                    self.forget(key);
+                    self.forget_now(key);
                     Duration::from_millis(50)
                 }
                 None => return resp,
@@ -456,14 +457,29 @@ impl Cluster {
     }
 
     /// [`Cluster::route`] without blocking the async runtime: answered from memory when it can,
-    /// else on the blocking pool.
+    /// else on the blocking pool, once for all who ask for `key` meanwhile.
     pub async fn route_async(&self, key: &str) -> Result<Route> {
-        if let Some(r) = self.inner.route_fast(key) {
-            return Ok(r);
+        loop {
+            if let Some(r) = self.inner.route_fast(key) {
+                return Ok(r);
+            }
+            let mut said = match self.inner.ask(key) {
+                Ask::Nowhere { retry_after } => return Ok(Route::Unavailable { retry_after }),
+                Ask::Others(said) => said,
+                // (It goes on also if whoever asks leaves: the others wait for it.)
+                Ask::Backend(tell) => {
+                    let (inner, key) = (self.inner.clone(), key.to_string());
+                    return tokio::task::spawn_blocking(move || inner.route_for_all(&key, tell)).await.map_err(|e| Error::Internal(format!("routing task: {e}")))?;
+                }
+            };
+            let said = said.wait_for(Option::is_some).await.map(|s| s.clone());
+            match said {
+                Ok(Some(Said::At(node))) => return Ok(Route::Forward(node)),
+                Ok(Some(Said::Nowhere { retry_after })) => return Ok(Route::Unavailable { retry_after }),
+                Ok(Some(Said::Failed(e))) => return Err(Error::Internal(e)),
+                Ok(Some(Said::Here) | None) | Err(_) => {}
+            }
         }
-        let inner = self.inner.clone();
-        let key = key.to_string();
-        tokio::task::spawn_blocking(move || inner.route(&key)).await.map_err(|e| Error::Internal(format!("routing task: {e}")))?
     }
 
     /// The body to send this attempt, and whether it can be sent again.
@@ -519,13 +535,22 @@ impl Cluster {
         let me = &self.inner.cfg;
         headers.extend(sign::sign(&me.secret, &me.node_id, &parts.method, &sent_pq, Some(hops + 1), carry.signed()));
         let req = self.inner.http.request(parts.method.clone(), url).headers(headers).body(body);
-        match req.send().await {
+        // (A node that dies without a word would never answer.)
+        let answered = tokio::select! {
+            biased;
+            r = req.send() => r,
+            () = self.inner.gone(&to.url) => {
+                let why = "it is gone, and hadn't answered";
+                return if buffered && idempotent(&parts.method) { Err(Failed::Connect(why.into())) } else { Ok(forward_failed(to, why)) };
+            }
+        };
+        match answered {
             Ok(resp) => {
                 let unavailable_ms = (resp.status() == StatusCode::SERVICE_UNAVAILABLE)
                     .then(|| resp.headers().get(UNAVAILABLE_HEADER))
                     .flatten()
                     .map(|v| v.to_str().ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1000));
-                let r = into_response(resp);
+                let r = into_response(resp, self.inner.gone(&to.url));
                 match unavailable_ms {
                     Some(ms) => Err(Failed::Unavailable(Duration::from_millis(ms), Box::new(r))),
                     None => Ok(r),
@@ -545,11 +570,7 @@ impl Cluster {
                 Err(Failed::Connect(chain(&e)))
             }
             Err(e) => {
-                let why = chain(&e);
-                tracing::warn!(to = %to.id, error = %why, "forwarded request failed");
-                let mut r = plain(StatusCode::BAD_GATEWAY, format!("forwarding to node {} failed: {why}\n", to.id));
-                r.headers_mut().insert(FORWARD_FAILED, axum::http::HeaderValue::from_static("1"));
-                Ok(r)
+                Ok(forward_failed(to, &chain(&e)))
             }
         }
     }
@@ -610,9 +631,16 @@ impl Cluster {
         let Ok(req) = req.body(http_body_util::Empty::<Bytes>::new()) else {
             return Ok(plain(StatusCode::BAD_REQUEST, "bad upgrade request\n"));
         };
-        let mut resp = match sender.send_request(req).await {
+        let answered = tokio::select! {
+            biased;
+            r = sender.send_request(req) => r.map_err(|e| e.to_string()),
+            () = self.inner.gone(&to.url) => Err("it is gone, and hadn't answered".to_string()),
+        };
+        let mut resp = match answered {
             Ok(r) => r,
-            Err(e) => return Err(Failed::Connect(e.to_string())),
+            Err(e) if idempotent(&parts.method) => return Err(Failed::Connect(e)),
+            // It may have run: also what asks for an upgrade isn't sent again then.
+            Err(e) => return Ok(forward_failed(to, &e)),
         };
         if resp.status() == StatusCode::SERVICE_UNAVAILABLE
             && let Some(ms) = resp.headers().get(UNAVAILABLE_HEADER).map(|v| v.to_str().ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1000))
@@ -626,7 +654,7 @@ impl Cluster {
             let mut out = Response::new(Body::empty());
             *out.status_mut() = resp.status();
             copy_headers(resp.headers(), out.headers_mut(), false, false);
-            *out.body_mut() = Body::new(resp.into_body());
+            *out.body_mut() = answer(Body::new(resp.into_body()), self.inner.gone(&to.url));
             return Ok(out);
         }
         let Some(client_side) = parts.extensions.get::<hyper::upgrade::OnUpgrade>().cloned() else {
@@ -641,11 +669,13 @@ impl Cluster {
         if let Some(u) = resp.headers().get(header::UPGRADE) {
             out.headers_mut().insert(header::UPGRADE, u.clone());
         }
-        let to_id = to.id.clone();
+        let (to_id, to_url, inner) = (to.id.clone(), to.url.clone(), self.inner.clone());
         tokio::spawn(async move {
             match tokio::join!(client_side, node_side) {
                 (Ok(c), Ok(n)) => {
-                    let (mut c, mut n) = (hyper_util::rt::TokioIo::new(c), hyper_util::rt::TokioIo::new(n));
+                    let (mut c, mut n) = (hyper_util::rt::TokioIo::new(c), inner.attach(&to_url, hyper_util::rt::TokioIo::new(n)));
+                    // (The cluster is left when nobody has it any more, not when the last of these ends.)
+                    drop(inner);
                     if let Err(e) = tokio::io::copy_bidirectional(&mut c, &mut n).await {
                         tracing::debug!(to = %to_id, error = %e, "forwarded upgrade ended");
                     }
@@ -726,14 +756,23 @@ pub fn is_upgrade(h: &HeaderMap) -> bool {
         && h.get_all(header::CONNECTION).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
 }
 
-fn into_response(resp: reqwest::Response) -> Response {
+/// The request may have run or not, and nobody sends it again.
+fn forward_failed(to: &Node, why: &str) -> Response {
+    tracing::warn!(to = %to.id, error = why, "forwarded request failed");
+    let mut r = plain(StatusCode::BAD_GATEWAY, format!("forwarding to node {} failed: {why}\n", to.id));
+    r.headers_mut().insert(FORWARD_FAILED, HeaderValue::from_static("1"));
+    r
+}
+
+/// `gone` returns when the node that answers is.
+fn into_response(resp: reqwest::Response, gone: impl Future<Output = ()> + Send + 'static) -> Response {
     let mut out = Response::new(Body::empty());
     *out.status_mut() = resp.status();
     copy_headers(resp.headers(), out.headers_mut(), false, false);
     if out.headers_mut().remove(INDEXING_HEADER).is_some() {
         out.extensions_mut().insert(Indexing);
     }
-    *out.body_mut() = Body::from_stream(resp.bytes_stream());
+    *out.body_mut() = answer(Body::from_stream(resp.bytes_stream()), gone);
     out
 }
 
