@@ -3000,7 +3000,7 @@ impl Ddl<'_, '_> {
 
     pub(super) fn bind_check(&self, t: &Table, d: &crate::catalog::Def) -> Result<Expr> {
         // (Errors in the stored text carry no position.)
-        let e = self.binder().bind_def_at(Place::Check(&Arc::new(t.clone())), d).map_err(|e| e.without_position())?;
+        let e = self.looking(|b| b.bind_def_at(Place::Check(&Arc::new(t.clone())), d)).map_err(|e| e.without_position())?;
         no_subquery(e)
     }
 
@@ -3026,20 +3026,25 @@ impl Ddl<'_, '_> {
         cat.put_table((**t).clone());
         let cat = Arc::new(cat);
         let ctx = self.ctx.child_over(cat.clone());
-        let mut b = crate::sql::binder::Binder::new(&ctx, Vec::new());
-        b.cat = cat;
-        b.bind_def_at(Place::Generated(t, &c.ty, &c.name), d)
+        crate::sql::binder::only_looking(|| {
+            let mut b = crate::sql::binder::Binder::new(&ctx, Vec::new());
+            b.cat = cat;
+            b.bind_def_at(Place::Generated(t, &c.ty, &c.name), d)
+        })
     }
 
-    /// What writes to `t` check and compute, as the statement leaves the table.
+    /// What writes to `t` check and compute, as the statement leaves the table. (The statement needs one or two of them: the
+    /// others aren't run.)
     fn rules_of(&self, t: &Arc<Table>) -> Result<crate::sql::plan::TableRules> {
         let mut cat = self.cat.clone();
         cat.put_table((**t).clone());
         let cat = Arc::new(cat);
         let ctx = self.ctx.child_over(cat.clone());
-        let mut b = crate::sql::binder::Binder::new(&ctx, Vec::new());
-        b.cat = cat;
-        b.table_rules(t)
+        crate::sql::binder::only_looking(|| {
+            let mut b = crate::sql::binder::Binder::new(&ctx, Vec::new());
+            b.cat = cat;
+            b.table_rules(t)
+        })
     }
 
     /// `bind_check` of a CHECK as the statement wrote it, whose errors point into it.
@@ -7441,9 +7446,11 @@ impl Ddl<'_, '_> {
         // the types of both as they were; `store_reprints` puts them back.)
         let reprint = |d: &mut Self, at: Reprint, def: &crate::catalog::Def, place: Place| -> bool {
             let print = || {
-                let mut b = d.binder();
-                b.deparse = true;
-                let e = b.bind_def_at(place, def).ok()?;
+                let look = |b: &mut crate::sql::binder::Binder| {
+                    b.deparse = true;
+                    b.bind_def_at(place, def)
+                };
+                let e = d.looking(look).ok()?;
                 if !e.columns().contains(&idx) || d.reprints.iter().any(|r| r.0 == at) {
                     return None;
                 }
@@ -9078,7 +9085,7 @@ impl Ddl<'_, '_> {
         use crate::catalog::trigger_type as tt;
         let mut trigs = Vec::with_capacity(tables.len());
         for t in &tables {
-            trigs.push(self.binder().bound_triggers(t)?);
+            trigs.push(self.looking(|b| b.bound_triggers(t))?);
         }
         for (t, b) in tables.iter().zip(&trigs) {
             crate::exec::trigger::statement(b, t, true, tt::TRUNCATE, &[], self.ctx)?;

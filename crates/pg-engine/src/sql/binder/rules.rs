@@ -1572,6 +1572,7 @@ impl Binder<'_, '_> {
 
     /// A statement bound as written (its relation's rules not applied again).
     fn bind_plain(&mut self, n: &Node) -> Result<(Plan, Vec<OutCol>)> {
+        let _looking = self.looking();
         let (mut plan, cols) = match inner(n) {
             Some(NodeEnum::InsertStmt(s)) => self.bind_insert(s)?,
             Some(NodeEnum::UpdateStmt(s)) => self.bind_update(s)?,

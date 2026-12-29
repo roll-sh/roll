@@ -827,6 +827,7 @@ impl Binder<'_, '_> {
     // ── INSERT ──
 
     pub(crate) fn bind_insert(&mut self, s: &pb::InsertStmt) -> Result<(Plan, Vec<OutCol>)> {
+        let _looking = self.looking();
         if s.with_clause.is_some() {
             self.count_cte_refs(pg_query::NodeEnum::InsertStmt(Box::new(s.clone())));
         }
@@ -2816,6 +2817,7 @@ impl Binder<'_, '_> {
     // ── MERGE ──
 
     pub(crate) fn bind_merge(&mut self, s: &pb::MergeStmt) -> Result<(Plan, Vec<OutCol>)> {
+        let _looking = self.looking();
         if s.with_clause.as_ref().is_some_and(|w| w.recursive) {
             return Err(Error::new(
                 code::SYNTAX_ERROR,
@@ -3433,6 +3435,7 @@ impl Binder<'_, '_> {
     // ── UPDATE ──
 
     pub(crate) fn bind_update(&mut self, s: &pb::UpdateStmt) -> Result<(Plan, Vec<OutCol>)> {
+        let _looking = self.looking();
         if s.with_clause.is_some() {
             self.count_cte_refs(pg_query::NodeEnum::UpdateStmt(Box::new(s.clone())));
         }
@@ -3626,6 +3629,7 @@ impl Binder<'_, '_> {
     // ── DELETE ──
 
     pub(crate) fn bind_delete(&mut self, s: &pb::DeleteStmt) -> Result<(Plan, Vec<OutCol>)> {
+        let _looking = self.looking();
         if s.with_clause.is_some() {
             self.count_cte_refs(pg_query::NodeEnum::DeleteStmt(Box::new(s.clone())));
         }

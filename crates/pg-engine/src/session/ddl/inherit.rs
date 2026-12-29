@@ -553,8 +553,7 @@ impl Ddl<'_, '_> {
             (Some(i), _) => i == col,
             (_, Some(e)) => {
                 let ta = Arc::new(t.clone());
-                self.binder()
-                    .bind_def_at(crate::sql::binder::place::Place::Key(&ta), e)
+                self.looking(|b| b.bind_def_at(crate::sql::binder::place::Place::Key(&ta), e))
                     .is_ok_and(|x| x.columns().contains(&col))
             }
             _ => false,

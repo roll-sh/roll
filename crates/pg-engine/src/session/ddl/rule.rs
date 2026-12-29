@@ -101,16 +101,7 @@ impl Ddl<'_, '_> {
         }
         // Parse analysis of the condition and the actions, which locks the relations they name.
         self.lock_rule_actions(s)?;
-        let actions = {
-            let mut b = self.binder();
-            b.check_rule(
-                &table,
-                event,
-                s.where_clause.as_deref(),
-                &s.actions,
-                s.instead,
-            )?
-        };
+        let actions = self.looking(|b| b.check_rule(&table, event, s.where_clause.as_deref(), &s.actions, s.instead))?;
         let kind = rel.kind_name();
         self.require_rel_owner(oid, kind, &rel_name)?;
         let _ = owner;
@@ -121,7 +112,7 @@ impl Ddl<'_, '_> {
             ));
         }
         // The rule names its objects for good (its tree holds their oids).
-        let (qual, actions) = self.ctx.unheard(|| self.store_rule(&table, (event, s.instead), s.where_clause.as_deref(), actions))?;
+        let (qual, actions) = self.ctx.unheard(|| crate::sql::binder::only_looking(|| self.store_rule(&table, (event, s.instead), s.where_clause.as_deref(), actions)))?;
         let existing = self
             .cat
             .rules
@@ -245,10 +236,7 @@ impl Ddl<'_, '_> {
         if s.where_clause.is_some() {
             return unsupported("event qualifications are not implemented for rules on SELECT");
         }
-        let cols = {
-            let mut b = self.binder();
-            b.bind_select_stmt(sel)?.1
-        };
+        let cols = self.looking(|b| b.bind_select_stmt(sel))?.1;
         let bad = |m: String| Error::new(code::INVALID_OBJECT_DEFINITION, m);
         for (i, oc) in cols.iter().enumerate() {
             let Some((cname, cty)) = v.columns.get(i) else {

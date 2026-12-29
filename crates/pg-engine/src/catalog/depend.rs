@@ -382,9 +382,12 @@ fn def_refs(ctx: &ExecCtx, cat: &Arc<Catalog>, place: Place, d: &super::Def) -> 
 /// row, negative a system column).
 pub fn check_columns(ctx: &ExecCtx, t: &Arc<Table>, d: &super::Def) -> Vec<i16> {
     const WHOLE: usize = usize::MAX;
-    let mut b = Binder::new(ctx, Vec::new());
-    b.deparse = true;
-    let Ok(e) = b.bind_def_at(Place::Check(t), d) else { return Vec::new() };
+    let e = crate::sql::binder::only_looking(|| {
+        let mut b = Binder::new(ctx, Vec::new());
+        b.deparse = true;
+        b.bind_def_at(Place::Check(t), d)
+    });
+    let Ok(e) = e else { return Vec::new() };
     // (A field of it, `secret(t)` too, is the column.)
     let fields: Vec<usize> = t.live_columns().map(|(i, _)| i).collect();
     let e = e.transform(&mut |x| {

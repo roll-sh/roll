@@ -2449,7 +2449,7 @@ impl Ddl<'_, '_> {
 
     fn store_in(&self, ctx: &crate::exec::ExecCtx, place: Place, e: Written) -> Result<crate::catalog::Def> {
         // (The command has bound what is written, and said what there is to say of it.)
-        self.ctx.unheard(|| self.store_here(ctx, place, e))
+        self.ctx.unheard(|| crate::sql::binder::only_looking(|| self.store_here(ctx, place, e)))
     }
 
     fn store_here(&self, ctx: &crate::exec::ExecCtx, place: Place, e: Written) -> Result<crate::catalog::Def> {
@@ -2479,9 +2479,11 @@ impl Ddl<'_, '_> {
     /// (without its COLLATE), is however it is written: `(t.a)`, `(a::int)` of an integer. None: an expression.
     /// (Told by what is written, no call inlined: `f(a)` may be `a` today, but the function can be replaced.)
     pub(super) fn key_column(&self, t: &Arc<crate::catalog::Table>, x: &pg_query::protobuf::Node) -> Result<Option<usize>> {
-        let mut b = self.binder();
-        b.deparse = true;
-        Ok(match b.bind_at(Place::Key(t), x)? {
+        let look = |b: &mut Binder| {
+            b.deparse = true;
+            b.bind_at(Place::Key(t), x)
+        };
+        Ok(match self.looking(look)? {
             Expr::Col(i, _) if i < t.columns.len() => Some(i),
             _ => None,
         })
@@ -2503,7 +2505,7 @@ impl Ddl<'_, '_> {
         let mut b = Binder::new(&over, Vec::new());
         b.cat = cat.clone();
         (b.skip_procs, b.nothing_runs, b.unplanned) = (true, true, true);
-        self.ctx.unheard(|| b.bind_at(place, &ast::parse_written_expr(&text)?).map(|_| ())).map_err(|e| e.without_position())?;
+        self.ctx.unheard(|| crate::sql::binder::only_looking(|| b.bind_at(place, &ast::parse_written_expr(&text)?).map(|_| ()))).map_err(|e| e.without_position())?;
         self.store_in(self.ctx, place, Written::Printed(text))
     }
 
@@ -2560,7 +2562,7 @@ impl Ddl<'_, '_> {
         cols: &[crate::sql::plan::OutCol],
         names: &[String],
     ) -> Result<crate::catalog::Def> {
-        self.ctx.unheard(|| self.store_view_query_here(q, cols, names))
+        self.ctx.unheard(|| crate::sql::binder::only_looking(|| self.store_view_query_here(q, cols, names)))
     }
 
     fn store_view_query_here(&self, q: &pg_query::protobuf::Node, cols: &[crate::sql::plan::OutCol], names: &[String]) -> Result<crate::catalog::Def> {
@@ -2685,11 +2687,13 @@ impl Ddl<'_, '_> {
             if !d.uses.rows().any(|r| r == row) {
                 return false;
             }
-            let mut b = self.binder();
-            // (As it prints: a field of a ROW() isn't its item yet.)
-            b.deparse = true;
+            let look = |b: &mut Binder| {
+                // (As it prints: a field of a ROW() isn't its item yet.)
+                b.deparse = true;
+                b.bind_def_at(place, d)
+            };
             let mut found = false;
-            if let Ok(e) = b.bind_def_at(place, d) {
+            if let Ok(e) = self.looking(look) {
                 e.walk(&mut |x| found |= matches!(x, Expr::Field(arg, i, _) if *i == k && arg.ty().row_oid() == Some(row)));
             }
             found
@@ -2894,11 +2898,12 @@ impl Ddl<'_, '_> {
         // (By the types as the statement has made them: a binder's own catalog is the transaction's.)
         let cat = Arc::new(self.cat.clone());
         let over = self.over(self.ctx, &cat);
-        let key = |e: &crate::catalog::Def| {
+        let look = |e: &crate::catalog::Def| {
             let mut b = Binder::new(&over, Vec::new());
             (b.cat, b.deparse) = (cat.clone(), true);
             b.bind_own_def_at(Place::Key(t), e).ok().map(|e| e.ty())
         };
+        let key = |e: &crate::catalog::Def| crate::sql::binder::only_looking(|| look(e));
         let ty = |c: &crate::catalog::IndexColumn| match &c.key {
             IndexKey::Column(i) => t.columns.get(*i).map(|c| c.ty.clone()),
             IndexKey::Expr(e) => key(e),

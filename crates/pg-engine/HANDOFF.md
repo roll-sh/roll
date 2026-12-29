@@ -49514,6 +49514,12 @@ whichever statement comes first, so they switch as well. Tests: golden
 Compared too, and as 18.6: ALTER TABLE's rewrite (defaults and USING are the caller's, the indexes the owner's), a trigger's
 WHEN, policies, views, logical apply's switch (read, not run). Open: foreign keys' queries (a369-0d); CREATE MATERIALIZED VIEW's restriction.
 
+**A definition that is only looked at is bound in `binder::only_looking`** (agent 369, 2026-12-29): for its types or columns, to store, compare
+or print it, to find who uses a type. No binder made in it evaluates a call, the planner's own too, and what it bound can be computed
+afterwards; a user's function that would run in it all the same is an internal error (`may_compute_now`). A binder that is `unplanned` or
+`nothing_runs` holds it while it binds a statement (`Binder::looking`). In DDL that is `Ddl::looking`; use it, not `Ddl::binder`, for any stored definition the command doesn't need the value of. As 18.6:
+ALTER TABLE and CREATE VIEW compute what they need and no more. Golden `a369_definitions_computed`.
+
 **The tools' perf runs on the host, on one process, for a fixed time** (a364-65, 2026-12-25; tools only). perf.sh,
 lsm-states.sh, l0probe.sh, xml.sh and repl/{apply,pubn}.sh gave a container the host's processes and full privileges; that
 took the server down (Testing, "Never `--pid=host`"). A read's window is now set before it starts and has to outlast it,

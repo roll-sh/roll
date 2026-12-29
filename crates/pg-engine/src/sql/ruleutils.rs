@@ -2617,7 +2617,7 @@ fn run_ways<'b, 'a>(
         // (No function runs for it: CREATE VIEW plans nothing. Nor is what was said of the text said again.)
         (b.skip_procs, b.nothing_runs) = (true, true);
         b.closed_bodies = mode.renames();
-        let (r, m) = ctx.unheard(|| b.with_mode(mode, way));
+        let (r, m) = ctx.unheard(|| super::binder::only_looking(|| b.with_mode(mode, way)));
         mode = m;
         if let Err(e) = r {
             if std::env::var_os("ROLL_SEAL_TRACE").is_some() {
@@ -2646,7 +2646,7 @@ fn run_ways<'b, 'a>(
                 let mut b = Binder::new(ctx, Vec::new());
                 b.cat = cat.clone();
                 (b.skip_procs, b.nothing_runs) = (true, true);
-                let _ = ctx.unheard(|| b.with_mode(d.stored(), way)).0;
+                let _ = ctx.unheard(|| super::binder::only_looking(|| b.with_mode(d.stored(), way))).0;
             }
             if take_missed().is_some() {
                 return Err(e);
