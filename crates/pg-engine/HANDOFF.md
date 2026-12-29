@@ -49924,13 +49924,11 @@ PortalRun do; the transaction keeps such a snapshot pinned while later statement
 As long as there is such a portal, run or not, its own transaction's DDL on the tables its plan reads is refused (`SessionState::portal_reads`,
 CheckTableNotInUse; a partitioned parent is not open by itself). What writes is bound again at its Execute unless the catalog is the very one it was
 bound over: 18.6 looks partitions and indexes up as it starts, and another session's ATTACH PARTITION doesn't wait for the Bind's locks. **A plan bound before its own
-transaction changed the catalog is made again at the Execute (`Perms::own_since`): `Perms::current` doesn't see that**, and the old plan wrote past an
+transaction changed what it uses is made again at the Execute (`Perms::own_since`): `Perms::current` doesn't see that**, and the old plan wrote past an
 index or a CHECK made in between. **Open: a
 portal still sees what its own transaction changed between its Bind and its Execute** (a named portal, another statement's Execute, then its own: 18.6
 shows the rows as they were at the Bind, for FOR UPDATE leaves out the ones changed; `b4/own.py`'s seven cases); a suspended one doesn't. And one whose table its
-transaction renamed is refused (42P01: it is bound again by its text), where 18.6 runs the plan it has. **On purpose otherwise:** if the transaction itself replaces or drops an SQL function between a portal's Bind and its
-Execute, the portal is bound again and sees that; 18.6 has the body inlined at the Bind and runs the old one (two cases of between.py's own-DDL half, 711
-of 854 as 18.6). Nothing is stored wrong. **Older than this:** a write to a partitioned table can be refused if another session's ATTACH PARTITION commits
+transaction renamed is refused (42P01: it is bound again by its text), where 18.6 runs the plan it has. **Older than this:** a write to a partitioned table can be refused if another session's ATTACH PARTITION commits
 while the Execute itself is running (1 of 1,575 transactions beside endless DDL on a plain build, 2 of 1,582 without this change). An ATTACH between Bind
 and Execute is cured. Nothing is stored wrong. **A plan made again at the Execute is made under the settings of its Bind** (a364-87:
 `Portal::settings`, kept once another statement runs in between; `Session::planned_as_bound`): before, SET LOCAL search_path between the two and any DDL sent
@@ -49940,7 +49938,9 @@ are others at the Execute, with those bodies left to their call (`SessionState::
 Where the catalog has changed since the Bind, by another session or the transaction itself, the plan stays as long as nothing it uses has (`plandeps::runs_as_bound`):
 a nearer table made meanwhile isn't found, as in 18.6; before, a bound INSERT wrote to it. Only the bodies of SQL functions that aren't inlined are read again, at
 their calls (`SessionState::bodies_anew`). A function another session has replaced is the new one as soon as the transaction has heard of it, by a lock
-(`TxnState::hears`, `ExecCtx::heard_function`), with the rights and settings 18.6 gives it (`ExecCtx::called_as`). The written table's
+(`TxnState::hears`, `ExecCtx::heard_function`), with the rights and settings 18.6 gives it (`ExecCtx::called_as`). One its own transaction replaces or drops it knows
+at once: what was inlined or folded at the Bind stays, a call runs the new one, or fails if it is gone; only an aggregate's functions, inlined in our plan, make it anew. **Open:** 18.6 hears
+of others' changes in the middle of a run too (a first call of a PL/pgSQL function locks catalogs), we at the statement's own locks: another session's replacement can show one statement later. The written table's
 CHECKs, generated columns and trigger conditions 18.6 plans as the statement starts to run: all that their functions read is left to the call then (`Binder::planned_as_run`).
 A stable expression in a one-row FROM item isn't folded (golden a364_stable_in_from). Also open, older:
 in a rule's condition 18.6 numbers the alias of a table the action reads too (`s1.u u_1`), we print it without. After another session's

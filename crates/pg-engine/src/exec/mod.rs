@@ -1860,11 +1860,18 @@ impl<'a> ExecCtx<'a> {
         let knew = self.sess.knew.borrow();
         let txn = self.txn.borrow();
         let Some(cat) = (match &*knew {
-            Some(knew) => knew.as_ref(),
-            None => txn.heard_since(bound),
+            // (What it changed itself since then it knows.)
+            Some(knew) if !txn.own_since(knew.as_ref().map_or(bound, |c| c.version)) => knew.as_ref(),
+            // (Nor does a statement in a function's body, planned since, go back to an older one.)
+            _ => txn.heard_since(bound).filter(|_| !txn.with_catalog(|now| now.functions.get(&f.oid).is_some_and(|now| Arc::ptr_eq(now, f)))),
         }) else {
             return Ok(None);
         };
+        self.function_in(cat, f)
+    }
+
+    /// `f` as `cat` has it, if that is another. An error if it has none.
+    pub fn function_in(&self, cat: &Catalog, f: &Arc<crate::catalog::Function>) -> Result<Option<Arc<crate::catalog::Function>>> {
         match cat.functions.get(&f.oid) {
             Some(now) => Ok(Some(now).filter(|now| !Arc::ptr_eq(now, f)).map(|now| self.called_as(f, now))),
             None if f.oid >= crate::catalog::FIRST_USER_OID => Err(crate::error::internal(format!("cache lookup failed for function {}", f.oid))),

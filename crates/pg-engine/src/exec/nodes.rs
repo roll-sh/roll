@@ -528,7 +528,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                 // function has SET clauses or runs as its owner.)
                 let looks = || ctx.sess.knew.borrow().is_none() && (ctx.sess.anew_writes.get() || !func.config.is_empty() || func.security_definer);
                 let now = match func.language == "plpgsql" && ctx.sess.bodies_anew.get().is_some() && looks() {
-                    true => ctx.with_catalog(|cat| cat.functions.get(&func.oid).map(|now| ctx.called_as(func, now))),
+                    true => ctx.with_catalog(|cat| ctx.function_in(cat, func))?,
                     false => ctx.heard_function(func)?,
                 };
                 crate::plpgsql::call_function_coll(ctx, now.as_ref().unwrap_or(func), vals, coll.as_deref())?

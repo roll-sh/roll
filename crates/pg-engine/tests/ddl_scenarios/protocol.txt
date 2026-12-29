@@ -1191,3 +1191,43 @@ s1: COMMIT
 s1: DROP FUNCTION public.who_d, public.who_i
 s1: DROP TABLE seen, other, said
 s1: DROP ROLE replaced_owner
+== a bound statement runs the plan it was bound with when the transaction itself replaces or drops a function: what is inlined or folded stays, what is called is the new one
+s1: CREATE TABLE kept(a int, b int)
+s1: INSERT INTO kept VALUES (1, 0)
+s1: CREATE FUNCTION public.inl(a int) RETURNS int LANGUAGE sql STABLE AS 'SELECT a + 1'
+s1: CREATE FUNCTION public.fold(a int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN a + 1; END'
+s1: CREATE FUNCTION public.called(a int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN a + 1; END'
+s1: \parse a SELECT public.inl(1), public.fold(1), public.called(1)
+s1: \parse b SELECT public.inl(a), public.fold(a), public.called(a) FROM kept
+s1: \parse c INSERT INTO kept VALUES (public.inl(1), public.fold(1))
+s1: \parse d UPDATE kept SET b = public.inl(a) WHERE a = 1
+s1: BEGIN
+s1: \bind a pa
+s1: \bind b pb
+s1: \bind c pc
+s1: \bind d pd
+s1: \sync
+s1: CREATE OR REPLACE FUNCTION public.inl(a int) RETURNS int LANGUAGE sql STABLE AS 'SELECT a + 100'
+s1: CREATE OR REPLACE FUNCTION public.fold(a int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN a + 100; END'
+s1: CREATE OR REPLACE FUNCTION public.called(a int) RETURNS int LANGUAGE plpgsql STABLE AS 'BEGIN RETURN a + 100; END'
+s1: \execute pa
+s1: \execute pb
+s1: \execute pc
+s1: \execute pd
+s1: \sync
+s1: SELECT * FROM kept ORDER BY a, b
+s1: COMMIT
+s1: \parse e INSERT INTO kept VALUES (public.inl(2), 7)
+s1: \parse f UPDATE kept SET b = public.inl(a) WHERE a = 1
+s1: BEGIN
+s1: \bind e pe
+s1: \bind f pf
+s1: \sync
+s1: DROP FUNCTION public.inl(int)
+s1: \execute pe
+s1: \execute pf
+s1: \sync
+s1: SELECT * FROM kept ORDER BY a, b
+s1: COMMIT
+s1: DROP TABLE kept
+s1: DROP FUNCTION public.fold, public.called

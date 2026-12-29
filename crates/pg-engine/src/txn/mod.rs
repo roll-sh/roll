@@ -2563,16 +2563,21 @@ impl TxnState {
         let mut next = catmerge::advance(base, own, &cur)?;
         next.bump_from(own);
         next.freeze();
+        // (Without a lock it hasn't heard of what the others did: `accept_catalog` says when it has.)
+        let known = self.catalog.clone().filter(|c| c.version == self.heard_at).or(self.heard.take());
+        let heard_at = self.heard_at;
         self.own_catalog(next);
+        (self.heard, self.heard_at) = (known, heard_at);
         self.catalog_base = Some(cur.version);
         self.catalog_base_cat = Some(cur);
         Ok(())
     }
 
-    /// Its catalog is `c` now, of a version of its own.
+    /// Its catalog is `c` now, of a version of its own, whose changes it knows at once.
     fn own_catalog(&mut self, c: Catalog) {
         let above = self.catalog_base.unwrap_or(c.version).min(c.version - 1);
         self.own_versions.get_or_insert((above, c.version)).1 = c.version;
+        self.heard_at = c.version;
         self.catalog = Some(Arc::new(c));
     }
 
@@ -5240,7 +5245,8 @@ impl TxnState {
     }
 
     /// The catalog as of the transaction's last lock, if that is newer than `version`. (18.6 hears of what others have
-    /// committed whenever it takes a lock, AcceptInvalidationMessages, and calls the functions it knows until then.)
+    /// committed whenever it takes a lock, AcceptInvalidationMessages, and calls the functions it knows until then. What it
+    /// changed itself it knows at once.)
     pub fn heard_since(&self, version: u64) -> Option<&Arc<Catalog>> {
         let known = [&self.catalog, &self.read_catalog, &self.heard];
         known.into_iter().flatten().find(|c| c.version == self.heard_at).filter(|_| self.heard_at > version)
