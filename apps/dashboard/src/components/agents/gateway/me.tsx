@@ -12,16 +12,16 @@
 import { KeyRound, MoreHorizontal, Sparkle, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { GatewayAccount, GatewayClient, GatewayMe, SubscriptionProvider } from "@/lib/agents-api";
+import { useSession } from "@/lib/accounts-session";
 import { DEMO_OWNER } from "@/lib/agents-client";
 import type { GatewayApi } from "@/lib/agents-gateway-api";
 import { compact, usd } from "@/lib/agents-gateway";
-import { seedColor } from "@/lib/agents-identity";
 import { showAgents } from "@/lib/agents-surface";
 import { codeShell } from "@/lib/code-shell";
 import { gatewaySigninsAt, MODEL_PROVIDERS, signinName, type ModelProvider } from "@/lib/model-access";
 import { confirmAction } from "@/components/confirm-dialog";
+import { Portrait } from "@/components/repo/avatar";
 import { AccountLogo, modelLogo } from "../account-logos";
-import { Monogram } from "../identity";
 import { Menu } from "../menu";
 import { ACCOUNT_STATE, MarkChip, SubscriptionSignIn, tileClass } from "../model-access";
 import { ago } from "../shared";
@@ -78,6 +78,8 @@ type Found = GatewayMe | Error | null;
 
 function MePage({ api, asked, agentsOwner, open }: { api: GatewayApi; asked: string | undefined; agentsOwner: string | null; open: boolean }) {
   const owners = useOwners(asked, agentsOwner);
+  const session = useSession();
+  const handle = session.status === "signed_in" ? session.user.handle : "";
   const [pages, setPages] = useState<Map<string, Found> | null>(null);
   const [picked, setPicked] = useState<string | null>(null);
   const load = useCallback(async () => {
@@ -101,7 +103,7 @@ function MePage({ api, asked, agentsOwner, open }: { api: GatewayApi; asked: str
     <div className="flex min-h-0 flex-1 flex-col">
       <header className="flex items-center gap-3 border-b border-line px-4 py-3.5 sm:px-5">
         {me ? (
-          <Monogram text={(me.name.match(/[A-Za-z0-9]/)?.[0] ?? "?").toUpperCase()} color={seedColor(me.person)} className="size-9 rounded-full text-[14px]" />
+          <Portrait name={handle || me.name} size={36} />
         ) : (
           <span className="size-9 shrink-0 rounded-full bg-fg/[0.06]" aria-hidden />
         )}
