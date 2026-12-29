@@ -12,6 +12,7 @@
 use crate::error::Result;
 use crate::json::Doc;
 use crate::value::Value;
+use crate::held_text::Text;
 use bytes::Bytes;
 use std::fmt;
 use std::sync::Arc;
@@ -168,8 +169,7 @@ impl Work {
         held.host = self.host.clone();
         Ok(match v {
             Value::Bytes(b) if b.len() >= LARGE && !args.iter().any(|a| matches!(a, Value::Bytes(a) if shares(a, &b))) => {
-                held.is(b.len())?;
-                Value::Bytes(Bytes::from_owner(Kept { bytes: b, _held: held }))
+                Value::Bytes(counted(b, held)?)
             }
             Value::Json(mut d) => {
                 // (One that others have too is counted already.)
@@ -187,14 +187,20 @@ impl Work {
     }
 
     /// A text that was made of another, counted from here on.
-    pub fn keep(&self, b: Bytes, mut held: Held) -> Result<Bytes> {
+    pub fn keep(&self, b: Text, mut held: Held) -> Result<Text> {
         if self.host.is_none() || b.len() < LARGE {
             return Ok(b);
         }
         held.host = self.host.clone();
-        held.is(b.len())?;
-        Ok(Bytes::from_owner(Kept { bytes: b, _held: held }))
+        counted(b, held)
     }
+}
+
+/// `b` with what is counted for it: all that it keeps, until the last copy of it is gone.
+fn counted(b: Text, mut held: Held) -> Result<Text> {
+    let size = b.holds();
+    held.is(size)?;
+    Ok(Text::part_of(size, Bytes::from_owner(Kept { bytes: b.into(), _held: held })))
 }
 
 /// Is `part` in `whole`'s buffer?

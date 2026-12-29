@@ -260,7 +260,7 @@ impl Charge {
     /// The same of a row that stays when its batch is gone. **Whoever keeps rows takes them in by this**: a text that was read
     /// is a part of the block it was read from, and would keep all of that (`tests/kept.rs`).
     pub fn keep(&mut self, row: &mut [Value]) -> Result<()> {
-        row.iter_mut().for_each(own_short);
+        row.iter_mut().for_each(Value::keep);
         self.row(row)
     }
 
@@ -375,20 +375,16 @@ impl Drop for DiskCharge {
     }
 }
 
-/// A text shorter than this keeps more than four times itself, if it's a part of a block (32 KB). A longer one stays as it is.
-const SHORT: usize = 8 << 10;
-
-/// A short text in memory of its own, for as long as it is kept.
-pub fn own_short(v: &mut Value) {
-    if let Value::Bytes(b) = v
-        && (1..SHORT).contains(&b.len())
-    {
-        *b = bytes::Bytes::copy_from_slice(b);
-    }
+/// What a row that is kept takes, with all that its texts are a part of. So whoever keeps rows and copies nothing counts too
+/// much, and never too little.
+pub fn row_size(row: &[Value]) -> usize {
+    size_of::<Row>() + std::mem::size_of_val(row) + row.iter().map(Value::holds).sum::<usize>()
 }
 
-pub fn row_size(row: &[Value]) -> usize {
-    size_of::<Row>() + std::mem::size_of_val(row) + row.iter().map(Value::heap_size).sum::<usize>()
+/// What a row on its way has: the block it was read from is the scan's yet. A large row has none, and then it's all of that.
+pub fn passing(row: &[Value]) -> usize {
+    let has = |v: &Value| if v.holds() > mysql_types::BLOCK { v.holds() } else { v.heap_size() };
+    size_of::<Row>() + std::mem::size_of_val(row) + row.iter().map(has).sum::<usize>()
 }
 
 #[cfg(test)]
@@ -440,6 +436,71 @@ mod tests {
         }
         assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
         assert_eq!((all.load(Relaxed), room.hold().of_database().1), (0, 0));
+    }
+
+    /// **The guarantee, whatever an operator does**: one that keeps rows and forgets that its texts are parts of something
+    /// larger counts what they hold. So it goes to disk in time, or is refused; and one that takes its rows in as it should
+    /// has room for very many more.
+    #[test]
+    fn who_keeps_rows_as_they_were_read_counts_the_blocks_they_are_in() {
+        use mysql_types::{Collation, Type, codec};
+        const MB: usize = 1 << 20;
+        const BLOCK: usize = 32 << 10;
+        let types = [Type::varchar(40, Collation::DEFAULT)];
+        // A block of its own for each row, as it lies there after a scan with a condition; and how many are there still.
+        struct Counts(Vec<u8>, Arc<AtomicUsize>);
+        impl AsRef<[u8]> for Counts {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        impl Drop for Counts {
+            fn drop(&mut self) {
+                self.1.fetch_sub(1, Relaxed);
+            }
+        }
+        let blocks = Arc::new(AtomicUsize::new(0));
+        let read = |n: usize| -> Vec<Value> {
+            let mut row = Vec::new();
+            codec::encode(&[Value::str(&format!("name {n}"))], &types, &mut row);
+            let len = row.len();
+            row.resize(BLOCK, 0);
+            blocks.fetch_add(1, Relaxed);
+            let block = bytes::Bytes::from_owner(Counts(row, blocks.clone()));
+            let mut out = Vec::new();
+            codec::decode(&block.slice(..len), &types, &[0], &mut out).unwrap();
+            out.into_iter().map(Option::unwrap).collect()
+        };
+        for (bound, refused) in [(4 * MB, false), (64 * MB, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let work = Work::new(WorkOptions { statement_memory: bound, ..WorkOptions::new(dir.path()) }).unwrap();
+            let all = budget::Budget::new(Share { node: 16 * MB, owner: 16 * MB, database: 16 * MB });
+            let statement = || Budget::new(work.clone(), Some(Arc::new(Of(all.clone(), Who::new("a", "a")))));
+            // It pushes what it is given and counts it, and nothing else.
+            let careless = |stops_when_full: bool| {
+                let (mut rows, mut charge) = (Vec::new(), Charge::new(&statement()));
+                for n in 0..20_000 {
+                    let row = read(n);
+                    if charge.row(&row).is_err() || stops_when_full && charge.is_full() {
+                        return (blocks.load(Relaxed) * BLOCK, all.held(), n);
+                    }
+                    rows.push(row);
+                }
+                panic!("it has {} MB, and nobody stops it", blocks.load(Relaxed) * BLOCK / MB);
+            };
+            let (held, counted, n) = careless(!refused);
+            assert!(held <= counted + 2 * BLOCK && held <= 16 * MB, "{held} bytes are there and {counted} counted, after {n} rows");
+            assert_eq!((blocks.load(Relaxed), all.held()), (0, 0));
+            // The same rows, taken in.
+            let (mut rows, mut charge) = (Vec::new(), Charge::new(&statement()));
+            for n in 0..20_000 {
+                let mut row = read(n);
+                charge.keep(&mut row).unwrap();
+                rows.push(row);
+            }
+            assert_eq!((blocks.load(Relaxed), rows.len()), (0, 20_000));
+            assert!(charge.bytes() < 3 * MB, "{}", charge.bytes());
+        }
     }
 
     #[test]

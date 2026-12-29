@@ -11,7 +11,7 @@ use super::BATCH;
 use super::work::{Budget, Charge, DiskCharge};
 use bytes::Bytes;
 use mysql_types::json::{pack_datetime, unpack_datetime};
-use mysql_types::{Decimal, Error, Json, Result, Row, Time, Value};
+use mysql_types::{Decimal, Error, Json, Result, Row, Text, Time, Value};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::os::unix::fs::FileExt;
@@ -27,8 +27,8 @@ pub const FAN: usize = 16;
 type Apart = Vec<(usize, Bytes)>;
 
 fn put_large(v: &Value, out: &mut Vec<u8>, apart: &mut Apart) {
-    let (tag, b) = match v {
-        Value::Bytes(b) if b.len() >= CHUNK => (8, b.clone()),
+    let (tag, b): (u8, Bytes) = match v {
+        Value::Bytes(b) if b.len() >= CHUNK => (8, b.clone().into()),
         Value::Json(j) if j.heap_size() >= CHUNK => {
             let mut b = Vec::new();
             j.encode(&mut b);
@@ -101,7 +101,7 @@ fn take(b: &mut &[u8], whole: Option<&Bytes>) -> Option<Value> {
         return Some(match tag {
             4 => Value::Decimal(Decimal::parse(x)?.0),
             8 => match whole {
-                Some(w) if !crate::rows::is_a_little_of(x.len(), w.len()) => Value::Bytes(w.slice_ref(x)),
+                Some(w) => Value::Bytes(Text::part_of(w.len(), w.slice_ref(x))),
                 _ => Value::bytes(x.to_vec()),
             },
             _ => Value::Json(Arc::new(Json::decode(x)?.try_into().ok()?)),
@@ -407,7 +407,7 @@ impl Reader {
         self.run.iter_mut().for_each(|r| r.held = None);
         while out.len() < BATCH && bytes < super::BATCH_BYTES {
             let Some(row) = self.another().await? else { break };
-            bytes += super::work::row_size(&row);
+            bytes += super::work::passing(&row);
             out.push(row);
         }
         Ok((!out.is_empty()).then_some(out))

@@ -1,6 +1,6 @@
 //! Reading a table by one of its indexes.
 
-use super::work::{Charge, row_size};
+use super::work::{Charge, passing};
 use super::{BATCH, Block, Cx};
 use crate::error::from_store;
 use crate::plan::{self, Access, ExprKind, Scan, Wait};
@@ -8,7 +8,7 @@ use crate::rows::{Rows, Wanted};
 use bytes::Bytes;
 use kv_store::{Cursor, Direction, Isolation, KeyRange, LockCursor, LockMode, LockScan, OnLocked, ScanOptions};
 use mysql_types::codec::{KeyPart, encode_beginning, encode_key};
-use mysql_types::{Env, Error, Kind, Result, Row, Type, Value, Zone, cast};
+use mysql_types::{Env, Error, Kind, Result, Row, Text, Type, Value, Zone, cast};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::Bound;
@@ -163,7 +163,7 @@ impl ScanCursor {
             };
             if !out.is_empty() {
                 // Most are small. One of long rows counts until the next is asked for.
-                let bytes: usize = out.iter().map(|r| row_size(r)).sum();
+                let bytes: usize = out.iter().map(|r| passing(r)).sum();
                 if bytes > LONG {
                     self.flight.get_or_insert_with(|| cx.charge()).add(bytes)?;
                 }
@@ -230,7 +230,7 @@ impl ScanCursor {
             }
             if block.all_hold(cx, &self.scan.filter, &row).await? {
                 if through {
-                    kept += super::work::row_size(&row);
+                    kept += super::work::passing(&row);
                 }
                 out.push(row);
                 if out.len() >= self.enough {
@@ -274,10 +274,10 @@ impl ScanCursor {
                 row_key = key.into();
             }
             if let Some(slot) = self.scan.key_slot {
-                row[slot] = Value::Bytes(row_key);
+                row[slot] = Value::Bytes(Text::read(row_key.len(), row_key));
             }
             if block.all_hold(cx, &self.scan.filter, &row).await? {
-                bytes += super::work::row_size(&row);
+                bytes += super::work::passing(&row);
                 out.push(row);
             } else if let Some(Open::Locked(c)) = &mut self.open {
                 c.release_current();

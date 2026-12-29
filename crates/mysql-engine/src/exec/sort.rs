@@ -2,7 +2,7 @@
 
 use super::BATCH;
 use super::spill::{Run, RunReader, Writer, failed};
-use super::work::{Budget, Charge, row_size};
+use super::work::{Budget, Charge, passing, row_size};
 use crate::plan::Order;
 use mysql_types::compare::order;
 use mysql_types::{Error, Result, Row, Value};
@@ -146,7 +146,7 @@ impl Sorted {
                     let Some((key, row, its)) = m.next(by).await? else { break };
                     counted.push(its);
                     *left -= 1;
-                    bytes += row_size(&row);
+                    bytes += passing(&row);
                     out.push((key, row));
                 }
             }

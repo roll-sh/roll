@@ -147,11 +147,17 @@ fn a_value_holds_its_memory_until_its_last_copy_is_gone() {
     assert_eq!((held(), part.heap_size()), (2 * MB, 2 * MB - 2));
     drop(part);
     assert_eq!(held(), 0);
-    // The smaller half of it is a text of its own, and counted before it's there.
+    // However small a part is, it keeps all of it, and says so. Whoever keeps the part has a text of its own instead.
     let a = call("repeat", &[text("ab"), Value::Int(MB as i64)], &mut env).unwrap();
     for (name, args) in [("left", vec![Value::Int(300_000)]), ("right", vec![Value::Int(300_000)]), ("substring", vec![Value::Int(3), Value::Int(300_000)])] {
-        let part = call(name, &[&[a.clone()][..], &args].concat(), &mut env).unwrap();
-        assert_eq!((held(), part.heap_size()), (2 * MB + 300_000, 300_000), "{name}");
+        let a = a.clone();
+        let mut part = call(name, &[&[a.clone()][..], &args].concat(), &mut env).unwrap();
+        assert_eq!((held(), part.heap_size(), part.holds()), (2 * MB, 300_000, 2 * MB), "{name}");
+        // So does a part of the part.
+        let nested = call("left", &[part.clone(), Value::Int(299_999)], &mut env).unwrap();
+        assert_eq!((nested.heap_size(), nested.holds()), (299_999, 2 * MB), "{name}");
+        part.keep();
+        assert_eq!((part.heap_size(), part.holds()), (300_000, 300_000), "{name}");
     }
     drop(a);
     assert_eq!(held(), 0);

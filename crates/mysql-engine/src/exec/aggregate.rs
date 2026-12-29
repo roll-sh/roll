@@ -5,7 +5,7 @@
 //! key onto disk, and grouped piece by piece after the rest.
 
 use super::spill::{Parts, Run};
-use super::work::{Budget, Charge, own_short};
+use super::work::{Budget, Charge};
 use super::{BATCH, one_key, row_key};
 use crate::plan::{Aggregate, Expr};
 use mysql_types::agg::State;
@@ -181,8 +181,8 @@ impl Collected {
         if self.state.is_none() {
             if self.first.is_none() {
                 let mut v = row.swap_remove(0);
-                own_short(&mut v);
-                charge.add(v.heap_size())?;
+                v.keep();
+                charge.add(v.holds())?;
                 self.first = Some(v);
             }
             return Ok(());
@@ -219,14 +219,14 @@ impl Collected {
         }
         // The value it holds on to, a MAX's, takes the place of the one before.
         let text = |v: &Value| if let Value::Bytes(b) = v { Some(b.as_ptr()) } else { None };
-        let (before, was) = if let State::One(v) = state { (v.heap_size(), text(v)) } else { (0, None) };
+        let (before, was) = if let State::One(v) = state { (v.holds(), text(v)) } else { (0, None) };
         state.add(&f.0, args, env)?;
         if let State::One(v) = state {
             if text(v) != was {
-                own_short(v);
+                v.keep();
             }
             charge.give(before);
-            charge.add(v.heap_size())?;
+            charge.add(v.holds())?;
         }
         Ok(())
     }

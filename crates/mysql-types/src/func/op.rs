@@ -9,7 +9,6 @@ use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::types::{Kind, NOT_FIXED, Type};
 use crate::value::Value;
-use bytes::Bytes;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -291,7 +290,7 @@ fn bitwise(c: &Call, a: &[Value], env: &mut Env, f: fn(u64, u64) -> u64) -> Resu
         if x.len() != y.len() {
             return Err(Error::new(3513, "Binary operands of bitwise operators must be of equal length"));
         }
-        return Ok(Value::Bytes(x.iter().zip(y).map(|(x, y)| f(*x as u64, *y as u64) as u8).collect::<Vec<u8>>().into()));
+        return Ok(Value::Bytes(x.iter().zip(y.iter()).map(|(x, y)| f(*x as u64, *y as u64) as u8).collect::<Vec<u8>>().into()));
     }
     Ok(Value::UInt(f(bits(c, a, 0, env)?, bits(c, a, 1, env)?)))
 }
@@ -327,7 +326,7 @@ fn shift(c: &Call, a: &[Value], env: &mut Env, left: bool) -> Result<Value> {
                 ((at(i.checked_sub(skip)) >> part) | (at(i.checked_sub(skip + 1)) << (8 - part))) as u8
             }
         }).collect();
-        return Ok(Value::Bytes(Bytes::from(out)));
+        return Ok(Value::bytes(out));
     }
     let x = bits(c, a, 0, env)?;
     Ok(Value::UInt(match u32::try_from(n) {
