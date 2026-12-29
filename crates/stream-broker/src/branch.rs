@@ -78,7 +78,7 @@ impl Broker {
 
         let stream = self.add_stream(row, topics);
         // Retention has to see its data while it has no local files (as `load` does).
-        for (topic, index) in self.store.partitions_with_chunks(&stream.id).map_err(KafkaError::internal)? {
+        for (topic, index) in self.store.partitions_with_chunks(&stream.id).map_err(KafkaError::stored)? {
             if let Some(p) = stream.topic_by_id(&topic).and_then(|t| t.partition(index)) {
                 p.remote_data.store(true, Ordering::Relaxed);
             }

@@ -231,6 +231,15 @@ impl Code {
         self.blockers_seen(r, c, settings, &self.unstored_validity(r, c, &Reads::Each), &Reads::Each)
     }
 
+    /// [`blockers`](Self::blockers) once [`prepare_leaks`](Self::prepare_leaks) said whether it could look.
+    pub(crate) fn blockers_after(&self, looked: bool, r: &RepoRow, c: &Change, settings: &Settings) -> Vec<Blocker> {
+        let mut out = self.blockers(r, c, settings);
+        if !looked && !out.iter().any(|b| b.kind == crate::review::UNREAD) {
+            out.push(crate::review::unread("what it adds"));
+        }
+        out
+    }
+
     /// [`blockers`](Self::blockers) with the validity answers already read for this request
     /// (a change's view reads them once for its blockers and notices).
     pub(crate) fn blockers_seen(&self, r: &RepoRow, c: &Change, settings: &Settings, validity: &crate::secret_leaks::Validity, reads: &Reads) -> Vec<Blocker> {
@@ -243,9 +252,15 @@ impl Code {
         }
         out.extend(self.strict_blocker(r, c, settings));
         out.extend(self.review_blockers(r, c, reads));
-        out.extend(self.bot_blocker(r, c, reads));
+        out.extend(self.bot_blocker(r, c, reads).unwrap_or_else(|e| {
+            tracing::warn!(change = %c.id, error = %e, "whether a bot wrote a change");
+            Some(crate::review::unread("whether a bot wrote it"))
+        }));
         out.extend(self.leak_blockers(r, c, reads));
         out.extend(self.unstored_findings(r, c, settings, true, validity, reads));
+        // (Said once, whatever it is that can't be read.)
+        let mut said = false;
+        out.retain(|b| b.kind != crate::review::UNREAD || !std::mem::replace(&mut said, true));
         out
     }
 
@@ -439,8 +454,8 @@ impl Code {
     pub async fn mergeable(&self, r: &RepoRow, c: &Change) -> Result<(), Vec<Blocker>> {
         let settings = self.settings(r).await;
         self.prepare_review(r, c).await;
-        self.prepare_leaks(r, c).await;
-        let blockers = self.blockers(r, c, &settings);
+        let looked = self.prepare_leaks(r, c).await;
+        let blockers = self.blockers_after(looked, r, c, &settings);
         if blockers.is_empty() { Ok(()) } else { Err(blockers) }
     }
 
@@ -885,6 +900,7 @@ impl Code {
 
         // Gate: whatever stopped being mergeable while it waited leaves the queue.
         let mut ready = Vec::new();
+        let mut unread = None;
         for e in waiting {
             let Some(c) = self.db.change(&e.change_id)? else {
                 self.db.finish_entry(&e.id, EntryState::Ejected, Some("the change no longer exists"), None)?;
@@ -896,6 +912,11 @@ impl Code {
             if let Err(blockers) = self.mergeable(&r, &c).await
                 && blockers.iter().any(|b| !queue_wide(&b.kind))
             {
+                // It stays, and is looked at again: nobody knows that it can't land.
+                if let Some(b) = blockers.iter().find(|b| crate::review::is_unread(b)) {
+                    unread = Some(b.message.clone());
+                    continue;
+                }
                 let why = blockers.iter().map(|b| b.message.as_str()).collect::<Vec<_>>().join("; ");
                 self.eject(&r, &e, &c, &format!("can't land: {why}"), None)?;
                 continue;
@@ -913,7 +934,10 @@ impl Code {
         }
         if ready.is_empty() {
             self.emit_queue(&r);
-            return Ok(true);
+            return match unread {
+                Some(why) => Err(anyhow::anyhow!("a queued change: {why}")),
+                None => Ok(true),
+            };
         }
 
         // Build the speculative chain on the scratch ref, starting at the head.
@@ -942,6 +966,8 @@ impl Code {
                 }
                 Ok(l) => members.push(Member { entry: e, change: c, tip: l.changeset, onto: l.previous }),
                 Err(LandError::Conflict(k)) => self.eject_conflict(&r, &e, &c, &k)?,
+                // (The database didn't answer: it's no fault of the change's.)
+                Err(LandError::Other(err)) if code_sql::unavailable(&err) => return Err(err),
                 Err(LandError::Other(err)) => self.eject(&r, &e, &c, &format!("couldn't be rebased onto {}: {err:#}", r.default_branch), None)?,
             }
         }

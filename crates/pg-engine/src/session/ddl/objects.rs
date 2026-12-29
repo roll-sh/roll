@@ -3432,6 +3432,16 @@ impl Ddl<'_, '_> {
         } else {
             None
         };
+        if schema.is_none()
+            && let Some(first) = self.shadowing(&name)
+        {
+            let what = match self.cat.rowtype_rel(first) {
+                Some((_, false)) => "a relation's row type",
+                _ if first < crate::catalog::FIRST_USER_OID => "a built-in type",
+                _ => "an array type",
+            };
+            return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is {what}")));
+        }
         self.cat
             .type_by_name(schema, &name, self.search_path())
             .ok_or_else(|| {
@@ -3440,6 +3450,60 @@ impl Ddl<'_, '_> {
                     format!("type \"{}\" does not exist", parts.join(".")),
                 )
             })
+    }
+
+    /// The type `name` means when the search path finds one there that `Catalog::type_by_name` passes over (a relation's row
+    /// type, an array type, a built-in one) before the type that gives: a command that took it changed, or dropped, another.
+    /// (Until the lookup itself ends there: cand/a375-17.)
+    fn shadowing(&self, name: &str) -> Option<u32> {
+        use crate::catalog::static_rows::{oid_at, rows, text_at};
+        let given = self.cat.type_by_name(None, name, self.search_path())?;
+        for s in self.cat.effective_path(self.search_path()) {
+            if self.cat.type_by_name(Some(s), name, &[]).is_some_and(|o| o == given) {
+                return None;
+            }
+            let builtin = || {
+                let types = rows(system::SysTable::PgType);
+                types.iter().find(|r| oid_at(r, 2) == s && text_at(r, 1) == name).map(|r| oid_at(r, 0))
+            };
+            if let Some(o) = self.cat.type_by_typname(s, name).or_else(|| builtin().filter(|_| s < crate::catalog::FIRST_USER_OID)) {
+                return Some(o);
+            }
+        }
+        None
+    }
+
+    /// `type_named` of a name `shadowing` gave `first` for.
+    fn shadowing_named(&self, first: u32, tn: &pb::TypeName) -> Result<u32> {
+        if tn.array_bounds.is_empty() {
+            return Ok(first);
+        }
+        let array = match self.cat.rowtype_rel(first) {
+            Some((rel, false)) => (self.cat.tables.get(&rel).map(|t| t.array_type())).or_else(|| self.cat.views.get(&rel).map(|v| v.array_type())),
+            _ if first < crate::catalog::FIRST_USER_OID => self.type_name_oid(tn).ok(),
+            _ => None,
+        };
+        array.filter(|o| *o != 0).ok_or_else(|| Error::new(code::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", shown_type(tn))))
+    }
+
+    /// The type a command on types names: any there is, a shell, a built-in, a row or an array type too. (`type_oid` alone
+    /// takes `t[]` for `t`: DROP TYPE t[] dropped t.)
+    pub(super) fn type_named(&self, tn: &pb::TypeName) -> Result<u32> {
+        if let [name] = &names(&tn.names)[..]
+            && let Some(first) = self.shadowing(name)
+        {
+            return self.shadowing_named(first, tn);
+        }
+        match self.type_oid(&tn.names) {
+            Ok(o) if tn.array_bounds.is_empty() => Ok(o),
+            Err(e) if e.code != code::UNDEFINED_OBJECT => Err(e),
+            _ => match self.type_name_oid(tn) {
+                // (0: a shell type has no array type.)
+                Err(e) if e.code != code::UNDEFINED_OBJECT => Err(e.without_position()),
+                Err(_) | Ok(0) => Err(Error::new(code::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", shown_type(tn)))),
+                Ok(o) => Ok(o),
+            },
+        }
     }
 
     // ── FUNCTIONS ──
@@ -5822,6 +5886,18 @@ impl Ddl<'_, '_> {
         }
         // Objects initdb made are pinned (DROP_RESTRICT on them fails before anything else).
         for r in &roots {
+            if r.0 == crate::catalog::depend::TYPE && r.1 < crate::catalog::FIRST_USER_OID {
+                // (From FirstUnpinnedObjectId on they aren't pinned: the system views' row types. They go only with the view.)
+                let text = self.type_text(r.1);
+                let owner = (r.1 >= 12000 && !self.cat.domains.contains_key(&r.1))
+                    .then(|| text.strip_suffix("[]").map_or_else(|| format!("view {text}"), |t| format!("type {t}")));
+                let why = owner.as_ref().map_or("it is required by the database system".into(), |o| format!("{o} requires it"));
+                let e = Error::new(code::DEPENDENT_OBJECTS_STILL_EXIST, format!("cannot drop type {text} because {why}"));
+                return Err(match owner {
+                    Some(o) => e.hint(format!("You can drop {o} instead.")),
+                    None => e,
+                });
+            }
             if r.1 < crate::catalog::FIRST_USER_OID
                 && matches!(
                     r.0,
@@ -5852,7 +5928,7 @@ impl Ddl<'_, '_> {
             }
         }
         if !roots.is_empty() {
-            self.drop_objects_as(&roots, cascade, s.concurrent)?;
+            self.drop_objects_as(&roots, cascade, if s.concurrent { Deletion::Concurrently } else { Deletion::Command })?;
         }
         self.save()?;
         Ok(tag)
@@ -6410,17 +6486,19 @@ impl Ddl<'_, '_> {
         roots: &[crate::catalog::depend::Addr],
         cascade: bool,
     ) -> Result<()> {
-        self.drop_objects_as(roots, cascade, false)
+        self.drop_objects_as(roots, cascade, Deletion::Command)
     }
 
-    /// `drop_objects`; `concurrently`: DROP INDEX CONCURRENTLY's one index.
-    fn drop_objects_as(
+    /// `drop_objects`, as `how` says.
+    pub(super) fn drop_objects_as(
         &mut self,
         roots: &[crate::catalog::depend::Addr],
         cascade: bool,
-        concurrently: bool,
+        how: Deletion,
     ) -> Result<()> {
         use crate::catalog::depend::{self, Report};
+        let internal = matches!(how, Deletion::Internal { .. });
+        let keep_extensions = matches!(how, Deletion::Internal { keep_extensions: true });
         // (A copy nothing changes: its lookups may hash.)
         let cat = {
             let mut c = self.cat.clone();
@@ -6444,10 +6522,10 @@ impl Ddl<'_, '_> {
             // Only the dependencies of what may depend on the objects the walk reaches are
             // derived (`depend::scoped_dependents`), when it can tell; otherwise the whole
             // catalog's.
-            let scoped = depend::scoped_dependents(self.ctx, &cat, roots).map(Ok);
+            let scoped = depend::scoped_dependents(self.ctx, &cat, roots, keep_extensions).map(Ok);
             let full = || {
                 let deps = depend::depends(self.ctx, &cat);
-                depend::find_dependents(&cat, &deps, roots)
+                depend::find_dependents(&cat, &deps, roots, keep_extensions)
             };
             #[cfg(debug_assertions)]
             if let Some(Ok(t)) = &scoped {
@@ -6482,7 +6560,7 @@ impl Ddl<'_, '_> {
         }
         if self.moved_on() {
             self.refresh_catalog()?;
-            return self.drop_objects_as(roots, cascade, concurrently);
+            return self.drop_objects_as(roots, cascade, how);
         }
         let more = |n: usize| match n {
             0 => String::new(),
@@ -6504,6 +6582,7 @@ impl Ddl<'_, '_> {
                     .detail(format!("{}{}", lines.join("\n"), more(n)))
                     .hint("Use DROP ... CASCADE to drop the dependent objects too."));
             }
+            Report::Cascades(..) if internal => {}
             Report::Cascades(lines, n) => match lines.as_slice() {
                 [] => {}
                 [one] if n == 0 => self.notice(one.clone()),
@@ -6532,13 +6611,22 @@ impl Ddl<'_, '_> {
             #[cfg(debug_assertions)]
             owners: Default::default(),
             before: cat.clone(),
-            concurrently,
+            concurrently: matches!(how, Deletion::Concurrently),
         };
-        // What sql_drop event triggers will see.
-        super::event_trigger::note_dropped(
-            &cat,
-            &targets.iter().map(|t| (t.obj, t.flags)).collect::<Vec<_>>(),
-        );
+        if internal {
+            // heap_drop_with_catalog's CheckTableNotInUse (an open cursor reads the table, say).
+            for t in targets.iter().filter(|t| t.obj.0 == depend::REL && t.obj.2 == 0) {
+                if let Some(t) = cat.tables.get(&t.obj.1) {
+                    self.ctx.sess.check_not_in_use(t.oid, "DROP TABLE", &t.name)?;
+                }
+            }
+        } else {
+            // What sql_drop event triggers will see.
+            super::event_trigger::note_dropped(
+                &cat,
+                &targets.iter().map(|t| (t.obj, t.flags)).collect::<Vec<_>>(),
+            );
+        }
         // A table's TOAST table and its index go with it (internal dependents), locked
         // for deletion as they are found.
         for tg in &targets {
@@ -6845,9 +6933,8 @@ impl Ddl<'_, '_> {
         tn: &pb::TypeName,
         missing_ok: bool,
     ) -> Result<Option<(u32, Checked)>> {
-        let parts = names(&tn.names);
-        let tname = parts.join(".");
-        let oid = match self.type_oid(&tn.names) {
+        let tname = shown_type(tn);
+        let oid = match self.type_named(tn) {
             Ok(o) => o,
             Err(e) if missing_ok && e.code != code::INSUFFICIENT_PRIVILEGE => {
                 self.notice(format!("type \"{tname}\" does not exist, skipping"));
@@ -6862,29 +6949,14 @@ impl Ddl<'_, '_> {
                 format!("\"{tname}\" is not a domain"),
             ));
         }
-        if let Some(r) = self.cat.ranges.values().find(|r| r.multi_oid == oid) {
-            return Err(Error::new(
-                code::DEPENDENT_OBJECTS_STILL_EXIST,
-                format!(
-                    "cannot drop type {tname} because type {} requires it",
-                    r.name
-                ),
-            )
-            .hint(format!("You can drop type {} instead.", r.name)));
-        }
-        let range = self.cat.ranges.get(&oid).cloned();
-        let owner = self
-            .cat
-            .obj_owner(crate::catalog::acl::ObjKind::Type, oid, self.db_owner())
-            .unwrap_or(0);
-        let schema = (self.cat.enums.get(&oid).map(|e| e.schema))
-            .or_else(|| self.cat.composites.get(&oid).map(|c| c.schema))
-            .or_else(|| self.cat.domains.get(&oid).map(|d| d.schema))
-            .or_else(|| range.as_ref().map(|r| r.schema))
-            .or_else(|| self.cat.base_types.get(&oid).map(|d| d.ty.schema))
-            .unwrap_or(0);
-        Ok(Some((oid, self.require_owner_or_schema(owner, schema, "type", &self.type_text(oid))?)))
+        // (What goes only with another type or its relation, an array, multirange or row type, `drop_objects` refuses.)
+        Ok(Some((oid, self.require_type_owner_or_schema(oid)?)))
     }
+}
+
+/// A type's name as messages show it (TypeNameToString).
+fn shown_type(tn: &pb::TypeName) -> String {
+    names(&tn.names).join(".") + if tn.array_bounds.is_empty() { "" } else { "[]" }
 }
 
 /// View options (WITH (...) / ALTER VIEW SET / RESET) merged into `old`, as `name=value`.
@@ -7425,6 +7497,18 @@ fn system_class_kind(name: &str) -> Option<char> {
             Some(crate::types::Value::Char(c)) => Some(*c as char),
             _ => text_at(r, 17).chars().next(),
         })
+}
+
+/// Who deletes (performMultipleDeletions' flags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Deletion {
+    /// A command.
+    Command,
+    /// DROP INDEX CONCURRENTLY, its one index.
+    Concurrently,
+    /// The server itself (PERFORM_DELETION_INTERNAL and _QUIETLY): no notices, and nothing for event triggers.
+    /// `keep_extensions`: an object goes without the extension it is a member of (_SKIP_EXTENSIONS).
+    Internal { keep_extensions: bool },
 }
 
 /// The objects `drop_objects` deletes, for `delete_object`: whole objects (class, oid), and,

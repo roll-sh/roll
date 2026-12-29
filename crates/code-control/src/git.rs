@@ -56,16 +56,25 @@ impl GitAdapter {
             Ok(r) => Ok(r),
             Err(Error::Moved(to)) => {
                 let (o, n) = to.split_once('/').unwrap_or((&to, ""));
-                self.code.find_repo(o, n).map_err(|_| GitError::NotFound(path.into()))
+                self.code.find_repo(o, n).map_err(|e| untold(&e).unwrap_or_else(|| GitError::NotFound(path.into())))
             }
             Err(Error::NotFound(_)) => Err(GitError::NotFound(path.into())),
-            Err(e) => Err(internal(e)),
+            Err(e) => Err(untold(&e).unwrap_or_else(|| internal(e))),
         }
     }
 
     /// Whether `path` is a name its repo was renamed or moved away from.
     fn moved(&self, path: &str) -> bool {
         path.split_once('/').is_some_and(|(owner, name)| matches!(self.code.find_repo(owner, name), Err(Error::Moved(_))))
+    }
+}
+
+/// `None`: `e` refuses whoever asked. Else that couldn't be told, which must never read as a refusal.
+fn untold(e: &Error) -> Option<GitError> {
+    match e {
+        Error::Unavailable(m) => Some(GitError::Unavailable(m.clone())),
+        Error::Internal(e) => Some(internal(format!("{e:#}"))),
+        _ => None,
     }
 }
 
@@ -82,7 +91,7 @@ fn grant_of(code: &Code, repo: &str, password: &str) -> GitResult<crate::agents:
         Ok(None) | Err(Error::Unauthorized) => Err(GitError::Unauthorized),
         Err(Error::NotFound(_)) => Err(GitError::NotFound(repo.into())),
         Err(e @ (Error::Forbidden(_) | Error::Coded(..))) => Err(GitError::Forbidden(e.to_string())),
-        Err(e) => Err(internal(e)),
+        Err(e) => Err(untold(&e).unwrap_or_else(|| internal(e))),
     }
 }
 
@@ -148,7 +157,7 @@ impl GitBackend for GitAdapter {
             self.repo(repo)?;
             return Ok(Some(c.username.clone()));
         }
-        let caller = self.code.caller(credentials.map(|c| c.password.as_str())).map_err(|_| GitError::Unauthorized)?;
+        let caller = self.code.caller(credentials.map(|c| c.password.as_str())).map_err(|e| untold(&e).unwrap_or(GitError::Unauthorized))?;
         let r = self.repo(repo)?;
         if !Code::can_read(&caller, &r) {
             return Err(if caller == Caller::Anonymous { GitError::Unauthorized } else { GitError::NotFound(repo.into()) });
@@ -157,7 +166,7 @@ impl GitBackend for GitAdapter {
             match self.code.check_write(&caller, &r) {
                 Ok(()) => {}
                 Err(Error::Unauthorized) => return Err(GitError::Unauthorized),
-                Err(e) => return Err(GitError::Forbidden(e.to_string())),
+                Err(e) => return Err(untold(&e).unwrap_or_else(|| GitError::Forbidden(e.to_string()))),
             }
         }
         // The pusher is the token's owner, or the username given with an admin token.
@@ -294,21 +303,23 @@ impl GitBackend for GitAdapter {
         if let Some(c) = req.credentials.as_ref().filter(|c| !c.vouched) {
             if c.password.starts_with(crate::agents::GRANT_PREFIX) {
                 bot_id = grant_of(&self.code, repo, &c.password)?.bot_id;
-            } else if let Ok(caller) = self.code.caller(Some(&c.password))
-                && let Some(b) = caller.bot()
-            {
-                bot_id = Some(b.bot.id.clone());
-                let allowed = |u: &code_git::RefUpdate| !u.is_delete() && b.may_push(&self.code, &r, &u.name);
-                if req.updates.iter().any(|u| !allowed(u)) {
-                    let why = crate::bots::authority::bot_ref_refusal(&b.bot.handle);
-                    if req.atomic {
-                        out.refs = req.updates.iter().map(|u| rejected(&u.name, if allowed(u) { "atomic push failed".into() } else { why.clone() })).collect();
-                        return Ok(out);
-                    }
-                    out.refs.extend(req.updates.iter().filter(|u| !allowed(u)).map(|u| rejected(&u.name, why.clone())));
-                    req.updates.retain(|u| allowed(u));
-                    if req.updates.is_empty() {
-                        return Ok(out);
+            } else {
+                // (An error is no answer: a push whose caller can't be told isn't taken as somebody's who isn't a bot.)
+                let caller = self.code.caller(Some(&c.password)).map_err(|e| untold(&e).unwrap_or(GitError::Unauthorized))?;
+                if let Some(b) = caller.bot() {
+                    bot_id = Some(b.bot.id.clone());
+                    let allowed = |u: &code_git::RefUpdate| !u.is_delete() && b.may_push(&self.code, &r, &u.name);
+                    if req.updates.iter().any(|u| !allowed(u)) {
+                        let why = crate::bots::authority::bot_ref_refusal(&b.bot.handle);
+                        if req.atomic {
+                            out.refs = req.updates.iter().map(|u| rejected(&u.name, if allowed(u) { "atomic push failed".into() } else { why.clone() })).collect();
+                            return Ok(out);
+                        }
+                        out.refs.extend(req.updates.iter().filter(|u| !allowed(u)).map(|u| rejected(&u.name, why.clone())));
+                        req.updates.retain(|u| allowed(u));
+                        if req.updates.is_empty() {
+                            return Ok(out);
+                        }
                     }
                 }
             }
@@ -333,7 +344,22 @@ impl GitBackend for GitAdapter {
         }
         let credit = self.credit(req.credentials.as_ref());
         for u in &req.updates {
-            let result = self.apply(&r, u, req.pusher.as_deref(), credit.as_ref(), &mut out.messages).await;
+            // What a bot pushed is known as a bot's before it's anywhere it can land from.
+            let written = match bot_id.as_deref().filter(|_| !u.is_delete()) {
+                Some(b) => match self.changeset_of(&r, &u.new) {
+                    Ok(Some(cs)) => self.code.note_bot_write(&r.id, &crate::cs_id(&cs), b).map(|()| Some(crate::cs_id(&cs))),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(Error::Unavailable(e.to_string())),
+                },
+                None => Ok(None),
+            };
+            let result = match &written {
+                Ok(_) => self.apply(&r, u, req.pusher.as_deref(), credit.as_ref(), &mut out.messages).await,
+                Err(e) => {
+                    tracing::warn!(repo = %r.id, error = %e, "noting what a bot pushed");
+                    Err("roll couldn't note who wrote this just now: push it again in a moment".into())
+                }
+            };
             self.code.emit(
                 &r.id,
                 "push",
@@ -346,12 +372,8 @@ impl GitBackend for GitAdapter {
                     "reason": result.as_ref().err(),
                 }),
             );
-            if let Some(b) = bot_id.as_deref()
-                && result.is_ok()
-                && !u.is_delete()
-                && let Ok(Some(cs)) = self.changeset_of(&r, &u.new)
-            {
-                self.code.record_bot_write(&r.id, &crate::cs_id(&cs), b);
+            if let (Some(b), Ok(Some(cs)), Ok(())) = (bot_id.as_deref(), &written, &result) {
+                self.code.audit_bot_write(&r.id, cs, b);
             }
             let status = match result {
                 Ok(()) => ok(&u.name),

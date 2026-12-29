@@ -6,6 +6,7 @@ pub(crate) mod catmerge;
 mod bulklocks;
 mod wkey;
 use wkey::{WK, WKey};
+pub mod limits;
 pub mod locks;
 pub mod multixact;
 pub mod procs;
@@ -232,6 +233,15 @@ impl SeqState {
     }
 }
 
+/// What is known of a proc array slot's temporary schema in a database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TempSchema {
+    /// A session has it, or is emptying it: nobody else touches it.
+    Held,
+    /// Nobody has it, and it was empty when the catalog had this version.
+    EmptyAt(u64),
+}
+
 /// (Aligned: the `Arc`'s counts, which sessions write as they take and drop references,
 /// are on a line of their own, not on the one with its first fields.)
 #[repr(align(128))]
@@ -273,10 +283,9 @@ pub struct Database {
     /// Ended sessions still dropping their temporary objects; a new session's login waits
     /// for them, so its first statements don't race their catalog change.
     pub temp_cleanups: AtomicUsize,
-    /// It opened with temporary objects: a crashed server's sessions', which a new session
-    /// in their proc array slot (whose pg_temp_N it is) drops before it starts, as
-    /// InitTempTableNamespace removes them before the namespace is used again.
-    pub temp_leftovers: std::sync::atomic::AtomicBool,
+    /// The temporary schemas (pg_temp_N) by proc array slot N. One that isn't here isn't known to be empty: none is as
+    /// the database opens (`Session::own_schema_is_empty`).
+    pub temp_slots: Mutex<std::collections::HashMap<i32, TempSchema>>,
     /// When it was last used (`touch`), in `active_clock`'s microseconds.
     last_active: AtomicU64,
     /// LISTEN / NOTIFY between this database's sessions.
@@ -433,7 +442,6 @@ impl Database {
             catalog.tables.len() > 2_000
                 || (catalog.tables.ix().rows.temporary > 0) == catalog.tables.values().any(|t| t.temporary)
         );
-        let temp_leftovers = catalog.tables.ix().rows.temporary > 0;
         // Its MultiXactIds: the last one made, and its members and the others' read as asked.
         let multis = {
             let ts = store.visible_ts();
@@ -478,7 +486,7 @@ impl Database {
             next_txn: crate::counter::Padded(AtomicU64::new(1)),
             sessions: AtomicUsize::new(0),
             temp_cleanups: AtomicUsize::new(0),
-            temp_leftovers: std::sync::atomic::AtomicBool::new(temp_leftovers),
+            temp_slots: Default::default(),
             last_active: AtomicU64::new(active_clock()),
             notify: Default::default(),
             lo_oid: Mutex::new(0),
@@ -799,10 +807,8 @@ impl Database {
             spec_token: 0,
             savepoints: Vec::new(),
             cancel,
-            lock_timeout: None,
-            deadlock_timeout: Duration::from_secs(1),
+            limits: Default::default(),
             deadline: None,
-            txn_deadline: None,
             lock_peer: None,
             vxid: procs::Vxid::default(),
             backend_proc: None,
@@ -1439,14 +1445,10 @@ pub struct TxnState {
     spec_token: u32,
     savepoints: Vec<Savepoint>,
     pub cancel: Arc<AtomicBool>,
-    pub lock_timeout: Option<Duration>,
-    /// deadlock_timeout: how long a lock wait lasts before checking for a deadlock.
-    pub deadlock_timeout: Duration,
+    /// lock_timeout, deadlock_timeout and transaction_timeout, which its session's settings keep (`Settings::start_limits`).
+    pub limits: Arc<limits::Limits>,
     /// When the running statement times out (statement_timeout).
     pub deadline: Option<Instant>,
-    /// When the transaction times out (transaction_timeout, from its start or from the SET
-    /// that turned it on: the session ends).
-    pub txn_deadline: Option<Instant>,
     /// The session's own lock owner (session-level advisory locks), whose locks don't
     /// conflict with this transaction's.
     pub lock_peer: Option<u64>,
@@ -4687,10 +4689,10 @@ impl TxnState {
         Waits {
             policy,
             cancel: &self.cancel,
-            lock_timeout: self.lock_timeout,
+            lock_timeout: self.limits.lock_timeout(),
             deadline: self.deadline,
-            txn_deadline: self.txn_deadline,
-            deadlock_timeout: self.deadlock_timeout,
+            txn_deadline: self.limits.deadline(),
+            deadlock_timeout: self.limits.deadlock_timeout(),
         }
     }
 
@@ -6272,12 +6274,13 @@ impl TxnState {
     /// CHECK_FOR_INTERRUPTS: a cancel, or the transaction's timeout (which ends the session).
     pub fn check_cancel(&self) -> Result<()> {
         if self.cancel.load(Ordering::Relaxed) {
-            return Err(Error::new(
-                code::QUERY_CANCELED,
-                "canceling statement due to user request",
+            // (ProcessInterrupts: a termination, or a client that is gone, before a cancel.)
+            return Err(crate::exec::client_end().map_or_else(
+                || Error::new(code::QUERY_CANCELED, "canceling statement due to user request"),
+                |end| end.error,
             ));
         }
-        if self.txn_deadline.is_some_and(|d| Instant::now() >= d) {
+        if self.limits.deadline().is_some_and(|d| Instant::now() >= d) {
             return Err(locks::transaction_timeout());
         }
         Ok(())

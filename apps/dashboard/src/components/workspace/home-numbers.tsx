@@ -1,3 +1,4 @@
+import { useWhoseBot } from "@/lib/bots-roster";
 import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import { Link } from "@/components/link";
 import { duration, modelName } from "@/lib/bot-state";
@@ -187,15 +188,19 @@ export function BotsPanel({ bots }: { bots: BotDays[] }) {
 
 function BotRow({ b: { row: r, turns: days }, top, on, turns, minutes }: { b: BotDays; top: number; on: number | null; turns: number; minutes: number }) {
   const color = useBotColor(r.bot.owner, r.bot.handle, r.bot.avatar);
+  const whose = useWhoseBot()(r.bot.owner);
   return (
     <li className="border-t border-line">
       <Link
         href={botAppHref(r.bot.owner, r.bot.handle)}
-        aria-label={`${r.bot.display_name}: ${plural(sum(days), "task")} in the last ${SPAN} days`}
+        aria-label={`${r.bot.display_name}${whose ? `, ${whose.label}` : ""}: ${plural(sum(days), "task")} in the last ${SPAN} days`}
         className="-mx-3 grid h-13 grid-cols-[28px_minmax(0,120px)_minmax(0,1fr)_52px_28px] items-center gap-3 rounded-lg px-3 text-[13.5px] transition-colors duration-150 hover:bg-fg/[0.04]"
       >
         <RosterHead row={r} size={24} />
-        <span className="truncate font-medium">{r.bot.display_name}</span>
+        <span className="min-w-0">
+          <span className="block truncate leading-[18px] font-medium">{r.bot.display_name}</span>
+          {whose && <span className="block truncate text-[11.5px] leading-[15px] text-subtle">{whose.label}</span>}
+        </span>
         <RowLine values={days} top={top} color={colorVars(color).fill} on={on} />
         <span className="text-right text-[12.5px] whitespace-nowrap text-subtle tabular-nums">{minutes > 0 && duration(minutes * 60)}</span>
         <span className="text-right tabular-nums">{turns || ""}</span>

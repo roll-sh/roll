@@ -72,7 +72,7 @@ export function PopoverPopup({
         collisionBoundary={collisionBoundary}
       >
         <PopoverPrimitive.Popup
-          className={mergeClass(cn("relative flex max-h-(--available-height) max-w-(--available-width) rounded-lg text-fg outline-none [-webkit-app-region:no-drag]", glass, popupMotion), className)}
+          className={mergeClass(cn("relative flex max-h-(--available-height) max-w-(--available-width) rounded-xl text-fg outline-none [-webkit-app-region:no-drag]", glass, popupMotion), className)}
           {...props}
         >
           {children}

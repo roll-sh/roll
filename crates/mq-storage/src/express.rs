@@ -144,7 +144,9 @@ impl S3ExpressStore {
         // so what it wrote is what we find.
         let closing = self.shared.lock().get(key).and_then(Weak::upgrade);
         if let Some(old) = closing {
-            let _ = tokio::time::timeout(Duration::from_secs(30), old.released()).await;
+            let closed = tokio::time::timeout(Duration::from_secs(30), old.released()).await.is_ok();
+            // Whatever is written now could be deleted with the rest.
+            anyhow::ensure!(closed || !old.dying.load(Ordering::Acquire), "log {key} is still being deleted");
         }
         let sh = open_shared(self.ctx.clone(), key, epoch).await?;
         self.shared.lock().insert(key.to_string(), Arc::downgrade(&sh));
@@ -251,6 +253,8 @@ struct Shared {
     maint: tokio::sync::Mutex<()>,
     wake: Notify,
     closed: AtomicBool,
+    /// Its objects are being deleted: whoever opens it waits for that.
+    dying: AtomicBool,
     /// Set once a closed log has materialized what it staged (or given up).
     done: tokio::sync::watch::Sender<bool>,
 }
@@ -268,7 +272,7 @@ impl ExpressLog {
 
     fn usable(&self) -> bool {
         let st = self.sh.st.lock();
-        st.fenced.is_none() && !st.destroyed
+        st.fenced.is_none() && !st.destroyed && !self.sh.dying.load(Ordering::Acquire)
     }
 
     /// Run one compaction pass now (normally done in the background).
@@ -538,6 +542,7 @@ async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc
         maint: tokio::sync::Mutex::new(()),
         wake: Notify::new(),
         closed: AtomicBool::new(false),
+        dying: AtomicBool::new(false),
         done: tokio::sync::watch::channel(false).0,
     }))
 }
@@ -1259,6 +1264,7 @@ impl Shared {
     }
 
     async fn destroy(&self) -> anyhow::Result<()> {
+        self.dying.store(true, Ordering::Release);
         let _m = self.maint.lock().await;
         let _w = self.write.lock().await;
         let store = &self.ctx.cfg.store;

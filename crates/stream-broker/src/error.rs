@@ -24,6 +24,13 @@ impl KafkaError {
     pub fn internal(e: impl std::fmt::Display) -> Self {
         Self::new(ResponseError::UnknownServerError, e.to_string())
     }
+    /// What the catalog answered. When it didn't: something to try again, on Kafka's wire too.
+    pub fn stored(e: anyhow::Error) -> Self {
+        match code_sql::unavailable(&e) {
+            true => Self::storage(e),
+            false => Self::internal(e),
+        }
+    }
     pub fn storage(e: impl std::fmt::Display) -> Self {
         Self::new(ResponseError::KafkaStorageError, e.to_string())
     }
@@ -42,7 +49,8 @@ impl KafkaError {
         match self.code {
             ResourceNotFound | UnknownTopicOrPartition | UnknownTopicId | GroupIdNotFound => 404,
             TopicAlreadyExists | DuplicateResource | NonEmptyGroup => 409,
-            UnknownServerError | KafkaStorageError => 500,
+            KafkaStorageError | CoordinatorNotAvailable => 503,
+            UnknownServerError => 500,
             _ => 400,
         }
     }

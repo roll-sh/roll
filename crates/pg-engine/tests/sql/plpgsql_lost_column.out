@@ -1,0 +1,161 @@
+> CREATE TABLE lost (a int, x text, b text, c int)
+-- CREATE TABLE
+
+> INSERT INTO lost VALUES (1, 'gone', 'one', 5)
+-- INSERT 0 1
+
+> ALTER TABLE lost DROP COLUMN x
+-- ALTER TABLE
+
+> CREATE FUNCTION lost_ret() RETURNS lost LANGUAGE plpgsql AS $$ DECLARE v lost%ROWTYPE; BEGIN SELECT * INTO v FROM lost; RETURN v; END $$
+-- CREATE FUNCTION
+
+> SELECT lost_ret()
+lost_ret:user
+(1,one,5)
+-- SELECT 1
+
+> SELECT * FROM lost_ret()
+a:int4 | b:text | c:int4
+1 | one | 5
+-- SELECT 1
+
+> CREATE FUNCTION lost_next() RETURNS SETOF lost LANGUAGE plpgsql AS $$ DECLARE v lost%ROWTYPE; BEGIN FOR v IN SELECT * FROM lost LOOP v.b := v.b || '!'; RETURN NEXT v; END LOOP; END $$
+-- CREATE FUNCTION
+
+> SELECT * FROM lost_next()
+a:int4 | b:text | c:int4
+1 | one! | 5
+-- SELECT 1
+
+> CREATE TABLE lost_kept (v lost)
+-- CREATE TABLE
+
+> DO $$ DECLARE v lost%ROWTYPE; w lost; l lost[]; BEGIN SELECT * INTO v FROM lost; w := v; v := w; l[2] := v; INSERT INTO lost_kept VALUES (v); RAISE NOTICE '% % % %', v, w, l, v = w; END $$
+NOTICE 00000: (1,one,5) (1,one,5) [2:2]={"(1,one,5)"} t
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> SELECT * FROM lost_kept
+v:user
+(1,one,5)
+-- SELECT 1
+
+> CREATE FUNCTION lost_rowtype() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE v lost%ROWTYPE; BEGIN v := NEW; v.b := 'rowtype'; NEW := v; RETURN NEW; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION lost_named() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE v lost; BEGIN v := NEW; v.b := 'named'; RETURN v; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION lost_record() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE v record; BEGIN v := NEW; v.b := 'record'; NEW := v; RETURN NEW; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION lost_into() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN SELECT NEW.a, 'into', 9 INTO NEW; RETURN NEW; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION lost_cast() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW := (NEW.a, 'cast', 9)::lost; RETURN NEW; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION lost_field() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.b || ' ' || (to_json(NEW)::text) || NEW::text; RETURN NEW; END $$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION lost_same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$
+-- CREATE FUNCTION
+
+> DO $$ DECLARE f text; r lost; BEGIN FOREACH f IN ARRAY ARRAY['rowtype', 'named', 'record', 'into', 'cast', 'field', 'same'] LOOP
+>   EXECUTE format('CREATE TRIGGER t BEFORE INSERT ON lost FOR EACH ROW EXECUTE FUNCTION lost_%s()', f); INSERT INTO lost VALUES (2, 'in', 6) RETURNING * INTO r; RAISE NOTICE '%: %', f, r; DROP TRIGGER t ON lost; END LOOP; END $$
+NOTICE 00000: rowtype: (2,rowtype,6)
+CONTEXT: PL/pgSQL function inline_code_block line 2 at RAISE
+NOTICE 00000: named: (2,named,6)
+CONTEXT: PL/pgSQL function inline_code_block line 2 at RAISE
+NOTICE 00000: record: (2,record,6)
+CONTEXT: PL/pgSQL function inline_code_block line 2 at RAISE
+NOTICE 00000: into: (2,into,9)
+CONTEXT: PL/pgSQL function inline_code_block line 2 at RAISE
+NOTICE 00000: cast: (2,cast,9)
+CONTEXT: PL/pgSQL function inline_code_block line 2 at RAISE
+NOTICE 00000: field: (2,"in {""a"":2,""b"":""in"",""c"":6}(2,in,6)",6)
+CONTEXT: PL/pgSQL function inline_code_block line 2 at RAISE
+NOTICE 00000: same: (2,in,6)
+CONTEXT: PL/pgSQL function inline_code_block line 2 at RAISE
+-- DO
+
+> SELECT * FROM lost ORDER BY a, b COLLATE "C"
+a:int4 | b:text | c:int4
+1 | one | 5
+2 | cast | 9
+2 | in | 6
+2 | in {"a":2,"b":"in","c":6}(2,in,6) | 6
+2 | into | 9
+2 | named | 6
+2 | record | 6
+2 | rowtype | 6
+-- SELECT 8
+
+> DELETE FROM lost WHERE a = 2
+-- DELETE 7
+
+> CREATE TABLE lost_log (op text, old lost, new lost)
+-- CREATE TABLE
+
+> CREATE FUNCTION lost_audit() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE o lost%ROWTYPE; BEGIN o := OLD; INSERT INTO lost_log VALUES (TG_OP, o, NEW); IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; o.c := NEW.c + 1; RETURN o; END $$
+-- CREATE FUNCTION
+
+> CREATE TRIGGER t BEFORE UPDATE OR DELETE ON lost FOR EACH ROW EXECUTE FUNCTION lost_audit()
+-- CREATE TRIGGER
+
+> UPDATE lost SET b = 'changed', c = 7 RETURNING *
+a:int4 | b:text | c:int4
+1 | one | 8
+-- UPDATE 1
+
+> DELETE FROM lost RETURNING *
+a:int4 | b:text | c:int4
+1 | one | 8
+-- DELETE 1
+
+> SELECT * FROM lost_log
+op:text | old:user | new:user
+DELETE | (1,one,8) | NULL
+UPDATE | (1,one,5) | (1,changed,7)
+-- SELECT 2
+
+> CREATE TABLE lost_ends (z int, a int, b text, y int)
+-- CREATE TABLE
+
+> ALTER TABLE lost_ends DROP COLUMN z, DROP COLUMN y, ADD COLUMN d text DEFAULT 'added'
+-- ALTER TABLE
+
+> CREATE FUNCTION lost_ends_trg() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE v lost_ends%ROWTYPE; BEGIN v := NEW; v.b := v.b || '+'; v.d := v.d || '+'; NEW := v; RETURN NEW; END $$
+-- CREATE FUNCTION
+
+> CREATE TRIGGER t BEFORE INSERT OR UPDATE ON lost_ends FOR EACH ROW EXECUTE FUNCTION lost_ends_trg()
+-- CREATE TRIGGER
+
+> INSERT INTO lost_ends VALUES (1, 'b') RETURNING *
+a:int4 | b:text | d:text
+1 | b+ | added+
+-- INSERT 0 1
+
+> UPDATE lost_ends SET a = 2 RETURNING *
+a:int4 | b:text | d:text
+2 | b++ | added++
+-- UPDATE 1
+
+> SELECT * FROM lost_ends
+a:int4 | b:text | d:text
+2 | b++ | added++
+-- SELECT 1
+
+> DROP TABLE lost_ends, lost_log, lost_kept
+-- DROP TABLE
+
+> DROP FUNCTION lost_ret(), lost_next(), lost_ends_trg()
+-- DROP FUNCTION
+
+> DROP TABLE lost
+-- DROP TABLE
+
+> DROP FUNCTION lost_rowtype(), lost_named(), lost_record(), lost_into(), lost_cast(), lost_field(), lost_same(), lost_audit()
+-- DROP FUNCTION
+

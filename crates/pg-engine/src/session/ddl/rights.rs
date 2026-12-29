@@ -135,7 +135,17 @@ impl Ddl<'_, '_> {
 
     /// Ownership of a type, named as aclcheck_error_type does (a domain is a type there).
     pub(super) fn require_type_owner(&self, oid: u32) -> Result<Checked> {
-        self.require_owner(self.type_owner(oid), "type", &self.type_text(oid))
+        // (An array type's element is named.)
+        let text = self.type_text(oid);
+        self.require_owner(self.type_owner(oid), "type", text.strip_suffix("[]").unwrap_or(&text))
+    }
+
+    /// Ownership of a type or of its schema: what DROP needs.
+    pub(super) fn require_type_owner_or_schema(&self, oid: u32) -> Result<Checked> {
+        match self.cat.user_type_name(oid).and_then(|(schema, ..)| self.cat.schemas.get(&schema)) {
+            Some(s) if self.cat.has_privs_of_role(self.me(), s.owner, self.db_owner()) => Ok(Checked(())),
+            _ => self.require_type_owner(oid),
+        }
     }
 
     /// ALTER DOMAIN of a type of another kind.
