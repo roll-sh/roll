@@ -451,7 +451,7 @@ pub fn pulled_up(source: &Plan) -> bool {
 
 /// Whether a plan locks the rows it reads (FOR UPDATE / SHARE), at any level.
 pub fn locks_rows(p: &Plan) -> bool {
-    matches!(p, Plan::LockRows { .. }) || matches!(p, Plan::Scan(s) if s.mark.is_some()) || crate::sql::explain::plan_inputs(p).into_iter().any(|c| locks_rows(c))
+    matches!(p, Plan::LockRows { .. }) || matches!(p, Plan::Scan(s) if s.mark.is_some()) || crate::sql::explain::plan_children(p).into_iter().any(|c| locks_rows(c))
 }
 
 /// The input of a LockRows with the rows of the level's sources that are no tables (VALUES, a function, a CTE, a

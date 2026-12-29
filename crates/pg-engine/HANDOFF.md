@@ -42479,7 +42479,9 @@ Golden a365_nulled_columns.
 - Open: argument lists are evaluated one by one (`OPEN c(w(), r())`, `CALL p(..)`, EXECUTE of a prepared statement); 18.6 takes one snapshot for all. `CALL p((SELECT ..))` runs here, 18.6 refuses it (0A000).
 - Open: an ordinary volatile call between set-returning ones runs after all of them, in 18.6 in the list's order. `GROUP BY 1, 2` over two equal volatile items has a key for each in 18.6, one here; equal window calls over a STABLE function are one there.
 - Open, older: PL/pgSQL can't assign to an element of a jsonb variable (`j['k'] := v`: 42804), to an array's slice (`a[1:2] := ..`) or to a field of an element (`p[1].a := ..`).
-Goldens a365_one_snapshot, a365_snapshot_edges; isolation spec roll-plpgsql-snapshots.
+- Whether a query calls something volatile, or locks rows, is asked of its WITH's queries too (`plan_volatile_by`, `plan_observable`, `locks_rows` walk `plan_children`, not `plan_inputs`, which leaves them out). What is asked of a whole plan has to go that way.
+- Open, older: `SELECT f(), f() .. ORDER BY 1, 2`, f volatile, computes the call once for both items and shows it twice (`1|1`); each item has its own in 18.6 (`1|2`), as in DISTINCT and DISTINCT ON here.
+Goldens a365_one_snapshot, a365_snapshot_edges, a365_snapshot_with; isolation spec roll-plpgsql-snapshots.
 Landing: `plpgsql/mod.rs` is also changed by cand/a365-54 (on top of this), cand/a374-6, -7 and -8 and cand/a369-0f. Whoever lands second merges, compiles on the first and runs both goldens; every place that builds `Compiled::Query` sets `one_snapshot`.
 
 ## What is computed once, and what a plan run again keeps (agent 365, cand/a365-46, 2026-12-27)
