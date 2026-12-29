@@ -243,6 +243,11 @@ impl Names {
         Names(Mutex::default(), state)
     }
 
+    /// Whether anybody waits for a name now.
+    pub fn has_waits(&self) -> bool {
+        !self.0.lock().unwrap().waiting.is_empty()
+    }
+
     /// Every lock held and waited for: whose, in which mode, and whether it is granted.
     pub fn all(&self) -> Vec<(Name, u32, Mode, bool)> {
         let all = self.0.lock().unwrap();
