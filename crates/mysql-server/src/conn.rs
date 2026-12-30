@@ -389,9 +389,12 @@ impl<E: Engine> Conn<E> {
             Box::pin(self.put_to_sleep()).await;
             tried = true;
             // It holds something others may wait for. (Who sleeps holds nothing, and isn't looked at.)
-            if matches!(self.life, Life::Awake { .. }) && self.wire.output.link.is_gone() {
-                tracing::debug!(db = self.db, id = self.entry.handle.id, "mysql: a connection closes: its client vanished with an answer on its way");
-                return Next::Close(None);
+            if matches!(self.life, Life::Awake { .. }) {
+                self.entry.handle.holds();
+                if self.wire.output.link.is_gone() {
+                    tracing::debug!(db = self.db, id = self.entry.handle.id, "mysql: a connection closes: its client vanished with an answer on its way");
+                    return Next::Close(None);
+                }
             }
         }
         if matches!(&self.life, Life::Asleep(a) if a.too_much()) {
@@ -450,7 +453,7 @@ impl<E: Engine> Conn<E> {
     async fn end_session(&mut self, then: Life<E>) {
         if let Life::Awake { session, lease } = std::mem::replace(&mut self.life, then) {
             session.end().await;
-            self.entry.handle.awake.store(false, Ordering::SeqCst);
+            self.entry.handle.awake.store(0, Ordering::SeqCst);
             drop(lease);
         }
     }
@@ -466,7 +469,7 @@ impl<E: Engine> Conn<E> {
                     *self.entry.handle.asleep.lock() = Some((std::time::Instant::now(), asleep.clone()));
                     self.life = Life::Asleep(asleep);
                     self.wire.output.runs = None;
-                    self.entry.handle.awake.store(false, Ordering::SeqCst);
+                    self.entry.handle.awake.store(0, Ordering::SeqCst);
                     drop(lease);
                     self.wire.output.tenure = None;
                     self.statements.shrink_to_fit();
@@ -529,7 +532,7 @@ impl<E: Engine> Conn<E> {
         };
         self.forgotten.drain(..).for_each(|id| session.close(id));
         self.obey(session.settings());
-        self.entry.handle.awake.store(true, Ordering::SeqCst);
+        self.entry.handle.awake.store(lease.round(), Ordering::SeqCst);
         *self.entry.handle.asleep.lock() = None;
         self.life = Life::Awake { session: Box::new(session), lease };
         // Whoever closed it meanwhile found no statement to interrupt, and none is to begin.
