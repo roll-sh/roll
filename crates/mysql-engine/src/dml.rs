@@ -690,6 +690,9 @@ async fn remove(cx: &mut Cx<'_>, family: &Family, me: &Member, old: &[Value], ke
     if let Some(now) = &now {
         w.delete(now, key).await?;
     }
+    if me.children.is_empty() {
+        return Ok(());
+    }
     tell_children(family, me, now.as_deref().unwrap_or(old), None, vec![], cx).await
 }
 
@@ -765,7 +768,9 @@ async fn change_row(cx: &mut Cx<'_>, family: &Family, me: &Member, old: Option<&
     }
     has_parents(family, me, new, old, cx).await?;
     match old {
-        Some(old) => tell_children(family, me, old, Some(new), vec![], cx).await,
+        // (Nobody is asked for each row where there are none.)
+        Some(old) if !me.children.is_empty() => tell_children(family, me, old, Some(new), vec![], cx).await,
+        Some(_) => Ok(()),
         None => Ok(()),
     }
 }

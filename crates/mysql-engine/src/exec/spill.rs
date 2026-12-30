@@ -330,16 +330,19 @@ impl List {
             Some(f) => Some(f.finish().await?),
             None => None,
         };
-        Ok(Arc::new(Kept { run, rows: self.rows, count: self.count, _charge: Some(self.charge) }))
+        Ok(Arc::new(Kept { run, rows: self.rows, count: self.count, charge: Some(self.charge) }))
     }
 }
+
+/// So many rows are let go of by turns with others.
+const MANY: usize = 8 << 10;
 
 /// A finished [`List`]: first what is on disk, then what stayed in memory.
 pub struct Kept {
     run: Option<Run>,
     rows: Vec<Row>,
     count: usize,
-    _charge: Option<Charge>,
+    charge: Option<Charge>,
 }
 
 impl Kept {
@@ -352,10 +355,19 @@ impl Kept {
     }
 }
 
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if self.rows.len() >= MANY && let Some(charge) = &mut self.charge {
+            let mut rows = std::mem::take(&mut self.rows);
+            charge.stays(std::iter::from_fn(move || (!rows.is_empty()).then(|| rows.truncate(rows.len().saturating_sub(super::BATCH)))));
+        }
+    }
+}
+
 /// Few rows, or such as are counted elsewhere.
 impl From<Vec<Row>> for Kept {
     fn from(rows: Vec<Row>) -> Kept {
-        Kept { run: None, count: rows.len(), rows, _charge: None }
+        Kept { run: None, count: rows.len(), rows, charge: None }
     }
 }
 

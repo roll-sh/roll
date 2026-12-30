@@ -104,7 +104,7 @@ impl WindowFunction {
 /// A whole partition, with its functions' values.
 async fn give(mut rows: Vec<Asked>, w: &Window, out: &mut List, cx: &mut Cx<'_>) -> Result<()> {
     // Their values are in memory twice for a moment, here and in the list.
-    let mut charge = cx.charge();
+    let (mut charge, mut met) = (cx.charge(), 0);
     for (n, f) in w.functions.iter().enumerate() {
         let values = partition(&rows, &w.order, n, f, &mut charge, cx).await?;
         let ty = match &f.kind {
@@ -112,11 +112,13 @@ async fn give(mut rows: Vec<Asked>, w: &Window, out: &mut List, cx: &mut Cx<'_>)
             WindowKind::Ranking(_, _, ty) => ty,
         };
         for (a, mut v) in rows.iter_mut().zip(values) {
+            cx.row(&mut met).await?;
             stored(&mut v, ty);
             a.row[f.slot] = v;
         }
     }
     for a in rows {
+        cx.row(&mut met).await?;
         out.push(a.row).await?;
     }
     Ok(())

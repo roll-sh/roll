@@ -633,6 +633,7 @@ impl Session {
             self.takes_place();
             let mut env = self.env();
             let out = self.small_query_with(q, params, relations.clone(), enough, sets, &mut env).await;
+            self.killer.lets_go().await;
             let Some(wanted) = self.may_begin_again(&out, tries) else {
                 self.keep_env(env);
                 break out;
@@ -733,6 +734,7 @@ impl Session {
         let out = loop {
             self.takes_place();
             let out = self.select_with(q, params, &mut env, &mut *sink).await;
+            self.killer.lets_go().await;
             let Some(wanted) = self.may_begin_again(&out, tries) else { break out };
             env = self.env();
             tries += 1;
@@ -1023,6 +1025,7 @@ impl Session {
                 Some((i, span)) => apart(|| self.insert_listed(i, span, params, &mut env)).await,
                 None => apart(|| self.change_with(s, params, &mut env)).await,
             };
+            self.killer.lets_go().await;
             let Some(wanted) = self.may_begin_again(&out, tries) else { break out };
             env = self.env();
             env.writing = true;
