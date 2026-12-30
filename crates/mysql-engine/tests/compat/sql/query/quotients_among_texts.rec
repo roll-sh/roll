@@ -1,0 +1,276 @@
+>>> 0c4a5295 s1 CREATE TABLE r (id INT PRIMARY KEY, n INT, k INT, g INT, v VARCHAR(40))
+  ok 0
+>>> af4c5f90 s1 CREATE TABLE t (id INT PRIMARY KEY, g INT, z INT DEFAULT 0, v VARCHAR(40))
+  ok 0
+>>> e7b7583a s1 CREATE TABLE s (id INT PRIMARY KEY AUTO_INCREMENT, v VARCHAR(40))
+  ok 0
+>>> de23f1de s1 INSERT INTO r VALUES (1, 1, 3, 0, 'a'), (2, 2, 3, 1, 'b'), (3, 100000067, 7, 1, 'c'), (4, -100000067
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> 517ac42a s1 INSERT INTO t (id, g, v) WITH RECURSIVE q AS (SELECT 1 x UNION ALL SELECT x + 1 FROM q WHERE x < 80)
+  ok 80 Records: 80  Duplicates: 0  Warnings: 0
+>>> 5c3836fe s1 ANALYZE TABLE r, t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.r | analyze | status | OK
+  test.t | analyze | status | OK
+  rows 2
+>>> cfbdab03 s1 SELECT id, n / k FROM r ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.r
+# n / k newdecimal(16,4) charset 63 binary
+  = id | n / k
+  1 | 0.3333
+  2 | 0.6667
+  3 | 14285723.8571
+  4 | -14285723.8571
+  5 | 306783378.1429
+  6 | \N
+  rows 6
+  warning 1365 Division by 0
+>>> 3471f158 s1 SELECT n / k x FROM r UNION SELECT 'none' ORDER BY x
+# x var_string(64) charset 255
+  = x
+  \N
+  -14285723.857142
+  0.333333333
+  0.666666666
+  14285723.8571428
+  306783378.142857
+  none
+  rows 7
+  warning 1365 Division by 0
+>>> 1f1fe9f1 s1 SELECT 'none' x UNION ALL SELECT n / k FROM r ORDER BY x
+# x var_string(64) charset 255
+  = x
+  \N
+  -14285723.857142
+  0.333333333
+  0.666666666
+  14285723.8571428
+  306783378.142857
+  none
+  rows 7
+  warning 1365 Division by 0
+>>> d7c70ebb s1 SELECT n / k x FROM r UNION SELECT 'a longer one than a quotient' ORDER BY x
+# x var_string(112) charset 255
+  = x
+  \N
+  -14285723.857142857
+  0.333333333
+  0.666666666
+  14285723.857142857
+  306783378.142857142
+  a longer one than a quotient
+  rows 7
+  warning 1365 Division by 0
+>>> 2c5b0adc s1 SELECT n / k x FROM r UNION SELECT v FROM r ORDER BY x
+# x var_string(160) charset 255
+  = x
+  \N
+  -14285723.857142857
+  0.333333333
+  0.666666666
+  14285723.857142857
+  306783378.142857142
+  a
+  b
+  c
+  d
+  e
+  f
+  rows 12
+  warning 1365 Division by 0
+>>> 29c592c0 s1 SELECT DISTINCT n / k x FROM r UNION SELECT 'none' ORDER BY x
+# x var_string(64) charset 255
+  = x
+  \N
+  -14285723.8571
+  0.3333
+  0.6667
+  14285723.8571
+  306783378.1429
+  none
+  rows 7
+  warning 1365 Division by 0
+>>> 9b17cdd0 s1 SELECT n * 1.5 / k x FROM r UNION SELECT 'none' ORDER BY x
+# x var_string(72) charset 255
+  = x
+  \N
+  -21428585.78571428
+  0.500000000
+  1.000000000
+  21428585.785714285
+  460175067.21428571
+  none
+  rows 7
+  warning 1365 Division by 0
+>>> 76726bf8 s1 SELECT 100000067 / 7 x UNION SELECT 'none' ORDER BY x
+# x var_string(60) charset 255
+  = x
+  14285723.857142
+  none
+  rows 2
+>>> 827123d1 s1 SELECT -n / k x FROM r UNION SELECT 'none' ORDER BY x
+# x var_string(64) charset 255
+  = x
+  \N
+  -0.333333333
+  -0.666666666
+  -14285723.857142
+  -306783378.14285
+  14285723.8571428
+  none
+  rows 7
+  warning 1365 Division by 0
+>>> fe42fbb9 s1 SELECT SUM(n) / 7 x FROM r GROUP BY g UNION SELECT 'none' ORDER BY x
+# x var_string(152) charset 255
+  = x
+  -14285723.857142857
+  0.142857142
+  14285724.142857142
+  306783378.142857142
+  none
+  rows 5
+>>> 1d989655 s1 SELECT x, LENGTH(x) FROM (SELECT n / k x FROM r UNION SELECT 'none') q ORDER BY x
+# x var_string(64) charset 255
+# LENGTH(x) longlong(10) charset 63 binary
+  = x | LENGTH(x)
+  \N | \N
+  -14285723.857142 | 16
+  0.333333333 | 11
+  0.666666666 | 11
+  14285723.8571428 | 16
+  306783378.142857 | 16
+  none | 4
+  rows 7
+  warning 1365 Division by 0
+>>> 2a09537e s1 INSERT INTO s (v) SELECT n / k FROM r WHERE id < 6 UNION SELECT 'none'
+  ok 6 id 1 Records: 6  Duplicates: 0  Warnings: 0
+>>> f0997c5a s1 SELECT v, COUNT(*) FROM s GROUP BY v ORDER BY v
+# v var_string(160) charset 255 num from test.s
+# COUNT(*) longlong(21) charset 63 not_null
+  = v | COUNT(*)
+  -14285723.857142 | 1
+  0.333333333 | 1
+  0.666666666 | 1
+  14285723.8571428 | 1
+  306783378.142857 | 1
+  none | 1
+  rows 6
+>>> 0c57e11d s1 INSERT INTO s (v) SELECT 'none' UNION ALL SELECT n / k FROM r
+  error 1365 22012 Division by 0
+>>> f1997ded s1 SELECT v, COUNT(*) FROM s GROUP BY v ORDER BY v
+# v var_string(160) charset 255 num from test.s
+# COUNT(*) longlong(21) charset 63 not_null
+  = v | COUNT(*)
+  -14285723.857142 | 1
+  0.333333333 | 1
+  0.666666666 | 1
+  14285723.8571428 | 1
+  306783378.142857 | 1
+  none | 1
+  rows 6
+>>> bf13c942 s1 SELECT COUNT(*) FROM t WHERE v IN (SELECT n / k FROM r UNION SELECT 'none')
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  60
+  rows 1
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+  warning 1365 Division by 0
+>>> 427d312d s1 SELECT COUNT(*) FROM t WHERE v NOT IN (SELECT n / k FROM r WHERE id < 6 UNION SELECT 'none')
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  20
+  rows 1
+>>> 20ef0042 s1 UPDATE t SET z = z + 1 WHERE v IN (SELECT n / k FROM r UNION SELECT 'none')
+  error 1365 22012 Division by 0
+>>> 184e9284 s1 UPDATE t SET z = z + 1 WHERE v IN (SELECT n / k FROM r WHERE r.g = t.g UNION SELECT 'none')
+  error 1365 22012 Division by 0
+>>> f1db5ca6 s1 SELECT z, COUNT(*), SUM(id) FROM t GROUP BY z ORDER BY z
+# z long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+# SUM(id) newdecimal(33) charset 63
+  = z | COUNT(*) | SUM(id)
+  0 | 80 | 3240
+  rows 1
+>>> 4c3e1282 s1 DELETE FROM t WHERE v IN (SELECT n / k FROM r WHERE r.g = t.g UNION ALL SELECT 'none')
+  error 1365 22012 Division by 0
+>>> 43abdf75 s1 SELECT COUNT(*), SUM(id) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  80 | 3240
+  rows 1
+>>> f69abf61 s1 SET @t = 'none'
+  ok 0
+>>> 72590d56 s1 PREPARE p FROM 'SELECT n / k x FROM r UNION SELECT ? ORDER BY x'
+  ok 0 Statement prepared
+>>> c1b694c5 s1 EXECUTE p USING @t
+# x blob(262128) charset 255 blob
+  = x
+  \N
+  -14285723.857142857
+  0.333333333
+  0.666666666
+  14285723.857142857
+  306783378.142857142
+  none
+  rows 7
+  warning 1365 Division by 0
+>>> 80334af0 s1 PREPARE p FROM 'INSERT INTO s (v) SELECT n / k FROM r UNION SELECT ?'
+  ok 0 Statement prepared
+>>> c0b69332 s1 EXECUTE p USING @t
+  error 1365 22012 Division by 0
+>>> ee997934 s1 SELECT v, COUNT(*) FROM s GROUP BY v ORDER BY v
+# v var_string(160) charset 255 num from test.s
+# COUNT(*) longlong(21) charset 63 not_null
+  = v | COUNT(*)
+  -14285723.857142 | 1
+  0.333333333 | 1
+  0.666666666 | 1
+  14285723.8571428 | 1
+  306783378.142857 | 1
+  none | 1
+  rows 6
+>>> e2584dc6 s1 DROP TABLE r, t, s
+  ok 0
