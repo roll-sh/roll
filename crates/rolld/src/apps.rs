@@ -1611,11 +1611,13 @@ impl Resources for RollResources {
     }
 
     async fn unlink(&self, kind: LinkKind, r#ref: &str, kept: &str) -> anyhow::Result<()> {
+        // (What can't be read isn't nothing: its credentials may still work.)
+        let unread = || anyhow::anyhow!("what is kept of a link to {} {ref} can't be read, so its credentials weren't ended", kind.as_str());
         // A rotated owner role's old password: its sessions from before the change end (one
         // that isn't running has none).
         if kind == LinkKind::Postgres {
-            let kept: serde_json::Value = serde_json::from_str(kept).unwrap_or_default();
-            let (Some(branch), Some(before)) = (kept["branch"].as_str(), kept["before"].as_i64()) else { return Ok(()) };
+            let kept: serde_json::Value = serde_json::from_str(kept).map_err(|_| unread())?;
+            let (Some(branch), Some(before)) = (kept["branch"].as_str(), kept["before"].as_i64()) else { return Err(unread()) };
             let c = self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?;
             // (A project or branch that's gone has no sessions.)
             match c.end_app_sessions(r#ref, branch, kept["after"].as_i64(), before).await {
@@ -1624,8 +1626,8 @@ impl Resources for RollResources {
             }
         }
         if kind == LinkKind::Tasks {
-            let kept: serde_json::Value = serde_json::from_str(kept).unwrap_or_default();
-            let Some(id) = kept["tasks_key"].as_str() else { return Ok(()) };
+            let kept: serde_json::Value = serde_json::from_str(kept).map_err(|_| unread())?;
+            let id = kept["tasks_key"].as_str().ok_or_else(unread)?;
             let path = format!("{}/v1/tasks/api-keys/{}", tasks_prefix(r#ref), urlencoding::encode(id));
             // As the tenant, with the link's own key; a link kept before its token was, as the operator.
             let deleted = match kept["token"].as_str() {
@@ -1645,8 +1647,7 @@ impl Resources for RollResources {
         }
         // Ending a credential always works: no guard.
         let Some(p) = crate::secrets::link_provider(&self.products, kind.as_str(), None) else { return Ok(()) };
-        // (What can't be read isn't nothing: its credentials may still work.)
-        let handles: Vec<serde_json::Value> = serde_json::from_str(kept).map_err(|_| anyhow::anyhow!("what is kept of a link to {} {ref} can't be read, so its credentials weren't ended", kind.as_str()))?;
+        let handles: Vec<serde_json::Value> = serde_json::from_str(kept).map_err(|_| unread())?;
         let r = r#ref.to_string();
         // Each is tried: one that fails doesn't leave the rest alive.
         blocking(move || {
@@ -2659,6 +2660,7 @@ mod tests {
         assert!(unlink(&r, &one).await);
         assert!(unlink(&r, &one).await, "gone already");
         assert!(!unlink(&off, &one).await, "nobody can say so where tasks is off");
+        assert!(!unlink(&r, "{}").await, "which key it was can't be told");
         assert!(cell.delete("shop").await.unwrap());
         assert!(unlink(&r, &two).await, "gone with its tenant");
     }
