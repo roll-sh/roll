@@ -1,0 +1,186 @@
+//! The bodies a node keeps of requests that it may have to send again, all of them together within a bound
+//! ([`crate::ClusterConfig::keep`]). Whoever finds no room is sent once, as a request with a larger body is: if its key is
+//! moving just then, the client is told to try again.
+
+use crate::Cluster;
+use axum::body::{Body, HttpBody};
+use axum::extract::Request;
+use axum::http::request::Parts;
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use hyper::body::{Frame, SizeHint};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// Larger ones leave a quarter of the room to those up to this.
+const SMALL: usize = 64 << 10;
+
+/// Counted in bytes.
+pub(crate) struct Room {
+    all: Arc<Semaphore>,
+    large: Arc<Semaphore>,
+}
+
+/// What one body has of it, until it's dropped.
+pub(crate) struct Place {
+    all: OwnedSemaphorePermit,
+    large: Option<OwnedSemaphorePermit>,
+}
+
+impl Room {
+    pub(crate) fn new(bytes: usize) -> Room {
+        let bytes = bytes.min(Semaphore::MAX_PERMITS);
+        Room { all: Arc::new(Semaphore::new(bytes)), large: Arc::new(Semaphore::new(bytes / 4 * 3)) }
+    }
+
+    /// Room for `n` bytes, now or not at all.
+    pub(crate) fn take(&self, n: usize) -> Option<Place> {
+        let of = |room: &Arc<Semaphore>| room.clone().try_acquire_many_owned(n.try_into().ok()?).ok();
+        let large = if n > SMALL { Some(of(&self.large)?) } else { None };
+        Some(Place { all: of(&self.all)?, large })
+    }
+}
+
+impl Place {
+    /// It turned out to be only `n` bytes.
+    fn shrink_to(&mut self, n: usize) {
+        for room in [Some(&mut self.all), self.large.as_mut()].into_iter().flatten() {
+            let over = room.num_permits().saturating_sub(n);
+            drop(room.split(over));
+        }
+    }
+}
+
+/// On a request whose body is kept and counted by who sends it: a forward keeps the same bytes, and doesn't count them again.
+#[derive(Clone, Copy, Debug)]
+pub struct Counted;
+
+/// A body in memory, to be sent as often as it takes.
+pub struct Kept {
+    bytes: Bytes,
+    _place: Place,
+}
+
+impl Kept {
+    /// The request that it belongs to, once more.
+    pub fn request(&self, parts: &Parts) -> Request {
+        let mut req = Request::from_parts(parts.clone(), Body::from(self.bytes.clone()));
+        req.extensions_mut().insert(Counted);
+        req
+    }
+}
+
+/// What becomes of a body ([`Cluster::keep`]).
+pub enum Keep {
+    Whole(Kept),
+    /// It isn't kept, and nothing of it is read: it can be sent once.
+    Once(Body),
+}
+
+impl Cluster {
+    /// Read `body` into memory, if it says that it's no longer than `most` and there is room for it.
+    pub async fn keep(&self, body: Body, most: usize) -> Result<Keep, axum::Error> {
+        match body.size_hint().exact() {
+            Some(n) if n <= most as u64 => self.read(body, n as usize).await,
+            _ => Ok(Keep::Once(body)),
+        }
+    }
+
+    /// [`Cluster::keep`], also for one that doesn't say how long it is: it takes room for `most` until it's read, and fails if it
+    /// is longer.
+    pub async fn keep_any(&self, body: Body, most: usize) -> Result<Keep, axum::Error> {
+        let n = body.size_hint().exact().map_or(most, |n| n.min(usize::MAX as u64) as usize);
+        if n > most { Ok(Keep::Once(body)) } else { self.read(body, n).await }
+    }
+
+    async fn read(&self, body: Body, most: usize) -> Result<Keep, axum::Error> {
+        let Some(mut place) = self.inner.room.take(most) else { return Ok(Keep::Once(body)) };
+        let bytes = axum::body::to_bytes(body, most).await?;
+        place.shrink_to(bytes.len());
+        Ok(Keep::Whole(Kept { bytes, _place: place }))
+    }
+}
+
+/// So long, and so much, is read of a body that nobody wants.
+const REST: Duration = Duration::from_secs(10);
+const REST_BYTES: usize = 4 << 20;
+
+/// The answer to a request is there before all of its body was read. Whoever sends it may still be at it, and would miss the answer if
+/// the connection closed on them: so what's left is read and dropped, within bounds.
+pub fn read_off(mut body: Body) {
+    if body.is_end_stream() {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+    runtime.spawn(tokio::time::timeout(REST, async move {
+        let mut read = 0;
+        while read < REST_BYTES
+            && let Some(Ok(frame)) = body.frame().await
+        {
+            read += frame.data_ref().map_or(0, Bytes::len);
+        }
+    }));
+}
+
+/// A body that is passed on as it comes: [`read_off`] once nobody reads it any more.
+pub(crate) struct Passed {
+    body: Body,
+    ended: bool,
+}
+
+impl Passed {
+    pub(crate) fn on(body: Body) -> Body {
+        Body::new(Passed { body, ended: false })
+    }
+}
+
+impl HttpBody for Passed {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        self.ended |= matches!(frame, Poll::Ready(None | Some(Err(_))));
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl Drop for Passed {
+    fn drop(&mut self) {
+        if !self.ended {
+            read_off(std::mem::take(&mut self.body));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_ones_leave_room_for_small_ones() {
+        let room = Room::new(1 << 20);
+        let mut large: Vec<_> = std::iter::from_fn(|| room.take(256 << 10)).collect();
+        assert_eq!(large.len(), 3);
+        let small: Vec<_> = std::iter::from_fn(|| room.take(SMALL)).collect();
+        assert_eq!(small.len(), 4);
+        assert!(room.take(0).is_some() && room.take(1).is_none());
+        drop(small);
+        large[0].shrink_to(10);
+        assert!(room.take(255 << 10).is_some());
+        drop(large);
+        assert_eq!((room.all.available_permits(), room.large.available_permits()), (1 << 20, 3 << 18));
+        assert!(room.take(5 << 30).is_none());
+    }
+}

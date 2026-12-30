@@ -3,16 +3,15 @@
 //! the lease, keeps two nodes from both committing (docs/databases/README.md, 6).
 
 use crate::{Control, Product};
-use axum::body::{Body, HttpBody};
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use roll_cluster::{Cluster, Ownership, Route};
+use roll_cluster::{Cluster, Keep, Ownership, Route};
 use std::future::Future;
 use std::sync::Weak;
 use std::time::{Duration, Instant};
 
-/// A request with a body up to this is kept, to be sent again.
+/// A request with a body up to this is kept, to be sent again, if the node has room for it ([`Cluster::keep`]).
 pub const KEPT: usize = 4 << 20;
 
 /// The key of a database's lease.
@@ -35,30 +34,30 @@ where
         return send(&cluster, &key, req, local).await;
     }
     let deadline = Instant::now() + cluster.config().lease_ttl + cluster.config().lease_margin;
-    let resp = if req.body().size_hint().exact().is_some_and(|n| n <= KEPT as u64) {
-        let (parts, body) = req.into_parts();
-        let body = match crate::api::in_time(axum::body::to_bytes(body, KEPT)).await {
-            Ok(Ok(b)) => b,
-            Err(late) => return late.into_response(),
-            Ok(Err(e)) => return crate::Error::Invalid(format!("reading the request's body: {e}")).into_response(),
-        };
-        loop {
-            let again = Request::from_parts(parts.clone(), Body::from(body.clone()));
-            let resp = send(&cluster, &key, again, local.clone()).await;
+    let (parts, body) = req.into_parts();
+    let body = match crate::api::in_time(cluster.keep(body, KEPT)).await {
+        Ok(Ok(b)) => b,
+        Err(late) => return late.into_response(),
+        Ok(Err(e)) => return crate::Error::Invalid(format!("reading the request's body: {e}")).into_response(),
+    };
+    let resp = match body {
+        Keep::Whole(kept) => loop {
+            let resp = send(&cluster, &key, kept.request(&parts), local.clone()).await;
             if !nothing_ran(&resp) || Instant::now() >= deadline {
                 break resp;
             }
             cluster.forget(&key);
             tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    } else {
+        },
         // Sent once: wait first until there is an owner.
-        while let Ok(Route::Unavailable { retry_after }) = cluster.route_async(&key).await
-            && Instant::now() < deadline
-        {
-            tokio::time::sleep(retry_after.min(Duration::from_millis(200))).await;
+        Keep::Once(body) => {
+            while let Ok(Route::Unavailable { retry_after }) = cluster.route_async(&key).await
+                && Instant::now() < deadline
+            {
+                tokio::time::sleep(retry_after.min(Duration::from_millis(200))).await;
+            }
+            send(&cluster, &key, Request::from_parts(parts, body), local).await
         }
-        send(&cluster, &key, req, local).await
     };
     // The cluster's answers are for nodes; a client gets the contract's.
     if resp.headers().contains_key(roll_cluster::FORWARD_FAILED) {

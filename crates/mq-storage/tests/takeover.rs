@@ -5,7 +5,7 @@
 
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use mq_core::log::{Log, LogStore};
+use mq_core::log::{Log, LogStore, crc32};
 use mq_storage::{ExpressConfig, GroupConfig, S3ExpressStore};
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -40,6 +40,14 @@ struct Wire {
     delay: Duration,
     dead: Arc<watch::Sender<bool>>,
     death: Arc<Mutex<Option<Death>>>,
+    /// Puts to keys that contain this wait until it's empty.
+    held: Arc<watch::Sender<String>>,
+    /// The next put of this key fails.
+    refused: Arc<Mutex<String>>,
+    /// The keys that were put.
+    puts: Arc<Mutex<Vec<String>>>,
+    /// The next put of this key lands, but its answer gets lost.
+    unheard: Arc<Mutex<String>>,
     /// Reading a stream's object of this name fails.
     broken: Arc<Mutex<String>>,
     /// Puts, gets, deletes (a bulk delete is one) and lists.
@@ -65,6 +73,10 @@ impl Wire {
             delay: Duration::from_millis(delay_ms),
             dead: Arc::new(watch::channel(false).0),
             death: Arc::default(),
+            held: Arc::new(watch::channel(String::new()).0),
+            refused: Arc::default(),
+            puts: Arc::default(),
+            unheard: Arc::default(),
             broken: Arc::default(),
             made: Arc::default(),
         }
@@ -125,9 +137,21 @@ impl Wire {
 #[async_trait::async_trait]
 impl ObjectStore for Wire {
     async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        let _ = self.held.subscribe().wait_for(|h| h.is_empty() || !location.as_ref().contains(h.as_str())).await;
         self.request(Op::Put, location.as_ref()).await;
+        if self.refused.lock().as_str() == location.as_ref() {
+            self.refused.lock().clear();
+            return Err(Error::Generic { store: "wire", source: "the network".into() });
+        }
         let r = self.bucket.put_opts(location, payload, opts).await;
+        if r.is_ok() {
+            self.puts.lock().push(location.to_string());
+        }
         self.back().await;
+        if self.unheard.lock().as_str() == location.as_ref() {
+            self.unheard.lock().clear();
+            return Err(Error::Generic { store: "wire", source: "the network".into() });
+        }
         r
     }
     async fn put_multipart_opts(&self, _: &Path, _: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
@@ -206,6 +230,18 @@ async fn batches(bucket: &InMemory, log: &str) -> Vec<(u64, u64)> {
     out
 }
 
+/// `head`: magic, epoch and writer.
+async fn put_batch(bucket: &InMemory, head: &[u8], first: u64, entries: &[String]) {
+    let mut b = head.to_vec();
+    b.extend((entries.len() as u32).to_be_bytes());
+    for e in entries {
+        b.extend((e.len() as u32).to_be_bytes());
+        b.extend(crc32(e.as_bytes()).to_be_bytes());
+        b.extend(e.as_bytes());
+    }
+    bucket.put(&format!("logs/log0/{first:020}").into(), b.into()).await.unwrap();
+}
+
 async fn is_marked(bucket: &InMemory) -> bool {
     bucket.list(None).any(|m| async move { m.unwrap().location.as_ref().ends_with("/drained") }).await
 }
@@ -253,6 +289,76 @@ impl OpenOwned for Arc<S3ExpressStore> {
     async fn open_owned(&self, l: usize, lease: u64) -> Arc<dyn Log> {
         self.open(&format!("log{l}"), lease).await.unwrap()
     }
+}
+
+/// An object with one entry of eight bytes is as long as a link. Within a larger object it isn't taken
+/// for one: whatever is read goes on behind it.
+#[tokio::test(start_paused = true)]
+async fn an_entry_of_eight_bytes_is_no_link() {
+    let short = |n: usize| (0..n).map(|i| format!("{i:08}")).collect::<Vec<_>>();
+    let mut within = 0;
+    for after in (100..500).step_by(20) {
+        let bucket = Arc::new(InMemory::new());
+        let running = S3ExpressStore::new(config(&Wire::new(&bucket, 20)));
+        let log = running.open_owned(0, 1).await;
+        for e in short(40) {
+            log.append(vec![e.into()]).await.unwrap();
+        }
+        // Copied one by one by a node that doesn't get far, and written down in one piece by the owner.
+        let next = S3ExpressStore::new(config(&Wire::new(&bucket, 20).dies(Op::Put, "logs/log0", 9)));
+        let opens = tokio::spawn(async move { next.open("log0", 2).await });
+        tokio::time::sleep(Duration::from_millis(after)).await;
+        let n = 40 + log.append(vec![format!("{:08}", 40).into()]).await.is_ok() as usize;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        opens.abort();
+        std::mem::forget((running, log));
+        within += batches(&bucket, "logs/log0").await.windows(2).filter(|w| w[0].0 + w[0].1 > w[1].0 + 1).count();
+        let store = S3ExpressStore::new(config(&Wire::new(&bucket, 20)));
+        let log = store.open_owned(0, 3).await;
+        assert_eq!(read_all(log.as_ref()).await, short(n), "{after} ms");
+    }
+    assert!(within > 0, "no object lay within another");
+}
+
+/// A node that stops hands over all its logs at once, each closed. Opening one takes a handful of steps,
+/// however many come together and however many objects each has.
+#[tokio::test(start_paused = true)]
+async fn logs_that_were_handed_over_open_in_a_few_steps() {
+    let bucket = Arc::new(InMemory::new());
+    let first = S3ExpressStore::new(config(&Wire::new(&bucket, 0)));
+    let mut logs = futures::future::join_all((0..200).map(|l| first.open_owned(l, 1))).await;
+    // Handed on a few times, and written to by each owner: links, batches and markers.
+    let mut owner = first;
+    for lease in 2..5 {
+        for (l, log) in logs.iter().enumerate() {
+            log.append(vec![entry(l, lease as usize - 2).into()]).await.unwrap();
+        }
+        drop(logs);
+        for l in 0..200 {
+            owner.released(&format!("log{l}")).await;
+        }
+        owner = S3ExpressStore::new(config(&Wire::new(&bucket, 0)));
+        logs = futures::future::join_all((0..200).map(|l| owner.open_owned(l, lease))).await;
+    }
+    drop(logs);
+    for l in 0..200 {
+        owner.released(&format!("log{l}")).await;
+    }
+    let wire = Wire::new(&bucket, 5);
+    let store = S3ExpressStore::new(config(&wire));
+    let began = Instant::now();
+    let logs = futures::future::join_all((0..200).map(|l| store.open_owned(l, 9))).await;
+    let steps = began.elapsed().as_millis() / 10;
+    println!("200 logs open after {steps} steps, {} gets, {} puts, {} lists", wire.made(Op::Get), wire.made(Op::Put), wire.made(Op::List));
+    // (A step is there and back. One after the other, and in line with copies, it would be 16.)
+    assert!(steps <= 5, "{steps} steps");
+    for (l, log) in logs.iter().enumerate() {
+        assert_eq!(read_all(log.as_ref()).await, entries(l, 3));
+    }
+    // One nobody has opened yet, too.
+    let began = Instant::now();
+    store.open_owned(200, 9).await;
+    println!("a new one after {} steps", began.elapsed().as_millis() / 10);
 }
 
 /// A dead node's logs move together. Its stream is read once for all of them, and each is open as
@@ -330,7 +436,7 @@ async fn a_stream_that_is_too_large_to_keep_is_read_in_parts() {
 }
 
 /// The log's owner still runs, and writes down and deletes what it had in the stream while the next
-/// one reads that. Whenever that happens, that one has every entry.
+/// one reads that. Whenever that happens, no entry is lost.
 #[tokio::test(start_paused = true)]
 async fn an_owner_that_still_runs_flushes_beside_a_takeover() {
     for most in [usize::MAX, 0] {
@@ -359,6 +465,159 @@ async fn an_owner_that_still_runs_flushes_beside_a_takeover() {
                 assert!(w[0].0 + w[0].1.max(1) >= w[1].0, "{at}: nothing says what's between {:?} and {:?}", w[0], w[1]);
             }
         }
+    }
+}
+
+/// The same, and the next one dies while it copies: some of the copies lie within what the owner
+/// wrote down, or across the end of a piece of it. The one after that has every entry, wherever it
+/// starts to read, and so has the next, after a merge or a cut.
+#[tokio::test(start_paused = true)]
+async fn copies_that_were_cut_off_hide_nothing() {
+    let (mut within, mut across) = (0, 0);
+    // The owner writes it down in one piece, or in pieces of five entries: each record has two.
+    for (piece, after, copies) in [1 << 20, 230].into_iter().flat_map(|p| (100..500).step_by(20).flat_map(move |after| [2, 9].map(|n| (p, after, n)))) {
+        let bucket = Arc::new(InMemory::new());
+        let running = S3ExpressStore::new(ExpressConfig { segment_bytes: piece, ..config(&Wire::new(&bucket, 20)) });
+        let log = running.open_owned(0, 1).await;
+        for i in 0..40 {
+            log.append(vec![entry(0, 2 * i).into(), entry(0, 2 * i + 1).into()]).await.unwrap();
+        }
+        let second = Wire::new(&bucket, 20).dies(Op::Put, "logs/log0", copies);
+        let next = S3ExpressStore::new(config(&second));
+        let opens = tokio::spawn(async move { next.open("log0", 2).await });
+        tokio::time::sleep(Duration::from_millis(after)).await;
+        // Its stream is fenced by now: it writes the log down, and goes on with another stream.
+        let n = 80 + log.append(vec![entry(0, 80).into()]).await.is_ok() as usize;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        opens.abort();
+        std::mem::forget((running, log));
+        let all = batches(&bucket, "logs/log0").await;
+        for w in all.windows(2) {
+            let (end, next) = (w[0].0 + w[0].1.max(1), w[1].0 + w[1].1.max(1));
+            within += (end > next) as usize;
+            across += (w[1].0 < end && end < next) as usize;
+        }
+        let at = format!("pieces of {piece}, {after} ms, {copies} copies: {all:?}");
+        let store = S3ExpressStore::new(ExpressConfig { compact_after: Duration::ZERO, ..config(&Wire::new(&bucket, 20)) });
+        for (lease, step) in (3..).zip(["open", "merge", "cut", "last"]) {
+            let log = store.open_log("log0", lease).await.unwrap();
+            let (first, end) = log.bounds();
+            let all = read_all(log.as_ref()).await;
+            assert!(all == entries(0, n)[n - all.len()..] && all.len() + 8 >= n, "{step}, {at}: {all:?}");
+            assert!(step == "last" || all.len() == n, "{step}, {at}: {all:?}");
+            // From everywhere what's there from there on.
+            let mut rest = Vec::new();
+            for i in (first..end).rev() {
+                let here = log.read(i, 1, 1 << 20).await.unwrap();
+                rest.extend(here.iter().filter(|(k, _)| *k == i).map(|(_, e)| String::from_utf8(e.to_vec()).unwrap()));
+            }
+            rest.reverse();
+            assert_eq!(rest, all, "{step}, {at}");
+            match step {
+                "merge" => while log.compact().await.unwrap() {},
+                "cut" => assert!(log.truncate_prefix(first + 9).await.unwrap() <= first + 9),
+                _ => {}
+            }
+            drop(log);
+            store.released("log0").await;
+        }
+    }
+    println!("{within} copies within another object, {across} across its end");
+    assert!(within > 0 && across > 0, "it never came to that");
+}
+
+/// A log's link to a stream lands without its owner hearing of it. When that one tries again, on
+/// another stream by now, the next owner has to find that one.
+#[tokio::test(start_paused = true)]
+async fn a_link_that_landed_unheard_does_not_stand_for_the_next() {
+    let bucket = Arc::new(InMemory::new());
+    let wire = Wire::new(&bucket, 20);
+    let running = S3ExpressStore::new(config(&wire));
+    let logs = [running.open_owned(0, 1).await, running.open_owned(1, 1).await, running.open_owned(2, 1).await];
+    logs[1].append(vec![entry(1, 0).into()]).await.unwrap();
+    *wire.unheard.lock() = format!("logs/log0/{:020}", 1);
+    logs[0].append(vec![entry(0, 0).into()]).await.unwrap_err();
+    // Another node takes log1, and with that fences the stream. Its writer learns that with log2.
+    let next = S3ExpressStore::new(config(&Wire::new(&bucket, 20)));
+    assert_eq!(read_all(next.open_owned(1, 2).await.as_ref()).await, entries(1, 1));
+    logs[2].append(vec![entry(2, 0).into()]).await.unwrap();
+    logs[0].append(vec![entry(0, 0).into()]).await.unwrap();
+    wire.kill();
+    std::mem::forget((running, logs));
+    assert_eq!(read_all(next.open_owned(0, 2).await.as_ref()).await, entries(0, 1));
+}
+
+/// A flush breaks off, and what it had written is merged before it goes on. It goes on from there: an
+/// index is never written twice. Whoever takes over has every entry.
+#[tokio::test(start_paused = true)]
+async fn a_flush_that_broke_off_goes_on_where_it_was() {
+    let bucket = Arc::new(InMemory::new());
+    let wire = Wire::new(&bucket, 20);
+    // Pieces of five entries, records of three.
+    let mut c = ExpressConfig { segment_bytes: 230, compact_after: Duration::ZERO, compact_min_batches: 2, ..config(&wire) };
+    c.group.as_mut().unwrap().flush_bytes = 700;
+    let running = S3ExpressStore::new(c);
+    let log = running.open_owned(0, 1).await;
+    *wire.refused.lock() = format!("logs/log0/{:020}", 17);
+    for i in 0..10 {
+        log.append((0..3).map(|k| entry(0, 3 * i + k).into()).collect()).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(wire.refused.lock().is_empty() && wire.made(Op::Delete) > 0, "it never came to that");
+    let mut puts: Vec<String> = wire.puts.lock().iter().filter(|p| p.contains("log0/0")).cloned().collect();
+    puts.sort();
+    let n = puts.len();
+    puts.dedup();
+    assert_eq!(puts.len(), n, "{:?}", wire.puts.lock());
+    wire.kill();
+    std::mem::forget((running, log));
+    let log = S3ExpressStore::new(config(&Wire::new(&bucket, 20))).open_owned(0, 2).await;
+    assert_eq!(read_all(log.as_ref()).await, entries(0, 30));
+}
+
+/// The last object isn't always the one that goes furthest. The next owner's entries come after both.
+#[tokio::test(start_paused = true)]
+async fn a_log_ends_where_its_furthest_object_does() {
+    let bucket = Arc::new(InMemory::new());
+    left_behind(&bucket, 1, 12).await;
+    let objects: Vec<_> = bucket.list(None).map(|m| m.unwrap().location).collect().await;
+    let link = bucket.get(objects.iter().find(|p| p.as_ref() == format!("logs/log0/{:020}", 1)).unwrap()).await.unwrap().bytes().await.unwrap();
+    // The owner wrote down all twelve, and emptied the stream. A copy of two of them was there.
+    for p in objects.iter().filter(|p| p.as_ref().contains("_streams")) {
+        bucket.delete(p).await.unwrap();
+    }
+    put_batch(&bucket, &link[..20], 2, &entries(0, 12)).await;
+    put_batch(&bucket, &link[..20], 6, &entries(0, 12)[4..6]).await;
+    let store = S3ExpressStore::new(config(&Wire::new(&bucket, 20)));
+    let log = store.open_owned(0, 2).await;
+    assert_eq!(log.append(vec![entry(0, 12).into()]).await.unwrap(), 16, "after its claim and its link");
+    assert_eq!(read_all(log.as_ref()).await, entries(0, 13));
+}
+
+/// An older build could claim a log in the middle of an object whose last entries were never
+/// confirmed. They aren't read, and what the claim's owner has there is.
+#[tokio::test(start_paused = true)]
+async fn a_claim_within_an_object_ends_it() {
+    let bucket = Arc::new(InMemory::new());
+    left_behind(&bucket, 1, 0).await;
+    let one = bucket.get(&format!("logs/log0/{:020}", 0).into()).await.unwrap().bytes().await.unwrap()[..20].to_vec();
+    // Magic, epoch and writer.
+    let mut other = one.clone();
+    other[4..12].copy_from_slice(&(2u64 << 16).to_be_bytes());
+    other[12] ^= 1;
+    put_batch(&bucket, &one, 1, &entries(0, 12)).await;
+    put_batch(&bucket, &other, 9, &[]).await;
+    put_batch(&bucket, &other, 10, &entries(1, 5)).await;
+    let there = [&entries(0, 12)[..8], &entries(1, 5)].concat();
+    let store = S3ExpressStore::new(ExpressConfig { compact_after: Duration::ZERO, ..config(&Wire::new(&bucket, 20)) });
+    for lease in [3, 4] {
+        let log = store.open_log("log0", lease).await.unwrap();
+        assert_eq!(read_all(log.as_ref()).await, there);
+        let few = log.read(5, 6, 1 << 20).await.unwrap();
+        assert_eq!(few.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [5, 6, 7, 8, 10, 11]);
+        while log.compact().await.unwrap() {}
+        drop(log);
+        store.released("log0").await;
     }
 }
 
@@ -395,7 +654,7 @@ async fn a_log_that_may_miss_entries_does_not_open() {
 /// The new owner of a dead node's logs dies too, at every kind of request it makes. The next one
 /// has every entry, and what was left of the stream goes in the end, whoever opens what.
 #[tokio::test(start_paused = true)]
-async fn a_new_owner_that_dies_too() {
+async fn a_new_owner_that_dies_too_loses_nothing() {
     let deaths = [
         // Fencing and reading the stream.
         (Op::Put, "_streams", 0),
@@ -447,43 +706,118 @@ async fn a_new_owner_that_dies_too() {
     }
 }
 
-/// A node that stops hands over all its logs at once, each closed. Opening one takes a handful of steps,
-/// however many come together and however many objects each has.
+/// A node of which one kind of request takes long: reads of a log's `epoch`, or lists once it has written
+/// something.
+#[derive(Clone, Debug)]
+struct Late(Wire, Op, Arc<watch::Sender<bool>>);
+
+impl Late {
+    async fn waits(&self) {
+        let _ = self.2.subscribe().wait_for(|go| *go).await;
+    }
+}
+
+impl std::fmt::Display for Late {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("late")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Late {
+    async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        self.0.put_opts(location, payload, opts).await
+    }
+    async fn put_multipart_opts(&self, _: &Path, _: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+        unimplemented!()
+    }
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        if self.1 == Op::Get && location.as_ref().ends_with("/epoch") {
+            self.waits().await;
+        }
+        self.0.get_opts(location, options).await
+    }
+    fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
+        self.0.delete_stream(locations)
+    }
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        let (me, prefix) = (self.clone(), prefix.cloned());
+        let listed = async move {
+            if me.1 == Op::List && me.0.made(Op::Put) > 0 {
+                me.waits().await;
+            }
+            me.0.list(prefix.as_ref())
+        };
+        futures::stream::once(listed).flatten().boxed()
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> Result<()> {
+        unimplemented!()
+    }
+}
+
+/// The last owner writes to its log and cuts it just when the next one opens it, and the next one hears of
+/// the start long after the list: it looks again.
 #[tokio::test(start_paused = true)]
-async fn logs_that_were_handed_over_open_in_a_few_steps() {
+async fn a_start_that_is_read_late_has_the_log_looked_at_again() {
     let bucket = Arc::new(InMemory::new());
-    let first = S3ExpressStore::new(config(&Wire::new(&bucket, 0)));
-    let mut logs = futures::future::join_all((0..200).map(|l| first.open_owned(l, 1))).await;
-    // Handed on a few times, and written to by each owner: links, batches and markers.
-    let mut owner = first;
-    for lease in 2..5 {
-        for (l, log) in logs.iter().enumerate() {
-            log.append(vec![entry(l, lease as usize - 2).into()]).await.unwrap();
-        }
-        drop(logs);
-        for l in 0..200 {
-            owner.released(&format!("log{l}")).await;
-        }
-        owner = S3ExpressStore::new(config(&Wire::new(&bucket, 0)));
-        logs = futures::future::join_all((0..200).map(|l| owner.open_owned(l, lease))).await;
+    let mut c = config(&Wire::new(&bucket, 20));
+    c.group.as_mut().unwrap().flush_bytes = 300;
+    let running = S3ExpressStore::new(c);
+    let log = running.open_owned(0, 1).await;
+
+    let go = Arc::new(watch::channel(false).0);
+    let mut c = config(&Wire::new(&bucket, 20));
+    c.store = Arc::new(Late(Wire::new(&bucket, 20), Op::Get, go.clone()));
+    let next = S3ExpressStore::new(c);
+    let opens = tokio::spawn(async move { next.open("log0", 2).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let all: Vec<String> = (0..20).map(|i| entry(0, i)).collect();
+    let first = log.append(all[..5].iter().map(|e| e.clone().into()).collect()).await.expect("confirmed");
+    log.truncate_prefix(first + 4).await.unwrap();
+    log.append(all[5..].iter().map(|e| e.clone().into()).collect()).await.expect("confirmed");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    go.send_replace(true);
+    let log2 = opens.await.unwrap().expect("opens");
+    let has = read_all(log2.as_ref()).await;
+    assert_eq!(has, all[4..]);
+}
+
+/// A node has claimed a log and is slow to look at it again. Meanwhile the next owner has it, writes and
+/// merges: the slow one tidies up nothing of that.
+#[tokio::test(start_paused = true)]
+async fn an_owner_that_was_replaced_while_it_opened_leaves_the_log_alone() {
+    let bucket = Arc::new(InMemory::new());
+    let first = S3ExpressStore::new(config(&Wire::new(&bucket, 20)));
+    let log = first.open_owned(0, 1).await;
+    let all = entries(0, 9);
+    for e in &all[..6] {
+        log.append(vec![e.clone().into()]).await.expect("confirmed");
     }
-    drop(logs);
-    for l in 0..200 {
-        owner.released(&format!("log{l}")).await;
+    drop(log);
+    first.released("log0").await;
+
+    let go = Arc::new(watch::channel(false).0);
+    let mut c = config(&Wire::new(&bucket, 20));
+    c.store = Arc::new(Late(Wire::new(&bucket, 20), Op::List, go.clone()));
+    let slow = S3ExpressStore::new(c);
+    let opens = tokio::spawn(async move { slow.open("log0", 2).await.map(|_| ()) });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let wire = Wire::new(&bucket, 20);
+    let next = S3ExpressStore::new(ExpressConfig { compact_min_batches: 2, ..config(&wire) });
+    let log = next.open_log("log0", 3).await.unwrap();
+    // These are in the node's stream only: the log has a link to it.
+    for e in &all[6..] {
+        log.append(vec![e.clone().into()]).await.expect("confirmed");
     }
-    let wire = Wire::new(&bucket, 5);
-    let store = S3ExpressStore::new(config(&wire));
-    let began = Instant::now();
-    let logs = futures::future::join_all((0..200).map(|l| store.open_owned(l, 9))).await;
-    let steps = began.elapsed().as_millis() / 10;
-    println!("200 logs open after {steps} steps, {} gets, {} puts, {} lists", wire.made(Op::Get), wire.made(Op::Put), wire.made(Op::List));
-    // (A step is there and back. One after the other, and in line with copies, it would be 16.)
-    assert!(steps <= 5, "{steps} steps");
-    for (l, log) in logs.iter().enumerate() {
-        assert_eq!(read_all(log.as_ref()).await, entries(l, 3));
-    }
-    // One nobody has opened yet, too.
-    let began = Instant::now();
-    store.open_owned(200, 9).await;
-    println!("a new one after {} steps", began.elapsed().as_millis() / 10);
+    while log.compact().await.unwrap() {}
+    go.send_replace(true);
+    let _ = opens.await.unwrap();
+    wire.kill();
+    let last = S3ExpressStore::new(config(&Wire::new(&bucket, 20)));
+    assert_eq!(read_all(last.open_owned(0, 4).await.as_ref()).await, all);
 }

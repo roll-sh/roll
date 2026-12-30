@@ -105,3 +105,52 @@ async fn a_late_open_leaves_the_later_owner_alone() {
     let streams: Vec<_> = bucket.list(Some(&"logs/_streams".into())).map(|m| m.unwrap()).collect().await;
     assert!(streams.len() == 2 && streams.iter().all(|m| m.size > 24), "{streams:?}");
 }
+
+/// The last owner cuts the log, says so and deletes what's before, while the next one opens it. That
+/// one may have looked at the log's start before: it doesn't put the old one back.
+#[tokio::test(start_paused = true)]
+async fn what_the_last_owner_cut_stays_cut() {
+    let mut cut_meanwhile = 0;
+    for after in (0..1500).step_by(25) {
+        let bucket = Arc::new(InMemory::new());
+        let first = async || {
+            let marker = bucket.get(&"logs/log/epoch".into()).await.unwrap().bytes().await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&marker).unwrap()["first"].as_u64().unwrap()
+        };
+        let store = Wire::new(&bucket, 2).store(200);
+        let log = store.open("log", 1).await.unwrap();
+        for i in 0..60 {
+            append(&log, format!("message {i}")).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let end = log.bounds().1;
+        let next = Wire::new(&bucket, 100).store(1 << 20);
+        let opens = tokio::spawn(async move {
+            loop {
+                // What it looks at can go before it's read. Its queue tries again then.
+                match next.open("log", 2).await {
+                    Ok(log) => return log,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(after)).await;
+        let _ = log.truncate_prefix(end - 5).await;
+        drop(log);
+        store.released("log").await;
+        let said = first().await;
+        cut_meanwhile += (said > 0 && !opens.is_finished()) as u32;
+        let log = opens.await.unwrap();
+        assert!(first().await >= said, "after {after} ms: it said {said}, and now {}", first().await);
+        let (mut at, mut got) = (log.bounds().0, Vec::new());
+        while at < log.bounds().1 {
+            let b = log.read(at, 100, 1 << 20).await.unwrap();
+            let Some((last, _)) = b.last() else { break };
+            at = last + 1;
+            got.extend(b.into_iter().map(|(_, e)| String::from_utf8(e.to_vec()).unwrap()).filter(|e| !e.is_empty()));
+        }
+        assert_eq!(got, (60 - got.len()..60).map(|i| format!("message {i}")).collect::<Vec<_>>(), "after {after} ms");
+        assert!(got.len() >= 5, "after {after} ms: {got:?}");
+    }
+    assert!(cut_meanwhile > 5, "it never came to that");
+}
