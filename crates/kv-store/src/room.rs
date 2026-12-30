@@ -2,6 +2,7 @@
 //! (crate `budget`), as they take it.
 
 use budget::{Full, Hold};
+use futures::future::BoxFuture;
 use std::sync::Arc;
 
 /// An empty hold of the database's part: whoever opened it knows whose it is.
@@ -28,6 +29,39 @@ type Asks = dyn Fn(usize) -> Result<Box<dyn Send + Sync>, Box<dyn std::error::Er
 impl std::fmt::Debug for Reads {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Reads")
+    }
+}
+
+/// Whether the statement that waits for a lock is to end: what this gives is there once it is, and is what it ends with.
+#[derive(Clone)]
+pub struct Ends(pub Arc<dyn Fn() -> BoxFuture<'static, Box<dyn std::error::Error + Send + Sync>> + Send + Sync>);
+
+impl std::fmt::Debug for Ends {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ends")
+    }
+}
+
+/// Whether somebody waits for what the transaction's session has besides its locks here: the names of its tables, for one.
+#[derive(Clone)]
+pub struct Wanted(pub Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for Wanted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wanted")
+    }
+}
+
+/// Does what the transaction has to do on a thread beside its statement's, once and there, and counts it: that is its owner's
+/// time too.
+#[derive(Clone)]
+pub struct Aside(pub Arc<Does>);
+
+type Does = dyn Fn(&mut dyn FnMut()) + Send + Sync;
+
+impl std::fmt::Debug for Aside {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Aside")
     }
 }
 

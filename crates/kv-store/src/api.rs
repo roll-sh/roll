@@ -32,6 +32,14 @@ pub enum Error {
     /// is to be rolled back; the transaction can go on.
     #[error("Out of memory: {0}")]
     NoMemory(budget::Full),
+    /// 1041 of a commit: this node, the owner's databases, or this one have too much in memory that isn't in tables yet, and it
+    /// didn't become less in time. Nothing was committed, and the transaction is rolled back.
+    #[error("Out of memory: {0}. The transaction was rolled back")]
+    NotCommitted(budget::Full),
+    /// 1041 of a commit: storage doesn't take the log fast enough for more to be put into it. Nothing was committed, and the
+    /// transaction is rolled back.
+    #[error("Out of resources: storage is behind with what was committed before. The transaction was rolled back")]
+    Behind,
     /// All databases' open transactions together changed more than the node keeps. This one is to be
     /// rolled back, and may go through later.
     #[error("this server has no room for a large transaction at the moment")]
@@ -52,9 +60,10 @@ pub enum Error {
     /// happened.
     #[error("the database is closed here, and what was being committed may or may not be stored: {0}")]
     Gone(String),
-    /// What whoever counts what is read answered ([`TxOptions::reads`]): the statement is to be rolled back.
+    /// What the statement itself answered: there is no memory for what it reads ([`TxOptions::reads`]), or it was to end while it
+    /// waited ([`TxOptions::ends`]). It is to be rolled back; of a commit, the transaction was.
     #[error(transparent)]
-    Reader(Box<dyn std::error::Error + Send + Sync>),
+    Statement(Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
     Log(#[from] tenant_log::Error),
     #[error(transparent)]
@@ -74,11 +83,10 @@ pub struct StoreOptions {
     pub disk_cache: Option<(PathBuf, u64)>,
     /// A database writes its memory out once it holds this much.
     pub memtable_bytes: usize,
-    /// All databases' unflushed memory: over it, the largest is written out. At twice as much the
-    /// commits of those databases wait that have more than their share of it, so that one whose
-    /// tables storage doesn't take holds up only itself. (Its uploads end with the storage client's
-    /// own timeouts, 30 seconds for the log and manifests and three minutes for tables, and are tried
-    /// again.)
+    /// All databases' unflushed memory: over it, the largest is written out. There is never more than twice as much
+    /// (`unflushed.rs`): a commit takes its room before it is made, and waits for it. One owner's databases have at most
+    /// an eighth of that, so those whose tables storage doesn't take hold up only themselves. (Such uploads end with the storage client's own timeouts, 30 seconds for the log and manifests and
+    /// three minutes for tables, and are tried again.)
     pub memtables_bytes: usize,
     /// Memory for whatever writes tables, of all databases together: a quarter for flushes, a quarter for
     /// large transactions' files, half for merges. Who finds none waits (`work.rs`). A merge takes up to
@@ -157,11 +165,17 @@ pub struct TxOptions {
     pub grow: Option<crate::room::Grow>,
     /// Asked before large values are read, for the memory they take until they are handed over.
     pub reads: Option<crate::room::Reads>,
+    /// Asked while it waits for a lock, of whatever kind, for room before its first, and at its commit.
+    pub ends: Option<crate::room::Ends>,
+    /// Asked while its commit waits, which goes soon when somebody waits for what it has.
+    pub wanted: Option<crate::room::Wanted>,
+    /// Has what it computes on another thread: many rows at once go to disk there, and are committed and let go of.
+    pub aside: Option<crate::room::Aside>,
 }
 
 impl Default for TxOptions {
     fn default() -> Self {
-        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50), tally: Arc::default(), grow: None, reads: None }
+        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50), tally: Arc::default(), grow: None, reads: None, ends: None, wanted: None, aside: None }
     }
 }
 

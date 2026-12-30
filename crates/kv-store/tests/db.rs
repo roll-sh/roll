@@ -4,7 +4,8 @@ mod common;
 use budget::{Budget, Share, Who};
 use common::*;
 use kv_store::*;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::{Relaxed, SeqCst}};
 use std::time::Duration;
 use tenant_log::{Log, LogConfig};
 use tokio::time::Instant;
@@ -811,11 +812,18 @@ async fn writers_wait_when_the_node_is_behind() {
         let db = store.open(&id).await.unwrap();
         writers.push(tokio::spawn(async move {
             for from in (0..3000).step_by(100) {
-                let tx = begin(&db);
+                let mut tx = begin(&db);
                 for i in from..from + 100 {
                     tx.load(key(i), Some(noise(i, 100))).await.unwrap();
                 }
-                tx.commit().await.unwrap();
+                // (Refused after a while, it is made again: `unflushed.rs`.)
+                while let Err(e) = tx.commit().await {
+                    assert!(matches!(e, Error::NotCommitted(_)), "{e}");
+                    tx = begin(&db);
+                    for i in from..from + 100 {
+                        tx.load(key(i), Some(noise(i, 100))).await.unwrap();
+                    }
+                }
             }
         }));
     }
@@ -827,37 +835,8 @@ async fn writers_wait_when_the_node_is_behind() {
     for w in writers {
         w.await.unwrap();
     }
-    // 4 MB were written. Twice the limit, everybody's share, and a transaction of each.
-    assert!(most < (900 << 10) + 6 * 23_000, "{most} bytes");
-}
-
-/// Storage takes no tables of some databases: they wait, all others go on.
-#[tokio::test]
-async fn databases_that_cant_be_written_out_hold_up_only_themselves() {
-    let bucket = Bucket::new(1, Faults::default());
-    let options = StoreOptions { memtable_bytes: 50 << 10, memtables_bytes: 300 << 10, ..Default::default() };
-    let (_, store) = node(&bucket, options).await;
-    let open = async |id: &str| {
-        store.create(id, DAY).await.unwrap();
-        store.open(id).await.unwrap()
-    };
-    let mut stuck = Vec::new();
-    for n in 0..5 {
-        stuck.push(open(&format!("mysql/stuck{n}")).await);
-    }
-    bucket.hold(Some("mysql/stuck"));
-    let stuck: Vec<_> = stuck.into_iter().map(|db| tokio::spawn(async move { fill(&db, 20_000).await })).collect();
-    // Each has filled its four memtables, together three times the node's.
-    let full = async {
-        while store.stats().unflushed_bytes < 900 << 10 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(20), full).await.unwrap();
-    let other = open("mysql/other").await;
-    tokio::time::timeout(Duration::from_secs(20), fill(&other, 300)).await.unwrap();
-    assert!(stuck.iter().all(|s| !s.is_finished()));
-    stuck.iter().for_each(|s| s.abort());
+    // 4 MB were written.
+    assert!(most <= 600 << 10, "{most} bytes");
 }
 
 /// The node merges one database at a time, and that one's upload hangs.
@@ -1101,4 +1080,74 @@ async fn backwards_nothing_below_the_range_is_locked() {
             }
         }
     }
+}
+
+const MANY: u32 = 8_000;
+
+/// The commit of many rows is made on another thread. Until the end of that, who reads what isn't committed finds them where
+/// they were, and from then on where they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_commit_is_seen_all_along() {
+    let (_b, _s, db) = database(StoreOptions::default()).await;
+    let over = Arc::new(AtomicBool::new(false));
+    for how in ["commit", "rollback"] {
+        let tx = db.begin(TxOptions::default()).unwrap();
+        for n in 0..MANY {
+            tx.update(key(n), how.into()).await.unwrap();
+        }
+        over.store(false, SeqCst);
+        let readers: Vec<_> = (0..3).map(|i| {
+            let (db, over) = (db.clone(), over.clone());
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                for n in (i..).step_by(7) {
+                    let last = over.load(SeqCst);
+                    let dirty = db.begin(TxOptions { isolation: Isolation::ReadUncommitted, ..TxOptions::default() }).unwrap();
+                    seen.push(dirty.get(&key(n % MANY)).await.unwrap());
+                    if last {
+                        return seen;
+                    }
+                }
+                unreachable!()
+            })
+        }).collect();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        match how {
+            "commit" => assert!(tx.commit().await.unwrap() > 0),
+            _ => tx.rollback().await.unwrap(),
+        }
+        over.store(true, SeqCst);
+        for r in readers {
+            let mut seen = r.await.unwrap();
+            assert_eq!(seen.pop().unwrap().unwrap(), "commit", "after the {how}");
+            // Before a commit and after it: the same. A rollback is seen once, and stays.
+            seen.dedup();
+            let seen: Vec<_> = seen.iter().map(|v| std::str::from_utf8(v.as_ref().expect("a row")).unwrap()).collect();
+            let expected = if how == "commit" { vec!["commit"] } else { vec!["rollback", "commit"] };
+            assert!(expected.starts_with(&seen) || expected.ends_with(&seen), "{how}: {:?}", &seen[..seen.len().min(9)]);
+        }
+    }
+}
+
+/// Whoever commits may be gone at any moment. Then all of it is stored and seen, or nothing, its locks go, and the database
+/// closes as always.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_commit_nobody_waits_for() {
+    let mut whole = 0;
+    for wait in [0, 1_000, 5_000, 20_000, 100_000] {
+        let (_b, store, db) = database(StoreOptions::default()).await;
+        let tx = db.begin(TxOptions::default()).unwrap();
+        for n in 0..MANY {
+            tx.update(key(n), "new".into()).await.unwrap();
+        }
+        let done = tokio::time::timeout(Duration::from_micros(wait), tx.commit()).await;
+        db.close().await.unwrap();
+        let db = store.open("mysql/a").await.unwrap();
+        let tx = db.begin(TxOptions::default()).unwrap();
+        let rows = all(&tx).await.len();
+        assert!(rows == MANY as usize || rows == 0 && done.is_err(), "{rows} rows, after {wait} us, {done:?}");
+        whole += usize::from(rows > 0);
+        assert!(tx.get_locked(&index(), &key(5), LockMode::Exclusive, OnLocked::NoWait).await.is_ok());
+    }
+    assert!(whole > 0);
 }

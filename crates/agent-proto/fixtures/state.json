@@ -480,6 +480,7 @@
                   "label": "Acme",
                   "email": "ada@example.com",
                   "state": "ready",
+                  "refused_since": 1762000000000,
                   "created_at": 1762000000000,
                   "added_by": "own_ada"
                 },
@@ -1040,6 +1041,7 @@
                   "label": "Acme",
                   "email": "ada@example.com",
                   "state": "ready",
+                  "refused_since": 1762000000000,
                   "created_at": 1762000000000,
                   "added_by": "own_ada"
                 },
@@ -1601,6 +1603,7 @@
                   "label": "Acme",
                   "email": "ada@example.com",
                   "state": "ready",
+                  "refused_since": 1762000000000,
                   "created_at": 1762000000000,
                   "added_by": "own_ada"
                 },
@@ -2156,6 +2159,7 @@
                   "label": "Acme",
                   "email": "ada@example.com",
                   "state": "ready",
+                  "refused_since": 1762000000000,
                   "created_at": 1762000000000,
                   "added_by": "own_ada"
                 },
@@ -2716,6 +2720,7 @@
                   "label": "Acme",
                   "email": "ada@example.com",
                   "state": "ready",
+                  "refused_since": 1762000000000,
                   "created_at": 1762000000000,
                   "added_by": "own_ada"
                 },

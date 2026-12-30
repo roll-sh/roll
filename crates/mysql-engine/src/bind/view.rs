@@ -5,7 +5,7 @@
 use super::query::{LARGE, LARGEST, conjuncts, renamed};
 use super::*;
 use crate::catalog::{self, View};
-use crate::plan::Output;
+use crate::plan::{Origin, Output};
 use crate::planner::{From, Item, Tree};
 use crate::walk;
 use mysql_parser::ast::{ColumnName, Join, NamedTable, QueryBody, Select, SelectItem, StatementKind};
@@ -328,7 +328,7 @@ impl Binder<'_> {
                 self.copied = before;
             }
             sizes.push(size);
-            let mut o = Output { name: name.clone(), ty: e.ty.clone(), strength: e.strength, nullable: e.nullable, source: None };
+            let mut o = Output { name: name.clone(), ty: e.ty.clone(), strength: e.strength, nullable: e.nullable, source: None, origin: Origin::Computed };
             if let ast::ExprKind::Column(c) = &i.ast.kind {
                 o.source = self.source(c);
             }

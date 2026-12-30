@@ -18,12 +18,12 @@ import type { GatewayApi } from "@/lib/agents-gateway-api";
 import { compact, usd } from "@/lib/agents-gateway";
 import { showAgents } from "@/lib/agents-surface";
 import { codeShell } from "@/lib/code-shell";
-import { gatewaySigninsAt, MODEL_PROVIDERS, signinName, type ModelProvider } from "@/lib/model-access";
+import { accountTrouble, gatewaySigninsAt, MODEL_PROVIDERS, signinName, type ModelProvider } from "@/lib/model-access";
 import { confirmAction } from "@/components/confirm-dialog";
 import { Portrait } from "@/components/repo/avatar";
 import { AccountLogo, modelLogo } from "../account-logos";
 import { Menu } from "../menu";
-import { ACCOUNT_STATE, MarkChip, SubscriptionSignIn, tileClass } from "../model-access";
+import { MarkChip, SubscriptionSignIn, tileClass } from "../model-access";
 import { ago } from "../shared";
 import { cn, Popover, PopoverPopup, PopoverTrigger, Segmented, Select } from "../ui";
 import { Dialog, DialogSheet, DialogTitle } from "../ui/dialog";
@@ -210,7 +210,7 @@ type Act = (f: () => Promise<unknown>) => Promise<void>;
 const GOOGLE: readonly SubscriptionProvider[] = ["gemini-cli", "antigravity"];
 
 const resting = (a: GatewayAccount) => (a.state === "cooling" && a.cooling_until && a.cooling_until > Date.now() ? Math.max(1, Math.ceil((a.cooling_until - Date.now()) / 60_000)) : null);
-const dotOf = (a: GatewayAccount) => (a.state === "cooling" ? "bg-accent" : a.state === "failed" || a.state === "signed_out" ? "bg-danger" : a.state === "paused" ? "bg-faint" : "bg-ok");
+const dotOf = (a: GatewayAccount) => (a.state === "cooling" ? "bg-accent" : accountTrouble(a) ? "bg-danger" : a.state === "paused" ? "bg-faint" : "bg-ok");
 
 function Accounts({ me, owner, api, act, reload, switchable }: { me: GatewayMe; owner: string; api: GatewayApi; act: Act; reload: () => Promise<void>; switchable: boolean }) {
   const [again, setAgain] = useState<{ provider: ModelProvider; open: boolean; n: number } | null>(null);
@@ -234,7 +234,7 @@ function Accounts({ me, owner, api, act, reload, switchable }: { me: GatewayMe; 
           {me.accounts.map((a) => {
             const used = share.get(a.id) ?? 0;
             const rest = resting(a);
-            const failing = a.state === "failed" || a.state === "signed_out";
+            const trouble = accountTrouble(a);
             const provider = MODEL_PROVIDERS.find((p) => p.id === a.provider);
             return (
               <li key={a.id} className="flex items-center gap-3 py-3">
@@ -247,9 +247,9 @@ function Accounts({ me, owner, api, act, reload, switchable }: { me: GatewayMe; 
                     {signinName(a.provider)}
                     {a.email && <span className="text-muted"> · {a.email}</span>}
                   </p>
-                  <p className={cn("truncate text-[12px]", failing ? "text-danger" : "text-subtle")}>{failing ? (a.error ?? "Signed out: sign in again") : a.label ? `${a.label} subscription` : "Subscription"}</p>
+                  <p className={cn("truncate text-[12px]", trouble ? "text-danger" : "text-subtle")} title={trouble?.says}>{trouble ? trouble.says : a.label ? `${a.label} subscription` : "Subscription"}</p>
                 </div>
-                <span className="w-32 shrink-0 text-right text-[12px] text-muted max-sm:hidden">{a.state === "paused" ? "paused" : rest ? `resting ${rest} min` : failing ? ACCOUNT_STATE[a.state] : `${pct(used, all)} of the week`}</span>
+                <span className="w-32 shrink-0 text-right text-[12px] text-muted max-sm:hidden">{a.state === "paused" ? "paused" : rest ? `resting ${rest} min` : trouble ? trouble.word : `${pct(used, all)} of the week`}</span>
                 <span className="w-20 shrink-0 sm:w-36">
                   <Bar share={all ? used / all : 0} className={rest ? "bg-accent/70" : a.state === "paused" ? "bg-faint" : "bg-muted"} />
                 </span>

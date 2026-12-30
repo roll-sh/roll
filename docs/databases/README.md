@@ -527,7 +527,9 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   more beyond).
 - **A transaction over 8 MiB** spills to sorted files on the node. At commit they are merged into
   tables and uploaded, the manifest refers to them (`Tenant::advance_kept`), and then a small frame
-  names them. Its values from 32 KB on are in files beside those, packed as object storage gets them: merging leaves them
+  names them. What takes as long as there are rows (packing those files, letting go of locks, the commit or rollback of more
+  than 500) is done on a thread beside the statements', and the locks 500 at a time: a large `UPDATE` holds nobody else up
+  for it, and its owner's share of the cores has that time counted. Its values from 32 KB on are in files beside those, packed as object storage gets them: merging leaves them
   where they are, and the commit takes them up one at a time (`LargeWriter::bring`). A file is gone with the last who may
   read it, and all of them count for `spill_bytes` and `spill_bytes_all`. A disk that is full is error 1021.
   **These files aren't encrypted**, nor are those in which a statement keeps its rows: only rolld's own user can read them.
@@ -537,7 +539,7 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   A scan reads, and then locks: the step that gives a lock checks again that nobody has written or
   committed anything where the scan found nothing (`Ask::relies_on`).
 - **What the store takes of a node's memory is a sum of what it's given** (`StoreOptions`), however many databases
-  load at once (`kv-store/tests/memory.rs`): its cache, commits that aren't in tables yet up to twice `memtables_bytes`,
+  load at once (`kv-store/tests/memory.rs`): its cache, commits that aren't in tables yet up to twice `memtables_bytes` (below),
   and `work_bytes` for whatever writes tables. A flush takes what it writes of that, a merge or a large
   transaction's commit up to two tables and 32 MB. Each takes its most before it begins, and waits for it in
   turn; commits go on meanwhile. One that takes over 5 seconds, because its uploads hang, steps aside for the next, and
@@ -545,10 +547,21 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   ([docs/mysql](../mysql/README.md#what-a-node-gives-away)), and so do large values that are read: the statement is
   asked for the room before (`TxOptions::reads`), and the log has up to 64 MB on its way.
   rolld gives 2 × 166 MB and 250 MB on a node of 8 GB (`rolld/src/databases.rs`, `Room`).
+- **A commit takes its room in memory before it is made** (`kv-store/src/unflushed.rs`), until its rows are in tables: of
+  the node's twice `memtables_bytes`, an owner may have an eighth. When storage is behind, a transaction waits up to 10
+  seconds before its first lock or change, and up to 30 at its commit, but no longer than 2 there when somebody waits for
+  one of its locks or a table it used; for room in the log (64 MB on its way for all databases) up to 10. KILL ends each
+  of these waits. Then it is rolled back with error 1041, which says so: that is how it's meant when more is committed at
+  once than storage takes in that time. An owner whose tables storage doesn't take fills only their own part: three of
+  them leave half of the room for others' large commits, six none, and small commits still go on. What that costs, on a
+  node of 8 GB with the largest commits that stay in memory, 7.5 MB each and one after the other (30 December 2026, in turns
+  with a build without the bound): next to nothing, 8.7 s for 8.5 for an owner alone, and 40 at once were as fast, also while
+  three more hung, with 120 MB of such rows in memory at most and not 240 to 470. What a long reader keeps of rows that are
+  written out isn't counted, nor are the 1,000 rows a statement's plan looks at by itself.
 - **What one database can take from the others of its node** is bounded: 16 GiB of 64 for its large
   transactions on disk, 64 MiB for its locks, keys included, and 64 MiB of commits that aren't in
-  tables yet, after which its own commits wait. When the node has 512 MiB of those, only databases
-  with more than their share wait, so one whose uploads hang holds up only itself. A merge that takes
+  tables yet, after which its own commits wait (above). So one whose uploads hang holds up only its
+  owner's. A merge that takes
   longer than half a minute gives its turn to the next, up to four for each turn: if that many
   databases' uploads hang at once, the others' tables aren't merged until the storage client gives up
   (30 seconds for the log and manifests, three minutes for tables), and reads get slower, but nobody waits.
@@ -801,8 +814,14 @@ two products only once there are prices.
 - **Working time is counted and has no price**, as nothing has one yet. It is the processor time that a database's statements had on
   roll's nodes: from the command as it was read to the answer's rows, also of a statement that failed, was stopped, or whose
   client left. No waiting is in it (for a lock, storage, the client, a turn), and nothing roll does by itself: opening and closing,
-  merges, uploads. Both products mean the same by it, but roll mysql doesn't count it yet and says 0. TLS, the login, and for roll sqlite what rolld does beside SQLite's process
-  aren't in it.
+  merges, uploads. Both products mean the same by it. TLS, the login, and for roll sqlite what rolld does beside SQLite's process
+  aren't in it. For roll mysql neither are rolling back what a connection leaves open when it ends, and compressing an answer.
+- **To be settled before working time gets a price:** roll mysql bills the first piece of a command, until it first gives its
+  thread back, by the clock on the wall, and what comes after by the processor's. On a node with more to do than processors a
+  piece may wait in the middle, and that wait is billed: commands of 4 ms were told as five to six times what they had beside three
+  times as many busy threads as processors, and commands of 40 ms in eight pieces as about twice (debug build, one machine, a clock of
+  10 ms). To read the processor's clock from the start would cost point reads 2 to 3% (28
+  December 2026, x86-64 and arm64).
 - **Once rows have a price, working time needs one too.** A long function over few rows reads next to nothing and works for half a
   minute. And where roll can't learn how many rows a request read (roll sqlite's, whose process had to be ended), its working time is
   all there is.

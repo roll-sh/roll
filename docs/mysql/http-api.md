@@ -25,6 +25,9 @@ both databases share is [docs/databases/README.md](../databases/README.md). It f
   `X-Roll-Next-After: <cursor>`. Page by the header, never by counting rows.
 - **Nothing here wakes a database** except `query` and `schema`. There is no on or off to show: an
   unused database has nothing running, and `last_used_ms` says when it last had.
+- **A `query` whose client goes away is stopped**, as a statement of a MySQL connection is: what
+  it hasn't committed is rolled back. A commit that is on its way goes on, so a client that lost its
+  connection has to look before it sends a change again.
 
 | Code | Status | Meaning |
 | --- | --- | --- |
@@ -72,6 +75,12 @@ in the database. A name made here is 1–32 letters, digits, `-` or `_`, and not
 over this API run as. Passwords made here are always roll's own random ones
 (`rlmy_…`), and roll keeps only what is needed to check one, so a lost password is replaced, never
 read.
+
+**Whoever fills a database can be thrown out here.** A user with all of its memory or connections in use keeps others made in SQL
+from running anything (error 1041) and from logging in (1040). Deleting them or giving them a new password over this API, the
+dashboard or `roll mysql` works all the same, and ends their connections; `DROP USER` and `ALTER USER` do too. For the users made
+here some connections and a little memory are kept, so that they can still log in for that (docs/databases/mysql-users.md, "What
+differs from MySQL").
 
 **Restoring** keeps what the database held before as a deleted database of its own, named
 `<name>-before-restore`: undelete it within its days to look at it or go back.
@@ -153,7 +162,7 @@ interface Usage {                    // as roll sqlite's
   rows_written: number;
   commits: number;                   // transactions that wrote
   wakes: number;                     // times it was opened from object storage
-  work_ms: number;                   // working time. **Not counted yet: always 0**, here and in `by_day`. (roll sqlite's is.)
+  work_ms: number;                   // working time: processor time that its clients' statements had, no waiting in it. Counted, not charged for
   storage_bytes: number;             // now: data and kept history. Not what it shares with its parent, until that is gone for good
   by_day: { day: string; queries: number; rows_read: number; rows_written: number; commits: number; wakes: number; work_ms: number }[];
   cost: { storage_usd: number; rows_read_usd: number; rows_written_usd: number; total_usd: number } | null; // null while there are no prices

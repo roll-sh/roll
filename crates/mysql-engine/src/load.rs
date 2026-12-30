@@ -319,7 +319,7 @@ impl Session {
         self.transaction.holds = true;
         let start = self.transaction.tx.as_deref().expect("just opened").statement();
         let made = Table { name: the_file().name, columns, ..Table::NONE };
-        let mut file = File { sink, format, text: Vec::new(), at: 0, ended: false, kept: Kept::new(self.engine.room.clone()), rows: 0 };
+        let mut file = File { sink, format, text: Vec::new(), at: 0, ended: false, kept: Kept::new(self.killer.room(&self.engine)), rows: 0 };
         let out = self.load_rows(&mut file, l.skip_lines, made, &otherwise, &insert).await;
         self.forget_lent(&the_file());
         self.rows_before = 0;

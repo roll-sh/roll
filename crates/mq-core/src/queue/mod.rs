@@ -9,6 +9,7 @@ pub mod config;
 pub mod engine;
 pub mod letters;
 pub mod partitioned;
+mod passed;
 pub mod stream;
 pub(crate) mod unopened;
 
@@ -17,6 +18,7 @@ use crate::log::Log;
 use crate::message::MessageRef;
 use crate::value::FieldTable;
 pub use config::{Overflow, QueueConfig, QueueType};
+pub use passed::{Number, Passed};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::sync::Arc;
@@ -253,6 +255,19 @@ impl QueueShared {
         self.deleted.store(true, Ordering::Release);
     }
 
+    /// It's deleted here: wait until its row is, too, or can't be, but no longer than that. Nor when it's given
+    /// up: whoever starts a queue of this name here waits for this one to end.
+    pub async fn row_settled(&self, most: std::time::Duration) {
+        let (mut gone, mut stopping) = (self.row_gone.subscribe(), self.stopping.subscribe());
+        let settled = async {
+            tokio::select! {
+                _ = gone.wait_for(|g| g.is_some()) => {}
+                _ = stopping.wait_for(|s| *s) => {}
+            }
+        };
+        let _ = tokio::time::timeout(most, settled).await;
+    }
+
     /// Whoever looks for the queue's owner stops looking.
     pub fn give_up(&self) {
         self.stopping.send_replace(true);
@@ -333,7 +348,8 @@ pub enum StreamOffset {
 /// Rare commands box their large fields: a queue's mailbox allocates its first block of
 /// slots up front, so the enum's size is memory every idle queue pays for.
 pub enum QueueCmd {
-    Publish { msg: MessageRef, confirm: Option<ConfirmTicket>, reply: Option<oneshot::Sender<PublishResult>> },
+    /// `passed`: another node passed it on, or may have.
+    Publish { msg: MessageRef, confirm: Option<ConfirmTicket>, reply: Option<oneshot::Sender<PublishResult>>, passed: Option<Box<Passed>> },
     Consume { spec: Box<ConsumerSpec>, reply: oneshot::Sender<Result<()>> },
     Cancel { channel: ChannelId, tag: Arc<str>, reply: Option<oneshot::Sender<bool>> },
     Get { channel: ChannelId, no_ack: bool, reply: oneshot::Sender<Result<Option<Delivery>>> },
@@ -471,13 +487,13 @@ impl QueueHandle {
     }
 
     pub async fn publish(&self, msg: MessageRef, confirm: Option<ConfirmTicket>) -> Result<()> {
-        self.send(QueueCmd::Publish { msg, confirm, reply: None }).await
+        self.send(QueueCmd::Publish { msg, confirm, reply: None, passed: None }).await
     }
 
     /// Publish and wait for the queue's verdict (HTTP API, shovels).
     pub async fn publish_wait(&self, msg: MessageRef, confirm: Option<ConfirmTicket>) -> Result<PublishResult> {
         let (reply, rx) = oneshot::channel();
-        self.send(QueueCmd::Publish { msg, confirm, reply: Some(reply) }).await?;
+        self.send(QueueCmd::Publish { msg, confirm, reply: Some(reply), passed: None }).await?;
         rx.await.map_err(|_| self.gone())
     }
 

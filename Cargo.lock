@@ -1831,6 +1831,7 @@ name = "budget"
 version = "0.1.0"
 dependencies = [
  "parking_lot",
+ "rustix 1.1.5",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -2271,6 +2272,7 @@ dependencies = [
  "roll-fetch",
  "roll-keyring",
  "roll-net",
+ "roll-notify",
  "roll-secrets",
  "roll-workspace",
  "rsa 0.9.10",
@@ -2327,6 +2329,7 @@ dependencies = [
  "bytes",
  "flate2",
  "futures",
+ "libc",
  "memchr",
  "reqwest",
  "roll-crypto",
@@ -6292,7 +6295,9 @@ dependencies = [
  "mysql-types",
  "mysql_async",
  "object_store",
+ "parking_lot",
  "pg-storage",
+ "rand 0.8.8",
  "roll-crypto",
  "serde",
  "serde_json",
@@ -9461,6 +9466,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "roll-notify"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "code-sql",
+ "futures",
+ "hex",
+ "http-body-util",
+ "reqwest",
+ "roll-auth",
+ "roll-crypto",
+ "roll-keyring",
+ "roll-net",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "roll-oidc"
 version = "0.1.0"
 dependencies = [
@@ -9795,6 +9827,7 @@ dependencies = [
  "roll-keyshares",
  "roll-mcp",
  "roll-net",
+ "roll-notify",
  "roll-oidc",
  "roll-otlp",
  "roll-previews",

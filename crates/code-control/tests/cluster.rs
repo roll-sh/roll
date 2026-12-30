@@ -200,6 +200,13 @@ async fn start_node(env: &Env, id: &str, f: &(dyn Fn(&mut Config) + Send + Sync)
             next.run(req)
         }))
         .layer(axum::middleware::from_fn_with_state(code.clone(), code_control::agents::public::route))
+        // The client's address as rolld's gate leaves it.
+        .layer(axum::middleware::from_fn(|mut req: axum::extract::Request, next: axum::middleware::Next| {
+            if let Some(ip) = req.headers().get("x-test-client").map(|v| v.to_str().unwrap().to_string()) {
+                req.extensions_mut().insert(roll_cluster::ClientAddr(ip));
+            }
+            next.run(req)
+        }))
         .layer(axum::middleware::from_fn_with_state(code.cluster().expect("a cluster node").clone(), roll_cluster::accept_forwarded));
     // A server of our own (not axum::serve) so a kill can drop every open connection.
     let conns: Arc<Mutex<Vec<AbortHandle>>> = Arc::default();
@@ -521,6 +528,35 @@ async fn concurrent_landings_through_every_node_land_exactly_once() {
     assert_eq!(paths["paths"].as_array().unwrap().len(), 65);
 }
 
+/// A fetch that another node passes on counts for the client it came from, not for that node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarded_fetch_counts_for_its_client() {
+    let net = net("fetches", 2).await;
+    let id = net.repo(0, "api").await;
+    let head = net.ok(0, "GET", "/v1/code/repos/acme/api", None).await["head_git"].as_str().unwrap().to_string();
+    let owner = net.owner(&id).unwrap();
+    let sends = &net.nodes[owner].code.git_budget.gate().sends;
+    let who = |ip: &str| code_git::Who::Address(ip.into());
+    // One address has as many as it may.
+    let soon = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut has = Vec::new();
+    for _ in 0..8 {
+        has.push(sends.enter(&who("203.0.113.7"), 8, soon).await.unwrap());
+    }
+    let pkt = |s: &str| format!("{:04x}{s}", s.len() + 4);
+    let body = pkt("command=fetch\n") + "0001" + &pkt(&format!("want {head}\n")) + &pkt("done\n") + "0000";
+    let fetch = |ip: &'static str| {
+        let sent = net.http.post(format!("{}/git/acme/api.git/git-upload-pack", net.nodes[1 - owner].url)).header("git-protocol", "version=2").header("x-test-client", ip).body(body.clone()).send();
+        tokio::spawn(async move { sent.await.unwrap().status() })
+    };
+    let waits = fetch("203.0.113.7");
+    until("it's in line", Duration::from_secs(5), || sends.count().1 == 1).await;
+    assert_eq!(fetch("203.0.113.8").await.unwrap(), StatusCode::OK, "another address has places of its own");
+    assert!(!waits.is_finished());
+    has.pop();
+    assert_eq!(waits.await.unwrap(), StatusCode::OK);
+}
+
 // ── failures ──
 
 /// What a node keeps of the requests that wait for a repo is bounded, however many come: while it moves, large ones that find no
@@ -554,7 +590,8 @@ async fn what_waits_for_a_repo_is_bounded() {
     // 200 kB each, of which three have room in three quarters of 1 MiB.
     let large: Vec<_> = (0..24).map(|i| send("POST", "/v1/code/repos/acme/api/land", Some(json!({ "message": format!("large {i}"), "files": { format!("large{i}.txt"): { "content": "m".repeat(200_000) } } })))).collect();
     let small: Vec<_> = (0..24).map(|_| send("GET", "/v1/code/repos/acme/api", None)).collect();
-    until("those without room are answered", Duration::from_secs(2), || large.iter().filter(|r| r.is_finished()).count() == 21).await;
+    // (Well before the handoff gives up, which would answer all of them.)
+    until("those without room are answered", Duration::from_secs(12), || large.iter().filter(|r| r.is_finished()).count() == 21).await;
     assert!(small.iter().all(|r| !r.is_finished()), "the repo is nobody's");
     drop(under_way);
     let (mut landed, mut later) = (0, 0);

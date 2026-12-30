@@ -3,6 +3,7 @@ import { useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { GROUPS, PRODUCTS, productBySlug, productHref, type Product } from "@/lib/marketing";
 import type { OwnStars } from "@/lib/own-stars";
+import { useSignedInHere } from "@/lib/signed-in-here";
 import { AgentsArt, AppsArt, CodeArt, PreviewsArt } from "./art/build";
 import { NosqlArt, PostgresArt, RedisArt, SearchArt, StorageArt } from "./art/data";
 import { QueuesArt, StreamsArt, TasksArt } from "./art/messaging";
@@ -131,6 +132,7 @@ function Featured({ p, fresh, live }: { p: Product; fresh: boolean; live: boolea
 
 /** Where to start, what to read, what to wire in, and the CLI in a terminal. */
 export function DevelopersPanel() {
+  const inside = useSignedInHere();
   return (
     <div className={GRID}>
       <div className="flex min-w-0 flex-col">
@@ -139,7 +141,7 @@ export function DevelopersPanel() {
             <div key={col.name} className="min-w-0">
               <p className={`px-2.5 ${EYEBROW}`}>{col.name}</p>
               <ul className="mt-3">
-                {col.links.map((l) => (
+                {col.links.filter((l) => !inside || l.href !== "/signin").map((l) => (
                   <li key={l.title}>
                     <Row {...l} />
                   </li>
@@ -192,6 +194,7 @@ function Cli() {
  * the two ways in pinned at the bottom.
  */
 export function MobileSheet({ open, id, stars, onNavigate }: { open: boolean; id: string; stars: OwnStars; onNavigate: () => void }) {
+  const inside = useSignedInHere();
   const item = `flex items-center gap-2.5 rounded-lg py-2.5 text-[15px] text-fg ${FOCUS}`;
   return (
     <div
@@ -249,11 +252,13 @@ export function MobileSheet({ open, id, stars, onNavigate }: { open: boolean; id
         <InstallCommand className="mt-2" />
       </nav>
       <div className="grid grid-cols-2 gap-3 border-t border-line px-5 py-4 sm:px-8">
-        <Link href="/signin" className={`rounded-lg border border-line-2 py-2.5 text-center text-[14px] font-medium text-fg ${FOCUS}`}>
-          Sign in
-        </Link>
-        <Link href="/dashboard" className={`rounded-lg bg-fg py-2.5 text-center text-[14px] font-medium text-bg ${FOCUS}`}>
-          Get started
+        {!inside && (
+          <Link href="/signin" className={`rounded-lg border border-line-2 py-2.5 text-center text-[14px] font-medium text-fg ${FOCUS}`}>
+            Sign in
+          </Link>
+        )}
+        <Link href="/dashboard" className={`rounded-lg bg-fg py-2.5 text-center text-[14px] font-medium text-bg ${inside ? "col-span-2" : ""} ${FOCUS}`}>
+          {inside ? "Dashboard" : "Get started"}
         </Link>
       </div>
     </div>

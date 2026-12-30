@@ -1,10 +1,11 @@
-import { Cable, ChartNoAxesColumn, ChevronsUpDown, CircleUserRound, Download, KeyRound, LogOut, Plus, Settings, UserRound, Users } from "lucide-react";
+import { Bell, Cable, ChartNoAxesColumn, ChevronsUpDown, CircleUserRound, Globe, KeyRound, LogOut, Plus, Settings, UserRound, Users } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
-import { useCallback, useRef, useState, type KeyboardEvent } from "react";
+import { Suspense, useCallback, useRef, useState, type KeyboardEvent } from "react";
 import { useSession } from "@/lib/accounts-session";
 import { useOperatorToken } from "@/lib/code-token";
 import { Link } from "@/components/link";
-import { useOrgs } from "@/lib/org-scope";
+import { scopedOrg, useOrgs } from "@/lib/org-scope";
+import { notificationsPage } from "@/lib/notifications-api";
 import { openNewOrg, openOrg } from "../orgs/org-sheet-open";
 import { Portrait } from "../repo/avatar";
 import { useSigninHref } from "@/lib/signin-href";
@@ -13,9 +14,11 @@ import { useShownOwner } from "../agents/use-connection";
 import { openGatewayMe } from "../agents/gateway/popup-state";
 import { useDismiss, walkArrows } from "@/components/menu-keys";
 import { signOutHere } from "../sign-out-here";
+import { onDemand } from "../on-demand";
 import { formatUsd } from "@/lib/billing-api";
 import { useContextBilling } from "@/lib/billing-summary";
 
+const DownloadApp = onDemand(() => import("./download-app").then((m) => m.DownloadApp));
 const item = "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[12.5px] transition-colors hover:bg-fg/[0.05]";
 
 /**
@@ -30,7 +33,9 @@ export function AccountMenu() {
   const user = session.status === "signed_in" ? session.user : null;
   const operator = useOperatorToken();
   const billing = useContextBilling();
-  const { orgs } = useOrgs();
+  const context = useOrgs();
+  const { orgs } = context;
+  const org = scopedOrg(context);
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -63,6 +68,8 @@ export function AccountMenu() {
     <div ref={ref} className="relative mt-1" onKeyDown={keys}>
       <button
         ref={trigger}
+        onPointerEnter={DownloadApp.warm}
+        onFocus={DownloadApp.warm}
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
         data-account
@@ -121,6 +128,11 @@ export function AccountMenu() {
         <Link href="/dashboard/access" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
           <KeyRound className="size-3.5" /> Connections
         </Link>
+        {user && (
+          <Link href={notificationsPage(org ? { org: org.name } : "me")} onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
+            <Bell className="size-3.5" /> Notifications
+          </Link>
+        )}
         <button
           onClick={() => {
             setOpen(false);
@@ -144,10 +156,14 @@ export function AccountMenu() {
         >
           <Settings className="size-3.5" /> Agent settings
         </button>
-        {/* Not on a phone, nor in the app itself. */}
-        <Link href="/download" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg max-md:hidden desktop:hidden`}>
-          <Download className="size-3.5" /> Get the desktop app
+        {/* What roll.sh shows everyone; typed, that address comes here. The app has no use for it. */}
+        <Link href="/" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg desktop:hidden`}>
+          <Globe className="size-3.5" /> Homepage
         </Link>
+        {/* Not on a phone, nor in the app itself. Its place is kept while its code comes. */}
+        <div className="hidden min-h-[48.75px] computer:flow-root">
+          <Suspense>{(open || DownloadApp.here()) && <DownloadApp onPick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`} />}</Suspense>
+        </div>
         <button
           onClick={() => {
             setOpen(false);

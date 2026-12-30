@@ -48,10 +48,9 @@ pub struct Config {
     /// Of those, from one network (an IPv4 address, an IPv6 /64); its others wait for their turn.
     pub max_handshakes_each: usize,
     /// How long statements and transactions may go on when their database moves to another node or
-    /// this one stops.
+    /// this one stops. (A move keeps the database's other clients waiting for a third of it at most.)
     pub grace: Duration,
-    /// And how long of that a client may say nothing inside its transaction: everybody else of the
-    /// database waits for it.
+    /// And how long of that a client may say nothing inside its transaction: a move waits for it.
     pub idle_grace: Duration,
     /// Idle connections of a stopping node close over this long, so that not all come back at once.
     pub spread: Duration,
@@ -121,6 +120,8 @@ pub(crate) struct Account {
     pub most: u32,
     pub who: Option<Who>,
     pub max_connections: u32,
+    /// The API made it.
+    pub owners: bool,
 }
 
 impl Known {
@@ -132,7 +133,9 @@ impl Known {
         if l.locked || l.require_tls && !tls {
             return None;
         }
-        Some(Account { host: l.host.clone(), id: l.id, verifier, most: l.max_connections, who: None, max_connections: self.max_connections })
+        // The last hundredth of them is for the API's users: whoever else takes all there are doesn't keep the owner out.
+        let kept = if l.owners { 0 } else { self.max_connections / 100 };
+        Some(Account { host: l.host.clone(), id: l.id, verifier, most: l.max_connections, who: None, max_connections: self.max_connections - kept, owners: l.owners })
     }
 }
 
@@ -199,7 +202,7 @@ pub struct Lease<E: Engine> {
     node: Arc<Node<E>>,
     slot: Arc<Slot<E>>,
     db: Arc<E::Database>,
-    leaving: CancellationToken,
+    round: Arc<Round>,
     tenure: Option<Weak<dyn Tenure>>,
 }
 
@@ -211,9 +214,20 @@ impl<E: Engine> Deref for Lease<E> {
 }
 
 impl<E: Engine> Lease<E> {
-    /// Resolves when the database is about to leave this node.
+    /// Resolves when whoever isn't in the middle of something should let go of the database: it is to leave
+    /// this node.
     pub async fn leaving(&self) {
-        self.leaving.cancelled().await
+        self.round.leaving.cancelled().await
+    }
+
+    /// Resolves when it leaves, whatever goes on.
+    pub async fn over(&self) {
+        self.round.over.cancelled().await
+    }
+
+    /// Which of the database's rounds this is of.
+    pub(crate) fn round(&self) -> u32 {
+        self.round.number
     }
 
     /// The database's stay here, which is over once this can't be upgraded. `None`: nobody else serves it.
@@ -249,18 +263,54 @@ struct Slot<E: Engine> {
     released: Mutex<Instant>,
 }
 
+/// Those who began to use a loaded database, until it was to leave this node: whoever holds it open holds
+/// their round. When it can't leave yet, others begin another ([`Node::clear`]).
+struct Round {
+    /// From 1 on.
+    number: u32,
+    /// Nobody new uses the database here, and who can lets go of it.
+    leaving: CancellationToken,
+    /// And everybody else of this round too.
+    over: CancellationToken,
+    /// Of every round.
+    all_over: CancellationToken,
+}
+
+impl Round {
+    fn new(number: u32, all_over: CancellationToken) -> Arc<Round> {
+        Arc::new(Round { number, leaving: CancellationToken::new(), over: all_over.child_token(), all_over })
+    }
+}
+
 enum State<E: Engine> {
     New,
     Open {
         db: Arc<E::Database>,
         tenure: Option<Arc<dyn Tenure>>,
-        /// It is on its way to another node: nobody new uses it here.
-        leaving: CancellationToken,
+        round: Arc<Round>,
         /// Ends whoever watches over it.
         closed: CancellationToken,
     },
     /// Not this slot any more: the next opening makes one.
     Over,
+}
+
+impl<E: Engine> Slot<E> {
+    /// From here on nobody new uses the database, and who has nothing open lets go of it.
+    async fn turn_away(&self) {
+        if let State::Open { round, .. } = &*self.state.lock().await {
+            round.leaving.cancel();
+        }
+    }
+
+    /// Others may use it again. What is left of those who were there: they are gone once that can't be
+    /// upgraded. `None`: it isn't open any more.
+    async fn let_in(&self) -> Option<Weak<Round>> {
+        let mut state = self.state.lock().await;
+        let State::Open { round, .. } = &mut *state else { return None };
+        let next = Round::new(round.number + 1, round.all_over.clone());
+        Some(Arc::downgrade(&std::mem::replace(round, next)))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -322,19 +372,19 @@ impl<E: Engine> Node<E> {
             let slot = self.loaded.lock().entry(id.to_string()).or_insert_with(|| Arc::new(Slot { id: id.to_string(), state: tokio::sync::Mutex::new(State::New), uses: AtomicUsize::new(0), released: Mutex::new(Instant::now()) })).clone();
             let state = slot.state.lock().await;
             match &*state {
-                State::Open { db, leaving, tenure, .. } if !leaving.is_cancelled() => {
-                    let lease = self.lease(&slot, db, leaving, tenure.as_ref());
+                State::Open { db, round, tenure, .. } if !round.leaving.is_cancelled() => {
+                    let lease = self.lease(&slot, db, round, tenure.as_ref());
                     drop(state);
                     if self.engine.is_current(id, &lease.db).await {
                         return Ok(lease);
                     }
                     // On a task of its own too: it isn't left half closed.
-                    let (node, slot, leaving) = (self.clone(), slot.clone(), lease.leaving.clone());
+                    let (node, slot) = (self.clone(), slot.clone());
                     drop(lease);
-                    let _ = tokio::spawn(async move { node.let_go(&slot, leaving, "its data is elsewhere now").await }).await;
+                    let _ = tokio::spawn(async move { node.let_go(&slot, "its data is elsewhere now").await }).await;
                 }
                 State::Open { .. } => {
-                    // Moving away. Once it is gone, ask where it is now.
+                    // Moving away. Once it is gone, ask where it is now; or it goes on here for a while.
                     drop(state);
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -359,9 +409,9 @@ impl<E: Engine> Node<E> {
         }
     }
 
-    fn lease(self: &Arc<Self>, slot: &Arc<Slot<E>>, db: &Arc<E::Database>, leaving: &CancellationToken, tenure: Option<&Arc<dyn Tenure>>) -> Lease<E> {
+    fn lease(self: &Arc<Self>, slot: &Arc<Slot<E>>, db: &Arc<E::Database>, round: &Arc<Round>, tenure: Option<&Arc<dyn Tenure>>) -> Lease<E> {
         slot.uses.fetch_add(1, Ordering::SeqCst);
-        Lease { node: self.clone(), slot: slot.clone(), db: db.clone(), leaving: leaving.clone(), tenure: tenure.map(Arc::downgrade) }
+        Lease { node: self.clone(), slot: slot.clone(), db: db.clone(), round: round.clone(), tenure: tenure.map(Arc::downgrade) }
     }
 
     /// Load the database of a new slot. `None`: somebody else did, or the slot is over.
@@ -392,12 +442,12 @@ impl<E: Engine> Node<E> {
             }
         };
         tracing::info!(db = slot.id, ms = began.elapsed().as_millis() as u64, "mysql: database loaded");
-        let (leaving, closed) = (CancellationToken::new(), CancellationToken::new());
+        let (round, closed) = (Round::new(1, CancellationToken::new()), CancellationToken::new());
         let ending = tenure.as_ref().map(|t| t.ending());
-        let lease = self.lease(slot, &db, &leaving, tenure.as_ref());
+        let lease = self.lease(slot, &db, &round, tenure.as_ref());
         let (node, watched, watching, done) = (self.clone(), slot.clone(), Arc::downgrade(&db), closed.clone());
         let weak = tenure.as_ref().map(Arc::downgrade);
-        *state = State::Open { db, tenure, leaving: leaving.clone(), closed };
+        *state = State::Open { db, tenure, round, closed };
         let tenure = weak;
         tokio::spawn(async move {
             let Some(db) = watching.upgrade() else { return };
@@ -419,16 +469,22 @@ impl<E: Engine> Node<E> {
                     }
                 }
             };
-            tokio::select! {
+            let moves = async {
+                ending.await;
+                node.clear(&watched, tenure).await
+            };
+            let lost = tokio::select! {
                 // In this order: an unload looks to `lost` like a takeover, from when it begins.
                 biased;
-                _ = done.cancelled() => {}
-                _ = ending => {
-                    drop(db);
-                    node.move_away(&watched, leaving, tenure).await
-                }
-                _ = db.lost() => node.let_go(&watched, leaving, "it can't go on here: another node took it over, or storage didn't confirm a commit").await,
-                _ = looks => node.let_go(&watched, leaving, "its data is elsewhere now").await,
+                _ = done.cancelled() => return,
+                _ = moves => None,
+                _ = db.lost() => Some("it can't go on here: another node took it over, or storage didn't confirm a commit"),
+                _ = looks => Some("its data is elsewhere now"),
+            };
+            drop(db);
+            match lost {
+                None => _ = node.close(&watched, Close::Now).await,
+                Some(why) => node.let_go(&watched, why).await,
             }
         });
         Ok(Some(lease))
@@ -436,10 +492,10 @@ impl<E: Engine> Node<E> {
 
     /// What is open isn't the database any more: nothing of it is written, and who is in the middle of
     /// something there hears so.
-    async fn let_go(&self, slot: &Arc<Slot<E>>, leaving: CancellationToken, why: &str) {
+    async fn let_go(&self, slot: &Arc<Slot<E>>, why: &str) {
         tracing::warn!(db = slot.id, why, "mysql: a database is let go");
-        leaving.cancel();
-        self.disconnect_awake(&slot.id, Why::Shutdown);
+        slot.turn_away().await;
+        self.end_all(slot).await;
         self.close(slot, Close::Lost).await;
     }
 
@@ -477,36 +533,94 @@ impl<E: Engine> Node<E> {
         true
     }
 
-    /// The database goes to another node: its sessions sleep (they wake there), what is open may
-    /// end within `grace` (`idle_grace` if its client is silent), and the rest is closed. Without waiting, if it is another node's already.
-    async fn move_away(&self, slot: &Arc<Slot<E>>, leaving: CancellationToken, tenure: Option<Weak<dyn Tenure>>) {
-        leaving.cancel();
-        let ours = || tenure.as_ref().is_none_or(|t| t.upgrade().is_some_and(|t| t.holds()));
-        let began = Instant::now();
-        while slot.uses.load(Ordering::SeqCst) > 0 && ours() && began.elapsed() < self.cfg.grace {
+    /// The database goes to another node: until nobody uses it here any more.
+    ///
+    /// Nobody begins anything, and who has nothing open sleeps, to wake there. That takes milliseconds. If somebody is
+    /// in the middle of something for longer, the others don't wait for all of it: after a tenth of `grace` they go
+    /// on here as ever, for most of the rest. Then nobody begins anything again, and what isn't over with `grace` is
+    /// closed. (Sooner, if its client is silent for `idle_grace`.) First what was in the way from the beginning: the others
+    /// may wait for its locks, and end well then. If all that was in the way is over before that, it's tried once more, for a
+    /// moment.
+    ///
+    /// Nobody has any time if it is another node's already.
+    async fn clear(&self, slot: &Arc<Slot<E>>, tenure: Option<Weak<dyn Tenure>>) {
+        let (began, grace) = (Instant::now(), self.cfg.grace);
+        let goes_on = || slot.uses.load(Ordering::SeqCst) > 0 && tenure.as_ref().is_none_or(|t| t.upgrade().is_some_and(|t| t.holds()));
+        let a_moment = async || {
             if began.elapsed() >= self.cfg.idle_grace && let Some(c) = self.peers.get(&slot.id) {
                 c.shut_idle(self.cfg.idle_grace, Why::Shutdown);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let (mut tries, last) = ([grace / 10, grace / 40].into_iter(), grace * 4 / 5);
+        let mut earlier = Vec::new();
+        loop {
+            slot.turn_away().await;
+            let until = tries.next().map(|long| began.elapsed() + long).filter(|until| *until < last).unwrap_or(grace);
+            while goes_on() && began.elapsed() < until {
+                a_moment().await;
+            }
+            if !goes_on() || until == grace {
+                break;
+            }
+            let Some(in_the_way) = slot.let_in().await else { return };
+            while goes_on() && began.elapsed() < last && (tries.len() == 0 || in_the_way.strong_count() > 0) {
+                a_moment().await;
+            }
+            earlier.push(in_the_way);
+        }
+        if goes_on() && !earlier.is_empty() {
+            for round in earlier.iter().filter_map(Weak::upgrade) {
+                round.over.cancel();
+            }
+            if let Some(c) = self.peers.get(&slot.id) {
+                // (Rounds count from 1.)
+                c.shut_awake(earlier.len() as u32, Why::Shutdown);
+            }
+            while goes_on() && began.elapsed() < grace + grace / 10 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
         if slot.uses.load(Ordering::SeqCst) > 0 {
-            self.disconnect_awake(&slot.id, Why::Shutdown);
+            self.end_all(slot).await;
             unused(slot, Duration::from_secs(5)).await;
         }
-        self.close(slot, Close::Now).await;
+    }
+
+    /// Whoever still uses a database is to end now, whatever they do.
+    async fn end_all(&self, slot: &Slot<E>) {
+        if let State::Open { round, .. } = &*slot.state.lock().await {
+            round.all_over.cancel();
+        }
+        self.disconnect_awake(&slot.id, Why::Shutdown);
+    }
+
+    /// Whether a connection that comes from another node is served here although this one's lease ends: the
+    /// database is loaded, and its clients go on for now. While nobody may begin anything, it waits for what comes.
+    pub async fn goes_on(&self, id: &str) -> bool {
+        loop {
+            let Some(slot) = self.loaded.lock().get(id).cloned() else { return false };
+            match &*slot.state.lock().await {
+                State::Open { tenure, .. } if self.stopping.is_cancelled() || tenure.as_ref().is_some_and(|t| !t.holds()) => return false,
+                State::Open { round, .. } if !round.leaving.is_cancelled() => return true,
+                State::Open { .. } => {}
+                State::New | State::Over => return false,
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Close the connections that hold a database open; those asleep stay.
     fn disconnect_awake(&self, id: &str, why: Why) {
         if let Some(c) = self.peers.get(id) {
-            c.shut(None, true, why);
+            c.shut_awake(u32::MAX, why);
         }
     }
 
     /// Close every connection of a database, or of one of its users (deleted, say).
     pub fn disconnect(&self, id: &str, user: Option<&str>) {
         if let Some(c) = self.peers.get(id) {
-            c.shut(user, false, Why::Killed);
+            c.shut(user, Why::Killed);
         }
     }
 
@@ -537,7 +651,7 @@ impl<E: Engine> Node<E> {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         for c in self.peers.all() {
-            c.shut(None, false, Why::Shutdown);
+            c.shut(None, Why::Shutdown);
         }
         let slots: Vec<_> = self.loaded.lock().values().cloned().collect();
         futures::stream::iter(slots)

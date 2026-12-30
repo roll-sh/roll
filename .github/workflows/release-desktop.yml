@@ -82,6 +82,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ROLL_VERIFY: '1'
         run: node scripts/stage-cli.ts x64 arm64
+      # What fpm calls to make an .rpm and an Arch package.
+      - name: Packaging tools
+        if: matrix.os == 'linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy rpm libarchive-tools
       - name: Package
         if: matrix.os != 'mac' || github.event_name != 'push'
         working-directory: apps/desktop
@@ -123,6 +127,25 @@ jobs:
             win) node scripts/check-start.ts release/win-unpacked/roll-desktop.exe ;;
             linux) xvfb-run -a node scripts/check-start.ts release/linux-unpacked/roll-desktop ;;
           esac
+      # Each package goes in with its own system's package manager, on that system as it is today, and
+      # finds every library: a dependency a distribution has renamed or dropped fails here.
+      # With only what each asks for, so a library it forgot is missing here and not on someone's computer.
+      - name: The packages install
+        if: matrix.os == 'linux'
+        working-directory: apps/desktop/release
+        run: |
+          installs() {
+            echo "::group::$1"
+            docker run --rm -v "$PWD:/files:ro" "$1" bash -euc "$2"'
+              test -x /usr/bin/roll-desktop
+              /opt/roll/resources/bin/roll --version
+              missing=$(ldd /opt/roll/roll-desktop | grep "not found" || true)
+              [[ -z $missing ]] || { echo "$missing"; exit 1; }'
+            echo "::endgroup::"
+          }
+          installs archlinux:latest 'pacman -Syu --noconfirm >/dev/null; pacman -U --noconfirm /files/roll-*-linux-x64.pacman'
+          installs fedora:latest 'dnf install -qy --setopt=install_weak_deps=False /files/roll-*-linux-x86_64.rpm'
+          installs ubuntu:24.04 'apt-get update -qq; apt-get install -qqy --no-install-recommends /files/roll-*-linux-amd64.deb'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: desktop-${{ matrix.os }}

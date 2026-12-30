@@ -243,6 +243,8 @@ pub struct LoginRecord {
     pub require_tls: bool,
     /// 0: as many as the database may have.
     pub max_connections: u32,
+    /// The API made it: the database's owner did, or somebody who may for them.
+    pub owners: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -630,7 +632,7 @@ impl Draft<'_> {
         let Some(a) = self.new.accounts.get(who).filter(|a| a.managed.is_none()) else { return };
         self.put.retain(|l| l.id != a.id);
         self.put.push(LoginRecord {
-            id: a.id, user: who.user.clone(), host: who.host.clone(), verifier, locked: a.locked, require_tls: a.require_tls, max_connections: a.max_user_connections,
+            id: a.id, user: who.user.clone(), host: who.host.clone(), verifier, locked: a.locked, require_tls: a.require_tls, max_connections: a.max_user_connections, owners: false,
         });
     }
 
@@ -658,7 +660,13 @@ impl Draft<'_> {
             let ids: BTreeSet<u64> = self.new.accounts.values().map(|a| a.id).collect();
             self.old.accounts.values().filter(|a| a.managed.is_none() && !ids.contains(&a.id)).map(|a| a.id).collect()
         };
-        let tx = self.accounts.db.begin(TxOptions::default()).map_err(from_store)?;
+        // Counted, whether there is room or not: whoever fills the database must not keep others from throwing them out. It stays
+        // little: one change at a time, and past `tx_memory` it goes to disk.
+        let grow = kv_store::Grow(Arc::new(|hold, n| {
+            hold.must_grow(n);
+            Ok(())
+        }));
+        let tx = self.accounts.db.begin(TxOptions { grow: Some(grow), ..TxOptions::default() }).map_err(from_store)?;
         for who in self.old.accounts.keys().filter(|w| !self.new.accounts.contains_key(w)) {
             tx.load(key(who).into(), None).await.map_err(from_store)?;
         }
@@ -708,7 +716,7 @@ mod tests {
     use super::*;
 
     fn record(host: &str) -> LoginRecord {
-        LoginRecord { id: 1, user: "u".into(), host: host.into(), verifier: Verifier::Is([7; 32]), locked: false, require_tls: false, max_connections: 0 }
+        LoginRecord { id: 1, user: "u".into(), host: host.into(), verifier: Verifier::Is([7; 32]), locked: false, require_tls: false, max_connections: 0, owners: false }
     }
 
     #[test]

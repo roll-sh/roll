@@ -11,7 +11,7 @@ use bytes::Bytes;
 use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
 use mysql_parser::print::{self, Style};
 use mysql_types::func::Volatility;
-use mysql_types::{Charset, Coercibility, Collation, Decimal, Kind, Value};
+use mysql_types::{Charset, Coercibility, Collation, Decimal, Kind, Value, cast};
 
 /// What one takes to bind, in steps of some nanoseconds.
 const EXPRESSION: usize = 1 << 9;
@@ -290,7 +290,15 @@ impl Binder<'_> {
             A::Cast { at_zone: Some(_), .. } => return Err(Error::unsupported("AT TIME ZONE").into()),
             A::Cast { expr, ty, .. } => {
                 let mut a = self.cast_operand(expr, ty)?;
-                let ty = self.types.cast_type(ty)?;
+                let mut ty = self.types.cast_type(ty)?;
+                // (A new table's column is as wide as what is cast, if no length is said.)
+                if self.makes_columns && ty.length == u32::MAX && !a.ty.is_blob() && a.ty.kind != Kind::Json {
+                    let bytes = if ty.is_binary() && (a.ty.is_string() || matches!(a.ty.kind, Kind::Enum | Kind::Set)) { a.ty.charset().max_len() } else { 1 };
+                    // (MySQL writes a small number with an exponent where it isn't short enough otherwise. Here it has all its zeros:
+                    // -0.0000000000000012345678901234568.)
+                    let width = if a.ty.is_real() { 34 } else { cast::text_width(&a.ty) };
+                    ty = Type::varchar(width.saturating_mul(bytes), ty.collation);
+                }
                 // (Also to the type it has: a quotient has no more digits than that says then.)
                 if a.ty == ty {
                     self.cut(&mut a);
@@ -825,7 +833,7 @@ impl Binder<'_> {
         let is_looked_up = is_found && !is_union && b.clause == "field list" && !b.tables.is_empty() && b.subqueries[query].free;
         let exact = Type::decimal(65, 30);
         let mut types = columns.iter().map(|c| &c.ty);
-        let mut left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
+        let left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
             (Some(e), _) => Ok(e),
             // (Prepared anew it is a DECIMAL beside any number.)
             (None, Some(ty)) if by_column => self.expr_as(w, if ty.is_numeric() && self.is_prepared_anew(w) { &exact } else { ty }),
@@ -839,10 +847,6 @@ impl Binder<'_> {
         }).collect::<Bound<Vec<_>>>()?;
         if columns.len() != left.len() {
             return Err(Error::new(1241, format!("Operand should contain {} column(s)", left.len())).into());
-        }
-        // `IF(id > 0, 1 / 3, 5.5) NOT IN (SELECT …)` of a change: what a choice hands on of constants has the digits the choice shows.
-        if stands == Stands::Not && is_found && !is_fixed && !anew && !reads_only && self.block().subqueries[query].free && let [e] = &mut left[..] {
-            crate::digits::as_chosen(e);
         }
         // (An ENUM is the number of its member beside what is kept.)
         let is_member = as_text && matches!((&left[..], &columns[..]), ([e], [c]) if matches!(e.ty.kind, Kind::Enum | Kind::Set) && c.ty.is_numeric());

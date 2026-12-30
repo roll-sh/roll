@@ -305,6 +305,33 @@ async fn a_forward_without_room_goes_once() {
     assert_eq!(client().get(a.url(&format!("/r/{key}/flaky"))).send().await.unwrap().text().await.unwrap(), "ok 0 bytes");
 }
 
+/// A body that takes long to arrive is passed on as it comes, whole, and others have its place meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_that_takes_long_gives_up_its_place() {
+    let (_env, a, _b) = pair_with("fwd_slow", |c| c.keep = 1 << 20).await;
+    let key = key_for(&["a", "b"], "b", "repo");
+    let data = pattern(500_000);
+    let (first, rest) = data.split_at(1000);
+    let (send, pieces) = tokio::sync::mpsc::unbounded_channel::<Result<Vec<u8>, std::io::Error>>();
+    send.send(Ok(first.to_vec())).unwrap();
+    let body = reqwest::Body::wrap_stream(futures::stream::unfold(pieces, |mut p| async move { p.recv().await.map(|v| (v, p)) }));
+    let slow = tokio::spawn(client().post(a.url(&format!("/r/{key}/upload"))).header("content-length", data.len()).body(body).send());
+    let place = || async { matches!(a.cluster.keep(Body::from(vec![0; 700_000]), 1 << 20).await, Ok(roll_cluster::Keep::Whole(_))) };
+    let began = Instant::now();
+    // (Not asked over and over: asking takes the room itself for a moment, and the body would find none.)
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!place().await, "it has a place at first");
+    while !place().await {
+        assert!(began.elapsed() < Duration::from_secs(9), "it keeps its place");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    send.send(Ok(rest.to_vec())).unwrap();
+    drop(send);
+    let resp = slow.await.unwrap().unwrap();
+    assert_eq!((resp.status(), resp.headers()["x-echo-node"].to_str().unwrap()), (StatusCode::OK, "b"));
+    assert!(resp.bytes().await.unwrap() == data, "it arrives whole");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn streams_large_bodies_both_ways() {
     let (_env, a, _b) = pair("fwd_large").await;

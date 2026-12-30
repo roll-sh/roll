@@ -8,13 +8,14 @@
 //! protocol subscribers get whole chunks of consecutive entries ([`ChunkSink`]), and publishing
 //! ids are tracked per publisher reference so retried publishes are deduplicated.
 
+use super::passed::{Known, Numbers};
 use super::*;
 use crate::error::{AmqpError, NOT_IMPLEMENTED};
 use crate::log::Log;
 use crate::message::{Message, Properties};
 use crate::value::{DecodeError, DecodeResult, FieldValue, get_longstr, get_shortstr, get_u8, get_u16, get_u32, get_u64, put_longstr, put_shortstr, take};
-use bytes::{BufMut, Bytes, BytesMut};
-use std::collections::{HashMap, VecDeque};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Weak;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -35,6 +36,9 @@ pub const MAX_CHUNK_ENTRIES: usize = u16::MAX as usize;
 /// Opens a native entry. A stored message starts with its exchange name as a short string, and
 /// no 255-byte exchange name starts with NUL.
 const NATIVE_MAGIC: [u8; 3] = [0xFF, 0x00, 0x01];
+
+/// The offset of an entry that isn't written yet.
+const NOT_YET: u64 = u64::MAX;
 
 /// One stored stream entry.
 #[derive(Clone, Debug)]
@@ -150,6 +154,8 @@ impl Native {
             }
         }
         let amqp = get_longstr(&mut b)?;
+        // What's behind it isn't the client's ([`Entry::read`]).
+        let raw = raw.slice(..raw.len() - b.len());
         Ok(Native { raw, amqp, received_ms, filter, writer, view })
     }
 
@@ -176,11 +182,20 @@ impl Native {
 
 impl Entry {
     pub fn decode(raw: Bytes) -> DecodeResult<Entry> {
-        if raw.starts_with(&NATIVE_MAGIC) {
-            Native::decode(raw).map(Entry::Native)
+        Self::read(raw).map(|(e, _)| e)
+    }
+
+    /// An entry of the log, and its number if another node had passed it on.
+    fn read(raw: Bytes) -> DecodeResult<(Entry, Option<Number>)> {
+        let mut rest = raw.clone();
+        let entry = if raw.starts_with(&NATIVE_MAGIC) {
+            let native = Native::decode(raw)?;
+            rest.advance(native.raw.len());
+            Entry::Native(native)
         } else {
-            Message::decode(&mut raw.clone()).map(|m| Entry::Msg(Arc::new(m)))
-        }
+            Entry::Msg(Arc::new(Message::decode(&mut rest)?))
+        };
+        Ok((entry, Number::decode(&mut rest)))
     }
 
     pub fn received_ms(&self) -> u64 {
@@ -222,7 +237,7 @@ impl Entry {
         }
     }
 
-    /// The entry as stored ([`Entry::decode`] reads it back).
+    /// The entry as [`Entry::decode`] reads it back.
     pub fn stored(&self) -> Bytes {
         match self {
             Entry::Msg(m) => encode(m),
@@ -277,6 +292,8 @@ pub struct NativePublish {
     /// (publishing id, encoded entry)
     pub entries: Vec<(u64, Bytes)>,
     pub confirm: ConfirmTicket,
+    /// Another node passed it on, or may have: the first entry's number, the others follow.
+    pub passed: Option<Box<Passed>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,7 +405,9 @@ pub(crate) struct Stream {
     ts_index: VecDeque<(u64, u64)>,
     consumers: Vec<StreamConsumer>,
     chunk_consumers: Vec<ChunkConsumer>,
-    pending: Vec<Entry>,
+    pending: Vec<(Entry, Option<Number>)>,
+    /// What other nodes passed on.
+    numbers: Numbers,
     pending_confirms: Vec<ConfirmTicket>,
     pending_replies: Vec<oneshot::Sender<PublishResult>>,
     /// Last durable publishing id per publisher reference.
@@ -425,6 +444,7 @@ pub async fn spawn(meta: QueueMeta, config: QueueConfig, log: Arc<dyn Log>, host
         consumers: Vec::new(),
         chunk_consumers: Vec::new(),
         pending: Vec::new(),
+        numbers: Numbers::new(),
         pending_confirms: Vec::new(),
         pending_replies: Vec::new(),
         writers: HashMap::new(),
@@ -445,6 +465,14 @@ pub async fn spawn(meta: QueueMeta, config: QueueConfig, log: Arc<dyn Log>, host
 fn encode(msg: &Message) -> Bytes {
     let mut b = BytesMut::with_capacity(msg.encoded_len());
     msg.encode(&mut b);
+    b.freeze()
+}
+
+fn with_number(entry: Bytes, number: &Option<Number>) -> Bytes {
+    let Some(number) = number else { return entry };
+    let mut b = BytesMut::with_capacity(entry.len() + 25);
+    b.put_slice(&entry);
+    number.encode(&mut b);
     b.freeze()
 }
 
@@ -496,7 +524,10 @@ impl Stream {
             }
             for (off, data) in batch {
                 at = off + 1;
-                let entry = Entry::decode(data)?;
+                let (entry, number) = Entry::read(data)?;
+                if let Some(number) = number {
+                    self.numbers.store(number, off);
+                }
                 if off.is_multiple_of(TS_EVERY) || off == first {
                     self.ts_index.push_back((off, entry.received_ms()));
                 }
@@ -597,8 +628,8 @@ impl Stream {
 
     async fn handle(&mut self, cmd: QueueCmd) {
         match cmd {
-            QueueCmd::Publish { msg, confirm, reply } => {
-                self.pending.push(Entry::Msg(msg));
+            QueueCmd::Publish { msg, confirm, reply, passed } => {
+                self.add(Entry::Msg(msg), passed.map(|p| p.number));
                 if let Some(c) = confirm {
                     self.pending_confirms.push(c);
                 }
@@ -701,12 +732,23 @@ impl Stream {
         }
     }
 
+    /// It's written with the next flush, and confirmed with it, unless it's here already.
+    fn add(&mut self, entry: Entry, passed: Option<Number>) {
+        if let Some(number) = passed {
+            if self.numbers.look(number) != Known::New {
+                return;
+            }
+            self.numbers.store(number, NOT_YET);
+        }
+        self.pending.push((entry, passed));
+    }
+
     async fn handle_stream(&mut self, cmd: StreamCmd) {
         match cmd {
             StreamCmd::Publish(p) => {
                 // Sub-batch entries share one publishing id: accept them all once the first is.
                 let mut accepted = None;
-                for (id, raw) in p.entries {
+                for (i, (id, raw)) in p.entries.into_iter().enumerate() {
                     let Ok(native) = Native::decode(raw) else { continue };
                     if let Some(w) = &p.writer
                         && accepted != Some(id)
@@ -723,7 +765,7 @@ impl Stream {
                         }
                         accepted = Some(id);
                     }
-                    self.pending.push(Entry::Native(native));
+                    self.add(Entry::Native(native), p.passed.as_ref().map(|p| p.number.plus(i)));
                 }
                 self.pending_confirms.push(p.confirm);
             }
@@ -837,13 +879,16 @@ impl Stream {
         }
         let entries = std::mem::take(&mut self.pending);
         let count = entries.len() as u64;
-        let data: Vec<Bytes> = entries.iter().map(Entry::stored).collect();
+        let data: Vec<Bytes> = entries.iter().map(|(e, number)| with_number(e.stored(), number)).collect();
         let appended: u64 = data.iter().map(|d| d.len() as u64).sum();
         let ok = match self.log.append(data).await {
             Ok(first) => {
                 self.appended = true;
-                for (i, e) in entries.into_iter().enumerate() {
+                for (i, (e, number)) in entries.into_iter().enumerate() {
                     let off = first + i as u64;
+                    if let Some(number) = number {
+                        self.numbers.store(number, off);
+                    }
                     if off.is_multiple_of(TS_EVERY) || self.ts_index.is_empty() {
                         self.ts_index.push_back((off, e.received_ms()));
                     }
@@ -859,6 +904,7 @@ impl Stream {
             Err(e) => {
                 warn!(queue = %self.meta.name, error = %e, "stream append failed");
                 self.pending_writers.clear();
+                self.numbers.take_back(&HashSet::from([NOT_YET]));
                 false
             }
         };
@@ -1135,6 +1181,49 @@ mod tests {
         fn queue_removed(&self, _: &str) {}
     }
 
+    /// A batch comes again of which the stream has the first part, here or as its next owner: it stores the
+    /// rest. What an entry brings along behind it isn't kept.
+    #[tokio::test]
+    async fn the_rest_of_a_batch_is_stored_when_it_comes_again() {
+        let (_gate, open) = tokio::sync::watch::channel(true);
+        let log = Arc::new(Gated(crate::log::MemLog::new(4096), open));
+        let meta = QueueMeta { name: "s".into(), vhost: "/".into(), durable: true, auto_delete: false, exclusive_owner: None, arguments: FieldTable::default(), created_at: 0, generation: String::new() };
+        let owner = async || spawn(meta.clone(), QueueConfig::default(), log.clone(), Arc::new(NoHost)).await.unwrap();
+        let number = |n| Number { from: 9, n, open: 0 };
+        let publish = async |q: &QueueRef, bodies: &[u8], passed: Option<Number>| {
+            let entries = bodies.iter().map(|b| {
+                let view = NativeView { exchange: "", routing_key: "s", props_raw: &[], body: NativeBody::Slice { offset: 0, len: 1 } };
+                let mut e = BytesMut::new();
+                encode_native(&mut e, 1, None, None, &view, &[*b]);
+                // As if it had been in another stream.
+                Number { from: 9, n: 6, open: 0 }.encode(&mut e);
+                (0, e.freeze())
+            });
+            let (told, stored) = oneshot::channel();
+            let confirm = ConfirmTicket::new(move |ok| {
+                let _ = told.send(ok);
+            });
+            q.stream_publish(NativePublish { writer: None, entries: entries.collect(), confirm, passed: passed.map(|number| Box::new(Passed { number, held: None })) }).await.unwrap();
+            assert!(stored.await.unwrap());
+        };
+        let has = async || -> Vec<u8> { log.read(0, 100, 1 << 20).await.unwrap().into_iter().map(|(_, e)| Native::decode(e).unwrap().amqp[0]).collect() };
+        let q = owner().await;
+        publish(&q, b"ab", Some(number(4))).await;
+        publish(&q, b"abc", Some(number(4))).await;
+        assert_eq!(has().await, b"abc");
+        q.stop().await;
+        let q = owner().await;
+        publish(&q, b"abcd", Some(number(4))).await;
+        assert_eq!(has().await, b"abcd");
+        // Published by a client of this node.
+        publish(&q, b"d", None).await;
+        assert_eq!(has().await, b"abcdd");
+        q.stop().await;
+        let q = owner().await;
+        publish(&q, b"e", Some(number(8))).await;
+        assert_eq!(has().await, b"abcdde");
+    }
+
     /// What a stream accepted before it stops is stored, though the stream is busy when it's asked to,
     /// and whichever protocol it came by. Later it says that it's gone.
     #[tokio::test]
@@ -1154,7 +1243,7 @@ mod tests {
             let view = NativeView { exchange: "", routing_key: "s", props_raw: &[], body: NativeBody::Slice { offset: 0, len: 1 } };
             let mut b = BytesMut::new();
             encode_native(&mut b, 1, None, None, &view, b"x");
-            NativePublish { writer: None, entries: vec![(id, b.freeze())], confirm: confirms(&told) }
+            NativePublish { writer: None, entries: vec![(id, b.freeze())], confirm: confirms(&told), passed: None }
         };
         // In the middle of a write it's asked to stop, and then gets two more.
         q.stream_publish(native(1)).await.unwrap();

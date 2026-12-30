@@ -36,7 +36,7 @@ async fn load(db: &Db, from: u32) -> Result<Version> {
 #[tokio::test(start_paused = true)]
 async fn hung_uploads_hold_up_only_their_own_databases() {
     let bucket = Bucket::new(1, Faults::default());
-    let options = StoreOptions { memtable_bytes: 1 << 20, memtables_bytes: 300 << 10, ..Default::default() };
+    let options = StoreOptions { memtable_bytes: 1 << 20, memtables_bytes: 1200 << 10, ..Default::default() };
     let (_, store) = node(&bucket, options).await;
     let mut dbs = Vec::new();
     for id in ["mysql/stuck0", "mysql/stuck1", "mysql/stuck2", "mysql/well"] {
@@ -54,13 +54,15 @@ async fn hung_uploads_hold_up_only_their_own_databases() {
     bucket.hold(Some("mysql/stuck"));
     for db in dbs {
         tokio::spawn(async move {
+            // (Until it is refused, and then again.)
             for n in 0..u32::MAX {
-                load(&db, n * 100).await.unwrap();
+                _ = load(&db, n * 100).await;
             }
         });
     }
-    sleep(MS * 5000).await;
-    assert!(store.stats().unflushed_bytes > 600 << 10, "{:?}", store.stats());
+    sleep(MS * 15_000).await;
+    // Three owners have filled most of their parts, 300 KB each.
+    assert!(store.stats().unflushed_bytes > 700 << 10, "{:?}", store.stats());
     for n in 0..20 {
         let r = timeout(MS * 60_000, load(&well, n * 100)).await;
         assert!(r.is_ok(), "commit {n} of the database whose uploads go through waits for a minute: {:?}", store.stats());

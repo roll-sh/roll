@@ -333,6 +333,12 @@ impl Code {
         if objects.len() > super::MAX_IDS {
             return Ok(None);
         }
+        // Git takes up to two seconds for it: only if nobody else needs the processor.
+        let mut work = lease.work();
+        if !work.on_now() {
+            return Ok(None);
+        }
+        work.rest();
         // Same working set as the owner builder. Never wait for another
         // transfer to make room for this optional optimization.
         let Some(_held) = Charge::spare(lease, (512 << 20) + objects.len() as u64 * 192, 0) else {
@@ -349,12 +355,17 @@ impl Code {
         }
         list.flush().await?;
         let output = tempfile::tempfile_in(dir)?;
+        // (Everything Git reads from here on is on this disk.)
+        if !work.on_now() {
+            return Ok(None);
+        }
         let child = pack_objects(dir)
             .arg("--stdout")
             .stdin(std::fs::File::open(dir.join("list"))?)
             .stdout(output.try_clone()?)
             .spawn()?;
         finish(child, "pack-objects").await?;
+        drop(work);
         let mut file = File::from_std(output);
         let len = file.metadata().await?.len();
         file.rewind().await?;

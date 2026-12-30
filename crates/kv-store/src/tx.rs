@@ -1,22 +1,26 @@
 //! Transactions: plain reads of a snapshot, locking reads of the newest rows, changes.
 
 use crate::codec::{Large, Pieces, Value};
-use crate::db::DbInner;
+use crate::db::{DbInner, Held};
 use crate::locks::{Answer, Ask, Cut, Free, TxId, Verdict};
+use crate::mem::Row;
 use crate::merge::{Head, Merge, NEWEST, Step};
-use crate::room::{Counted, Grow, Reads};
+use crate::room::{Aside, Counted, Ends, Grow, Reads, Wanted};
 use crate::tree::{Commit, read_large};
-use crate::writes::{self, Writes};
+use crate::writes::{self, Copied, Writes};
 use crate::*;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use futures::future::BoxFuture;
 use futures::stream::FuturesOrdered;
-use parking_lot::Mutex;
+use hashbrown::HashSet;
+use parking_lot::{Mutex, MutexGuard};
 use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::Instant;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 /// Rows and bytes of one [`Batch`].
 const BATCH_ROWS: usize = 1024;
@@ -59,7 +63,7 @@ struct TxState {
 }
 
 pub(crate) struct TxInner {
-    db: Arc<DbInner>,
+    pub db: Arc<DbInner>,
     id: TxId,
     isolation: Isolation,
     lock_wait_ms: AtomicU64,
@@ -75,7 +79,14 @@ pub(crate) struct TxInner {
     used_ms: AtomicU64,
     tally: Arc<Tally>,
     grow: Option<Grow>,
+    ends: Option<Ends>,
+    wanted: Option<Wanted>,
+    aside: Option<Aside>,
     reads: OnceLock<Reads>,
+    /// It has locks or changes, or had its chance to wait before them.
+    writes_began: AtomicBool,
+    /// Its commit goes on by itself, also if nobody waits for it.
+    commits: AtomicBool,
     /// What it said when this began.
     began: Used,
     /// Tables whose counters go with it, unless that was undone.
@@ -95,6 +106,12 @@ enum Got {
     Theirs(Bytes),
     /// Something was committed there since it was read.
     Changed,
+}
+
+/// What a transaction had when it ended.
+struct Had {
+    writes: Writes,
+    _counted: Counted,
 }
 
 struct Call<'a>(&'a TxInner);
@@ -151,7 +168,12 @@ impl TxInner {
             began: o.tally.used(),
             tally: o.tally,
             grow: o.grow,
+            ends: o.ends,
+            wanted: o.wanted,
+            aside: o.aside,
             reads: o.reads.map_or_else(OnceLock::new, OnceLock::from),
+            writes_began: AtomicBool::new(false),
+            commits: AtomicBool::new(false),
             db,
             counters: Mutex::default(),
         })
@@ -182,18 +204,74 @@ impl TxInner {
     }
 
     fn end_if(&self, how: Over, now: impl FnOnce() -> bool) {
-        {
-            // No call begins while this is held, and none after it.
-            let mut st = self.state.lock();
-            if st.over.is_some() || !now() {
-                return;
-            }
-            st.over = Some(how);
-            st.writes = Writes::default();
-            st.counted = Counted::default();
-            st.snapshot = None;
+        if let Some(old) = self.over(how, now) {
+            drop(old);
+            self.let_go();
         }
-        self.db.locks.lock().release(self.id);
+    }
+
+    /// From here on it is over, unless it was: what it had, for whoever called this to let go of, and then of its locks.
+    fn over(&self, how: Over, now: impl FnOnce() -> bool) -> Option<Had> {
+        // No call begins while this is held, and none after it.
+        let mut st = self.state.lock();
+        if st.over.is_some() || !now() {
+            return None;
+        }
+        st.over = Some(how);
+        st.snapshot = None;
+        Some(Had { writes: std::mem::take(&mut st.writes), _counted: std::mem::take(&mut st.counted) })
+    }
+
+    /// It is over, or will be without anybody doing something for it: only what it had may be there yet.
+    pub fn is_ending(&self) -> bool {
+        self.commits.load(Acquire) || self.state.lock().over.is_some()
+    }
+
+    /// [`TxInner::end`] for who can wait: many rows are let go of on another thread, and the others have a turn here.
+    /// It is over before the first wait, and if nobody waits to the end it gets there all the same.
+    async fn finish(self: &Arc<Self>) {
+        let Some(had) = self.over(Over::Finished, || true) else { return };
+        let more = self.db.locks.lock().release(self.id);
+        if !more && !had.writes.are_many() {
+            drop(had);
+            return self.gone();
+        }
+        /// Also done if that thread never comes to it.
+        struct Rest(Arc<TxInner>, Option<Had>);
+        impl Drop for Rest {
+            fn drop(&mut self) {
+                self.0.let_go();
+                self.1 = None;
+            }
+        }
+        let rest = Rest(self.clone(), Some(had));
+        let _ = self.aside(move || drop(rest)).await;
+    }
+
+    /// Do it on a thread where nobody waits for a turn. It asks for none itself: others may be waiting for this one's locks.
+    fn aside<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
+        let aside = self.aside.clone();
+        tokio::task::spawn_blocking(move || {
+            let Some(Aside(does)) = aside else { return work() };
+            let (mut work, mut done) = (Some(work), None);
+            does(&mut || done = work.take().map(|w| w()));
+            done.expect("it does what it's given")
+        })
+    }
+
+    fn let_go(&self) {
+        loop {
+            let mut locks = self.db.locks.lock();
+            let more = locks.release(self.id);
+            MutexGuard::unlock_fair(locks);
+            if !more {
+                return self.gone();
+            }
+        }
+    }
+
+    /// Nothing is left of it.
+    fn gone(&self) {
         self.db.txs.lock().remove(&self.id);
         let now = self.tally.used();
         self.db.count(Used { rows_read: now.rows_read - self.began.rows_read, rows_written: now.rows_written - self.began.rows_written, commits: 0 });
@@ -201,6 +279,16 @@ impl TxInner {
 
     fn reads(&self, rows: usize) {
         self.tally.read.fetch_add(rows as u64, Relaxed);
+    }
+
+    /// Its commit is `lsn`. Not to be dropped before it was polled, or it would end as if it had none.
+    async fn committed(self: &Arc<Self>, lsn: u64, held: Option<Held>) -> Result<Version> {
+        // Others may go on with what it changed: their commits come after this one in the log. And both begin at once:
+        // that it becomes visible doesn't depend on whether anybody waits here.
+        let ((), stored) = tokio::join!(biased; self.finish(), self.db.stored_holding(lsn, held));
+        stored?;
+        self.db.count(Used { commits: 1, ..Used::default() });
+        Ok(lsn)
     }
 
     pub fn end_if_idle(&self, since_ms: u64) {
@@ -212,12 +300,42 @@ impl TxInner {
         matches!(self.isolation, Isolation::RepeatableRead | Isolation::Serializable)
     }
 
+    /// Before its first lock or change it waits while storage is behind. Later it doesn't: others may be waiting for it.
+    async fn begins_to_write(&self) -> Result<()> {
+        if self.writes_began.load(Relaxed) {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            r = self.db.room_to_begin() => r?,
+            why = self.ended() => return Err(Error::Statement(why)),
+        }
+        self.writes_began.store(true, Relaxed);
+        Ok(())
+    }
+
+    /// Whether somebody waits for a lock of its, or for something else that its session has.
+    pub fn holds_somebody_up(&self) -> bool {
+        self.db.locks.lock().is_wanted(self.id) || self.wanted.as_ref().is_some_and(|w| (w.0)())
+    }
+
+    /// Its statement is to end while it waits, and with what.
+    pub async fn ended(&self) -> Box<dyn std::error::Error + Send + Sync> {
+        match &self.ends {
+            Some(ends) => (ends.0)().await,
+            None => std::future::pending().await,
+        }
+    }
+
     async fn lock(&self, ask: Ask, on_locked: OnLocked) -> Result<Got> {
         self.lock_as_read(ask, on_locked, NEWEST).await
     }
 
     /// `read_at`: the last commit when the rows were read that `ask` relies on.
     async fn lock_as_read(&self, ask: Ask, on_locked: OnLocked, read_at: u64) -> Result<Got> {
+        if on_locked == OnLocked::Wait {
+            self.begins_to_write().await?;
+        }
         let mut spills = None;
         let answer = loop {
             {
@@ -255,12 +373,18 @@ impl TxInner {
         };
         let mut w = Waiting { tx: self, told: Some(told) };
         let wait = Duration::from_millis(self.lock_wait_ms.load(Relaxed));
-        let verdict = match tokio::time::timeout(wait, w.told.as_mut().expect("it was just put there")).await {
+        let heard = tokio::select! {
+            biased;
+            v = w.told.as_mut().expect("it was just put there") => Ok(v),
+            why = self.ended() => Err(Error::Statement(why)),
+            () = tokio::time::sleep(wait) => Err(Error::LockWaitTimeout),
+        };
+        let verdict = match heard {
             Ok(v) => {
                 w.told = None;
                 v.unwrap_or(Verdict::Gone)
             }
-            Err(_) => w.leave().ok_or(Error::LockWaitTimeout)?,
+            Err(why) => w.leave().ok_or(why)?,
         };
         self.told(verdict).await
     }
@@ -298,6 +422,8 @@ impl TxInner {
     async fn told(&self, v: Verdict) -> Result<Got> {
         match v {
             Verdict::Granted { new } => {
+                // (Also one that didn't wait for it, as SKIP LOCKED: from here on somebody may wait for this one.)
+                self.writes_began.store(true, Relaxed);
                 self.saw.fetch_max(self.db.committed(), AcqRel);
                 Ok(Got::Lock { new })
             }
@@ -352,7 +478,7 @@ impl TxInner {
     /// Room for what is about to be read, until whoever asked for it has it and counts it.
     fn room_to_read(&self, bytes: usize) -> Result<Option<Box<dyn Send + Sync>>> {
         match self.reads.get() {
-            Some(r) if bytes >= COUNTED => (r.0)(bytes).map(Some).map_err(Error::Reader),
+            Some(r) if bytes >= COUNTED => (r.0)(bytes).map(Some).map_err(Error::Statement),
             _ => Ok(None),
         }
     }
@@ -445,10 +571,10 @@ impl TxInner {
         Ok(())
     }
 
-    async fn write(&self, key: Bytes, value: Value) -> Result<()> {
+    async fn write(self: &Arc<Self>, key: Bytes, value: Value) -> Result<()> {
         self.tally.written.fetch_add(1, Relaxed);
         let options = &self.db.store.options;
-        let (rows, n, bytes) = {
+        let bytes = {
             let mut st = self.state.lock();
             st.writes.put(key, value);
             let bytes = st.writes.bytes();
@@ -462,28 +588,46 @@ impl TxInner {
             if bytes <= options.tx_memory && !spills {
                 return Ok(());
             }
-            (st.writes.sorted(), st.writes.n, bytes as u64)
+            bytes as u64
         };
         if options.spill_dir.is_none() {
             return Err(Error::TooLarge(options.tx_memory as u64));
         }
         self.may_spill(bytes)?;
-        let keys = rows.iter().map(|r| r.0.clone()).collect();
-        let run = {
+        // All that takes as long as there are rows is done on another thread: here it would hold everybody up.
+        let (at, keys, run) = {
             let _room = self.db.store.work.spill(options.tx_memory.max(1)).await;
-            writes::spill(self.db.store.clone(), rows).await?
+            let tx = self.clone();
+            let packed = self.aside(move || {
+                let (at, rows) = tx.copied(Copied::for_a_file());
+                let keys: HashSet<Bytes> = rows.iter().map(|r| r.0.clone()).collect();
+                writes::spill(&tx.db.store, &rows).map(|run| (at, keys, run))
+            });
+            packed.await.map_err(anyhow::Error::from)??
         };
-        let (runs, undone) = {
+        let (runs, undone, old) = {
             let mut st = self.state.lock();
-            if st.writes.n != n {
+            if st.writes.at() != at {
                 // Not one statement at a time, against the rules: the rows are still in memory.
                 return Ok(());
             }
-            st.writes.spilled(run);
-            st.counted.shrink(0);
-            (st.writes.runs.clone(), st.writes.undone.clone())
+            // (Counted until they are gone.)
+            let old = (st.writes.spilled(run), std::mem::take(&mut st.counted));
+            (st.writes.runs.clone(), st.writes.undone.clone(), old)
         };
-        self.db.locks.lock().forget_written(self.id, &keys);
+        // If nobody waits for this any more it goes on, and may: from here on the files have those keys for as long as
+        // the transaction lasts.
+        let (db, id) = (self.db.clone(), self.id);
+        let forgotten = self.aside(move || {
+            drop(old);
+            let mut left = usize::MAX;
+            while left > 0 {
+                let mut locks = db.locks.lock();
+                left = locks.forget_written(id, &keys, left);
+                MutexGuard::unlock_fair(locks);
+            }
+        });
+        forgotten.await.map_err(anyhow::Error::from)?;
         if let Some((from, times)) = writes::to_merge(&runs) {
             let merged = writes::merge(&self.db.store, &runs[from..], &undone).await?;
             let mut st = self.state.lock();
@@ -492,6 +636,19 @@ impl TxInner {
             st.writes.moves += 1;
         }
         Ok(())
+    }
+
+    /// What it has in memory, and when that was. Never keeps others from `state` for long.
+    fn copied(&self, mut rows: Copied) -> ((u64, u64), Vec<Row>) {
+        let at = self.state.lock().writes.at();
+        loop {
+            let st = self.state.lock();
+            let more = st.writes.copy(&mut rows);
+            MutexGuard::unlock_fair(st);
+            if !more {
+                return (at, rows.sorted());
+            }
+        }
     }
 
     fn snapshot(&self) -> Arc<Snapshot> {
@@ -695,15 +852,27 @@ impl Tx {
         let mut rows = FuturesOrdered::<BoxFuture<'_, Result<Result<Option<Bytes>, Large>>>>::new();
         let mut keys = keys.iter();
         let mut out = Vec::with_capacity(keys.len());
-        let mut bytes = 0;
+        let (mut bytes, mut done) = (0, VecDeque::new());
         while bytes < most {
-            while rows.len() < 32 {
+            while done.is_empty() && rows.len() < 32 {
                 let Some(k) = keys.next() else { break };
                 rows.push_back(Box::pin(self.find_small(k)));
             }
-            let Some(r) = rows.next().await else { break };
+            let Some(r) = (match done.pop_front() {
+                Some(r) => Some(r),
+                None => rows.next().await,
+            }) else {
+                break;
+            };
             let row = match r? {
-                Err(l) => Some(self.0.large(&l).await?),
+                Err(l) => {
+                    // The reads that have begun come to their end first. This one may wait for memory, and others for a block that
+                    // one of those is fetching: also whoever has the memory.
+                    while let Some(r) = rows.next().await {
+                        done.push_back(r);
+                    }
+                    Some(self.0.large(&l).await?)
+                }
                 Ok(row) => row,
             };
             bytes += row.as_ref().map_or(0, Bytes::len);
@@ -838,6 +1007,7 @@ impl Tx {
 
     pub async fn load_pieces(&self, key: Bytes, value: Option<Pieces>) -> Result<()> {
         let _call = self.0.call()?;
+        self.0.begins_to_write().await?;
         let value = match value {
             Some(v) => self.0.made(v).await?,
             None => Value::Delete,
@@ -886,11 +1056,20 @@ impl Tx {
     /// Returns when the changes are in object storage. On an error but [`Error::Gone`], nothing
     /// was committed and the transaction is rolled back.
     pub async fn commit(self) -> Result<Version> {
+        self.commit_holding(()).await
+    }
+
+    /// The same, and `held` is there until that's decided: also if nobody waits for this any more, while the commit goes on. For
+    /// what keeps those away who would take a snapshot without it (the names of its tables).
+    pub async fn commit_holding(self, held: impl Send + 'static) -> Result<Version> {
         let tx = self.0.clone();
-        match self.commit_it().await {
+        let mut held: Option<Held> = Some(Box::new(held));
+        match self.commit_it(&mut held).await {
             // That it failed, or that there was nothing to commit any more, is an answer too.
+            // (If what it saw is lost, `Gone` takes the error's place, which leaves open whether this commit is stored. It isn't:
+            // that is too careful then, and never wrong.)
             Err(e) if !matches!(e, Error::Gone(_)) => {
-                tx.end(Over::Finished);
+                tx.finish().await;
                 tx.settle().await?;
                 Err(e)
             }
@@ -898,17 +1077,27 @@ impl Tx {
         }
     }
 
-    async fn commit_it(self) -> Result<Version> {
+    async fn commit_it(self, held: &mut Option<Held>) -> Result<Version> {
         let tx = self.0.clone();
         let call = tx.call()?;
         let db = tx.db.clone();
         if !self.has_writes() {
             drop(call);
-            tx.end(Over::Finished);
+            tx.finish().await;
             tx.settle().await?;
             return Ok(db.visible());
         }
-        db.ready().await?;
+        let began = tokio::time::Instant::now();
+        tx.log_to_commit(began).await?;
+        // What goes into the log goes into memory too. (A large one is in tables from the start.)
+        let bytes = {
+            let st = tx.state.lock();
+            (st.writes.runs.is_empty() && st.writes.beside == 0).then(|| st.writes.bytes())
+        };
+        let room = match bytes {
+            Some(n) => Some(tx.room_to_commit(n, began).await?),
+            None => None,
+        };
         let mut counters = std::mem::take(&mut *tx.counters.lock());
         for i in (0..counters.len()).rev() {
             // Undone since, with its statement.
@@ -916,49 +1105,77 @@ impl Tx {
                 counters.swap_remove(i);
             }
         }
-        let (rows, drops) = {
+        let (many, rows, drops) = {
             let mut st = tx.state.lock();
-            let rows = (st.writes.runs.is_empty() && st.writes.beside == 0).then(|| st.writes.take_rows());
-            (rows, std::mem::take(&mut st.writes.drops))
+            let many = st.writes.are_many();
+            let rows = (bytes.is_some() && !many).then(|| st.writes.take_rows());
+            (many, rows, std::mem::take(&mut st.writes.drops))
         };
         let ranges = drops.iter().map(|d| (d.1.clone(), d.2.clone())).collect();
+        if many && let Some(room) = room {
+            // As below, but not here: it would hold everybody up.
+            let all = tx.clone();
+            return self.commit_by_itself(held, async move {
+                let _call = all.call()?;
+                let from = all.clone();
+                let append = move || {
+                    // (They stay in the transaction too until it is over, for who reads what isn't committed.)
+                    let rows = from.copied(Copied::for_the_log()).1.into_iter();
+                    let rows = rows.filter(|(k, n, _)| !writes::dropped(&drops, k, *n)).map(|(k, _, v)| (k, v)).collect();
+                    let commit = Commit { rows, drops: ranges, tables: Vec::new() };
+                    from.db.append(&commit.pieces()?, commit.rows, commit.drops, &counters, room)
+                };
+                let lsn = all.aside(append).await.expect("a commit broke off")?;
+                let counted = std::mem::take(&mut all.state.lock().counted);
+                Ok((lsn, counted))
+            })
+            .await;
+        }
         let Some(rows) = rows else {
-            // It finishes, also if nobody waits for it any more.
-            let (me, tx) = (self, tx.clone());
-            return tokio::spawn(async move {
-                let call = tx.call()?;
+            let all = tx.clone();
+            return self.commit_by_itself(held, async move {
+                let _call = all.call()?;
                 let heads = {
-                    let end = tx.state.lock().writes.end();
+                    let end = all.state.lock().writes.end();
                     let mut heads = Vec::new();
-                    tx.own_heads(&Bytes::new(), &end, false, 1024, 64, &mut heads);
+                    all.own_heads(&Bytes::new(), &end, false, 1024, 64, &mut heads);
                     heads
                 };
-                let (bytes, largest) = tx.state.lock().writes.table_bytes();
-                let tables = tx.db.write_unversioned(heads, bytes, largest, &drops).await?;
-                let lsn = tx.db.commit_tables(tables, ranges, &counters).await?;
-                drop((call, me));
-                tx.db.stored(lsn).await?;
-                tx.db.count(Used { commits: 1, ..Used::default() });
-                Ok(lsn)
+                let (bytes, largest) = all.state.lock().writes.table_bytes();
+                let tables = all.db.write_unversioned(heads, bytes, largest, &drops).await?;
+                Ok((all.db.commit_tables(tables, ranges, &counters).await?, Counted::default()))
             })
-            .await
-            // It broke off, nobody knows where.
-            .unwrap_or_else(|e| Err(db.fail(&format!("a large commit: {e}"))));
+            .await;
         };
         let lsn = {
             // Its encoding goes before the wait for storage.
             let commit = Commit { rows, drops: ranges, tables: Vec::new() };
             let body = commit.pieces()?;
-            db.append(&body, commit.rows, commit.drops, &counters)?
+            db.append(&body, commit.rows, commit.drops, &counters, room.expect("its rows are in memory"))?
         };
         // The log has them in memory until they are stored.
         let _counted = std::mem::take(&mut tx.state.lock().counted);
         drop(call);
-        // Others may go on with what it changed: their commits come after this one in the log.
-        tx.end(Over::Finished);
-        db.stored(lsn).await?;
-        db.count(Used { commits: 1, ..Used::default() });
-        Ok(lsn)
+        tx.committed(lsn, held.take()).await
+    }
+
+    /// Commit with `how`, in a task: it goes on also if nobody waits for it any more. `held` stays until it's over.
+    async fn commit_by_itself(self, held: &mut Option<Held>, how: impl Future<Output = Result<(u64, Counted)>> + Send + 'static) -> Result<Version> {
+        let (tx, mut held) = (self.0.clone(), held.take());
+        let db = tx.db.clone();
+        tx.commits.store(true, Release);
+        let task = tokio::spawn(async move {
+            let done = AssertUnwindSafe(async {
+                let (lsn, _counted) = how.await?;
+                tx.committed(lsn, held.take()).await
+            });
+            // It broke off, nobody knows where: then so does the database, before anybody has the locks.
+            let r = done.catch_unwind().await.unwrap_or_else(|_| Err(tx.db.fail("a large commit broke off")));
+            drop(self);
+            drop(held);
+            r
+        });
+        task.await.unwrap_or_else(|e| Err(db.fail(&format!("a large commit: {e}"))))
     }
 
     /// Undone, and its locks gone, at once, also if this isn't waited for. Returns when what the
@@ -966,7 +1183,7 @@ impl Tx {
     /// isn't yet, and whoever is told so has to find it. [`Error::Gone`]: that row may be lost, so
     /// this has to be the answer, not what the statement found.
     pub async fn rollback(self) -> Result<()> {
-        self.0.end(Over::Finished);
+        self.0.finish().await;
         self.0.settle().await
     }
 }

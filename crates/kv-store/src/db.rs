@@ -12,12 +12,13 @@ use crate::work::Work;
 use crate::writes::OwnDrop;
 use crate::*;
 use anyhow::Context;
-use futures::StreamExt;
+use budget::{Budget, Hold, Who};
+use futures::{FutureExt, StreamExt};
 use hashbrown::{HashMap, HashSet};
 use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
 use std::sync::{OnceLock, Weak};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use tenant_log::{Log, Opened, State, Tenant};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
@@ -54,10 +55,10 @@ pub struct Store {
     merging: Semaphore,
     all_merges: Semaphore,
     pub work: Work,
-    /// Unflushed bytes of all databases.
-    unflushed: AtomicUsize,
-    /// It became less.
-    flushed: Notify,
+    /// Commits that aren't in tables yet, of all databases.
+    pub unflushed: Arc<Budget>,
+    /// Who needs somebody's written out.
+    pub short: Mutex<crate::unflushed::Short>,
     reaping: AtomicBool,
     started: Instant,
     spill_files: AtomicU64,
@@ -91,10 +92,10 @@ impl Store {
             merging: Semaphore::new(options.merges.max(1)),
             all_merges: Semaphore::new(options.merges.max(1) * MERGES_A_TURN),
             work: Work::new(&options),
+            unflushed: crate::unflushed::budget(&options),
+            short: Mutex::default(),
             options,
             dbs: Mutex::default(),
-            unflushed: AtomicUsize::new(0),
-            flushed: Notify::new(),
             reaping: AtomicBool::new(false),
             started: Instant::now(),
             spill_files: AtomicU64::new(0),
@@ -148,6 +149,7 @@ impl Store {
             dirty: Mutex::default(),
             flushing: tokio::sync::Mutex::default(),
             flush_running: AtomicBool::new(false),
+            flush_again: AtomicBool::new(false),
             published: tokio::sync::Mutex::new(0),
             merging: Mutex::default(),
             ahead: Mutex::default(),
@@ -159,12 +161,13 @@ impl Store {
             gone_now: Notify::new(),
             meter: OnceLock::new(),
             room: OnceLock::new(),
+            owner: OnceLock::new(),
         });
         while let Some(frame) = replay.next().await {
             let frame = frame?;
             let c = Commit::decode(&frame.payload)?;
             let _order = db.order.lock();
-            db.apply(frame.lsn, c.rows.into_iter(), c.drops);
+            db.apply(frame.lsn, c.rows.into_iter(), c.drops, db.no_room());
             db.committed.store(frame.lsn, Release);
             if !c.tables.is_empty() {
                 db.ahead.lock().push((frame.lsn, named(&c.tables)));
@@ -179,7 +182,7 @@ impl Store {
     }
 
     pub fn stats(&self) -> StoreStats {
-        StoreStats { cache: self.cache.stats(), open_databases: self.dbs.lock().len(), unflushed_bytes: self.unflushed.load(Relaxed), spilled_bytes: self.cache.spilled.load(Relaxed) }
+        StoreStats { cache: self.cache.stats(), open_databases: self.dbs.lock().len(), unflushed_bytes: self.unflushed.held(), spilled_bytes: self.cache.spilled.load(Relaxed) }
     }
 
     pub(crate) fn now_ms(&self) -> u64 {
@@ -203,11 +206,19 @@ impl Store {
         }
     }
 
-    /// Write out the database that holds most, of those that aren't at it already.
-    fn flush_largest(&self) {
-        let idle = self.open_dbs().into_iter().filter(|d| !d.flush_running.load(Acquire) && !d.is_gone.load(Acquire));
-        if let Some(db) = idle.max_by_key(|d| d.unflushed()) {
-            db.flush_in_background();
+    /// Write out those that hold most, of the databases that aren't at it already: one of each of these owners, and as many as
+    /// have `bytes` together.
+    pub fn flush_largest(&self, owners: &HashSet<Arc<str>>, bytes: usize) {
+        let mut idle: Vec<_> = self.open_dbs().into_iter().map(|d| (d.unflushed(), d)).filter(|(n, d)| *n > 0 && !d.flush_running.load(Acquire) && !d.is_gone.load(Acquire)).collect();
+        idle.sort_unstable_by_key(|(n, _)| std::cmp::Reverse(*n));
+        let (mut served, mut had) = (HashSet::new(), 0);
+        for (n, d) in idle {
+            let owner = d.whose().owner;
+            if had < bytes || owners.contains(&owner) && !served.contains(&owner) {
+                had += n;
+                served.insert(owner);
+                d.flush_in_background();
+            }
         }
     }
 
@@ -246,6 +257,9 @@ impl Store {
 #[derive(Clone)]
 pub struct Db(pub(crate) Arc<DbInner>);
 
+/// What stays until a commit is over ([`crate::Tx::commit_holding`]).
+pub type Held = Box<dyn Send>;
+
 pub(crate) struct DbInner {
     id: String,
     pub store: Arc<Store>,
@@ -269,6 +283,8 @@ pub(crate) struct DbInner {
     /// One flush at a time.
     flushing: tokio::sync::Mutex<()>,
     flush_running: AtomicBool,
+    /// Somebody asked for another one since it began.
+    flush_again: AtomicBool,
     /// [`Levels::change`] of the manifest that was last stored.
     published: tokio::sync::Mutex<u64>,
     merging: Mutex<Merging>,
@@ -285,6 +301,8 @@ pub(crate) struct DbInner {
     meter: OnceLock<Box<dyn Fn(Used) + Send + Sync>>,
     /// Whose memory its transactions' is.
     pub room: OnceLock<Room>,
+    /// [`Db::owned_by`].
+    owner: OnceLock<Box<dyn Fn() -> Who + Send + Sync>>,
 }
 
 /// What [`DbInner::state`] makes.
@@ -327,9 +345,7 @@ impl DbInner {
 
 impl Drop for DbInner {
     fn drop(&mut self) {
-        let t = self.tree.get_mut();
-        let left = t.mem.bytes() + t.frozen.iter().map(|f| f.mem.bytes()).sum::<usize>();
-        self.store.unflushed.fetch_sub(left, Relaxed);
+        self.tree.get_mut().mems().for_each(|m| m.let_go());
         self.store.unlist(self);
     }
 }
@@ -346,6 +362,14 @@ impl Db {
         let room: Room = Arc::new(room);
         self.0.locks.lock().room = Some(room.clone());
         let _ = self.0.room.set(room);
+    }
+
+    /// Whose commits these are, for the part of the node's memory that they may take until they are in tables. Without it
+    /// the database is its own owner. Set once.
+    pub fn owned_by(&self, who: impl Fn() -> Who + Send + Sync + 'static) {
+        let _ = self.0.owner.set(Box::new(who));
+        // What was replayed when it was opened.
+        self.0.tree().mems().for_each(|m| m.counts_for(self.0.no_room()));
     }
 
     pub fn begin(&self, options: TxOptions) -> Result<Tx> {
@@ -464,6 +488,10 @@ impl Db {
         let until = Instant::now() + LAST_MERGE;
         while matches!(db.drops_due(), Due::Merge) && db.merging.lock().running && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // A large one that nobody waited for may be about to commit yet, or to let go of its locks.
+        while db.open_txs().iter().any(|t| t.is_ending()) && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         {
             let txs = db.txs.lock();
@@ -639,47 +667,46 @@ impl DbInner {
     }
 
     /// Bytes that aren't in tables yet.
-    fn unflushed(&self) -> usize {
-        let t = self.tree();
-        t.frozen.iter().map(|f| f.mem.bytes()).sum::<usize>() + t.mem.bytes()
+    pub fn unflushed(&self) -> usize {
+        self.tree().mems().map(|m| m.bytes()).sum()
     }
 
-    /// Wait while the node or this database is behind with writing.
-    pub async fn ready(self: &Arc<Self>) -> Result<()> {
-        let (store, o) = (&self.store, &self.store.options);
-        if self.unflushed() > o.memtable_bytes * 4 {
-            self.flush().await?;
+    pub fn whose(&self) -> Who {
+        self.owner.get().map_or_else(|| Who::new(&self.id, &self.id), |f| f())
+    }
+
+    /// Nothing yet, for what is there already or has to be: that never waits.
+    fn no_room(&self) -> Hold {
+        self.store.unflushed.nothing(&self.whose())
+    }
+
+    /// Wait while the log is behind with writing, but not for ever: whoever commits has locks.
+    pub async fn ready(&self) -> Result<()> {
+        let tenant = self.tenant()?;
+        match tokio::time::timeout(crate::unflushed::FOR_THE_LOG, tenant.ready()).await {
+            Ok(r) => r.map_err(|e| self.fail(&e.to_string())),
+            Err(_) => Err(Error::Behind),
         }
-        while store.unflushed.load(Relaxed) > o.memtables_bytes * 2 {
-            let flushed = store.flushed.notified();
-            // What a cursor or a database that is gone keeps doesn't count: no flush frees it.
-            let dbs: Vec<_> = store.open_dbs().into_iter().filter(|d| !d.is_gone.load(Acquire)).map(|d| (d.unflushed(), d)).collect();
-            let share = o.memtables_bytes / dbs.len().max(1);
-            if dbs.iter().map(|d| d.0).sum::<usize>() <= o.memtables_bytes || self.unflushed() <= share {
-                break;
-            }
-            // This one too: the largest may be one whose uploads hang.
-            self.flush_in_background();
-            store.flush_largest();
-            let _ = tokio::time::timeout(Duration::from_millis(100), flushed).await;
-            self.check()?;
-        }
-        self.tenant()?.ready().await.map_err(|e| self.fail(&e.to_string()))
+    }
+
+    /// Whether the log would take a commit now. (Of one that can't take any more the commit is told.)
+    pub fn log_has_room(&self) -> bool {
+        self.tenant().is_ok_and(|t| t.ready().now_or_never().is_some())
     }
 
     /// Commit `body` (a [`Commit`]'s pieces), whose rows and drops are `rows` and `drops`: it is in
     /// the log's queue and in memory when this returns, and stored after [`DbInner::stored`].
-    /// `counters`: of tables that go with it.
-    pub fn append(self: &Arc<Self>, body: &[Bytes], rows: Vec<(Bytes, Value)>, drops: Vec<(Bytes, Bytes)>, counters: &[u64]) -> Result<u64> {
+    /// `counters`: of tables that go with it. `room`: what counts the rows until they are in tables.
+    pub fn append(self: &Arc<Self>, body: &[Bytes], rows: Vec<(Bytes, Value)>, drops: Vec<(Bytes, Bytes)>, counters: &[u64], room: Hold) -> Result<u64> {
         let order = self.order.lock();
-        let lsn = self.append_in_order(body, rows, drops, counters)?;
+        let lsn = self.append_in_order(body, rows, drops, counters, room)?;
         drop(order);
         self.want_flush();
         Ok(lsn)
     }
 
     /// With `order` held.
-    fn append_in_order(&self, body: &[Bytes], rows: Vec<(Bytes, Value)>, drops: Vec<(Bytes, Bytes)>, gone: &[u64]) -> Result<u64> {
+    fn append_in_order(&self, body: &[Bytes], rows: Vec<(Bytes, Value)>, drops: Vec<(Bytes, Bytes)>, gone: &[u64], room: Hold) -> Result<u64> {
         let tenant = self.tenant()?;
         // Now, and not before: until here the commit may still fail, and its tables stay.
         self.forget_counters(gone);
@@ -692,18 +719,22 @@ impl DbInner {
         }
         let parts: Vec<&[u8]> = body.iter().map(|b| &b[..]).chain([&more[..]]).collect();
         let lsn = tenant.append(&parts).map_err(|e| self.fail(&e.to_string()))?;
-        self.apply(lsn, rows.into_iter().chain(counters), drops);
+        self.apply(lsn, rows.into_iter().chain(counters), drops, room);
         self.committed.store(lsn, Release);
         Ok(lsn)
     }
 
-    fn apply(&self, lsn: u64, rows: impl Iterator<Item = (Bytes, Value)>, drops: Vec<(Bytes, Bytes)>) {
+    fn apply(&self, lsn: u64, rows: impl Iterator<Item = (Bytes, Value)>, drops: Vec<(Bytes, Bytes)>, mut room: Hold) {
         let mem = self.tree.read().mem.clone();
         let before = mem.bytes();
         for (k, v) in rows {
             mem.insert(k, lsn, v);
         }
-        self.store.unflushed.fetch_add(mem.bytes() - before, Relaxed);
+        // (With the counters, and exactly.)
+        let took = mem.bytes() - before;
+        room.must_grow(took.saturating_sub(room.size()));
+        room.shrink_to(took);
+        mem.keep(room);
         if !drops.is_empty() {
             self.change_tree(|t| Arc::make_mut(&mut t.drops).extend(drops.into_iter().map(|(from, to)| Dropped { from, to, version: lsn })));
         }
@@ -711,16 +742,24 @@ impl DbInner {
 
     /// Returns once commit `lsn` is in object storage, and plain reads see it.
     pub async fn stored(self: &Arc<Self>, lsn: u64) -> Result<()> {
+        self.stored_holding(lsn, None).await
+    }
+
+    /// `held` is there until then, whether or not somebody waits.
+    pub async fn stored_holding(self: &Arc<Self>, lsn: u64, held: Option<Held>) -> Result<()> {
         /// Whoever committed may be gone; the commit isn't, and has to become visible.
-        struct Ack(Option<(Arc<DbInner>, u64)>);
+        struct Ack(Option<(Arc<DbInner>, u64, Option<Held>)>);
         impl Drop for Ack {
             fn drop(&mut self) {
-                if let (Some((db, lsn)), Ok(rt)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
-                    rt.spawn(async move { db.stored_here(lsn).await.map(drop) });
+                if let (Some((db, lsn, held)), Ok(rt)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
+                    rt.spawn(async move {
+                        let _ = db.stored_here(lsn).await;
+                        drop(held);
+                    });
                 }
             }
         }
-        let mut ack = Ack(Some((self.clone(), lsn)));
+        let mut ack = Ack(Some((self.clone(), lsn, held)));
         let r = self.stored_here(lsn).await;
         ack.0 = None;
         r
@@ -743,7 +782,7 @@ impl DbInner {
         self.publish(true).await?;
         let lsn = {
             let _order = self.order.lock();
-            let lsn = self.append_in_order(&body, c.rows, c.drops, counters)?;
+            let lsn = self.append_in_order(&body, c.rows, c.drops, counters, self.no_room())?;
             self.add_tables(lsn, c.tables);
             if let Some(a) = self.ahead.lock().iter_mut().find(|a| a.0 == NEWEST && a.1 == names) {
                 a.0 = lsn;
@@ -782,7 +821,7 @@ impl DbInner {
         let _order = self.order.lock();
         // Counters nobody committed since.
         if !self.dirty.lock().is_empty() {
-            self.append_in_order(&[], Vec::new(), Vec::new(), &[])?;
+            self.append_in_order(&[], Vec::new(), Vec::new(), &[], self.no_room())?;
         }
         self.freeze_in_order(None);
         Ok(())
@@ -820,7 +859,7 @@ impl DbInner {
     }
 
     /// Returns when it is being closed, or can't go on.
-    async fn closing(&self) {
+    pub async fn closing(&self) {
         let told = self.gone_now.notified();
         tokio::pin!(told);
         told.as_mut().enable();
@@ -874,8 +913,7 @@ impl DbInner {
                 l.covered = f.covered;
                 l.drops = t.drops.iter().filter(|d| d.version <= f.covered).cloned().collect();
             });
-            self.store.unflushed.fetch_sub(f.mem.bytes(), Relaxed);
-            self.store.flushed.notify_waiters();
+            f.mem.let_go();
         }
         Ok(true)
     }
@@ -1013,17 +1051,21 @@ impl DbInner {
         let long_log = |db: &Self| db.tenant().is_ok_and(|t| t.backlog().1 >= BACKLOG_PIECES);
         if full(self) || long_log(self) {
             self.flush_in_background();
-        } else if self.store.unflushed.load(Relaxed) > o.memtables_bytes {
-            self.store.flush_largest();
+        } else {
+            self.filled();
         }
     }
 
-    fn flush_in_background(self: &Arc<Self>) {
-        if self.flush_running.swap(true, AcqRel) {
+    pub fn flush_in_background(self: &Arc<Self>) {
+        // (In this order: either this one starts it, or whoever is at it finds this when it ends.)
+        self.flush_again.store(true, SeqCst);
+        if self.flush_running.swap(true, SeqCst) {
             return;
         }
         let db = self.clone();
         tokio::spawn(async move {
+            // What was committed until here goes along.
+            db.flush_again.store(false, SeqCst);
             let done = db.flush().await;
             if let Err(e) = &done
                 && !db.is_gone.load(Acquire)
@@ -1032,7 +1074,14 @@ impl DbInner {
                 tracing::warn!(id = db.id, error = %e, "couldn't write a database's memory out");
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            db.flush_running.store(false, Release);
+            db.flush_running.store(false, SeqCst);
+            // What came meanwhile isn't in it, and nobody may commit after that.
+            if db.flush_again.load(SeqCst) && !db.is_gone.load(Acquire) {
+                match db.tree().frozen.is_empty() {
+                    true => db.want_flush(),
+                    false => db.flush_in_background(),
+                }
+            }
             if done.is_ok() {
                 // What was dropped while this one was at work found it running.
                 db.carry_out_drops();

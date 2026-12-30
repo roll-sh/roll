@@ -53,8 +53,6 @@ const PARAM: usize = 80;
 struct Conn<E: Engine> {
     // Before `entry` and the lease in it: a session must go before its database.
     life: Life<E>,
-    /// What it computes, while its session is awake or it has a command.
-    runs: Option<Arc<Runs>>,
     node: Arc<Node<E>>,
     entry: Entry,
     db: String,
@@ -248,13 +246,13 @@ impl<E: Engine> Node<E> {
             }
         };
         wire.input.get_mut().quiet = settings.net_read_timeout.max(Duration::from_secs(1));
-        Some(Box::new(Conn { life, runs: None, node: self, entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, used: Instant::now() }))
+        Some(Box::new(Conn { life, node: self, entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, used: Instant::now() }))
     }
 }
 
 impl<E: Engine> Conn<E> {
     fn runs(&mut self) -> Arc<Runs> {
-        self.runs.get_or_insert_with(|| self.node.cfg.cores.runs(&self.entry.of.who())).clone()
+        self.wire.output.runs.get_or_insert_with(|| self.node.cfg.cores.runs(&self.entry.of.who())).clone()
     }
 
     async fn begin(&mut self) -> Next {
@@ -391,9 +389,12 @@ impl<E: Engine> Conn<E> {
             Box::pin(self.put_to_sleep()).await;
             tried = true;
             // It holds something others may wait for. (Who sleeps holds nothing, and isn't looked at.)
-            if matches!(self.life, Life::Awake { .. }) && self.wire.output.link.is_gone() {
-                tracing::debug!(db = self.db, id = self.entry.handle.id, "mysql: a connection closes: its client vanished with an answer on its way");
-                return Next::Close(None);
+            if matches!(self.life, Life::Awake { .. }) {
+                self.entry.handle.holds();
+                if self.wire.output.link.is_gone() {
+                    tracing::debug!(db = self.db, id = self.entry.handle.id, "mysql: a connection closes: its client vanished with an answer on its way");
+                    return Next::Close(None);
+                }
             }
         }
         if matches!(&self.life, Life::Asleep(a) if a.too_much()) {
@@ -452,7 +453,7 @@ impl<E: Engine> Conn<E> {
     async fn end_session(&mut self, then: Life<E>) {
         if let Life::Awake { session, lease } = std::mem::replace(&mut self.life, then) {
             session.end().await;
-            self.entry.handle.awake.store(false, Ordering::SeqCst);
+            self.entry.handle.awake.store(0, Ordering::SeqCst);
             drop(lease);
         }
     }
@@ -467,8 +468,8 @@ impl<E: Engine> Conn<E> {
                     let asleep = Arc::new(Asleep::new(state, types_size(&self.statements), &self.entry.of));
                     *self.entry.handle.asleep.lock() = Some((std::time::Instant::now(), asleep.clone()));
                     self.life = Life::Asleep(asleep);
-                    self.runs = None;
-                    self.entry.handle.awake.store(false, Ordering::SeqCst);
+                    self.wire.output.runs = None;
+                    self.entry.handle.awake.store(0, Ordering::SeqCst);
                     drop(lease);
                     self.wire.output.tenure = None;
                     self.statements.shrink_to_fit();
@@ -502,6 +503,7 @@ impl<E: Engine> Conn<E> {
             return Err(Stop::Close(Some(denied(&self.user, self.peer, true))));
         };
         (self.most, self.max_connections) = (account.most, account.max_connections);
+        let owners = account.owners;
         self.entry.of.belongs_to(self.node.catalog.payer(&self.db).await);
         let closed = self.entry.handle.close.clone();
         let opened = tokio::select! {
@@ -519,7 +521,7 @@ impl<E: Engine> Conn<E> {
         // From here on it is the database that answers, also that there is no such schema.
         self.wire.output.tenure = lease.tenure();
         let runs = self.runs();
-        let mut start = Start { connection_id: self.entry.handle.id, user: &self.user, host: &self.host, account: self.account, peer: self.peer, tls: self.tls.as_ref(), attributes: &[], capabilities: self.capabilities, link: &self.wire.output.link, runs: &runs, charset: 0, schema: None };
+        let mut start = Start { connection_id: self.entry.handle.id, user: &self.user, host: &self.host, account: self.account, owners, peer: self.peer, tls: self.tls.as_ref(), attributes: &[], capabilities: self.capabilities, link: &self.wire.output.link, runs: &runs, charset: 0, schema: None };
         let mut session = match &self.life {
             Life::Asleep(asleep) => lease.wake(start, asleep.state()).await?,
             Life::New { charset, schema, attributes } => {
@@ -530,7 +532,7 @@ impl<E: Engine> Conn<E> {
         };
         self.forgotten.drain(..).for_each(|id| session.close(id));
         self.obey(session.settings());
-        self.entry.handle.awake.store(true, Ordering::SeqCst);
+        self.entry.handle.awake.store(lease.round(), Ordering::SeqCst);
         *self.entry.handle.asleep.lock() = None;
         self.life = Life::Awake { session: Box::new(session), lease };
         // Whoever closed it meanwhile found no statement to interrupt, and none is to begin.
@@ -602,7 +604,7 @@ impl<E: Engine> Conn<E> {
         match &mut self.life {
             Life::Awake { session, .. } => session.traffic(std::mem::take(&mut self.wire.input.get_mut().came), std::mem::take(went)),
             // (One that was answered asleep.)
-            _ => (self.wire.output.tenure, self.runs) = (None, None),
+            _ => (self.wire.output.tenure, self.wire.output.runs) = (None, None),
         }
         self.wire.shrink(false);
         if !asks_nothing {

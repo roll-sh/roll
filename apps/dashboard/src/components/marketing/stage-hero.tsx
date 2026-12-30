@@ -16,9 +16,13 @@ import { SCENES, Screen } from "./deploy-demo";
 import { useInView } from "./in-view";
 import { WRAP } from "./layout";
 import { FOCUS } from "./nav-panels";
+import { OwnSystemMark, OwnSystemName } from "./system-marks";
 
 const IDLE = SCENES.length - 1;
 const LIVE = IDLE - 1;
+
+/** The lower two logos stay outside the row of buttons, however narrow the page (`--low`, in `Sky`, is their height). */
+const BESIDE = "min(20%, calc(50% - 23.5rem))";
 
 /**
  * Subscriptions the model gateway signs in to (docs/code/gateway.md, "Subscriptions"), and where
@@ -28,8 +32,8 @@ const LIVE = IDLE - 1;
 const PLANS: { name: string; Icon: Glyph; ink: string; side: "left" | "right"; x: string; y: string; size: number; tilt: number }[] = [
   { name: "Meta", Icon: MuseLogo, ink: "text-(--logo-meta)", side: "left", x: "1%", y: "-14%", size: 3.5, tilt: 7 },
   { name: "Claude", Icon: ClaudeLogo, ink: "text-(--logo-claude)", side: "left", x: "6.5%", y: "46%", size: 5.25, tilt: -8 },
-  { name: "Gemini", Icon: GeminiLogo, ink: "text-(--logo-google) [&_path]:fill-current", side: "left", x: "20%", y: "80%", size: 4, tilt: 6 },
-  { name: "GitHub Copilot", Icon: GitHubMark, ink: "text-fg", side: "right", x: "20%", y: "80%", size: 4, tilt: -6 },
+  { name: "Gemini", Icon: GeminiLogo, ink: "text-(--logo-google) [&_path]:fill-current", side: "left", x: BESIDE, y: "var(--low)", size: 4, tilt: 6 },
+  { name: "GitHub Copilot", Icon: GitHubMark, ink: "text-fg", side: "right", x: BESIDE, y: "var(--low)", size: 4, tilt: -6 },
   { name: "ChatGPT", Icon: OpenAILogo, ink: "text-(--logo-chatgpt)", side: "right", x: "6.5%", y: "46%", size: 5.25, tilt: 8 },
   { name: "Grok", Icon: GrokLogo, ink: "text-fg", side: "right", x: "1%", y: "-14%", size: 3.5, tilt: -7 },
 ];
@@ -37,7 +41,7 @@ const PLANS: { name: string; Icon: Glyph; ink: string; side: "left" | "right"; x
 /** The logos in the sky, each drifting on its own time. They pause with the demo. */
 function Sky() {
   return (
-    <ul aria-label="Subscriptions you can bring" className="mb-8 flex items-center justify-center gap-[2.4vw] sm:gap-5 lg:pointer-events-none lg:absolute lg:inset-0 lg:mb-0 lg:block">
+    <ul aria-label="Subscriptions you can bring" className="mb-8 flex items-center justify-center gap-[2.4vw] sm:gap-5 lg:pointer-events-none lg:absolute lg:inset-0 lg:mb-0 lg:block lg:[--low:94%] xl:[--low:80%]">
       {PLANS.map(({ name, Icon, ink, side, x, y, size, tilt }, i) => (
         <li
           key={name}
@@ -59,8 +63,8 @@ function Sky() {
   );
 }
 
-/** The two actions are the same height, so they read as a pair. */
-const BUTTON = `inline-flex h-11 items-center justify-center rounded-lg text-[14px] font-medium transition motion-safe:active:scale-[0.98] ${FOCUS}`;
+/** The actions are the same height, so they read as one row. */
+const BUTTON = `inline-flex h-11 items-center justify-center rounded-lg text-[14px] sm:h-12 sm:text-[15px] font-medium transition motion-safe:active:scale-[0.98] ${FOCUS}`;
 
 /** The hourly rate leads, since a month's price alone reads as rent. */
 const AWAKE = `$${SANDBOX_RATE.running.price_usd.toFixed(4)}`;
@@ -165,8 +169,13 @@ export function StageHero() {
         Bring your own machines, subscriptions and GitHub repos. <br className="max-sm:hidden" />
         Get sandboxes, code hosting, CI and serverless infrastructure.
       </p>
-      <div className="mt-7 flex justify-center gap-2.5">
-        <Link href="/dashboard" className={`${BUTTON} bg-fg px-6 text-bg hover:bg-fg/85`}>Start rolling</Link>
+      {/* On a computer the app leads, with its system's logo; on a phone, which has none, starting does. */}
+      <div className="mt-7 flex flex-wrap justify-center gap-2.5">
+        <Link href="/download" className={`${BUTTON} hidden! gap-2.5 bg-fg pr-6 pl-5 text-bg computer:inline-flex! hover:bg-fg/85`}>
+          <OwnSystemMark className="size-[18px]" />
+          <span>Download for <OwnSystemName /></span>
+        </Link>
+        <Link href="/dashboard" className={`${BUTTON} border border-transparent bg-fg px-6 text-bg hover:bg-fg/85 computer:border-line-2 computer:bg-panel computer:text-fg computer:hover:border-subtle computer:hover:bg-panel`}>Get started</Link>
         <AgentSetup className={`${BUTTON} border border-line-2 bg-panel pr-4 pl-2.5 hover:border-subtle`} />
       </div>
       </div>

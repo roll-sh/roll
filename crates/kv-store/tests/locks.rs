@@ -9,6 +9,8 @@ use bytes::Bytes;
 use common::*;
 use kv_store::*;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::*};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -368,4 +370,48 @@ async fn sessions_get_what_mysql_gives_them() {
     }
     assert!(n > 60, "only {n} scenarios were read");
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A transaction that is too large for memory moves its changes to disk, and lets go of their locks a part at a time. Whoever
+/// asks for one of them finds it on disk, at every moment of that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_row_stays_locked_while_it_goes_to_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = StoreOptions { spill_dir: Some(dir.path().into()), tx_memory: 512 << 10, ..StoreOptions::default() };
+    let (_bucket, _store, db) = database(options).await;
+    let written = Arc::new(AtomicU32::new(0));
+    let ask = |seed: u32| {
+        let (db, written) = (db.clone(), written.clone());
+        tokio::spawn(async move {
+            let (mut x, mut asked) = (seed, 0);
+            loop {
+                let rows = written.load(Acquire);
+                if rows == u32::MAX {
+                    return asked;
+                }
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if rows > 0 {
+                    let tx = db.begin(TxOptions::default()).unwrap();
+                    let n = (x >> 8) % rows;
+                    let got = tx.get_locked(&index(), &key(n), LockMode::Exclusive, OnLocked::NoWait).await;
+                    assert!(matches!(got, Err(Error::NoWait)), "row {n} of {rows}: {got:?}");
+                    asked += 1;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    let askers: Vec<_> = (1..=4).map(ask).collect();
+    let tx = db.begin(TxOptions::default()).unwrap();
+    for n in 0..15_000 {
+        tx.update(key(n), vec![7; 20].into()).await.unwrap();
+        written.store(n + 1, Release);
+    }
+    written.store(u32::MAX, Release);
+    for a in askers {
+        assert!(a.await.unwrap() > 0);
+    }
+    tx.rollback().await.unwrap();
+    let after = db.begin(TxOptions::default()).unwrap();
+    assert_eq!(after.get_locked(&index(), &key(1), LockMode::Exclusive, OnLocked::NoWait).await.unwrap(), None);
 }

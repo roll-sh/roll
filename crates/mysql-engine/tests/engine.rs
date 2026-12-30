@@ -931,6 +931,11 @@ async fn variables_and_literals_join_in_every_collation() {
     for line in ["`a` varchar(3) DEFAULT NULL", "`b` varchar(1) NOT NULL DEFAULT ''", "`c` varchar(1) NOT NULL DEFAULT ''", "`d` decimal(5,4) DEFAULT NULL"] {
         assert!(made.contains(line), "{line} in {made}");
     }
+    // A number has all its digits as a text, and they fit the column that is made for them.
+    c.run("CREATE TABLE f (id INT PRIMARY KEY, d DOUBLE, g FLOAT); INSERT INTO f VALUES (1, -1.7976931348623157e308, -3.40282e38), (2, -2.2250738585072014e-308, -1.17549e-38), (3, -1.2345678901234568e-15, -1.23457e-15), (4, -0.00012345678901234567, -0.0000123457)").await;
+    let texts = "CAST(d AS CHAR) a, CAST(d + 0 AS CHAR) b, CAST(d AS BINARY) c, CAST(g AS CHAR) d, CAST(g + 0 AS BINARY) e FROM f";
+    assert_eq!(c.run(&format!("CREATE TABLE ft SELECT id, {texts}")).await, "ok 4");
+    assert_eq!(c.run("SELECT a, b, c, d, e FROM ft ORDER BY id").await, c.run(&format!("SELECT {texts} ORDER BY id")).await);
 }
 
 /// What 8.4.13 answers: an index of expressions is found where a query says them, and nobody sees its columns.

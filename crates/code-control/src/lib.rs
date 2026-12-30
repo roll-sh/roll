@@ -156,6 +156,8 @@ pub struct Config {
     pub git_max_request_memory_bytes: Option<u64>,
     /// How long a git request waits for memory before it fails as busy.
     pub git_memory_wait: std::time::Duration,
+    /// How long a client may take to say what it wants to read: it has a place to start meanwhile. (A push has the time it needs.)
+    pub git_asks_within: std::time::Duration,
     /// In a cluster: an owner gives up a repo it has served no request for and run no work for
     /// this long (and that has none waiting), so leases don't pile up; the next request takes
     /// it again.
@@ -222,6 +224,7 @@ impl std::fmt::Debug for Config {
             checkout_roots,
             git_max_request_memory_bytes,
             git_memory_wait,
+            git_asks_within,
             repo_idle_release,
             sandboxes,
             ci_retry,
@@ -262,6 +265,7 @@ impl std::fmt::Debug for Config {
             .field("git_memory_budget_bytes", git_memory_budget_bytes)
             .field("git_max_request_memory_bytes", git_max_request_memory_bytes)
             .field("git_memory_wait", git_memory_wait)
+            .field("git_asks_within", git_asks_within)
             .field("repo_idle_release", repo_idle_release)
             .field("sandboxes", sandboxes)
             .field("ci_retry", ci_retry)
@@ -371,6 +375,7 @@ impl Config {
             checkout_roots: None,
             git_max_request_memory_bytes: None,
             git_memory_wait: std::time::Duration::from_secs(30),
+            git_asks_within: std::time::Duration::from_secs(30),
             repo_idle_release: std::time::Duration::from_secs(30 * 60),
             sandboxes: agents::sandbox::SandboxConfig::default(),
             ci_retry: ci::Retry::default(),
@@ -682,6 +687,8 @@ pub struct Code {
     pub(crate) profile_secrets: parking_lot::RwLock<Option<Arc<dyn ProfileSecrets>>>,
     /// Email to people (roll-accounts' mailer), once rolld plugged it in ([`Code::set_mailbox`]).
     pub(crate) mailbox: std::sync::OnceLock<Arc<dyn mail::Mailbox>>,
+    /// Where notifications go (`set_notify`).
+    pub(crate) notify: std::sync::OnceLock<Arc<roll_notify::Notify>>,
     /// roll-access's answer to "may this grant read that repo" ([`Code::set_grant_reach`]).
     pub(crate) grant_reach: std::sync::OnceLock<Arc<dyn GrantReach>>,
     /// The addresses people's accounts have, once rolld plugged them in ([`Code::set_addresses`]).
@@ -749,6 +756,8 @@ pub struct Code {
     pub(crate) duties: cluster::Duties,
     /// One memory budget for every git request this node serves.
     pub git_budget: code_git::MemoryBudget,
+    /// In which packs ask the database ([`git::GitAdapter`]).
+    pub(crate) git_turns: code_sql::Turns,
     clone_packs: clone_packs::Jobs,
     prepared: prepared::Jobs,
     /// roll code agents: connected machines, live event channels, commands in flight.
@@ -905,6 +914,7 @@ impl Code {
             secret_env: std::sync::OnceLock::new(),
             profile_secrets: parking_lot::RwLock::new(None),
             mailbox: std::sync::OnceLock::new(),
+            notify: std::sync::OnceLock::new(),
             grant_reach: std::sync::OnceLock::new(),
             addresses: std::sync::OnceLock::new(),
             flow_policy: std::sync::OnceLock::new(),
@@ -937,6 +947,7 @@ impl Code {
             cluster: std::sync::OnceLock::new(),
             duties: cluster::Duties::default(),
             git_budget,
+            git_turns: code_sql::Turns::default(),
             clone_packs: Default::default(),
             prepared: Default::default(),
             agents: agents::Agents::default(),

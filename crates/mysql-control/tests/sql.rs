@@ -90,6 +90,44 @@ async fn a_client_and_the_console_use_the_same_database_through_its_life() {
     assert!(u["wakes"].as_i64() == Some(1) && u["queries"].as_i64() == Some(1), "{u}");
 }
 
+/// Working time is what statements compute, whether they end well or not, by a client or in the console, and no waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn working_time_is_counted_and_waiting_isnt() {
+    let shared = Shared::new("mysql_work");
+    let n = shared.node("test", None).await;
+    let (id, url) = n.create("works").await;
+    let mut c = n.connect(&url).await.unwrap();
+    let work = async || {
+        n.mysql.control.usage.flush().await;
+        let u = n.ok("GET", &format!("/v1/mysql/databases/{id}/usage"), Value::Null).await;
+        assert_eq!(u["by_day"][0]["work_ms"], u["work_ms"], "{u}");
+        u["work_ms"].as_i64().unwrap()
+    };
+    // (A command's time is told once its answer is on its way.) The machine may give it little of the half second.
+    let more = async |than: i64| {
+        let began = std::time::Instant::now();
+        loop {
+            let now = work().await;
+            if now - than >= 50 {
+                return now;
+            }
+            assert!(began.elapsed().as_secs() < 5, "{than} ms, then {now}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let long = "WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 900) SELECT /*+ MAX_EXECUTION_TIME(500) */ COUNT(*) FROM n a, n b, n c, n d WHERE a.i + b.i + c.i + d.i = -1";
+    let e = c.query_drop(long).await.unwrap_err();
+    assert!(matches!(&e, mysql_async::Error::Server(e) if e.code == 3024), "{e}");
+    let ended = more(0).await;
+    let (status, e) = n.call("POST", &format!("/v1/mysql/databases/{id}/query"), json!({ "sql": long })).await;
+    assert_eq!((status, &e["errno"]), (StatusCode::BAD_REQUEST, &json!(3024)), "{e}");
+    more(ended).await;
+    c.query_drop("SELECT SLEEP(2)").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let all = work().await;
+    assert!(all < 2000, "{all} ms for two statements of half a second and one that sleeps for two");
+}
+
 /// Whoever may only write to a database doesn't make people who may: not in plain SQL, and not through a
 /// program that runs with roll's own rights.
 #[tokio::test(flavor = "multi_thread")]
@@ -101,7 +139,7 @@ async fn only_who_administers_a_database_changes_its_users_in_sql() {
     let (id, _) = n.create("shop").await;
     let d = n.mysql.control.catalog.live(&id).unwrap();
     let run = async |accounts: bool, sql: &str| {
-        let q = Query { statements: vec![Statement::new(sql)], read_only: false, accounts, schema: Some("app".into()) };
+        let q = Query { statements: vec![Statement::new(sql)], read_only: false, accounts, schema: Some("app".into()), own: false };
         n.engine.run(&d, q).await.map(drop).map_err(|e| e.to_string())
     };
     run(false, "CREATE TABLE t (a INT)").await.unwrap();
@@ -381,4 +419,38 @@ async fn parameters_as_drivers_send_them() {
     c.query_drop("DELETE FROM t WHERE id = 40").await.unwrap();
     // Not a number equals no row, by an index or without one.
     assert_eq!(c.exec::<i64, _, _>("SELECT id FROM t WHERE id = ? OR id IN (?, 3) OR id + 0 = ?", (f64::NAN, f64::NAN, f64::NAN)).await.unwrap(), [3]);
+}
+
+/// A database has so many queries over HTTP at a time and no more. Those whose clients go are stopped, and others have their places.
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_nobody_waits_for_leave_their_places_to_others() {
+    let shared = Shared::new("mysql_places");
+    let n = std::sync::Arc::new(shared.node("test", None).await);
+    let (id, _) = n.create("shop").await;
+    let path = format!("/v1/mysql/databases/{id}/query");
+    n.console(&id, "CREATE USER ann IDENTIFIED BY 'a long password of hers'").await;
+    let mut all = tokio::task::JoinSet::new();
+    for _ in 0..600 {
+        let (n, path) = (n.clone(), path.clone());
+        all.spawn(async move { n.call("POST", &path, json!({ "sql": "SELECT SLEEP(29)" })).await });
+    }
+    let is_answered = async |with: StatusCode| {
+        let looks = async {
+            loop {
+                let (status, said) = n.call("POST", &path, json!({ "sql": "SELECT 1" })).await;
+                assert!(status == StatusCode::OK || said["code"] == "busy", "{status} {said}");
+                if status == with {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), looks).await.unwrap_or_else(|_| panic!("it was never answered with {with}"));
+    };
+    is_answered(StatusCode::SERVICE_UNAVAILABLE).await;
+    // Whoever holds them all can still be thrown out.
+    n.ok("DELETE", &format!("/v1/mysql/databases/{id}/users/ann"), Value::Null).await;
+    // Their clients go.
+    drop(all);
+    is_answered(StatusCode::OK).await;
 }
