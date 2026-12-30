@@ -975,7 +975,7 @@ pub fn format_type_oid(
 ) -> Option<String> {
     let _open = crate::catalog::seal::seal(false);
     if let Some((schema, name, array)) = cat.user_type_name(oid) {
-        let n = cat.qualified_name(schema, name, search_path);
+        let n = cat.qualified_type_name(schema, name, search_path);
         // printTypmod without a typmod_out function: `(typmod)` after the name.
         let n = if typmod >= 0 { format!("{n}({typmod})") } else { n };
         return Some(if array { format!("{n}[]") } else { n });
@@ -990,7 +990,7 @@ pub fn format_type_oid(
     } else {
         t
     };
-    Some(t.display())
+    Some(cat.qualified_builtin_type(t.display(), search_path))
 }
 
 /// pg_basetype: a domain's base type (through domains over domains), any other type

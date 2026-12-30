@@ -8576,18 +8576,7 @@ impl Ddl<'_, '_> {
                     Some(NodeEnum::List(l)) => names(&l.items),
                     _ => Vec::new(),
                 };
-                let tname = parts.last().cloned().unwrap_or_default();
-                let schema = if parts.len() > 1 {
-                    Some(self.schema_to_look_in(&parts[parts.len() - 2])?)
-                } else {
-                    None
-                };
-                let Some(oid) = self.cat.type_by_name(schema, &tname, self.search_path()) else {
-                    return Err(Error::new(
-                        code::UNDEFINED_OBJECT,
-                        format!("type \"{}\" does not exist", parts.join(".")),
-                    ));
-                };
+                let oid = self.type_to_alter(&parts)?;
                 // (RenameType: no right on the schema.)
                 let may = self.require_type_owner(oid)?;
                 self.require_domain(kind, oid)?;
@@ -9010,17 +8999,7 @@ impl Ddl<'_, '_> {
                     _ => Vec::new(),
                 };
                 let tname = parts.last().cloned().unwrap_or_default();
-                let schema = if parts.len() > 1 {
-                    Some(self.schema_to_look_in(&parts[parts.len() - 2])?)
-                } else {
-                    None
-                };
-                let Some(oid) = self.cat.type_by_name(schema, &tname, self.search_path()) else {
-                    return Err(Error::new(
-                        code::UNDEFINED_OBJECT,
-                        format!("type \"{}\" does not exist", parts.join(".")),
-                    ));
-                };
+                let oid = self.type_to_alter(&parts)?;
                 self.require_domain(kind, oid)?;
                 // (AlterTypeNamespace: the owner's, also when it is there already.)
                 let new_schema = self.schema_to_create_in(&s.newschema)?;

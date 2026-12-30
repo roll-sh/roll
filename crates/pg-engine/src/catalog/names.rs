@@ -658,16 +658,21 @@ impl NameResolver for NamesAt {
                 ));
             }
         };
+        let sch = match schema {
+            Some(s) => self.search_path.namespace(&self.catalog, s)?,
+            None => None,
+        };
+        if (schema.is_none() || sch.is_some())
+            && let Some(ct) = self.catalog.composite_by_name(sch, rel, &self.search_path)
+        {
+            return Ok(ct.relid);
+        }
         if let Some(r) = self.catalog.find(schema, rel, &self.search_path)? {
             return Ok(self.catalog.rel_oid_edits.shown(true, r.oid()));
         }
         if let Some(t) = SysTable::lookup(schema, rel, &self.search_path) {
             return Ok(t.oid());
         }
-        let sch = match schema {
-            Some(s) => self.search_path.namespace(&self.catalog, s)?,
-            None => None,
-        };
         // System indexes and TOAST tables.
         let schemas = match (schema, sch) {
             (None, _) => self.catalog.effective_path(&self.search_path),
@@ -694,30 +699,22 @@ impl NameResolver for NamesAt {
         }) {
             return Ok(t.toast + index as u32);
         }
-        if (schema.is_none() || sch.is_some())
-            && let Some(ct) = self
-                .catalog
-                .type_by_name(sch, rel, &self.search_path)
-                .and_then(|o| self.catalog.composites.get(&o))
-        {
-            return Ok(ct.relid);
-        }
         Err(super::no_such_relation(schema, rel))
     }
 
     fn type_name(&self, oid: u32) -> Option<String> {
         if let Some((schema, name, array)) = self.catalog.user_type_name(oid) {
-            let n = self.catalog.qualified_name(schema, name, &self.search_path);
+            let n = self.catalog.qualified_type_name(schema, name, &self.search_path);
             return Some(if array { format!("{n}[]") } else { n });
         }
         if let Some(d) = self.catalog.domains.get(&oid) {
             return Some(
                 self.catalog
-                    .qualified_name(d.schema, &d.name, &self.search_path),
+                    .qualified_type_name(d.schema, &d.name, &self.search_path),
             );
         }
         DataType::from_oid(oid)
-            .map(|t| t.display())
+            .map(|t| self.catalog.qualified_builtin_type(t.display(), &self.search_path))
             .or_else(|| crate::types::oid::other_pseudo_name(oid).map(str::to_string))
             .or_else(|| super::system::builtin_type_display(oid, &self.search_path))
     }
@@ -733,12 +730,20 @@ impl NameResolver for NamesAt {
             .unwrap_or(&base)
             .to_string();
         let plain = base.split('(').next().unwrap_or("").trim().to_string();
+        // (The path has pg_catalog further on, and a user's type of the name before it: the parser knows which one is meant.)
+        // So with a word of the grammar's that `DataType::from_name` doesn't have.
+        let parsed = matches!(plain.as_str(), "float" | "dec" | "nchar")
+            || !lower.starts_with("pg_catalog.")
+                && self.search_path.iter().any(|s| s == "pg_catalog")
+                && self.catalog.builtin_type_hidden(&plain, &self.search_path);
         if !base.contains('(')
+            && !parsed
             && let Some(t) = DataType::from_name(&plain)
+            && !(array && matches!(t, DataType::Array(_)))
         {
             return Ok(if array { t.array_oid() } else { t.oid() });
         }
-        if let Some(o) = crate::types::oid::other_pseudo_oid(&plain) {
+        if !parsed && let Some(o) = crate::types::oid::other_pseudo_oid(&plain) {
             if array {
                 return Err(Error::new(
                     code::UNDEFINED_OBJECT,
@@ -755,26 +760,21 @@ impl NameResolver for NamesAt {
                 .map(|t| t.array_oid())
                 .unwrap_or(0),
         };
-        if let Some(o) = self
-            .catalog
-            .array_by_given_name(None, &plain, &self.search_path)
-            .map(array_of)
-            .filter(|&a| a != 0 && !array)
-        {
-            return Ok(o);
-        }
-        if let Some(b) = plain.strip_prefix('_')
-            && self
-                .catalog
-                .type_by_name(None, &plain, &self.search_path)
-                .is_none()
-            && let Some(o) = self.catalog.type_by_name(None, b, &self.search_path)
-            && array_of(o) != 0
-        {
-            return Ok(array_of(o));
-        }
-        if let Some(o) = self.catalog.type_by_name(None, &plain, &self.search_path) {
-            return Ok(if array { array_of(o) } else { o });
+        if !parsed && let Some(s) = self.catalog.schema_of_type_named(&plain, &self.search_path) {
+            if let Some(o) = self.catalog.type_in(s, &plain) {
+                if !array && self.catalog.base_types.get(&o).is_some_and(|b| b.is_shell()) {
+                    return Err(Error::new(code::UNDEFINED_OBJECT, format!("type \"{lower}\" is only a shell")));
+                }
+                return match if array { array_of(o) } else { o } {
+                    // (A shell has no array type.)
+                    0 => Err(Error::new(code::UNDEFINED_OBJECT, format!("type \"{lower}\" does not exist"))),
+                    o => Ok(o),
+                };
+            }
+            let elem = self.catalog.array_in(s, &plain).filter(|_| !array);
+            if let Some(o) = elem.map(array_of).filter(|&a| a != 0) {
+                return Ok(o);
+            }
         }
         // Qualified or quoted names: as a cast would read them (parseTypeString).
         let tn = crate::sql::binder::parse_type_string(name.trim())?;

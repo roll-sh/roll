@@ -3509,79 +3509,66 @@ impl Ddl<'_, '_> {
         Ok("CREATE DOMAIN".into())
     }
 
+    /// The user type (not an array or row type) that a command on types names.
     pub(super) fn type_oid(&self, list: &[pb::Node]) -> Result<u32> {
         let parts = names(list);
+        self.user_type(&parts)?.ok_or_else(|| self.not_a_user_type(&parts))
+    }
+
+    /// The type that ALTER TYPE .. RENAME and SET SCHEMA name (typenameTypeId: not a shell).
+    pub(super) fn type_to_alter(&self, parts: &[String]) -> Result<u32> {
+        let Some(oid) = self.user_type(parts)? else {
+            let schema = match parts {
+                [.., s, _] => Some(self.schema_to_look_in(s)?),
+                _ => parts.last().and_then(|n| self.cat.schema_of_type_named(n, self.search_path())),
+            };
+            let found = schema.zip(parts.last());
+            if let Some((_, name)) = found.filter(|(s, n)| matches!(self.cat.relation_in(*s, n), Some(Relation::Table(_) | Relation::View(_)))) {
+                return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("{} is a table's row type", crate::catalog::quote_ident(name))).hint("Use ALTER TABLE instead."));
+            }
+            if let Some(elem) = found.and_then(|(s, n)| self.cat.array_in(s, n)).and_then(|o| crate::sql::func::system::format_type_oid(o, -1, &self.cat, self.search_path())) {
+                let e = Error::new(code::WRONG_OBJECT_TYPE, format!("cannot alter array type {elem}[]"));
+                return Err(e.hint(format!("You can alter type {elem}, which will alter the array type as well.")));
+            }
+            return Err(self.not_a_user_type(parts));
+        };
+        match self.cat.base_types.get(&oid) {
+            Some(b) if b.is_shell() => Err(Error::new(code::UNDEFINED_OBJECT, format!("type \"{}\" is only a shell", parts.join(".")))),
+            _ => Ok(oid),
+        }
+    }
+
+    fn user_type(&self, parts: &[String]) -> Result<Option<u32>> {
         let name = parts.last().cloned().unwrap_or_default();
         let schema = if parts.len() > 1 {
             Some(self.schema_to_look_in(&parts[parts.len() - 2])?)
         } else {
             None
         };
-        if schema.is_none()
-            && let Some(first) = self.shadowing(&name)
-        {
-            let what = match self.cat.rowtype_rel(first) {
-                Some((_, false)) => "a relation's row type",
-                _ if first < crate::catalog::FIRST_USER_OID => "a built-in type",
-                _ => "an array type",
-            };
-            return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is {what}")));
-        }
-        self.cat
-            .type_by_name(schema, &name, self.search_path())
-            .ok_or_else(|| {
-                Error::new(
-                    code::UNDEFINED_OBJECT,
-                    format!("type \"{}\" does not exist", parts.join(".")),
-                )
-            })
+        Ok(self.cat.type_by_name(schema, &name, self.search_path()))
     }
 
-    /// The type `name` means when the search path finds one there that `Catalog::type_by_name` passes over (a relation's row
-    /// type, an array type, a built-in one) before the type that gives: a command that took it changed, or dropped, another.
-    /// (Until the lookup itself ends there: cand/a375-17.)
-    fn shadowing(&self, name: &str) -> Option<u32> {
-        use crate::catalog::static_rows::{oid_at, rows, text_at};
-        let given = self.cat.type_by_name(None, name, self.search_path())?;
-        for s in self.cat.effective_path(self.search_path()) {
-            if self.cat.type_by_name(Some(s), name, &[]).is_some_and(|o| o == given) {
-                return None;
-            }
-            let builtin = || {
-                let types = rows(system::SysTable::PgType);
-                types.iter().find(|r| oid_at(r, 2) == s && text_at(r, 1) == name).map(|r| oid_at(r, 0))
-            };
-            if let Some(o) = self.cat.type_by_typname(s, name).or_else(|| builtin().filter(|_| s < crate::catalog::FIRST_USER_OID)) {
-                return Some(o);
-            }
-        }
-        None
-    }
-
-    /// `type_named` of a name `shadowing` gave `first` for.
-    fn shadowing_named(&self, first: u32, tn: &pb::TypeName) -> Result<u32> {
-        if tn.array_bounds.is_empty() {
-            return Ok(first);
-        }
-        let array = match self.cat.rowtype_rel(first) {
-            Some((rel, false)) => (self.cat.tables.get(&rel).map(|t| t.array_type())).or_else(|| self.cat.views.get(&rel).map(|v| v.array_type())),
-            _ if first < crate::catalog::FIRST_USER_OID => self.type_name_oid(tn).ok(),
-            _ => None,
+    /// Why `Catalog::type_by_name` gives none for `parts`: there is no such type, or the path finds one of another kind.
+    fn not_a_user_type(&self, parts: &[String]) -> Error {
+        let [name] = parts else {
+            return Error::new(code::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", parts.join(".")));
         };
-        array.filter(|o| *o != 0).ok_or_else(|| Error::new(code::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", shown_type(tn))))
+        let Some(s) = self.cat.schema_of_type_named(name, self.search_path()) else {
+            return Error::new(code::UNDEFINED_OBJECT, format!("type \"{name}\" does not exist"));
+        };
+        let what = match self.cat.relation_in(s, name) {
+            Some(Relation::Table(_) | Relation::View(_)) => "a relation's row type",
+            _ if self.cat.array_in(s, name).is_some() => "an array type",
+            _ => "a built-in type",
+        };
+        Error::new(code::WRONG_OBJECT_TYPE, format!("\"{name}\" is {what}"))
     }
 
     /// The type a command on types names: any there is, a shell, a built-in, a row or an array type too. (`type_oid` alone
     /// takes `t[]` for `t`: DROP TYPE t[] dropped t.)
     pub(super) fn type_named(&self, tn: &pb::TypeName) -> Result<u32> {
-        if let [name] = &names(&tn.names)[..]
-            && let Some(first) = self.shadowing(name)
-        {
-            return self.shadowing_named(first, tn);
-        }
-        match self.type_oid(&tn.names) {
-            Ok(o) if tn.array_bounds.is_empty() => Ok(o),
-            Err(e) if e.code != code::UNDEFINED_OBJECT => Err(e),
+        match self.user_type(&names(&tn.names))? {
+            Some(o) if tn.array_bounds.is_empty() => Ok(o),
             _ => match self.type_name_oid(tn) {
                 // (0: a shell type has no array type.)
                 Err(e) if e.code != code::UNDEFINED_OBJECT => Err(e.without_position()),
@@ -5224,15 +5211,11 @@ impl Ddl<'_, '_> {
                             [.., sc, _] => self.search_path().namespace(&self.cat, sc)?,
                             _ => None,
                         };
-                        self.cat
-                            .type_by_name(schema, n, self.search_path())
-                            .and_then(|o| self.cat.composites.get(&o).cloned())
+                        (relparts.len() == 1 || schema.is_some()).then(|| self.cat.composite_by_name(schema, n, self.search_path())).flatten()
                     }
                     _ => None,
                 };
-                if let Some(c) = comp
-                    && rel(self, relparts).is_err()
-                {
+                if let Some(c) = comp {
                     let Some(i) = c.fields.iter().position(|f| f.0 == col) else {
                         return Err(Error::new(
                             code::UNDEFINED_COLUMN,

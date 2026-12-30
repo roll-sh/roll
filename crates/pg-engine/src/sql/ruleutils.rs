@@ -1735,7 +1735,7 @@ impl Deparser<'_, '_> {
                     Some((x, array)) => format!(
                         "{}{}",
                         self.cat
-                            .qualified_name(x.schema, &x.name, &self.ctx.search_path),
+                            .qualified_type_name(x.schema, &x.name, &self.ctx.search_path),
                         if array { "[]" } else { "" }
                     ),
                     None => quote_ident(&d.name),
