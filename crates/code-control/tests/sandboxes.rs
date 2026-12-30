@@ -2202,6 +2202,8 @@ struct Billed {
     fleet: F,
     billing: Arc<roll_billing::Billing>,
     spaces: Arc<Spaces>,
+    /// roll billing's own database.
+    db: code_sql::Db,
     _dir: tempfile::TempDir,
 }
 
@@ -2215,11 +2217,11 @@ async fn billed_with(namespace: &str, f: impl FnOnce(&mut SandboxConfig)) -> Bil
     let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("billing.db")), "billing").unwrap();
     let api = roll_billing::machines::Http::new(roll_billing::machines::MachinesConfig { url, api_key: MK.into(), timeout: Duration::from_secs(5) }).unwrap();
     let stripe = roll_billing::StripeSetup { api: Arc::new(NoStripe), webhook_secret: "whsec_test".into(), prices: BTreeMap::new() };
-    let billing = roll_billing::Billing::open(db, roll_billing::Config::new(stripe, Some(Arc::new(api)), "https://roll.test"), Arc::new(NoOrgs), Arc::new(roll_billing::Alone)).unwrap();
+    let billing = roll_billing::Billing::open(db.clone(), roll_billing::Config::new(stripe, Some(Arc::new(api)), "https://roll.test"), Arc::new(NoOrgs), Arc::new(roll_billing::Alone)).unwrap();
     let spaces = Arc::new(Spaces::default());
     spaces.owners.lock().insert(w.a.code.owner_or_404("acme").unwrap().id, namespace.into());
     w.a.code.set_sandbox_billing(spaces.clone(), Some(billing.clone()));
-    Billed { w, fleet, billing, spaces, _dir: dir }
+    Billed { w, fleet, billing, spaces, db, _dir: dir }
 }
 
 impl Billed {
@@ -2269,6 +2271,46 @@ async fn a_sleeping_sandbox_is_free_up_to_the_plans() {
 
     let (w, _, _) = machines_world(|_| {}).await;
     assert_eq!(w.req("GET", "/v1/code/agents/acme/sandboxes", None).await.1["asleep_free_gb"], Value::Null);
+}
+
+/// The list is asked for all the time (each command of `roll sandbox`, the canvas): it reads as often for
+/// forty sandboxes as for one, from roll code's database and from billing's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_list_reads_no_more_for_more_sandboxes() {
+    let b = billed_with("org_acme", |c| c.reconcile_every = Duration::from_secs(600)).await;
+    let id = b.w.create(json!({ "name": "box", "temporary": { "idle_minutes": 40 } })).await["sandbox"]["id"].as_str().unwrap().to_string();
+    b.w.until(&id, "running", status_is("running")).await;
+    let db = b.w.a.code.db.sql();
+    db.execute("UPDATE agent_sandboxes SET disk_max_gb = 20 WHERE id = ?", [&id]).unwrap();
+    let list = async || {
+        // The reconciler reads too: the least of a few.
+        let mut least = (u64::MAX, u64::MAX);
+        let mut v = Value::Null;
+        for _ in 0..5 {
+            let before = (db.reads(), b.db.reads());
+            v = b.w.req("GET", "/v1/code/agents/acme/sandboxes", None).await.1;
+            least = (least.0.min(db.reads() - before.0), least.1.min(b.db.reads() - before.1));
+        }
+        (least, v["sandboxes"].as_array().unwrap().clone())
+    };
+    if db.backend() != code_sql::Backend::Sqlite {
+        // (Only SQLite counts.)
+        return;
+    }
+    let (one, first) = list().await;
+    assert_eq!((first.len(), &first[0]["idle_minutes"]), (1, &json!(40)), "{first:?}");
+    let columns = |table: &str| -> Vec<String> { db.query(&format!("SELECT name FROM pragma_table_info('{table}')"), (), |r| r.get(0)).unwrap() };
+    for (table, own) in [("agent_machines", &["id", "token_hash"][..]), ("agent_sandboxes", &["id", "machine_id", "nonce"][..])] {
+        let columns = columns(table);
+        for n in 0..39 {
+            let from: Vec<String> = columns.iter().map(|c| if own.contains(&c.as_str()) { format!("{c} || '_{n}'") } else { c.clone() }).collect();
+            db.execute(&format!("INSERT INTO {table} ({}) SELECT {} FROM {table} ORDER BY created_at, rowid LIMIT 1", columns.join(", "), from.join(", ")), ()).unwrap();
+        }
+    }
+    let (forty, all) = list().await;
+    assert_eq!(all.len(), 40);
+    assert!(all.iter().all(|s| s["disk_limit_gb"] == first[0]["disk_limit_gb"] && s["idle_minutes"] == 40), "{all:?}");
+    assert_eq!(one, forty, "reads (roll code's, billing's) for one sandbox and for forty");
 }
 
 /// At startup an agents lease can arrive before the workspace. A pending create

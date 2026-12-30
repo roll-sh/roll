@@ -395,3 +395,36 @@ async fn a_diff_of_many_files_reads_them_together() {
     assert_eq!(pairs.len(), 15);
     assert!(took < READ * 15, "30 reads took {took:?}");
 }
+
+/// A node that has read nothing yet asks once for a page of history, however long it is.
+#[tokio::test]
+async fn a_page_of_history_is_read_at_once() {
+    let (d, store, root) = setup().await;
+    let mut head = root;
+    for n in 0..60 {
+        // One in the middle merges a side branch, which isn't on the line.
+        let other_parents = if n == 30 { vec![commit(&store, REPO, Some(root), "side", vec![write("s", "s\n")]).await] } else { vec![] };
+        let (name, edits) = (if n % 9 == 0 { "Ada" } else { "Bo" }, vec![write(&format!("f{n}"), "x\n")]);
+        let author = code_store::Signature::new(name, "a@roll.sh", 1_760_000_000 + n, 0);
+        head = store.create_changeset(REPO, NewChangeset { base: Some(head), other_parents, author, committer: None, message: format!("c{n}").into(), edits }).await.unwrap();
+    }
+    let page = |s: &code_store::Store, q: &code_store::LogQuery| {
+        let p = s.log_page(REPO, &head, q).unwrap();
+        (p.items.iter().map(|i| (i.summary.clone(), i.git_commit)).collect::<Vec<_>>(), p.next)
+    };
+    let of = |limit: usize| code_store::LogQuery { limit, ..Default::default() };
+    let hers = code_store::LogQuery { author: Some("ada".into()), ..of(100) };
+    let warm: Vec<_> = [of(5), of(50), of(100), hers.clone()].iter().map(|q| page(&store, q)).collect();
+    assert_eq!((warm[1].0.len(), warm[2].0.len(), warm[3].0.len()), (50, 61, 7));
+    assert!(warm[2].0.iter().all(|(m, git)| m != "side" && git.is_some()) && warm[2].1.is_none());
+
+    let mut store = store;
+    let mut asked = Vec::new();
+    for (q, warm) in [of(5), of(50), of(100), hers].iter().zip(&warm) {
+        store = reopen(d.path(), store);
+        let before = store.db().reads();
+        assert_eq!(page(&store, q), *warm);
+        asked.push(store.db().reads() - before);
+    }
+    assert!(asked.iter().all(|n| *n == asked[0]), "reads for 5, 50, all and hers: {asked:?}");
+}

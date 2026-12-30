@@ -692,7 +692,9 @@ for the capacity provider's spare instance, then a minute a node). A swap keeps 
    slot of its own (rolld: its own home, node id `<instance>-b` and cluster port 7071 to 7073),
    **held**: it joins the cluster held (a member no node places a key on, owning nothing) and
    accepts no shared traffic. Its cluster port listens from its first moment, so a forward to it is
-   never refused. A spare (staged, or handing over) has a higher OOM score than the process
+   never refused. The dashboard's server renders the pages most visits begin with before it says
+   it's ready (20 s at most), so their code isn't loaded under its first visitors. A spare (staged,
+   or handing over) has a higher OOM score than the process
    serving, so the kernel kills it first. Each node reports to
    `fleet/nodes/<instance>/<component>.json`, naming the record (`id`) and its ECS task; a node whose
    reports never name its task (no task metadata) is replaced, not swapped.
