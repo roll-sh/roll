@@ -1499,7 +1499,8 @@ pub struct RangeDef {
     pub subdiff: Option<String>,
     pub canonical: Option<String>,
     pub collation: u32,
-    /// The collation's definition when it isn't a built-in one (`RangeType::coll_def`).
+    /// The collation's definition when it isn't a built-in one, or "C"'s, for a type by a class in the order of the bytes (made since
+    /// a371-119; one from before goes on in its collation's order, as its indexes are): `RangeType::coll_def`.
     #[serde(default)]
     pub coll_def: Option<crate::types::collation::CollationDef>,
     /// The constructor functions' names: the type names at creation (renames keep them).

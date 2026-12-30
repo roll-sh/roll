@@ -101,6 +101,80 @@ string_agg:text
 A B M Z a b m z
 -- SELECT 1
 
+> CREATE TYPE r_tp AS RANGE (subtype = text, subtype_opclass = text_pattern_ops)
+-- CREATE TYPE
+
+> CREATE TYPE r_byt AS RANGE (subtype = text, subtype_opclass = k_byt, collation = "en-US-x-icu")
+-- CREATE TYPE
+
+> SELECT r_tp('B', 'b'), r_byt('B', 'b')
+r_tp:user | r_byt:user
+[B,b) | [B,b)
+-- SELECT 1
+
+> SELECT r_tp('b', 'B')
+ERROR 22000: range lower bound must be less than or equal to range upper bound
+
+> SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p WHERE d <@ r_tp('a', 'm')
+string_agg:text
+a b
+-- SELECT 1
+
+> SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p WHERE d <@ r_byt('a', 'm')
+string_agg:text
+a b
+-- SELECT 1
+
+> SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p x WHERE x.d <@ (SELECT r_tp('a', 'm') OFFSET 0)
+string_agg:text
+a b
+-- SELECT 1
+
+> CREATE TABLE rs AS SELECT r_tp(d, NULL) r FROM p
+-- SELECT 9
+
+> CREATE INDEX rs_r ON rs (r)
+-- CREATE INDEX
+
+> CREATE INDEX rs_g ON rs USING gist (r)
+-- CREATE INDEX
+
+> SELECT string_agg(r::text, ' ') FROM (SELECT r FROM rs ORDER BY r) q
+string_agg:text
+[A,) [B,) [M,) [Z,) [_x,) [a,) [b,) [m,) [z,)
+-- SELECT 1
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT string_agg(r::text, ' ') FROM (SELECT r FROM rs ORDER BY r) q
+string_agg:text
+[A,) [B,) [M,) [Z,) [_x,) [a,) [b,) [m,) [z,)
+-- SELECT 1
+
+> SELECT count(*) FROM rs WHERE r > r_tp('a', NULL)
+count:int8
+3
+-- SELECT 1
+
+> SELECT count(*) FROM rs WHERE r @> 'a'::text
+count:int8
+6
+-- SELECT 1
+
+> SELECT count(*) FROM rs WHERE r && r_tp('B', 'a')
+count:int8
+5
+-- SELECT 1
+
+> RESET enable_seqscan
+-- RESET
+
+> SELECT multirange(r_tp('B', 'Z')) + multirange(r_tp('Y', 'b')) FROM p LIMIT 1
+?column?:user
+{[B,b)}
+-- SELECT 1
+
 > CREATE TABLE u1(d text COLLATE ci, i int)
 -- CREATE TABLE
 
