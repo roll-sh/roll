@@ -81,7 +81,7 @@ fn a_commit() {
     let rows = || vec![(Bytes::from("a"), Value::Put("one".into())), ("b".into(), Value::Large(large())), ("c".into(), Value::Delete), ("d".into(), Value::Put(vec![5; 300].into()))];
     let drops = vec![(Bytes::from("e"), Bytes::from("f"))];
     let c = Commit { rows: rows(), drops: drops.clone(), tables: tables().to_vec() };
-    let counter = (Bytes::from(counter_key(7)), Value::Put(9u64.to_be_bytes().to_vec().into()));
+    let counter = (counter_key(7), Value::Put(9u64.to_be_bytes().to_vec().into()));
     let mut last = vec![counter.1.kind()];
     put_bytes(&mut last, &counter.0);
     put_bytes(&mut last, &counter.1.payload());
