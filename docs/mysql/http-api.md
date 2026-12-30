@@ -292,3 +292,8 @@ The actions are roll-access's (docs/permissions.md). A member of a database's pr
 | `admin`, beside the query's own | users and privileges in SQL (`CREATE USER`, `ALTER USER`, `GRANT`…): the engine refuses them (1227) in a `query` of a caller without it, also inside a stored program |
 | `reveal` | make a user (one with full access needs `write` too). Creating a database or a branch answers its user's password only to a caller who may `reveal` too: for another, `user.password` is `"[redacted]"`, and so is the password in `user.url` |
 | `admin` | delete for good; a new password for a user, delete a user; `protected` |
+
+**`reveal` and `write` together are full rights inside a database.** Whoever has both can make a user with full access and log in
+as them, and in SQL that user drops tables and makes other users, which the API asks `delete` and `admin` for. A developer has
+both on a database that isn't protected (docs/members.md). To keep somebody to less, give them a user with `read_only` access, or
+`write` without `reveal`.

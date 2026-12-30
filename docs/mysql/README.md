@@ -731,6 +731,22 @@ log could save uploads up. Real object storage adds its own time to write an obj
 Counting memory, the lease and the account's part of the node costs a point read nothing that shows here: 38 µs in the
 engine before, 33 to 38 after.
 
+### Subqueries over large tables
+
+A subquery that MySQL would run as a join of its own kind is asked for each row here, or gone through for each row, in these forms. On small tables nobody
+notices; over 120,000 rows beside 80,000 each of them ran into a limit of 20 s where the other way took one to three (one processor, an optimised build):
+
+| Slow | Write instead | Measured |
+| --- | --- | --- |
+| `EXISTS (SELECT 1 FROM r WHERE r.d = t.d AND r.n > t.n)`: an equality and another condition, without an index | the same with an index on the column of the equality, better on both | 2.6 s with `(d)`, 1.3 s with `(d, n)` |
+| `(g, n) NOT IN (SELECT g, n FROM r)`; no index helps | `LEFT JOIN r ON r.g = t.g AND r.n = t.n WHERE r.id IS NULL` with `r`'s primary key `id` | 1.4 s without an index |
+| the same | `NOT EXISTS (SELECT 1 FROM r WHERE r.g = t.g AND r.n = t.n)` and an index on `r (g, n)` | 1.4 s |
+| `(g, n) IN (SELECT …)` under OR or in the select list; no index helps | `EXISTS (SELECT 1 FROM r WHERE r.g = t.g AND r.n = t.n)` and an index on `r (g, n)` | 1.9 s under OR |
+
+The two for NOT IN find the same rows only if none of the four columns can be NULL: with a NULL in the subquery NOT IN takes no row that might be equal to it.
+In the select list EXISTS says 0 where IN says NULL.
+`(g, n) IN (SELECT g, n FROM r)` that is a condition of WHERE by itself, or joined with AND, is a join and needs none of this (1.3 s).
+
 ### Why a prepared statement is planned each time
 
 It is parsed, bound and planned again with every run's values, which are constants to the planner. Of a prepared
@@ -813,6 +829,10 @@ in both.
   join or a second subquery, in HAVING with a LIMIT; and where a text is handed on beside the quotient. So it can over tables of one to four rows,
   and beside a list of constants for the row, `t.id IN (4, 5) AND IF(t.g > 3, 1 / 3, t.q4) NOT IN (SELECT ROUND(c / d, 4) …)`. The answers differ only if the quotient has more digits
   than it shows, as 1 / 3 has. To avoid it, round both sides, `ROUND(IF(…), 4) NOT IN (SELECT ROUND(c / d, 4) …)`, or compare the columns.
+- **A constant quotient or a decimal in a pair**, `(g, 1 / 3) IN (SELECT g, n / 3 FROM r)`: MySQL compares the digits that both sides show, here all of them count. So
+  `(g, 1 / 3) IN` finds none of the rows that MySQL finds, and `(g, 0.3333) IN` finds rows that MySQL doesn't. NOT IN is the other way round. **A DELETE with such a condition
+  takes other rows:** with `(g, 1 / 3) NOT IN (…)` it deleted 7 where MySQL deleted 1. For a single column it's right. To avoid it, round both sides:
+  `(g, ROUND(1 / 3, 4)) IN (SELECT g, ROUND(n / 3, 4) …)`; then both agree, with NOT IN too.
 - **A UNION that reads the row around it, with a text sent for a branch**, `0.3333 IN (SELECT a / b FROM r WHERE r.g = t.g UNION SELECT ?)`: MySQL compares the digits
   that `a / b` shows, and here all of them count. (With DISTINCT or GROUP BY in that branch all of them count there too.)
 - **An UPDATE that looks for a text among cut quotients**, `UPDATE t SET z = 1 WHERE v IN (SELECT a / b FROM r UNION SELECT 'none')` with 100000067 / 7 in `r`: if `t`
@@ -1014,6 +1034,9 @@ Queries over the same mixtures answer with other rows in 51 of 2,400 at random: 
 column or in a list with one, a TIME beside a date's text (`ti < '2024-02-30'`), `i IN (SELECT da …)`, and LEAST of a date and what is none where a
 number is asked for: `LEAST(da, 'x') + 0` is 0 there. Compare columns of one type, or `CAST` one of them. The questions that differ are kept with MySQL's answers in
 `tests/compat/sql/review`, and listed in `pending.txt`.
+
+**CONCAT and GROUP_CONCAT of a utf8mb4 and a utf16 column** are refused here with 1267, "Illegal mix of collations"; MySQL answers. `CONVERT(c USING utf8mb4)`
+makes one of the other.
 
 **An UPDATE that reads its own table in a derived table's sub-select** is done here, with the values the table had before it:
 `UPDATE k JOIN (SELECT id j, (SELECT AVG(n) FROM k o) x FROM k) s ON s.j = k.id SET k.v = s.x`. MySQL answers 1093, as it can't open

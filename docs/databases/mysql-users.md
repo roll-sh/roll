@@ -18,6 +18,8 @@ definers. The code is `crates/mysql-engine/src/access/`. What a real 8.4.13 answ
   Nobody logs in as it, and nobody can make a user called `roll`.
 - Roles are accounts, as in MySQL. A role has no password.
 
+Who may make a user with full access over the API has full rights in the database: [who may do what](../mysql/http-api.md#who-may-do-what).
+
 ## Where what is
 
 | What | Where | Why there |

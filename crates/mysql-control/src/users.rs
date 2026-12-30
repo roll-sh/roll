@@ -247,17 +247,21 @@ impl Users {
     /// where the client is. `None`: the database isn't there or is deleted. Asked on every connection, never
     /// remembered.
     ///
-    /// One question, whatever there is: how long the answer takes doesn't tell whether there is such a database.
+    /// One question, which looks for both and has a row at least, whatever there is: the time of a refusal is to say little of whether there
+    /// is such a database. (Some 10 µs less where there is none, of 340: mysql-control's `how_long_a_refusal_takes`.)
     pub fn records(&self, db: &str, user: &str) -> Result<Option<Vec<LoginRecord>>> {
-        let sql = "SELECT l.id, l.name, l.host, l.verifier, l.locked, l.require_tls, l.max_connections, l.access FROM databases d
-                   LEFT JOIN logins l ON l.db_id = d.id AND l.name = ?2 AND l.inherited = 0 WHERE d.id = ?1 AND d.deleted_ms IS NULL";
+        let sql = "SELECT l.id, l.name, l.host, l.verifier, l.locked, l.require_tls, l.max_connections, l.access, d.id FROM (SELECT 1 AS one) one
+                   LEFT JOIN databases d ON d.id = ?1 AND d.deleted_ms IS NULL
+                   LEFT JOIN logins l ON l.db_id = ?1 AND l.name = ?2 AND l.inherited = 0";
+        // Each row: whether the database is there, and a login. (One that was deleted still has its logins.)
         let found = self.catalog.sql().query(sql, [db, user], |r| {
-            let Some(id) = r.get::<_, Option<i64>>(0)? else { return Ok(None) };
+            let there = r.get::<_, Option<String>>(8)?.is_some();
+            let Some(id) = r.get::<_, Option<i64>>(0)? else { return Ok((there, None)) };
             // (One that can't be read lets nobody in.)
             let verifier = r.get::<_, Option<String>>(3)?.and_then(|v| hex::decode(v).ok()?.try_into().ok()).map_or(Verifier::None, Verifier::Is);
-            Ok(Some(LoginRecord { id: id as u64, user: r.get(1)?, host: r.get(2)?, verifier, locked: r.get(4)?, require_tls: r.get(5)?, max_connections: r.get::<_, i64>(6)?.try_into().unwrap_or(0), owners: r.get::<_, Option<String>>(7)?.is_some() }))
+            Ok((there, Some(LoginRecord { id: id as u64, user: r.get(1)?, host: r.get(2)?, verifier, locked: r.get(4)?, require_tls: r.get(5)?, max_connections: r.get::<_, i64>(6)?.try_into().unwrap_or(0), owners: r.get::<_, Option<String>>(7)?.is_some() })))
         })?;
-        Ok((!found.is_empty()).then(|| found.into_iter().flatten().collect()))
+        Ok(found.iter().any(|f| f.0).then(|| found.into_iter().filter_map(|f| f.1).collect()))
     }
 
     /// What access a user of the API has, by when it was made; `None` for any other.

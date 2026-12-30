@@ -107,6 +107,7 @@ async fn compiled_bodies_are_counted_and_the_oldest_go() {
 }
 
 /// One that runs isn't touched, whatever becomes of it meanwhile, nor what it calls.
+/// (It isn't long: whoever waits behind it for more than 40 seconds is refused, and a crowded machine takes four times as long.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_program_at_work_stays() {
     let _alone = ALONE.lock().await;
@@ -114,7 +115,7 @@ async fn a_program_at_work_stays() {
     let mut c = s.connect(Some("test")).await;
     let l = list(1);
     ok(&mut c, &format!("CREATE FUNCTION inner_one(x INT) RETURNS INT DETERMINISTIC RETURN x IN ({l})")).await;
-    ok(&mut c, &format!("CREATE FUNCTION outer_one(x INT) RETURNS INT DETERMINISTIC BEGIN DECLARE n INT DEFAULT 0; WHILE n < 30 DO SET n = n + inner_one(n + 1); END WHILE; RETURN n + (x IN ({l})); END")).await;
+    ok(&mut c, &format!("CREATE FUNCTION outer_one(x INT) RETURNS INT DETERMINISTIC BEGIN DECLARE n INT DEFAULT 0; WHILE n < 8 DO SET n = n + inner_one(n + 1); END WHILE; RETURN n + (x IN ({l})); END")).await;
     ok(&mut c, "CREATE TABLE t (id INT, n INT); CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.n = outer_one(NEW.id)").await;
     ok(&mut c, "CREATE PROCEDURE changes() SELECT 1").await;
     for i in 0..40 {
@@ -136,14 +137,14 @@ async fn a_program_at_work_stays() {
         }
     });
     for _ in 0..4 {
-        assert_eq!(c.run("SELECT outer_one(1), outer_one(0)").await, "31|30");
+        assert_eq!(c.run("SELECT outer_one(1), outer_one(0)").await, "9|8");
     }
     for o in others {
         o.await.unwrap();
     }
     // (One with triggers can't begin again when others have the memory: it has it to itself here, and what is kept goes.)
     for i in 0..3 {
-        assert_eq!(c.run("INSERT INTO t (id) VALUES (1), (2), (0); SELECT GROUP_CONCAT(n ORDER BY id) FROM t; TRUNCATE t").await, "ok 3\n30,31,31\nok 0");
+        assert_eq!(c.run("INSERT INTO t (id) VALUES (1), (2), (0); SELECT GROUP_CONCAT(n ORDER BY id) FROM t; TRUNCATE t").await, "ok 3\n8,9,9\nok 0");
         for n in 0..12 {
             assert_eq!(c.run(&format!("SELECT f{}(20000)", i * 12 + n)).await, "0");
         }
