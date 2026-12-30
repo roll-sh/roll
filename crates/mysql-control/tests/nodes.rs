@@ -1410,3 +1410,85 @@ async fn a_slow_reader_has_as_long_as_it_asked_for() {
     };
     assert!(end.is_ok() && n == 60_000, "after {n} of 60,000 rows: {end:?}");
 }
+
+// -- rv-wire: the end of a node's time
+
+/// 40 clients at a node that goes and has `most` for it, each pausing `pause` ms between two commands: how many had no answer to their
+/// last, and of how many of those it was stored.
+async fn lost_at_the_end(name: &str, pause: std::ops::Range<u32>, most: Duration) -> (usize, usize) {
+    let (_w, all, id, url) = patient_pair(name).await;
+    let at = owner(&all, &id).await;
+    let mut clients = Vec::new();
+    for n in 0..40 {
+        clients.push((n, all[at].node.connect(&url).await.unwrap()));
+    }
+    let asks = clients.into_iter().map(|(n, mut c)| {
+        let pause = pause.clone();
+        async move {
+            let (mut rng, mut stored) = (StdRng::seed_from_u64(n as u64), Vec::new());
+            for row in n * 10_000.. {
+                let asked = Instant::now();
+                if let Err(e) = c.query_drop(format!("INSERT INTO t VALUES ({row})")).await {
+                    let lost = asked.elapsed() > MS * 3 && !e.to_string().contains("1053");
+                    return (stored, lost.then_some(row));
+                }
+                stored.push(row);
+                if pause.end > 0 {
+                    sleep(MS * rng.gen_range(pause.clone())).await;
+                }
+            }
+            unreachable!()
+        }
+    });
+    let (node, cluster) = (all[at].node.clone(), all[at].cluster.clone());
+    let goes = all[at].run(async move {
+        sleep(MS * 500).await;
+        cluster.drain(MS * 5000).await;
+        let began = Instant::now();
+        node.front.shutdown_within(most).await;
+        began.elapsed()
+    });
+    let (of, took) = tokio::join!(futures::future::join_all(asks), goes);
+    let there: BTreeSet<i64> = rows(&mut all[1 - at].node.connect(&url).await.unwrap()).await.into_iter().collect();
+    assert!(of.iter().flat_map(|o| &o.0).all(|row| there.contains(row)), "an acknowledged row is lost");
+    let lost: Vec<_> = of.iter().filter_map(|o| o.1).collect();
+    let r = (lost.len(), lost.iter().filter(|row| there.contains(row)).count());
+    println!("SOON {name}: {} of 40 had no answer, {} of those are stored; the node took {took:.1?}", r.0, r.1);
+    r
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn soon_with_all_of_the_grace() {
+    assert!(lost_at_the_end("mysql_soon_all", 50..150, GRACE).await.0 <= 4);
+}
+
+/// Less time than the grace: as from rolld, whose drain took most of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn soon_with_half_of_the_grace() {
+    assert!(lost_at_the_end("mysql_soon_half", 50..150, GRACE / 2).await.0 <= 4);
+}
+
+/// An import: the next command follows each answer at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn soon_without_a_pause() {
+    assert!(lost_at_the_end("mysql_soon_import", 0..0, GRACE).await.0 <= 4);
+}
+
+/// A node without clients stops, and somebody who logs in just then is told so, or is logged in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn soon_who_logs_in_as_the_only_one() {
+    let (_w, all, id, url) = patient_pair("mysql_soon_login").await;
+    let at = owner(&all, &id).await;
+    let (node, cluster) = (all[at].node.clone(), all[at].cluster.clone());
+    all[at].run(async move {
+        cluster.drain(MS * 5000).await;
+        node.front.shutdown().await
+    })
+    .await;
+    let mut told = BTreeMap::new();
+    for _ in 0..20 {
+        let r = async { all[at].node.connect(&url).await?.query_drop("DO 1").await };
+        *told.entry(r.await.map_or_else(|e| e.to_string(), |()| "answered".into())).or_insert(0) += 1;
+    }
+    println!("SOON logins at a node that has stopped, and had no clients: {told:?}");
+}
