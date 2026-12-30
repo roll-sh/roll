@@ -110,7 +110,7 @@ fn run_when_called(b: &Binder, fdef: &crate::catalog::Function, args: &[Expr], r
     };
     let outer = args.iter().enumerate().map(|(i, a)| Expr::Outer(1, i, a.ty())).collect();
     // (Explicit collations that disagree failed before the body: `call_collation`.)
-    let coll = b.call_collation(args).unwrap_or(None);
+    let coll = b.passed_collation(fdef, args);
     let plan = Plan::PlCall { func: Arc::new(fdef.clone()), args: outer, ncols: cols.len(), coll, scan: false, row };
     (plan, cols)
 }
@@ -8918,6 +8918,20 @@ impl Binder<'_, '_> {
         })
     }
 
+    /// `call_collation` as a call of `fdef` that runs apart takes it along. The default is named to a parameter that has a collation of
+    /// its own without one, a `name`'s "C" or a domain's: `x::name` of a text derives the default, and the parameter has that.
+    fn passed_collation(&self, fdef: &crate::catalog::Function, args: &[Expr]) -> Option<String> {
+        let own = |(i, a): (usize, &Expr)| {
+            let declared = fdef.arg_domain(i).and_then(|d| self.cat.domain_collation(d));
+            declared.as_deref().or(a.ty().default_collation()).is_some_and(|c| c != "default")
+        };
+        let named = args.iter().enumerate().any(own);
+        self.call_collation(args).ok()?.or_else(|| {
+            let mut all = args.iter().filter(|a| a.ty().collatable()).map(|a| self.collation_of(a)).peekable();
+            (named && all.peek().is_some() && all.all(|c| matches!(c, Ok(super::Coll::Implicit(c) | super::Coll::Explicit(c, _)) if c == "default"))).then(|| "default".into())
+        })
+    }
+
     /// The collation of each parameter of SQL function `fdef` in its body, called with `args` (`Level::param_colls`).
     pub(crate) fn param_collations(&self, fdef: &crate::catalog::Function, args: &[Expr]) -> Vec<Option<String>> {
         let mut input = super::Coll::None;
@@ -10312,7 +10326,7 @@ impl Binder<'_, '_> {
                             func: Arc::new(f.clone()),
                             place,
                             arg_types: args.iter().map(Expr::ty).collect(),
-                            coll: self.call_collation(args).unwrap_or(None),
+                            coll: self.passed_collation(f, args),
                         })
                     });
                 Plan::Context {

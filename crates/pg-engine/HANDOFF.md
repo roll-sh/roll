@@ -51247,3 +51247,9 @@ values since. Builds of 2026-12-29 with format 6 and without this made such inde
 a view's and a parameter's DEFAULT included, `asks_functions` whether an index's expression or predicate calls a function in SQL or PL/pgSQL (its body may ask such a one) or one that returns such a domain; only an index with both is built again. Stored generated columns are named in the log as for
 format 6. Not looked at, as there: CHECKs and partition keys that compare so.
 Test locale a371_function_collation (63 sources, an index, partitions, views). An inlined SQL function in FROM is sorted by its body's collation where 18.6 pulls the body up (`pulled_up`), by the call's where it stays a query of its own (golden a371_body_domains, locale test a371_function_collation); **open**: 18.6 compares such a column (`v = 'a'`) under the call's, which it was parsed with. **Open** too: of a pulled-up function with several columns, the declared collation is taken where 18.6 sorts by the body's (seen only where the two differ; rv-a371-5). Only shown: EXPLAIN's `(f(x))::text` over a domain.
+
+### A parameter of type name has the call's collation, the default too (a371-100)
+
+`f(x::name)` with x a text derives the default collation, and the parameter has that in the body, not name's own "C". `call_collation` says None for the default, which a call that runs apart took for the type's own: PL/pgSQL functions compared by "C" in
+every row, SQL functions in the calls that get a custom plan (the first five), so one value had two answers and an index could disagree with its table (rv-a371-5, first5.py). `passed_collation` names the default to such a parameter. Only where the default isn't "C" does
+an answer change; index key format 7 builds those indexes again (`results_recollated`: always there). Test locale a371_name_parameter.
