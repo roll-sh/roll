@@ -395,6 +395,7 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
     // first tick at start.
     let ws = workspace.clone();
     tokio::spawn(async move {
+        code_sql::started().await;
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
         loop {
             tick.tick().await;
@@ -414,6 +415,7 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
     // The grant reads `until` on every request, so a late sweep never extends one.
     let a = access.clone();
     tokio::spawn(async move {
+        code_sql::started().await;
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             tick.tick().await;
@@ -429,6 +431,7 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
     // A tool whose server errors jumped: the admins mailed (one node, once in six hours per tool).
     let a = access.clone();
     tokio::spawn(async move {
+        code_sql::started().await;
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
         loop {
             tick.tick().await;
@@ -445,6 +448,7 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
     let a = access.clone();
     let rotate_days = std::env::var("ROLL_SECRETS_AUDIT_KEY_ROTATE_DAYS").ok().and_then(|d| d.parse::<i64>().ok()).unwrap_or(roll_access::audit_chain::ROTATE_DAYS).max(1);
     tokio::spawn(async move {
+        code_sql::started().await;
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
         loop {
             tick.tick().await;
@@ -461,6 +465,7 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
     // Old audit rows, decided approvals, spent codes and expired secrets go once an hour.
     let a = access.clone();
     tokio::spawn(async move {
+        code_sql::started().await;
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
         loop {
             tick.tick().await;

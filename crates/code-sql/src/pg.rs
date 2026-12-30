@@ -203,7 +203,7 @@ pub(crate) struct Pool {
 struct PoolInner {
     config: tokio_postgres::Config,
     tls: Option<MakeRustlsConnect>,
-    schema: String,
+    schema: Arc<str>,
     opts: PgOptions,
     url: String,
     state: Mutex<PoolState>,
@@ -285,12 +285,27 @@ const STARTS_WITHIN: Duration = Duration::from_secs(150);
 
 static STARTING: AtomicBool = AtomicBool::new(false);
 static STARTED: Mutex<Option<Instant>> = Mutex::new(None);
+static READY: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Whether the process is starting: until it's ready, its callers wait longer for a connection ([`PgOptions::acquire_timeout`] is for
 /// those that somebody waits for).
 pub fn starting(yes: bool) {
     *STARTED.lock() = yes.then(Instant::now);
     STARTING.store(yes, Ordering::Release);
+    READY.notify_waiters();
+}
+
+/// Once the process has started, at once if it isn't starting: before the first round of what is done now and then, so that a start
+/// has its few connections to itself.
+pub async fn started() {
+    loop {
+        let mut ready = std::pin::pin!(READY.notified());
+        ready.as_mut().enable();
+        if !STARTING.load(Ordering::Acquire) {
+            return;
+        }
+        ready.await;
+    }
 }
 
 /// How long a caller that comes now waits for a connection: `most`, and while the process starts for what the start has left, if that's more.
@@ -343,7 +358,7 @@ impl Pool {
             inner: Arc::new(PoolInner {
                 config,
                 tls,
-                schema: schema.to_string(),
+                schema: schema.into(),
                 opts,
                 url: redact(url),
                 state: Mutex::new(PoolState { idle: Vec::new(), open: 0, generation: 0 }),
@@ -392,7 +407,7 @@ impl Pool {
         loop {
             while let Some(c) = st.idle.pop() {
                 if !c.client.is_closed() && c.generation >= st.generation {
-                    return Ok(Lease { pool: inner, conn: Some(c) });
+                    return Ok(Lease::new(inner, c));
                 }
                 st.open -= 1;
             }
@@ -401,7 +416,7 @@ impl Pool {
                 let generation = st.generation;
                 drop(st);
                 return match inner.open_conn(true, generation) {
-                    Ok(c) => Ok(Lease { pool: inner, conn: Some(c) }),
+                    Ok(c) => Ok(Lease::new(inner, c)),
                     Err(e) => {
                         inner.state.lock().open -= 1;
                         inner.freed.notify_one();
@@ -424,8 +439,14 @@ impl Pool {
     /// A connection; `None` after a failed attempt to open one that's worth retrying (the
     /// server restarting, a connection killed while it was being set up), having waited.
     fn lease(&self, drops: &mut u32) -> Option<Result<Lease<'_>>> {
-        let before = self.inner.server.answers();
-        match self.get() {
+        let (before, began) = (self.inner.server.answers(), Instant::now());
+        let got = self.get();
+        if began.elapsed() > LONG
+            && let Some(has) = HAS.with_borrow(|has| has.iter().rev().nth(got.is_ok() as usize).cloned())
+        {
+            tracing::warn!(%has, wants = %self.inner.schema, waited_s = began.elapsed().as_secs(), "a caller that has a database connection waited long for another");
+        }
+        match got {
             Ok(l) => Some(Ok(l)),
             Err(Error::Postgres(e)) if *drops < MAX_CONNECTION_RETRIES => {
                 *drops += 1;
@@ -1191,6 +1212,21 @@ struct Lease<'a> {
     conn: Option<PgConn>,
 }
 
+thread_local! {
+    /// The schemas whose connections this thread has: more than one if it asks for another in the middle of a call.
+    static HAS: RefCell<Vec<Arc<str>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whoever has a connection and waits longer than this for another is told of.
+const LONG: Duration = Duration::from_secs(5);
+
+impl<'a> Lease<'a> {
+    fn new(pool: &'a PoolInner, conn: PgConn) -> Lease<'a> {
+        HAS.with_borrow_mut(|has| has.push(pool.schema.clone()));
+        Lease { pool, conn: Some(conn) }
+    }
+}
+
 impl Lease<'_> {
     fn conn(&self) -> &PgConn {
         self.conn.as_ref().expect("leased")
@@ -1199,6 +1235,7 @@ impl Lease<'_> {
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
+        HAS.with_borrow_mut(|has| has.pop());
         let Some(c) = self.conn.take() else { return };
         // Claims held for a write: given back before anyone else gets the connection. A
         // connection that can't is closed, which gives them back too.
