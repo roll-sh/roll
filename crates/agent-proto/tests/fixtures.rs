@@ -484,6 +484,8 @@ fn commands() -> Vec<Command> {
             private_to: Some("own_ana".into()),
             runtime_mode: Some(RuntimeMode::FullAccess),
             turn: Some("btn_0123456789abcdef".into()),
+            sealed: true,
+            unattended: true,
         },
         Command::BotLower { turn: "btn_0123456789abcdef".into() },
         Command::BotStart {
@@ -505,6 +507,8 @@ fn commands() -> Vec<Command> {
             private_to: None,
             runtime_mode: None,
             turn: None,
+            sealed: false,
+            unattended: false,
         },
         Command::ThreadConfigure {
             thread: thr(),
