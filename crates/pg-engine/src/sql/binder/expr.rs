@@ -819,11 +819,16 @@ impl Binder<'_, '_> {
         match e {
             Expr::Outer(1, i, _) if l.inline_args && l.fn_args.is_some() => {
                 let mut p = l.params.get(*i).filter(|p| level_free(p))?;
-                // (In a stored body, of the base type: it was asked about the parameter, of which nothing more is known, as it was made.)
-                let stored = !matches!(self.mode, super::decisions::Mode::Free);
-                let base = |v: Expr| match stored && self.declared_domain(&v).is_some() {
-                    true => Expr::Relabel(Box::new(v), e.ty()),
-                    false => v,
+                // (Declared as the parameter is, whatever its value is: what a stored body asked about as it was made. A PL/pgSQL variable's
+                // value is already.)
+                let domain = l.pl_vars.get(*i).and_then(|v| v.1);
+                let base = |v: Expr| match self.declared_domain(&v) {
+                    _ if l.var_conflict.is_some() => v,
+                    d if d == domain => v,
+                    _ => match domain.and_then(|d| self.domain_mark(d)) {
+                        Some(mark) => Expr::CoerceToDomain(Box::new(v), mark),
+                        None => Expr::Relabel(Box::new(v), e.ty()),
+                    },
                 };
                 // (A PL/pgSQL variable's value carries the variable's collation.)
                 let Some(Some(c)) = l.param_colls.as_ref().map(|v| v.get(*i).cloned().flatten()) else {
@@ -833,8 +838,10 @@ impl Binder<'_, '_> {
                 while let Expr::Collate(x, ..) = p {
                     p = x;
                 }
-                let its_own = matches!(self.collation_of(p), Ok(super::Coll::Implicit(x)) if x == c);
-                Some(if its_own { base(p.clone()) } else { Expr::Collate(Box::new(base(p.clone())), c, super::IMPLICIT_COLLATE) })
+                // (Asked once it is marked: a domain's mark brings its collation.)
+                let v = base(p.clone());
+                let its_own = matches!(self.collation_of(&v), Ok(super::Coll::Implicit(x)) if x == c);
+                Some(if its_own { v } else { Expr::Collate(Box::new(v), c, super::IMPLICIT_COLLATE) })
             }
             // (A record variable's field over its constant value: that field, as
             // eval_const_expressions folds a FieldSelect of a constant.)
@@ -2069,6 +2076,25 @@ impl Binder<'_, '_> {
         })))
     }
 
+    /// A mark of domain (or array-of-domain) type `oid`, as `domain_tag` of its coercion, whose CHECKs aren't bound for it.
+    fn domain_mark(&self, oid: u32) -> Option<Arc<crate::sql::expr::DomainCoerce>> {
+        let (d, array) = self.cat.domain_type(oid)?;
+        let shown = crate::sql::func::system::format_type_oid(d.oid, -1, &self.cat, self.names_path()).unwrap_or_else(|| d.name.clone());
+        Some(Arc::new(crate::sql::expr::DomainCoerce {
+            oid,
+            name: d.name.clone(),
+            shown,
+            schema: self.cat.schema_name(d.schema).to_string(),
+            array,
+            not_null: false,
+            checks: Vec::new(),
+            tag: true,
+            base: None,
+            fields: Vec::new(),
+            coll: self.cat.domain_collation(oid),
+        }))
+    }
+
     /// The checks a value of composite type `ty` (or of an array of one) owes its fields'
     /// domains (`DomainCoerce::fields`): wherever a row becomes the composite (a ROW() cast,
     /// the type's input, a row stored in a column of it) PostgreSQL coerces each field to
@@ -3082,8 +3108,10 @@ impl Binder<'_, '_> {
     /// folding immutable calls over constants.
     pub(crate) fn call_resolved(&mut self, res: Resolved, args: Vec<Expr>) -> Result<Expr> {
         let mut out = Vec::with_capacity(args.len());
+        // (One that takes a value of any type looks at which it is.)
+        let any = res.def.args.iter().any(|t| t.is_polymorphic() || matches!(t, DataType::Any));
         for (a, t) in args.into_iter().zip(res.arg_types.iter()) {
-            out.push(self.coerce_implicit(a, t)?);
+            out.push(self.coerce_implicit(if any { a } else { unmarked(a) }, t)?);
         }
         let e = Expr::Call(res.def.clone(), out, res.ret);
         self.fold(e)
@@ -8702,9 +8730,13 @@ impl Binder<'_, '_> {
             let arg_doms: Vec<Option<u32>> =
                 args.iter().map(|a| self.declared_domain(a)).collect();
             let score = |c: &crate::catalog::Function| {
-                (0..c.args.len())
-                    .filter(|&i| c.arg_domain(i) == arg_doms.get(i).copied().flatten())
-                    .count()
+                // (An argument of another domain is one of the base type, func_select_candidate.)
+                let one = |i: usize| match (c.arg_domain(i), arg_doms.get(i).copied().flatten()) {
+                    (p, a) if p == a => 2,
+                    (None, _) => 1,
+                    _ => 0,
+                };
+                (0..c.args.len()).map(one).sum::<usize>()
             };
             let mut kept: Vec<Arc<crate::catalog::Function>> = Vec::new();
             for c in cands {
@@ -9081,14 +9113,17 @@ impl Binder<'_, '_> {
     /// `f`, what `declared` is in a call with `args`, with the domains its polymorphic result and OUT parameters are there: a value of one keeps
     /// its type and its checks wherever it goes (CREATE TABLE AS). `written`: the arguments' types before they were coerced.
     fn with_poly_domains(&self, declared: &crate::catalog::Function, f: Arc<crate::catalog::Function>, args: &[Expr], written: &[DataType]) -> Arc<crate::catalog::Function> {
-        if !declared.ret.is_polymorphic() && !declared.out_cols.iter().any(|c| c.1.is_polymorphic()) {
+        // (A PL/pgSQL function's parameters are of the base type.)
+        let params = declared.language == "sql" && declared.args.iter().any(|a| a.1.is_polymorphic());
+        if !params && !declared.ret.is_polymorphic() && !declared.out_cols.iter().any(|c| c.1.is_polymorphic()) {
             return f;
         }
-        let (ret, outs) = self.poly_fn_domains(declared, args, &|i| !matches!(written.get(i), Some(DataType::Unknown)), self.levels.len());
-        if ret.is_none() && outs.iter().all(Option::is_none) {
+        let of = self.poly_fn_domains(declared, args, &|i| !matches!(written.get(i), Some(DataType::Unknown)), self.levels.len());
+        let arg_domains = if params && of.args.iter().any(Option::is_some) { of.args } else { f.arg_domains.clone() };
+        if of.ret.is_none() && of.outs.iter().all(Option::is_none) && arg_domains == f.arg_domains {
             return f;
         }
-        Arc::new(crate::catalog::Function { ret_domain: ret, out_domains: outs, ..(*f).clone() })
+        Arc::new(crate::catalog::Function { ret_domain: of.ret, out_domains: of.outs, arg_domains, ..(*f).clone() })
     }
 
     /// `call_collation` as a call of `fdef` that runs apart takes it along. The default is named to a parameter that has a collation of
@@ -9371,6 +9406,7 @@ impl Binder<'_, '_> {
         lvl.params = args.to_vec();
         lvl.inline_args = std::mem::take(&mut self.fold_args);
         lvl.param_colls = Some(self.param_collations(fdef, args));
+        lvl.pl_vars = super::param_domains(fdef);
         lvl.fn_args = Some(
             fdef.args
                 .iter()
@@ -11308,6 +11344,7 @@ pub fn is_whole_row(e: &Expr) -> bool {
 }
 
 pub(crate) fn null_test(arg: Expr, not: bool) -> Expr {
+    let arg = unmarked(arg);
     if let Expr::Row(items, _) = &arg {
         // ROW(...) IS NULL: every field null; IS NOT NULL: every field non-null.
         let parts: Vec<Expr> = items
@@ -12120,6 +12157,19 @@ pub(crate) fn domain_tag(dc: &crate::sql::expr::DomainCoerce) -> crate::sql::exp
         base: None,
         fields: Vec::new(),
         coll: dc.coll.clone(),
+    }
+}
+
+/// A constant that is marked with its domain, a parameter's value, without the mark: what takes a value of the base type computes it while
+/// planning, as 18.6 does.
+fn unmarked(e: Expr) -> Expr {
+    match e {
+        Expr::CoerceToDomain(x, d) if d.tag && (matches!(&*x, Expr::Const(..)) && d.coll.is_none() || matches!(&*x, Expr::Collate(c, ..) if matches!(**c, Expr::Const(..)))) => *x,
+        Expr::Collate(x, c, at) if matches!(&*x, Expr::CoerceToDomain(k, d) if d.tag && matches!(**k, Expr::Const(..))) => match *x {
+            Expr::CoerceToDomain(k, _) => Expr::Collate(k, c, at),
+            x => Expr::Collate(Box::new(x), c, at),
+        },
+        e => e,
     }
 }
 

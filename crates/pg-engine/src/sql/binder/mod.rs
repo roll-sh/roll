@@ -762,6 +762,18 @@ pub struct CallerVars {
     pub conflict: Option<VarConflict>,
 }
 
+/// The parameters of SQL function `f` for `Level::pl_vars`: their domains, those its call gives polymorphic ones too (`with_poly_domains`).
+pub(crate) fn param_domains(f: &crate::catalog::Function) -> Vec<(Option<String>, Option<u32>)> {
+    (0..f.args.len()).map(|i| (None, f.arg_domain(i))).collect()
+}
+
+/// The domains of a user function's result, OUT parameters and parameters in a call (`Binder::poly_fn_domains`).
+pub(crate) struct PolyDomains {
+    pub ret: Option<u32>,
+    pub outs: Vec<Option<u32>>,
+    pub args: Vec<Option<u32>>,
+}
+
 pub(crate) struct Level {
     pub scope: Scope,
     pub params: Vec<Expr>,
@@ -775,7 +787,7 @@ pub(crate) struct Level {
     /// together; its declared type's own, a domain's, where they derive none, and in a BEGIN ATOMIC or RETURN body, which was parsed
     /// when the function was made. None: of no collatable type.
     pub param_colls: Option<Vec<Option<String>>>,
-    /// PL/pgSQL variables' collations and declared domains, by argument index.
+    /// PL/pgSQL variables' collations and declared domains, by argument index; a SQL function's parameters' domains alone.
     pub pl_vars: Vec<(Option<String>, Option<u32>)>,
     pub fn_name: String,
     /// PL/pgSQL `label.variable` names: (label, variable, argument index).
@@ -3495,7 +3507,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                 return self.declared_domain_at(p, depth - 1);
             }
             // (A function's parameter is what it is declared as, whatever column of the caller's stands at its number.)
-            Expr::Outer(up, ..) if self.is_parameter(*up, depth) => return None,
+            Expr::Outer(up, i, _) if self.is_parameter(*up, depth) => return self.levels.get(depth.checked_sub(*up)?)?.pl_vars.get(*i)?.1,
             Expr::Outer(up, i, _) => (depth.checked_sub(1 + *up)?, *i),
             Expr::Call(f, ..) if f.oid >= crate::catalog::FIRST_USER_OID => return self.user_fn_domain(f),
             Expr::Call(f, args, _)
@@ -3650,7 +3662,7 @@ impl<'b, 'a> Binder<'b, 'a> {
 
     /// The domains user function `f` gives its result and its OUT parameters in a call with `args`, where those are polymorphic: as
     /// `poly_result_domain`, each family by its own arguments. `known`: whether an argument's type says anything (an unknown literal's doesn't).
-    pub(crate) fn poly_fn_domains(&self, f: &crate::catalog::Function, args: &[Expr], known: &dyn Fn(usize) -> bool, depth: usize) -> (Option<u32>, Vec<Option<u32>>) {
+    pub(crate) fn poly_fn_domains(&self, f: &crate::catalog::Function, args: &[Expr], known: &dyn Fn(usize) -> bool, depth: usize) -> PolyDomains {
         let compatible = |t: &DataType| matches!(t, DataType::AnyCompatible | DataType::AnyCompatibleNonArray | DataType::AnyCompatibleArray);
         let simple = |t: &DataType| matches!(t, DataType::AnyElement | DataType::AnyNonArray | DataType::AnyArray);
         let family = |second: bool| {
@@ -3662,7 +3674,11 @@ impl<'b, 'a> Binder<'b, 'a> {
             let elem = if simple(t) { family(false)? } else if compatible(t) { family(true)? } else { return None };
             if matches!(t, DataType::AnyArray | DataType::AnyCompatibleArray) { self.domain_array_oid(elem) } else { Some(elem) }
         };
-        (f.ret_domain.or_else(|| of(&f.ret)), f.out_cols.iter().enumerate().map(|(i, c)| f.out_domains.get(i).copied().flatten().or_else(|| of(&c.1))).collect())
+        PolyDomains {
+            ret: f.ret_domain.or_else(|| of(&f.ret)),
+            outs: f.out_cols.iter().enumerate().map(|(i, c)| f.out_domains.get(i).copied().flatten().or_else(|| of(&c.1))).collect(),
+            args: f.args.iter().enumerate().map(|(i, a)| f.arg_domain(i).or_else(|| of(&a.1))).collect(),
+        }
     }
 
     /// The domain a call of user function `f` gives, as it was resolved for the call.

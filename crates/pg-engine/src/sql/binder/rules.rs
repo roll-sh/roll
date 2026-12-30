@@ -14,7 +14,7 @@ use super::decisions::Mode;
 use super::place::Place;
 use super::{Binder, Clause, Level, Scope, ScopeRel, derived_rel, table_rel};
 use super::perms::{ASIDE, Perms, RelPerm};
-use crate::catalog::{Def, Relation, Rule, Table, acl};
+use crate::catalog::{Column, Def, Relation, Rule, Table, acl};
 use crate::error::{Error, Result, code};
 use crate::sql::expr::{BoolTest, Expr};
 use crate::sql::plan::{JoinKind, OutCol, Plan};
@@ -1823,6 +1823,33 @@ impl Binder<'_, '_> {
         self.bind_def_over_rels(None, vec![super::derived_rel(name, cols, 0)], d, None)
     }
 
+    /// `e`, the value of column `c` of `t` in a rule's NEW, declared as the column is, which is what the rule's names were asked for with
+    /// (18.6 puts the values in once it is bound, ReplaceVarsFromTargetList): marked with its domain, or without the one it brings.
+    /// `at`: where `t`'s own columns begin.
+    fn as_column(&mut self, e: Expr, c: &Column, t: &Table, at: usize) -> Result<Expr> {
+        let Some(d) = c.domain else {
+            // (Not asked of the value: it is of another scope than the condition's.)
+            let plain = match &e {
+                Expr::Const(..) => true,
+                Expr::Col(i, _) => i.checked_sub(at).and_then(|i| t.columns.get(i)).is_some_and(|c| c.domain.is_none()),
+                _ => false,
+            };
+            let ty = e.ty();
+            return Ok(match ty {
+                _ if plain => e,
+                DataType::Array(_) | DataType::Row(_) => Expr::Relabel(Box::new(e), ty),
+                _ => Expr::Cast(Box::new(e), ty.clone(), ty, false),
+            });
+        };
+        if matches!(&e, Expr::CoerceToDomain(_, x) if x.oid == d) {
+            return Ok(e);
+        }
+        Ok(match self.unrecorded(|b| b.domain_coerce(d))? {
+            Some(dc) => Expr::CoerceToDomain(Box::new(e), Arc::new(super::domain_tag(&dc))),
+            None => e,
+        })
+    }
+
     /// The stored condition `d` of `table` over the given scope, in a level of its own (`owner`: `bind_over_rels`).
     fn bind_def_over_rels(&mut self, table: Option<&Arc<Table>>, mut rels: Vec<ScopeRel>, d: &crate::catalog::Def, owner: Option<u32>) -> Result<Expr> {
         let (n, mode) = d.look_expr()?.apart();
@@ -1902,7 +1929,7 @@ impl Binder<'_, '_> {
                     .iter()
                     .map(|c| {
                         let j = t.column_index(&c.name);
-                        match j.and_then(|j| ip.target.iter().position(|x| *x == j)) {
+                        let e = match j.and_then(|j| ip.target.iter().position(|x| *x == j)) {
                             Some(p) if row.as_ref().is_some_and(|r| p < r.len()) => {
                                 row.as_ref().expect("checked")[p].clone()
                             }
@@ -1910,9 +1937,11 @@ impl Binder<'_, '_> {
                             None => j
                                 .and_then(|j| ip.rules.defaults.get(j).cloned().flatten())
                                 .unwrap_or_else(|| Expr::null(c.ty.clone())),
-                        }
+                        };
+                        // (A column of the rows is the one of its number.)
+                        if matches!(e, Expr::Col(..)) { Ok(e) } else { self.as_column(e, c, rel, 0) }
                     })
-                    .collect();
+                    .collect::<Result<_>>()?;
                 let pred = self.bind_def_over_rels(Some(rel), vec![expr_rel("new", rel, new)], qual, Some(owner))?;
                 let src = (*ip.source).clone();
                 ip.source = Arc::new(super::optimize::add_filter(
@@ -1928,10 +1957,10 @@ impl Binder<'_, '_> {
                 for c in &rel.columns {
                     let j = t.column_index(&c.name);
                     let o = j.map_or_else(|| Expr::null(c.ty.clone()), |j| Expr::Col(j, c.ty.clone()));
-                    new.push(
-                        j.and_then(|j| up.sets.iter().rev().find(|(x, _)| *x == j))
-                            .map_or_else(|| o.clone(), |(_, e)| e.clone()),
-                    );
+                    new.push(match j.and_then(|j| up.sets.iter().rev().find(|(x, _)| *x == j)) {
+                        Some((_, e)) => self.as_column(e.clone(), c, &t, 0)?,
+                        None => o.clone(),
+                    });
                     old.push(o);
                 }
                 // NEW's generated columns are computed from its other columns.
@@ -1962,7 +1991,7 @@ impl Binder<'_, '_> {
                             x => x,
                         })
                     }) {
-                        new[k] = e;
+                        new[k] = self.as_column(e, c, &t, 0)?;
                     }
                 }
                 let pred = self.bind_def_over_rels(Some(rel), vec![expr_rel("old", rel, old), expr_rel("new", rel, new)], qual, Some(owner))?;
@@ -2109,7 +2138,7 @@ impl Binder<'_, '_> {
                     continue;
                 };
                 if let Some(col) = r.cols.get_mut(i) {
-                    col.expr = e.shift_cols(at as isize);
+                    col.expr = self.as_column(e.shift_cols(at as isize), c, &t, at)?;
                 }
             }
         }

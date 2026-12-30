@@ -112,6 +112,7 @@ fn body_text<'b, 'a>(b: &mut Binder<'b, 'a>, ctx: &ExecCtx<'a>, f: &Function, st
         .map(|(i, (_, t))| Expr::Param(i, t.clone()))
         .collect();
     lvl.fn_args = Some(f.args.clone());
+    lvl.pl_vars = crate::sql::binder::param_domains(f);
     b.levels.push(lvl);
     b.fn_levels.push(1);
     let _reset = Reset;

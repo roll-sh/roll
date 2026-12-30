@@ -51,6 +51,7 @@ pub(crate) fn body_tree(b: &mut Binder, f: &Function, stmts: &[pb::RawStmt]) -> 
         .map(|(i, (_, t))| Expr::Param(i, t.clone()))
         .collect();
     lvl.fn_args = Some(f.args.clone());
+    lvl.pl_vars = crate::sql::binder::param_domains(f);
     b.levels.push(lvl);
     b.fn_levels.push(1);
     let mut t = Tree {

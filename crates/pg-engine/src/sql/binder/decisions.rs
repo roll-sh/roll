@@ -416,9 +416,29 @@ impl Decisions {
     }
 
     pub fn answer(&self, ask: &Ask) -> Result<&Answer> {
-        self.find(ask).ok_or_else(|| {
+        self.find(ask).or_else(|| self.find_by_base_types(ask)).ok_or_else(|| {
             missed(format!("a stored definition has no answer to {ask:?}"))
         })
+    }
+
+    /// The answer to `ask` but for which domains its inputs are of, where the definition has just one: it is what was meant, whatever the
+    /// value that stands there now is declared as.
+    #[cold]
+    fn find_by_base_types(&self, ask: &Ask) -> Option<&Answer> {
+        let base = |ask: &Ask| {
+            let mut ask = ask.clone();
+            match &mut ask {
+                Ask::Routine { args, .. } => args.iter_mut().for_each(|i| i.1 = 0),
+                Ask::Operator { left, right, .. } => left.iter_mut().chain([right]).for_each(|i| i.1 = 0),
+                Ask::CastCall { from, .. } => from.1 = 0,
+                _ => return None,
+            }
+            Some(ask)
+        };
+        let ask = base(ask)?;
+        let mut same = self.answers.iter().filter(|(a, _)| std::mem::discriminant(a) == std::mem::discriminant(&ask) && base(a).as_ref() == Some(&ask)).map(|(_, x)| x);
+        let one = same.next()?;
+        same.all(|x| x == one).then_some(one)
     }
 
     /// With the columns of the table it is over called what `now` says, those left out that are gone; None when it says so
@@ -1152,14 +1172,18 @@ mod tests {
         d.record(equals(23, 23), Answer::Builtin("=".into(), vec![23, 23])).unwrap();
         d.record(equals(23, 23), Answer::Builtin("=".into(), vec![23, 23])).unwrap();
         assert!(d.record(equals(23, 23), Answer::User(16_400)).is_err());
-        // An untyped literal, a domain, a schema: other questions.
+        // An untyped literal, a schema: other questions.
         d.record(equals(23, 705), Answer::User(16_400)).unwrap();
         let Ask::Operator { schema, name, right, .. } = equals(23, 23) else { unreachable!() };
         let over_domain = Ask::Operator { schema, name, left: Some(Input(23, 16_500)), right };
-        assert!(d.answer(&over_domain).unwrap_err().message.contains("no answer"));
+        // A domain is another one too; what it has no answer to is taken as asked of the base type, if that has one answer alone.
+        assert_eq!(*d.answer(&over_domain).unwrap(), Answer::Builtin("=".into(), vec![23, 23]));
+        d.record(over_domain, Answer::User(16_400)).unwrap();
+        let Ask::Operator { schema, name, right, .. } = equals(23, 23) else { unreachable!() };
+        assert!(d.answer(&Ask::Operator { schema, name, left: Some(Input(23, 16_501)), right }).unwrap_err().message.contains("no answer"));
         let Ask::Operator { name, left, right, .. } = equals(23, 23) else { unreachable!() };
         assert!(d.answer(&Ask::Operator { schema: Some("s".into()), name, left, right }).is_err());
-        assert_eq!(d.users().map(|u| u.1).collect::<Vec<_>>(), [16_400]);
+        assert_eq!(d.users().map(|u| u.1).collect::<Vec<_>>(), [16_400, 16_400]);
         // Stored and read back.
         let text = serde_json::to_string(&d).unwrap();
         assert_eq!(serde_json::from_str::<Decisions>(&text).unwrap(), d);

@@ -1091,7 +1091,7 @@ fn sql_fn_vars(ctx: &ExecCtx, f: &crate::catalog::Function, consts: &[Expr]) -> 
         args: f.args.iter().zip(consts).map(|((n, _), a)| (n.clone(), a.ty())).collect(),
         param_colls: Some(Binder::new(ctx, Vec::new()).param_collations(f, consts)),
         values: consts.to_vec(),
-        pl_vars: Vec::new(),
+        pl_vars: crate::sql::binder::param_domains(f),
         fn_name: f.name.clone(),
         quals: Vec::new(),
         aliases: Vec::new(),
@@ -3456,11 +3456,11 @@ impl<'c, 'a> Interp<'c, 'a> {
                     },
                 };
                 // (A composite variable without a DEFAULT starts out NULL as a whole: its
-                // fields' domains have nothing to check yet.)
+                // fields' domains have nothing to check yet, a domain over it only whether it takes a NULL.)
                 if let Some(dc) = &domain
                     && (default.is_some() || dc.fields.is_empty())
                 {
-                    dc.check(&value, &self.cx())?;
+                    dc.check(if default.is_some() { &value } else { &Value::Null }, &self.cx())?;
                 }
                 if *not_null && value.is_null() {
                     return Err(Error::new(
