@@ -690,6 +690,9 @@ async fn remove(cx: &mut Cx<'_>, family: &Family, me: &Member, old: &[Value], ke
     if let Some(now) = &now {
         w.delete(now, key).await?;
     }
+    if me.children.is_empty() {
+        return Ok(());
+    }
     tell_children(family, me, now.as_deref().unwrap_or(old), None, vec![], cx).await
 }
 
@@ -765,7 +768,9 @@ async fn change_row(cx: &mut Cx<'_>, family: &Family, me: &Member, old: Option<&
     }
     has_parents(family, me, new, old, cx).await?;
     match old {
-        Some(old) => tell_children(family, me, old, Some(new), vec![], cx).await,
+        // (Nobody is asked for each row where there are none.)
+        Some(old) if !me.children.is_empty() => tell_children(family, me, old, Some(new), vec![], cx).await,
+        Some(_) => Ok(()),
         None => Ok(()),
     }
 }
@@ -839,14 +844,16 @@ impl Side<'_> {
         let Value::Bytes(key) = &joined[self.at.key_slot] else { return Ok(None) };
         // One table alone gives each row once.
         if several {
-            if self.seen.contains(key) {
+            if self.seen.contains(&key[..]) {
                 return Ok(None);
             }
-            self.charge.add(key.len() + 48)?;
-            self.seen.insert(key.clone());
+            let mut key = key.clone();
+            key.keep();
+            self.charge.add(key.holds() + 48)?;
+            self.seen.insert(key.into());
         }
         let first = self.at.first_slot;
-        Ok(Some((joined[first..first + self.at.table.columns.len()].to_vec(), key.clone())))
+        Ok(Some((joined[first..first + self.at.table.columns.len()].to_vec(), key.clone().into())))
     }
 }
 

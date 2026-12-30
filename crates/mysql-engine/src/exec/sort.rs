@@ -4,7 +4,7 @@ use crate::api::Killer;
 use super::BATCH;
 use super::near::Near;
 use super::spill::{Run, RunReader, Writer, failed};
-use super::work::{Budget, Charge, row_size};
+use super::work::{Budget, Charge, in_blocks, passing};
 use crate::plan::Order;
 use mysql_types::compare::order;
 use mysql_types::{Error, Result, Row, Value};
@@ -29,20 +29,24 @@ async fn sorted<T: Send + 'static>(mut rows: Vec<T>, by: &[Order], killer: &Kill
         return Ok(rows);
     }
     let by = by.to_vec();
+    aside(killer, move || {
+        rows.sort_by(|a, b| compare(a, b, &by));
+        rows
+    }).await
+}
+
+/// `work` that takes long, where it holds up nobody.
+pub(super) async fn aside<T: Send + 'static>(killer: &Killer, work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
     // (It computes there as well as here.)
     let place = match killer.runs() {
         Some(runs) => Some(killer.guard(std::pin::pin!(runs.beside())).await?),
         None => None,
     };
-    let sort = move || {
-        rows.sort_by(|a, b| compare(a, b, &by));
-        rows
+    let work = move || match place {
+        Some(place) => place.run(work),
+        None => work(),
     };
-    let sort = move || match place {
-        Some(place) => place.run(sort),
-        None => sort(),
-    };
-    tokio::task::spawn_blocking(sort).await.map_err(|e| Error::new(1105, format!("Unknown error: a sort broke off: {e}")))
+    tokio::task::spawn_blocking(work).await.map_err(|e| Error::new(1105, format!("Unknown error: a sort broke off: {e}")))
 }
 
 pub struct Sorter {
@@ -65,13 +69,13 @@ impl Sorter {
         Sorter { keep, rows: Vec::new(), near: Near::default(), charge: Charge::new(budget), runs: Vec::new(), last: None }
     }
 
-    pub async fn push(&mut self, key: Row, row: Row, by: &[Order]) -> Result<()> {
+    pub async fn push(&mut self, mut key: Row, mut row: Row, by: &[Order]) -> Result<()> {
         if self.last.as_ref().is_some_and(|l| compare(&key, l, by).is_ge()) {
             return Ok(());
         }
         // (Not `keep`, which copies each short text: where most of a table is sorted that takes longer than the sort.)
-        self.charge.row(&key)?;
-        self.charge.row(&row)?;
+        self.charge.keep_in_blocks(&mut key)?;
+        self.charge.keep_in_blocks(&mut row)?;
         self.rows.push((key, row));
         self.near.pushed(&mut self.rows, &mut self.charge)?;
         // Twice what is wanted and some: sorting then costs a few comparisons for each row.
@@ -108,14 +112,14 @@ impl Sorter {
         self.rows = sorted(std::mem::take(&mut self.rows), by, &self.charge.budget.killer, |(a, _), (b, _), by| compare(a, b, by)).await?;
         let over = self.rows.len().min(self.keep);
         for (k, r) in self.rows.drain(over..) {
-            self.charge.give(row_size(&k) + row_size(&r));
+            self.charge.give(in_blocks(&k) + in_blocks(&r));
         }
         if self.rows.len() == self.keep && let Some((key, _)) = self.rows.last() {
             // (Its texts aren't parts of the row, which may be long.)
             self.last = Some(key.iter().cloned().map(Value::own).collect());
         }
         if !all {
-            self.near.look_again(&mut self.rows, &mut self.charge)?;
+            self.rows = self.near.look_again(std::mem::take(&mut self.rows), &mut self.charge).await?;
         }
         Ok(())
     }
@@ -126,7 +130,7 @@ impl Sorter {
             w.push(&[&k]).await?;
             w.push(&[&r]).await?;
             // (The next may be a large document, which is made once more for the file.)
-            self.charge.give(row_size(&k) + row_size(&r));
+            self.charge.give(in_blocks(&k) + in_blocks(&r));
         }
         self.near = Near::default();
         self.runs.push(w.finish().await?);
@@ -168,7 +172,7 @@ impl Sorted {
                     let Some((key, row, its)) = m.next(by).await? else { break };
                     counted.push(its);
                     *left -= 1;
-                    bytes += row_size(&row);
+                    bytes += passing(&row);
                     out.push((key, row));
                 }
             }
@@ -274,7 +278,7 @@ mod tests {
         }
         let mut sorted = sorter.finish(&by).await.unwrap();
         let Sorted::Here(kept, counted) = &sorted else { panic!("they fit into memory") };
-        let (held, counted, texts) = (blocks.load(Relaxed) * 40_000, counted.bytes(), kept.as_slice().iter().map(|(k, r)| row_size(k) + row_size(r)).sum::<usize>());
+        let (held, counted, texts) = (blocks.load(Relaxed) * 40_000, counted.bytes(), kept.as_slice().iter().map(|(k, r)| in_blocks(k) + in_blocks(r)).sum::<usize>());
         assert!(counted >= held && counted < texts + texts / 4 + 40_000, "{held} held, {counted} counted for {texts}");
         let (mut rows, mut last) = (Vec::new(), i64::MIN);
         while let Some(some) = sorted.batch(&by).await.unwrap() {

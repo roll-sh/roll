@@ -11,7 +11,7 @@ use bytes::Bytes;
 use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
 use mysql_parser::print::{self, Style};
 use mysql_types::func::Volatility;
-use mysql_types::{Charset, Coercibility, Collation, Decimal, Kind, Value, cast};
+use mysql_types::{Charset, Coercibility, Collation, Decimal, Kind, Text, Value, cast};
 
 /// What one takes to bind, in steps of some nanoseconds.
 const EXPRESSION: usize = 1 << 9;
@@ -558,7 +558,7 @@ impl Binder<'_> {
 
     pub(super) fn literal(&self, l: &Literal) -> Bound<Expr> {
         let text = |v: &Bytes, c: Collation| {
-            typing::constant(Value::Bytes(v.clone()), Type::varchar(c.charset().chars(v) as u32, c))
+            typing::constant(Value::Bytes(Text::whole(v.clone())), Type::varchar(c.charset().chars(v) as u32, c))
         };
         let of = |c: &Option<Ident>, none: Collation| -> Bound<Collation> {
             Ok(match c {
@@ -605,7 +605,7 @@ impl Binder<'_> {
                 text(value, c)
             }
             Literal::Hex { value, charset: None } | Literal::Bit { value, charset: None, .. } => {
-                typing::constant(Value::Bytes(value.clone()), Type::bits_literal(value.len() as u32, matches!(l, Literal::Hex { .. })))
+                typing::constant(Value::Bytes(Text::whole(value.clone())), Type::bits_literal(value.len() as u32, matches!(l, Literal::Hex { .. })))
             }
             Literal::Hex { value, charset } | Literal::Bit { value, charset, .. } => text(value, of(charset, Collation::BINARY)?),
             Literal::Temporal { kind, value } => self.types.temporal(*kind, value)?,

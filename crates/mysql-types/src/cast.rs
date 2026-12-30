@@ -10,13 +10,15 @@ use crate::error::{Error, Level, Result};
 use crate::json::{Doc, Json};
 use crate::temporal::{self, DateTime, MAX_TIME, MICROS, Time, days_in_month};
 use crate::types::{Kind, NOT_FIXED, Type};
-use crate::value::{Value, float_text, part, real_text_within, text, timestamp_local};
-use bytes::Bytes;
+use crate::held_text::Text;
+use crate::value::{Value, float_text, real_text_within, text, timestamp_local};
 use std::borrow::Cow;
 use std::sync::Arc;
 
 /// A string's characters as a message shows them.
 pub fn shown(b: &[u8], t: &Type) -> String {
+    // (128 characters take 512 bytes at most, and it may be a long text.)
+    let b = &b[..b.len().min(1024)];
     let s = t.charset().decode_lossy(b);
     let mut s: String = if t.is_binary() { b.iter().map(|&x| if (32..127).contains(&x) { (x as char).to_string() } else { format!("\\x{x:02X}") }).collect() } else { s.into_owned() };
     if s.chars().count() > 128 {
@@ -278,11 +280,11 @@ pub fn real_width(t: &Type) -> usize {
 
 /// A value's text in its own character set (`collation_connection`'s for what isn't a string).
 /// NULL is empty.
-pub fn to_text(v: &Value, t: &Type, env: &Env) -> Bytes {
+pub fn to_text(v: &Value, t: &Type, env: &Env) -> Text {
     let b = match v {
         Value::Real(r) if t.is_real() && t.scale == NOT_FIXED => {
             let shown = if t.kind == Kind::Float && !t.loose { float_text(*r as f32).parse().unwrap_or(*r) } else { *r };
-            Bytes::from(real_text_within(shown, real_width(t)))
+            Text::from(real_text_within(shown, real_width(t)))
         }
         _ => text(v, t, &env.zone).unwrap_or_default(),
     };
@@ -292,24 +294,24 @@ pub fn to_text(v: &Value, t: &Type, env: &Env) -> Bytes {
         return b;
     }
     if t.kind != Kind::Json && !cs.is_ascii_based() {
-        return Bytes::from(crate::charset::Charset::Utf8mb4.convert(&b, cs).0);
+        return crate::charset::Charset::Utf8mb4.convert(&b, cs).0.into();
     }
     b
 }
 
 /// [`to_text`] for whatever goes on with the text: a document's is taken from the statement's memory.
-pub fn text_of(v: &Value, t: &Type, env: &mut Env) -> Result<Bytes> {
+pub fn text_of(v: &Value, t: &Type, env: &mut Env) -> Result<Text> {
     let Value::Json(j) = v else { return Ok(to_text(v, t, env)) };
     let (s, held) = j.text(&mut env.work)?;
-    env.work.keep(Bytes::from(s), held)
+    env.work.keep(s.into(), held)
 }
 
 /// `b` in another character set, and whether something was lost.
-fn converted(b: &[u8], from: crate::charset::Charset, to: crate::charset::Charset, env: &mut Env) -> Result<(Bytes, bool)> {
+fn converted(b: &[u8], from: crate::charset::Charset, to: crate::charset::Charset, env: &mut Env) -> Result<(Text, bool)> {
     env.work.before(b.len())?;
     let held = env.work.take(from.size_in(b, to))?;
     let (out, lost) = from.convert(b, to);
-    Ok((env.work.keep(Bytes::from(out), held)?, lost))
+    Ok((env.work.keep(out.into(), held)?, lost))
 }
 
 /// Text of a character set in UTF-8, with what a copy takes of the statement's memory.
@@ -344,7 +346,7 @@ pub fn text_collation(t: &Type, env: &Env) -> Collation {
 }
 
 /// A value's text in `c`'s character set. 3854 when it can't hold a character.
-pub fn to_collation(v: &Value, t: &Type, c: Collation, env: &mut Env) -> Result<Bytes> {
+pub fn to_collation(v: &Value, t: &Type, c: Collation, env: &mut Env) -> Result<Text> {
     let b = text_of(v, t, env)?;
     let from = text_collation(t, env).charset();
     let to = c.charset();
@@ -578,12 +580,12 @@ pub fn to_json_scalar(v: &Value, t: &Type, env: &mut Env) -> Result<Arc<Doc>> {
         Value::Int(n) if t.kind == Kind::BigInt && t.length == 1 => Json::Bool(*n != 0),
         Value::Int(n) => Json::Int(*n),
         Value::UInt(n) => match t.kind {
-            Kind::Bit => Json::Opaque(16, crate::value::bit_bytes(*n, t.length)),
+            Kind::Bit => Json::Opaque(16, crate::value::bit_bytes(*n, t.length)[..].into()),
             Kind::Enum | Kind::Set => {
                 let b = to_text(v, t, env);
                 Json::string(t.charset().decode_lossy(&b))
             }
-            Kind::Year => Json::Opaque(13, to_text(v, t, env)),
+            Kind::Year => Json::Opaque(13, to_text(v, t, env)[..].into()),
             _ => Json::UInt(*n),
         },
         Value::Real(r) => Json::Double(*r),
@@ -592,9 +594,9 @@ pub fn to_json_scalar(v: &Value, t: &Type, env: &mut Env) -> Result<Arc<Doc>> {
         Value::DateTime(_) | Value::Timestamp(_) => Json::DateTime(local(v, env)),
         Value::Time(x) => Json::Time(*x),
         Value::Json(j) => return Ok(j.clone()),
-        // (A document counts its own bytes: these may be a part of the block or row they were read from.)
-        Value::Bytes(b) if t.is_binary() => Json::Opaque(protocol_type(t), Bytes::copy_from_slice(b)),
-        Value::Bytes(b) if t.kind == Kind::Geometry => Json::Opaque(255, Bytes::copy_from_slice(b)),
+        // (A document counts its own bytes.)
+        Value::Bytes(b) if t.is_binary() => Json::Opaque(protocol_type(t), b[..].into()),
+        Value::Bytes(b) if t.kind == Kind::Geometry => Json::Opaque(255, b[..].into()),
         Value::Bytes(b) => {
             let held = env.work.take(b.len())?;
             let s = Json::string(&*in_utf8(b, t.charset(), env)?);
@@ -779,7 +781,9 @@ pub fn cast_as(v: &Value, from: &Type, to: &Type, what: &str, env: &mut Env) -> 
             if limit < out.len() {
                 let what = if to.is_binary() { format!("BINARY({})", to.length) } else { format!("CHAR({})", to.length) };
                 incorrect(env, &what, &out, to)?;
-                out = part(&out, ..limit);
+                out = out.part(..limit);
+                // (Of each row in a batch it may be a few characters of a megabyte.)
+                out.keep();
             }
             // CAST(x AS BINARY(n)) fills up with zero bytes; CHAR(n) doesn't fill up.
             if to.is_binary() && to.kind == Kind::Char && out.len() < to.length as usize {
@@ -791,7 +795,7 @@ pub fn cast_as(v: &Value, from: &Type, to: &Type, what: &str, env: &mut Env) -> 
                 let mut p = Vec::with_capacity(to.length as usize);
                 p.extend_from_slice(&out);
                 p.resize(to.length as usize, 0);
-                out = env.work.keep(Bytes::from(p), held)?;
+                out = env.work.keep(p.into(), held)?;
             }
             Value::Bytes(out)
         }
@@ -808,7 +812,7 @@ pub fn in_function(mut e: Error, name: &str) -> Error {
 }
 
 /// `CONVERT(x USING cs)`: what the character set hasn't got becomes `?`.
-pub fn convert_lossy(v: &Value, from: &Type, to: Collation, env: &mut Env) -> Result<Bytes> {
+pub fn convert_lossy(v: &Value, from: &Type, to: Collation, env: &mut Env) -> Result<Text> {
     let b = text_of(v, from, env)?;
     let cs = text_collation(from, env).charset();
     if cs == to.charset() || to == Collation::BINARY {
@@ -817,7 +821,9 @@ pub fn convert_lossy(v: &Value, from: &Type, to: Collation, env: &mut Env) -> Re
     let (out, lost) = converted(&b, cs, to.charset(), env)?;
     if lost && cs == crate::charset::Charset::Binary {
         env.strict(1300, format!("Invalid {} character string: '{}'", to.charset().name(), hex_plain(&b)))?;
-        return Ok(out.slice(..to.charset().valid_len(&out)));
+        let mut whole = out.part(..to.charset().valid_len(&out));
+        whole.keep();
+        return Ok(whole);
     }
     Ok(out)
 }
@@ -1271,7 +1277,7 @@ pub fn store(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Re
 }
 
 /// A text as ENUM and SET look for it; bytes stay bytes.
-fn member_text(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Bytes> {
+fn member_text(v: &Value, from: &Type, to: &Type, env: &mut Env) -> Result<Text> {
     if from.is_binary() { Ok(to_text(v, from, env)) } else { convert_lossy(v, from, to.collation, env) }
 }
 
@@ -1406,10 +1412,10 @@ fn set_bits(b: &[u8], t: &Type, members: &[Arc<[u8]>], all: u64) -> (u64, bool) 
     (bits, ok)
 }
 
-fn store_string(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Result<Bytes> {
+fn store_string(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Result<Text> {
     let b = match v {
         // (With as much room as the column has, and a FLOAT with the digits of its DOUBLE. A TEXT takes what it is elsewhere.)
-        Value::Real(r) if from.is_real() && from.scale == NOT_FIXED && matches!(to.kind, Kind::Char | Kind::VarChar) => Bytes::from(real_text_within(*r, to.length as usize)),
+        Value::Real(r) if from.is_real() && from.scale == NOT_FIXED && matches!(to.kind, Kind::Char | Kind::VarChar) => Text::from(real_text_within(*r, to.length as usize)),
         _ => text_of(v, from, env)?,
     };
     let (cs, target) = (text_collation(from, env).charset(), to.charset());
@@ -1427,7 +1433,7 @@ fn store_string(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) ->
         if ok < out.len() {
             let m = format!("Incorrect string value: '{}' for column '{name}' at row {}", hex_shown(&out[ok..]), env.row);
             env.strict(1366, m)?;
-            out = part(&out, ..ok);
+            out = out.part(..ok);
         }
     }
     let limit = if to.is_blob() {
@@ -1451,19 +1457,19 @@ fn store_string(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) ->
             };
             env.strict(code, m)?;
         }
-        out = part(&out, ..limit);
+        out = out.part(..limit);
     }
     if to.kind == Kind::Char {
         if to.is_binary() {
             if out.len() < to.length as usize {
                 let mut p = out.to_vec();
                 p.resize(to.length as usize, 0);
-                return Ok(Bytes::from(p));
+                return Ok(p.into());
             }
         } else if !env.mode.pad_char_to_full_length {
             // CHAR comes back without the spaces it was filled up with.
             let end = trimmed(&out, target);
-            return Ok(part(&out, ..end));
+            return Ok(out.part(..end));
         }
     }
     Ok(out)

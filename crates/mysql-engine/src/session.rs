@@ -1069,6 +1069,8 @@ impl Drop for Session {
     fn drop(&mut self) {
         if self.programs.nested.is_none() {
             self.engine.processes.leave(&self.me);
+            // (What is left knows the killer itself.)
+            self.killer.left().clear();
         }
     }
 }
