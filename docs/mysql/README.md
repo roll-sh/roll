@@ -724,6 +724,19 @@ in both.
   UNION stores thirty places here and those of `n` there. The number is the same.
 - **MAX over a CASE that hands on a sent text**, `INSERT INTO s (i) SELECT MAX(CASE WHEN t.id > ? THEN ? / ? ELSE ? END) FROM t GROUP BY t.g` with '0.5' for
   the last and `i` an INT: MySQL refuses it with 1292. Here it stores what the same statement stores with its values written out.
+- **A quotient beside another choice**, each finds other rows than in MySQL (of 4,008 changes that were written to find such places):
+  - `IF(t.id > 3, IF(t.g = 1, 1 / 3, 2 / 3), '5.5') IN (SELECT …)` written out with a text further out, and with 5.5 where the change also has `… OR id = 1`.
+  - Sent, with a text for 5.5: `IF(t.id > ?, IF(t.g = ?, ? / ?, NULL), ?)`, `COALESCE(IF(t.g = ?, ? / ?, NULL), ?)` and `IF(t.id > ?, IF(…) + ?, ?)`. MySQL finds
+    no row for 1/3 there, and here those are found that show the same digits.
+  - `IF(IF(t.id > ?, ? / ?, ?) > ?, ? / ?, ? / ?) IN (SELECT d …)` over a DOUBLE.
+  - `IF(t.id > 3, 1 / 3, 5.5) IN (SELECT MAX(a / b) … GROUP BY id)`, and over `GROUP BY id HAVING …`: MySQL finds the rows with 1/3, here none.
+- **A UNION that reads the row around it, with a text sent for a branch**, `0.3333 IN (SELECT a / b FROM r WHERE r.g = t.g UNION SELECT ?)`: MySQL compares the digits
+  that `a / b` shows, and here all of them count. (With DISTINCT or GROUP BY in that branch all of them count there too.)
+- **A large quotient beside a text that is sent**, `INSERT INTO s (v) SELECT a / b FROM r UNION SELECT ?` with 100000067 / 7: MySQL's column has room for all digits of
+  14285723.857142857. Here it is as wide as the quotient shows, 16 characters: a change is refused with 1292, and a SELECT shows 14285723.8571428. Still
+  to be repaired. (With the text written out both cut it so.)
+- **`> ALL` and `< ANY` over quotients and a text that is a number written with an exponent**, `a / b > ALL (SELECT c / d … UNION SELECT ?)` with '5e-1': MySQL compares with
+  the greatest text, which that is, and here with the greatest number.
 - **What the last comparison before the switch didn't cover** (`tests/compat/last_round.py`: 5,292 changes with quotients, written and with their
   constants sent as whole numbers, texts and doubles; a LIMIT
   not as a double, which MySQL refuses). A decimal that a driver sends as a DECIMAL was only asked with `EXECUTE … USING`: beside a text
@@ -766,7 +779,8 @@ digits its column shows, and everything else has all of them; so has it here (`d
     CASE hands it on beside a text, as a value and over a subquery that doesn't read the row around it. 1/2 is found, and 1/3 isn't.
     The text may stand further out, `IF(id > ?, IF(id > ?, ? / ?, ? / ?), ?)`.
   - A UNION with a branch that was itself sent, `? / ? <= ALL (SELECT DISTINCT a / b FROM r UNION SELECT ?)`: with a text, a decimal or a double for it an
-    ordering compares all digits too, and with a whole number the shown ones, as if it were written.
+    ordering compares all digits too, and with a whole number the shown ones, as if it were written (where the UNION reads no
+    row around it: see above).
   - `IF(id > 0, 1 / 3, 5.5) NOT IN (SELECT …)` of an UPDATE or DELETE without ORDER BY and LIMIT: a constant that IF, CASE, COALESCE or GREATEST hands
     on has the digits the choice shows, 0.3333.
 
