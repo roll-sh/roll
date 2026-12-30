@@ -729,6 +729,16 @@ mod tests {
         assert!(!first.holds(), "another node may have written in between");
     }
 
+    /// Nodes of two releases find each other's databases, and believe each other (docs/databases/README.md, "What a release may write").
+    #[test]
+    fn nodes_of_two_releases_agree() {
+        let of = |name| kept_formats::kept(env!("CARGO_MANIFEST_DIR"), name);
+        of("lease").same(1, format!("{} {PRODUCT}", key("my-1")).as_bytes());
+        of("answers").same(1, &[MINE, NOT_MINE, YOURS]);
+        let message = Seal::message(&[3; 16], "http://a", "http://b", "my-1", b"resume");
+        of("seal").same(1, &[&message, hmac::sign(&Seal::new(b"the cluster's secret").0, &message).as_ref()].concat());
+    }
+
     #[tokio::test]
     async fn a_login_from_another_node_counts_once_and_only_where_it_was_sent() {
         let resume = Resume::receive(&mut &login()[..]).await.unwrap();

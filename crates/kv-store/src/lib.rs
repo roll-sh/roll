@@ -25,6 +25,8 @@ mod api;
 mod cache;
 mod codec;
 mod db;
+#[cfg(test)]
+mod formats;
 mod locks;
 mod mem;
 mod merge;

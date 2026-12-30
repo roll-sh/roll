@@ -60,7 +60,7 @@ pub struct NewUser {
 
 /// `id` of one made through the API is when it was made. An `inherited` one is a branch's parent's: a view it
 /// made is still read as that user, and nobody logs in as it.
-const SCHEMA: &str = "
+pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS logins (
   db_id TEXT NOT NULL, name TEXT NOT NULL, host TEXT NOT NULL, id INTEGER NOT NULL, access TEXT,
   inherited INTEGER NOT NULL, verifier TEXT, locked INTEGER NOT NULL, require_tls INTEGER NOT NULL,
@@ -74,7 +74,7 @@ const COLS: &str = "name, host, access, verifier IS NOT NULL AND locked = 0, cre
 
 /// An API's password is 170 random bits: a plain hash of it can't be guessed back. (One given in SQL has to
 /// be worth trying: mysql-engine's `access/password.rs`.)
-fn verifier(password: &str) -> String {
+pub(crate) fn verifier(password: &str) -> String {
     use roll_crypto::sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(Sha256::digest(password.as_bytes())))
 }

@@ -7,6 +7,8 @@ pub mod api;
 pub mod cluster;
 mod console;
 pub mod engine;
+#[cfg(test)]
+mod formats;
 pub mod sql;
 pub mod users;
 

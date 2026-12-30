@@ -18,6 +18,8 @@
 
 mod conn;
 pub mod engine;
+#[cfg(test)]
+mod formats;
 mod io;
 mod local;
 mod login;

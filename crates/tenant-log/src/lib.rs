@@ -207,6 +207,8 @@
 
 mod count;
 mod failure;
+#[cfg(test)]
+mod formats;
 mod gc;
 mod manifest;
 mod ranges;

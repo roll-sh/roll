@@ -18,6 +18,8 @@ mod catalog;
 mod cluster;
 mod control;
 mod error;
+#[cfg(test)]
+mod formats;
 mod history;
 mod limits;
 mod notice;

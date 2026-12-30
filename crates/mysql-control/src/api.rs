@@ -62,7 +62,7 @@ async fn info(State(s): Me) -> Json<Value> {
 }
 
 /// Where a node hears from another that a user's connections are to end.
-const END_USER: &str = "/internal/mysql/end-user";
+pub(crate) const END_USER: &str = "/internal/mysql/end-user";
 
 pub(crate) fn end_user(login: &Login) -> axum::extract::Request {
     let body = serde_json::to_vec(login).expect("a login is JSON");

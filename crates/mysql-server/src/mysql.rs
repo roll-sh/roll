@@ -118,7 +118,7 @@ impl Room for Owners {
 
 /// A session's state: what the process list shows of it, with its length in front, and the rest, which
 /// may be large and is read only to wake it.
-fn state(asleep: &Asleep) -> serde_json::Result<Vec<u8>> {
+pub(crate) fn state(asleep: &Asleep) -> serde_json::Result<Vec<u8>> {
     let mut state = vec![0; 4];
     serde_json::to_writer(&mut state, &(&asleep.login, asleep.database()))?;
     let who = state.len() as u32 - 4;

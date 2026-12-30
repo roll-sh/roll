@@ -530,7 +530,7 @@ impl Read {
     }
 }
 
-fn key(who: &Who) -> Vec<u8> {
+pub fn key(who: &Who) -> Vec<u8> {
     [&[ACCOUNT], who.user.as_bytes(), &[0], who.host.as_bytes()].concat()
 }
 

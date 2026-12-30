@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const VERSION: u8 = 5;
+pub(crate) const VERSION: u8 = 5;
 /// A command of the largest `max_allowed_packet` (1 GB) isn't worth moving: such a connection
 /// closes instead.
 const MAX: usize = 96 << 20;
@@ -68,7 +68,7 @@ impl Resume {
         self.peer
     }
 
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut o = vec![VERSION];
         o.extend_from_slice(&self.id.to_le_bytes());
         for s in [&self.db, &self.user, &self.peer.to_string(), &self.host] {
@@ -123,7 +123,7 @@ impl Resume {
         o
     }
 
-    fn decode(bytes: &[u8]) -> Result<Resume, Malformed> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Resume, Malformed> {
         let mut c = Cursor(bytes);
         if c.u8()? != VERSION {
             return Err(Malformed);

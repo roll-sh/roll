@@ -1,0 +1,9 @@
+tokens.id TEXT KEY
+tokens.db_id TEXT NOT NULL
+tokens.hash TEXT NOT NULL
+tokens.name TEXT NOT NULL
+tokens.access TEXT NOT NULL
+tokens.hint TEXT NOT NULL
+tokens.created_ms INTEGER NOT NULL
+tokens.expires_ms INTEGER
+tokens.last_used_ms INTEGER

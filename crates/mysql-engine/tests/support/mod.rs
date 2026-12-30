@@ -21,7 +21,7 @@ pub struct Server {
     _dir: Arc<tempfile::TempDir>,
 }
 
-const TENANT: &str = "mysql/my-test";
+pub const TENANT: &str = "mysql/my-test";
 
 /// A node's log on the storage there is. Nothing is gained here by letting commits wait for each other.
 async fn node(name: &str, dir: &std::path::Path) -> Arc<Log> {
@@ -58,8 +58,12 @@ impl Server {
         s
     }
 
-    async fn bare(options: impl FnOnce(&mut WorkOptions), mut store: StoreOptions, directory: Option<Arc<dyn Directory>>, room: Option<Arc<dyn Room>>) -> Server {
-        let dir = Arc::new(tempfile::tempdir().unwrap());
+    async fn bare(options: impl FnOnce(&mut WorkOptions), store: StoreOptions, directory: Option<Arc<dyn Directory>>, room: Option<Arc<dyn Room>>) -> Server {
+        Server::opened(options, store, directory, room, tempfile::tempdir().unwrap(), true).await
+    }
+
+    async fn opened(options: impl FnOnce(&mut WorkOptions), mut store: StoreOptions, directory: Option<Arc<dyn Directory>>, room: Option<Arc<dyn Room>>, dir: tempfile::TempDir, new: bool) -> Server {
+        let dir = Arc::new(dir);
         let spill = dir.path().join("spill");
         std::fs::create_dir(&spill).unwrap();
         let mut o = WorkOptions::new(spill);
@@ -69,9 +73,32 @@ impl Server {
         let log = node("test", dir.path()).await;
         let options = store.clone();
         let store = Store::new(log.clone(), store).unwrap();
-        store.create(TENANT, Duration::from_secs(3600)).await.unwrap();
+        if new {
+            store.create(TENANT, Duration::from_secs(3600)).await.unwrap();
+        }
         let engine = Engine::open(Options { store: store.clone(), tenant: TENANT.into(), work: work.clone(), directory: directory.clone(), sleepers: None, room: room.clone() }).await.unwrap();
         Server { engine, store, directory, work, log, options, room, _dir: dir }
+    }
+
+    /// Every object there is, and a server on just those.
+    pub async fn objects(&self) -> Vec<(String, Vec<u8>)> {
+        let objects = Objects::new(&StorageConfig::Local(self._dir.path().into())).unwrap();
+        let mut all = Vec::new();
+        for (key, _) in objects.list("dblog/").await.unwrap() {
+            let bytes = objects.get(&key).await.unwrap().unwrap().to_vec();
+            all.push((key, bytes));
+        }
+        all.sort();
+        all
+    }
+
+    pub async fn of(all: Vec<(String, Vec<u8>)>) -> Server {
+        let dir = tempfile::tempdir().unwrap();
+        let objects = Objects::new(&StorageConfig::Local(dir.path().into())).unwrap();
+        for (key, bytes) in all {
+            objects.put(&key, bytes.into()).await.unwrap();
+        }
+        Server::opened(|_| {}, StoreOptions::default(), None, None, dir, false).await
     }
 
     /// The node is gone, wherever it was in its work: another has the database now.

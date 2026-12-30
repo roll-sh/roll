@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// What the passes know. Swapped by each: of two at a time one gives up before it deletes anything.
-const BOOK: &str = "dblog/gc/book.zst";
+pub(crate) const BOOK: &str = "dblog/gc/book.zst";
 /// It may unpack to this much.
 const MAX_BOOK: u64 = 1 << 30;
 const AT_ONCE: usize = 64;
@@ -27,21 +27,21 @@ const FENCES: i64 = 30;
 
 /// Sorted, so that a pass that changes nothing writes nothing.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-struct Book {
-    logs: BTreeMap<String, LogBook>,
+pub(crate) struct Book {
+    pub logs: BTreeMap<String, LogBook>,
     /// By tenant: the keys it let go of (without its part), and when.
-    dropped: BTreeMap<String, BTreeMap<String, i64>>,
+    pub dropped: BTreeMap<String, BTreeMap<String, i64>>,
     /// Tenants to look at: when, and whether to list what is stored for them.
-    look: BTreeMap<String, (i64, bool)>,
+    pub look: BTreeMap<String, (i64, bool)>,
     /// What the last pass was about to delete, segments and indexes aside. If it died on the way, the next
     /// one judges these again.
-    doomed: BTreeSet<String>,
+    pub doomed: BTreeSet<String>,
     /// Of whom the last pass said who pays, or couldn't. The next one says it again.
     #[serde(default)]
-    told: BTreeSet<String>,
+    pub told: BTreeSet<String>,
     /// Whose history the pass that last looked at them made shorter. The next one that does says what they store.
     #[serde(default)]
-    shorter: BTreeSet<String>,
+    pub shorter: BTreeSet<String>,
 }
 
 /// What a pass deletes.
@@ -53,28 +53,28 @@ struct Doomed {
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-struct LogBook {
-    segments: Side,
+pub(crate) struct LogBook {
+    pub segments: Side,
     /// By number of their block, from 1.
-    indexes: Side,
+    pub indexes: Side,
     /// Blocks whose index was deleted, and with it or before all segments in them.
-    gone: Ranges,
+    pub gone: Ranges,
     /// Segments with a fence that no index covers, and when a pass first saw them.
     #[serde(default)]
-    fences: BTreeMap<u64, i64>,
+    pub fences: BTreeMap<u64, i64>,
 }
 
 /// Objects of a log that are there.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-struct Side {
+pub(crate) struct Side {
     /// Their notes are in the book.
-    read: Ranges,
+    pub read: Ranges,
     /// Nobody needs them, by when that was first found.
-    unneeded: BTreeMap<i64, Ranges>,
+    pub unneeded: BTreeMap<i64, Ranges>,
     /// Found so again half a quarantine later. A manifest that names a log is stored within a quarter
     /// after it was decided from which segment on, so nobody will need them any more. They are looked at
     /// once more before they go.
-    settled: BTreeMap<i64, Ranges>,
+    pub settled: BTreeMap<i64, Ranges>,
 }
 
 impl Side {

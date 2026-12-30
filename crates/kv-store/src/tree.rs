@@ -59,12 +59,12 @@ pub struct Tree {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Manifest {
-    format: u32,
-    level0: Vec<Vec<TableRef>>,
-    levels: Vec<Vec<TableRef>>,
+pub(crate) struct Manifest {
+    pub format: u32,
+    pub level0: Vec<Vec<TableRef>>,
+    pub levels: Vec<Vec<TableRef>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    drops: Vec<Dropped>,
+    pub drops: Vec<Dropped>,
 }
 
 const FORMAT: u32 = 1;

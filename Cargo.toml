@@ -385,6 +385,7 @@ search-lucene = { path = "crates/search-lucene" }
 search-aggs = { path = "crates/search-aggs" }
 search-painless = { path = "crates/search-painless" }
 thread-heap = { path = "crates/thread-heap" }
+kept-formats = { path = "crates/kept-formats" }
 search-store = { path = "crates/search-store" }
 search-es = { path = "crates/search-es" }
 search-server = { path = "crates/search-server" }

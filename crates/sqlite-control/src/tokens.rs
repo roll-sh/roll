@@ -55,7 +55,7 @@ pub struct NewTokenBody {
     pub expires_ms: Option<i64>,
 }
 
-const SCHEMA: &str = "
+pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS tokens (
   id TEXT PRIMARY KEY, db_id TEXT NOT NULL, hash TEXT NOT NULL UNIQUE, name TEXT NOT NULL, access TEXT NOT NULL,
   hint TEXT NOT NULL, created_ms INTEGER NOT NULL, expires_ms INTEGER, last_used_ms INTEGER
@@ -72,7 +72,7 @@ fn token(r: &Row) -> code_sql::Result<Token> {
 }
 
 /// A token is 170 random bits: a plain hash of it can't be guessed back.
-fn hash(token: &str) -> String {
+pub(crate) fn hash(token: &str) -> String {
     use roll_crypto::sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(token.as_bytes()))
 }

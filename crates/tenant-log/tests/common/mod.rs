@@ -83,6 +83,25 @@ impl Bucket {
         Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default(), answers: Default::default(), conflicts: Default::default(), hangs: Default::default(), creating: Default::default(), late: Default::default() })
     }
 
+    /// Every object there is, and one with just those.
+    pub async fn all(self: &Arc<Self>) -> Vec<(String, Vec<u8>)> {
+        let (objects, mut all) = (self.objects(), Vec::new());
+        for (key, _) in objects.list("").await.unwrap() {
+            let bytes = objects.get(&key).await.unwrap().unwrap().to_vec();
+            all.push((key, bytes));
+        }
+        all.sort();
+        all
+    }
+
+    pub async fn of(all: Vec<(String, Vec<u8>)>) -> Arc<Self> {
+        let b = Self::new(1, Faults::default());
+        for (key, bytes) in all {
+            b.objects().put(&key, bytes.into()).await.unwrap();
+        }
+        b
+    }
+
     /// The same objects over a connection of its own, which can [`Bucket::die`].
     pub fn another(&self) -> Arc<Self> {
         let rng = StdRng::seed_from_u64(self.rng.lock().r#gen());

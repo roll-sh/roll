@@ -5278,6 +5278,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kept-formats"
+version = "0.1.0"
+
+[[package]]
 name = "keyed_priority_queue"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5299,6 +5303,7 @@ dependencies = [
  "crossbeam-skiplist",
  "futures",
  "hashbrown 0.16.1",
+ "kept-formats",
  "libc",
  "object_store",
  "parking_lot",
@@ -6249,6 +6254,7 @@ dependencies = [
  "code-sql",
  "futures",
  "hex",
+ "kept-formats",
  "kv-store",
  "mysql-engine",
  "mysql-proto",
@@ -6287,6 +6293,7 @@ dependencies = [
  "budget",
  "bytes",
  "futures",
+ "kept-formats",
  "kv-store",
  "memchr",
  "mysql-parser",
@@ -6341,6 +6348,7 @@ dependencies = [
  "bytes",
  "futures",
  "hex",
+ "kept-formats",
  "kv-store",
  "libc",
  "mimalloc",
@@ -6377,6 +6385,7 @@ dependencies = [
  "chrono-tz",
  "crc32fast",
  "flate2",
+ "kept-formats",
  "memchr",
  "miniz_oxide 0.9.1",
  "regex-automata",
@@ -11489,6 +11498,7 @@ dependencies = [
  "code-sql",
  "futures",
  "hex",
+ "kept-formats",
  "object_store",
  "parking_lot",
  "pg-storage",
@@ -11553,6 +11563,7 @@ dependencies = [
  "bytes",
  "crc32c",
  "futures",
+ "kept-formats",
  "libc",
  "lz4_flex 0.11.6",
  "object_store",
@@ -12037,6 +12048,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "code-sql",
+ "kept-formats",
  "parking_lot",
  "pg-storage",
  "roll-auth",
@@ -12060,6 +12072,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures",
+ "kept-formats",
  "object_store",
  "parking_lot",
  "pg-storage",

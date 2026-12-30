@@ -358,6 +358,16 @@ pub struct Vars {
     settled: OnceLock<(Env, Mode)>,
 }
 
+/// The names a session may have changed, and the values of those that have a list of them.
+#[cfg(test)]
+pub fn a_session_may_set() -> Vec<String> {
+    let its = |v: &&Var| matches!(v.scope, Both | Session) && !matches!(v.kind, Fixed | Taken);
+    VARS.iter().filter(its).map(|v| match v.kind {
+        One(values) => format!("{}: {}", v.name, values.join(" ")),
+        _ => v.name.into(),
+    }).collect()
+}
+
 impl Vars {
     /// What went to sleep. Names a later release hasn't got are left out.
     pub fn from_stored(stored: BTreeMap<String, Option<String>>) -> Vars {

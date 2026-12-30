@@ -367,14 +367,14 @@ pub struct Span {
     pub raw: u32,
     pub rows: u32,
     /// Where its last key ends in the index's keys (0 for a filter).
-    key_end: u32,
+    pub key_end: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Index {
-    keys: Vec<u8>,
+    pub keys: Vec<u8>,
     pub blocks: Vec<Span>,
-    filters: Vec<Span>,
+    pub filters: Vec<Span>,
 }
 
 impl Index {
@@ -393,7 +393,7 @@ impl Index {
         self.keys.capacity() + (self.blocks.capacity() + self.filters.capacity()) * size_of::<Span>()
     }
 
-    fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         for list in [&self.blocks, &self.filters] {
             put_uvarint(&mut out, list.len() as u64);
@@ -409,7 +409,7 @@ impl Index {
         out
     }
 
-    fn decode(raw: &Bytes) -> Result<Self> {
+    pub fn decode(raw: &Bytes) -> Result<Self> {
         let mut r = Reader::new(raw);
         let (mut keys, mut at) = (Vec::new(), 0u64);
         let mut lists = [Vec::new(), Vec::new()];
@@ -519,7 +519,7 @@ impl Block {
 
 /// A Bloom filter, 10 bits a key: about one in a hundred absent keys gets through.
 pub struct Filter {
-    words: Bytes,
+    pub words: Bytes,
 }
 
 const PROBES: u64 = 7;
