@@ -1,0 +1,85 @@
+> CREATE TABLE a368s_b (id int, x int, s int)
+-- CREATE TABLE
+
+> INSERT INTO a368s_b SELECT g, nullif(g % 7, 3), g % 5 FROM generate_series(1, 40) g
+-- INSERT 0 40
+
+> CREATE TABLE a368s_c (id int, x int, s int)
+-- CREATE TABLE
+
+> INSERT INTO a368s_c SELECT g, g % 45, nullif(g % 5, 4) FROM generate_series(1, 200) g
+-- INSERT 0 200
+
+> ANALYZE a368s_b, a368s_c
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT b.id FROM a368s_b b WHERE b.s IN (SELECT max(c.s) FROM a368s_c c WHERE c.x = b.id) AND b.x IN (SELECT max(c.s) + 0 FROM a368s_c c WHERE c.x = b.id AND c.id > 20)
+QUERY PLAN:text
+Nested Loop
+  ->  Nested Loop
+        ->  Seq Scan on a368s_b b
+        ->  Subquery Scan on "ANY_subquery"
+              Filter: (b.s = "ANY_subquery".max)
+              ->  Aggregate
+                    ->  Seq Scan on a368s_c c
+                          Filter: (x = b.id)
+  ->  Subquery Scan on "ANY_subquery_1"
+        Filter: (b.x = "ANY_subquery_1"."?column?")
+        ->  Aggregate
+              ->  Seq Scan on a368s_c c_1
+                    Filter: ((id > 20) AND (x = b.id))
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT b.id FROM a368s_b b WHERE b.x IN (SELECT max(c.id) FROM a368s_c c WHERE c.x = b.s) AND b.s IN (SELECT max(c.s) FROM a368s_c c WHERE c.x = b.id)
+QUERY PLAN:text
+Nested Loop
+  ->  Nested Loop
+        ->  Seq Scan on a368s_b b
+        ->  Memoize
+              Cache Key: b.x, b.s
+              Cache Mode: binary
+              ->  Subquery Scan on "ANY_subquery"
+                    Filter: (b.x = "ANY_subquery".max)
+                    ->  Aggregate
+                          ->  Seq Scan on a368s_c c
+                                Filter: (x = b.s)
+  ->  Subquery Scan on "ANY_subquery_1"
+        Filter: (b.s = "ANY_subquery_1".max)
+        ->  Aggregate
+              ->  Seq Scan on a368s_c c_1
+                    Filter: (x = b.id)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT l.y + 1 FROM (SELECT l.x + 1 AS y FROM (SELECT s, max(x) AS x FROM a368s_c GROUP BY s OFFSET 0) l WHERE l.x > 3 OFFSET 0) l WHERE l.y > 4
+QUERY PLAN:text
+Subquery Scan on l
+  Output: (l.y + 1)
+  Filter: (l.y > 4)
+  ->  Subquery Scan on l_1
+        Output: (l_1.x + 1)
+        Filter: (l_1.x > 3)
+        ->  HashAggregate
+              Output: a368s_c.s, max(a368s_c.x)
+              Group Key: a368s_c.s
+              ->  Seq Scan on public.a368s_c
+                    Output: a368s_c.id, a368s_c.x, a368s_c.s
+-- EXPLAIN
+
+> SELECT b.id FROM a368s_b b WHERE b.s IN (SELECT max(c.s) FROM a368s_c c WHERE c.x = b.id) AND b.x IN (SELECT DISTINCT c.s FROM a368s_c c WHERE c.x = b.id) ORDER BY 1
+id:int4
+1
+2
+35
+36
+37
+-- SELECT 5
+
+> DROP TABLE a368s_b, a368s_c
+-- DROP TABLE
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+

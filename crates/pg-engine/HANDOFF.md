@@ -50811,3 +50811,8 @@ Where outer keys repeat, 18.6 goes back to its mark and scans the inner index ag
 ## A join clause is checked over a LATERAL sub-select, not in it (agent 368, cand/a368-68, 2026-12-30)
 
 `a JOIN b ON b.x = a.id JOIN LATERAL (SELECT DISTINCT e.id FROM e WHERE e.x = b.id) l ON l.id = a.id`: the class gives `b.x = l.id`, which `build` moves into the item (its parameterized path's clause). It went on through the DISTINCT or GROUP BY to the sub-select's scan, which then took the index for it: 8.15 a row for the 1.07 of a sequential scan. `optimize::lateral_push` round it, as where the item is planned: it is the Subquery Scan's Filter, as in 18.6, which pushes no join clause into a sub-select. Golden `a368_clause_over_lateral`.
+
+## A second IN's sub-select reads as "ANY_subquery_1" in its clauses, too (agent 368, cand/a368-70, 2026-12-30)
+
+`Subquery Scan on "ANY_subquery_1"` had `Filter: (b.x = "ANY_subquery".s)`: the clauses' names came from the plan's alias, the scan's from `refnames` (`named_subquery` now). Golden `a368_second_any_subquery`.
+**Open**: 18.6 numbers them in the order they are written in (the range table's), we in the plan's.

@@ -6241,6 +6241,24 @@ impl Builder<'_, '_> {
         n.target.push(("Alias", refname.to_string(), false));
     }
 
+    /// `subquery_of`, by the name EXPLAIN gives the subquery: a second "ANY_subquery" is "ANY_subquery_1".
+    fn named_subquery(&self, p: &Plan) -> Option<Arc<(String, Vec<String>)>> {
+        let mut at = p;
+        while let Plan::Project { input, .. }
+        | Plan::Sort { input, .. }
+        | Plan::Limit { input, .. }
+        | Plan::Filter { input, .. }
+        | Plan::Distinct { input, .. } = at
+        {
+            at = input;
+        }
+        let sub = subquery_of(p)?;
+        match self.refnames.get(&addr(at)) {
+            Some(n) if matches!(at, Plan::Barrier { .. }) && *n != sub.0 => Some(Arc::new((n.clone(), sub.1.clone()))),
+            _ => Some(sub),
+        }
+    }
+
     fn refname(&self, p: &Plan) -> String {
         self.refnames.get(&addr(p)).cloned().unwrap_or_default()
     }
@@ -7250,7 +7268,8 @@ impl Builder<'_, '_> {
                     return c;
                 }
                 // (A filter over a subquery's windows: a Subquery Scan by its alias.)
-                let saved = std::mem::replace(&mut self.sub_alias, subquery_of(input));
+                let named = self.named_subquery(input);
+                let saved = std::mem::replace(&mut self.sub_alias, named);
                 // (A clause on a monotonic window function: the WindowAgg's run condition.)
                 let out = if let Some(rest) = self.run_conditions(input, pred, &mut c) {
                     // (A subquery planned apart: its Subquery Scan checks what is left; with
@@ -7509,7 +7528,8 @@ impl Builder<'_, '_> {
                             && c.node.node_type != "Subquery Scan"
                             && self.plain_distinct != Some(key) =>
                     {
-                        Some(Arc::new((alias.clone(), cols.clone())))
+                        let name = self.refnames.get(&addr(input)).unwrap_or(alias);
+                        Some(Arc::new((name.clone(), cols.clone())))
                     }
                     _ => None,
                 };
