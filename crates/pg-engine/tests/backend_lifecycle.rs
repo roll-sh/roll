@@ -631,7 +631,9 @@ fn what_the_client_was_not_sent_is_not_committed() {
         raise(&format!("{said} COMMIT; INSERT INTO t VALUES (2);")), raise("RAISE NOTICE '%', m; RETURN new;")));
     let caught = "EXCEPTION WHEN others OR query_canceled OR admin_shutdown THEN NULL; END; INSERT INTO t VALUES (1);";
     rows(&mut ctl, "SELECT pg_advisory_lock(7)");
-    let few = "INSERT INTO t SELECT g FROM generate_series(1, 30) g, pg_sleep(0.7) RETURNING repeat('x', 1000)";
+    // (Apart, for the network to say after the first send that nobody is there: an emulated one takes its time, and 18.6 commits there
+    // too, twice in a hundred times.)
+    let few = "INSERT INTO t SELECT g FROM generate_series(1, 30) g, pg_sleep(0.7) RETURNING repeat('x', 1000) || pg_sleep(0.05)";
     let cases = [
         ("INSERT INTO t SELECT g FROM generate_series(1, 30000) g RETURNING repeat('x', 1000)".to_string(), "0", "0", "30000"),
         (format!("INSERT INTO t VALUES (1) RETURNING {WIDE}; INSERT INTO t VALUES (2)"), "0", "0", "2"),
