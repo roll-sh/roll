@@ -74,8 +74,12 @@ fn start_worker(port: u16, env: &[(&str, String)]) -> Worker {
     let name = format!("roll-cdn-worker-{}-{port}", std::process::id());
     let mut cmd = Command::new("docker");
     cmd.args(["run", "--rm", "--name", &name, "--network", "host", "-v"])
-        .arg(format!("{}:{}:ro", root.display(), root.display()))
-        .arg("-w")
+        .arg(format!("{}:{}:ro", root.display(), root.display()));
+    // pnpm keeps the packages outside the checkout (`enableGlobalVirtualStore`).
+    if let Some(store) = dir.join("node_modules/esbuild").canonicalize().ok().and_then(|p| p.ancestors().find(|p| p.ends_with("links")).map(std::path::PathBuf::from)) {
+        cmd.arg("-v").arg(format!("{}:{}:ro", store.display(), store.display()));
+    }
+    cmd.arg("-w")
         .arg(dir.display().to_string())
         .args(["-e", &format!("PORT={port}")]);
     for (k, v) in env {

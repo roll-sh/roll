@@ -13,8 +13,10 @@ aws ecr get-login-password | docker login --username AWS --password-stdin "$regi
 trap 'docker logout "$registry" >/dev/null' EXIT
 docker buildx inspect fleet >/dev/null 2>&1 ||
   docker buildx create --name fleet --driver docker-container --driver-opt network=host
+# shellcheck source=deploy/cloud/bases.sh
+source deploy/cloud/bases.sh
 build() {
-  docker buildx build --builder fleet --network host --allow network.host --platform linux/arm64 \
+  build_image --builder fleet --network host --allow network.host --platform linux/arm64 \
     -f deploy/cloud/Dockerfile --build-arg ROLLD_STAGE=rolld-prebuilt \
     --build-arg "ROLL_COMMIT=$sha" --build-arg "ROLL_COMMITTED_AT=$(git show -s --format=%cI HEAD)" \
     --label "org.opencontainers.image.revision=$sha" --label "sh.roll.compile-seconds=${COMPILE_SECONDS:-}" "$@" .

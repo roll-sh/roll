@@ -25,8 +25,9 @@
   - **on at once, by no parameter:** previews built once on the fleet (`ROLL_CODE_FARGATE_BUILDS`,
     #2830), with up to 200 GB of kept builds in the bucket (`ROLL_PREVIEWS_IMAGES_MAX_GB`) and the
     rule `code-builds-noncurrent-1-day` for them; the labels of the preview tasks' `fetch` container for
-    builds and caches; the sandbox task's two users (#3113), if there is a `SandboxImage`; and the
-    deploy role's right to read the builder's push key;
+    builds and caches; the sandbox task's two users (#3113), if there is a `SandboxImage`; the
+    deploy role's right to read the builder's push key; and the cluster table (`roll-cluster`)
+    protected from deletion, and kept if the stack goes (changed in place, no node notices);
   - **off until its parameter says so:** closed previews (`PreviewsClosedEgress`, below), the browser
     task (`PreviewsBrowser`), watched checks (`ChecksWatched`), roll sqlite (`Sqlite`) and roll
     apps (`Apps`, docs/apps/README.md "On the fleet's AWS").
@@ -72,6 +73,12 @@
   Dockerfile's base images (`RUST_IMAGE`, `NODE_IMAGE`, `DEBIAN_IMAGE`) and the fleet builder's
   (`builder/setup.sh`, `base.sh`) now come from AWS's mirror, `public.ecr.aws`, pinned by digest
   (#2909). deploy/agent's and deploy/code's Dockerfiles still name Docker Hub (not on this path).
+- **AWS's public registry refused the build** (2026-12-30, d75dcb63a4): `docker pull` of BuildKit
+  answered `toomanyrequests: Data limit exceeded` five times in 80 s, before anything was built.
+  It limits pulls without a login by address too. Both registries have the images under the same
+  digests, so each stands in for the other now: `scripts/ci-pull.sh` for BuildKit, `bases.sh` for
+  the Dockerfile's base images (deploy.sh, `builder/publish.sh`), and `builder/setup.sh` and
+  `base.sh` themselves. When a pin moves, check that Docker Hub has the digest as well.
 - **Live:** whatever `deploy/cloud/deploy.sh status` (or `curl https://api.roll.sh/v1/info`, its
   `commit` and `started_at`) says. Merges deploy on their own again since 68c117c (2026-11-28
   18:05 UTC), after 15 days of rollbacks: nine green deploys by 2026-11-29 00:50. On 2026-12-01
@@ -913,5 +920,9 @@ docker build -f deploy/cloud/Dockerfile --build-arg PROFILE=dev -t roll-cloud-te
    while they run a node; if the delete waits on the instance group, remove the protection:
    `aws autoscaling set-instance-protection --no-protected-from-scale-in --auto-scaling-group-name <group> --instance-ids …`.
 3. The stack keeps what holds data: the data bucket (`roll-cloud-data-<account>`), the KMS key and
-   the `ROLL_SECRET_KEY` secret. To delete the data for good, empty the bucket (every version),
-   delete it, delete the secret, and schedule the key's deletion. That can't be undone.
+   the `ROLL_SECRET_KEY` secret. It keeps the cluster table (`roll-cluster`) with them: the data
+   refuses owners whose lease epochs are lower than the last ones, and a new table begins at 1. To
+   delete the data for good, empty the bucket (every version), delete it, delete the secret and the
+   table (`aws dynamodb update-table --table-name roll-cluster --no-deletion-protection-enabled`
+   first), and schedule the key's deletion. That can't be undone. A new stack can't be made while a
+   table of that name is there: import it, or delete it with the data.

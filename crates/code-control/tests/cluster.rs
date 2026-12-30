@@ -557,6 +557,56 @@ async fn a_forwarded_fetch_counts_for_its_client() {
     assert_eq!(waits.await.unwrap(), StatusCode::OK);
 }
 
+/// Once its pack is planned a clone needs its repo no more: when its node stops that moves to another at once, while a slow client still
+/// reads. The node stays in the cluster until all of it is sent, also through another node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_clone_under_way_lets_its_repo_move() {
+    use futures::StreamExt;
+    let net = net_with("clone-moves", 2, Arc::new(|c| c.cluster.as_mut().unwrap().handoff_timeout = Duration::from_secs(60))).await;
+    let id = net.repo(0, "api").await;
+    // More than fits on the way to a client that doesn't read.
+    let mut x = 1u64;
+    let mut noise = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        format!("{x:016x}")
+    };
+    for n in 0..8 {
+        let content: String = (0..256 << 10).map(|_| noise()).collect();
+        net.ok(0, "POST", "/v1/code/repos/acme/api/land", Some(json!({ "message": "more", "files": { format!("{n}.txt"): { "content": content } } }))).await;
+    }
+    let head = net.ok(0, "GET", "/v1/code/repos/acme/api", None).await["head_git"].as_str().unwrap().to_string();
+    let o = net.owner(&id).unwrap();
+    let node = &net.nodes[o];
+    let pkt = |s: &str| format!("{:04x}{s}", s.len() + 4);
+    let body = pkt("command=fetch\n") + "0001" + &pkt(&format!("want {head}\n")) + &pkt("done\n") + "0000";
+    let sent = net.http.post(format!("{}/git/acme/api.git/git-upload-pack", net.nodes[1 - o].url)).header("git-protocol", "version=2").body(body).send().await.unwrap();
+    assert_eq!(sent.status(), StatusCode::OK);
+    let mut read = sent.bytes_stream();
+    let mut got = Vec::new();
+    // (Its first byte comes before it's planned, the pack's header after.)
+    while !got.windows(4).any(|w| w == b"PACK") {
+        got.extend_from_slice(&read.next().await.unwrap().unwrap());
+    }
+
+    let drain = tokio::spawn({
+        let cluster = node.cluster().clone();
+        async move { cluster.drain(Duration::from_secs(60)).await }
+    });
+    until("the repo is handed over", Duration::from_secs(10), || !node.owns(&id)).await;
+    net.ok(1 - o, "POST", "/v1/code/repos/acme/api/land", Some(land_body("after the move", "m.txt"))).await;
+    assert_eq!(node.code.git_budget.gate().sends.count().0, 1, "it's still being sent");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!drain.is_finished(), "its node left before it was sent");
+    while let Some(more) = read.next().await {
+        got.extend_from_slice(&more.unwrap());
+    }
+    assert!(got.len() > 12 << 20 && got.ends_with(b"0000"), "{} bytes", got.len());
+    tokio::time::timeout(Duration::from_secs(10), drain).await.expect("nothing is left to send").unwrap();
+    assert_eq!(node.cluster().stats().handoff_failures, 0);
+}
+
 // ── failures ──
 
 /// What a node keeps of the requests that wait for a repo is bounded, however many come: while it moves, large ones that find no

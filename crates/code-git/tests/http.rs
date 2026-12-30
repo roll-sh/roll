@@ -471,6 +471,12 @@ async fn a_slow_client_makes_room_when_others_wait() {
     while budget.gate().sends.count().0 < 10 {
         let mut r = fetch(&url, &big).await;
         r.chunk().await.unwrap().unwrap();
+        // It was quick at first: that counts for nothing once it takes nothing any more.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut took = 0;
+        while took < 1 << 20 {
+            took += r.chunk().await.unwrap().unwrap().len();
+        }
         sent.push(r);
     }
     tokio::time::sleep(std::time::Duration::from_secs(4)).await;
