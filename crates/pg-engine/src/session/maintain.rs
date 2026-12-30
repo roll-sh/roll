@@ -108,6 +108,19 @@ impl<'a> Operation<'a> {
         self.caller.notices.borrow_mut().append(&mut self.ctx.notices.borrow_mut());
         r
     }
+
+    /// `exec::dml::class_duplicate`: the functions of `ix`'s operator classes compare its keys, columns or not.
+    pub fn class_duplicate(&self, ix: &BoundIndex, keys: Vec<Vec<Value>>) -> Result<Option<Vec<Value>>> {
+        if ix.by_class.is_none() {
+            return Ok(None);
+        }
+        let _owner = AsOwner::new(self.ctx.sess, self.owner);
+        let _current = super::current::enter(&self.ctx);
+        let r = crate::exec::dml::class_duplicate(ix, keys, &self.ctx);
+        self.ctx.take_input_notices();
+        self.caller.notices.borrow_mut().append(&mut self.ctx.notices.borrow_mut());
+        r
+    }
 }
 
 /// Nothing of the owner's to compute.

@@ -4615,7 +4615,7 @@ impl Ddl<'_, '_> {
             entries.counts.push(entries.ends.len() - before);
         }
         for (bix, keys) in bixs.iter().zip(by_class) {
-            if let Some(key) = crate::exec::dml::class_duplicate(bix, keys, self.ctx)? {
+            if let Some(key) = owner.class_duplicate(bix, keys)? {
                 return Err(self.duplicate_key(new, bix, &key, &bix.index.name));
             }
         }
