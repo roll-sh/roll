@@ -966,7 +966,7 @@ impl Session {
         self.renew_rights().await?;
         self.rights.allow(&parsed.statement.kind, self.database.as_deref())?;
         let mut columns = vec![];
-        // What a change's parameters are. What is wrong with it is said when it runs.
+        // What a change's parameters are, and what is wrong with it whatever they will be.
         let change = match &parsed.statement.kind {
             S::Insert(i) => Some(What::Insert(i)),
             S::Update(u) => Some(What::Update(u)),
@@ -975,7 +975,7 @@ impl Session {
             S::CreateTable(c) => c.query.as_ref().map(|q| What::Query(q)),
             _ => None,
         };
-        if let Some(what) = change.filter(|_| parsed.params > 0) {
+        if let Some(what) = change {
             let env = self.env();
             let (grown, warned) = (self.grown.mark(), self.warnings.clone());
             let around = std::mem::replace(&mut self.executes, PREPARE);
@@ -983,9 +983,11 @@ impl Session {
             self.executes = around;
             self.grown.back(grown);
             self.warnings = warned;
-            self.statement_ended(&Ok(())).await?;
-            if bound.is_err() {
-                self.described.clear();
+            self.statement_ended(&bound).await?;
+            match bound {
+                Err(e) if is_of_the_text(&e) => return Err(e),
+                Err(_) => self.described.clear(),
+                Ok(()) => {}
             }
         }
         if let S::Query(q) = &parsed.statement.kind {
@@ -1642,6 +1644,18 @@ impl Meant {
             _ => unreachable!("a query was bound"),
         }
     }
+}
+
+/// An error about names, rights or the shape of a change: MySQL says it when the change is prepared. A lock that somebody has, a value, or
+/// a variable's, may be another one when it runs, and then it's said, if it is still so.
+fn is_of_the_text(e: &Error) -> bool {
+    matches!(e.code,
+        // Databases, tables, columns, functions; and who may.
+        1046 | 1049 | 1052 | 1054 | 1066 | 1109 | 1142 | 1143 | 1146 | 1305 | 1356 |
+        // Groups, windows, and how many columns there are.
+        1055 | 1056 | 1111 | 1136 | 1140 | 1222 | 1241 | 1582 | 1583 | 3579..=3599 |
+        // What can't be changed, or not so.
+        1093 | 1110 | 1221 | 1234 | 1235 | 1288 | 1348 | 1393 | 1394 | 1395 | 1471)
 }
 
 fn count(n: u64) -> (Value, Type) {

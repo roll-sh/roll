@@ -721,6 +721,10 @@ reopen it: real statements whose planning alone takes over about 5 ms.
 is about 20 times slower, for each row outside opens the next table anew: a DELETE over 18 tables of two rows took 17 s here and 1 s there. Neither
 gets through 60 of them (MySQL's time about doubles with every table). KILL ends that here within 0.1 s, `max_execution_time` ends a SELECT.
 
+**What is wrong with a change** whatever is sent for it is said when it's prepared: an unknown name, a missing right, too few columns, a view that
+can't be changed. What may be right by the time it runs is said then: a lock, a value, or what a variable has. MySQL says it of a wrong *written*
+value at PREPARE as well (`i IN ('x', 'y')`, `WHERE 1/0 = 0`), and of a table's definition (`DEFAULT NULL` of a NOT NULL column).
+
 ### What a parameter is
 
 As in MySQL a `?` has the type of what stands beside it, and the value that arrives is made one of that type, whatever a
