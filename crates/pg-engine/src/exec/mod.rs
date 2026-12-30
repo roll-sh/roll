@@ -815,6 +815,11 @@ pub struct ExecCtx<'a> {
     /// Keys of rows an UPDATE moved to another partition: the statement doesn't see them
     /// again when it scans that partition.
     pub moved: RefCell<std::collections::HashSet<Vec<u8>>>,
+    /// The CHECKs of the tables written, by table, and the domains of their columns, that this execution bound itself
+    /// (`binder::dml::checks_now`, `domain_now`).
+    pub(crate) checks_now: RefCell<HashMap<u32, Rc<Vec<(String, crate::sql::expr::Expr)>>>>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) domains_now: RefCell<HashMap<(u32, usize), Option<Arc<crate::sql::expr::DomainCoerce>>>>,
     /// Set while an inheritance DML Append opens a member: its AFTER triggers wait for the
     /// Append to end them.
     pub defer_after: Cell<bool>,
@@ -1495,6 +1500,8 @@ impl<'a> ExecCtx<'a> {
             merge_hashes: RefCell::new(Vec::new()),
             explained: RefCell::new(None),
             moved: RefCell::default(),
+            checks_now: RefCell::default(),
+            domains_now: RefCell::default(),
             defer_after: Cell::new(false),
             capture: Cell::new(false),
             after_queue: RefCell::default(),
@@ -1724,6 +1731,8 @@ impl<'a> ExecCtx<'a> {
             merge_hashes: RefCell::new(Vec::new()),
             explained: RefCell::new(None),
             moved: RefCell::default(),
+            checks_now: RefCell::default(),
+            domains_now: RefCell::default(),
             defer_after: Cell::new(false),
             capture: Cell::new(false),
             after_queue: RefCell::default(),

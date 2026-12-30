@@ -138,7 +138,23 @@ impl Binder<'_, '_> {
     pub(crate) fn bind_own_def_at(&mut self, place: Place, d: &Def) -> Result<Expr> {
         let (node, mode) = d.look_expr()?.apart();
         super::decisions::beside_the_search(self, d, |b| b.bind_at(place, &node).map(|_| ()));
-        self.with_mode(mode, |b| b.bind_at(place, &node)).0
+        // (Within a statement its plan says which constants that fail are looked at. Alone, this one: not those of a function's
+        // body that is planned when it is called, if it is, `k > 0 OR f(k) > 0`.)
+        let alone = self.fold_err.is_none() && !self.unplanned && !self.deparse;
+        if alone {
+            self.fold_err = Some(Vec::new());
+        }
+        let bound = self.with_mode(mode, |b| b.bind_at(place, &node)).0;
+        if !alone {
+            return bound;
+        }
+        let failed = self.fold_err.take().unwrap_or_default();
+        let e = bound?;
+        // (`defer_fold`: who uses it looks, `check_folds`.)
+        if failed.is_empty() || self.defer_fold && super::check_folds(&e, self.ctx).is_err() {
+            return Ok(e);
+        }
+        super::fold::error_in(&e, &failed, self.ctx).map_or(Ok(e), Err)
     }
 
     /// The collation the stored key expression `d` of `t` derives, not one written for the key itself.

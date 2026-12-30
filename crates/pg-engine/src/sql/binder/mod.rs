@@ -40,7 +40,7 @@ pub(crate) mod unread;
 pub mod views;
 
 pub use dml::{bound_indexes, partition_routing, table_rules};
-pub(crate) use dml::{column_key_colls, equality_keys};
+pub(crate) use dml::{checks_now, column_key_colls, domain_now, equality_keys};
 pub use optimize::width as plan_width;
 pub use types::{
     parse_type_string, resolve_type_name, resolve_type_name_shell, serial_type, type_from_names,
@@ -1303,6 +1303,10 @@ pub struct Binder<'b, 'a> {
     pub(crate) own_scopes: bool,
     /// The domains whose checks are being bound, the outermost first.
     pub(crate) open_domains: Vec<u32>,
+    /// Domains' CHECKs that can't be bound fail the first value, not the statement (`bind_late`): the error of one is kept here.
+    pub(crate) late_domain: Option<Option<Error>>,
+    /// The body of an immutable SQL function was run for its value as something was bound.
+    pub(crate) ran_body: bool,
     /// Where the text being bound starts in the definition's (`Function::body_at`).
     pub(crate) text_at: i32,
     /// The next body bound is the definition whose names the mode finds: one being made, or renamed.
@@ -1495,6 +1499,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             view_roles: Vec::new(),
             view_texts: Vec::new(),
             open_domains: Vec::new(),
+            late_domain: None,
+            ran_body: false,
             definer: None,
             rls_stack: Vec::new(),
             view_stack: Vec::new(),

@@ -731,6 +731,11 @@ pub(crate) fn first_error(plan: &Plan, pending: &[(Expr, Error)], ctx: &ExecCtx)
     Cx { ctx, pending, outer: Vec::new() }.plan(plan)
 }
 
+/// `first_error` of an expression that is planned alone, a stored definition's (expression_planner).
+pub(crate) fn error_in(e: &Expr, pending: &[(Expr, Error)], ctx: &ExecCtx) -> Option<Error> {
+    Cx { ctx, pending, outer: Vec::new() }.exprs_of(&[e])
+}
+
 /// Whether simplifying `e` fails (an inlined function's body and a function call run while
 /// planning, `pending`, included).
 pub(crate) fn fails(e: &Expr, ctx: &ExecCtx, pending: &[(Expr, Error)]) -> bool {

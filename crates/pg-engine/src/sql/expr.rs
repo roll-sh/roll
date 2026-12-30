@@ -215,62 +215,61 @@ impl DomainCoerce {
     }
 
     pub fn check(&self, v: &Value, ctx: &ExecCtx) -> Result<()> {
-        // (A literal of a stored definition was checked when that was made.)
-        if self.tag || ctx.sess.nobodys() {
-            return Ok(());
-        }
-        if !self.fields.is_empty() {
-            let row = |v: &Value| -> Result<()> {
-                if let Value::Record(r) = v {
-                    for (i, d) in &self.fields {
-                        if let Some(x) = r.get(*i) {
-                            d.check(x, ctx)?;
-                        }
-                    }
-                }
-                Ok(())
-            };
-            return match v {
-                Value::Array(a) if self.array => a.items.iter().try_for_each(row),
-                v => row(v),
-            };
-        }
-        if self.array {
-            if let Value::Array(a) = v {
-                for x in &a.items {
-                    self.check_one(x, ctx)?;
-                }
-            }
-            return Ok(());
-        }
-        self.check_one(v, ctx)
+        self.refusal(v, ctx)?.map_or(Ok(()), Err)
     }
 
-    fn check_one(&self, v: &Value, ctx: &ExecCtx) -> Result<()> {
-        if let Some(b) = &self.base {
-            b.check(v, ctx)?;
+    /// Why `v` isn't a value of the domain; an error is one that a CHECK raised (18.6's soft and hard errors).
+    pub fn refusal(&self, v: &Value, ctx: &ExecCtx) -> Result<Option<Error>> {
+        // (A literal of a stored definition was checked when that was made.)
+        if self.tag || ctx.sess.nobodys() {
+            return Ok(None);
+        }
+        // The first of `items` that `f` refuses.
+        fn first<'v>(items: impl IntoIterator<Item = &'v Value>, f: impl Fn(&Value) -> Result<Option<Error>>) -> Result<Option<Error>> {
+            for x in items {
+                if let Some(e) = f(x)? {
+                    return Ok(Some(e));
+                }
+            }
+            Ok(None)
+        }
+        let one = |v: &Value| self.refusal_of_one(v, ctx);
+        match v {
+            Value::Array(a) if self.array => first(&a.items, one),
+            _ if self.array && self.fields.is_empty() => Ok(None),
+            v => one(v),
+        }
+    }
+
+    fn refusal_of_one(&self, v: &Value, ctx: &ExecCtx) -> Result<Option<Error>> {
+        if !self.fields.is_empty() {
+            if let Value::Record(r) = v {
+                for (i, d) in &self.fields {
+                    if let Some(x) = r.get(*i)
+                        && let Some(e) = d.refusal(x, ctx)?
+                    {
+                        return Ok(Some(e));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        if let Some(b) = &self.base
+            && let Some(e) = b.refusal(v, ctx)?
+        {
+            return Ok(Some(e));
         }
         if v.is_null() && self.not_null {
-            return Err(Error::new(
-                code::NOT_NULL_VIOLATION,
-                format!("domain {} does not allow null values", self.shown),
-            )
-            .datatype(&self.schema, &self.name));
+            let e = Error::new(code::NOT_NULL_VIOLATION, format!("domain {} does not allow null values", self.shown));
+            return Ok(Some(e.datatype(&self.schema, &self.name)));
         }
         for (name, check) in &self.checks {
             if eval(check, std::slice::from_ref(v), ctx)? == Value::Bool(false) {
-                return Err(Error::new(
-                    code::CHECK_VIOLATION,
-                    format!(
-                        "value for domain {} violates check constraint \"{name}\"",
-                        self.shown
-                    ),
-                )
-                .datatype(&self.schema, &self.name)
-                .constraint(name));
+                let e = Error::new(code::CHECK_VIOLATION, format!("value for domain {} violates check constraint \"{name}\"", self.shown));
+                return Ok(Some(e.datatype(&self.schema, &self.name).constraint(name)));
             }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -2587,6 +2586,14 @@ pub fn raising_as(err: Error, code: &'static str, ty: DataType) -> Expr {
         if let Some(d) = text(2) {
             e = e.detail(d);
         }
+        // (3 is what EXPLAIN shows, `raising_shown`.)
+        if let Some(h) = text(4) {
+            e = e.hint(h);
+        }
+        e.context = text(5).map(String::into_boxed_str);
+        if let (Some(q), Some(at)) = (text(6), text(7).and_then(|p| p.parse().ok())) {
+            e.objects_mut().internal = Some((at, q));
+        }
         Err(e)
     }
     let def = FuncDef {
@@ -2613,11 +2620,17 @@ pub fn raising_as(err: Error, code: &'static str, ty: DataType) -> Expr {
         None => Expr::Const(Value::Null, DataType::Text),
     };
     let err = err.into_data();
-    let args = vec![
+    let internal = err.objects.and_then(|o| o.internal);
+    let mut args = vec![
         text(Some(code.to_string())),
         text(Some(err.message)),
         text(err.detail),
     ];
+    if err.hint.is_some() || err.context.is_some() || internal.is_some() {
+        args.extend([None, err.hint.map(String::from), err.context.map(String::from)].map(text));
+        let (at, query) = internal.unzip();
+        args.extend([query, at.map(|p| p.to_string())].map(text));
+    }
     Expr::Call(Arc::new(def), args, ty)
 }
 

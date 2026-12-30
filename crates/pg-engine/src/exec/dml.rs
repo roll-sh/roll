@@ -311,7 +311,10 @@ fn check_row_except(
         if let Some(d) = d
             && !checked.contains(&i)
         {
-            d.check(&row[i], ctx)?;
+            match rules.late_domains.iter().any(|x| x.0 == i) {
+                true => crate::sql::binder::domain_now(rules, i, ctx)?.map_or(Ok(()), |d| d.check(&row[i], ctx))?,
+                false => d.check(&row[i], ctx)?,
+            }
         }
     }
     // (A foreign table's constraints are the remote server's to enforce: ExecConstraints
@@ -337,7 +340,8 @@ fn check_row_except(
             .column(&c.name));
         }
     }
-    for (name, expr) in &rules.checks {
+    let now = rules.checks_anew.then(|| crate::sql::binder::checks_now(rules, ctx)).transpose()?;
+    for (name, expr) in now.as_deref().unwrap_or(&rules.checks) {
         // CHECK passes on NULL (unknown).
         if eval(expr, row, ctx)? == Value::Bool(false) {
             return Err(with_failing_row(
@@ -4010,7 +4014,7 @@ fn generated_value(rules: &TableRules, i: usize, e: &crate::sql::expr::Expr, row
     match eval(e, row, ctx) {
         Ok(v) => Ok(v),
         Err(err) => match rules.table.columns.get(i) {
-            Some(c) if c.virtual_gen && !c.not_null && !rules.checks.iter().any(|(_, x)| x.columns().contains(&i)) => {
+            Some(c) if c.virtual_gen && !c.not_null && !rules.checks_anew && !rules.checks.iter().any(|(_, x)| x.columns().contains(&i)) => {
                 Ok(Value::Null)
             }
             _ => Err(err),
@@ -4138,7 +4142,8 @@ pub fn update_row_rls(
     if t.foreign.is_none() {
         check_partition(rules, &new, ctx)?;
     }
-    check_row_rls(rules, rls, &new, ctx)?;
+    let kept: Vec<usize> = rules.untouched.iter().copied().filter(|&i| same_image(old.get(i), new.get(i))).collect();
+    check_row_except(rules, RowRls::of(rls), &new, &kept, ctx)?;
     refuse_unbuilt(rules, Some(old), &new, ctx)?;
     if t.foreign.is_some() && crate::ext::postgres_fdw::scan::is_postgres_fdw(&ctx.catalog(), t) {
         return crate::ext::postgres_fdw::modify::update(t, dkey, old, new, ctx);
@@ -5066,7 +5071,7 @@ fn deferrable_shape(plan: &InsertPlan) -> bool {
         && !rules.table.columns.iter().any(|c| c.virtual_gen)
         && rules.domain_checks.iter().all(Option::is_none)
         && rules.defaults.iter().flatten().all(expression)
-        && rules.checks.iter().all(|(_, e)| expression(e))
+        && !rules.checks_anew && rules.checks.iter().all(|(_, e)| expression(e))
         && rules.indexes.iter().all(|b| {
             b.index.method == "btree" && !index_has_exprs(b)
                 && b.index.columns.iter().all(|c| c.opclass < FIRST_USER_OID)

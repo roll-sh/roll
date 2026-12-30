@@ -26895,7 +26895,7 @@ with them. The exploratory probes (raw protocol, Python: 774 cases, 461 differin
   variable), DDL (dependent objects, duplicate column / function, DROP of a missing table or
   index and its NOTICE, CREATE ... IF NOT EXISTS's NOTICE, ALTER TYPE's cast), COPY (missing /
   extra data, unterminated CSV, binary signature, bad format, ON_ERROR's NOTICEs and
-  REJECT_LIMIT), statement timeout, syntax error at end of input. 
+  REJECT_LIMIT), statement timeout, syntax error at end of input.
 - **Messages and fields a probe found differing**: `chr(-1)` is 22023 "character number must be
   positive" in every encoding (it was "requested character too large"); a jsonb number cast to
   a type is "cannot cast jsonb numeric" (cannotCastJsonbValue's word); an enum's bad input
@@ -50764,6 +50764,12 @@ Open: `FROM treat(x AS int)` names its column `?column?` (18.6: int4); stored de
 ### A default is looked at by who uses it (agent 367, cand/a367-79, 2026-12-29)
 
 COPY, INSERT and UPDATE bound every column's default first, and one that can't be bound failed them all: `COPY d (c, e)` of a dump's restore, whose empty search_path the function in c's default can't do with, left the table without its rows. It is kept as an expression that raises (`TableRules::late`), and fails the statement that uses it as it is planned (`TableRules::needs`), as in 18.6. Golden `a367_79_used_defaults`.
+A CHECK, a column's or a domain's, that can't be bound fails the first row it checks (`bind_late`, `TableRules::late_domains`; cand/a367-81): ExecRelCheck prepares them there, all before it runs one. An empty table's COPY failed, and a restore in one transaction with it. An INSERT's plan coerces to the domain, so that one fails at once, rows or none. Golden `a367_81_late_checks`. COPY's ON_ERROR ignore skips only what a domain itself refuses; it left out rows whose CHECK raised an error, too.
+A definition bound outside a statement (COPY's, the upgrade's look at rows) fails only for constants its own planning folds (`bind_own_def_at`, `fold::error_in`), not for one in a called function's body: COPY refused rows that `CHECK (k > 0 OR f(k) > 0)` never asks f about.
+An UPDATE checks only the domains of columns it sets (`TableRules::untouched`): one whose CHECK is NOT VALID made every row that breaks it read-only. (A row that ON CONFLICT updates in a partition, or that moves to another, is still checked whole.) Golden `a367_81_untouched_domains`.
+CHECKs belong to the execution, not to the plan: one that raises, or calls what planning runs (an immutable function over constants), is bound by each execution when it checks its first row (`TableRules::checks_anew`, `binder::checks_now`, kept in the `ExecCtx`; a domain that can't be bound likewise, `domain_now`). A plan that is kept went on with the error, or with the function's old answer. An UPDATE checks a stored generated column's domain where a column it reads is set. `DomainCoerce::refusal` tells what a domain refuses from what its CHECK raises (18.6's soft errors). A domain over a composite type checks the domains of the fields: COPY stored what they refuse. Golden `a367_81_checks_by_execution`.
+Open: the body of a SQL function that isn't inlined is read here where a call of it is planned, in 18.6 where it runs: ADD CHECK, VALIDATE and ALTER COLUMN TYPE of an empty table fail over one that can't be bound.
+Open: SET NOT NULL looks at a table's other CHECKs in 18.6 to see if they imply it, and fails over one that can't be bound; here it goes on. The planner reads partitions' and children's CHECKs (`exclusion_constraints`) in every statement over the parent; 18.6 only where there is a condition to compare them with, so an UPDATE of the parent without WHERE fails here over one that can't be bound.
 
 ### Definitions made by one build and used by the next (agent 367, cand/a367-77, 2026-12-29)
 

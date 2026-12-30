@@ -1974,7 +1974,21 @@ impl Binder<'_, '_> {
             checks.push((String::new(), crate::sql::expr::raising(crate::stack::depth_error(), DataType::Bool)));
         }
         self.open_domains.push(d.oid);
-        let bound: Result<Vec<_>> = sqls.into_iter().map(|(name, sql, over)| Ok((name, self.bind_def_at(super::place::Place::Domain(&d.base, over), &sql)?))).collect();
+        let mut late = self.late_domain.take();
+        let bound: Result<Vec<_>> = sqls
+            .into_iter()
+            .map(|(name, sql, over)| {
+                let place = super::place::Place::Domain(&d.base, over);
+                let Some(late) = &mut late else { return Ok((name, self.bind_def_at(place, &sql)?)) };
+                let e = self.bind_late(|b| b.bind_def_at(place, &sql))?.unwrap_or_else(|e| {
+                    let raising = crate::sql::expr::raising_as(e.clone(), e.code, DataType::Bool);
+                    late.get_or_insert(e);
+                    raising
+                });
+                Ok((name, e))
+            })
+            .collect();
+        self.late_domain = late;
         self.open_domains.pop();
         checks.extend(bound?);
         let shown =
@@ -1984,7 +1998,8 @@ impl Binder<'_, '_> {
         // checked).
         let base = match self.cat.domain_array_base(&d) {
             Some(ad) if ad != oid => self.domain_coerce(ad)?,
-            _ => None,
+            // (Over a composite type: its fields' domains.)
+            _ => self.composite_coerce(&d.base)?,
         };
         Ok(Some(Arc::new(crate::sql::expr::DomainCoerce {
             oid,
@@ -9734,6 +9749,10 @@ impl Binder<'_, '_> {
             && fdef.ret_domain.is_none()
             && coerced.iter().any(|a| matches!(a, Expr::Const(Value::Null, _)))
         {
+            // (Its arguments were simplified first: one that failed to stays, and fails what the call is in.)
+            if self.folds_failed() && coerced.iter().any(|a| super::fold::fails(a, self.ctx, self.fold_err.as_deref().unwrap_or(&[]))) {
+                return Ok(Expr::Call(func::display_def(&self.cat, &fdef), coerced, ret));
+            }
             return Ok(Expr::Const(Value::Null, ret));
         }
         let at = self.sql_fn_at(&fdef, &coerced, FnPlace::Scalar);
@@ -9883,6 +9902,7 @@ impl Binder<'_, '_> {
             }
             // (One that fails stays a call, and fails the statement if planning still has
             // it: `fold_failed`.)
+            self.ran_body = true;
             match crate::sql::expr::eval_now(&sub, &[], self.ctx) {
                 Ok(v) => return Ok(Expr::Const(v, ret)),
                 Err(err) if self.fold_err.is_some() => self.fold_failed(&sub, err)?,

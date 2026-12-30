@@ -7,7 +7,7 @@ use super::{Binder, Clause, Scope, ScopeRel, table_rel};
 use crate::catalog::{ConstraintKind, Identity, Index, IndexKey, Relation, Table};
 use crate::error::{Error, Result, code};
 use crate::exec::ExecCtx;
-use crate::sql::expr::Expr;
+use crate::sql::expr::{Expr, is_raising};
 use crate::sql::plan::{
     Asked, BoundIndex, BoundTrigger, ConflictAction, DeletePlan, IndexConstraint, InsertPlan, MergeWhen,
     OldNew, OnConflict, OutCol, Plan, ScanPlan, TableRules, UpdatePlan,
@@ -21,6 +21,39 @@ use std::sync::Arc;
 pub fn bound_indexes(t: &Arc<Table>, ctx: &ExecCtx) -> Result<Vec<BoundIndex>> {
     let mut b = Binder::new(ctx, Vec::new());
     b.bound_indexes(t)
+}
+
+/// Whether what fails a definition is its own fault, which may wait for who uses it: not the server's state, a cancel or a
+/// timeout meanwhile, which a plan would keep.
+fn of_the_definition(e: &Error) -> bool {
+    !matches!(&e.code[..2], "XX" | "40" | "53" | "54" | "57" | "58") && e.code != code::LOCK_NOT_AVAILABLE
+}
+
+/// The CHECKs of a row's table for this execution (`TableRules::checks_anew`), bound when it checks its first row.
+pub(crate) fn checks_now(rules: &TableRules, ctx: &ExecCtx) -> Result<std::rc::Rc<Vec<(String, Expr)>>> {
+    let t = &rules.table;
+    if let Some(known) = ctx.checks_now.borrow().get(&t.oid) {
+        return Ok(known.clone());
+    }
+    let bound = Binder::new(ctx, Vec::new()).as_bound(|b| b.bound_checks(t, true))?.0;
+    let bound = std::rc::Rc::new(bound);
+    ctx.checks_now.borrow_mut().insert(t.oid, bound.clone());
+    Ok(bound)
+}
+
+/// The checks of the domain of column `i` for this execution, where the plan has none that could be bound
+/// (`TableRules::late_domains`).
+pub(crate) fn domain_now(rules: &TableRules, i: usize, ctx: &ExecCtx) -> Result<Option<Arc<crate::sql::expr::DomainCoerce>>> {
+    let Some(d) = rules.table.columns[i].domain else { return Ok(None) };
+    let at = (rules.table.oid, i);
+    if let Some(known) = ctx.domains_now.borrow().get(&at) {
+        return Ok(known.clone());
+    }
+    let mut b = Binder::new(ctx, Vec::new());
+    b.late_domain = Some(None);
+    let bound = b.as_bound(|b| b.domain_coerce(d))?;
+    ctx.domains_now.borrow_mut().insert(at, bound.clone());
+    Ok(bound)
 }
 
 /// Everything the executor checks or computes when writing rows of `t`.
@@ -340,7 +373,7 @@ impl Binder<'_, '_> {
     pub(super) fn bind_default(&mut self, ty: &DataType, name: &str, d: &crate::catalog::Def, i: usize, late: &mut Vec<(usize, Error)>) -> Result<Expr> {
         let depth = self.levels.len();
         match self.bind_def_at(Place::Default(ty, name), d) {
-            Err(e) if e.code != code::INTERNAL_ERROR => {
+            Err(e) if of_the_definition(&e) => {
                 self.levels.truncate(depth);
                 self.fn_perms = None;
                 late.retain(|x| x.0 != i);
@@ -352,10 +385,46 @@ impl Binder<'_, '_> {
         }
     }
 
-    /// `needs_default` of the columns that an INSERT of `target` leaves out.
+    /// A CHECK's expression by `f`. It is prepared when the first row is checked (ExecRelCheck, domain_check_input): an error,
+    /// one of folding too, is that row's, with the CONTEXT it has then. An empty table's restore meets none.
+    pub(super) fn bind_late(&mut self, f: impl FnOnce(&mut Self) -> Result<Expr>) -> Result<std::result::Result<Expr, Error>> {
+        let depth = self.levels.len();
+        let folds = self.fold_err.take();
+        let defer = std::mem::replace(&mut self.defer_fold, false);
+        let sess = self.ctx.sess;
+        let frames = std::mem::take(&mut *sess.frames.borrow_mut());
+        let r = f(self);
+        *sess.frames.borrow_mut() = frames;
+        (self.fold_err, self.defer_fold) = (folds, defer);
+        match r {
+            Err(e) if of_the_definition(&e) => {
+                self.levels.truncate(depth);
+                self.fn_perms = None;
+                Ok(Err(e))
+            }
+            r => r.map(Ok),
+        }
+    }
+
+    /// What an INSERT of `target` needs: the defaults of the columns it leaves out, and every column's domain (its value is
+    /// coerced to that by the plan: ExecInitCoerceToDomain).
     fn needs_defaults(&self, rules: &TableRules, target: &[usize]) -> Result<()> {
+        if let Some((_, e)) = rules.late_domains.first()
+            && !(self.unplanned || self.nothing_runs || self.deparse)
+        {
+            return Err(e.clone());
+        }
         let left = (0..rules.table.columns.len()).filter(|i| !target.contains(i) && !rules.table.columns[*i].dropped);
         left.map(|i| self.needs_default(rules, i)).collect()
+    }
+
+    /// The columns an UPDATE sets, for `rules`: the domains it coerces to are needed, whatever rows there are.
+    fn assign_domains(&self, rules: &mut TableRules, set: &[usize]) -> Result<()> {
+        rules.assigned(|i| set.contains(&i));
+        match rules.late_domains.iter().find(|x| set.contains(&x.0)) {
+            Some((_, e)) if !(self.unplanned || self.nothing_runs || self.deparse) => Err(e.clone()),
+            _ => Ok(()),
+        }
     }
 
     /// `TableRules::needs`, in a statement that is planned.
@@ -363,9 +432,45 @@ impl Binder<'_, '_> {
         if self.unplanned || self.nothing_runs || self.deparse { Ok(()) } else { rules.needs(i) }
     }
 
+    /// The CHECKs of `t`, and whether an execution has to bind them itself (`checks_now`): 18.6 prepares them when it checks its
+    /// first row, not in the plan. So what one raises, or a function gives that planning runs, is that execution's alone.
+    /// `now`: it does.
+    fn bound_checks(&mut self, t: &Arc<Table>, now: bool) -> Result<(Vec<(String, Expr)>, bool)> {
+        let (mut checks, mut anew) = (Vec::new(), false);
+        let skip = self.skip_procs;
+        self.skip_procs |= !now;
+        let ran = std::mem::take(&mut self.ran_body);
+        for (name, d) in t.enforced_checks() {
+            self.stale_rows.clear();
+            let bound = self.bind_late(|b| b.bind_def_at(Place::Check(t), d));
+            let mut e = match bound {
+                Ok(e) => e.unwrap_or_else(|e| {
+                    let code = e.code;
+                    crate::sql::expr::raising_as(e, code, DataType::Bool)
+                }),
+                Err(e) => {
+                    (self.skip_procs, self.ran_body) = (skip, ran);
+                    return Err(e);
+                }
+            };
+            // (ExecRelCheck initializes the whole expression, once a row is checked.)
+            if let Some(stale) = std::mem::take(&mut self.stale_rows).into_iter().find(|r| r.is_in(&e)) {
+                e = crate::sql::expr::raising(stale.error, DataType::Bool);
+            }
+            anew |= is_raising(&e) || std::mem::take(&mut self.ran_body);
+            e.walk(&mut |x| anew |= matches!(x, Expr::Subquery(s) if super::fold::proc_call(s).is_some()));
+            checks.push((name.to_string(), e));
+        }
+        (self.skip_procs, self.ran_body) = (skip, ran);
+        // In name order (the relcache sorts them: CheckConstraintFetch), and all are prepared before the first is run.
+        checks.sort_by(|a, b| (!is_raising(&a.1), &a.0).cmp(&(!is_raising(&b.1), &b.0)));
+        Ok((checks, anew))
+    }
+
     fn table_rules_inner(&mut self, t: &Arc<Table>) -> Result<TableRules> {
         let mut defaults = Vec::new();
         let mut late = Vec::new();
+        let mut late_domains = Vec::new();
         let mut generated = Vec::new();
         let mut domain_checks = Vec::new();
         for c in &t.columns {
@@ -437,25 +542,20 @@ impl Binder<'_, '_> {
                 None => None,
             });
             domain_checks.push(match c.domain {
-                Some(d) => self.domain_coerce(d)?,
+                Some(d) => {
+                    let outer = self.late_domain.replace(None);
+                    let coerce = self.domain_coerce(d);
+                    let failed = std::mem::replace(&mut self.late_domain, outer).flatten();
+                    late_domains.extend(failed.map(|e| (domain_checks.len(), e)));
+                    coerce?
+                }
                 // (A composite column's fields of domains are checked as the row is formed
                 // too: whatever made the value, a field assigned alone or a parameter
                 // read by the type's input, it isn't stored unchecked.)
                 None => self.composite_coerce(&c.ty)?,
             });
         }
-        let mut checks = Vec::new();
-        for (name, d) in t.enforced_checks() {
-            self.stale_rows.clear();
-            let mut e = self.bind_def_at(Place::Check(t), d)?;
-            // (ExecRelCheck initializes the whole expression, once a row is checked.)
-            if let Some(stale) = std::mem::take(&mut self.stale_rows).into_iter().find(|r| r.is_in(&e)) {
-                e = crate::sql::expr::raising(stale.error, DataType::Bool);
-            }
-            checks.push((name.to_string(), e));
-        }
-        // In name order (the relcache sorts them: CheckConstraintFetch).
-        checks.sort_by(|a, b| a.0.cmp(&b.0));
+        let (checks, checks_anew) = self.bound_checks(t, false)?;
         let indexes = self.bound_indexes(t)?;
         let unbuilt = self.unbuilt_indexes(t);
         let triggers = self.bound_triggers(t)?;
@@ -468,8 +568,11 @@ impl Binder<'_, '_> {
             table: t.clone(),
             defaults,
             late,
+            late_domains,
+            untouched: Vec::new(),
             generated,
             checks,
+            checks_anew,
             indexes,
             unbuilt,
             domain_checks,
@@ -1291,6 +1394,9 @@ impl Binder<'_, '_> {
         let reads_target = self.reads_target() || s.on_conflict_clause.as_ref().is_some_and(|c| c.infer.is_some());
         let (on_conflict, returning, cols, old_new) = r?;
         let mut rules = rules;
+        if let Some(OnConflict { action: ConflictAction::Update { sets, .. }, .. }) = &on_conflict {
+            rules.assigned(|i| sets.iter().any(|s| s.0 == i));
+        }
         self.as_target_role(view.as_ref(), |b| {
             if b.rls_enabled(&t)? {
                 b.rls_checks(&t, super::rls::INSERT, false, false, &mut rules.rls_checks)?;
@@ -3349,6 +3455,8 @@ impl Binder<'_, '_> {
         if let Some(v) = view {
             self.require_view_bodies(v, false);
         }
+        let set: Vec<usize> = actions.iter().filter_map(|a| if let MergeCmd::Update { sets, .. } = &a.cmd { Some(sets) } else { None }).flatten().map(|s| s.0).collect();
+        self.assign_domains(&mut rules, &set)?;
         let mut members = Vec::new();
         if inh {
             let my_temp = self.cat.schema_unchecked("pg_temp").map(|s| s.oid);
@@ -3456,6 +3564,7 @@ impl Binder<'_, '_> {
                 _ => MergeCmd::Nothing,
             })
             .collect();
+        rules.assigned(|i| update_cols.contains(&i));
         Ok(crate::sql::plan::MergeMember {
             rules,
             cmds,
@@ -3611,6 +3720,7 @@ impl Binder<'_, '_> {
                 self.require_view_bodies(v, false);
             }
             let mut rules = self.table_rules(&t)?;
+            self.assign_domains(&mut rules, &set_cols)?;
             rules.view_checks = self.view_checks(view.as_ref(), &t)?;
             // The members' rows are checked against the named table's policies.
             let mut source = source;
@@ -3684,10 +3794,11 @@ impl Binder<'_, '_> {
             .map(|(n, e)| (n.clone(), super::inherit::to_child(e.clone(), parent, child)))
             .collect();
         let map = column_map(parent, child);
-        let sets = sets
+        let sets: Vec<(usize, Expr)> = sets
             .iter()
             .map(|(c, e)| (map[*c].unwrap_or(*c), e.clone()))
             .collect();
+        rules.assigned(|i| sets.iter().any(|s| s.0 == i));
         Ok(crate::sql::plan::UpdateMember { rules, sets, map })
     }
 
