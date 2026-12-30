@@ -734,6 +734,10 @@ reopen it: real statements whose planning alone takes over about 5 ms.
 is about 20 times slower, for each row outside opens the next table anew: a DELETE over 18 tables of two rows took 17 s here and 1 s there. Neither
 gets through 60 of them (MySQL's time about doubles with every table). KILL ends that here within 0.1 s, `max_execution_time` ends a SELECT.
 
+**What is wrong with a change** whatever is sent for it is said when it's prepared: an unknown name, a missing right, too few columns, a view that
+can't be changed. What may be right by the time it runs is said then: a lock, a value, or what a variable has. MySQL says it of a wrong *written*
+value at PREPARE as well (`i IN ('x', 'y')`, `WHERE 1/0 = 0`), and of a table's definition (`DEFAULT NULL` of a NOT NULL column).
+
 ### What a parameter is
 
 As in MySQL a `?` has the type of what stands beside it, and the value that arrives is made one of that type, whatever a
@@ -933,9 +937,13 @@ mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00
 **A zero date is refused** in strict mode (1292, NO_ZERO_DATE) also when it's copied from another table or comes from a function, as in MySQL. A
 table that has some keeps them, and what mysqldump writes of it loads, as a dump sets a mode of its own (`types/zero_dates_loaded`).
 
-**A new table's column from a choice with a sent value takes no NULL**: `CREATE TABLE … SELECT COALESCE(b, ?)` makes it NOT NULL DEFAULT '0',
-where MySQL lets it be NULL. The rows are the same; a NULL that is inserted later is refused with 1048. Beside a BIGINT UNSIGNED and a whole
-number it is a BIGINT UNSIGNED, and a DECIMAL(20,0) in MySQL: a negative value that is inserted later is refused with 1264.
+**A new table's columns from a query**, `CREATE TABLE … SELECT`, are those that MySQL makes, of sent values too, which make a column of the
+parameter's type (`tests/compat/sql/ddl/columns_of_a_query.sql`). These differ, and hold the same values: a subquery's or a window's INT is
+an INT (`(SELECT MAX(n) FROM t)`, BIGINT there), `COALESCE(NULL, ?)` with a text is a TEXT (BLOB there), `COALESCE(tinytext, 'a')` is a TEXT
+(LONGTEXT there), a user variable that has no value yet is a BLOB (TEXT there), `@x + 1` is a DOUBLE until `@x` has a value,
+`CAST(d AS CHAR)` of a DOUBLE or FLOAT is wider, as a small number has all its zeros here (0.0000123457 for 1.23457e-5), with several
+sent values the number types may be wider or narrower (MySQL prepares anew with all of them when one doesn't fit), and what a function
+makes of constants takes NULL where it could be NULL for others (`REPEAT('a', 5)`, `UUID()`, `CHAR(65)`; NOT NULL there).
 
 **What is left of it**: these change rows here, by what the condition says of each, where MySQL answers 1292 or 1690 and
 changes none. All of them compare columns of different types with each other, or mix types in one list. A plain `column

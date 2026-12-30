@@ -4,7 +4,7 @@ use super::query::renamed;
 use super::*;
 use crate::ddl;
 use crate::json::{JsonColumn, JsonTable, Otherwise, Pick};
-use crate::plan::{Node, Op, Output};
+use crate::plan::{Node, Op, Origin, Output};
 use crate::planner::{Item, Tree};
 use crate::typing;
 use mysql_types::json_path::Path;
@@ -68,7 +68,7 @@ impl Binder<'_> {
         for c in list {
             let at = out.len();
             let mut column = |name: &Ident, ty: &Type| {
-                out.push(Output { name: name.name.clone(), ty: ty.clone(), strength: typing::strength(ty), nullable: true, source: None });
+                out.push(Output { name: name.name.clone(), ty: ty.clone(), strength: typing::strength(ty), nullable: true, source: None, origin: Origin::Computed });
             };
             made.push(match c {
                 C::Ordinality(name) => {

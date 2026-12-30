@@ -11,7 +11,7 @@ use bytes::Bytes;
 use mysql_parser::ast::{AggregateFunc, BinaryOp, Literal, UnaryOp};
 use mysql_parser::print::{self, Style};
 use mysql_types::func::Volatility;
-use mysql_types::{Charset, Coercibility, Collation, Decimal, Kind, Text, Value};
+use mysql_types::{Charset, Coercibility, Collation, Decimal, Kind, Text, Value, cast};
 
 /// What one takes to bind, in steps of some nanoseconds.
 const EXPRESSION: usize = 1 << 9;
@@ -290,7 +290,15 @@ impl Binder<'_> {
             A::Cast { at_zone: Some(_), .. } => return Err(Error::unsupported("AT TIME ZONE").into()),
             A::Cast { expr, ty, .. } => {
                 let mut a = self.cast_operand(expr, ty)?;
-                let ty = self.types.cast_type(ty)?;
+                let mut ty = self.types.cast_type(ty)?;
+                // (A new table's column is as wide as what is cast, if no length is said.)
+                if self.makes_columns && ty.length == u32::MAX && !a.ty.is_blob() && a.ty.kind != Kind::Json {
+                    let bytes = if ty.is_binary() && (a.ty.is_string() || matches!(a.ty.kind, Kind::Enum | Kind::Set)) { a.ty.charset().max_len() } else { 1 };
+                    // (MySQL writes a small number with an exponent where it isn't short enough otherwise. Here it has all its zeros:
+                    // -0.0000000000000012345678901234568.)
+                    let width = if a.ty.is_real() { 34 } else { cast::text_width(&a.ty) };
+                    ty = Type::varchar(width.saturating_mul(bytes), ty.collation);
+                }
                 // (Also to the type it has: a quotient has no more digits than that says then.)
                 if a.ty == ty {
                     self.cut(&mut a);

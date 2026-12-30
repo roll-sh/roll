@@ -11,7 +11,7 @@ use crate::catalog::{Made, ParamMode, Routine};
 use crate::ddl;
 use crate::family::name_of;
 use crate::names::Mode;
-use crate::plan::{Output, StoredCall};
+use crate::plan::{Origin, Output, StoredCall};
 use crate::session::Session;
 use crate::statement::asks_about_the_last;
 use async_trait::async_trait;
@@ -206,7 +206,7 @@ impl Session {
                 Target::Local(base, name) => self.assign(base, name, &value, &ty)?,
                 Target::Param(n) => match using.as_ref().map(|u| u.get(n as usize)) {
                     Some(v) => self.give(&IntoVar::User(v.ok_or_else(broken)?.clone()), value, ty)?,
-                    None => for_client.push((Output { name, strength: Coercibility::Implicit, ty, nullable: true, source: None }, value)),
+                    None => for_client.push((Output { name, strength: Coercibility::Implicit, ty, nullable: true, source: None, origin: Origin::Computed }, value)),
                 },
             }
         }

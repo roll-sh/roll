@@ -84,7 +84,7 @@ impl Aggregate {
         // Dates and times are summed as the numbers they are.
         let sums = matches!(kind, Kinds::Sum | Kinds::Avg);
         let one = types.first().map_or_else(|| Type::new(Kind::Null), |t| if sums && t.is_temporal() { crate::func::numeric(t) } else { t.clone() });
-        let whole = if one.kind == Kind::Decimal { one.length - one.scale as u32 } else { one.length.saturating_sub((!one.unsigned) as u32).clamp(1, 20) };
+        let whole = if one.kind == Kind::Decimal { one.length - one.scale as u32 } else { one.length.saturating_sub((!one.unsigned) as u32).max(1) };
         let mut nullable = true;
         let mut coercibility = Coercibility::Numeric;
         let mut sep = Vec::new();
