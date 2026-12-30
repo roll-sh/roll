@@ -504,6 +504,7 @@ impl<E: Engine> Conn<E> {
             return Err(Stop::Close(Some(denied(&self.user, self.peer, true))));
         };
         (self.most, self.max_connections) = (account.most, account.max_connections);
+        let owners = account.owners;
         self.entry.of.belongs_to(self.node.catalog.payer(&self.db).await);
         let closed = self.entry.handle.close.clone();
         let opened = tokio::select! {
@@ -522,7 +523,7 @@ impl<E: Engine> Conn<E> {
         // From here on it is the database that answers, also that there is no such schema.
         self.wire.output.tenure = lease.tenure();
         let runs = self.runs();
-        let mut start = Start { connection_id: self.entry.handle.id, user: &self.user, host: &self.host, account: self.account, peer: self.peer, tls: self.tls.as_ref(), attributes: &[], capabilities: self.capabilities, link: &self.wire.output.link, runs: &runs, charset: 0, schema: None };
+        let mut start = Start { connection_id: self.entry.handle.id, user: &self.user, host: &self.host, account: self.account, owners, peer: self.peer, tls: self.tls.as_ref(), attributes: &[], capabilities: self.capabilities, link: &self.wire.output.link, runs: &runs, charset: 0, schema: None };
         let mut session = match &self.life {
             Life::Asleep(asleep) => lease.wake(start, asleep.state()).await?,
             Life::New { charset, schema, attributes } => {

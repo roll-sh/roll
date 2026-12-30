@@ -528,7 +528,7 @@ impl Session {
 
     /// A program's settings in place of the caller's.
     fn enter(&mut self, e: Entry<'_>, program: Arc<Program>, mut frame: Frame) -> Result<()> {
-        frame.kept = Kept::new(self.engine.room.clone());
+        frame.kept = Kept::new(self.killer.room(&self.engine));
         frame.kept.set(frame.bytes)?;
         let p = &self.programs;
         let above = p.nested.as_ref().map_or(&[][..], |n| &n.above);

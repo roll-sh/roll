@@ -25,8 +25,11 @@
 
 use super::store::{self, SandboxRow};
 use crate::Code;
+use roll_billing::Terms;
+use roll_billing::plans::Quotas;
 use roll_workspace::Namespace;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The account of what the operator's namespace makes on roll's machines: roll's own, not billed
@@ -177,66 +180,19 @@ impl Code {
         }
     }
 
-    /// Sandboxes owner `owner_id` may have: the server's limit (`ROLL_SANDBOX_MAX_PER_OWNER`), or
-    /// as many as an owner may have machines when roll billing says its account is held to no
-    /// plan (roll's own: docs/billing.md, "roll's own accounts"). Without roll billing, the
-    /// server's limit; a question it can't answer keeps it too.
+    /// [`Limits::sandboxes`], for a request that asks nothing else.
     pub(crate) fn sandbox_max(&self, owner_id: &str) -> u32 {
-        let max = self.config.sandboxes.max_per_owner;
-        let unlimited = self.sandbox_account(owner_id, None).and_then(|a| match self.sandboxes.billing.get() {
-            Some(b) => b.unlimited(&a).map_err(|e| e.to_string()),
-            // Without roll billing (no Stripe) nothing is charged, and roll's own still has no limit.
-            // Without namespaces (no workspace) every owner reads as roll's account: the server's limit holds.
-            None => match self.sandboxes.namespaces.get() {
-                Some(_) if a == ROLL_ACCOUNT => Ok(true),
-                Some(ns) => ns.roll_own(&a),
-                None => Ok(false),
-            },
-        });
-        match unlimited {
-            Ok(true) => max.max(crate::agents::store::MAX_MACHINES as u32),
-            Ok(false) => max,
-            Err(e) => {
-                tracing::warn!(owner = owner_id, error = %e, "asking roll billing whether an owner's sandboxes are held to a plan");
-                max
-            }
-        }
+        Limits::new(self).sandboxes(owner_id)
     }
 
-    /// The sleeping disk owner `owner_id`'s plan has for free, in GB kept all month (roll billing's
-    /// `asleep_free_gb`). `None` where roll billing doesn't charge for sandboxes (another backend,
-    /// no billing, roll's own account), or the plan has none.
+    /// [`Limits::asleep_free_gb`], for a request that asks nothing else.
     pub(crate) fn asleep_free_gb(&self, owner_id: &str) -> Option<u32> {
-        let billing = self.sandboxes.billing.get()?;
-        if !self.sandboxes.backend.as_ref()?.bills_accounts() {
-            return None;
-        }
-        let terms = self.sandbox_account(owner_id, None).and_then(|a| billing.terms_of(&a).map_err(|e| e.to_string()));
-        match terms {
-            Ok(t) => Some(t.asleep_free_gb).filter(|gb| *gb > 0),
-            Err(e) => {
-                tracing::warn!(owner = owner_id, error = %e, "asking roll billing for a plan's free sleeping disk");
-                None
-            }
-        }
+        Limits::new(self).asleep_free_gb(owner_id)
     }
 
-    /// The largest disk sandbox `s` may have: its memory's, and its plan's where roll billing
-    /// charges for it.
+    /// [`Limits::disk_gb`], for a request about one sandbox.
     pub(crate) fn sandbox_disk_limit(&self, s: &SandboxRow) -> u32 {
-        let most = s.size.max_disk_gb();
-        let Some(billing) = self.sandboxes.billing.get() else { return most };
-        let account = match &s.account {
-            Some(a) => Ok(a.clone()),
-            None => self.sandbox_account(&s.owner_id, s.project.as_deref()),
-        };
-        match account.and_then(|a| billing.quotas_of(&a).map_err(|e| e.to_string())) {
-            Ok(q) => q.max_disk_gb.map_or(most, |gb| gb.min(most)).max(s.size.disk_gb),
-            Err(e) => {
-                tracing::warn!(sandbox = %s.id, error = %e, "asking roll billing for a plan's largest disk");
-                most
-            }
-        }
+        Limits::new(self).disk_gb(s)
     }
 
     /// `disk` of sandbox `s` growing no further than its plan lets it: the fleet knows an account's
@@ -278,6 +234,94 @@ impl Code {
         match store::owners_on_project(self.db.sql(), project) {
             Ok(owners) => owners.iter().for_each(|o| self.kick_sandboxes(o)),
             Err(e) => tracing::warn!(project, error = %e, "finding the sandboxes of a project that moved"),
+        }
+    }
+}
+
+/// What plans allow the sandboxes of one request: each owner's and project's account, and each account's
+/// limits, are asked once however many sandboxes there are. Kept for that request alone.
+pub(crate) struct Limits<'a> {
+    code: &'a Code,
+    /// By owner and project.
+    accounts: HashMap<(String, Option<String>), Result<String, String>>,
+    of: HashMap<String, Result<(Terms, Quotas), String>>,
+}
+
+impl<'a> Limits<'a> {
+    pub(crate) fn new(code: &'a Code) -> Limits<'a> {
+        Limits { code, accounts: HashMap::new(), of: HashMap::new() }
+    }
+
+    fn account(&mut self, owner_id: &str, project: Option<&str>) -> Result<String, String> {
+        let code = self.code;
+        self.accounts.entry((owner_id.into(), project.map(str::to_string))).or_insert_with(|| code.sandbox_account(owner_id, project)).clone()
+    }
+
+    fn of(&mut self, billing: &roll_billing::Billing, account: &str) -> Result<&(Terms, Quotas), String> {
+        self.of.entry(account.into()).or_insert_with(|| billing.limits_of(account).map_err(|e| e.to_string())).as_ref().map_err(String::clone)
+    }
+
+    /// Sandboxes owner `owner_id` may have: the server's limit (`ROLL_SANDBOX_MAX_PER_OWNER`), or
+    /// as many as an owner may have machines when roll billing says its account is held to no
+    /// plan (roll's own: docs/billing.md, "roll's own accounts"). Without roll billing, the
+    /// server's limit; a question it can't answer keeps it too.
+    pub(crate) fn sandboxes(&mut self, owner_id: &str) -> u32 {
+        let max = self.code.config.sandboxes.max_per_owner;
+        let unlimited = self.account(owner_id, None).and_then(|a| match self.code.sandboxes.billing.get() {
+            // (roll's own namespace isn't billed: `Billing::unlimited` says so without a read.)
+            Some(_) if roll_billing::kind_of(&a) == "other" => Ok(true),
+            Some(b) => self.of(b, &a).map(|(terms, _)| terms.internal.is_some()),
+            // Without roll billing (no Stripe) nothing is charged, and roll's own still has no limit.
+            // Without namespaces (no workspace) every owner reads as roll's account: the server's limit holds.
+            None => match self.code.sandboxes.namespaces.get() {
+                Some(_) if a == ROLL_ACCOUNT => Ok(true),
+                Some(ns) => ns.roll_own(&a),
+                None => Ok(false),
+            },
+        });
+        match unlimited {
+            Ok(true) => max.max(crate::agents::store::MAX_MACHINES as u32),
+            Ok(false) => max,
+            Err(e) => {
+                tracing::warn!(owner = owner_id, error = %e, "asking roll billing whether an owner's sandboxes are held to a plan");
+                max
+            }
+        }
+    }
+
+    /// The sleeping disk owner `owner_id`'s plan has for free, in GB kept all month (roll billing's
+    /// `asleep_free_gb`). `None` where roll billing doesn't charge for sandboxes (another backend,
+    /// no billing, roll's own account), or the plan has none.
+    pub(crate) fn asleep_free_gb(&mut self, owner_id: &str) -> Option<u32> {
+        let billing = self.code.sandboxes.billing.get()?;
+        if !self.code.sandboxes.backend.as_ref()?.bills_accounts() {
+            return None;
+        }
+        let free = self.account(owner_id, None).and_then(|a| self.of(billing, &a).map(|(terms, _)| terms.asleep_free_gb));
+        match free {
+            Ok(gb) => Some(gb).filter(|gb| *gb > 0),
+            Err(e) => {
+                tracing::warn!(owner = owner_id, error = %e, "asking roll billing for a plan's free sleeping disk");
+                None
+            }
+        }
+    }
+
+    /// The largest disk sandbox `s` may have: its memory's, and its plan's where roll billing
+    /// charges for it.
+    pub(crate) fn disk_gb(&mut self, s: &SandboxRow) -> u32 {
+        let most = s.size.max_disk_gb();
+        let Some(billing) = self.code.sandboxes.billing.get() else { return most };
+        let account = match &s.account {
+            Some(a) => Ok(a.clone()),
+            None => self.account(&s.owner_id, s.project.as_deref()),
+        };
+        match account.and_then(|a| self.of(billing, &a).map(|(_, quotas)| quotas.max_disk_gb)) {
+            Ok(plan) => plan.map_or(most, |gb| gb.min(most)).max(s.size.disk_gb),
+            Err(e) => {
+                tracing::warn!(sandbox = %s.id, error = %e, "asking roll billing for a plan's largest disk");
+                most
+            }
         }
     }
 }
