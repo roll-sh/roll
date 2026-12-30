@@ -571,11 +571,11 @@ async fn swap(w: &World, tl: &mut Timeline) {
         until(node, "started the next build beside its own", &|r| r["staged"] == "again" && r["staged_ready"] == true).await;
     }
     let mut over = serde_json::Map::new();
-    for node in 0..3 {
-        over.insert(NODES[node].into(), json!("again"));
+    for (node, name) in NODES[..3].iter().enumerate() {
+        over.insert(name.to_string(), json!("again"));
         record(node + 1, json!({ "next": "again", "nodes": over }));
         let took = until(node, "gone over to the next build", &|r| r["serving"] == "again" && r["serving_ready"] == true && r["retiring"] == 0).await;
-        tl.add(w, format!("mysql: {} serves the next build, and the one before has handed over: {:.1}s", NODES[node], took.as_secs_f64()));
+        tl.add(w, format!("mysql: {} serves the next build, and the one before has handed over: {:.1}s", name, took.as_secs_f64()));
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
     record(4, json!({ "serve": "again" }));
