@@ -1440,7 +1440,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // What a yes lets the product do for this request alone, besides what `lent_rules` already
     // hands over: roll secrets asks the grant again about every environment it copies from.
     let mut on_yes: Vec<roll_auth::scope::Rule> = Vec::new();
-    if let Some(c) = copy_outcome(&access, row, &params, &target, (json_body.as_ref(), original.query()), &scope, Some(&guard)).await {
+    // What it names beside its own resource decides nothing once its own action is refused, and nobody is asked instead.
+    let refused = outcome == Outcome::Deny && !ctx.grant.ask_otherwise;
+    if !refused
+        && let Some(c) = copy_outcome(&access, row, &params, &target, (json_body.as_ref(), original.query()), &scope, Some(&guard)).await
+    {
         seconds.push((row.product, Action::Reveal, own.1.clone(), c.rule));
         if rank(c.outcome) < rank(outcome) {
             (outcome, action, rule) = (c.outcome, Action::Reveal, c.rule);
@@ -1467,7 +1471,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let session_of = person.as_ref().filter(|_| session).map(|p| p.user.clone());
     let turn_bot = ctx.grant.created_by.strip_prefix(crate::turns::CREATED_BY).filter(|_| crate::turns::is_turn(&ctx.grant.created_by)).map(str::to_string);
     let turn = turn_bot.as_deref().map(|b| (b, &*ctx.grant.id));
-    if let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &scope, as_user, session_of.as_deref(), Some(&guard), turn).await {
+    if !refused
+        && let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &scope, as_user, session_of.as_deref(), Some(&guard), turn).await
+    {
         seconds.extend(l.all.into_iter().map(|(p, a, r, rule)| (p, a, Some(r), rule)));
         // A lend with secrets to hand over decides a tie too: an approval then names the secret,
         // never only the route's own resource while handing the secret over. Its rules go to the
@@ -1515,7 +1521,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // reach too: a member product's by the session's rules, any other's (the repo a service builds
     // from) by what the person may do there themselves, never by the session's rules, which hold
     // none for it. One it doesn't answers as missing, as a stranger's resource does.
-    if let Some(w) = &within
+    if !refused
+        && let Some(w) = &within
         && roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product)
         && let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &w.scope, true, ctx.grant.user.as_deref(), None, None).await
         && l.outcome != Outcome::Allow
@@ -1525,7 +1532,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     }
     // So must the values it copies from another environment of the resource (`variables_from`):
     // they'd be read in the one they're copied to.
-    if let Some(w) = &within
+    if !refused
+        && let Some(w) = &within
         && roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product)
         && let Some(c) = copy_outcome(&access, row, &params, &target, (json_body.as_ref(), original.query()), &w.scope, None).await
         && c.outcome != Outcome::Allow

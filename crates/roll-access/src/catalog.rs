@@ -702,6 +702,10 @@ fn word(v: &Value) -> Option<&str> {
     v.as_str().or_else(|| v.as_object().filter(|o| o.len() == 1)?.iter().find(|(_, v)| v.is_null()).map(|(k, _)| k.as_str()))
 }
 
+/// So many links, repos to build with or folders to import from a request names at most: more than any product takes at once
+/// (roll secrets 20 imports, roll apps 32 submodules).
+pub(crate) const MAX_NAMED: usize = 100;
+
 impl Row {
     /// Whether the gate reads the request's body before it decides: for what the row is about and
     /// does ([`Row::needs_body`]), or for what it needs beside that ([`Row::needs_too`]).
@@ -745,18 +749,33 @@ impl Row {
     }
 
     /// Whether a JSON body has the shape this row decides from: an object (an array of them where
-    /// the row says so), and an [`Inside`] of this route's as it's read.
+    /// the row says so), and an [`Inside`] of this route's as it's read; and names no more than [`MAX_NAMED`] others.
     pub fn check_body(&self, body: Option<&Value>) -> Result<(), String> {
         let Some(b) = body.filter(|_| self.reads_json()) else { return Ok(()) };
         if self.array_body && b.is_array() {
-            return if objects(b) { Ok(()) } else { Err("the body is a JSON array of objects".into()) };
-        }
-        if !b.is_object() {
+            if !objects(b) {
+                return Err("the body is a JSON array of objects".into());
+            }
+        } else if !b.is_object() {
             return Err(if self.array_body { "the body is a JSON array of objects" } else { "the body is a JSON object" }.into());
         }
         match INSIDE.iter().find(|f| f.routes.contains(&self.route) && !f.fits(b)) {
             Some(f) => Err(format!("{} is {}", f.at.join("."), if f.list { "a list of objects" } else { "an object" })),
+            None if self.names(b) > MAX_NAMED => Err(format!("the body names more than {MAX_NAMED} other resources")),
             None => Ok(()),
+        }
+    }
+
+    /// How many resources beside its own a body names, each of which is looked up. (Not its own product's: roll tasks' batch has a
+    /// limit of its own.)
+    fn names(&self, b: &Value) -> usize {
+        let lent = match self.lends {
+            Some(Lend::Each(f)) => f(b).len(),
+            _ => 0,
+        };
+        lent + match self.copies_from {
+            Some(CopyFrom::Each(f)) => f(b).len(),
+            _ => 0,
         }
     }
 
