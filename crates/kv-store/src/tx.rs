@@ -5,7 +5,7 @@ use crate::db::DbInner;
 use crate::locks::{Answer, Ask, Cut, Free, TxId, Verdict};
 use crate::mem::Row;
 use crate::merge::{Head, Merge, NEWEST, Step};
-use crate::room::{Counted, Ends, Grow, Reads, Wanted, Worked};
+use crate::room::{Aside, Counted, Ends, Grow, Reads, Wanted};
 use crate::tree::{Commit, read_large};
 use crate::writes::{self, Copied, Writes};
 use crate::*;
@@ -80,7 +80,7 @@ pub(crate) struct TxInner {
     grow: Option<Grow>,
     ends: Option<Ends>,
     wanted: Option<Wanted>,
-    worked: Option<Worked>,
+    aside: Option<Aside>,
     reads: OnceLock<Reads>,
     /// It has locks or changes, or had its chance to wait before them.
     writes_began: AtomicBool,
@@ -169,7 +169,7 @@ impl TxInner {
             grow: o.grow,
             ends: o.ends,
             wanted: o.wanted,
-            worked: o.worked,
+            aside: o.aside,
             reads: o.reads.map_or_else(OnceLock::new, OnceLock::from),
             writes_began: AtomicBool::new(false),
             commits: AtomicBool::new(false),
@@ -244,19 +244,17 @@ impl TxInner {
             }
         }
         let rest = Rest(self.clone(), Some(had));
-        let _ = self.beside(move || drop(rest)).await;
+        let _ = self.aside(move || drop(rest)).await;
     }
 
     /// Do it on a thread where nobody waits for a turn. It asks for none itself: others may be waiting for this one's locks.
-    fn beside<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
-        let worked = self.worked.clone();
+    fn aside<T: Send + 'static>(&self, work: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
+        let aside = self.aside.clone();
         tokio::task::spawn_blocking(move || {
-            let began = Instant::now();
-            let done = work();
-            if let Some(w) = worked {
-                (w.0)(began.elapsed());
-            }
-            done
+            let Some(Aside(does)) = aside else { return work() };
+            let (mut work, mut done) = (Some(work), None);
+            does(&mut || done = work.take().map(|w| w()));
+            done.expect("it does what it's given")
         })
     }
 
@@ -599,7 +597,7 @@ impl TxInner {
         let (at, keys, run) = {
             let _room = self.db.store.work.spill(options.tx_memory.max(1)).await;
             let tx = self.clone();
-            let packed = self.beside(move || {
+            let packed = self.aside(move || {
                 let (at, rows) = tx.copied(Copied::for_a_file());
                 let keys: HashSet<Bytes> = rows.iter().map(|r| r.0.clone()).collect();
                 writes::spill(&tx.db.store, &rows).map(|run| (at, keys, run))
@@ -619,7 +617,7 @@ impl TxInner {
         // If nobody waits for this any more it goes on, and may: from here on the files have those keys for as long as
         // the transaction lasts.
         let (db, id) = (self.db.clone(), self.id);
-        let forgotten = self.beside(move || {
+        let forgotten = self.aside(move || {
             drop(old);
             let mut left = usize::MAX;
             while left > 0 {
@@ -1120,7 +1118,7 @@ impl Tx {
                     all.db.append(&commit.pieces()?, commit.rows, commit.drops, &counters, room)
                 };
                 // (Should it panic, nobody knows how far it got: so does this, then.)
-                let lsn = tx.beside(append).await.expect("a commit broke off")?;
+                let lsn = tx.aside(append).await.expect("a commit broke off")?;
                 let _counted = std::mem::take(&mut tx.state.lock().counted);
                 drop(call);
                 let r = tx.committed(lsn).await;

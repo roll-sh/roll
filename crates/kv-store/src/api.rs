@@ -169,13 +169,13 @@ pub struct TxOptions {
     pub ends: Option<crate::room::Ends>,
     /// Asked while its commit waits, which goes soon when somebody waits for what it has.
     pub wanted: Option<crate::room::Wanted>,
-    /// Told what it computes on another thread: many rows at once go to disk there, and are committed and let go of.
-    pub worked: Option<crate::room::Worked>,
+    /// Has what it computes on another thread: many rows at once go to disk there, and are committed and let go of.
+    pub aside: Option<crate::room::Aside>,
 }
 
 impl Default for TxOptions {
     fn default() -> Self {
-        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50), tally: Arc::default(), grow: None, reads: None, ends: None, wanted: None, worked: None }
+        Self { isolation: Isolation::default(), lock_wait: Duration::from_secs(50), tally: Arc::default(), grow: None, reads: None, ends: None, wanted: None, aside: None }
     }
 }
 

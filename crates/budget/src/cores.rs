@@ -909,6 +909,17 @@ impl Runs {
         self.add(worked, Instant::now());
     }
 
+    /// Do it here, on another thread than the command's, and without a place: others wait for what it lets go of, so it can't wait
+    /// for its turn. It counts all the same, and is working time.
+    pub fn aside<T>(&self, f: impl FnOnce() -> T) -> T {
+        let began = thread_clock();
+        let r = f();
+        let worked = thread_clock().saturating_sub(began);
+        self.had(worked);
+        self.now.lock().work += worked;
+        r
+    }
+
     /// It has the thread.
     fn resume(&self) {
         Self::start(&mut self.now.lock());
@@ -1878,13 +1889,15 @@ mod tests {
             runs.apart(async { compute(100) }).await;
             let place = runs.beside().await;
             tokio::task::spawn_blocking(move || place.run(|| compute(20))).await.unwrap();
+            let without = runs.clone();
+            tokio::task::spawn_blocking(move || without.aside(|| compute(200))).await.unwrap();
             compute(20);
             std::future::pending::<()>().await;
         });
         assert!(tokio::time::timeout(Duration::from_millis(1000), Timed::new(&runs, None, work)).await.is_err());
         let told = told.load(Relaxed);
         // (Of what passes while others have the core, the processor's clock counts nothing.)
-        assert!((20_000..=75_000).contains(&told), "{told} µs of about 60,000");
+        assert!((80_000..=275_000).contains(&told), "{told} µs of about 260,000");
     }
 
     /// What its thread did between two commands is neither's.
