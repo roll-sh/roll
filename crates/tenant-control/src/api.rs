@@ -85,7 +85,7 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Params<T> {
 }
 
 /// Run `f` to its end, also when the client that asked for it leaves.
-async fn whole<T: Send + 'static>(f: impl Future<Output = Result<T>> + Send + 'static) -> Result<T> {
+pub async fn whole<T: Send + 'static>(f: impl Future<Output = Result<T>> + Send + 'static) -> Result<T> {
     tokio::spawn(f).await.map_err(|e| Error::Internal(e.into()))?
 }
 
