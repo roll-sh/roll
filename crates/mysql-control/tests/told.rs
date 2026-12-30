@@ -33,7 +33,7 @@ async fn what_storage_does_is_counted_and_what_a_client_raises_is_not() {
     let mut c = node.connect(&url).await.unwrap();
     c.query_drop("CREATE TABLE t (id INT PRIMARY KEY, s LONGTEXT)").await.unwrap();
     c.query_drop("CREATE PROCEDURE again() BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION RESIGNAL; SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 1105; END").await.unwrap();
-    c.query_drop("CREATE PROCEDURE reads() BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION RESIGNAL SET MESSAGE_TEXT = 'mine'; SELECT SUM(LENGTH(s)) FROM t; END").await.unwrap();
+    c.query_drop("CREATE PROCEDURE looks() BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION RESIGNAL SET MESSAGE_TEXT = 'mine'; SELECT SUM(LENGTH(s)) FROM t; END").await.unwrap();
     // What is kept to spare, and nobody uses, goes before anybody is refused.
     let all = &node.engine.node.cfg.memory;
     let (mut half, full) = (all.nothing(&budget::Who::new("x", "x")), node.engine.signals().memory);
@@ -72,7 +72,7 @@ async fn what_storage_does_is_counted_and_what_a_client_raises_is_not() {
     let told = node.engine.signals().told;
     assert_eq!((told.failed, told.no_memory, told.no_place), (before.failed + 1, before.no_memory, before.no_place));
     // It stays roll's when a handler passes it on in other words.
-    assert_eq!((code(&mut c, "CALL reads()").await, node.engine.signals().told.failed), (1030, before.failed + 2));
+    assert_eq!((code(&mut c, "CALL looks()").await, node.engine.signals().told.failed), (1030, before.failed + 2));
     shared.storage.away(false);
     assert_eq!(code(&mut c, sum).await, 0);
 }
