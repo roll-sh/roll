@@ -19,7 +19,7 @@ use crate::userlocks::UserLocks;
 use crate::vars::Vars;
 use bytes::Bytes;
 use mysql_parser::ast;
-use kv_store::{InUse, Isolation, Savepoint, Tally, Tx, TxOptions, Used};
+use kv_store::{Aside, InUse, Isolation, Savepoint, Tally, Tx, TxOptions, Used};
 use mysql_types::error::{Level, Warning};
 use mysql_types::{Charset, Collation, Decimal, Env, Error, Kind, Result, Type, Value, Warnings, cast};
 use std::borrow::Cow;
@@ -168,6 +168,11 @@ impl Session {
     }
 
     fn fresh(engine: Arc<Engine>, login: Login, killer: Killer) -> Session {
+        if matches!(login.access, Access::Account { owners: true, .. })
+            && let Some(more) = engine.room.as_ref().and_then(|r| r.beyond())
+        {
+            killer.counts_in(more);
+        }
         let me = engine.processes.enter(&login, killer.clone());
         // Nothing, until the accounts were read.
         let rights = Arc::new(Rights::fixed(Account { who: login.who(), ..Account::default() }.into(), &login.host));
@@ -175,10 +180,10 @@ impl Session {
         if let Some(c) = Collation::by_id(login.collation) && c.charset().is_ascii_based() {
             vars.set_names(c);
         }
-        let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id, engine.room.clone());
-        let kept = || Kept::new(engine.room.clone());
+        let user_locks = UserLocks::new(engine.user_locks.clone(), login.connection_id, killer.room(&engine));
+        let kept = || Kept::new(killer.room(&engine));
         Session {
-            texts: kept(), rest: kept(), grown: Grown::new(engine.room.clone(), killer.clone(), engine.held.clone()), user_vars: UserVars::new(engine.room.clone()), executes: "EXECUTE", described: BTreeMap::new(), said: false, rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
+            texts: kept(), rest: kept(), grown: Grown::new(killer.room(&engine), killer.clone(), engine.held.clone()), user_vars: UserVars::new(killer.room(&engine)), executes: "EXECUTE", described: BTreeMap::new(), said: false, rows_before: 0, among: None, engine, rights, accounts: Arc::default(), me, counts: Counts::default(), locked: TableLocks::default(), user_locks, temporary: Temporary::default(), programs: Default::default(), login, database: None, killer, vars, transaction: Transaction::default(), lost: false,
             prepared: BTreeMap::new(), next_statement: 1, last_insert_id: 0, found_rows: 0, row_count: 0, explaining: false, warnings: Warnings::default(), counts_before: (0, 0), counts_now: (0, 0), named: Default::default(), text: Default::default(), tally: Arc::default(), storing: false, anew: Anew::default(), new_password: None,
         }
     }
@@ -210,17 +215,17 @@ impl Session {
             transaction: Transaction { tx: t.tx.clone(), begun: true, read_only: t.read_only, stored: t.stored, ..Transaction::default() },
             // LOCK TABLES has what their statements use too, and no name is refused them.
             locked: TableLocks::default(),
-            user_locks: UserLocks::new(self.engine.user_locks.clone(), self.login.connection_id, self.engine.room.clone()),
+            user_locks: UserLocks::new(self.engine.user_locks.clone(), self.login.connection_id, self.killer.room(&self.engine)),
             // Those it makes are the session's afterwards.
             temporary: self.temporary.clone(),
             lost: false,
             named: Default::default(),
             text: self.text.clone(),
-            grown: Grown::new(self.engine.room.clone(), self.killer.clone(), self.engine.held.clone()),
+            grown: Grown::new(self.killer.room(&self.engine), self.killer.clone(), self.engine.held.clone()),
             programs: state,
             prepared: BTreeMap::new(),
-            texts: Kept::new(self.engine.room.clone()),
-            rest: Kept::new(self.engine.room.clone()),
+            texts: Kept::new(self.killer.room(&self.engine)),
+            rest: Kept::new(self.killer.room(&self.engine)),
             next_statement: 1,
             last_insert_id: self.last_insert_id,
             found_rows: self.found_rows,
@@ -240,7 +245,7 @@ impl Session {
         s.counts = asleep.counts;
         s.vars = Vars::from_stored(asleep.variables);
         s.database = asleep.database;
-        s.user_vars = UserVars::wake(asleep.user_variables.into_iter().map(|(n, v)| (n, v.wake())).collect(), s.engine.room.clone());
+        s.user_vars = UserVars::wake(asleep.user_variables.into_iter().map(|(n, v)| (n, v.wake())).collect(), s.killer.room(&s.engine));
         for (id, name, text) in asleep.prepared {
             // It was parsed once: how many parameters it has is in the text.
             let params = mysql_parser::parse(text.as_bytes(), &s.parser()).map(|p| (p.params, tall(p.height, || drop(p.statement))).0).map_err(from_parser)?;
@@ -374,7 +379,7 @@ impl Session {
     /// longer than for a row, until there is as much room as it lacked and it is its turn.
     pub(crate) async fn waits_where_it_is(&self, waits: &mut budget::line::InMiddle<'_>, since: Instant, e: Error) -> Result<()> {
         let place = self.killer.place();
-        let (Some(lacks), Some(room)) = (place.lacks(), &self.engine.room) else { return Err(e) };
+        let (Some(lacks), Some(room)) = (place.lacks(), self.killer.room(&self.engine)) else { return Err(e) };
         let room = room.hold();
         place.keeps_no_more();
         waits.was_refused(room.fits(lacks));
@@ -959,6 +964,7 @@ impl Session {
             reads: Some(crate::exec::work::Budget::reads(&self.engine, &self.killer)),
             ends: Some(self.ends()),
             wanted: Some(self.wanted()),
+            aside: self.killer.runs().cloned().map(|runs| Aside(Arc::new(move |work| runs.aside(work)))),
         };
         let tx = self.engine.db.begin(options).map_err(from_store)?;
         self.transaction.in_use = Some(tx.in_use().map_err(from_store)?);
@@ -993,11 +999,11 @@ impl Session {
         if self.programs.nested.is_some() {
             return Err(crate::programs::ends_transaction());
         }
-        let t = self.end_transaction();
-        let Some(tx) = t.tx else { return Ok(()) };
+        let mut t = self.end_transaction();
+        let Some(tx) = t.tx.take() else { return Ok(()) };
         let tx = Arc::into_inner(tx).ok_or_else(|| Error::new(1105, "Unknown error: a statement of the transaction is still at work"))?;
-        // The names stay locked until the commit is stored: DDL waits for it.
-        let out = tx.commit().await.map(|_| ()).map_err(crate::error::of_commit);
+        // The names stay locked until the commit is stored: DDL waits for it. (Also if nobody waits for this any more.)
+        let out = tx.commit_holding(t).await.map(|_| ()).map_err(crate::error::of_commit);
         self.engine.watched.ended(self.login.connection_id);
         out
     }
