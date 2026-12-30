@@ -6,7 +6,7 @@ use crate::Cluster;
 use axum::body::{Body, HttpBody};
 use axum::extract::Request;
 use axum::http::request::Parts;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
 use hyper::body::{Frame, SizeHint};
 use std::pin::Pin;
@@ -76,12 +76,12 @@ impl Kept {
 /// What becomes of a body ([`Cluster::keep`]).
 pub enum Keep {
     Whole(Kept),
-    /// It isn't kept, and nothing of it is read: it can be sent once.
+    /// It isn't kept: it can be sent once.
     Once(Body),
 }
 
 impl Cluster {
-    /// Read `body` into memory, if it says that it's no longer than `most` and there is room for it.
+    /// Read `body` into memory, if it says that it's no longer than `most`, there is room for it, and it's there within [`ARRIVES`].
     pub async fn keep(&self, body: Body, most: usize) -> Result<Keep, axum::Error> {
         match body.size_hint().exact() {
             Some(n) if n <= most as u64 => self.read(body, n as usize).await,
@@ -98,9 +98,63 @@ impl Cluster {
 
     async fn read(&self, body: Body, most: usize) -> Result<Keep, axum::Error> {
         let Some(mut place) = self.inner.room.take(most) else { return Ok(Keep::Once(body)) };
-        let bytes = axum::body::to_bytes(body, most).await?;
-        place.shrink_to(bytes.len());
-        Ok(Keep::Whole(Kept { bytes, _place: place }))
+        Ok(match fill(body, most).await? {
+            Filled::Whole(bytes) => {
+                place.shrink_to(bytes.len());
+                Keep::Whole(Kept { bytes, _place: place })
+            }
+            // (Its place goes to others.)
+            Filled::Partly(body) => Keep::Once(body),
+        })
+    }
+}
+
+/// A body that takes longer to arrive isn't kept: it goes on as it comes.
+const ARRIVES: Duration = Duration::from_secs(5);
+
+pub(crate) enum Filled {
+    Whole(Bytes),
+    /// It takes long: all of it, to be read once.
+    Partly(Body),
+}
+
+/// Read `body`, of up to `most` bytes, for as long as [`ARRIVES`].
+pub(crate) async fn fill(mut body: Body, most: usize) -> Result<Filled, axum::Error> {
+    let (mut read, until) = (BytesMut::new(), tokio::time::Instant::now() + ARRIVES);
+    loop {
+        match tokio::time::timeout_at(until, body.frame()).await {
+            Ok(Some(frame)) => {
+                let Ok(data) = frame?.into_data() else { continue };
+                if data.len() > most - read.len() {
+                    return Err(axum::Error::new(std::io::Error::other("the body is longer than it may be")));
+                }
+                read.extend_from_slice(&data);
+            }
+            Ok(None) => return Ok(Filled::Whole(read.freeze())),
+            Err(_) => return Ok(Filled::Partly(Body::new(Begun { first: read.freeze(), rest: body }))),
+        }
+    }
+}
+
+/// A body of which the beginning has been read. It doesn't say how long it is: nobody down the way is to begin to keep it again.
+struct Begun {
+    first: Bytes,
+    rest: Body,
+}
+
+impl HttpBody for Begun {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        if !self.first.is_empty() {
+            return Poll::Ready(Some(Ok(Frame::data(std::mem::take(&mut self.first)))));
+        }
+        Pin::new(&mut self.rest).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.first.is_empty() && self.rest.is_end_stream()
     }
 }
 
