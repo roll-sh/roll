@@ -3031,7 +3031,7 @@ impl Ddl<'_, '_> {
         let mut cat = self.cat.clone();
         cat.put_table(t.clone());
         let ctx = self.ctx.reading_catalog(Arc::new(cat));
-        match crate::catalog::depend::check_columns(&ctx, &Arc::new(t.clone()), d)[..] {
+        match crate::catalog::depend::check_columns(&ctx, &Arc::new(t.clone()), d)?[..] {
             [n] => crate::catalog::depend::attribute_name(t, n),
             _ => None,
         }
@@ -7757,6 +7757,7 @@ impl Ddl<'_, '_> {
             return Ok(());
         }
         // (By what they depend on: a whole row is none of its columns, and one whose text calls a function may show it only there.)
+        // (One that can't be told says nothing of its columns: it may be over these, and is refused.)
         let ta = Arc::new(t.clone());
         let ctx = self.ctx.reading_catalog(Arc::new({
             let mut cat = self.cat.clone();
@@ -7767,7 +7768,7 @@ impl Ddl<'_, '_> {
             t.constraints.iter().any(|c| {
                 c.validated
                     && c.name == name
-                    && matches!(&c.kind, ConstraintKind::Check { expr, .. } if crate::catalog::depend::check_columns(&ctx, &ta, expr).iter().any(|a| columns.iter().any(|&i| *a as usize == i + 1)))
+                    && matches!(&c.kind, ConstraintKind::Check { expr, .. } if crate::catalog::depend::check_columns(&ctx, &ta, expr).is_none_or(|of| of.iter().any(|a| columns.iter().any(|&i| *a as usize == i + 1))))
             })
         };
         // (To be computed now, each once more for that.)

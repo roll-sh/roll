@@ -6739,7 +6739,7 @@ fn generate_raw(table: SysTable, ctx: &ExecCtx, only: Option<u32>, out: &mut Out
                         ConstraintKind::Check { expr, .. } => (
                             t,
                             // (A system column's too; a whole row is none.)
-                            super::depend::check_columns(ctx, t, expr).into_iter().filter(|n| *n != 0).collect(),
+                            super::depend::check_columns(ctx, t, expr).unwrap_or_default().into_iter().filter(|n| *n != 0).collect(),
                         ),
                         ConstraintKind::NotNull { column } => (t, vec![number(*column)]),
                         ConstraintKind::Exclusion { .. } => continue,
@@ -7426,7 +7426,7 @@ fn constraint_row(ctx: &ExecCtx, cat: &Catalog, t: &Arc<Table>, con: &super::Con
             (Some(k), None, 0, c(' '), c(' '), c(' '), *index, N)
         }
         ConstraintKind::Check { expr, .. } => {
-            let cols: Vec<i64> = super::depend::check_columns(ctx, t, expr).into_iter().map(i64::from).collect();
+            let cols: Vec<i64> = super::depend::check_columns(ctx, t, expr).unwrap_or_default().into_iter().map(i64::from).collect();
             // (Its node tree; the expression's text beyond what that models.)
             let shown = def_node_tree(ctx, Place::Check(t), expr).unwrap_or_else(|| def_shown(ctx, Place::Check(t), expr, false));
             ((!cols.is_empty()).then_some(cols), None, 0, c(' '), c(' '), c(' '), 0, nm(shown))

@@ -382,15 +382,15 @@ fn def_refs(ctx: &ExecCtx, cat: &Arc<Catalog>, place: Place, d: &super::Def) -> 
 }
 
 /// The attribute numbers a CHECK of `t` reads, in the order it does (StoreRelCheck's conkey: 0 a whole
-/// row, negative a system column).
-pub fn check_columns(ctx: &ExecCtx, t: &Arc<Table>, d: &super::Def) -> Vec<i16> {
+/// row, negative a system column). None: it can't be told, which isn't to say that it reads none.
+pub fn check_columns(ctx: &ExecCtx, t: &Arc<Table>, d: &super::Def) -> Option<Vec<i16>> {
     const WHOLE: usize = usize::MAX;
     let e = crate::sql::binder::only_looking(|| {
         let mut b = Binder::new(ctx, Vec::new());
         b.deparse = true;
         b.bind_def_at(Place::Check(t), d)
     });
-    let Ok(e) = e else { return Vec::new() };
+    let e = e.ok()?;
     // (A field of it, `secret(t)` too, is the column.)
     let fields: Vec<usize> = t.live_columns().map(|(i, _)| i).collect();
     let e = e.transform(&mut |x| {
@@ -401,8 +401,7 @@ pub fn check_columns(ctx: &ExecCtx, t: &Arc<Table>, d: &super::Def) -> Vec<i16> 
         })
     });
     let mut out = Vec::new();
-    let Ok(e) = e else { return out };
-    e.walk(&mut |x| {
+    e.ok()?.walk(&mut |x| {
         let Expr::Col(i, _) = x else { return };
         let n = match i.checked_sub(t.columns.len()) {
             _ if *i == WHOLE => 0,
@@ -413,7 +412,7 @@ pub fn check_columns(ctx: &ExecCtx, t: &Arc<Table>, d: &super::Def) -> Vec<i16> 
             out.push(n);
         }
     });
-    out
+    Some(out)
 }
 
 /// A system column's attribute number.
