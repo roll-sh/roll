@@ -1,0 +1,105 @@
+>>> 3482206e s1 CREATE TABLE k (id INT PRIMARY KEY, d DATE, t DATETIME, KEY (t))
+  ok 0
+>>> c56cf857 s1 INSERT INTO k VALUES (1, '2023-06-01', '2023-06-01'), (2, '2024-02-29', '2024-02-29'), (3, '2024-02-
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> 64f99739 s1 SELECT id FROM k WHERE t BETWEEN '2024-02-30' AND 20240101 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  rows 0
+>>> 91fba787 s1 SELECT id FROM k WHERE t BETWEEN '2024-02-30' AND 20240301 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  4
+  rows 1
+>>> 0e1a45f7 s1 SELECT id FROM k WHERE d BETWEEN '2024-02-30' AND 20240301 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  4
+  5
+  rows 2
+>>> d76efa39 s1 SELECT id FROM k WHERE t BETWEEN '2024-02-30 10:00:00' AND 20250101 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  4
+  5
+  6
+  rows 3
+>>> 94006388 s1 SELECT id FROM k WHERE t BETWEEN '20240230' AND 20250101 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  4
+  5
+  6
+  rows 3
+>>> 4ed92e33 s1 SELECT id FROM k WHERE t BETWEEN 20240101 AND '2024-02-30' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  2
+  3
+  rows 2
+>>> 412a20e5 s1 SELECT id FROM k WHERE d BETWEEN 0 AND '2024-02-30' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  3
+  rows 3
+>>> bb786c94 s1 SELECT id FROM k WHERE t BETWEEN 5 AND '2024-02-30' ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+>>> 3d88c386 s1 SELECT id FROM k WHERE t BETWEEN '0000-00-00' AND 20240301 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  3
+  4
+  rows 4
+>>> d19da303 s1 SELECT id FROM k WHERE t BETWEEN '0000-00-00' AND 5 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '5' for column 't' at row 1
+>>> 700e8fb8 s1 SELECT id FROM k WHERE t BETWEEN '2024-13-01' AND 20250101 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 't' at row 1
+  warning 1292 Truncated incorrect INTEGER value: '2024-13-01'
+  warning 1292 Truncated incorrect INTEGER value: '2024-13-01'
+  warning 1292 Truncated incorrect INTEGER value: '2024-13-01'
+  warning 1292 Truncated incorrect INTEGER value: '2024-13-01'
+  warning 1292 Truncated incorrect INTEGER value: '2024-13-01'
+  warning 1292 Truncated incorrect INTEGER value: '2024-13-01'
+>>> 723034e2 s1 SELECT id FROM k WHERE d NOT BETWEEN '2024-02-30' AND 20240301 ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = id
+  1
+  2
+  3
+  6
+  rows 4
+>>> 47a9133d s1 SELECT (?), ( ? ), id FROM k WHERE id = 1
+# ? longlong(21) charset 63 binary
+# ? var_string(65532,31) charset 255
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+  = ? | ? | id
+  5 | x | 1
+  rows 1

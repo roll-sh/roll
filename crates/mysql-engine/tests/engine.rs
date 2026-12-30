@@ -1872,6 +1872,53 @@ async fn named_windows_and_any_value() {
     assert!(c.run("SELECT n, ANY_VALUE(v), v FROM t GROUP BY n").await.starts_with("1055 "));
 }
 
+/// Columns that the GROUP BY doesn't decide. 8.4.13 takes some of them for decided and answers any row's, NULL beside 5 for the third.
+/// (What is answered or refused as there is in the script query/decided_by_keys.)
+#[tokio::test]
+async fn a_column_that_groups_do_not_decide_is_refused() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE a (id INT PRIMARY KEY, k INT); INSERT INTO a VALUES (1, 1), (2, 2), (3, 9); CREATE TABLE b (id INT PRIMARY KEY, n INT); INSERT INTO b VALUES (1, 1), (2, 2)").await;
+    c.run("CREATE TABLE t (s VARCHAR(9) PRIMARY KEY, n INT, v VARCHAR(9) COLLATE utf8mb4_bin UNIQUE, w VARCHAR(9)); INSERT INTO t VALUES ('1', 1, 'a', 'a'), ('01', 2, 'A', 'A')").await;
+    for q in [
+        "SELECT d.id, d.r FROM (SELECT a.id, ROW_NUMBER() OVER (ORDER BY a.id, b.id) r FROM a JOIN b) d GROUP BY d.id",
+        "SELECT x.m, x.n FROM a, LATERAL (SELECT MAX(b.n) m, MIN(b.n + a.id) n FROM b) x GROUP BY x.m",
+        "SELECT x.p, x.f FROM a LEFT JOIN LATERAL (SELECT NULLIF(b.n, 1) p, 5 f FROM b WHERE b.id = a.k) x ON TRUE GROUP BY x.p",
+        // What a query in a LATERAL one reads of the row beside that.
+        "SELECT l.c FROM a, LATERAL (SELECT d.id, d.c FROM (SELECT b.id, b.n + a.k c FROM b) d) l GROUP BY l.id",
+        "SELECT l.c FROM a, LATERAL (SELECT d.n, d.c FROM (SELECT b.n, COUNT(*) + a.k c FROM b GROUP BY b.n) d) l GROUP BY l.n",
+        "SELECT l.n FROM a, LATERAL (SELECT d.id, d.n FROM (SELECT x.id, b.n FROM b x JOIN b ON b.id = a.k) d) l GROUP BY l.id",
+        "SELECT l.c FROM a, LATERAL (SELECT b.id, (SELECT MAX(y.n) FROM b y WHERE y.id = a.k) c FROM b) l GROUP BY l.id",
+        "SELECT l.n FROM a, LATERAL (SELECT x.id, y.n FROM b x LEFT JOIN b y ON y.id = x.id AND x.n = a.k) l GROUP BY l.id",
+        "SELECT l.n FROM a, LATERAL (SELECT x.id, y.n FROM b x LEFT JOIN (SELECT b.id, b.n FROM b WHERE b.n = a.k) y ON y.id = x.id) l GROUP BY l.id",
+        "SELECT l.r FROM a, LATERAL (SELECT d.id, d.r FROM (SELECT b.id, RAND() + a.k r FROM b) d) l GROUP BY l.id",
+        // A key that is NULL for a row that is there, and for one that isn't.
+        "SELECT g.c FROM a LEFT JOIN (SELECT NULLIF(b.id, 1) k, COUNT(*) c FROM b GROUP BY NULLIF(b.id, 1)) g ON g.c = a.k GROUP BY g.k",
+        // Texts that are equal to one number, or in another collation.
+        "SELECT t.n FROM t JOIN a ON a.id = t.s GROUP BY a.id",
+        "SELECT n, COUNT(*) FROM t WHERE s = 1",
+        "SELECT s, COUNT(*) FROM t WHERE s = 1",
+        "SELECT n, COUNT(*) FROM t WHERE v = 'a' COLLATE utf8mb4_0900_ai_ci",
+        "SELECT v, COUNT(*) FROM t WHERE w = v GROUP BY w",
+        "SELECT d.h FROM (SELECT w, HEX(w) h FROM t) d GROUP BY d.w",
+    ] {
+        let said = c.run(q).await;
+        assert!(said.starts_with("1055 ") || said.starts_with("1140 "), "{q}: {said}");
+    }
+    // (Beside a row that is known in full it is.)
+    for q in [
+        "SELECT a.id, l.c FROM a, LATERAL (SELECT d.id, d.c FROM (SELECT b.id, b.n + a.k c FROM b) d) l GROUP BY a.id, l.id ORDER BY a.id, l.id LIMIT 3",
+        "SELECT a.id, l.c FROM a, LATERAL (SELECT b.id, b.n + a.k c FROM b) l GROUP BY a.id, l.id ORDER BY a.id, l.id LIMIT 3",
+        "SELECT a.id, l.c FROM a LEFT JOIN LATERAL (SELECT b.id, b.n + a.k c FROM b) l ON TRUE GROUP BY a.id, l.id ORDER BY a.id, l.id LIMIT 3",
+    ] {
+        assert_eq!(c.run(q).await, "1|2\n1|3\n2|3", "{q}");
+    }
+    // (Groups that IN leaves out are only its own.)
+    c.run("SET sql_mode = ''").await;
+    assert_eq!(c.run("SELECT COUNT(*) FROM (SELECT k IN (VALUES ROW(1)) x, id % 2 m FROM a GROUP BY id % 2) d").await, "2");
+    assert_eq!(c.run("SELECT 1 IN (VALUES ROW(1), ROW(2)), (SELECT COUNT(*) FROM (SELECT id % 2 m FROM a GROUP BY m) d)").await, "1|2");
+}
+
 /// The select list of INSERT … SELECT is evaluated for each row just before that is written: what a trigger makes of a user
 /// variable, and what a function finds in the table. (All of it is what 8.4.13 left in `u`, and `@a`.)
 #[tokio::test]

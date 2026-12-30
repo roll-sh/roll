@@ -3005,6 +3005,19 @@ connect page in the main window.
 macOS, NSIS for Windows, and an AppImage and deb for Linux, with the CLI as an extra resource.
 `pnpm --filter @roll/desktop build` bundles main and preload with esbuild and renders the icons
 from `@roll/brand` (`horizonSvg`) to PNG, ICNS and ICO. `pnpm --filter @roll/desktop dist`
-packages for the host platform; it stages `ROLL_BIN` or `target/release/roll` and fails without
-one. Auto-update (electron-updater, generic feed) is off unless `autoUpdate.enabled` and
-`autoUpdate.url` are set. There is no update server yet.
+packages for the host platform. The CLI it brings is the released one `rollCli` names in
+`apps/desktop/package.json`, checked against its release's checksums (`scripts/stage-cli.ts`), or
+your own build in `ROLL_BIN`.
+
+**Releases.** To release, set `version` in `apps/desktop/package.json`, merge, and push the tag
+`desktop-v<version>`. `.github/workflows/release-desktop.yml` packages every system for x64 and
+arm64, signs and notarizes the Mac app (Mindroot Ltd's Developer ID; the credentials are secrets of
+the environment `desktop-release`) and publishes `desktop-v<version>`, whose files are never
+replaced. Last it points the rolling release `desktop-latest` at it: `latest*.yml`, which installed
+apps read to update themselves (electron-updater; `autoUpdate` in settings turns it off or names
+another feed), and `latest.json`, which https://roll.sh/download reads. The Windows installer isn't
+signed yet, so Windows warns about it the first time. A pull request that touches the app packages
+everything unsigned, as the run's artifacts. Either way each system's app is started before anything
+is published (`scripts/check-start.ts`): it has to open its window and look for updates. Everything
+the app needs is bundled into `dist/main.cjs`: electron-builder leaves out what a dependency needs
+when pnpm keeps it in its shared store.

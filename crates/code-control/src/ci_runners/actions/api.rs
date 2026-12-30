@@ -38,11 +38,12 @@ async fn show(State(code): S, caller: Caller, Path(owner): Path<String>) -> Resu
     if !Code::manages(&caller, &o.id) {
         return Err(Error::NotFound(format!("owner {owner}")));
     }
-    view(&code, &o.id).await.map(Json)
+    view(&code, &o).await.map(Json)
 }
 
-async fn view(code: &Code, owner_id: &str) -> Result<Value> {
-    let missing = code.actions_missing();
+async fn view(code: &Code, o: &Owner) -> Result<Value> {
+    let owner_id = o.id.as_str();
+    let missing = code.actions_off_for(o);
     let on = if missing.is_none() { store::on_of_owner(code.db.sql(), owner_id)? } else { Vec::new() };
     let organisations: Vec<Value> = bindings::of_owner(code, owner_id)?
         .into_iter()
@@ -94,7 +95,7 @@ async fn view(code: &Code, owner_id: &str) -> Result<Value> {
 async fn set(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b): Body) -> Result<Json<Value>> {
     let o = code.owner_or_404(&owner)?;
     code.check_manages_owner(&caller, &o, "change GitHub Actions of")?;
-    if let Some(why) = code.actions_missing() {
+    if let Some(why) = code.actions_off_for(&o) {
         return Err(Error::Unavailable(why.into()));
     }
     let on = b.get("on").and_then(Value::as_bool).ok_or_else(|| Error::Invalid("on is true or false".into()))?;
@@ -127,7 +128,7 @@ async fn set(State(code): S, caller: Caller, Path(owner): Path<String>, Body(b):
             Ok(())
         })?;
     }
-    view(&code, &o.id).await.map(Json)
+    view(&code, &o).await.map(Json)
 }
 
 pub(super) fn by(caller: &Caller) -> String {
@@ -233,7 +234,7 @@ async fn ran(State(code): S, caller: Caller) -> Result<Json<Value>> {
         })
         .collect();
     let accounts: Vec<Value> = accounts.iter().map(|a| json!({ "account": a.account, "owner": name(&a.owner_id), "on": a.on })).collect();
-    Ok(Json(json!({ "available": missing.is_none(), "accounts": accounts, "repos": repos })))
+    Ok(Json(json!({ "available": missing.is_none() && code.actions_open_to(&owners), "accounts": accounts, "repos": repos })))
 }
 
 // ── a machine's own calls ──
