@@ -4667,12 +4667,14 @@ fn written_at(l: i32) -> i32 {
 pub(crate) fn from_within(e: Expr) -> Expr {
     match e {
         Expr::Collate(x, c, l) if l >= 0 => Expr::Collate(x, c, l | WITHIN_COLLATE),
+        // (An argument the call left out has no say in the call, but is what the call gives now.)
+        Expr::Collate(x, c, OMITTED_COLLATE) => Expr::Collate(x, c, IMPLICIT_COLLATE),
         Expr::Cast(x, from, to, explicit) if to.collatable() => Expr::Cast(Box::new(from_within(*x)), from, to, explicit),
         Expr::Relabel(x, t) if t.collatable() => Expr::Relabel(Box::new(from_within(*x)), t),
         // (Written under a cast to a domain, it is over that.)
         Expr::CoerceToDomain(x, d) => match collate_under_casts(&x).map(|(c, l)| (c.to_string(), l)) {
             Some((c, l)) if l >= 0 => Expr::Collate(Box::new(Expr::CoerceToDomain(Box::new(without_collate(*x)), d)), c, l | WITHIN_COLLATE),
-            _ => Expr::CoerceToDomain(x, d),
+            _ => Expr::CoerceToDomain(Box::new(from_within(*x)), d),
         },
         e => e,
     }

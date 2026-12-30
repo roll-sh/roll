@@ -293,6 +293,15 @@ impl Binder<'_, '_> {
                 if self.deparse || self.unplanned {
                     return Ok(Expr::Coalesce(args, ty));
                 }
+                // (Of the domain they all are of, those that go too: else of its base type, select_common_type. An array of a domain is no
+                // domain: it stays one beside an untyped NULL.)
+                let whole = Expr::Coalesce(args, ty.clone());
+                let domain = self.declared_domain(&whole);
+                let Expr::Coalesce(args, _) = whole else { unreachable!() };
+                let of_all = |b: &Self, e: Expr| match b.declared_domain(&e) {
+                    d if d == domain || d.and_then(|d| b.cat.domain_type(d)).is_some_and(|x| x.1) => e,
+                    _ => Expr::Relabel(Box::new(e), ty.clone()),
+                };
                 // eval_const_expressions: NULL constants go, a constant ends the list (one
                 // first is the result).
                 let mut kept = Vec::new();
@@ -301,7 +310,7 @@ impl Binder<'_, '_> {
                         Expr::Const(v, _) if v.is_null() => {}
                         Expr::Const(..) => {
                             if kept.is_empty() {
-                                return Ok(a);
+                                return Ok(of_all(self, a));
                             }
                             kept.push(a);
                             break;
@@ -312,7 +321,7 @@ impl Binder<'_, '_> {
                 Ok(if kept.is_empty() {
                     Expr::Const(Value::Null, ty)
                 } else {
-                    Expr::Coalesce(kept, ty)
+                    of_all(self, Expr::Coalesce(kept, ty.clone()))
                 })
             }
             NodeEnum::MinMaxExpr(m) => {
@@ -5603,11 +5612,13 @@ impl Binder<'_, '_> {
                     cols[0].ty.clone()
                 };
                 // A table column's collation comes through.
-                match self.out_col_collation(&cols[0], &ty) {
-                    super::Coll::Implicit(c) if ty.default_collation() == Some(c.as_str()) => {}
-                    c => {
-                        self.sub_colls.insert(id, c.implicit());
-                    }
+                // (Where a merged call's arguments conflict, its body's: what a sort by the sub-select goes by, exprCollation of its plan.)
+                let coll = match self.out_col_collation(&cols[0], &ty).implicit() {
+                    super::Coll::None if ty.collatable() => crate::sql::paths::colls::plan_col_collation(&plan, 0).map_or(super::Coll::None, super::Coll::Implicit),
+                    c => c,
+                };
+                if !matches!(&coll, super::Coll::Implicit(c) if ty.default_collation() == Some(c.as_str())) {
+                    self.sub_colls.insert(id, coll);
                 }
                 if let Some(d) = cols[0].domain {
                     self.sub_domains.insert(id, d);

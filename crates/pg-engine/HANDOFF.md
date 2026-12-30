@@ -51528,3 +51528,8 @@ coerce_type puts a cast under a COLLATE that is written there: `(c COLLATE "x"):
 
 `(ROW(x COLLATE "a")::q).y` folds into the row's item, and went by "a"; FieldSelect's collation is the one field y is declared with, implicit (`taken_field`). `(rf(x COLLATE "a")).y` over a merged rf the same.
 Test locale a371_taken_out.
+
+### A COALESCE without its NULLs, and a sub-select over a merged body (a371-129)
+
+`coalesce(NULL, d)` of a domain is of its base type (select_common_type counts the NULL), also
+once the NULL is gone. `ORDER BY (SELECT s2(c, u))`, s2 merged and its arguments' collations in conflict, raised a false 42P22: the sub-select has the body's (`plan_col_collation`), which a sort by it takes. Left: 18.6 refuses such a sub-select in a comparison, here it is answered, as before a371-125. A merged body that is a parameter left to its DEFAULT kept the mark of an argument without a say (`OMITTED_COLLATE`), and a comparison of two such calls had no collation at all: a false 42P22. Test locale a371_sub_select_body.
