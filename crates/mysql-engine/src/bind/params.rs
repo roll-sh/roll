@@ -29,7 +29,7 @@ pub(super) enum By {
     First,
     /// The type they have together.
     Together,
-    /// The same, but beside a DECIMAL a text that was sent stays one where nothing is made of it: IF and CASE hand it on as it is to the client.
+    /// The same, but beside a DECIMAL a text that was sent and is no number stays one where nothing is made of it: IF and CASE hand it on to the client.
     Choice,
 }
 
@@ -407,7 +407,7 @@ impl Binder<'_> {
         out.into_iter().zip(list).map(|(x, e)| match x {
             Some(x) => Ok(x),
             None => {
-                let handed_on = if by == By::Choice && self.hands_out && ty.kind == Kind::Decimal { self.sent_as(e, false).filter(Type::is_string) } else { None };
+                let handed_on = if by == By::Choice && self.hands_out && ty.kind == Kind::Decimal && self.is_no_number(e) { Some(self.text_type()) } else { None };
                 self.settle(e, handed_on.unwrap_or_else(|| ty.clone()), sits)
             }
         }).collect()
@@ -426,6 +426,14 @@ impl Binder<'_> {
             Value::Bytes(_) if ty.is_string() && !ty.literal_bits => Some(if calculates { double() } else { self.text_type() }),
             _ => None,
         }
+    }
+
+    /// Whether a text was sent for it that no number can be made of.
+    fn is_no_number(&self, e: &ast::Expr) -> bool {
+        let ast::ExprKind::Param(n) = e.kind else { return false };
+        let Some((Value::Bytes(text), ty)) = self.params.get(n as usize) else { return false };
+        let text = text.trim_ascii();
+        ty.is_string() && !ty.literal_bits && Decimal::parse_clamped(text).is_none_or(|(_, read, _)| read < text.len() || read == 0)
     }
 
     /// The same where the operation has a type of its own: nothing outside can say what they are.

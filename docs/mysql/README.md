@@ -775,15 +775,17 @@ in both.
 - **Zeros at the end of a number that goes into a text column**: of two equal numbers `GREATEST(1.5, c)` hands on another one in MySQL, `1.500000000`
   and not `1.5`; `IF(g > 1, ? / ?, w)` beside a text `w` stores a sent quotient's thirty places there and those it has here; and `n + ?` through a
   UNION stores thirty places here and those of `n` there. The number is the same.
-- **IF or CASE beside a DECIMAL column, with a text sent**, `IF(price IS NULL, ?, price)` with 'n/a': as in MySQL the text is shown as it is where the IF itself is
+- **IF or CASE beside a DECIMAL column, with a text sent**, `IF(price IS NULL, ?, price)` with 'n/a': as in MySQL a text that is no number is shown as it is where the IF itself is
   a column of the answer, and is a DECIMAL wherever something is made of it (0 for 'n/a'), also to sort by. With DISTINCT, GROUP BY or a UNION, in a derived
   table, a WITH or a subquery, and with ORDER BY over a join it is always the DECIMAL here; MySQL shows the text there too as long as it keeps no table on
   the way, and thirty places of the DECIMAL where it does (0.3333000…, the same number). To avoid it, write `CAST(price AS CHAR)`. And beside a date, `IF(d IS NULL, ?, d)`, MySQL gives NULL where the text is no date; here it's the text.
+  `CONCAT(IF(g > 1, ?, a / b), 'x')` with a text sent has the shown digits of the quotient in MySQL, 0.4286, and here all of them.
 - **MAX over a CASE that hands on a sent text**, `INSERT INTO s (i) SELECT MAX(CASE WHEN t.id > ? THEN ? / ? ELSE ? END) FROM t GROUP BY t.g` with '0.5' for
   the last and `i` an INT: MySQL refuses it with 1292. Here it stores what the same statement stores with its values written out.
 - **A constant quotient that IF, CASE, COALESCE or GREATEST hands on, looked for with IN or NOT IN**, `IF(t.g > 3, 1 / 3, 5.5) NOT IN (SELECT …)`: which digits count
   follows one rule here ("The digits of a quotient", its last point). MySQL can find other rows where its plan decides: over a column with an index, beside a
-  join or a second subquery, in HAVING with a LIMIT; and where a text is handed on beside the quotient. The answers differ only if the quotient has more digits
+  join or a second subquery, in HAVING with a LIMIT; and where a text is handed on beside the quotient. So it can over tables of one to four rows,
+  and beside a list of constants for the row, `t.id IN (4, 5) AND IF(t.g > 3, 1 / 3, t.q4) NOT IN (SELECT ROUND(c / d, 4) …)`. The answers differ only if the quotient has more digits
   than it shows, as 1 / 3 has. To avoid it, round both sides, `ROUND(IF(…), 4) NOT IN (SELECT ROUND(c / d, 4) …)`, or compare the columns.
 - **A UNION that reads the row around it, with a text sent for a branch**, `0.3333 IN (SELECT a / b FROM r WHERE r.g = t.g UNION SELECT ?)`: MySQL compares the digits
   that `a / b` shows, and here all of them count. (With DISTINCT or GROUP BY in that branch all of them count there too.)
