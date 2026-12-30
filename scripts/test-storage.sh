@@ -3,7 +3,9 @@
 # compatibility suite with real S3 tools in Docker (aws cli, rclone, mc, s3cmd).
 #
 # Only runs when something storage-related changed since the last green run. `--force` runs
-# regardless; `--unit` skips the Docker tools suite. Set ROLL_E2E_S3_BUCKET (+ ROLL_E2E_S3_ENDPOINT,
+# regardless; `--unit` skips the Docker tools suite. `--only build|clippy|crates|server` is one part of
+# that: the workflow runs them side by side (.github/workflows/storage.yml), one after the other they
+# take a hosted runner over half an hour. Set ROLL_E2E_S3_BUCKET (+ ROLL_E2E_S3_ENDPOINT,
 # AWS_* credentials) to also run the store and server tests against S3 instead of a local directory.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -19,14 +21,21 @@ TOOL_IMAGES=(amazon/aws-cli:2.39.6@sha256:eccdb3ec77e159d43ca6a750a70738c5468831
              "${ROLL_MC_IMAGE:-bitnamilegacy/minio-client:2025.5.21@sha256:00dcc4e58ada0df45bb7d9ee435af98295f96c27c3c68292ce78ec700a87b511}"
              d3fk/s3cmd:latest@sha256:04757666dffdb68311bc62eb9bdf13bb7f5aeb4a386a0c074cb39bd8f35cf5df)
 
-force=0 unit_only=0
-for a in "$@"; do
-  case "$a" in
+force=0 unit_only=0 only=
+while (( $# )); do
+  case "$1" in
     --force) force=1 ;;
     --unit) unit_only=1 ;;
-    *) echo "unknown argument $a" >&2; exit 2 ;;
+    --only)
+      only=${2:-} unit_only=1
+      [[ $only =~ ^(build|clippy|crates|server)$ ]] || { echo "--only build|clippy|crates|server" >&2; exit 2; }
+      shift ;;
+    *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
+  shift
 done
+# Whether part $1 runs.
+wants() { [[ -z $only || $only == "$1" ]]; }
 
 hash=$(find "${PATHS[@]}" -type f -not -path '*/target/*' 2>/dev/null | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | cut -d' ' -f1)
 if [[ $force == 0 && -f $STAMP && "$(cat "$STAMP")" == "$hash" ]]; then
@@ -40,7 +49,7 @@ CRATES=(-p s3-proto -p s3-select -p s3-image -p s3-store -p s3-server -p s3-cont
 # Docker). ROLL_CLUSTER_TEST_DYNAMODB set: use that one.
 ddb=roll-cloud-storage-ddb-$$
 trap 'docker rm -fv "$ddb" >/dev/null 2>&1 || true' EXIT
-if [[ -z ${ROLL_CLUSTER_TEST_DYNAMODB:-} ]] && docker info >/dev/null 2>&1; then
+if [[ -z ${ROLL_CLUSTER_TEST_DYNAMODB:-} ]] && wants server && docker info >/dev/null 2>&1; then
   docker run -d --rm --name "$ddb" -p 127.0.0.1::8000 "$DYNAMODB_IMAGE" >/dev/null
   port=$(docker port "$ddb" 8000/tcp | head -1 | sed 's/.*://')
   # Docker accepts connections before DynamoDB Local listens: wait for an HTTP answer.
@@ -48,27 +57,37 @@ if [[ -z ${ROLL_CLUSTER_TEST_DYNAMODB:-} ]] && docker info >/dev/null 2>&1; then
   export ROLL_CLUSTER_TEST_DYNAMODB="http://127.0.0.1:$port"
 fi
 
-cargo build "${CRATES[@]}" -p rolld -p roll-cli
-cargo clippy "${CRATES[@]}" -p rolld -p roll-cli --all-targets -- -D warnings
-cargo test -p s3-proto
-cargo test -p s3-select
-cargo test -p s3-image
-cargo test -p s3-store
-# Everything except the Docker tools suite.
-cargo test -p s3-server --lib
-for t in crates/s3-server/tests/*.rs; do
-  [[ -e $t ]] || continue
-  name=$(basename "$t" .rs)
-  # The Docker suites: real tools below, LocalStack in scripts/test-storage-aws.sh, the CDN
-  # Worker in scripts/test-storage-cdn.sh.
-  [[ $name == tools || $name == aws || $name == cdn_worker ]] && continue
-  cargo test -p s3-server --test "$name"
-done
-cargo test -p s3-control
-# The developer API (Supabase-Storage-compatible): routes, rules, limits, resumable uploads.
-cargo test -p s3-api
-# `roll storage …` end to end (and `roll storage accounts|iam …`).
-cargo test -p roll-cli --test storage --test iam
+if wants build; then
+  cargo build "${CRATES[@]}" -p rolld -p roll-cli
+fi
+if wants clippy; then
+  cargo clippy "${CRATES[@]}" -p rolld -p roll-cli --all-targets -- -D warnings
+fi
+if wants crates; then
+  cargo test -p s3-proto
+  cargo test -p s3-select
+  cargo test -p s3-image
+  cargo test -p s3-store
+fi
+if wants server; then
+  # Everything except the Docker tools suite.
+  cargo test -p s3-server --lib
+  for t in crates/s3-server/tests/*.rs; do
+    [[ -e $t ]] || continue
+    name=$(basename "$t" .rs)
+    # The Docker suites: real tools below, LocalStack in scripts/test-storage-aws.sh, the CDN
+    # Worker in scripts/test-storage-cdn.sh.
+    [[ $name == tools || $name == aws || $name == cdn_worker ]] && continue
+    cargo test -p s3-server --test "$name"
+  done
+fi
+if wants crates; then
+  cargo test -p s3-control
+  # The developer API (Supabase-Storage-compatible): routes, rules, limits, resumable uploads.
+  cargo test -p s3-api
+  # `roll storage …` end to end (and `roll storage accounts|iam …`).
+  cargo test -p roll-cli --test storage --test iam
+fi
 
 if [[ $unit_only == 0 ]]; then
   if ! docker info >/dev/null 2>&1; then
@@ -85,4 +104,4 @@ fi
 if [[ $unit_only == 0 ]]; then
   mkdir -p target && echo "$hash" > "$STAMP"
 fi
-echo "storage: all green"
+echo "storage: ${only:-all} green"
