@@ -1433,8 +1433,11 @@ words with the previous maker and what they were asked within, never the undoer'
 #### Unattended to the end
 
 A routine like "every night, check staging's logs; if it's failing, open a fix and redeploy
-staging" has to finish without anyone there. Five things make that work.
+staging" has to finish without anyone there. Six things make that work.
 
+- **Its commands wait for no one.** On the bot's own sandbox they run at once, sealed from the
+  network, and whatever else would ask is refused at once, so the run always goes on (§7.3, "Sealed
+  commands").
 - **Its repo.** `repo` (`owner/name`, optional) is the repo the routine's turns check out, in
   place of the chat's best repo (§2.1). Making or changing a routine with one is refused (400
   `no_access`) unless the bot reaches the repo within its maker's rights then. A run checks again
@@ -1946,9 +1949,10 @@ didn't name it:
   sandbox waited the whole 10 minutes, then said hello 3 s after its turn's command woke it). The
   turn is held meanwhile (`home_updating`): "Updating @rollie's sandbox to roll's current version.
   The turn starts once it's back.", and starts once the new daemon's hello names the feature.
-- **While it sleeps**, its own sandbox also moves once its daemon doesn't name `bot.no_memory`, without
-  a turn and without being woken (docs/code/agents.md, "A gateway's sandbox updates itself"): no
-  turn waits for that name.
+- **While it sleeps**, its own sandbox also moves once its daemon doesn't name `bot.no_memory` or
+  `bot.sealed`, without a turn and without being woken (docs/code/agents.md, "A gateway's sandbox
+  updates itself"). Only an unattended turn waits for `bot.sealed`: without it, it would stop at its
+  first command.
 - **What a move loses.** Its home stays. The new image boots from nothing, so programs left running
   and files outside the home (`/tmp`) go, which an ordinary wake keeps. The next turn of each
   conversation is told so ("Your sandbox was updated"), and its chat says it in one line. So it is
@@ -2675,7 +2679,7 @@ it's off. What follows is what holds when it's on:
   mention, whose prompt fences the change's or issue's text; an outside issue; a conversation that
   read outside text) stays at `auto_edit` on its own sandbox too: injected words could otherwise
   run any command there, `curl` the bot's code or credentials out included, and the flow guard
-  covers only roll's own calls.
+  covers only roll's own calls. Its commands run there all the same, sealed ("Sealed commands").
 - **A turn is lowered before it's served anything but roll's own words** (MCP gap review 18,
   item 1: an issue's words ran a command with no ask in the thread that read them; and three
   reviews found answers that carried outside text past a per-answer check). The daemon is the
@@ -2722,7 +2726,7 @@ it's off. What follows is what holds when it's on:
   try again". A steer bringing words from a token that read outside text waits the same before
   it's forwarded (the chat says it's held; marks that can't be read count as outside text). Once
   Ok, roll asks no more (`bot_turns.lowered_at`) and the chat shows a receipt: "read outside text:
-  commands ask from now on". A turn's words, settings and forks go only to its own threads
+  from now on its commands run without the internet, or ask first". A turn's words, settings and forks go only to its own threads
   (checked by the relay, and by the daemon under the thread's lock with the change), and, where it
   may run in full access, only to a daemon that names `bot.lower` (an older one takes a turn's
   threads as it always did otherwise). Words or an answer to a request from anyone whose token
@@ -2772,7 +2776,7 @@ it's off. What follows is what holds when it's on:
   user, so a file one turn wrote is a file another may run. One turn's `bot.lower` lowers every bot
   turn the daemon knows there together; roll marks every other turn on the sandbox as holding
   outside text for good, each chat saying so once ("another turn on its sandbox read outside text:
-  commands ask from now on"), and records one lowered only once its own `bot.lower` is answered
+  from now on its commands run without the internet, or ask first"), and records one lowered only once its own `bot.lower` is answered
   (the barrier sends one as for any turn: a turn whose `bot.start` was on its way wasn't among
   those the daemon knew). When a thread of them ran above `auto_edit`, every process of the
   agent's user is stopped, the list read again until no new one appears (a watcher that forks
@@ -2844,6 +2848,33 @@ it's off. What follows is what holds when it's on:
   write, deploy or delete on roll's platform (the flow guard, docs/mcp.md), creating, stopping and
   deleting a sandbox still asks the person, and approvals, terminals and files outside a project
   stay the owner's.
+
+**Sealed commands** (the user's request: bots "fully autonomous if possible"; found 2026-12-30: a
+routine sat on a `jq` command nobody was there to approve). On a bot's own sandbox, whatever isn't
+`full_access` (a routine's turn, a check, a mention, a turn that read outside text, and the agents
+any of them starts) runs its commands at once, with no one asked, and sealed: a command an
+outsider's words slipped in has nowhere to send anything.
+
+- **What the seal takes away.** Every network address, the machine's own included; the other
+  processes; writing anywhere but the checkout and the session's `TMPDIR` (not git's hooks and config,
+  nor the agent's own settings); reading the providers' and git's logins and the turn's MCP tokens
+  (`agent-host` `seal::logins`). A key an owner put in the sandbox's environment can still be read:
+  it can't be sent from a command.
+- **Who seals.** The provider, with the image's `bwrap` and `socat`: Claude Code's own sandbox
+  (`--settings`, `failIfUnavailable`: a command it can't seal fails, it never runs without), Codex's
+  `workspaceWrite`, which it always had. What Claude Code still asks about a sealed command (one it
+  can't read) the daemon answers at once; one that wants out of the seal is a person's to approve.
+  Another provider asks as before.
+- **What isn't sealed.** roll's MCP tools, so a bot reads the web and other repos and publishes its
+  work as ever, under the flow guard; and the setup script of a fresh checkout, from the default
+  branch, so packages are installed.
+- **No one there.** An unattended turn never waits for an answer: what it still asks is refused at
+  once, a question is told no one is there, and its prompt says so ("choose what's sensible … say in
+  your report what you left out"). A command that needs the network doesn't run in one.
+- **Where.** `bot.start`'s `sealed` (the bot's own sandbox) and `unattended`, to a daemon that names
+  `bot.sealed` ("An older home"). The daemon seals only once a command ran in `bwrap` as the agent
+  user (`seal::works`); on a machine that can't, commands ask, and an unattended turn's are refused.
+  On a person's machine a routine's commands ask as its owner set them.
 
 ### 7.4 Budgets
 

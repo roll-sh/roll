@@ -116,6 +116,13 @@ pub struct SessionConfig {
     /// its memories off; ACP agents: Grok's memory and the Claude Agent's auto memory off; Muse:
     /// its memory off.
     pub no_memory: bool,
+    /// Below `full_access`, commands run sealed and unasked (`crate::seal`; docs/code/bots.md,
+    /// "Sealed commands"). Claude: its sandbox, on; Codex seals them by itself (`workspaceWrite`).
+    /// Any other provider asks as it did.
+    pub sealed: bool,
+    /// No one is there to answer (a routine's turn): what it asks is refused at once, and a sealed
+    /// session never offers to run a command outside the seal.
+    pub unattended: bool,
 }
 
 /// Where a forked session's conversation comes from.
