@@ -36,12 +36,11 @@ use crate::servers::{self, Servers};
 use crate::store::log::{Follower, Log, LogConfig};
 use crate::tenants::Cell;
 use axum::Router;
-use axum::body::Body;
 use axum::extract::{OriginalUri, Request};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use roll_cluster::{Cluster, Forwarded, Guard, Route, placement};
+use roll_cluster::{Cluster, Forwarded, Guard, Keep, Route, placement};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -527,14 +526,19 @@ impl TasksNode {
             Err(r) => return *r,
         };
         let (parts, body) = req.into_parts();
-        let body = match axum::body::to_bytes(body, self.cfg.max_request).await {
-            Ok(b) => b,
+        let kept = match self.cluster.keep_any(body, self.cfg.max_request).await {
+            Ok(Keep::Whole(kept)) => kept,
+            // No room for it on this node now: it gets one try. (The cell refuses what is too large.)
+            Ok(Keep::Once(body)) => {
+                let resp = self.dispatch(Request::from_parts(parts, body)).await;
+                return if unavailable_for(&resp).is_some() { moving(&resp) } else { resp };
+            }
             Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
         };
         let cfg = self.cluster.config();
         let deadline = Instant::now() + self.cfg.ride;
         loop {
-            let resp = self.dispatch(Request::from_parts(parts.clone(), Body::from(body.clone()))).await;
+            let resp = self.dispatch(kept.request(&parts)).await;
             let wait = match unavailable_for(&resp) {
                 Some(w) => w,
                 // Two nodes disagreeing for a moment about where the cell belongs.
@@ -545,10 +549,7 @@ impl TasksNode {
                 None => return resp,
             };
             if Instant::now() + wait >= deadline {
-                let after = resp.headers().get(header::RETRY_AFTER).cloned().unwrap_or(HeaderValue::from_static("1"));
-                let mut r = error(StatusCode::SERVICE_UNAVAILABLE, "roll tasks is moving between nodes; retry shortly");
-                r.headers_mut().insert(header::RETRY_AFTER, after);
-                return r;
+                return moving(&resp);
             }
             tokio::time::sleep(wait.min(cfg.max_retry_wait).max(Duration::from_millis(20))).await;
         }
@@ -568,6 +569,7 @@ impl TasksNode {
             // Never back where it came from: the two nodes disagree right now, and the first
             // one tries again shortly.
             self.cluster.forget_now(KEY);
+            roll_cluster::read_off(req.into_body());
             return roll_cluster::unavailable(Duration::from_millis(50));
         }
         self.dispatch(req).await
@@ -669,6 +671,14 @@ fn external(mut req: Request) -> Result<Request, Box<Response>> {
     Ok(fresh(req, uri))
 }
 
+/// What a client gets instead of `resp`, a node's "unavailable".
+fn moving(resp: &Response) -> Response {
+    let after = resp.headers().get(header::RETRY_AFTER).cloned().unwrap_or(HeaderValue::from_static("1"));
+    let mut r = error(StatusCode::SERVICE_UNAVAILABLE, "roll tasks is moving between nodes; retry shortly");
+    r.headers_mut().insert(header::RETRY_AFTER, after);
+    r
+}
+
 /// How long to wait before routing again, if `resp` says nothing ran because the cell can't be
 /// served right now.
 fn unavailable_for(resp: &Response) -> Option<Duration> {
@@ -682,6 +692,7 @@ fn unavailable_for(resp: &Response) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
 
     #[test]
     fn requests_travel_with_their_own_path() {

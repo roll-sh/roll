@@ -74,3 +74,16 @@ echo "$image runs its daemon and its agents as two users"
 docker exec --user 10002 -w /tmp "$name" sh -ec \
   'echo "int main(void) { return 0; }" > ok.c; cc -o ok ok.c; ./ok; ld --version | grep -q mold; command -v cargo c++ cmake pkg-config >/dev/null'
 echo "$image compiles"
+# A bot's commands run sealed there (docs/code/bots.md, "Sealed commands"; agent_host::seal): as the
+# agent user in its home, with no network. Docker's own runtime allows no user namespace, so only
+# under gVisor, as roll's machines run it.
+if [ "$runtime" = runsc ]; then
+  sealed=$(docker exec --user 10002 -w /home/roll/agent "$name" bwrap --ro-bind / / --dev /dev --proc /proc --unshare-net --unshare-pid --die-with-parent \
+    --bind /home/roll/agent /home/roll/agent -- sh -c 'echo hi > sealed.txt && cat sealed.txt && tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d " "' 2>&1) || true
+  if [ "$sealed" != $'hi\nlo' ]; then
+    echo "$image can't seal an agent's commands:" >&2
+    echo "$sealed" >&2
+    exit 1
+  fi
+  echo "$image seals an agent's commands"
+fi
