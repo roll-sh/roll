@@ -12,29 +12,50 @@ type Piece<V> = HashMap<Vec<u8>, V, RandomState>;
 const SPLIT: usize = 8 << 10;
 const PIECES: usize = 256;
 
-pub struct Many<V: Send + 'static> {
-    /// All of them, while they aren't many.
-    one: Piece<V>,
-    /// [`PIECES`] of them afterwards.
-    pieces: Option<Box<[Piece<V>]>>,
+pub enum Many<V: Send + 'static> {
+    One(Piece<V>),
+    /// [`PIECES`] of them, all with one hasher.
+    Pieces(Box<[Piece<V>]>),
 }
 
 impl<V: Send + 'static> Default for Many<V> {
     fn default() -> Many<V> {
-        Many { one: HashMap::new(), pieces: None }
+        Many::One(HashMap::new())
     }
 }
 
 impl<V: Send + 'static> Many<V> {
+    fn pieces(&self) -> &[Piece<V>] {
+        match self {
+            Many::One(one) => std::slice::from_ref(one),
+            Many::Pieces(p) => p,
+        }
+    }
+
     fn of(&self, key: &[u8]) -> &Piece<V> {
-        self.pieces.as_ref().map_or(&self.one, |p| &p[place(self.one.hasher(), key)])
+        match self {
+            Many::One(one) => one,
+            Many::Pieces(p) => &p[place(p[0].hasher(), key)],
+        }
     }
 
     fn of_mut(&mut self, key: &[u8]) -> &mut Piece<V> {
-        match &mut self.pieces {
-            Some(p) => &mut p[place(self.one.hasher(), key)],
-            None => &mut self.one,
+        match self {
+            Many::One(one) => one,
+            Many::Pieces(p) => &mut p[place(p[0].hasher(), key)],
         }
+    }
+
+    /// Where one more key goes.
+    fn with_room(&mut self, key: &[u8]) -> &mut Piece<V> {
+        if let Many::One(one) = self && one.len() >= SPLIT {
+            let mut pieces: Box<[Piece<V>]> = (0..PIECES).map(|_| HashMap::with_hasher(one.hasher().clone())).collect();
+            for (key, value) in one.drain() {
+                pieces[place(pieces[0].hasher(), &key)].insert(key, value);
+            }
+            *self = Many::Pieces(pieces);
+        }
+        self.of_mut(key)
     }
 
     pub fn contains(&self, key: &[u8]) -> bool {
@@ -50,14 +71,7 @@ impl<V: Send + 'static> Many<V> {
     }
 
     pub fn insert(&mut self, key: Vec<u8>, value: V) {
-        if self.pieces.is_none() && self.one.len() == SPLIT {
-            let mut pieces: Box<[Piece<V>]> = (0..PIECES).map(|_| HashMap::with_hasher(self.one.hasher().clone())).collect();
-            for (key, value) in self.one.drain() {
-                pieces[place(pieces[0].hasher(), &key)].insert(key, value);
-            }
-            (self.one, self.pieces) = (HashMap::with_hasher(self.one.hasher().clone()), Some(pieces));
-        }
-        self.of_mut(&key).insert(key, value);
+        self.with_room(&key).insert(key, value);
     }
 
     /// What is there of the key, or this.
@@ -65,17 +79,11 @@ impl<V: Send + 'static> Many<V> {
     where
         V: Default,
     {
-        if self.pieces.is_none() && self.one.len() < SPLIT {
-            return self.one.entry(key).or_default();
-        }
-        if !self.contains(&key) {
-            self.insert(key.clone(), V::default());
-        }
-        self.get_mut(&key).expect("it is there")
+        self.with_room(&key).entry(key).or_default()
     }
 
     pub fn len(&self) -> usize {
-        self.pieces.as_ref().map_or(self.one.len(), |p| p.iter().map(HashMap::len).sum())
+        self.pieces().iter().map(HashMap::len).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -84,8 +92,12 @@ impl<V: Send + 'static> Many<V> {
 
     /// All of them, piece by piece.
     pub fn take(&mut self) -> impl Iterator<Item = (Vec<u8>, V)> + use<V> {
-        let one = std::mem::take(&mut self.one);
-        self.pieces.take().into_iter().flatten().chain([one]).flatten()
+        let (one, pieces) = match self {
+            Many::One(one) => (std::mem::take(one), Box::default()),
+            Many::Pieces(p) => (HashMap::new(), std::mem::take(p)),
+        };
+        *self = Many::default();
+        pieces.into_iter().chain([one]).flatten()
     }
 
     pub fn clear(&mut self) {
@@ -100,7 +112,8 @@ fn place(hasher: &RandomState, key: &[u8]) -> usize {
 
 impl<V: Send + 'static> Drop for Many<V> {
     fn drop(&mut self) {
-        if let Some(pieces) = self.pieces.take() && let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        if let Many::Pieces(p) = self && !p.is_empty() && let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let pieces = std::mem::take(p);
             runtime.spawn_blocking(move || drop(pieces));
         }
     }
@@ -117,9 +130,9 @@ mod tests {
         for n in 0..100_000 {
             assert!(!m.contains(&key(n)));
             m.insert(key(n), n);
-            assert_eq!(m.pieces.is_some(), n >= SPLIT);
+            assert_eq!(matches!(m, Many::Pieces(_)), n >= SPLIT);
         }
-        assert!(m.pieces.as_ref().unwrap().iter().all(|p| p.len() < 1_000));
+        assert!(m.pieces().iter().all(|p| p.len() < 1_000));
         assert_eq!(m.len(), 100_000);
         *m.or_default(key(77_777)) += 1;
         assert!((0..100_000).all(|n| m.get(&key(n)) == Some(&(n + (n == 77_777) as usize))));

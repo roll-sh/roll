@@ -115,6 +115,12 @@ impl<'a> Cx<'a> {
         Ok(())
     }
 
+    /// [`Cx::step`] after every so many rows of a loop that takes them one by one.
+    async fn row(&mut self, rows: &mut usize) -> Result<()> {
+        *rows += 1;
+        if *rows % BATCH == 0 { self.step().await } else { Ok(()) }
+    }
+
     /// Before functions are computed: a statement with long calls has a turn for them. (Whatever it waited for since the last ones, it
     /// has none since then.)
     pub async fn turn(&mut self) -> Result<()> {
@@ -570,13 +576,14 @@ impl Cursor {
                 let mut charge = cx.charge();
                 let mut all = List::new(&cx.budget);
                 let mut round = cx.all(base).await?;
-                let mut rounds = 0;
+                let (mut rounds, mut met) = (0, 0);
                 loop {
                     cx.killer.check()?;
                     // The rows that weren't there before, when that counts.
                     let mut fresh = List::new(&cx.budget);
                     let mut rows = Reader::new(round);
                     while let Some(r) = rows.next().await? {
+                        cx.row(&mut met).await?;
                         if let Some(seen) = &mut seen {
                             let key = row_key(&r, &types)?;
                             if seen.contains(&key) {
@@ -897,11 +904,12 @@ fn self_describing_key(row: &mut [Value], n: &Node) -> Result<Vec<u8>> {
 /// say; without, once.
 async fn combine(op: SetOp, all: bool, left: Arc<Kept>, right: &Query, types: &[Type], cx: &mut Cx<'_>) -> Result<Arc<Kept>> {
     let mut out = List::new(&cx.budget);
-    let mut left = Reader::new(left);
+    let (mut left, mut met) = (Reader::new(left), 0);
     let mut run = Run::new(right);
     if op == SetOp::Union {
         let mut seen = Dedup::new(&cx.budget);
         while let Some(r) = left.next().await? {
+            cx.row(&mut met).await?;
             let new = if all { Some(r) } else { seen.offer(row_key(&r, types)?, r).await? };
             if let Some(r) = new {
                 out.push(r).await?;
@@ -940,6 +948,7 @@ async fn combine(op: SetOp, all: bool, left: Arc<Kept>, right: &Query, types: &[
     }
     let mut given = Many::default();
     while let Some(r) = left.next().await? {
+        cx.row(&mut met).await?;
         let key = row_key(&r, types)?;
         let there = match counts.get_mut(&key) {
             Some(n) if *n > 0 => {
