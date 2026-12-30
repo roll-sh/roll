@@ -72,6 +72,12 @@
   Dockerfile's base images (`RUST_IMAGE`, `NODE_IMAGE`, `DEBIAN_IMAGE`) and the fleet builder's
   (`builder/setup.sh`, `base.sh`) now come from AWS's mirror, `public.ecr.aws`, pinned by digest
   (#2909). deploy/agent's and deploy/code's Dockerfiles still name Docker Hub (not on this path).
+- **AWS's public registry refused the build** (2026-12-30, d75dcb63a4): `docker pull` of BuildKit
+  answered `toomanyrequests: Data limit exceeded` five times in 80 s, before anything was built.
+  It limits pulls without a login by address too. Both registries have the images under the same
+  digests, so each stands in for the other now: `scripts/ci-pull.sh` for BuildKit, `bases.sh` for
+  the Dockerfile's base images (deploy.sh, `builder/publish.sh`), and `builder/setup.sh` and
+  `base.sh` themselves. When a pin moves, check that Docker Hub has the digest as well.
 - **Live:** whatever `deploy/cloud/deploy.sh status` (or `curl https://api.roll.sh/v1/info`, its
   `commit` and `started_at`) says. Merges deploy on their own again since 68c117c (2026-11-28
   18:05 UTC), after 15 days of rollbacks: nine green deploys by 2026-11-29 00:50. On 2026-12-01
