@@ -50,6 +50,8 @@ pub const LARGE: usize = 256;
 pub struct Work {
     host: Option<Arc<dyn Host>>,
     steps: usize,
+    /// Others got the thread for a long text just now, and have it until this one hands back.
+    is_aside: bool,
     /// What the function at work took for its result.
     result: Held,
 }
@@ -93,6 +95,7 @@ impl Work {
         if bytes < 1 << 20 {
             return self.step(1 + bytes / 64);
         }
+        self.is_aside = true;
         if bytes < 16 << 20 {
             self.steps = 0;
             return self.host.as_ref().map_or(Ok(()), |h| h.aside_if_there_is_room());
@@ -106,9 +109,10 @@ impl Work {
     }
 
     /// Before so many bytes are made in one piece: a text is filled or copied, a document's members are sorted. 60 MB take a tenth of a
-    /// second where memory is slow to come: others have the thread meanwhile, and it is never an error.
+    /// second where memory is slow to come: others have the thread meanwhile, and it is never an error. What is made of a long text
+    /// went aside for that ([`Work::before`]), and stays the long call it is.
     pub fn makes(&mut self, bytes: usize) -> Result<()> {
-        if bytes < 4 << 20 {
+        if std::mem::take(&mut self.is_aside) || bytes < 4 << 20 {
             return self.step(1 + bytes / 64);
         }
         self.steps = 0;

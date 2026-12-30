@@ -134,7 +134,7 @@ fn nothing_large_is_built_that_there_is_no_memory_for() {
     }
 }
 
-/// A call that goes through a megabyte in one piece lets others have its thread before it begins, whatever it is.
+/// A call that goes through a megabyte in one piece, or makes several, lets others have its thread before it begins, once.
 #[test]
 fn others_have_the_thread_before_a_long_text() {
     /// If there is room, and in any case.
@@ -170,6 +170,13 @@ fn others_have_the_thread_before_a_long_text() {
         let from = Type::varchar(bytes as u32, Collation::DEFAULT);
         mysql_types::cast::convert_lossy(&text("x".repeat(bytes)), &from, Collation::by_name("latin1_swedish_ci").unwrap(), &mut env).unwrap();
         assert_eq!(seen(), times, "CONVERT of {bytes}");
+    }
+    // And before a long one is made of a short one.
+    for (n, times) in [(MB, [0, 0]), (4 * MB, [1, 0]), (60 * MB, [1, 0])] {
+        let host = Arc::new(Aside::default());
+        let mut env = Env { work: Work::on(host.clone()), max_allowed_packet: 1 << 30, ..Env::default() };
+        call("repeat", &[text("a"), Value::Int(n as i64)], &mut env).unwrap();
+        assert_eq!(host.0.each_ref().map(|n| n.load(Relaxed)), times, "REPEAT to {n}");
     }
 }
 
