@@ -840,8 +840,10 @@ impl Binder<'_> {
         if columns.len() != left.len() {
             return Err(Error::new(1241, format!("Operand should contain {} column(s)", left.len())).into());
         }
-        // `IF(id > 0, 1 / 3, 5.5) NOT IN (SELECT …)` of a change: what a choice hands on of constants has the digits the choice shows.
-        if stands == Stands::Not && is_found && !is_fixed && !anew && !reads_only && self.block().subqueries[query].free && let [e] = &mut left[..] {
+        // `IF(id > 0, 1 / 3, 5.5) NOT IN (SELECT …)` in WHERE, and with IN too in HAVING: what a choice hands on of constants has the digits the
+        // choice shows.
+        let is_chosen = stands == Stands::Not || self.block().clause == "having clause";
+        if is_chosen && is_found && !is_fixed && !anew && self.block().subqueries[query].free && let [e] = &mut left[..] {
             crate::digits::as_chosen(e);
         }
         // (An ENUM is the number of its member beside what is kept.)

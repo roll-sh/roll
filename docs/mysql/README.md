@@ -810,8 +810,8 @@ digits its column shows, and everything else has all of them; so has it here (`d
   - A UNION with a branch that was itself sent, `? / ? <= ALL (SELECT DISTINCT a / b FROM r UNION SELECT ?)`: with a text, a decimal or a double for it an
     ordering compares all digits too, and with a whole number the shown ones, as if it were written (where the UNION reads no
     row around it: see above).
-  - `IF(id > 0, 1 / 3, 5.5) NOT IN (SELECT …)` of an UPDATE or DELETE without ORDER BY and LIMIT: a constant that IF, CASE, COALESCE or GREATEST hands
-    on has the digits the choice shows, 0.3333.
+  - `IF(id > 0, 1 / 3, 5.5) NOT IN (SELECT …)` as a condition of WHERE, and the same with IN or NOT IN in HAVING: a constant that IF, CASE, COALESCE or
+    GREATEST hands on has the digits the choice shows, 0.3333. (Not in an UPDATE or DELETE with an ORDER BY or a LIMIT.)
 
 **Two quotients that show the same digits but aren't equal**, 1/3 and 333333/1000000: which one matches can differ from MySQL, in a SELECT and
 in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always does the above:
@@ -820,6 +820,14 @@ in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always
   0.3333 and 0.333333333 in `c` deletes the second there, and the first here and in larger tables.
 - In a SELECT it compares all digits of the left side once the subquery has as many rows as the table, and then finds fewer.
 - A row that shows the same digits as the row just before it gets that row's answer there (NOT IN, OR, the select list, groups in the subquery).
+  So its answer hangs on the order in which it reads the rows, and with it on ids, statistics and other conditions. Of the same 1,000 rows, some with 1/3,
+  333333/1000000 and 3333/10000, `DELETE FROM t WHERE a / b NOT IN (SELECT c / d FROM r WHERE id < 7)` deletes 880 there, or 830 if the rows have other ids. With
+  `AND g IN (SELECT g FROM r)`, which is true of every row, it's 782, and 680 after five such DELETEs that were rolled back. Here it's always 880.
+- Whether `a / b IN (SELECT c / d …)` beside a join or a second subquery compares the shown digits or all of them is decided there by what the plan costs:
+  the same SELECT over a join finds 7 rows or 20 with other table statistics, and here always 20.
+- **What to do about both**, with the same answer in MySQL for every order of the rows and all statistics we tried: round both sides explicitly,
+  `ROUND(a / b, 4) NOT IN (SELECT ROUND(c / d, 4) …)`, or compare the columns, `NOT EXISTS (SELECT 1 FROM r WHERE a * d = b * c)`. (NOT EXISTS also takes
+  the rows in which `a` or `b` is NULL.)
 - A window function in the subquery of an UPDATE or DELETE with an ORDER BY or a LIMIT is refused there (1235). Here it is done.
 - `optimizer_switch` and hints such as `NO_MERGE` in a DELETE with a join change it there, and nothing here.
 - MySQL contradicts itself, and that isn't copied: `1 / 3 = ALL (SELECT a / b FROM r GROUP BY a / b HAVING COUNT(*) > 0)` and the same with `<> ANY` are
