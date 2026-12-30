@@ -25,7 +25,8 @@ lose commits, acknowledged ones too (the crate's documentation, "One case rests 
 **Not an error:** `garbage collection leaves something alone that a newer release wrote`, or `no garbage is collected here`. During a
 deploy, or after one was taken back, a node may meet a version that it doesn't know (README.md, "What a release may write"). It
 deletes nothing that this may concern, and the metric doesn't count it. A node that knows the version collects it. Look into it
-only if it's still there days after the last deploy: then a release wrote what the one before couldn't read.
+only if it's still there days after the last deploy: then a release wrote what the one before couldn't read. With `no garbage is
+collected here` that is all garbage of both products, and so far nothing but this line in the log says so.
 
 ## What it means meanwhile
 

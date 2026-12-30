@@ -252,7 +252,11 @@ impl State {
         // Before anything else in it: of a newer one that may be anything.
         let format = v.get("v").and_then(serde_json::Value::as_u64).map(|v| u32::try_from(v).unwrap_or(u32::MAX));
         Newer::check("the database's state", format, FORMAT).map_err(anyhow::Error::from)?;
-        serde_json::from_value(v.clone()).map_err(|e| Error::Corrupt(format!("the database's state: {e}")))
+        let state: State = serde_json::from_value(v.clone()).map_err(|e| Error::Corrupt(format!("the database's state: {e}")))?;
+        if state.v != FORMAT {
+            return Err(Error::Corrupt(format!("the database's state has format {}, this version reads {FORMAT}", state.v)));
+        }
+        Ok(state)
     }
 
     pub fn stack(&self) -> Result<Stack> {

@@ -83,7 +83,11 @@ impl Catalog {
         let changes = self.read.changes.load(Ordering::Acquire);
         let Some((mut r, mut bytes)) = self.read_sized::<Relation>(&keys::relation(schema, name)).await? else { return Ok(None) };
         if let Relation::Table(t) = &mut r {
-            let (mut stats, more) = self.read_sized::<Stats>(&keys::stats(t.id)).await?.unwrap_or_default();
+            let (mut stats, more) = match self.read_sized::<Stats>(&keys::stats(t.id)).await {
+                // Only a guess, which can be made anew.
+                Err(e) if e.message == NEWER => Default::default(),
+                read => read?.unwrap_or_default(),
+            };
             bytes += more;
             stats.rows = row_estimate(&self.db, t).await?;
             stats = self.looked_at(t, stats).await?;
@@ -565,8 +569,10 @@ pub fn parse<T: Definition>(b: &[u8]) -> Result<T> {
 /// nothing is wrong with what is stored.
 fn newer(e: Newer) -> Error {
     tracing::warn!(error = %e, "mysql: a definition isn't read on this node");
-    Error::new(1030, "A newer release of roll wrote this definition, and the node that serves the database just now doesn't know it. Nothing was done; try again later")
+    Error::new(1030, NEWER)
 }
+
+const NEWER: &str = "A newer release of roll wrote this definition, and the node that serves the database just now doesn't know it. Nothing was done; try again later";
 
 /// The catalog isn't what we wrote: the server's code for a damaged dictionary.
 fn broken(why: &str) -> Error {

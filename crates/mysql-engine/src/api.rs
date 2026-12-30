@@ -51,6 +51,7 @@ impl Login {
 
 /// The client's capabilities that change what a statement does or answers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClientOptions {
     /// `CLIENT_FOUND_ROWS`: an UPDATE's affected rows are those it matched.
     pub found_rows: bool,
@@ -67,7 +68,7 @@ pub struct ClientOptions {
 /// Whose privileges a session has (docs/databases/mysql-users.md). `mysql-server` checked the password
 /// against the control plane's catalog already: no database wakes for a wrong one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Access {
     /// All that a customer may do, and nothing the database's accounts say: roll's own requests.
     Full,
@@ -526,6 +527,7 @@ pub struct Asleep {
 
 /// A user variable's value as text, and what makes it that value again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) enum StoredVariable {
     Null,
     Int(i64),

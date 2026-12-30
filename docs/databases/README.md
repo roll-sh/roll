@@ -674,7 +674,10 @@ the next one stored.
   writes it.** A version that a node doesn't know is refused with an error that says so (`tenant_log::Newer`): it isn't guessed
   at, and nothing of it is written back. Clients hear that the database can't be opened just now, and nobody that it is damaged.
 - **A connection that goes from node to node** speaks a new version only once every node understands it, and until then both
-  are accepted.
+  are accepted. (`Resume::decode` takes only the one there is today. Whoever makes another teaches it both first.)
+- **Who changes the manifest of a database that somebody else owns leaves its version as it is** (a change of retention, a
+  branch made of it, the garbage collection). With a higher one an older node that serves the database would give it up, though
+  nobody has taken it over.
 - **A new field, a new kind of a thing or a new name for one is a new version too.** So is a new session variable, or a new
   value of one that has a list: a sleeping session takes it along to other nodes.
 - **What has been written stays readable for good.** A branch, a restore or a database that sleeps for a year may lead to it.
@@ -686,10 +689,10 @@ Which version says what:
 
 | Number | It covers | None means |
 | --- | --- | --- |
-| `v` in a tenant's manifest (`tenant-log`, `manifest::KNOWS`) | the manifest, and the segments, indexes, lists and stored states it leads to. A node that doesn't know it refuses before it takes the database over. A release that writes a new segment or index raises it for every tenant whose frames are in there | 1 |
+| `v` in a tenant's manifest (`tenant-log`, `manifest::KNOWS`) | the manifest, and the segments, indexes, lists and stored states it leads to. A node that doesn't know it refuses before it takes the database over. A release that writes a new segment or index raises it for every tenant whose frames are in there, **and in every manifest that lets go of keys which are noted there**, a deleted tenant's too: a note also says how long a key has to stay, and a node that can't read it deletes the key too early unless the manifest stops it | 1 |
 | `v` in an index of the log, and in the garbage collection's book | itself: both are read without a manifest | 1 |
-| `format` in kv-store's state | tables, their indexes and filters | |
-| the kind of an entry in kv-store's log: 0-2, 16, 17. The next one that is free is **18** | itself. A database that never flushed has nothing but its log, so what the state's number announces needs a new kind there too | |
+| `format` in kv-store's state | tables, their indexes and filters, and large values | |
+| the kind of an entry in kv-store's log: 0-2, 16, 17. The next one that is free is **18** | itself. A database that never flushed has nothing but its log, so what the state's number announces needs a new kind there too. **3 is kept for a fourth kind of value**: a table's entry has only two bits for that, so it would be 3 in the log and in tables, with a new `format` | |
 | `v` in sqlite-store's state, and the kind of a commit in its log (1, 2) | layers and their indexes; the commit. New layers need both, as kind 2 names layers | |
 | `v` in front of each of MySQL's definitions, from 2 on: `{"v":2,"is":…}` (`mysql-engine`, `catalog/store.rs`) | itself, and how its table's rows and keys are written | 1 |
 | `rules` in an index's and a partitioning's definition (`catalog::RULES`) | the rules its keys were made by, those of the last point above | 1 |
@@ -698,7 +701,8 @@ Which version says what:
 There is no number for a whole MySQL database. A release that needs one can bring it in with a kind of entry of its own: every
 node since this rule refuses that. An index whose `rules` are lower than the rules in force has to be built anew before it is used;
 nothing does that yet. **Until it does, whoever repairs a function that an index or a partition may be made with has to say in the
-release which indexes to drop and add again.** (`ALTER TABLE … FORCE` and `OPTIMIZE TABLE` rebuild nothing here.)
+release which indexes to drop and add again.** (`ALTER TABLE … FORCE` and `OPTIMIZE TABLE` rebuild nothing here.) So an index over a number as a text, `KEY ((CONCAT(d)))`,
+that was made on a test installation before 30 December 2026 has to be dropped and added again: some long ones are other texts now.
 
 **Fences never change**: the segment `TLS1` with nothing but `fences`, each with its two fields. They have to stop an owner of
 any release there ever was.

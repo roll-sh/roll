@@ -1,7 +1,6 @@
 //! Rows, keys and the collations' weights are what they were (docs/databases/README.md, "What a release may write"): a row that can't be
 //! read is a table lost, and a key that comes out otherwise is a row its index doesn't find.
 
-use bytes::Bytes;
 use kept_formats::{Kept, kept};
 use mysql_types::codec::{KeyPart, Prefix, decode, decode_key, encode, encode_key, encode_pieces, key_holds_value};
 use mysql_types::temporal::{MICROS, parse_datetime};
@@ -24,7 +23,7 @@ fn document() -> Json {
     let list = vec![
         Json::Null, Json::Bool(false), Json::Bool(true), Json::Int(-5), Json::UInt(u64::MAX), Json::Double(0.1), Json::Decimal(decimal("-12.340")),
         Json::string("é\0"), Json::Date(moment("2024-02-29")), Json::Time(Time(-1_500_000)), Json::DateTime(moment("2024-02-29 01:02:03.000004")),
-        Json::Opaque(252, Bytes::from_static(&[0, 255])), Json::Array(Vec::new()), Json::object(Vec::new()),
+        Json::Opaque(252, vec![0, 255].into()), Json::Array(Vec::new()), Json::object(Vec::new()),
     ];
     // (A text longer than one byte says.)
     Json::object(vec![("list".into(), Json::Array(list)), ("b".into(), Json::string("x".repeat(300))), ("aa".into(), Json::Int(1))])

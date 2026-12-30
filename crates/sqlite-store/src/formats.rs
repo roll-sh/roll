@@ -119,6 +119,9 @@ fn what_a_newer_release_wrote_is_refused() {
     }
     newer(frame::decode(&Bytes::from_static(&[3, 0, 1])).map(|_| ()).unwrap_err());
     // Damage is still that.
-    assert!(matches!(State::read(&serde_json::json!({ "v": 1, "base": "x" })), Err(crate::Error::Corrupt(_))));
+    let zero = State { v: 0, ..Default::default() };
+    for state in [serde_json::json!({ "v": 1, "base": "x" }), serde_json::json!({}), serde_json::to_value(&zero).unwrap()] {
+        assert!(matches!(State::read(&state), Err(crate::Error::Corrupt(_))), "{state}");
+    }
     assert!(matches!(frame::decode(&Bytes::from_static(&[0, 0, 1])), Err(crate::Error::Corrupt(_))));
 }

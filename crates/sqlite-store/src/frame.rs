@@ -33,7 +33,8 @@ pub(crate) enum Frame {
     Layers(Spilled),
 }
 
-/// A transaction larger than memory: its pages are in these layers, the newest first.
+/// A transaction larger than memory: its pages are in these layers, the newest first. (A reader passes over a field it doesn't know, here and in
+/// [`Meta`]: only the recorded files stop whoever adds one without another kind of commit.)
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Spilled {
     pub count: u32,

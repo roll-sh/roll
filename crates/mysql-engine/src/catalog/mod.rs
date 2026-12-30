@@ -20,7 +20,15 @@ use std::sync::Arc;
 /// words of a FULLTEXT index, what the expressions of functional indexes and partitions answer. An index made by others doesn't find
 /// its rows, so one that a newer release made isn't touched here. If they change, a release first has to know the new ones, and one
 /// that has lower ones has to be built anew before it is used (docs/databases/README.md, "What a release may write").
+///
+/// Whoever raises this: CREATE TABLE … LIKE and an ALTER that copies the rows take the definition over, with the rules of the old
+/// keys, and make new ones. They have to set [`rules_now`] then, as those do that make an index or divide a table.
 pub const RULES: u32 = 1;
+
+/// What the definition says of keys that are made now. (Of the first rules nothing.)
+pub fn rules_now() -> Option<u32> {
+    Some(RULES).filter(|r| *r > 1)
+}
 
 /// What is kept as JSON in the store.
 pub trait Definition: serde::de::DeserializeOwned {

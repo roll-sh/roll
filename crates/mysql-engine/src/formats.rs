@@ -198,8 +198,9 @@ fn a_sleeping_connection() {
     let all: Vec<_> = [least, full.clone()].into_iter().chain(access.map(|a| Asleep { login: login(a, on), ..full.clone() })).collect();
     holds("asleep", 1, &all);
     // What a newer release adds isn't passed over: the node it came from offers the connection to another.
-    for more in ["", "/login"] {
-        let mut json = serde_json::to_value(&full).unwrap();
+    // (The last one is an account's, and its sixth variable a text.)
+    for more in ["", "/login", "/login/options", "/login/access/account", "/user_variables/5/1/Text"] {
+        let mut json = serde_json::to_value(all.last().unwrap()).unwrap();
         json.pointer_mut(more).unwrap()["more"] = 1.into();
         assert!(serde_json::from_value::<Asleep>(json).is_err(), "{more}");
     }
@@ -254,11 +255,32 @@ CREATE PROCEDURE p (IN a INT) SELECT a + COUNT(*) FROM parents;
 CREATE FUNCTION f (a INT) RETURNS INT DETERMINISTIC RETURN a * 2;
 CREATE EVENT later ON SCHEDULE AT '2099-01-01 00:00:00' DISABLE DO DELETE FROM bare";
 
-const TABLES: [&str; 10] = ["every", "texts", "bare", "ranges", "lists", "hashes", "in_lines", "by_key", "by_line", "parents"];
+/// Values that are written in pieces, the other ways to divide a table, other keys to keep its rows by, and other character sets.
+const MORE: &str = "CREATE TABLE large (id INT PRIMARY KEY, t LONGTEXT, j JSON);
+INSERT INTO large VALUES (1, REPEAT('a large text ', 25000), JSON_OBJECT('a', REPEAT('in a document ', 22000), 'b', 1));
+CREATE TABLE range_columns (id INT, v VARCHAR(10), d DATE, KEY v (v)) PARTITION BY RANGE COLUMNS (v, d)
+    (PARTITION a VALUES LESS THAN ('v5', '2005-01-01'), PARTITION b VALUES LESS THAN ('v8', MAXVALUE), PARTITION c VALUES LESS THAN (MAXVALUE, MAXVALUE));
+CREATE TABLE list_by (id INT) PARTITION BY LIST (id % 3) (PARTITION zero VALUES IN (0), PARTITION rest VALUES IN (1, 2));
+CREATE TABLE sub_key (id INT, v VARCHAR(10)) PARTITION BY RANGE (id) SUBPARTITION BY KEY (v) SUBPARTITIONS 3 (PARTITION a VALUES LESS THAN (6), PARTITION b VALUES LESS THAN MAXVALUE);
+CREATE TABLE by_unique (a INT NOT NULL, b VARCHAR(10) NOT NULL, c INT, UNIQUE KEY ab (b, a), KEY c (c));
+CREATE TABLE sets (u VARCHAR(10) CHARACTER SET utf16, a VARCHAR(10) COLLATE utf8mb4_0900_as_cs, b VARCHAR(10) COLLATE utf8mb4_0900_bin, k VARBINARY(10), n INT, PRIMARY KEY (n DESC, k), KEY u (u), KEY a (a), KEY b (b));
+INSERT INTO range_columns SELECT id, CONCAT('V', id), MAKEDATE(2000 + id, 1) FROM ten;
+INSERT INTO list_by SELECT id FROM ten;
+INSERT INTO sub_key SELECT id, CONCAT('é', id) FROM ten;
+INSERT INTO by_unique SELECT id, CONCAT('u', id % 4), id % 3 FROM ten;
+INSERT INTO sets SELECT CONCAT('é😀', id), CONCAT('É', id), CONCAT('é ', id), CONCAT(id, x'00FF'), id % 5 FROM ten";
+
+/// Numbers as texts, in the keys of functional indexes.
+const NUMBERS: &str = "CREATE TABLE numbers (d DOUBLE, f FLOAT, n DECIMAL(12,3), KEY d ((CONCAT(d))), KEY f ((CONCAT(f))), KEY n ((CONCAT(n))));
+INSERT INTO numbers VALUES (1e20, 1e20, 1.5), (1e-7, 1e-7, 0), (0.1, 0.1, -12.345), (1e15, 1e15, 3), (123456789012345678, 16777216, 1), (-0.0001, 3.4e38, 2), (1e300, 1e-30, 4), (0, 123456.7, 5)";
+
+const TABLES: [&str; 17] = [
+    "every", "texts", "bare", "ranges", "lists", "hashes", "in_lines", "by_key", "by_line", "parents", "large", "range_columns", "list_by", "sub_key", "by_unique", "sets", "numbers",
+];
 
 async fn make(c: &mut Client) {
     let ten = "CREATE TABLE ten (id INT PRIMARY KEY); INSERT INTO ten VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)";
-    for one in [ten, EVERY, OTHERS].iter().flat_map(|all| all.split(";\n").flat_map(|s| s.split("; "))) {
+    for one in [ten, EVERY, OTHERS, MORE, NUMBERS].iter().flat_map(|all| all.split(";\n").flat_map(|s| s.split("; "))) {
         let said = c.run(one).await;
         assert!(said.starts_with("ok"), "{one}: {said}");
     }
@@ -279,6 +301,8 @@ async fn answers(c: &mut Client) -> Vec<String> {
         "every WHERE MATCH (tx, v) AGAINST ('fox')", "every WHERE MATCH (tx) AGAINST ('mpe')", "every WHERE v = 'long'", "texts WHERE de = 'oel'", "texts WHERE es > 'luz'", "texts WHERE ja = 'かー'", "texts WHERE zh > '啊'",
         "texts WHERE g = 'e'", "texts WHERE u = 'SS'", "texts WHERE b = 'a'", "texts WHERE l = 'e'", "ranges WHERE v = 'v1'", "ranges WHERE d = '2004-01-07'", "hashes WHERE id = 55", "in_lines WHERE id = 66", "by_line WHERE v = 'Ä7'",
         "by_key WHERE id = 3 AND v = 'VÉ3' AND d = '2024-01-01 00:00:00.123' AND n = 0.75 AND f = 1", "parents WHERE up = 2",
+        "range_columns WHERE v = 'v5'", "sub_key WHERE v = 'E7'", "by_unique WHERE b = 'U1' AND a = 5", "by_unique WHERE c = 2", "sets WHERE u = 'é😀3'", "sets WHERE a = 'É4'", "sets WHERE b = 'é 5'", "sets WHERE n = 2",
+        "numbers WHERE CONCAT(d) = CONCAT(1e20)", "numbers WHERE CONCAT(f) = '0.1'", "numbers WHERE CONCAT(n) = '1.500'",
     ];
     asked.extend(rows.map(|r| format!("SELECT * FROM {r}")));
     let more = ["SELECT * FROM seen", "CALL p(1)", "SELECT f(4)", "SHOW CREATE VIEW seen", "SHOW CREATE EVENT later", "SHOW CREATE FUNCTION f", "SELECT TRIGGER_NAME, ACTION_STATEMENT FROM information_schema.TRIGGERS"];
@@ -296,6 +320,15 @@ async fn answers(c: &mut Client) -> Vec<String> {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     all
+}
+
+/// What is under a key; of a large value its two ends, how long it is, and its SHA-256.
+fn shown(v: &[u8]) -> Vec<u8> {
+    use roll_crypto::sha2::{Digest, Sha256};
+    match v.len() {
+        ..2000 => v.to_vec(),
+        n => [&v[..100], &v[n - 100..], &(n as u64).to_be_bytes(), &Sha256::digest(v)[..]].concat(),
+    }
 }
 
 /// A whole database as an earlier release left it: all of its rows are found, by each of their indexes; and today's code puts the same
@@ -321,7 +354,7 @@ async fn a_database_that_an_earlier_release_left() {
             }
             entries.extend(batch.iter().map(|(k, v)| {
                 let key: String = k.iter().map(|b| format!("{b:02x}")).collect();
-                (key, if kind == 16 { v.to_vec() } else { Vec::new() })
+                (key, if kind == 16 { shown(v) } else { Vec::new() })
             }));
         }
     }
@@ -342,6 +375,16 @@ async fn a_database_that_an_earlier_release_left() {
         assert!(c.run("INSERT INTO every (v) VALUES ('ÄPFEL')").await.starts_with("1062 "));
         assert_eq!(c.run("DELETE FROM parents WHERE id = 1; SELECT COUNT(*) FROM parents").await, "ok 1\n0");
     }
+}
+
+/// What CONCAT makes of numbers whose text is longer than it may be: functional indexes and partitions have it in their keys. (Before 30
+/// December 2026 these were other texts. Nobody had such an index then: this is the first version.)
+#[tokio::test(flavor = "multi_thread")]
+async fn long_numbers_as_texts() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE t (id INT PRIMARY KEY, d DOUBLE, f FLOAT); INSERT INTO t VALUES (1, 1.2345678901234567e-7, -1.23457e-5), (2, -1.7976931348623157e308, 1.17549e-38), (3, -0.00012345678901234567, -123457e10)").await;
+    of("long-numbers").same(1, c.run("SELECT CONCAT(d), CONCAT(d + 0), CONCAT(f), CONCAT(f + 0) FROM t ORDER BY id").await.as_bytes());
 }
 
 /// Where everything is, by its key.
@@ -391,7 +434,16 @@ async fn a_table_with_an_index_of_a_newer_release_isnt_touched() {
     change.put_table(new, Some(old)).await.unwrap();
     change.commit().await.unwrap();
     drop(c);
-    let s = s.restart().await;
+    // And of the other table only what was counted for the planner: that is a guess, and no reason to refuse it.
+    let Relation::Table(other) = &*s.engine.catalog.relation("test", "other").await.unwrap().unwrap() else { panic!("a table") };
+    s.engine.close().await.unwrap();
+    let db = s.store.open(support::TENANT).await.unwrap();
+    let tx = db.begin(TxOptions::default()).unwrap();
+    tx.load(keys::stats(other.id).into(), Some(br#"{"v":2,"is":"counted otherwise"}"#[..].into())).await.unwrap();
+    tx.commit().await.unwrap();
+    db.close().await.unwrap();
+    let mut s = s;
+    s.engine = s.open().await.unwrap();
     let mut c = s.connect(Some("test")).await;
     let all = [
         "SELECT * FROM t", "INSERT INTO t VALUES (2, 'b')", "UPDATE t SET v = 'c'", "DELETE FROM t", "ALTER TABLE t DROP INDEX v", "ALTER TABLE t ADD COLUMN w INT", "TRUNCATE t", "DROP TABLE t",
