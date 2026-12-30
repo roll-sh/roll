@@ -35,7 +35,9 @@ pub(crate) fn checks_now(rules: &TableRules, ctx: &ExecCtx) -> Result<std::rc::R
     if let Some(known) = ctx.checks_now.borrow().get(&t.oid) {
         return Ok(known.clone());
     }
-    let bound = Binder::new(ctx, Vec::new()).as_bound(|b| b.bound_checks(t, true))?.0;
+    let mut b = Binder::new(ctx, Vec::new());
+    b.for_a_row = true;
+    let bound = b.as_bound(|b| b.bound_checks(t, true))?.0;
     let bound = std::rc::Rc::new(bound);
     ctx.checks_now.borrow_mut().insert(t.oid, bound.clone());
     Ok(bound)
@@ -51,6 +53,7 @@ pub(crate) fn domain_now(rules: &TableRules, i: usize, ctx: &ExecCtx) -> Result<
     }
     let mut b = Binder::new(ctx, Vec::new());
     b.late_domain = Some(None);
+    b.for_a_row = true;
     let bound = b.as_bound(|b| b.domain_coerce(d))?;
     ctx.domains_now.borrow_mut().insert(at, bound.clone());
     Ok(bound)
@@ -392,9 +395,12 @@ impl Binder<'_, '_> {
         let folds = self.fold_err.take();
         let defer = std::mem::replace(&mut self.defer_fold, false);
         let sess = self.ctx.sess;
-        let frames = std::mem::take(&mut *sess.frames.borrow_mut());
+        // (While a row is checked, that context is there: a notice has it now or never.)
+        let frames = (!self.for_a_row).then(|| std::mem::take(&mut *sess.frames.borrow_mut()));
         let r = f(self);
-        *sess.frames.borrow_mut() = frames;
+        if let Some(frames) = frames {
+            *sess.frames.borrow_mut() = frames;
+        }
         (self.fold_err, self.defer_fold) = (folds, defer);
         match r {
             Err(e) if of_the_definition(&e) => {
@@ -445,8 +451,8 @@ impl Binder<'_, '_> {
             let bound = self.bind_late(|b| b.bind_def_at(Place::Check(t), d));
             let mut e = match bound {
                 Ok(e) => e.unwrap_or_else(|e| {
-                    let code = e.code;
-                    crate::sql::expr::raising_as(e, code, DataType::Bool)
+                    let (code, whole) = (e.code, self.for_a_row && e.stacked);
+                    crate::sql::expr::raising_within(e, code, DataType::Bool, whole)
                 }),
                 Err(e) => {
                     (self.skip_procs, self.ran_body) = (skip, ran);

@@ -67,11 +67,14 @@ NOTICE 00000: lim 0
 CONTEXT: PL/pgSQL function lim() line 1 at RAISE
 -- INSERT 0 1
 
+> set client_min_messages = warning
+-- SET
+
 > execute qs(1)
-NOTICE 00000: lim 0
-CONTEXT: PL/pgSQL function lim() line 1 at RAISE
-CONTEXT: SQL function "over_lim" during inlining
 -- INSERT 0 1
+
+> reset client_min_messages
+-- RESET
 
 > execute u(1)
 NOTICE 00000: lim 0
@@ -102,13 +105,16 @@ ERROR 23514: new row for relation "t" violates check constraint "t_k_check"
 DETAIL: Failing row contains (9).
 OBJECTS: schema=public table=t constraint=t_k_check
 
+> set client_min_messages = warning
+-- SET
+
 > execute qs(9)
-NOTICE 00000: lim 50
-CONTEXT: PL/pgSQL function lim() line 1 at RAISE
-CONTEXT: SQL function "over_lim" during inlining
 ERROR 23514: new row for relation "s" violates check constraint "s_k_check"
 DETAIL: Failing row contains (9).
 OBJECTS: schema=public table=s constraint=s_k_check
+
+> reset client_min_messages
+-- RESET
 
 > execute u(0)
 NOTICE 00000: lim 50

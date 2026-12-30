@@ -2582,6 +2582,11 @@ pub fn raising(err: Error, ty: DataType) -> Expr {
 
 /// `raising`, with SQLSTATE `code`.
 pub fn raising_as(err: Error, code: &'static str, ty: DataType) -> Expr {
+    raising_within(err, code, ty, false)
+}
+
+/// `raising_as`; `whole`: `err` was raised where it is raised again, and lists all that runs there in its CONTEXT.
+pub fn raising_within(err: Error, code: &'static str, ty: DataType, whole: bool) -> Expr {
     fn raise(args: &[Value], _: &FnCtx) -> Result<Value> {
         let text = |i: usize| args.get(i).and_then(Value::as_str).map(str::to_string);
         let code = match text(0).as_deref() {
@@ -2601,6 +2606,7 @@ pub fn raising_as(err: Error, code: &'static str, ty: DataType) -> Expr {
         if let (Some(q), Some(at)) = (text(6), text(7).and_then(|p| p.parse().ok())) {
             e.objects_mut().internal = Some((at, q));
         }
+        e.stacked = args.len() > 8;
         Err(e)
     }
     let def = FuncDef {
@@ -2633,10 +2639,13 @@ pub fn raising_as(err: Error, code: &'static str, ty: DataType) -> Expr {
         text(Some(err.message)),
         text(err.detail),
     ];
-    if err.hint.is_some() || err.context.is_some() || internal.is_some() {
+    if whole || err.hint.is_some() || err.context.is_some() || internal.is_some() {
         args.extend([None, err.hint.map(String::from), err.context.map(String::from)].map(text));
         let (at, query) = internal.unzip();
         args.extend([query, at.map(|p| p.to_string())].map(text));
+    }
+    if whole {
+        args.push(text(None));
     }
     Expr::Call(Arc::new(def), args, ty)
 }

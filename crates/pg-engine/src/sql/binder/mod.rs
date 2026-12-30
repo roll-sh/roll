@@ -1305,6 +1305,8 @@ pub struct Binder<'b, 'a> {
     pub(crate) open_domains: Vec<u32>,
     /// Domains' CHECKs that can't be bound fail the first value, not the statement (`bind_late`): the error of one is kept here.
     pub(crate) late_domain: Option<Option<Error>>,
+    /// The definitions are bound for a row that is being written, not for a plan (`checks_now`, `domain_now`).
+    pub(super) for_a_row: bool,
     /// The body of an immutable SQL function was run for its value as something was bound.
     pub(crate) ran_body: bool,
     /// Where the text being bound starts in the definition's (`Function::body_at`).
@@ -1500,6 +1502,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             view_texts: Vec::new(),
             open_domains: Vec::new(),
             late_domain: None,
+            for_a_row: false,
             ran_body: false,
             definer: None,
             rls_stack: Vec::new(),

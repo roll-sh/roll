@@ -1981,7 +1981,7 @@ impl Binder<'_, '_> {
                 let place = super::place::Place::Domain(&d.base, over);
                 let Some(late) = &mut late else { return Ok((name, self.bind_def_at(place, &sql)?)) };
                 let e = self.bind_late(|b| b.bind_def_at(place, &sql))?.unwrap_or_else(|e| {
-                    let raising = crate::sql::expr::raising_as(e.clone(), e.code, DataType::Bool);
+                    let raising = crate::sql::expr::raising_within(e.clone(), e.code, DataType::Bool, self.for_a_row && e.stacked);
                     late.get_or_insert(e);
                     raising
                 });
