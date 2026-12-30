@@ -188,9 +188,10 @@ pub struct Front {
     through: Through,
 }
 
-/// The connections that only pass through this node, on their way to another one's database.
+/// The connections on this node, and those that only pass through it, on their way to another one's database.
 #[derive(Default)]
 struct Through {
+    /// All of them: one may begin to pass through at any moment.
     count: AtomicUsize,
     /// This node stops: each ends once nobody waits for anything on it.
     leaving: CancellationToken,
