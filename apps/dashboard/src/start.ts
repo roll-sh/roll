@@ -1,5 +1,6 @@
 import { createCsrfMiddleware, createMiddleware, createStart } from "@tanstack/react-start";
 import { ROLL_API } from "@/lib/roll-api";
+import { isTyped } from "@/lib/public-pages";
 import { openedIn } from "@/lib/repo-in-project";
 import { hintIn } from "@/lib/signed-in-hint";
 
@@ -59,11 +60,12 @@ const contentSecurityPolicy = createMiddleware().server(async ({ request, next, 
   const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
   // With it, whether the browser says it's signed in (lib/signed-in-hint.ts): the session cookie is
   // the API host's alone, so routes decide from this (`signedInHint()`, public-pages.ts) before they render.
+  // Whether `/` was typed or followed to decides what it shows (`homeOrApp`).
   // The project a repository was opened from (lib/repo-in-project.ts) is the browser's to say too.
   // And what the page will read first, for its HTML to ask for (lib/html-asks.ts): signed out it would only hear no.
   const cookies = request.headers.get("cookie");
   const signedIn = hintIn(cookies);
-  const result = await next({ context: { nonce, signedIn, repos: openedIn(cookies), asks: signedIn ? ([] as string[]) : undefined } });
+  const result = await next({ context: { nonce, signedIn, typed: isTyped(request.headers), repos: openedIn(cookies), asks: signedIn ? ([] as string[]) : undefined } });
   const policy = [
     "default-src 'self'",
     `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'`,

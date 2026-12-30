@@ -1,4 +1,4 @@
-import { Bell, Cable, ChartNoAxesColumn, ChevronsUpDown, CircleUserRound, Download, KeyRound, LogOut, Plus, Settings, UserRound, Users } from "lucide-react";
+import { Bell, Cable, ChartNoAxesColumn, ChevronsUpDown, CircleUserRound, Globe, KeyRound, LogOut, Plus, Settings, UserRound, Users } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import { useCallback, useRef, useState, type KeyboardEvent } from "react";
 import { useSession } from "@/lib/accounts-session";
@@ -14,6 +14,7 @@ import { useShownOwner } from "../agents/use-connection";
 import { openGatewayMe } from "../agents/gateway/popup-state";
 import { useDismiss, walkArrows } from "@/components/menu-keys";
 import { signOutHere } from "../sign-out-here";
+import { DownloadApp } from "./download-app";
 import { formatUsd } from "@/lib/billing-api";
 import { useContextBilling } from "@/lib/billing-summary";
 
@@ -152,10 +153,11 @@ export function AccountMenu() {
         >
           <Settings className="size-3.5" /> Agent settings
         </button>
-        {/* Not on a phone, nor in the app itself. */}
-        <Link href="/download" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg max-md:hidden desktop:hidden`}>
-          <Download className="size-3.5" /> Get the desktop app
+        {/* What roll.sh shows everyone; typed, that address comes here. The app has no use for it. */}
+        <Link href="/" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg desktop:hidden`}>
+          <Globe className="size-3.5" /> Homepage
         </Link>
+        <DownloadApp onPick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`} />
         <button
           onClick={() => {
             setOpen(false);
