@@ -3035,6 +3035,7 @@ impl Binder<'_, '_> {
         }
         let rv = s.relation.as_ref().unwrap();
         let (t, view) = self.dml_target(rv, &verbs, true)?;
+        self.scans(&t);
         // DO NOTHING needs SELECT on the target (transformMergeStmt), so that some
         // privilege is always checked.
         if whens.iter().any(|w| merge_cmd(w) == pb::CmdType::CmdNothing) {
@@ -3479,8 +3480,8 @@ impl Binder<'_, '_> {
                 let Some(child) = self.cat.table(oid).cloned() else {
                     continue;
                 };
-                // (Another session's temporary child isn't one.)
-                if child.partkey.is_some() || child.temporary && Some(child.schema) != my_temp {
+                // (Another session's temporary child isn't one: `inherit::expand`.)
+                if child.partkey.is_some() || child.temporary && Some(child.schema) != my_temp && !(t.temporary && t.partkey.is_some()) {
                     continue;
                 }
                 members.push(self.merge_member(t, &child, &rules, &actions)?);
@@ -3634,6 +3635,7 @@ impl Binder<'_, '_> {
     fn bind_update_body(&mut self, s: &pb::UpdateStmt) -> Result<(Plan, Vec<OutCol>)> {
         let rv = s.relation.as_ref().unwrap();
         let (t, view) = self.dml_target(rv, &["update"], false)?;
+        self.scans(&t);
         let alias = rv
             .alias
             .as_ref()
@@ -3830,6 +3832,7 @@ impl Binder<'_, '_> {
     fn bind_delete_body(&mut self, s: &pb::DeleteStmt) -> Result<(Plan, Vec<OutCol>)> {
         let rv = s.relation.as_ref().unwrap();
         let (t, view) = self.dml_target(rv, &["delete from"], false)?;
+        self.scans(&t);
         let alias = rv
             .alias
             .as_ref()

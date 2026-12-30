@@ -22,6 +22,7 @@ mod kept;
 pub mod parscan;
 pub mod partial;
 pub mod planref;
+pub(crate) mod others;
 pub mod nodes;
 pub mod scan;
 pub mod pghash;
@@ -883,6 +884,8 @@ pub struct ExecCtx<'a> {
     /// Inheritance children the statement planned that were dropped while it waited for
     /// their locks (find_inheritance_children leaves them out): scanned as empty.
     pub gone_rels: RefCell<std::collections::HashSet<u32>>,
+    /// Plans that scan other sessions' temporary tables, opened as copies.
+    pub others: RefCell<Vec<others::Copied>>,
     /// The partitions rows were routed to that had changed by the time they were locked (`dml::route_row`).
     /// (None: none had, as in most statements.)
     pub routes_now: RefCell<Option<Box<RoutesNow>>>,
@@ -1523,6 +1526,7 @@ impl<'a> ExecCtx<'a> {
             sys_cols: RefCell::default(),
             closed_asked: RefCell::default(),
             gone_rels: RefCell::default(),
+            others: RefCell::default(),
             routes_now: RefCell::default(),
             leaves_held: Cell::default(),
             epq: RefCell::new(None),
@@ -1754,6 +1758,7 @@ impl<'a> ExecCtx<'a> {
             sys_cols: RefCell::default(),
             closed_asked: RefCell::default(),
             gone_rels: RefCell::default(),
+            others: RefCell::default(),
             routes_now: RefCell::default(),
             leaves_held: Cell::default(),
             epq: RefCell::new(None),

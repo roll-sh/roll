@@ -4740,6 +4740,9 @@ pub fn insert_prepared(
     ctx: &ExecCtx,
 ) -> Result<Inserted> {
     let t = &rules.table;
+    if super::others::barred(t, ctx) {
+        return Err(crate::sql::binder::perms::others_temporary("access"));
+    }
     // A postgres_fdw foreign table: the row goes to the remote server.
     if t.foreign.is_some() && crate::ext::postgres_fdw::scan::is_postgres_fdw(&ctx.catalog(), t) {
         crate::ext::postgres_fdw::modify::check_routed_capture()?;
@@ -5888,6 +5891,7 @@ impl InsertNode {
             && rules.view_checks.is_empty()
             && rules.part_check.is_none()
             && rules.table.foreign.is_none()
+            && !super::others::barred(&rules.table, ctx)
             && rules.generated.iter().all(Option::is_none);
         let multi = copied.is_some_and(|c| c.multi);
         if multi {

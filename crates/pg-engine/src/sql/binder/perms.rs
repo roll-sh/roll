@@ -54,6 +54,12 @@ pub struct Perms {
     pub row_mark: Option<(usize, &'static str)>,
     /// It reads or changes a temporary relation, maybe another session's (`check_temporary`).
     pub temporary: bool,
+    /// Of the temporary tables, those that planning looks at to scan them (`planned_temporary`), and whether it is for a sub-select in an
+    /// expression, which isn't planned if it is folded away.
+    pub scanned: Vec<(u32, bool)>,
+    /// Then, the tables that the plan scans, unless a condition on one calls an SQL function: PostgreSQL, which merges that into the
+    /// condition, may know by it that no row is asked for.
+    pub scans: Vec<u32>,
     /// A data-modifying WITH query (`hasModifyingCTE`).
     pub modifying_cte: bool,
     /// The version of the catalog it was bound over. A statement may run by it only if that is no
@@ -193,6 +199,8 @@ impl Perms {
         self.unread.retain(|o| other.unread.contains(o) || !other.locks.iter().any(|l| l.0 == *o));
         self.unread.extend(other.unread.iter().filter(|o| !self.locks.iter().any(|l| l.0 == **o)));
         self.temporary |= other.temporary;
+        self.scanned.extend(&other.scanned);
+        self.scans.extend(&other.scans);
         for r in &other.rels {
             match self.rels.iter_mut().find(|p| p.oid == r.oid && p.as_user == r.as_user) {
                 Some(p) => {
@@ -261,6 +269,9 @@ impl Perms {
             plan_reads(plan, true, &mut read);
         }
         self.unread = self.locks.iter().filter(only_read).map(|l| l.0).filter(|o| !read.contains(o)).collect();
+        if self.temporary {
+            sure_scans(plan, &mut self.scans);
+        }
         let tables: Vec<(u32, LockMode)> = self.locks.clone();
         for (oid, mode) in tables {
             if let Some(t) = cat.table(oid) {
@@ -305,6 +316,31 @@ pub(crate) fn plan_reads(plan: &Plan, subs: bool, out: &mut Vec<u32>) {
         }
     }
     crate::sql::explain::plan_children(plan).into_iter().for_each(|p| plan_reads(p, subs, out));
+}
+
+/// What `Perms::scans` has of `plan`.
+fn sure_scans(plan: &Plan, out: &mut Vec<u32>) {
+    let calls = |e: &crate::sql::expr::Expr| {
+        let mut found = false;
+        e.walk(&mut |x| found |= matches!(x, crate::sql::expr::Expr::Subquery(s) if s.func.is_some()));
+        found
+    };
+    match plan {
+        Plan::Scan(s) if !s.filter.as_ref().is_some_and(calls) => out.push(s.table.oid),
+        Plan::Filter { pred, .. } if calls(pred) => return,
+        Plan::Context { perms: Some(_), .. } => return,
+        _ => {}
+    }
+    let mut exprs = Vec::new();
+    crate::sql::explain::node_exprs(plan, &mut exprs);
+    for e in exprs {
+        e.walk(&mut |x| {
+            if let crate::sql::expr::Expr::Subquery(s) = x {
+                sure_scans(&s.plan, out);
+            }
+        });
+    }
+    crate::sql::explain::plan_children(plan).into_iter().for_each(|p| sure_scans(p, out));
 }
 
 /// `plan_locks` of the sub-selects in a plan's expressions. (Not of what a function's own statement
@@ -462,6 +498,13 @@ impl Binder<'_, '_> {
             }
             None => false,
         });
+    }
+
+    /// The statement's plan scans `t`, a table of its FROM list or one whose rows it changes.
+    pub(crate) fn scans(&mut self, t: &crate::catalog::Table) {
+        if t.temporary {
+            self.perms.scanned.push((t.oid, false));
+        }
     }
 
     /// `require_rel` of the target.
@@ -834,21 +877,45 @@ pub fn check(perms: &Perms, ctx: &ExecCtx) -> Result<()> {
     // (The catalog by reference: a count every session's statements write, three times
     // a statement with the user and the database owner.)
     if perms.temporary {
-        ctx.with_catalog(|cat| check_temporary(perms, cat, ctx))?;
+        ctx.with_catalog(|cat| planned_temporary(perms, cat, ctx))?;
     }
     ctx.with_catalog(|cat| check_privileges(perms, cat, ctx))?;
+    if perms.temporary {
+        ctx.with_catalog(|cat| check_temporary(perms, cat, ctx))?;
+    }
     ctx.closed_asked.borrow_mut().extend(perms.closed());
     check_xact_read_only(perms, ctx)
 }
 
 /// Another session's temporary relations aren't read or written, whoever asks: Postgres keeps their rows in that
-/// session's local buffers (ReadBufferExtended).
+/// session's local buffers (ReadBufferExtended). A table's are refused as the statement comes to them (`exec::others`).
 fn check_temporary(perms: &Perms, cat: &crate::catalog::Catalog, ctx: &ExecCtx) -> Result<()> {
-    let schema = |oid: u32| cat.tables.get(&oid).map(|t| t.schema).or_else(|| cat.sequences.get(&oid).map(|s| s.schema));
-    if perms.rels.iter().any(|p| schema(p.oid).is_some_and(|s| ctx.sess.others_temp(cat, s))) {
+    if perms.rels.iter().any(|p| cat.sequences.get(&p.oid).is_some_and(|s| ctx.sess.others_temp(cat, s.schema))) {
         return Err(others_temporary("access"));
     }
+    if perms.rels.iter().any(|p| cat.tables.get(&p.oid).is_some_and(|t| ctx.sess.others_temp(cat, t.schema))) {
+        ctx.sess.others_named.set(true);
+    }
     Ok(())
+}
+
+/// And what planning finds of them before the caller's rights are asked, but for those on views (they are asked as a view is expanded): a
+/// partition that is left to be scanned (expand_partitioned_rtentry), the root of each btree index of a table that is (get_relation_info).
+fn planned_temporary(perms: &Perms, cat: &crate::catalog::Catalog, ctx: &ExecCtx) -> Result<()> {
+    let theirs = |o: &u32| cat.tables.get(o).filter(|t| ctx.sess.others_temp(cat, t.schema));
+    let of_a_scan = |t: &crate::catalog::Table| perms.scanned.iter().any(|o| cat.inheritors(o.0).contains(&t.oid));
+    let named = |t: &crate::catalog::Table| perms.rels.iter().any(|p| p.oid == t.oid);
+    let partition = perms.scans.iter().filter_map(theirs).any(|t| t.partbound.is_some() && !named(t) && of_a_scan(t));
+    let btree = |t: &crate::catalog::Table| {
+        t.partkey.is_none() && t.pkey_index.iter().chain(&t.indexes).any(|i| cat.indexes.get(i).is_some_and(|i| i.method == "btree"))
+    };
+    let index = perms.scanned.iter().filter(|o| !(o.1 && perms.unread.contains(&o.0))).filter_map(|o| theirs(&o.0)).any(|t| btree(t));
+    if !partition && !index {
+        return Ok(());
+    }
+    let views = Perms { rels: perms.rels.iter().filter(|p| cat.views.contains_key(&p.oid)).cloned().collect(), ..Default::default() };
+    check_privileges(&views, cat, ctx)?;
+    Err(if partition { crate::error::internal("temporary relation from another session found as partition") } else { others_temporary("access") })
 }
 
 /// What a session is told that would `act` on another's temporary table.

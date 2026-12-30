@@ -808,6 +808,12 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
     if ctx.gone_rels.borrow().contains(&s.table.oid) {
         return Ok(Box::new(super::nodes::VecNode::new(Vec::new())));
     }
+    if super::others::barred(&s.table, ctx) {
+        // (WHERE CURRENT OF finds its cursor first.)
+        let cursor = s.current_of.is_some().then(|| open_ranges(s, ctx).err()).flatten();
+        let error = cursor.unwrap_or_else(|| crate::sql::binder::perms::others_temporary("access"));
+        return Ok(Box::new(super::others::Refused::of(s, error)));
+    }
     #[cfg(debug_assertions)]
     if s.secured.is_some() {
         crate::sql::binder::optimize::check_security_order(&ctx.catalog(), s)?;
