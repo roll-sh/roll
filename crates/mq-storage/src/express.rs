@@ -253,7 +253,7 @@ struct St {
     /// `first` moved without the epoch marker saying so yet (written at the next flush).
     first_dirty: bool,
     /// Objects before `first`. They're deleted once `epoch` says so: whoever opens the log before
-    /// that starts further ahead, and has to find what was settled together with its settles.
+    /// that starts earlier, and has to find what was settled together with its settles.
     cut: Vec<Obj>,
 }
 

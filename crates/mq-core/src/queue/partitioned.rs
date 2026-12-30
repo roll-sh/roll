@@ -104,9 +104,9 @@ pub fn spawn(meta: QueueMeta, kind: QueueType, parts: Vec<QueueRef>, host: Arc<d
         while let Some(cmd) = rx.recv().await {
             poke.notify_one();
             match cmd {
-                QueueCmd::Publish { msg, confirm, reply } => {
+                QueueCmd::Publish { msg, confirm, reply, passed } => {
                     let p = &parts[partition_for(&msg, n, &mut rr)];
-                    let _ = p.send(QueueCmd::Publish { msg, confirm, reply }).await;
+                    let _ = p.send(QueueCmd::Publish { msg, confirm, reply, passed }).await;
                 }
                 QueueCmd::Consume { spec, reply } => {
                     let mut res = Ok(());
