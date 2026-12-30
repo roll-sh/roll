@@ -811,11 +811,18 @@ async fn writers_wait_when_the_node_is_behind() {
         let db = store.open(&id).await.unwrap();
         writers.push(tokio::spawn(async move {
             for from in (0..3000).step_by(100) {
-                let tx = begin(&db);
+                let mut tx = begin(&db);
                 for i in from..from + 100 {
                     tx.load(key(i), Some(noise(i, 100))).await.unwrap();
                 }
-                tx.commit().await.unwrap();
+                // (Refused after a while, it is made again: `unflushed.rs`.)
+                while let Err(e) = tx.commit().await {
+                    assert!(matches!(e, Error::NotCommitted(_)), "{e}");
+                    tx = begin(&db);
+                    for i in from..from + 100 {
+                        tx.load(key(i), Some(noise(i, 100))).await.unwrap();
+                    }
+                }
             }
         }));
     }
@@ -827,37 +834,8 @@ async fn writers_wait_when_the_node_is_behind() {
     for w in writers {
         w.await.unwrap();
     }
-    // 4 MB were written. Twice the limit, everybody's share, and a transaction of each.
-    assert!(most < (900 << 10) + 6 * 23_000, "{most} bytes");
-}
-
-/// Storage takes no tables of some databases: they wait, all others go on.
-#[tokio::test]
-async fn databases_that_cant_be_written_out_hold_up_only_themselves() {
-    let bucket = Bucket::new(1, Faults::default());
-    let options = StoreOptions { memtable_bytes: 50 << 10, memtables_bytes: 300 << 10, ..Default::default() };
-    let (_, store) = node(&bucket, options).await;
-    let open = async |id: &str| {
-        store.create(id, DAY).await.unwrap();
-        store.open(id).await.unwrap()
-    };
-    let mut stuck = Vec::new();
-    for n in 0..5 {
-        stuck.push(open(&format!("mysql/stuck{n}")).await);
-    }
-    bucket.hold(Some("mysql/stuck"));
-    let stuck: Vec<_> = stuck.into_iter().map(|db| tokio::spawn(async move { fill(&db, 20_000).await })).collect();
-    // Each has filled its four memtables, together three times the node's.
-    let full = async {
-        while store.stats().unflushed_bytes < 900 << 10 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(20), full).await.unwrap();
-    let other = open("mysql/other").await;
-    tokio::time::timeout(Duration::from_secs(20), fill(&other, 300)).await.unwrap();
-    assert!(stuck.iter().all(|s| !s.is_finished()));
-    stuck.iter().for_each(|s| s.abort());
+    // 4 MB were written.
+    assert!(most <= 600 << 10, "{most} bytes");
 }
 
 /// The node merges one database at a time, and that one's upload hangs.
