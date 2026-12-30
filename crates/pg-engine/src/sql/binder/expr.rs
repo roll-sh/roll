@@ -4289,6 +4289,10 @@ impl Binder<'_, '_> {
             let e = self.bind_expr(a)?;
             args.push(self.coerce_bool_at(e, what, a)?);
         }
+        // (What a constant beside it drops is still in the clause as pull_up_sublinks looks at it.)
+        if args.iter().any(|a| matches!(a, Expr::Const(..))) && args.iter().any(crate::exec::epq::asks_volatile) {
+            self.level().written.where_volatile = true;
+        }
         // (A constant deciding the AND / OR after an argument that failed to fold:
         // simplify_and_arguments simplified that argument first, so planning the level
         // fails; the constant goes, so nothing makes a dummy relation of the clause first.)

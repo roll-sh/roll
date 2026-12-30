@@ -7007,6 +7007,38 @@ fn member_at<T>(members: &[T], table: impl Fn(&T) -> u32, dkey: &[u8]) -> Option
     members.iter().position(|m| table(m) == oid)
 }
 
+/// An UPDATE's new row with the values asked for before its row, `at` key and named columns, is locked (`epq::asked_ahead`).
+/// (Not in `UpdateNode::next`: few statements have such values. None for a foreign table's row, which `member_row` takes once.)
+#[cold]
+#[inline(never)]
+fn new_values_ahead(
+    t: &Table,
+    map: Option<&[Option<usize>]>,
+    sets: &[(usize, Expr)],
+    src: &[Value],
+    at: (&[u8], usize),
+    ctx: &ExecCtx,
+) -> Result<Option<Row>> {
+    if t.foreign.is_some() {
+        return Ok(None);
+    }
+    let mut new = match map {
+        Some(map) => member_row(t, map, src, at.0, ctx)?,
+        None => src[..at.1].to_vec(),
+    };
+    assign(&mut new, sets, src, ctx)?;
+    Ok(Some(new))
+}
+
+/// An UPDATE's new row for one another session changed: its values come from the plan the row was checked again with.
+#[cold]
+#[inline(never)]
+fn new_values_again(old: &Row, sets: &[(usize, Expr)], src: &[Value], ctx: &ExecCtx) -> Result<Row> {
+    let mut new = old.clone();
+    ctx.in_recheck(true, || assign(&mut new, sets, src, ctx))?;
+    Ok(new)
+}
+
 /// A member's row as its table holds it (ExecGetUpdateNewTuple's fetch of the old tuple): its
 /// own columns may be more than the named table's, in another order, so it is read again by
 /// its key, unless its layout is the named table's.
@@ -7081,6 +7113,10 @@ pub struct UpdateNode {
     set_cols: Vec<usize>,
     /// Each member's columns assigned (as `set_cols`).
     member_cols: Vec<Vec<usize>>,
+    /// The new values are asked for before a row is locked (`epq::asked_ahead`).
+    asked_ahead: bool,
+    /// The row's new values, when they were asked for before it was locked or for one another session changed.
+    given: Option<Row>,
     after: Vec<AfterRow>,
     /// AFTER ROW events of rows moved to other partitions.
     routed_after: Vec<(usize, AfterRow)>,
@@ -7110,6 +7146,8 @@ pub struct UpdateNode {
 struct UpdateShape {
     set_cols: Vec<usize>,
     member_cols: Vec<Vec<usize>>,
+    /// The new values are asked for before a row is locked (`epq::asked_ahead`).
+    asked_ahead: bool,
     /// The source gives each row at most once (`rows_once`).
     once: bool,
     /// An assignment of the table or a member is volatile.
@@ -7121,6 +7159,7 @@ impl UpdateShape {
         UpdateShape {
             set_cols: updated_cols(&plan.rules, &plan.sets),
             member_cols: plan.members.iter().map(|m| updated_cols(&m.rules, &m.sets)).collect(),
+            asked_ahead: plan.sets.iter().chain(plan.members.iter().flat_map(|m| &m.sets)).any(|(_, e)| super::epq::asked_ahead(e)),
             once: rows_once(&plan.source),
             volatile_sets: std::iter::once(&plan.sets)
                 .chain(plan.members.iter().map(|m| &m.sets))
@@ -7174,7 +7213,7 @@ impl UpdateNode {
         }
         let deferred = ctx.defer_after.replace(false);
         let capture = ctx.capture.replace(false);
-        let UpdateShape { set_cols, member_cols, once, volatile_sets } = shape.unwrap_or_else(|| UpdateShape::of(&plan));
+        let UpdateShape { set_cols, member_cols, asked_ahead, once, volatile_sets } = shape.unwrap_or_else(|| UpdateShape::of(&plan));
         trigger::statement(
             &plan.rules.triggers,
             &plan.rules.table,
@@ -7200,6 +7239,8 @@ impl UpdateNode {
             seen,
             set_cols,
             member_cols,
+            asked_ahead,
+            given: None,
             after: Vec::new(),
             routed_after: Vec::new(),
             ordered: Vec::new(),
@@ -7467,6 +7508,7 @@ impl Node for UpdateNode {
         let shape = UpdateShape {
             set_cols: std::mem::take(&mut self.set_cols),
             member_cols: std::mem::take(&mut self.member_cols),
+            asked_ahead: self.asked_ahead,
             once: self.once,
             volatile_sets: self.volatile_sets,
         };
@@ -7591,7 +7633,10 @@ impl Node for UpdateNode {
                 SelfModified::ByThis => continue,
                 SelfModified::ByLater => return Err(triggered_change("updated")),
             }
-            // (A later command's write was looked for just now: nothing ran since.)
+            // (PostgreSQL has the new values before it waits.)
+            if self.asked_ahead {
+                self.given = new_values_ahead(&t, map, msets, &src, (&dkey[..], n), ctx)?;
+            }
             let mode = super::scan::lock_mode(RowMark::NoKeyUpdate);
             let old: Row = match super::scan::lock_row_with(&t, &dkey, mode, Wait::Block, Xltw::Update, false, ctx)? {
                 Locked::Gone | Locked::Skipped => continue,
@@ -7608,6 +7653,7 @@ impl Node for UpdateNode {
                         continue;
                     };
                     super::sizing::scanned_for_change(t.oid, &dkey, super::scan::stored_tid(&bytes), &ctx.sess.db);
+                    self.given = Some(new_values_again(&fresh, msets, &src, ctx)?);
                     fresh
                 }
             };
@@ -7616,8 +7662,14 @@ impl Node for UpdateNode {
                 Some(map) => crate::sql::plan::row_as_parent(map, r),
                 None => r.clone(),
             };
-            let mut new = old.clone();
-            assign(&mut new, msets, &src, ctx)?;
+            let mut new = match self.given.take() {
+                Some(new) => new,
+                None => {
+                    let mut new = old.clone();
+                    assign(&mut new, msets, &src, ctx)?;
+                    new
+                }
+            };
             if trigger::any(&rules.triggers, true, true, tt::UPDATE, ctx) {
                 match trigger::before_row(
                     &rules.triggers,

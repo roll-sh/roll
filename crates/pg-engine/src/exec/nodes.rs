@@ -999,6 +999,10 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             Some(n) => n,
             None => Box::new(SetOpNode::new(*kind, *all, left.clone(), right.clone()).nondet(nondet).planned(plan.clone())),
         },
+        // (A UNION ALL that is the query's own has no row marks: a recheck reads it again whole.)
+        Plan::Append { inputs, inh: None, alias: Some(_), .. } if ctx.rechecks_level() => {
+            Box::new(Reread { input: ctx.as_recheck_subplan(|| open_append(inputs, false, ctx)) })
+        }
         Plan::Append { inputs, inh, .. } => open_append(inputs, inh.is_some(), ctx),
         Plan::Join {
             kind,
@@ -1164,6 +1168,12 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                 if !p.modifies() && ctx.cte_kept(p) && ctx.ctes.borrow().contains_key(id) {
                     continue;
                 }
+                // (Nor at a recheck; one that reads the row where what was read last is what PostgreSQL has, `ExecCtx::in_recheck`, else for the version
+                // that was read, `ExecCtx::read_for`.)
+                let rechecks = ctx.rechecks_now() && !p.modifies();
+                if rechecks && ctx.ctes.borrow().contains_key(id) && (ctx.with_stands() || !super::reads_enclosing(p, 0)) {
+                    continue;
+                }
                 ctx.cte_plans.borrow_mut().insert(*id, Rc::new(crate::sql::explain::CtePlan::of(p)));
                 let state = if p.modifies() {
                     let st = Rc::new(RefCell::new(CteState {
@@ -1175,8 +1185,15 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     dml.push(st.clone());
                     st
                 } else {
-                    let mut node = open(p, ctx)?;
-                    let frames = ctx.outer.borrow().clone();
+                    let frames = if rechecks { ctx.frames_read() } else { ctx.outer.borrow().clone() };
+                    let mut node = if rechecks {
+                        let now = ctx.outer.replace(frames.clone());
+                        let node = ctx.as_statement(|| open(p, ctx));
+                        *ctx.outer.borrow_mut() = now;
+                        node?
+                    } else {
+                        open(p, ctx)?
+                    };
                     if !frames.is_empty() && super::reads_enclosing(p, 0) {
                         node = Box::new(Framed { input: node, frames });
                     }
@@ -4466,16 +4483,7 @@ impl FunctionScanNode {
                     format!("{c:?}").hash(&mut h);
                     (h.finish() as usize) | (1 << (usize::BITS - 1))
                 };
-                let cached = ctx.subq_cache.borrow().get(&key).cloned();
-                let rows = match cached {
-                    Some(r) => r,
-                    None => {
-                        let rows: Vec<Row> = start_srf(c, &[], true, ctx)?.collect::<Result<_>>()?;
-                        let rows = Rc::new(rows);
-                        ctx.subq_cache.borrow_mut().insert(key, rows.clone());
-                        rows
-                    }
-                };
+                let rows = ctx.kept_rows(key, || start_srf(c, &[], true, ctx)?.collect::<Result<_>>())?;
                 let it: SrfIter = Box::new((*rows).clone().into_iter().map(Ok));
                 Ok(Some(it))
             })
@@ -12061,6 +12069,10 @@ impl CteState {
         if let Some(e) = &self.failed {
             return Err(e.clone());
         }
+        // (Read on by a recheck, it is the statement's all the same.)
+        if ctx.rechecks_now() {
+            return ctx.as_statement(|| self.next(ctx));
+        }
         let r = self.start(ctx).and_then(|()| self.node.as_mut().map_or(Ok(None), |n| n.next(ctx)));
         match &r {
             Ok(Some(_)) => {}
@@ -12082,7 +12094,7 @@ impl CteState {
             let node = open(&p, ctx);
             ctx.defer_after.set(deferred);
             ctx.capture.set(capture);
-            self.node = Some(Box::new(Uncounted { input: node? }));
+            self.node = Some(Box::new(Uncounted { input: node?, rechecks: None }));
         }
         Ok(())
     }
@@ -12104,15 +12116,29 @@ impl Node for Framed {
     }
 }
 
+/// What a recheck reads as a sub-plan of its own (`ExecCtx::as_recheck_subplan`).
+struct Reread {
+    input: BoxNode,
+}
+
+impl Node for Reread {
+    fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        ctx.as_recheck_subplan(|| self.input.next(ctx))
+    }
+}
+
 /// A data-modifying CTE's statement: its rows don't count toward the statement's tag.
 struct Uncounted {
     input: BoxNode,
+    /// What its rechecks keep (`ExecCtx::in_with`).
+    rechecks: Option<Box<super::Run>>,
 }
 
 impl Node for Uncounted {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         let processed = ctx.processed.get();
-        let r = self.input.next(ctx);
+        let Uncounted { input, rechecks } = self;
+        let r = ctx.in_with(rechecks, || input.next(ctx));
         ctx.processed.set(processed);
         r
     }
