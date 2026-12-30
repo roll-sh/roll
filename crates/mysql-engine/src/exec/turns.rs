@@ -132,7 +132,7 @@ impl Given {
             return None;
         }
         let (_, _, database) = self.owners[owner].next.first()?;
-        Some(Who { owner: owner.clone(), database: database.clone(), percent: 100 })
+        Some(Who { owner: owner.clone(), database: database.clone(), percent: 100, beyond: 0 })
     }
 
     fn hand_out(&mut self, of: &Arc<Places>) {

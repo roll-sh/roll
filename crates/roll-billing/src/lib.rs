@@ -429,8 +429,15 @@ impl Billing {
 
     /// The machines quotas account `account` is held to now (`free`'s without a row).
     pub fn quotas_of(&self, account: &str) -> Result<Quotas> {
+        Ok(self.limits_of(account)?.1)
+    }
+
+    /// [`Billing::terms_of`] and [`Billing::quotas_of`] in one read.
+    pub fn limits_of(&self, account: &str) -> Result<(Terms, Quotas)> {
         let a = self.account_or_free(account)?;
-        Ok(self.quotas(&a, &self.terms(&a), self.now()))
+        let terms = self.terms(&a);
+        let quotas = self.quotas(&a, &terms, self.now());
+        Ok((terms, quotas))
     }
 
     /// Whether `account` is held to no plan: roll's own (the `internal` plan), or roll's own

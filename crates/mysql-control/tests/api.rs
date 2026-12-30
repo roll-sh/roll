@@ -9,6 +9,7 @@ use mysql_control::users::{Access, Login};
 use mysql_engine::Verifier;
 use mysql_control::{Address, Engine, Mysql, PRODUCT};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tenant_control::{Catalog, Database, Fut, Result, Usage};
@@ -27,6 +28,10 @@ struct Told {
     rows: Vec<(&'static str, Vec<Vec<Sql>>)>,
     asked: Mutex<Vec<(String, Query)>>,
     ended: Mutex<Vec<String>>,
+    /// So long every query takes.
+    takes: Mutex<Duration>,
+    /// Nobody can tell what became of any.
+    unsure: AtomicBool,
 }
 
 impl tenant_control::Engine for Told {
@@ -54,6 +59,11 @@ impl Engine for Told {
     fn run<'a>(&'a self, d: &'a Database, q: Query) -> Fut<'a, Result<Answer>> {
         Box::pin(async move {
             self.asked.lock().unwrap().push((d.id.clone(), q.clone()));
+            let takes = *self.takes.lock().unwrap();
+            tokio::time::sleep(takes).await;
+            if self.unsure.load(Relaxed) {
+                return Err(tenant_control::Error::Uncertain("it may be stored or not".into()));
+            }
             let mut results = Vec::new();
             for (n, s) in q.statements.iter().enumerate() {
                 // (Nobody has an account that only the database knows.)
@@ -214,6 +224,32 @@ async fn queries_run_in_app_and_the_schema_is_put_together() {
     assert_eq!(table["foreign_keys"][0]["on_delete"], "CASCADE");
 }
 
+/// Whoever deletes a user, or gives them a new password, and goes before the answer: their connections end all the same. So they do
+/// when nobody knows whether it was done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_users_connections_end_also_when_nobody_waits_for_that() {
+    use mysql_control::users::Logins;
+    use mysql_engine::{Directory, LoginRecord};
+    let n = Node::start(shared(), vec![("DROP USER", vec![]), ("ALTER USER", vec![])]).await;
+    let d = n.ok("POST", "/v1/mysql/databases", json!({ "name": "shop" })).await;
+    let id = d["id"].as_str().unwrap();
+    let sql = Logins { users: n.mysql.users.clone(), db: id.into() };
+    sql.put(LoginRecord { id: 7, user: "ann".into(), host: "%".into(), verifier: Verifier::Is([9; 32]), locked: false, require_tls: false, max_connections: 0, owners: false }).await.unwrap();
+    n.told.unsure.store(true, Relaxed);
+    let (status, _) = n.call("POST", &format!("/v1/mysql/databases/{id}/users/ann/password"), Value::Null).await;
+    assert_eq!((status, n.told.ended.lock().unwrap().pop()), (StatusCode::INTERNAL_SERVER_ERROR, Some(format!("ann.{id}"))));
+    n.told.unsure.store(false, Relaxed);
+    *n.told.takes.lock().unwrap() = Duration::from_millis(200);
+    for (method, path) in [("POST", "/password"), ("DELETE", "")] {
+        let path = format!("/v1/mysql/databases/{id}/users/ann{path}");
+        let asks = n.call(method, &path, Value::Null);
+        assert!(tokio::time::timeout(Duration::from_millis(50), asks).await.is_err(), "it was answered already");
+        let ends = async { while n.told.ended.lock().unwrap().pop().is_none() { tokio::time::sleep(Duration::from_millis(10)).await } };
+        tokio::time::timeout(Duration::from_secs(5), ends).await.unwrap_or_else(|_| panic!("{method} {path}: they go on"));
+    }
+    assert!(n.mysql.users.records(id, "ann").unwrap().is_none_or(|(_, r)| r.is_empty()));
+}
+
 /// One made in SQL is in the same list, gets a new password the same way, and keeps the one it has when
 /// something else about it changes. A branch has nobody of its parent's who could log in.
 #[tokio::test(flavor = "multi_thread")]
@@ -225,7 +261,7 @@ async fn users_made_in_sql_are_the_same_records() {
     let id = d["id"].as_str().unwrap();
     let users = format!("/v1/mysql/databases/{id}/users");
     let sql = Logins { users: n.mysql.users.clone(), db: id.into() };
-    let record = |verifier, locked| LoginRecord { id: 7, user: "o'neil".into(), host: "10.%".into(), verifier, locked, require_tls: true, max_connections: 3 };
+    let record = |verifier, locked| LoginRecord { id: 7, user: "o'neil".into(), host: "10.%".into(), verifier, locked, require_tls: true, max_connections: 3, owners: false };
     sql.put(record(Verifier::Is([9; 32]), false)).await.unwrap();
     // Locked, with the password it had.
     sql.put(record(Verifier::Unchanged, true)).await.unwrap();

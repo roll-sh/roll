@@ -76,12 +76,12 @@ impl Kept {
 /// What becomes of a body ([`Cluster::keep`]).
 pub enum Keep {
     Whole(Kept),
-    /// It isn't kept, and nothing of it is read: it can be sent once.
+    /// It isn't kept: it can be sent once.
     Once(Body),
 }
 
 impl Cluster {
-    /// Read `body` into memory, if it says that it's no longer than `most` and there is room for it.
+    /// Read `body` into memory, if it says that it's no longer than `most`, there is room for it, and it's there within [`ARRIVES`].
     pub async fn keep(&self, body: Body, most: usize) -> Result<Keep, axum::Error> {
         match body.size_hint().exact() {
             Some(n) if n <= most as u64 => self.read(body, n as usize).await,
@@ -98,9 +98,80 @@ impl Cluster {
 
     async fn read(&self, body: Body, most: usize) -> Result<Keep, axum::Error> {
         let Some(mut place) = self.inner.room.take(most) else { return Ok(Keep::Once(body)) };
-        let bytes = axum::body::to_bytes(body, most).await?;
-        place.shrink_to(bytes.len());
-        Ok(Keep::Whole(Kept { bytes, _place: place }))
+        Ok(match fill(body, most).await? {
+            Filled::Whole(bytes) => {
+                place.shrink_to(bytes.len());
+                Keep::Whole(Kept { bytes, _place: place })
+            }
+            // (Its place goes to others.)
+            Filled::Partly(body) => Keep::Once(body),
+        })
+    }
+}
+
+/// A body that takes longer to arrive isn't kept: it goes on as it comes.
+const ARRIVES: Duration = Duration::from_secs(5);
+
+pub(crate) enum Filled {
+    Whole(Bytes),
+    /// It takes long: all of it, to be read once.
+    Partly(Body),
+}
+
+/// Read `body`, of up to `most` bytes, for as long as [`ARRIVES`].
+pub(crate) async fn fill(mut body: Body, most: usize) -> Result<Filled, axum::Error> {
+    let (mut read, until) = (Vec::new(), tokio::time::Instant::now() + ARRIVES);
+    loop {
+        match tokio::time::timeout_at(until, body.frame()).await {
+            Ok(Some(frame)) => {
+                let Ok(data) = frame?.into_data() else { continue };
+                if data.len() > most - read.len() {
+                    return Err(axum::Error::new(std::io::Error::other("the body is longer than it may be")));
+                }
+                add(&mut read, &data, most);
+            }
+            Ok(None) => return Ok(Filled::Whole(exact(read))),
+            Err(_) => return Ok(Filled::Partly(Body::new(Begun { first: exact(read), rest: body }))),
+        }
+    }
+}
+
+/// `more`, which is copied: a small piece may hold on to all that was read from the connection with it. There is never room for more than
+/// `most`, which is what its place counts.
+fn add(read: &mut Vec<u8>, more: &[u8], most: usize) {
+    let needs = read.len() + more.len();
+    if needs > read.capacity() {
+        let room = needs.max(read.capacity().saturating_mul(2).min(most));
+        read.reserve_exact(room - read.len());
+    }
+    read.extend_from_slice(more);
+}
+
+fn exact(mut read: Vec<u8>) -> Bytes {
+    read.shrink_to_fit();
+    read.into()
+}
+
+/// A body of which the beginning has been read. It doesn't say how long it is, so that it isn't kept again here. (Its request may still
+/// say so: then it's forwarded with that, as any that is passed on.)
+struct Begun {
+    first: Bytes,
+    rest: Body,
+}
+
+impl HttpBody for Begun {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        if !self.first.is_empty() {
+            return Poll::Ready(Some(Ok(Frame::data(std::mem::take(&mut self.first)))));
+        }
+        Pin::new(&mut self.rest).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.first.is_empty() && self.rest.is_end_stream()
     }
 }
 
@@ -167,6 +238,22 @@ impl Drop for Passed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_read_takes_no_more_than_its_place() {
+        for (most, piece) in [(2_100_000, 8_000), (100, 1), (4 << 20, 1_000_003)] {
+            let mut read = Vec::new();
+            while read.len() < most {
+                let n = piece.min(most - read.len());
+                add(&mut read, &vec![7; n], most);
+                assert!(read.capacity() <= most, "{} for {most}", read.capacity());
+            }
+        }
+        let mut read = Vec::new();
+        add(&mut read, &[7; 10], 4 << 20);
+        add(&mut read, &[7; 1], 4 << 20);
+        assert!(read.capacity() < 100 && exact(read) == [7; 11][..]);
+    }
 
     #[test]
     fn large_ones_leave_room_for_small_ones() {

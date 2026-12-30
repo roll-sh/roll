@@ -732,6 +732,10 @@ reopen it: real statements whose planning alone takes over about 5 ms.
 is about 20 times slower, for each row outside opens the next table anew: a DELETE over 18 tables of two rows took 17 s here and 1 s there. Neither
 gets through 60 of them (MySQL's time about doubles with every table). KILL ends that here within 0.1 s, `max_execution_time` ends a SELECT.
 
+**What is wrong with a change** whatever is sent for it is said when it's prepared: an unknown name, a missing right, too few columns, a view that
+can't be changed. What may be right by the time it runs is said then: a lock, a value, or what a variable has. MySQL says it of a wrong *written*
+value at PREPARE as well (`i IN ('x', 'y')`, `WHERE 1/0 = 0`), and of a table's definition (`DEFAULT NULL` of a NOT NULL column).
+
 ### What a parameter is
 
 As in MySQL a `?` has the type of what stands beside it, and the value that arrives is made one of that type, whatever a
@@ -777,12 +781,10 @@ in both.
   UNION stores thirty places here and those of `n` there. The number is the same.
 - **MAX over a CASE that hands on a sent text**, `INSERT INTO s (i) SELECT MAX(CASE WHEN t.id > ? THEN ? / ? ELSE ? END) FROM t GROUP BY t.g` with '0.5' for
   the last and `i` an INT: MySQL refuses it with 1292. Here it stores what the same statement stores with its values written out.
-- **A quotient beside another choice**, each finds other rows than in MySQL (of 4,008 changes that were written to find such places):
-  - `IF(t.id > 3, IF(t.g = 1, 1 / 3, 2 / 3), '5.5') IN (SELECT …)` written out with a text further out, and with 5.5 where the change also has `… OR id = 1`.
-  - Sent, with a text for 5.5: `IF(t.id > ?, IF(t.g = ?, ? / ?, NULL), ?)`, `COALESCE(IF(t.g = ?, ? / ?, NULL), ?)` and `IF(t.id > ?, IF(…) + ?, ?)`. MySQL finds
-    no row for 1/3 there, and here those are found that show the same digits.
-  - `IF(IF(t.id > ?, ? / ?, ?) > ?, ? / ?, ? / ?) IN (SELECT d …)` over a DOUBLE.
-  - `IF(t.id > 3, 1 / 3, 5.5) IN (SELECT MAX(a / b) … GROUP BY id)`, and over `GROUP BY id HAVING …`: MySQL finds the rows with 1/3, here none.
+- **A constant quotient that IF, CASE, COALESCE or GREATEST hands on, looked for with IN or NOT IN**, `IF(t.g > 3, 1 / 3, 5.5) NOT IN (SELECT …)`: which digits count
+  follows one rule here ("The digits of a quotient", its last point). MySQL can find other rows where its plan decides: over a column with an index, beside a
+  join or a second subquery, in HAVING with a LIMIT; and where a text is handed on beside the quotient. The answers differ only if the quotient has more digits
+  than it shows, as 1 / 3 has. To avoid it, round both sides, `ROUND(IF(…), 4) NOT IN (SELECT ROUND(c / d, 4) …)`, or compare the columns.
 - **A UNION that reads the row around it, with a text sent for a branch**, `0.3333 IN (SELECT a / b FROM r WHERE r.g = t.g UNION SELECT ?)`: MySQL compares the digits
   that `a / b` shows, and here all of them count. (With DISTINCT or GROUP BY in that branch all of them count there too.)
 - **A large quotient beside a text in a UNION**, `INSERT INTO s (v) SELECT a / b FROM r UNION SELECT 'none'` with 100000067 / 7, whose digits are more than the 16
@@ -832,8 +834,10 @@ digits its column shows, and everything else has all of them; so has it here (`d
   - A UNION with a branch that was itself sent, `? / ? <= ALL (SELECT DISTINCT a / b FROM r UNION SELECT ?)`: with a text, a decimal or a double for it an
     ordering compares all digits too, and with a whole number the shown ones, as if it were written (where the UNION reads no
     row around it: see above).
-  - `IF(id > 0, 1 / 3, 5.5) NOT IN (SELECT …)` of an UPDATE or DELETE without ORDER BY and LIMIT: a constant that IF, CASE, COALESCE or GREATEST hands
-    on has the digits the choice shows, 0.3333.
+  - `IF(id > 0, 1 / 3, 5.5) IN (SELECT …)` in a condition, NOT IN too: a constant that IF, CASE, COALESCE or GREATEST hands on has the digits the choice shows,
+    0.3333, where the condition is asked for each row. It has all of them where nothing is: IN is made a join if it stands in WHERE or ON by itself, and NOT IN
+    if neither side can be NULL; and where the columns that the choice reads are known before, by `id = 4` or a whole key. (All of them in the select list too,
+    and in an UPDATE or DELETE with an ORDER BY or a LIMIT.)
 
 **Two quotients that show the same digits but aren't equal**, 1/3 and 333333/1000000: which one matches can differ from MySQL, in a SELECT and
 in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always does the above:
@@ -842,6 +846,15 @@ in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always
   0.3333 and 0.333333333 in `c` deletes the second there, and the first here and in larger tables.
 - In a SELECT it compares all digits of the left side once the subquery has as many rows as the table, and then finds fewer.
 - A row that shows the same digits as the row just before it gets that row's answer there (NOT IN, OR, the select list, groups in the subquery).
+  So its number depends on its plan and on the order in which it reads the rows, and with them on ids, statistics and other conditions. Of the same 1,000
+  rows, some with 1/3, 333333/1000000 and 3333/10000, `DELETE FROM t WHERE a / b NOT IN (SELECT c / d FROM r WHERE id < 7)` deletes 880 there, or 830 if the
+  rows have other ids; here always 880. With `AND g IN (SELECT g FROM r WHERE id < 5 GROUP BY g)` 8.4.13 deletes 521 after ANALYZE, 453 after five DELETEs that
+  were rolled back, 620 or 587 with other ids, 587 with `semijoin=off` and 453 with `materialization=off`; here always 587.
+- Whether `a / b IN (SELECT c / d …)` beside a join or a second subquery compares the shown digits or all of them is decided there by what the plan costs:
+  the same SELECT over a join finds 7 rows or 20 with other table statistics, and here always 20.
+- **What to do about both**, with the same answer in MySQL for every order of the rows and all statistics we tried: round both sides explicitly,
+  `ROUND(a / b, 4) NOT IN (SELECT ROUND(c / d, 4) …)`, or compare the columns, `NOT EXISTS (SELECT 1 FROM r WHERE a * d = b * c)`. (NOT EXISTS also takes
+  the rows in which `a` or `b` is NULL.)
 - A window function in the subquery of an UPDATE or DELETE with an ORDER BY or a LIMIT is refused there (1235). Here it is done.
 - `optimizer_switch` and hints such as `NO_MERGE` in a DELETE with a join change it there, and nothing here.
 - MySQL contradicts itself, and that isn't copied: `1 / 3 = ALL (SELECT a / b FROM r GROUP BY a / b HAVING COUNT(*) > 0)` and the same with `<> ANY` are
@@ -922,9 +935,13 @@ mean, or none: `t IN (1, '10:00:00')` misses 10:00:00, and `t NOT IN ('', '10:00
 **A zero date is refused** in strict mode (1292, NO_ZERO_DATE) also when it's copied from another table or comes from a function, as in MySQL. A
 table that has some keeps them, and what mysqldump writes of it loads, as a dump sets a mode of its own (`types/zero_dates_loaded`).
 
-**A new table's column from a choice with a sent value takes no NULL**: `CREATE TABLE … SELECT COALESCE(b, ?)` makes it NOT NULL DEFAULT '0',
-where MySQL lets it be NULL. The rows are the same; a NULL that is inserted later is refused with 1048. Beside a BIGINT UNSIGNED and a whole
-number it is a BIGINT UNSIGNED, and a DECIMAL(20,0) in MySQL: a negative value that is inserted later is refused with 1264.
+**A new table's columns from a query**, `CREATE TABLE … SELECT`, are those that MySQL makes, of sent values too, which make a column of the
+parameter's type (`tests/compat/sql/ddl/columns_of_a_query.sql`). These differ, and hold the same values: a subquery's or a window's INT is
+an INT (`(SELECT MAX(n) FROM t)`, BIGINT there), `COALESCE(NULL, ?)` with a text is a TEXT (BLOB there), `COALESCE(tinytext, 'a')` is a TEXT
+(LONGTEXT there), a user variable that has no value yet is a BLOB (TEXT there), `@x + 1` is a DOUBLE until `@x` has a value,
+`CAST(d AS CHAR)` of a DOUBLE or FLOAT is wider, as a small number has all its zeros here (0.0000123457 for 1.23457e-5), with several
+sent values the number types may be wider or narrower (MySQL prepares anew with all of them when one doesn't fit), and what a function
+makes of constants takes NULL where it could be NULL for others (`REPEAT('a', 5)`, `UUID()`, `CHAR(65)`; NOT NULL there).
 
 **What is left of it**: these change rows here, by what the condition says of each, where MySQL answers 1292 or 1690 and
 changes none. All of them compare columns of different types with each other, or mix types in one list. A plain `column

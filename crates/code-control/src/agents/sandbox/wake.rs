@@ -50,7 +50,11 @@ impl Code {
     /// How long a sandbox stays up with nothing going on: its lifetime's when it goes then, else its
     /// own, else the server's (zero: for good).
     pub(crate) fn sandbox_idle(&self, s: &SandboxRow) -> std::time::Duration {
-        let lifetime = mirror::machine(self.db.sql(), &s.machine_id).ok().flatten().and_then(|m| m.temporary).map(|t| t.lifetime);
+        self.idle_with(s, mirror::machine(self.db.sql(), &s.machine_id).ok().flatten().and_then(|m| m.temporary).map(|t| t.lifetime))
+    }
+
+    /// [`Self::sandbox_idle`] for who has read its machine's `lifetime`.
+    pub(crate) fn idle_with(&self, s: &SandboxRow, lifetime: Option<MachineLifetime>) -> std::time::Duration {
         if let Some(MachineLifetime::IdleMinutes(m)) = lifetime {
             return self.config.sandboxes.minute * m;
         }

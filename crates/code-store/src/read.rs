@@ -163,6 +163,8 @@ pub struct RepoStats {
 
 /// Changesets scanned per log call when filtering by path.
 pub const LOG_SCAN: usize = 20_000;
+/// Changesets a page with a filter reads at once: most of them aren't on it.
+const FILTERED_AHEAD: usize = 500;
 /** Past this many deletes in one changeset, a followed file's rename is looked for among the same name only. */
 const RENAME_CANDIDATES: usize = 2_000;
 /// Deleted files compared by their bytes when a followed file's rename had edits (git's
@@ -429,6 +431,11 @@ impl Store {
                 break;
             }
             scanned += 1;
+            if !self.has_meta(repo, &id) {
+                // Without a filter each one read is on the page.
+                let ahead = if path.is_some() || author.is_some() || text.is_some() || q.since.is_some() || q.until.is_some() { FILTERED_AHEAD } else { limit - out.len() };
+                self.read_line(repo, &id, ahead)?;
+            }
             let m = self.meta_or_404(repo, &id)?;
             last = Some(id);
             cur = m.cs.parents.first().copied();

@@ -2,7 +2,7 @@
 
 use crate::cluster::{Ask, Cluster, Guard, Node, Route, Said};
 use crate::hop::answer;
-use crate::keep::{Counted, Keep, Passed, Place, read_off};
+use crate::keep::{Counted, Filled, Keep, Passed, Place, fill, read_off};
 use crate::sign::{self, ACTING_HEADER, CLIENT_HEADER, Carried, DECIDED_HEADER, HEADERS, HOP_HEADER, INDEXING_HEADER, MARK_HEADER, MCP_HEADER, PIN_HEADER, UNAVAILABLE_HEADER, VerifyError};
 use crate::{Error, Result};
 use axum::body::{Body, HttpBody};
@@ -11,7 +11,6 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header,
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use http_body_util::BodyExt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -502,24 +501,27 @@ impl Cluster {
     /// The body to send this attempt, and whether it can be sent again.
     /// `counted`: who sends the request keeps its body, and has room for it ([`Counted`]).
     async fn body_for_send(&self, body: &mut Body2, counted: bool) -> std::result::Result<(reqwest::Body, bool), Box<Response>> {
+        // Streamed, and not again.
+        let once = |b: Body| (reqwest::Body::wrap_stream(Passed::on(b).into_data_stream()), false);
         match std::mem::replace(body, Body2::Spent) {
             Body2::Buffered(b, place) => {
                 *body = Body2::Buffered(b.clone(), place);
                 Ok((reqwest::Body::from(b), true))
             }
             Body2::Fresh(b) => match b.size_hint().exact().filter(|n| *n <= self.inner.cfg.forward_buffer as u64).and_then(|n| {
-                if counted { Some(None) } else { self.inner.room.take(n as usize).map(Some) }
+                let place = if counted { None } else { Some(self.inner.room.take(n as usize)?) };
+                Some((place, n as usize))
             }) {
-                Some(place) => match b.collect().await {
-                    Ok(c) => {
-                        let b = c.to_bytes();
+                Some((place, n)) => match fill(b, n).await {
+                    Ok(Filled::Whole(b)) => {
                         *body = Body2::Buffered(b.clone(), place);
                         Ok((reqwest::Body::from(b), true))
                     }
+                    Ok(Filled::Partly(b)) => Ok(once(b)),
                     Err(e) => Err(Box::new(plain(StatusCode::BAD_REQUEST, format!("reading the request body failed: {e}\n")))),
                 },
-                // Big, of unknown size, or without room: stream it, once.
-                None => Ok((reqwest::Body::wrap_stream(Passed::on(b).into_data_stream()), false)),
+                // Big, of unknown size, or without room.
+                None => Ok(once(b)),
             },
             Body2::Spent => Err(Box::new(unavailable(self.inner.cfg.sweep_every))),
         }

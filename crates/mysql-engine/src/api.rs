@@ -79,7 +79,13 @@ pub enum Access {
     /// An account's of the database: the login's user at this host. `id` is the
     /// [`LoginRecord`](crate::LoginRecord)'s, or for a user of the API when it was made
     /// ([`Managed::created_ms`](crate::Managed)): an account that has gone since lets nobody in.
-    Account { host: String, id: u64 },
+    /// `owners`: one the API made. A little memory is kept for those ([`Room::beyond`](crate::Room::beyond)).
+    Account {
+        host: String,
+        id: u64,
+        #[serde(default)]
+        owners: bool,
+    },
 }
 
 /// A result's column, with everything a column definition packet has.
@@ -272,6 +278,8 @@ struct KillState {
     asked: AtomicU64,
     /// Its share of the node's cores, if somebody hands them out.
     runs: std::sync::OnceLock<Arc<budget::cores::Runs>>,
+    /// Where its session's memory is counted, if there is more for it than for others of its database ([`Access::Account`]).
+    room: std::sync::OnceLock<Arc<dyn crate::Room>>,
 }
 
 impl Killer {
@@ -308,6 +316,16 @@ impl Killer {
 
     pub(crate) fn runs(&self) -> Option<&Arc<budget::cores::Runs>> {
         self.0.runs.get()
+    }
+
+    /// Before its session holds anything.
+    pub(crate) fn counts_in(&self, room: Arc<dyn crate::Room>) {
+        let _ = self.0.room.set(room);
+    }
+
+    /// Where what its session keeps and its statements take is counted.
+    pub(crate) fn room(&self, engine: &crate::Engine) -> Option<Arc<dyn crate::Room>> {
+        self.0.room.get().or(engine.room.as_ref()).cloned()
     }
 
     /// [`Killer::check`] in the middle of work that nobody can listen beside.

@@ -98,6 +98,8 @@ pub(crate) type RefRow = (ChangesetId, Option<Oid>, i64, u64);
 
 /// Hot blobs smaller than this are cached in memory.
 const BLOB_CACHE_MAX: usize = 1 << 20;
+/// What [`Store::read_line`] reads of records at once, about: the last one may go past it.
+const LINE_BYTES: usize = 4 << 20;
 
 /// A changeset and its position in the graph.
 #[derive(Clone, Debug)]
@@ -357,16 +359,57 @@ impl Store {
             )
             .optional()?;
         let Some((generation, depth, skip, data)) = row else { return Ok(None) };
-        let size = data.len() + 128;
+        self.keep_meta(key, generation, depth, skip, &data).map(Some)
+    }
+
+    fn keep_meta(&self, key: (Arc<str>, ChangesetId), generation: i64, depth: i64, skip: Option<Vec<u8>>, data: &[u8]) -> anyhow::Result<Arc<Meta>> {
         let m = Arc::new(Meta {
-            id: *id,
-            cs: Changeset::decode(&data)?,
+            id: key.1,
+            cs: Changeset::decode(data)?,
             generation: generation as u64,
             depth: depth as u64,
             skip: skip.and_then(|s| ChangesetId::from_bytes(&s)),
         });
-        self.meta_cache.insert(key, m.clone(), size);
-        Ok(Some(m))
+        self.meta_cache.insert(key, m.clone(), data.len() + 128);
+        Ok(m)
+    }
+
+    /// Whether [`Self::meta`] has `id` without a read.
+    pub(crate) fn has_meta(&self, repo: &str, id: &ChangesetId) -> bool {
+        self.meta_cache.get(&(repo.into(), *id)).is_some()
+    }
+
+    /// Read `from` and those before it, by first parents, into the caches of [`Self::meta`] and
+    /// [`Self::git_of`]: `most` of them in one question, where a walk asks two for each. Fewer when
+    /// their records are long; whoever walks asks again where it finds none.
+    pub(crate) fn read_line(&self, repo: &str, from: &ChangesetId, most: usize) -> anyhow::Result<()> {
+        // A record begins with its version, how many parents it has (a byte: 32 at most) and the first
+        // one's id ([`Changeset::encode`]).
+        let sql = format!(
+            "WITH RECURSIVE line (n, size, id, generation, depth, skip, data) AS (
+               SELECT 1, length(data), id, generation, depth, skip, data FROM changesets WHERE repo = ? AND id = ?
+               UNION ALL
+               SELECT line.n + 1, line.size + length(c.data), c.id, c.generation, c.depth, c.skip, c.data
+               FROM line JOIN changesets c ON c.repo = ? AND c.id = substr(line.data, 3, 32)
+               WHERE line.n < ? AND line.size < {LINE_BYTES} AND substr(line.data, 2, 1) <> ?
+             )
+             SELECT line.id, line.generation, line.depth, line.skip, line.data, g.commit_oid, g.tree_oid
+             FROM line LEFT JOIN cs_git g ON g.repo = ? AND g.cs = line.id"
+        );
+        type Row = (Vec<u8>, i64, i64, Option<Vec<u8>>, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+        let rows: Vec<Row> = self.db.query(&sql, params![repo, &from.0[..], repo, most as i64, &[0u8][..], repo], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?;
+        let repo: Arc<str> = repo.into();
+        for (id, generation, depth, skip, data, commit, tree) in rows {
+            let Some(id) = ChangesetId::from_bytes(&id) else { continue };
+            // One that can't be read is `meta`'s to say, if the walk gets to it.
+            if self.keep_meta((repo.clone(), id), generation, depth, skip, &data).is_err() {
+                continue;
+            }
+            if let (Some(c), Some(t)) = (commit.as_deref().and_then(Oid::from_bytes), tree.as_deref().and_then(Oid::from_bytes)) {
+                self.git_cache.insert((repo.clone(), id), (c, t), 128);
+            }
+        }
+        Ok(())
     }
 
     /// How long the stored record of `id` is (0: there's none), without reading it.

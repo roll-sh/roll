@@ -323,6 +323,23 @@ pub struct Output {
     pub nullable: bool,
     /// The table column it is, unchanged: its alias, its table, and its position there.
     pub source: Option<Source>,
+    pub origin: Origin,
+}
+
+/// Where a column that a query answers comes from. `CREATE TABLE … SELECT` makes its columns by it: [`crate::ddl`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Origin {
+    /// A function or an operator.
+    #[default]
+    Computed,
+    /// A literal, a window's result, or a column of a query in FROM.
+    Named,
+    /// IFNULL, MIN, MAX or a set operation: a whole number stays of its type.
+    Alike,
+    /// MIN or MAX of a column: so does a text.
+    Found,
+    /// GROUP_CONCAT.
+    Joined,
 }
 
 #[derive(Clone, Debug)]

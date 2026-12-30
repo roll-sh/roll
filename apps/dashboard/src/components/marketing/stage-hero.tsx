@@ -175,7 +175,7 @@ export function StageHero() {
           <OwnSystemMark className="size-[18px]" />
           <span>Download for <OwnSystemName /></span>
         </Link>
-        <Link href="/dashboard" className={`${BUTTON} border border-transparent bg-fg px-6 text-bg hover:bg-fg/85 computer:border-line-2 computer:bg-panel computer:text-fg computer:hover:border-subtle computer:hover:bg-panel`}>Start rolling</Link>
+        <Link href="/dashboard" className={`${BUTTON} border border-transparent bg-fg px-6 text-bg hover:bg-fg/85 computer:border-line-2 computer:bg-panel computer:text-fg computer:hover:border-subtle computer:hover:bg-panel`}>Get started</Link>
         <AgentSetup className={`${BUTTON} border border-line-2 bg-panel pr-4 pl-2.5 hover:border-subtle`} />
       </div>
       </div>
