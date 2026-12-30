@@ -712,7 +712,9 @@ default.
 
 Tests keep this. `crates/<crate>/formats/` has what each version looks like, written by the first release that wrote it, and
 those files never change. Today's code has to write the same bytes and read every one of them (`crates/kept-formats`,
-`cargo test -p <crate> formats`). A new version gets a new file, with `ROLL_FORMATS=record`.
+`cargo test -p <crate> formats`). A new version gets a new file, with `ROLL_FORMATS=record`. `scripts/kept-formats.mjs` holds those
+files against main, in the merge gate too: none is changed or deleted, and a version is only written once main has its file, so
+once a release may read it.
 
 ## Who pays for what is stored
 

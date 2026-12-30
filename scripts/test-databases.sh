@@ -12,8 +12,8 @@ source scripts/lib/gate.sh
 
 product=${1:-}
 case "$product" in
-  sqlite) CRATES=(budget tenant-log tenant-control sqlite-store sqlite-worker sqlite-server sqlite-control) ;;
-  mysql) CRATES=(budget thread-heap tenant-log tenant-control kv-store mysql-parser mysql-types mysql-proto mysql-engine mysql-server mysql-control) ;;
+  sqlite) CRATES=(budget kept-formats tenant-log tenant-control sqlite-store sqlite-worker sqlite-server sqlite-control) ;;
+  mysql) CRATES=(budget thread-heap kept-formats tenant-log tenant-control kv-store mysql-parser mysql-types mysql-proto mysql-engine mysql-server mysql-control) ;;
   *) echo "usage: scripts/test-databases.sh sqlite|mysql [--force]" >&2; exit 2 ;;
 esac
 shift
@@ -25,12 +25,15 @@ for a in "$@"; do
 done
 
 PATHS=("${CRATES[@]/#/crates/}" crates/pg-storage crates/code-sql crates/roll-cluster crates/rolld/src/databases.rs crates/roll-cli/src/databases.rs
-       crates/roll-access/src/catalog.rs docs/"$product" Cargo.toml Cargo.lock scripts/test-databases.sh scripts/lib/gate.sh)
+       crates/roll-access/src/catalog.rs docs/"$product" Cargo.toml Cargo.lock scripts/test-databases.sh scripts/kept-formats.mjs scripts/lib/gate.sh)
 hash=$(hash_of "${PATHS[@]}")
 if ! stale "$TARGET/.test-$product.hash" "$hash"; then
   echo "$product: unchanged since its last green run; skipping it (--force to run anyway)"
   exit 0
 fi
+
+# What is stored stays readable: the recorded files are as main has them, and nothing is written that main doesn't read.
+node scripts/kept-formats.mjs
 
 # Every test binary of the product's crates, and the CLI's own tests of its commands.
 test_args() {
