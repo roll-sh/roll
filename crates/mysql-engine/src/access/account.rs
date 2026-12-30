@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Accounts of one database, and what one of them takes as it is stored.
 const MAX_ACCOUNTS: usize = 1000;
@@ -495,10 +495,39 @@ pub fn managed(m: &Managed) -> Account {
 pub struct Accounts {
     db: Db,
     directory: Option<Arc<dyn Directory>>,
+    read: Arc<Read>,
+    /// One statement changes accounts at a time.
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// What was read, and is as it's stored until a change of it is.
+struct Read {
     known: Mutex<Option<Arc<Known>>>,
     version: AtomicU64,
-    /// One statement changes accounts at a time.
-    turn: tokio::sync::Mutex<()>,
+}
+
+/// A change's commit has this, and lets go of it as soon as others see it, also if nobody waits for that any more: a right that was
+/// taken away is gone then. After an error too: whether it was stored isn't sure. And only then it's the next change's turn: one that
+/// was made of the accounts from before would give that right back.
+struct Forgets {
+    read: Arc<Read>,
+    _turn: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for Forgets {
+    fn drop(&mut self) {
+        self.read.forget();
+    }
+}
+
+impl Read {
+    fn forget(&self) {
+        // (Both under the lock: whoever puts a list there looks whether it is still what was read.)
+        // (While a commit unwinds a second panic would end the process.)
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        self.version.fetch_add(1, Ordering::AcqRel);
+        *known = None;
+    }
 }
 
 fn key(who: &Who) -> Vec<u8> {
@@ -511,7 +540,7 @@ fn broken(e: serde_json::Error) -> Error {
 
 impl Accounts {
     pub fn new(db: Db, directory: Option<Arc<dyn Directory>>) -> Accounts {
-        Accounts { db, directory, known: Mutex::default(), version: AtomicU64::new(1), turn: tokio::sync::Mutex::default() }
+        Accounts { db, directory, read: Arc::new(Read { known: Mutex::default(), version: AtomicU64::new(1) }), turn: Arc::default() }
     }
 
     /// Is there somebody to keep passwords?
@@ -521,19 +550,16 @@ impl Accounts {
 
     /// Moves with every change.
     pub fn version(&self) -> u64 {
-        self.version.load(Ordering::Acquire)
+        self.read.version.load(Ordering::Acquire)
     }
 
     /// The control plane's users changed, or what is known may be wrong: read again when next asked.
     pub fn forget(&self) {
-        // (Both under the lock: whoever puts a list there looks whether it is still what was read.)
-        let mut known = self.known.lock().unwrap();
-        self.version.fetch_add(1, Ordering::AcqRel);
-        *known = None;
+        self.read.forget();
     }
 
     pub async fn known(&self) -> Result<Arc<Known>> {
-        if let Some(k) = &*self.known.lock().unwrap() {
+        if let Some(k) = &*self.read.known.lock().unwrap() {
             return Ok(k.clone());
         }
         let _turn = self.turn.lock().await;
@@ -543,7 +569,7 @@ impl Accounts {
     /// With the turn.
     async fn load(&self) -> Result<Arc<Known>> {
         loop {
-            if let Some(k) = &*self.known.lock().unwrap() {
+            if let Some(k) = &*self.read.known.lock().unwrap() {
                 return Ok(k.clone());
             }
             let version = self.version();
@@ -588,7 +614,7 @@ impl Accounts {
                 known.accounts.insert(a.who.clone(), a.into());
             }
             let known = Arc::new(known);
-            let mut at = self.known.lock().unwrap();
+            let mut at = self.read.known.lock().unwrap();
             // Somebody said meanwhile that it changed: once more.
             if self.version() == version {
                 *at = Some(known.clone());
@@ -600,9 +626,9 @@ impl Accounts {
     /// Begin a change. Nobody else's goes on until it is dropped or stored. `killer`: of the statement whose it is, which may wait
     /// for others here and for storage at its end.
     pub async fn change(&self, killer: &Killer) -> Result<Draft<'_>> {
-        let turn = killer.wait("Waiting for another change of users", std::pin::pin!(self.turn.lock())).await?;
+        let turn = killer.wait("Waiting for another change of users", std::pin::pin!(self.turn.clone().lock_owned())).await?;
         let known = self.load().await?;
-        Ok(Draft { accounts: self, _turn: turn, new: (*known).clone(), old: known, put: Vec::new(), killer: killer.clone() })
+        Ok(Draft { accounts: self, turn, new: (*known).clone(), old: known, put: Vec::new(), killer: killer.clone() })
     }
 }
 
@@ -617,7 +643,7 @@ fn managed_or_known(m: &Managed, known: &Known) -> Arc<Account> {
 /// Accounts as one statement leaves them: all of it, or nothing.
 pub struct Draft<'a> {
     accounts: &'a Accounts,
-    _turn: tokio::sync::MutexGuard<'a, ()>,
+    turn: tokio::sync::OwnedMutexGuard<()>,
     pub old: Arc<Known>,
     pub new: Known,
     /// For the control plane.
@@ -708,18 +734,8 @@ impl Draft<'_> {
                 d.put(l).await?;
             }
         }
-        if let Err(e) = tx.commit().await {
-            // Whether it was stored isn't sure.
-            self.accounts.forget();
-            return Err(from_store(e));
-        }
-        {
-            let mut known = self.accounts.known.lock().unwrap();
-            let before = self.accounts.version.fetch_add(1, Ordering::AcqRel);
-            self.new.version = before + 1;
-            // A user of the API may be gone since the old list was read, and the new one was made of it.
-            *known = (before == self.old.version).then(|| Arc::new(self.new));
-        }
+        // (Whoever asks next reads them again.)
+        tx.commit_holding(Forgets { read: self.accounts.read.clone(), _turn: self.turn }).await.map_err(from_store)?;
         if let Some(d) = &self.accounts.directory {
             for id in gone {
                 // A record nobody has an account for opens nothing, and the next of its name replaces it.
