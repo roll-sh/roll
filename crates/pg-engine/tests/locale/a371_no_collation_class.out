@@ -1,0 +1,65 @@
+> CREATE DATABASE locale_ncc TEMPLATE template0 LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_ncc
+
+> CREATE TABLE t(i int, c text COLLATE "C", d text)
+-- CREATE TABLE
+
+> CREATE TABLE u(i int, p text COLLATE "POSIX", c text COLLATE "C")
+-- CREATE TABLE
+
+> SET enable_mergejoin = off
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM t JOIN u ON t.c = u.p AND (t.d COLLATE "C") = u.p
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (((t.c)::text = (u.p)::text) AND ((t.d)::text = (u.p)::text))
+        ->  Seq Scan on t
+        ->  Hash
+              ->  Seq Scan on u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM t JOIN u ON t.c = u.p AND t.c = u.c
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: (((t.c)::text = (u.p)::text) AND (t.c = u.c))
+        ->  Seq Scan on t
+        ->  Hash
+              ->  Seq Scan on u
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM t JOIN u ON t.c = u.p AND u.p = 'x'
+QUERY PLAN:text
+Aggregate
+  ->  Hash Join
+        Hash Cond: ((t.c)::text = (u.p)::text)
+        ->  Seq Scan on t
+        ->  Hash
+              ->  Seq Scan on u
+                    Filter: (p = 'x'::text)
+-- EXPLAIN
+
+> INSERT INTO t VALUES (1, 'a', 'b'), (2, 'b', 'b')
+-- INSERT 0 2
+
+> SELECT count(*) FROM t JOIN u ON t.c = u.p AND (t.d COLLATE "C") = u.p
+count:int8
+0
+-- SELECT 1
+
+> INSERT INTO u VALUES (1, 'b', 'b')
+-- INSERT 0 1
+
+> SELECT count(*) FROM t JOIN u ON (t.d COLLATE "C") = u.p AND t.c = u.p
+ERROR 42P22: could not determine which collation to use for string hashing
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT count(*) FROM t JOIN u ON t.c = u.c AND (t.d COLLATE "C") = u.c
+count:int8
+1
+-- SELECT 1
+

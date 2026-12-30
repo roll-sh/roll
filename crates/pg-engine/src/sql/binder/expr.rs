@@ -11460,6 +11460,10 @@ pub(crate) fn unhashable_key(key: Expr) -> Expr {
     Expr::Call(Arc::new(def), vec![key], ty)
 }
 
+/// What an equality without a collation (`no_collation`) is said to compare under where the planner tells classes of equal values apart
+/// (process_equivalence's InvalidOid): no collation's name.
+pub(crate) const NO_COLLATION: &str = "\u{1}none";
+
 /// Whether a comparison is one that fails for want of a collation, comparing or hashing (`sublink_comparisons`).
 pub(crate) fn no_collation(def: &func::FuncDef) -> bool {
     [indeterminate::<0> as func::FnImpl, indeterminate::<7>, indeterminate::<8>].iter().any(|f| std::ptr::fn_addr_eq(def.imp, *f))

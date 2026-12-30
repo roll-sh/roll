@@ -1105,6 +1105,12 @@ pub(crate) fn unsaid_collation(colls: &[Option<String>], e: &Expr) -> String {
 /// other strings for equal where the operator doesn't: rows would be sorted as equal that the clause tells apart.
 fn clause_ident(cat: &crate::catalog::Catalog, colls: &[Option<String>], c: &Clause) -> Option<String> {
     let (a, b, _, _) = c.eq.as_ref()?;
+    // (Its operands' conflict: in a class of such ones, whatever the first one's is. It says nothing of `a = d` beside it.)
+    if let Expr::Call(d, ..) = &c.expr
+        && crate::sql::binder::no_collation(d)
+    {
+        return Some(crate::sql::binder::NO_COLLATION.into());
+    }
     if let Expr::Call(d, ..) = &c.expr
         && let Some(k) = &d.coll
         && a.ty().collatable()
@@ -2947,7 +2953,7 @@ impl Search<'_, '_, '_> {
                     let col = Expr::Col(c, self.col_type(leaf.off + c));
                     // (In its class's collation: a COLLATE when the column's is another.)
                     let expr = match self.ec_coll.get(k.ec).cloned().flatten() {
-                        Some(e) if self.col_coll.get(leaf.off + c).cloned().flatten().is_some_and(|o| o != e) => {
+                        Some(e) if e != crate::sql::binder::NO_COLLATION && self.col_coll.get(leaf.off + c).cloned().flatten().is_some_and(|o| o != e) => {
                             Expr::Collate(Box::new(col), e, -1)
                         }
                         _ => col,

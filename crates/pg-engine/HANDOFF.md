@@ -51360,3 +51360,12 @@ A range type made with `subtype_opclass = text_pattern_ops` (or a made class ove
 type of such a class; `rngcollation` still says what was declared. A type from before keeps its order, which its indexes and stored multiranges are in: make it anew. A dump and restore does, but the new type refuses a stored range that only the old order allowed (`[a,A)`), as
 18.6 does: mend those rows first.
 Open: a range type by any other made class, one whose function is a user's (a reversed order, say), still goes by its collation; its index keys would need an order the function gives. Test locale a371_class_by_function.
+
+### An equality without a collation is in a class of its own (a371-120)
+
+`t.c = u.p AND t.d COLLATE "C" = u.p` with c and p of two collations: the first equality has none (42P22 when it compares), but `clause_ident` gave it its first operand's and `ec_const_order` took none for the bytes', so both were in one class, `c = d` was concluded, and either that raised the error where 18.6 has no row to compare or it took the
+rows away before the error came. process_equivalence keeps a class by its collation, InvalidOid like any other: `NO_COLLATION`. Found by the collated random queries (a372, seeds 381006/36 and 382015/51). Test locale a371_no_collation_class.
+Open: 18.6 fails such a query while planning when both columns have common values (seed 382001/3), the engine only when it compares.
+
+Open, display only: `pg_index.indcollation` (and the index's `attcollation`) of a key that is an expression is the type's default (`catalog/system.rs`, `index_attr_collation`), 18.6's is the one the expression derives (`binder::expr_collation` knows it). The index itself compares by the right one: 480 unique indexes over SQL functions, none wrong.
+Another, too: `pg_partitioned_table.partclass` (and pg_opclass joined to it) doesn't show a user's operator class of a partition key; `pg_get_partkeydef` names it.

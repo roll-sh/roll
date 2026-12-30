@@ -4092,7 +4092,11 @@ fn ec_const_order(parts: &mut [Expr], nleft: usize) -> Vec<(usize, usize)> {
         let ok = |x: &Expr| matches!(x, Expr::Col(..)) || matches!(x, Expr::Const(v, _) if !v.is_null());
         (ok(&args[0]) && ok(&args[1]) && args[0].ty().without_typmod() == args[1].ty().without_typmod())
             .then(|| {
-                let coll = def.coll.as_ref().filter(|c| c.oid != crate::types::collation::DEFAULT_OID).map(|c| c.name.clone());
+                // (One without a collation, whose operands' conflict, is in a class of such ones.)
+                let coll = match super::no_collation(def) {
+                    true => Some(super::NO_COLLATION.to_string()),
+                    false => def.coll.as_ref().filter(|c| c.oid != crate::types::collation::DEFAULT_OID).map(|c| c.name.clone()),
+                };
                 ((args[0].clone(), coll.clone()), (args[1].clone(), coll))
             })
     };
