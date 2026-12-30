@@ -1,0 +1,461 @@
+> CREATE TABLE a368m_o (k int, v int)
+-- CREATE TABLE
+
+> CREATE TABLE a368m_i (k int, v int, w int)
+-- CREATE TABLE
+
+> INSERT INTO a368m_o SELECT i / 2, i FROM generate_series(1, 9) i UNION ALL SELECT NULL, 100
+-- INSERT 0 10
+
+> INSERT INTO a368m_i SELECT i / 3, i, i % 4 FROM generate_series(0, 299) i UNION ALL SELECT NULL, 1000 + i, 0 FROM generate_series(1, 2) i
+-- INSERT 0 302
+
+> CREATE INDEX a368m_ok ON a368m_o (k)
+-- CREATE INDEX
+
+> CREATE INDEX a368m_ik ON a368m_i (k)
+-- CREATE INDEX
+
+> CREATE INDEX a368m_id ON a368m_i (k DESC, v)
+-- CREATE INDEX
+
+> CREATE INDEX a368m_iv ON a368m_i (v)
+-- CREATE INDEX
+
+> VACUUM ANALYZE a368m_o, a368m_i
+-- VACUUM
+
+> CREATE FUNCTION a368m_told(int) RETURNS bool LANGUAGE plpgsql STABLE COST 1 AS 'BEGIN RAISE NOTICE ''asked %'', $1; RETURN true; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a368m_fails(int) RETURNS bool LANGUAGE plpgsql STABLE COST 1 AS 'BEGIN IF $1 > 5 THEN RAISE EXCEPTION ''key %'', $1; END IF; RETURN true; END'
+-- CREATE FUNCTION
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_nestloop = off
+-- SET
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> SET enable_sort = off
+-- SET
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT o.k, o.v, i.v FROM a368m_o o JOIN a368m_i i ON i.k = o.k WHERE a368m_fails(i.k) ORDER BY o.k
+QUERY PLAN:text
+Merge Join
+  Merge Cond: (o.k = i.k)
+  ->  Index Scan using a368m_ok on a368m_o o
+  ->  Index Only Scan Backward using a368m_id on a368m_i i
+        Filter: a368m_fails(k)
+-- EXPLAIN
+
+> SELECT o.k, o.v, i.v FROM a368m_o o JOIN a368m_i i ON i.k = o.k WHERE a368m_fails(i.k) ORDER BY o.k, o.v, i.v
+k:int4 | v:int4 | v:int4
+0 | 1 | 0
+0 | 1 | 1
+0 | 1 | 2
+1 | 2 | 3
+1 | 2 | 4
+1 | 2 | 5
+1 | 3 | 3
+1 | 3 | 4
+1 | 3 | 5
+2 | 4 | 6
+2 | 4 | 7
+2 | 4 | 8
+2 | 5 | 6
+2 | 5 | 7
+2 | 5 | 8
+3 | 6 | 9
+3 | 6 | 10
+3 | 6 | 11
+3 | 7 | 9
+3 | 7 | 10
+3 | 7 | 11
+4 | 8 | 12
+4 | 8 | 13
+4 | 8 | 14
+4 | 9 | 12
+4 | 9 | 13
+4 | 9 | 14
+-- SELECT 27
+
+> SELECT o.k, o.v, i.v FROM a368m_o o JOIN a368m_i i ON i.k = o.k WHERE i.v % 3 = 0 AND a368m_told(i.k) ORDER BY o.k LIMIT 3
+NOTICE 00000: asked 0
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 0
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 0
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+k:int4 | v:int4 | v:int4
+0 | 1 | 0
+1 | 2 | 3
+1 | 3 | 3
+-- SELECT 3
+
+> SELECT o.k, o.v, i.v FROM a368m_o o JOIN a368m_i i ON i.k = o.k AND i.v % 7 = o.v % 7 WHERE a368m_fails(i.k) ORDER BY o.k, o.v, i.v
+k:int4 | v:int4 | v:int4
+0 | 1 | 1
+1 | 3 | 3
+-- SELECT 2
+
+> EXPLAIN (COSTS OFF) SELECT o.k, o.v, i.v FROM a368m_o o LEFT JOIN a368m_i i ON i.k = o.k AND i.w = 1 AND a368m_fails(i.k) ORDER BY o.k
+QUERY PLAN:text
+Merge Left Join
+  Merge Cond: (o.k = i.k)
+  ->  Index Scan using a368m_ok on a368m_o o
+  ->  Index Scan using a368m_ik on a368m_i i
+        Filter: (a368m_fails(k) AND (w = 1))
+-- EXPLAIN
+
+> SELECT o.k, o.v, i.v FROM a368m_o o LEFT JOIN a368m_i i ON i.k = o.k AND i.w = 1 AND a368m_fails(i.k) WHERE o.k IS NOT NULL ORDER BY o.k, o.v, i.v
+k:int4 | v:int4 | v:int4
+0 | 1 | 1
+1 | 2 | 5
+1 | 3 | 5
+2 | 4 | NULL
+2 | 5 | NULL
+3 | 6 | 9
+3 | 7 | 9
+4 | 8 | 13
+4 | 9 | 13
+-- SELECT 9
+
+> SELECT o.k, o.v, i.v FROM a368m_o o LEFT JOIN a368m_i i ON i.k = o.k AND i.w = 1 AND i.k < 3 ORDER BY o.k, o.v, i.v
+k:int4 | v:int4 | v:int4
+0 | 1 | 1
+1 | 2 | 5
+1 | 3 | 5
+2 | 4 | NULL
+2 | 5 | NULL
+3 | 6 | NULL
+3 | 7 | NULL
+4 | 8 | NULL
+4 | 9 | NULL
+NULL | 100 | NULL
+-- SELECT 10
+
+> EXPLAIN (COSTS OFF) SELECT o.k, o.v FROM a368m_o o WHERE EXISTS (SELECT 1 FROM a368m_i i WHERE i.k = o.k AND i.w = 1 AND a368m_told(i.k)) ORDER BY o.k
+QUERY PLAN:text
+Merge Semi Join
+  Merge Cond: (o.k = i.k)
+  ->  Index Scan using a368m_ok on a368m_o o
+  ->  Index Scan using a368m_ik on a368m_i i
+        Filter: (a368m_told(k) AND (w = 1))
+-- EXPLAIN
+
+> SELECT o.k, o.v FROM a368m_o o WHERE EXISTS (SELECT 1 FROM a368m_i i WHERE i.k = o.k AND i.w = 1 AND a368m_told(i.k)) ORDER BY o.k, o.v
+NOTICE 00000: asked 0
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 0
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 0
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 4
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 4
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+k:int4 | v:int4
+0 | 1
+1 | 2
+1 | 3
+3 | 6
+3 | 7
+4 | 8
+4 | 9
+-- SELECT 7
+
+> SELECT o.k, o.v FROM a368m_o o WHERE EXISTS (SELECT 1 FROM a368m_i i WHERE i.k = o.k AND i.w < o.v AND a368m_fails(i.k)) ORDER BY o.k, o.v
+k:int4 | v:int4
+0 | 1
+1 | 2
+1 | 3
+2 | 4
+2 | 5
+3 | 6
+3 | 7
+4 | 8
+4 | 9
+-- SELECT 9
+
+> SELECT o.k, o.v FROM a368m_o o WHERE NOT EXISTS (SELECT 1 FROM a368m_i i WHERE i.k = o.k AND i.w = 1 AND a368m_told(i.k)) AND o.k IS NOT NULL ORDER BY o.k, o.v
+NOTICE 00000: asked 0
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 0
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 0
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 4
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 4
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+k:int4 | v:int4
+2 | 4
+2 | 5
+-- SELECT 2
+
+> SELECT o.k, o.v FROM a368m_o o WHERE NOT EXISTS (SELECT 1 FROM a368m_i i WHERE i.k = o.k AND i.w = 1) ORDER BY o.k, o.v
+k:int4 | v:int4
+2 | 4
+2 | 5
+NULL | 100
+-- SELECT 3
+
+> SELECT o.k, o.v, i.v FROM a368m_i o JOIN a368m_i i ON i.k = o.k WHERE o.w = 1 AND i.w = 2 ORDER BY o.k DESC LIMIT 3
+k:int4 | v:int4 | v:int4
+99 | 297 | 298
+96 | 289 | 290
+95 | 285 | 286
+-- SELECT 3
+
+> SELECT o.k, o.v, i.v FROM a368m_o o JOIN a368m_i i ON i.k = o.v WHERE a368m_fails(i.k) ORDER BY o.k, o.v, i.v
+ERROR P0001: key 6
+CONTEXT: PL/pgSQL function a368m_fails(integer) line 1 at RAISE
+
+> EXPLAIN (COSTS OFF) SELECT o.k, i.v FROM a368m_i o JOIN a368m_i i ON i.k = o.k WHERE i.w = 0 ORDER BY o.k DESC
+QUERY PLAN:text
+Merge Join
+  Merge Cond: (i.k = o.k)
+  ->  Index Scan Backward using a368m_ik on a368m_i i
+        Filter: (w = 0)
+  ->  Index Only Scan using a368m_id on a368m_i o
+-- EXPLAIN
+
+> SELECT o.k, count(*), sum(i.v) FROM (SELECT o.k, i.v FROM a368m_i o JOIN a368m_i i ON i.k = o.k WHERE i.w = 0 ORDER BY o.k DESC LIMIT 7) i RIGHT JOIN (VALUES (99), (98), (97), (96)) o (k) ON o.k = i.k GROUP BY o.k ORDER BY o.k
+k:int4 | count:int8 | sum:int8
+96 | 1 | 288
+97 | 3 | 876
+98 | 3 | 888
+99 | 1 | NULL
+-- SELECT 4
+
+> SELECT o.k, i.v FROM a368m_i o JOIN a368m_i i ON i.k = o.k WHERE i.w = 0 AND (o.w = 0 OR o.k IS NULL) ORDER BY o.k DESC LIMIT 3
+k:int4 | v:int4
+98 | 296
+97 | 292
+96 | 288
+-- SELECT 3
+
+> CREATE TABLE a368m_p AS SELECT i AS k, 1 AS j FROM generate_series(1, 3) i
+-- SELECT 3
+
+> CREATE TABLE a368m_q AS SELECT i AS k, j, i * 10 + coalesce(j, 5) AS v FROM generate_series(1, 5) i, (VALUES (1), (NULL)) x (j)
+-- SELECT 10
+
+> CREATE INDEX a368m_pk ON a368m_p (k, j)
+-- CREATE INDEX
+
+> CREATE INDEX a368m_qk ON a368m_q (k, j)
+-- CREATE INDEX
+
+> VACUUM ANALYZE a368m_p, a368m_q
+-- VACUUM
+
+> EXPLAIN (COSTS OFF) SELECT p.k, q.v FROM a368m_p p JOIN a368m_q q ON q.k = p.k AND q.j = p.j AND a368m_told(q.v) ORDER BY p.k
+QUERY PLAN:text
+Merge Join
+  Merge Cond: ((p.k = q.k) AND (p.j = q.j))
+  ->  Index Only Scan using a368m_pk on a368m_p p
+  ->  Index Scan using a368m_qk on a368m_q q
+        Filter: a368m_told(v)
+-- EXPLAIN
+
+> SELECT p.k, q.v FROM a368m_p p JOIN a368m_q q ON q.k = p.k AND q.j = p.j AND a368m_told(q.v) ORDER BY p.k
+NOTICE 00000: asked 11
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 15
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 21
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 25
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 31
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 35
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+k:int4 | v:int4
+1 | 11
+2 | 21
+3 | 31
+-- SELECT 3
+
+> SELECT p.k, q.v FROM a368m_p p LEFT JOIN a368m_q q ON q.k = p.k AND q.j = p.j AND a368m_told(q.v) WHERE p.k < 3 ORDER BY p.k
+NOTICE 00000: asked 11
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 15
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 21
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 25
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+k:int4 | v:int4
+1 | 11
+2 | 21
+-- SELECT 2
+
+> SELECT o.k, o.v, i.v, j.v FROM a368m_o o JOIN (a368m_i i JOIN a368m_i j ON j.k = i.k AND j.w = i.w AND a368m_fails(j.k)) ON i.k = o.k WHERE i.w = 0 ORDER BY o.k, o.v, i.v, j.v
+k:int4 | v:int4 | v:int4 | v:int4
+0 | 1 | 0 | 0
+1 | 2 | 4 | 4
+1 | 3 | 4 | 4
+2 | 4 | 8 | 8
+2 | 5 | 8 | 8
+4 | 8 | 12 | 12
+4 | 9 | 12 | 12
+-- SELECT 7
+
+> BEGIN
+-- BEGIN
+
+> DECLARE a368m_cur CURSOR FOR SELECT o.k, o.v, i.v FROM a368m_o o JOIN a368m_i i ON i.k = o.k WHERE i.v % 3 = 0 AND o.v % 2 = 1 AND a368m_told(i.k) ORDER BY o.k
+-- DECLARE CURSOR
+
+> FETCH 2 FROM a368m_cur
+NOTICE 00000: asked 0
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 0
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 0
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+k:int4 | v:int4 | v:int4
+0 | 1 | 0
+1 | 3 | 3
+-- FETCH 2
+
+> UPDATE a368m_i SET v = v + 1000 WHERE k = 3
+-- UPDATE 3
+
+> DELETE FROM a368m_i WHERE k = 2
+-- DELETE 3
+
+> FETCH ALL FROM a368m_cur
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 4
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 4
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 4
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 5
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 5
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+NOTICE 00000: asked 5
+CONTEXT: PL/pgSQL function a368m_told(integer) line 1 at RAISE
+k:int4 | v:int4 | v:int4
+2 | 5 | 6
+3 | 7 | 9
+4 | 9 | 12
+-- FETCH 3
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> UPDATE a368m_o o SET v = i.v FROM a368m_i i WHERE i.k = o.k AND i.w = 2 AND a368m_fails(i.k) RETURNING o.k, o.v
+ERROR P0001: key 6
+CONTEXT: PL/pgSQL function a368m_fails(integer) line 1 at RAISE
+
+> ROLLBACK
+-- ROLLBACK
+
+> DROP TABLE a368m_o, a368m_i, a368m_p, a368m_q
+-- DROP TABLE
+
+> DROP FUNCTION a368m_told, a368m_fails
+-- DROP FUNCTION
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_nestloop
+-- RESET
+
+> RESET enable_seqscan
+-- RESET
+
+> RESET enable_bitmapscan
+-- RESET
+
+> RESET enable_sort
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+

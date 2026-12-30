@@ -1131,6 +1131,12 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                 join.filter_key = Arc::as_ptr(plan) as usize;
                 if meta.method == Some(crate::sql::plan::JoinMethod::Merge) {
                     join.outer_by_value = keys_by_value(left, lk, ctx);
+                    let sorted = |p: &Plan, k: &[Expr]| comes_sorted(p, ctx) && keys_by_value(p, k, ctx) == k.len();
+                    join.walks = matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti)
+                        && !ctx.instrumented()
+                        && ctx.snapshot().is_some()
+                        && sorted(left, lk)
+                        && sorted(right, rk);
                 }
                 Box::new(join)
             } else if *kind == JoinKind::Full
@@ -9902,6 +9908,9 @@ struct HashJoinNode {
     /// The inner columns the Hash's target list has beside those (`JoinMeta::hash_carried`).
     carried: Vec<usize>,
     left_plan: Arc<Plan>,
+    /// A merge join whose inner side is read as the join comes to it (`mergewalk`), and the walk once it has begun.
+    walks: bool,
+    walk: Option<Box<super::mergewalk::Walk>>,
     batching: Option<Box<Batching>>,
     /// The outer keys' values (as evaluated, not normalized) of the outer row `next_outer`
     /// returned, evaluated there (its hash, its batch) or carried in its batch file: the
@@ -10407,7 +10416,87 @@ impl HashJoinNode {
             filter_key: 0,
             single: meta.inner_unique,
             left_plan,
+            walks: false,
+            walk: None,
             batching: None,
+        }
+    }
+
+    /// The next row of a merge join by a walk (`mergewalk`). The outer side's first row is read before any of the inner side's.
+    fn walk_step(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
+        use super::mergewalk::At;
+        let fills = matches!(self.kind, JoinKind::Left | JoinKind::Anti);
+        let once = self.single || self.kind == JoinKind::Semi;
+        loop {
+            if self.cur.is_none() {
+                if self.probe_ended {
+                    return Ok(None);
+                }
+                let Some(l) = (match self.first.take() {
+                    Some(l) => Some(l),
+                    None => self.left.next(ctx)?,
+                }) else {
+                    self.probe_ended = true;
+                    return Ok(None);
+                };
+                if l.len() != self.nleft {
+                    return Err(misfit(l.len(), self.nleft));
+                }
+                ctx.check()?;
+                let mut k = std::mem::take(&mut self.kbuf);
+                k.clear();
+                for (e, n) in self.lkeys.iter().zip(&self.lnorm) {
+                    k.push(super::pipe::norm(eval(e, &l, ctx)?, *n));
+                }
+                let walk = self.walk.as_mut().expect("a walk");
+                let at = match k.iter().any(Value::is_null) {
+                    true if walk.null_ends(&k) => At::End,
+                    true => At::Past,
+                    false => walk.seek(&k, ctx)?,
+                };
+                self.kbuf = k;
+                if at == At::End && !fills {
+                    self.probe_ended = true;
+                    return Ok(None);
+                }
+                // (No candidate: `row` isn't asked, whose rows are of the keys before.)
+                self.cur = Some((l, (0, (at == At::Match) as u32), 0, false));
+            }
+            let (l, span, i, matched) = self.cur.as_mut().expect("an outer row");
+            let walk = self.walk.as_mut().expect("a walk");
+            while span.1 != 0
+                && !(*matched && once)
+                && let Some(r) = walk.row(*i as usize, ctx)?
+            {
+                *i += 1;
+                if self.cond.is_some() || !matches!(self.kind, JoinKind::Semi | JoinKind::Anti) {
+                    let combined = match self.none {
+                        true => Vec::new(),
+                        false => super::pipe::joined(l, super::pipe::Inner::plain(r), self.keep.as_deref(), 0),
+                    };
+                    if let Some(c) = &self.cond
+                        && !eval_bool(c, &combined, ctx)?
+                    {
+                        continue;
+                    }
+                    if matches!(self.kind, JoinKind::Inner | JoinKind::Left) {
+                        *matched = true;
+                        return Ok(Some(combined));
+                    }
+                }
+                *matched = true;
+                break;
+            }
+            let (mut l, .., matched) = self.cur.take().expect("an outer row");
+            match self.kind {
+                JoinKind::Semi if matched => return Ok(Some(l)),
+                JoinKind::Anti if !matched => return Ok(Some(l)),
+                JoinKind::Left if !matched => {
+                    l.extend(std::iter::repeat_n(Value::Null, self.nright));
+                    return Ok(Some(l));
+                }
+                _ => {}
+            }
         }
     }
 
@@ -11300,6 +11389,9 @@ impl HashJoinNode {
     fn start(&mut self, ctx: &ExecCtx) -> Result<std::ops::ControlFlow<Option<super::pipe::Item>>> {
         use super::pipe::Item;
         use std::ops::ControlFlow::{Break, Continue};
+        if self.walk.is_some() {
+            return Ok(Break(self.walk_step(ctx)?.map(|r| Item::Row(r, self.level))));
+        }
         if self.merge && matches!(self.kind, JoinKind::Right | JoinKind::Full) {
             if self.unmatched_right.is_none() {
                 let rows = self.merge_outer(ctx)?;
@@ -11318,6 +11410,12 @@ impl HashJoinNode {
                 return Ok(Break(None));
             };
             self.first = Some(l);
+            if self.walks {
+                let node = open_need(&self.right_plan, self.inner_cols(), ctx)?;
+                let walk = super::mergewalk::Walk::new(node, self.rkeys.clone(), self.rnorm.clone(), self.merge_keys());
+                self.walk = Some(Box::new(walk));
+                return Ok(Break(self.walk_step(ctx)?.map(|r| Item::Row(r, self.level))));
+            }
         }
         // ExecHashJoin's first outer row before the build (`build_waits`); otherwise only
         // the build's failure asks whether the outer side has a row.
@@ -11639,6 +11737,7 @@ impl Node for HashJoinNode {
             || self.batching.is_some()
             || self.level != super::pipe::ALL
             || self.cur.is_some()
+            || self.walk.is_some()
             || !matches!(self.kind, JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti)
         {
             return None;
@@ -11676,7 +11775,7 @@ impl Node for HashJoinNode {
     /// rows, the projection over them 7%). Not under EXPLAIN ANALYZE (each node's rows counted
     /// there), nor once it has started.
     fn count_rest(&mut self, ctx: &ExecCtx) -> Result<Option<u64>> {
-        if ctx.instrumented() || self.tried || self.table.is_some() || self.cur.is_some() || self.first.is_some() {
+        if ctx.instrumented() || self.tried || self.table.is_some() || self.walk.is_some() || self.cur.is_some() || self.first.is_some() {
             return Ok(None);
         }
         self.none = reads_none(self.keep.as_deref());
@@ -11701,7 +11800,7 @@ impl Node for HashJoinNode {
         ctx: &ExecCtx,
     ) -> Result<Option<u8>> {
         // (A build that waits for the outer side's first row runs in `step`.)
-        if self.tried || self.table.is_some() || self.build_waits(ctx) {
+        if self.tried || self.table.is_some() || self.build_waits(ctx) || self.walks {
             return Ok(None);
         }
         let with_spec = spec.is_some();

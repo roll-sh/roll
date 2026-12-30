@@ -12,6 +12,7 @@ pub mod hashjoin;
 pub mod hashspill;
 pub mod merge;
 mod mergesim;
+mod mergewalk;
 pub mod kernel;
 pub mod lookup;
 pub mod nearest;
