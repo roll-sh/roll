@@ -384,7 +384,7 @@ function Mine({ project, kept, targets }: { project: WorkspaceProject; kept: Of[
 }
 
 /** A notice from the browser itself, while roll is open behind something else (lib/home-waiting.ts). */
-function Browser() {
+export function Browser() {
   const [now, set] = useState<NotificationPermission>();
   useEffect(() => set(typeof Notification === "undefined" ? undefined : Notification.permission), []);
   if (!now) return null;

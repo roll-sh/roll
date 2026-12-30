@@ -658,7 +658,13 @@ impl Draft<'_> {
             let ids: BTreeSet<u64> = self.new.accounts.values().map(|a| a.id).collect();
             self.old.accounts.values().filter(|a| a.managed.is_none() && !ids.contains(&a.id)).map(|a| a.id).collect()
         };
-        let tx = self.accounts.db.begin(TxOptions::default()).map_err(from_store)?;
+        // Counted, whether there is room or not: whoever fills the database must not keep others from throwing them out. It stays
+        // little: one change at a time, and past `tx_memory` it goes to disk.
+        let grow = kv_store::Grow(Arc::new(|hold, n| {
+            hold.must_grow(n);
+            Ok(())
+        }));
+        let tx = self.accounts.db.begin(TxOptions { grow: Some(grow), ..TxOptions::default() }).map_err(from_store)?;
         for who in self.old.accounts.keys().filter(|w| !self.new.accounts.contains_key(w)) {
             tx.load(key(who).into(), None).await.map_err(from_store)?;
         }
