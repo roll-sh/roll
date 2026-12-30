@@ -420,3 +420,35 @@ async fn parameters_as_drivers_send_them() {
     // Not a number equals no row, by an index or without one.
     assert_eq!(c.exec::<i64, _, _>("SELECT id FROM t WHERE id = ? OR id IN (?, 3) OR id + 0 = ?", (f64::NAN, f64::NAN, f64::NAN)).await.unwrap(), [3]);
 }
+
+/// A database has so many queries over HTTP at a time and no more. Those whose clients go are stopped, and others have their places.
+#[tokio::test(flavor = "multi_thread")]
+async fn queries_nobody_waits_for_leave_their_places_to_others() {
+    let shared = Shared::new("mysql_places");
+    let n = std::sync::Arc::new(shared.node("test", None).await);
+    let (id, _) = n.create("shop").await;
+    let path = format!("/v1/mysql/databases/{id}/query");
+    assert_eq!(n.console(&id, "SELECT 1").await, json!([[1]]));
+    let mut all = tokio::task::JoinSet::new();
+    for _ in 0..1000 {
+        let (n, path) = (n.clone(), path.clone());
+        all.spawn(async move { n.call("POST", &path, json!({ "sql": "SELECT SLEEP(29)" })).await });
+    }
+    let is_answered = async |with: StatusCode| {
+        let looks = async {
+            loop {
+                let (status, said) = n.call("POST", &path, json!({ "sql": "SELECT 1" })).await;
+                assert!(status == StatusCode::OK || said["code"] == "busy", "{status} {said}");
+                if status == with {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), looks).await.unwrap_or_else(|_| panic!("it was never answered with {with}"));
+    };
+    is_answered(StatusCode::SERVICE_UNAVAILABLE).await;
+    // Their clients go.
+    drop(all);
+    is_answered(StatusCode::OK).await;
+}
