@@ -2124,6 +2124,80 @@ mod tests {
         }
     }
 
+    /// What somebody had changes while they wait, and so does who is next: whose other connections work goes behind, and whose running piece
+    /// was less than it looked comes forward again.
+    #[test]
+    fn whose_cost_changes_while_they_wait_has_another_turn() {
+        let cores = Cores::new(2);
+        let [a, b, c] = ["a", "b", "c"].map(|n| cores.runs(&who(n, n)));
+        let ask = |r: &Arc<Runs>| cores.enter(r.who(), Some(Instant::now()), || Waker::noop().clone());
+        let Ok(place) = ask(&a) else { panic!("it's free") };
+        let Ok(_other) = ask(&c) else { panic!("it's free") };
+        let next = || cores.state.lock().first(Instant::now()).unwrap().0.to_string();
+        // `a` waits with another connection beside the one that has a place.
+        let _waits = [ask(&a), ask(&b)].map(|r| r.err().expect("both are taken"));
+        b.add(Duration::from_millis(20), Instant::now());
+        assert_eq!(next(), "a");
+        a.add(Duration::from_millis(50), Instant::now());
+        assert_eq!(next(), "b");
+        b.add(Duration::from_millis(60), Instant::now());
+        assert_eq!(next(), "a");
+        // By what can be seen `a` has computed for as long as it has its place. In truth that was next to nothing.
+        std::thread::sleep(50 * MS);
+        assert_eq!(next(), "b");
+        cores.state.lock().counted(a.who(), place.counted, None);
+        assert_eq!(next(), "a");
+    }
+
+    /// Everybody waits all the time but for their pieces, which are of any length, and works beside their waiting too. One of them has
+    /// thousands of databases that wait. Nobody waits for longer than it takes the others to have as much as they had.
+    #[test]
+    fn nobody_waits_for_more_than_their_share() {
+        const OTHERS: usize = 50;
+        let cores = Cores::new(2);
+        let whos: Vec<Who> = (0..5_000).map(|i| who("large", &format!("d{i}"))).chain((0..OTHERS).map(|i| who(&format!("o{i}"), "d"))).collect();
+        let runs: Vec<_> = whos.iter().map(|w| cores.runs(w)).collect();
+        let owner = |k: usize| k.saturating_sub(4_999);
+        let mut seed = 7u64;
+        let mut any = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        let (mut waits, mut has) = (VecDeque::new(), VecDeque::new());
+        // (For how many choices its owner has waited by now, and at most; and what each owner had.)
+        let (mut since, mut longest, mut had) = ([0; OTHERS + 1], [0; OTHERS + 1], [0; OTHERS + 1]);
+        for k in 0..whos.len() {
+            match cores.enter(&whos[k], Some(Instant::now()), || Waker::noop().clone()) {
+                Ok(place) => has.push_back((k, place)),
+                Err(ask) => waits.push_back((k, ask)),
+            }
+        }
+        for n in 1..=3_000 {
+            let (k, place): (usize, Place) = has.pop_front().unwrap();
+            let piece = 1 + any(10);
+            had[owner(k)] += piece;
+            runs[k].add(Duration::from_millis(piece as u64), Instant::now());
+            let now = Instant::now();
+            cores.leave(&whos[k], Place { turn: now, ..place }, now);
+            while !cores.state.lock().passing.is_empty() {
+                std::thread::sleep(MS);
+            }
+            let at = waits.iter().position(|(_, a): &(usize, Arc<Ask>)| matches!(&*a.0.lock(), Asked::Has(_))).expect("somebody is next");
+            let (next, ask) = waits.remove(at).unwrap();
+            let Asked::Has(place) = *ask.0.lock() else { unreachable!() };
+            has.push_back((next, place));
+            let o = owner(next);
+            (longest[o], since[o]) = (longest[o].max(n - since[o]), n);
+            let Err(ask) = cores.enter(&whos[k], Some(Instant::now()), || Waker::noop().clone()) else { panic!("both are taken") };
+            waits.push_back((k, ask));
+        }
+        // (A piece of ten is made up for by the others' of five and a half each, about.)
+        let most = OTHERS * 4;
+        assert!(longest.iter().zip(since).all(|(l, s)| *l <= most && 3_000 - s <= most), "{longest:?}");
+        let (least, largest) = (had.iter().min().unwrap(), had.iter().max().unwrap());
+        assert!(largest - least <= 30, "the large one had {} ms, the others {least} to {largest}", had[0]);
+    }
+
     /// As many may wait as a node has connections: who is next is found at once all the same. (When all of them were looked at, 2,000
     /// choices took a debug build minutes.)
     #[test]

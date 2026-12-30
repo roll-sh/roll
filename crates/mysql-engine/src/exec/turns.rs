@@ -566,6 +566,23 @@ mod tests {
             has = Some(futures::FutureExt::now_or_never(w.as_mut()).expect("first come"));
         }
         assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+
+        // One owner's thousands of databases came first. Those of other owners, one each, have the next places all the same.
+        let places = Places::new(PLACES_NODE, KEPT);
+        let one = |w: &Who| {
+            let (places, w) = (places.clone(), w.clone());
+            Box::pin(async move { places.one(&w).await })
+        };
+        let mut large: Vec<_> = (0..5_000).map(|i| one(&Who::new("large", &format!("d{i}")))).collect();
+        let mut has: Vec<_> = large.iter_mut().filter_map(|w| futures::FutureExt::now_or_never(w.as_mut())).collect();
+        assert_eq!(has.len(), PLACES_NODE - KEPT);
+        let mut others: Vec<_> = (0..40).map(|i| one(&Who::new(&format!("o{i}"), "d"))).collect();
+        let mut theirs: Vec<_> = others.iter_mut().filter_map(|w| futures::FutureExt::now_or_never(w.as_mut())).collect();
+        assert_eq!(theirs.len(), KEPT);
+        for w in others.iter_mut().skip(KEPT) {
+            drop(has.pop());
+            theirs.push(futures::FutureExt::now_or_never(w.as_mut()).expect("before any of the large one's"));
+        }
     }
 
     /// Of an owner's databases the one that has the fewest is next, however long another's have waited.
