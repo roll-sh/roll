@@ -623,6 +623,7 @@ impl Ddl<'_, '_> {
                 if let Some(d) = self.cat.default_partition(parent.oid) {
                     self.note_lock(d, lockmode::ACCESS_EXCLUSIVE)?;
                 }
+                self.default_not_being_written(parent.oid, "CREATE TABLE .. PARTITION OF")?;
                 // (The partition's indexes are attached to the parent's.)
                 for i in parent.indexes.iter().chain(&parent.pkey_index) {
                     self.note_lock(*i, lockmode::SHARE_UPDATE_EXCLUSIVE)?;
