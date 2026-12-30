@@ -19,7 +19,7 @@ use crate::userlocks::UserLocks;
 use crate::vars::Vars;
 use bytes::Bytes;
 use mysql_parser::ast;
-use kv_store::{InUse, Isolation, Savepoint, Tally, Tx, TxOptions, Used};
+use kv_store::{Aside, InUse, Isolation, Savepoint, Tally, Tx, TxOptions, Used};
 use mysql_types::error::{Level, Warning};
 use mysql_types::{Charset, Collation, Decimal, Env, Error, Kind, Result, Type, Value, Warnings, cast};
 use std::borrow::Cow;
@@ -961,6 +961,7 @@ impl Session {
             reads: Some(crate::exec::work::Budget::reads(&self.engine, &self.killer)),
             ends: Some(self.ends()),
             wanted: Some(self.wanted()),
+            aside: self.killer.runs().cloned().map(|runs| Aside(Arc::new(move |work| runs.aside(work)))),
         };
         let tx = self.engine.db.begin(options).map_err(from_store)?;
         self.transaction.in_use = Some(tx.in_use().map_err(from_store)?);
@@ -995,11 +996,11 @@ impl Session {
         if self.programs.nested.is_some() {
             return Err(crate::programs::ends_transaction());
         }
-        let t = self.end_transaction();
-        let Some(tx) = t.tx else { return Ok(()) };
+        let mut t = self.end_transaction();
+        let Some(tx) = t.tx.take() else { return Ok(()) };
         let tx = Arc::into_inner(tx).ok_or_else(|| Error::new(1105, "Unknown error: a statement of the transaction is still at work"))?;
-        // The names stay locked until the commit is stored: DDL waits for it.
-        let out = tx.commit().await.map(|_| ()).map_err(crate::error::of_commit);
+        // The names stay locked until the commit is stored: DDL waits for it. (Also if nobody waits for this any more.)
+        let out = tx.commit_holding(t).await.map(|_| ()).map_err(crate::error::of_commit);
         self.engine.watched.ended(self.login.connection_id);
         out
     }

@@ -26,16 +26,20 @@ struct Node {
 }
 
 impl Node {
-    /// Its database may have 2 MB of commits that aren't in tables yet, and has 1.4 MB of them: storage takes none.
-    async fn full() -> Node {
+    async fn start(options: StoreOptions) -> Node {
         let dir = tempfile::tempdir().unwrap();
         let bucket = Bucket::new(1, Faults::default());
         let log = Log::start("test", bucket.objects(), bucket::quick()).await.unwrap();
-        let store = Store::new(log, StoreOptions { memtable_bytes: 1 << 20, memtables_bytes: 8 << 20, large_value: 10 << 20, ..StoreOptions::default() }).unwrap();
+        let store = Store::new(log, options).unwrap();
         store.create("mysql/a", Duration::from_secs(3600)).await.unwrap();
         let work = Work::new(WorkOptions::new(dir.path())).unwrap();
         let engine = Engine::open(Options { store, tenant: "mysql/a".into(), work, directory: None, sleepers: None, room: None }).await.unwrap();
-        let n = Node { engine, bucket, _dir: dir };
+        Node { engine, bucket, _dir: dir }
+    }
+
+    /// Its database may have 2 MB of commits that aren't in tables yet, and has 1.4 MB of them: storage takes none.
+    async fn full() -> Node {
+        let n = Node::start(StoreOptions { memtable_bytes: 1 << 20, memtables_bytes: 8 << 20, large_value: 10 << 20, ..StoreOptions::default() }).await;
         let mut s = n.session().await;
         assert_eq!(run(&mut s, "CREATE DATABASE test; USE test; CREATE TABLE t (id INT PRIMARY KEY, b LONGTEXT); CREATE TABLE u (id INT PRIMARY KEY)").await, "");
         n.bucket.hold(Some("mysql/a/o/"));
@@ -189,4 +193,34 @@ async fn a_commit_goes_soon_when_somebody_waits_for_its_table() {
     let (mut s, said, _) = alters.await.unwrap();
     assert_eq!(said, "");
     assert_eq!(run(&mut s, "SELECT COUNT(*), COUNT(c) FROM t").await, "Int(4),Int(0)\n");
+}
+
+/// The console's client goes while its COMMIT is on the way. The commit goes on, and until it's over DDL that waits for the table
+/// keeps waiting: an index that is made then has all of its rows, or none are there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ddl_waits_for_a_commit_that_nobody_waits_for() {
+    let n = Node::start(StoreOptions::default()).await;
+    let mut look = n.session().await;
+    assert_eq!(run(&mut look, "CREATE DATABASE test; USE test").await, "");
+    let mut committed = 0;
+    for (i, (rows, ms)) in [100, 8_000].into_iter().flat_map(|rows| [0, 1, 3, 8, 20].map(|ms| (rows, ms))).enumerate() {
+        assert_eq!(run(&mut look, &format!("CREATE TABLE r{i} (id INT PRIMARY KEY, k INT)")).await, "");
+        let mut writer = n.session().await;
+        let write = format!("USE test; SET cte_max_recursion_depth = 10000; BEGIN; INSERT INTO r{i} WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < {rows}) SELECT n, n FROM q");
+        assert_eq!(run(&mut writer, &write).await, "");
+        let mut ddl = n.session().await;
+        assert_eq!(run(&mut ddl, "USE test").await, "");
+        let adds = tokio::spawn(async move { run(&mut ddl, &format!("ALTER TABLE r{i} ADD INDEX (k)")).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!adds.is_finished(), "it waits for the transaction");
+        let _ = tokio::time::timeout(Duration::from_millis(ms), run(&mut writer, "COMMIT")).await;
+        drop(writer);
+        assert_eq!(adds.await.unwrap(), "");
+        let count = async |look: &mut Session, index: &str, key: &str| run(look, &format!("SELECT COUNT(*) FROM r{i} FORCE INDEX ({index}) WHERE {key} > 0")).await;
+        let (all, found) = (count(&mut look, "PRIMARY", "id").await, count(&mut look, "k", "k").await);
+        assert_eq!(all, found, "{rows} rows, the client gone after {ms} ms");
+        assert!(all == format!("Int({rows})\n") || all == "Int(0)\n", "{all}");
+        committed += u32::from(all != "Int(0)\n");
+    }
+    assert!(committed > 0);
 }

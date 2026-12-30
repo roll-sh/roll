@@ -23,6 +23,7 @@
 //! committed before its locks go, so one of the two sees it).
 
 use crate::room::{Counted, Grow, Room};
+use crate::writes::PART;
 use crate::{LockMode, TableLock};
 use bytes::Bytes;
 use hashbrown::{HashMap, HashSet};
@@ -553,28 +554,37 @@ impl Locks {
         self.look_again(queue);
     }
 
-    /// `tx` keeps the rows it wrote on disk now: whoever wants one of `keys` finds it there.
-    pub fn forget_written(&mut self, tx: TxId, keys: &HashSet<Bytes>) {
+    /// `tx` keeps the rows it wrote on disk now: whoever wants one of `keys` finds it there. A part of its locks at a time:
+    /// the last ones of its first `left`. What it answers is `left` for the next part, and 0 at the end.
+    pub fn forget_written(&mut self, tx: TxId, keys: &HashSet<Bytes>, left: usize) -> usize {
+        // (None: it is over, or never had a lock.)
+        let Some(o) = self.owners.get_mut(&tx) else { return 0 };
+        // With every part: somebody may have looked on disk since the last one, and what they found is held for them
+        // ([`Locks::hold_for`]) only until it's that lock's turn here. They look again.
         self.spills += 1;
         if !self.spilled.contains(&tx) {
             self.spilled.push(tx);
         }
-        let Some(o) = self.owners.get_mut(&tx) else { return };
-        let (rows, held) = (&mut self.rows, &mut self.held);
-        o.rows.retain(|k| {
-            let Some(r) = rows.get_mut(k) else { return false };
-            if !keys.contains(k) || r.writer != Some(tx) || !r.queue.is_empty() {
-                return true;
+        let left = left.min(o.rows.len());
+        let rest = left.saturating_sub(PART);
+        for i in (rest..left).rev() {
+            let k = &o.rows[i];
+            if let Some(r) = self.rows.get_mut(k) {
+                if !keys.contains(k) || r.writer != Some(tx) || !r.queue.is_empty() {
+                    continue;
+                }
+                r.holders.retain(|h| h.0 != tx);
+                r.writer = None;
+                self.held -= row_bytes(k);
+                if r.holders.is_empty() {
+                    self.rows.remove(k);
+                }
             }
-            r.holders.retain(|h| h.0 != tx);
-            r.writer = None;
-            *held -= row_bytes(k);
-            if r.holders.is_empty() {
-                rows.remove(k);
-            }
-            false
-        });
+            // (The last one takes its place, which had its turn.)
+            o.rows.swap_remove(i);
+        }
         self.counted.shrink(self.held);
+        rest
     }
 
     /// `tx` wrote `key`, as was found on disk: its lock, for others to wait for.
@@ -585,25 +595,22 @@ impl Locks {
         }
     }
 
-    /// The transaction is over.
-    pub fn release(&mut self, tx: TxId) {
+    /// The transaction is over. True: that was a part of its locks, and this has to be called again. (Who waits for one of
+    /// them hears of it at the end.)
+    pub fn release(&mut self, tx: TxId) -> bool {
         self.unwait(tx);
         self.spilled.retain(|t| *t != tx);
-        let Some(o) = self.owners.remove(&tx) else { return };
-        self.held -= o.rows.iter().map(row_bytes).sum::<usize>();
+        let Some(o) = self.owners.get_mut(&tx) else { return false };
+        if o.rows.len() > PART {
+            let part = o.rows.split_off(o.rows.len() - PART);
+            self.release_rows(tx, part);
+            self.counted.shrink(self.held);
+            return true;
+        }
+        let mut o = self.owners.remove(&tx).expect("it was just there");
+        self.release_rows(tx, std::mem::take(&mut o.rows));
         self.held -= o.ranges.iter().flatten().map(|(f, t)| stretch_bytes(f, t)).sum::<usize>();
         self.counted.shrink(self.held);
-        for k in &o.rows {
-            if let Some(r) = self.rows.get_mut(k) {
-                r.holders.retain(|h| h.0 != tx);
-                if r.writer == Some(tx) {
-                    r.writer = None;
-                }
-                if r.holders.is_empty() && r.queue.is_empty() {
-                    self.rows.remove(k);
-                }
-            }
-        }
         for id in &o.tables {
             if let Some(t) = self.tables.get_mut(id) {
                 t.holders.retain(|h| h.0 != tx);
@@ -616,6 +623,22 @@ impl Locks {
             self.rangers.retain(|t| *t != tx);
         }
         self.wake(tx);
+        false
+    }
+
+    fn release_rows(&mut self, tx: TxId, rows: Vec<Bytes>) {
+        for k in &rows {
+            self.held -= row_bytes(k);
+            if let Some(r) = self.rows.get_mut(k) {
+                r.holders.retain(|h| h.0 != tx);
+                if r.writer == Some(tx) {
+                    r.writer = None;
+                }
+                if r.holders.is_empty() && r.queue.is_empty() {
+                    self.rows.remove(k);
+                }
+            }
+        }
     }
 
     /// Whether anybody waits for `tx` to let go of something now. (Who waits behind another one is that one's, and who waits
@@ -751,5 +774,38 @@ impl Locks {
     /// Without transactions it has to be.
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty() && self.tables.is_empty() && self.owners.is_empty() && self.waits.is_empty() && self.rangers.is_empty() && self.held == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// While a transaction's locks are forgotten a part at a time, somebody finds a row of a later part on disk. It is still
+    /// locked, so nothing is held for them, and with its part it's gone: they have to look again, not get it.
+    #[test]
+    fn who_looked_on_disk_between_two_parts_looks_again() {
+        let (mut locks, writer, other) = (Locks::new(usize::MAX), 1, 2);
+        let keys: Vec<Bytes> = (0..2 * PART).map(|n| n.to_be_bytes().to_vec().into()).collect();
+        let row = |key: &Bytes, write| Ask::Row { key: key.clone(), mode: LockMode::Exclusive, gap: None, write, free: None };
+        for k in &keys {
+            assert!(matches!(locks.ask(writer, row(k, true), false, None, None), Answer::Now(Verdict::Granted { .. })));
+        }
+        let on_disk = keys.iter().cloned().collect();
+        let left = locks.forget_written(writer, &on_disk, usize::MAX);
+        assert_eq!(left, PART);
+        let look = |locks: &mut Locks| {
+            let (n, who) = locks.spillers(other);
+            assert_eq!(who, [writer]);
+            locks.hold_for(writer, &keys[0]);
+            n
+        };
+        let before = look(&mut locks);
+        assert_eq!(locks.forget_written(writer, &on_disk, left), 0);
+        assert!(matches!(locks.ask(other, row(&keys[0], false), false, Some(before), None), Answer::Again));
+        let now = look(&mut locks);
+        assert!(matches!(locks.ask(other, row(&keys[0], false), false, Some(now), None), Answer::Locked));
+        while locks.release(writer) {}
+        assert!(matches!(locks.ask(other, row(&keys[0], false), false, None, None), Answer::Now(Verdict::Granted { .. })));
     }
 }
