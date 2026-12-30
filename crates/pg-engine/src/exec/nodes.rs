@@ -10141,7 +10141,7 @@ fn order_of(p: &Plan, e: &Expr, merged: bool, own: &dyn Fn(&Plan, &Expr, bool, &
             None => None,
         },
         Plan::Filter { input, .. } | Plan::Barrier { input, .. } | Plan::Limit { input, .. } => return order_of(input, e, merged, own, ctx),
-        Plan::Join { left, hash, nleft, meta, .. } => {
+        Plan::Join { left, right, hash, nleft, meta, .. } => {
             let merge = meta.method == Some(crate::sql::plan::JoinMethod::Merge);
             // (A key it compares under a collation: its rows come in that one's order where they are sorted for it, `sorted_for`. An index's
             // or a Sort's below stay as they come, by a pattern class's bytes say, whatever it compares under.)
@@ -10153,8 +10153,14 @@ fn order_of(p: &Plan, e: &Expr, merged: bool, own: &dyn Fn(&Plan, &Expr, bool, &
                 return key.and_then(collated).or_else(|| below(e));
             }
             // (A column of the inner side comes in the order of the outer's that it equals.)
-            match hash.as_ref().and_then(|(l, r)| Some((l, r.iter().position(|x| x.clone().remap_cols(&|c| c + nleft).uncollated().same_as(e))?))) {
-                Some((l, i)) => return collated(i).or_else(|| below(&l[i])),
+            // (Of a hash join or a nested loop: not where they are equal under a nondeterministic collation, which 'a' and 'A' can be.
+            // Nobody takes such rows for sorted today; if a plan does, they are sorted.)
+            let exact = |p: &Plan, x: &Expr| {
+                (matches!(x, Expr::Col(..)) || !x.ty().collatable()) && column_order(p, x, ctx).is_some_and(|o| o.is_none_or(|c| c.deterministic))
+            };
+            match hash.as_ref().and_then(|(l, r)| Some((l, r, r.iter().position(|x| x.clone().remap_cols(&|c| c + nleft).uncollated().same_as(e))?))) {
+                Some((l, r, i)) if merge || (exact(left, &l[i]) && exact(right, &r[i])) => return collated(i).or_else(|| below(&l[i])),
+                Some(_) => return None,
                 None => None,
             }
         }
