@@ -498,6 +498,7 @@ impl<E: Engine> Conn<E> {
         // Days may have passed since the password was checked, or as long as the client took to answer:
         // whoever it is may not be a user any more. The connection is listed under that user by now, so
         // whoever deletes them after this look finds it and closes it.
+        let turn = self.node.logins.customers_turn(self.entry.of.asks.clone()).await;
         let known = self.node.catalog.lookup(&self.db, &self.user).await.map_err(|e| {
             tracing::warn!(db = self.db, error = %e, "mysql: the catalog couldn't be read");
             try_again("'s users couldn't be read", login)
@@ -510,6 +511,7 @@ impl<E: Engine> Conn<E> {
         (self.most, self.max_connections) = (account.most, account.max_connections);
         let owners = account.owners;
         self.entry.of.belongs_to(self.node.catalog.payer(&self.db).await);
+        drop(turn);
         let closed = self.entry.handle.close.clone();
         let opened = tokio::select! {
             biased;
