@@ -1074,6 +1074,7 @@ fn unparameterized(p: &Plan) -> Option<Plan> {
         nright: *nright,
         meta: Box::new(crate::sql::plan::JoinMeta {
             method: None,
+            replanned: meta.replanned || meta.method.is_some(),
             memoize: None,
             indexed: false,
             ..(**meta).clone()

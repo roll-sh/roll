@@ -1,0 +1,57 @@
+-- An equality is written as its class has it, whoever wrote it: the first of the two tables first.
+CREATE TABLE a368w_a (id int PRIMARY KEY, y int);
+INSERT INTO a368w_a SELECT i, i % 7 FROM generate_series(1, 300) i;
+CREATE TABLE a368w_b (id int PRIMARY KEY, x int);
+INSERT INTO a368w_b SELECT i, nullif(i * 7 % 300, 0) FROM generate_series(1, 2000) i;
+ANALYZE a368w_a, a368w_b;
+SET max_parallel_workers_per_gather = 0;
+SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_indexscan = off; SET enable_bitmapscan = off; SET enable_indexonlyscan = off;
+EXPLAIN (COSTS OFF) SELECT * FROM a368w_a a, a368w_b b WHERE b.id = a.id;
+EXPLAIN (COSTS OFF) SELECT * FROM a368w_a a JOIN LATERAL (SELECT * FROM a368w_b b WHERE b.id = a.id) l ON true;
+EXPLAIN (COSTS OFF) SELECT * FROM a368w_a a LEFT JOIN LATERAL (SELECT * FROM a368w_b b WHERE b.id = a.id) l ON true;
+EXPLAIN (COSTS OFF) SELECT * FROM a368w_a a JOIN LATERAL (SELECT b.id, b.x FROM a368w_b b WHERE b.id = a.id AND b.x > a.y) l ON l.x = a.y + 1;
+-- A path of one of them by an index, parameterized by the other, comes before any join: that one first.
+EXPLAIN (COSTS OFF) SELECT * FROM a368w_a a JOIN a368w_b b ON b.id = a.id AND b.x = a.y;
+EXPLAIN (COSTS OFF) SELECT * FROM a368w_b b JOIN a368w_a a ON b.id = a.id AND a.y + 1 = b.x;
+CREATE TABLE a368w_c AS SELECT id, x, x AS z FROM a368w_b WHERE id < 100;
+CREATE TABLE a368w_d AS SELECT id, y FROM a368w_a WHERE id < 50;
+ANALYZE a368w_c, a368w_d;
+EXPLAIN (COSTS OFF) SELECT * FROM a368w_d d JOIN a368w_c c ON c.id = d.id AND c.x = d.y;
+EXPLAIN (COSTS OFF) SELECT * FROM a368w_c c JOIN a368w_d d ON d.y + 1 = c.x AND d.id = c.id;
+EXPLAIN (COSTS OFF) SELECT * FROM a368w_d d JOIN a368w_c c ON c.x = d.y JOIN a368w_a a ON a.id = c.id AND a.y = c.z;
+-- With an index of a partition's or of a UNION ALL's member its parent's clause is made.
+CREATE TABLE a368w_p (id int, x int) PARTITION BY RANGE (id);
+CREATE TABLE a368w_p1 PARTITION OF a368w_p FOR VALUES FROM (0) TO (100);
+CREATE TABLE a368w_p2 (w int, x int, id int);
+INSERT INTO a368w_p2 SELECT i, i % 7, i FROM generate_series(100, 300) i;
+ALTER TABLE a368w_p2 DROP COLUMN w;
+ALTER TABLE a368w_p ATTACH PARTITION a368w_p2 FOR VALUES FROM (100) TO (1000);
+INSERT INTO a368w_p SELECT i, i % 7 FROM generate_series(1, 99) i;
+ANALYZE a368w_p;
+EXPLAIN (COSTS OFF) SELECT * FROM a368w_d d JOIN a368w_p p ON p.id = d.id AND p.x = d.y;
+CREATE INDEX a368w_pi ON a368w_p2 (id);
+EXPLAIN (COSTS OFF) SELECT * FROM a368w_d d JOIN a368w_p p ON p.id = d.id AND p.x = d.y;
+EXPLAIN (COSTS OFF) SELECT * FROM a368w_p p JOIN a368w_d d ON d.id = p.id AND d.y = p.x;
+EXPLAIN (COSTS OFF) SELECT * FROM (SELECT id, x FROM a368w_p1 UNION ALL SELECT id, x FROM a368w_p2) p JOIN a368w_d d ON d.id = p.id AND d.y = p.x;
+DROP INDEX a368w_pi;
+CREATE INDEX a368w_pi ON a368w_p1 (x);
+EXPLAIN (COSTS OFF) SELECT * FROM a368w_d d JOIN a368w_p p ON p.id = d.id AND p.x = d.y;
+CREATE INDEX a368w_di ON a368w_d (y) WHERE id > 5;
+EXPLAIN (COSTS OFF) SELECT * FROM a368w_d d JOIN a368w_p p ON p.id = d.id AND p.x = d.y;
+DROP TABLE a368w_p;
+-- A level planned by itself, in another order than it is written in, below a view that is a level of its own.
+CREATE TABLE a368w_u (id int, y date);
+INSERT INTO a368w_u SELECT 1 + i % 3, '2011-10-01'::date + i FROM generate_series(1, 8) i;
+CREATE TABLE a368w_n (id int PRIMARY KEY, name text);
+CREATE TABLE a368w_m (id int, n int);
+INSERT INTO a368w_n SELECT i, 'x' || i FROM generate_series(1, 3) i;
+INSERT INTO a368w_m SELECT i, i FROM generate_series(1, 3) i;
+CREATE VIEW a368w_v1 WITH (security_barrier) AS SELECT l.id, l.name, r.n FROM a368w_n l NATURAL JOIN a368w_m r WHERE l.name = current_user;
+CREATE VIEW a368w_v2 WITH (security_barrier) AS SELECT * FROM a368w_v1 l NATURAL JOIN a368w_u r;
+EXPLAIN (COSTS OFF) SELECT * FROM a368w_v2;
+EXPLAIN (COSTS OFF) SELECT * FROM a368w_v2 WHERE y > '2011-10-03';
+DROP VIEW a368w_v2, a368w_v1;
+DROP TABLE a368w_u, a368w_n, a368w_m;
+DROP TABLE a368w_c, a368w_d;
+DROP TABLE a368w_a, a368w_b;
+RESET enable_hashjoin; RESET enable_mergejoin; RESET enable_indexscan; RESET enable_bitmapscan; RESET enable_indexonlyscan; RESET max_parallel_workers_per_gather;

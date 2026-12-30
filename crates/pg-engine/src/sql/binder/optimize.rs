@@ -1132,6 +1132,7 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
             let (old_wk, old_phv) = (meta.written_kind, (meta.phv_eval, meta.phv_join));
             let old_written = meta.ec_written;
             let old_sort = meta.sort_left_out;
+            let replanned = meta.replanned || meta.method.is_some();
             // (And that it is JOIN syntax, which join_collapse_limit asks about.)
             let old_explicit = (meta.explicit, meta.from_top);
             let (lcoll, rcoll) = (|c: usize| output_collation(&left, c), |c: usize| output_collation(&right, c));
@@ -1227,12 +1228,35 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                 r = push_lateral(cat, r, rpush, &params, &nonnull);
             }
             BROKEN_DUPS.with(|b| *b.borrow_mut() = saved);
+            // (A planned join's clauses are as its class has them, whichever side is the outer one there.)
+            let as_planned: Vec<(Expr, Expr)> = cond_parts
+                .iter()
+                .filter(|_| replanned && kind == JoinKind::Inner)
+                .filter_map(|c| match c {
+                    Expr::Call(d, args, _) if d.name == "=" && args.len() == 2 => Some((args[0].clone(), args[1].clone())),
+                    _ => None,
+                })
+                .collect();
             let mut j = join_lateral(cat, kind, l, r, and_all(cond_parts), params, nleft, nright, old_lat.1);
+            if let Plan::Join { hash: Some((l2, r2)), meta, .. } = &mut j {
+                let flipped: Vec<bool> = l2
+                    .iter()
+                    .zip(r2.iter())
+                    .map(|(a, b)| {
+                        let b = b.clone().shift_cols(nleft as isize);
+                        as_planned.iter().any(|(x, y)| x.same_as(&b) && y.same_as(a))
+                    })
+                    .collect();
+                if flipped.contains(&true) {
+                    meta.key_flipped = flipped;
+                }
+            }
             if let Plan::Join { meta, .. } = &mut j {
                 meta.kept = kept;
                 meta.written_kind = old_wk;
                 meta.ec_written = old_written;
                 meta.sort_left_out = old_sort;
+                meta.replanned = replanned;
                 (meta.explicit, meta.from_top) = old_explicit;
                 (meta.phv_eval, meta.phv_join) = old_phv;
                 (meta.lateral_sub, meta.lateral_held, meta.lateral_flat) = old_lat;

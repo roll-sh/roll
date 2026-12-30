@@ -486,6 +486,8 @@ pub struct JoinMeta {
     pub kept: Vec<usize>,
     /// The method chosen by cost (None: not planned: hash when there are hash keys).
     pub method: Option<JoinMethod>,
+    /// Made again, a clause pushed into it, from a join whose method was chosen: its sides are in that plan's order.
+    pub replanned: bool,
     /// A nested loop's inner side is materialized.
     pub material: bool,
     /// The inner side has at most one match per outer row (Inner Unique).

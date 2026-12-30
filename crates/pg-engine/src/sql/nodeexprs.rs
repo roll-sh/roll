@@ -241,7 +241,7 @@ macro_rules! node_walker {
                         memoize, from_call, ec_written, on_written, lateral_quals, bound_pushed, sort_left_out,
                         // (Trees, not expressions: whoever walks the inputs walks them.)
                         fdw_alt: _, par_alt: _, ord_alt: _, ord_alt_start: _,
-                        kept: _, method: _, material: _, inner_unique: _, rows: _, semi: _, indexed: _, scansel: _, swapped: _,
+                        kept: _, method: _, replanned: _, material: _, inner_unique: _, rows: _, semi: _, indexed: _, scansel: _, swapped: _,
                         presorted: _, unique_outer: _, unique_inner: _, hash_buckets: _, hash_inner: _, hash_bucket: _,
                         hash_carried: _, outer_first: _, pushed: _, merge_dirs: _, hash_swapped: _, semi_carried: _,
                         key_flipped: _, written_kind: _, phv_eval: _, phv_join: _, lifted_by: _, alias_cols: _, tlist: _,

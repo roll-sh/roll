@@ -767,6 +767,9 @@ struct Search<'s, 'c, 'a> {
     /// A semi join of a group of semi joins was made an inner one (reduce_unique_semijoins):
     /// its classes stay as they were made, its clauses theirs.
     reduced_semi_classes: bool,
+    /// The tree has joins planned before (a level planned by itself and read again, `planned_join`): its items are in that plan's
+    /// order, not the one they are written in, so the first pair met is not PostgreSQL's.
+    replanned: bool,
     /// Building a LATERAL item as the inner side of the nested loop that passes it its
     /// values itself (else, inside a parameterized join, they come from an enclosing one).
     lateral_supplied: std::cell::Cell<bool>,
@@ -2059,8 +2062,9 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         // (check_index_predicates: one clause per class, its first member in the other
         // relations and its first in this one.)
         for &l in &by_rti {
-            let Some((_, rel)) = &self.leaves[l].scan else { continue };
-            if !rel.indexes.iter().any(|ii| !ii.pred.is_empty()) {
+            let leaf = &self.leaves[l];
+            let members_have = || leaf.members.iter().flatten().any(|m| m.rel.indexes.iter().any(|ii| !ii.pred.is_empty()));
+            if !leaf.scan.as_ref().is_some_and(|(_, rel)| rel.indexes.iter().any(|ii| !ii.pred.is_empty())) && !members_have() {
                 continue;
             }
             let mut ecs: Vec<usize> = Vec::new();
@@ -2081,11 +2085,13 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         }
         // (match_eclass_clauses_to_index: the indexed member with every other one.)
         for &l in &by_rti {
-            let Some((_, rel)) = &self.leaves[l].scan else { continue };
             // (An expression index's key that is an expression member of the class too.)
             let off = self.leaves[l].off;
             let mut keyed: Vec<usize> = Vec::new();
-            for ii in rel.indexes.iter() {
+            // (With a member's clause create_join_clause makes the parent's.)
+            keyed.extend(self.member_keys(l).into_iter().filter(|g| members.contains(g)));
+            let own: &[_] = self.leaves[l].scan.as_ref().map_or(&[], |(_, rel)| &rel.indexes[..]);
+            for ii in own {
                 if !matches!(ii.am, crate::sql::paths::Am::Btree | crate::sql::paths::Am::Hash) {
                     continue;
                 }
@@ -2124,6 +2130,67 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         let mut d = self.derives.borrow_mut();
         if !d.iter().any(|&(p, q, _)| (p == x && q == y) || (p == y && q == x)) {
             d.push((x, y, apply));
+        }
+    }
+
+    /// The columns of an append relation (a partitioned table, a UNION ALL) that are a key of one of its members' indexes.
+    fn member_keys(&self, l: usize) -> Vec<usize> {
+        let leaf = &self.leaves[l];
+        let mut keyed: Vec<usize> = Vec::new();
+        for m in leaf.members.iter().flatten() {
+            for ii in m.rel.indexes.iter().filter(|ii| matches!(ii.am, crate::sql::paths::Am::Btree | crate::sql::paths::Am::Hash)) {
+                for k in &ii.keys {
+                    if let Some(c) = m.exprs.iter().position(|e| e.as_ref().is_some_and(|e| e.same_as(k)))
+                        && !keyed.contains(&(leaf.off + c))
+                    {
+                        keyed.push(leaf.off + c);
+                    }
+                }
+            }
+        }
+        keyed
+    }
+
+    /// The class clauses the relations' own parameterized paths make, before any join: get_baserel_parampathinfo has one of each
+    /// class between what the path is parameterized by, first, and the relation.
+    fn note_param_clauses(&self) {
+        if self.kind != JoinKind::Inner || !self.ec_mode() || self.replanned {
+            return;
+        }
+        let members = self.ec_members();
+        let mut ecs: Vec<usize> = Vec::new();
+        for &g in members.iter() {
+            if !ecs.contains(&self.m_ec(g)) {
+                ecs.push(self.m_ec(g));
+            }
+        }
+        // (In range table order, as `orient_ec_clauses`.)
+        let mut by_rti: Vec<usize> = (0..self.leaves.len()).collect();
+        by_rti.sort_by_key(|&l| (self.leaves[l].scan.as_ref().map_or(usize::MAX, |(sp, _)| sp.rti.0), l));
+        for l in by_rti {
+            let Some(r) = self.rel_index(1u32 << l) else { continue };
+            let mut reqs: Vec<u32> = Vec::new();
+            for p in &self.rels[r].param {
+                if !reqs.contains(&p.req) {
+                    reqs.push(p.req);
+                }
+            }
+            // (A member's index paths, where the others have none and the whole of it has no such path.)
+            for g in self.member_keys(l).into_iter().filter(|g| members.contains(g)) {
+                for &h in members.iter().filter(|&&h| self.m_ec(h) == self.m_ec(g) && self.m_leaf(h) != l) {
+                    let req = 1u32 << self.m_leaf(h);
+                    if !reqs.contains(&req) {
+                        reqs.push(req);
+                    }
+                }
+            }
+            for req in reqs {
+                for &e in &ecs {
+                    if let (Some(x), Some(y)) = (self.first_member(&members, e, req), self.first_member(&members, e, 1u32 << l)) {
+                        self.note_derived(x, y, true);
+                    }
+                }
+            }
         }
     }
 
@@ -4704,10 +4771,8 @@ impl Search<'_, '_, '_> {
         let ri = match self.rel_index(set) {
             Some(i) => i,
             None => {
-                // (build_joinrel_restrictlist: the class clauses joining the pair made now,
-                // as the search shows them, unless made before; one the class derives
-                // (create_join_clause, not written) shown so, its first relation's member
-                // first.)
+                // (build_joinrel_restrictlist: the class clauses joining the pair made now, unless made before
+                // (create_join_clause makes one anew whoever wrote it), its first relation's member first.)
                 if self.kind == JoinKind::Inner && self.ec_mode() {
                     for &ci in restrict {
                         let c = &self.clauses[ci];
@@ -4722,7 +4787,7 @@ impl Search<'_, '_, '_> {
                             && let (Some(x), Some(y)) = (self.mem_id(a), self.mem_id(b))
                         {
                             let (x, y) = if *al & s1 != 0 { (x, y) } else { (y, x) };
-                            self.note_derived(x, y, c.derived || semi || self.in_geqo);
+                            self.note_derived(x, y, c.derived || semi || self.in_geqo || !self.replanned);
                         }
                     }
                 }
@@ -5546,6 +5611,15 @@ impl Search<'_, '_, '_> {
 impl Jt {
     fn is_outer(self) -> bool {
         matches!(self, Jt::Left | Jt::Right | Jt::Full | Jt::Anti | Jt::RightAnti)
+    }
+}
+
+/// Whether join tree `p` has a join whose method was chosen.
+fn planned_join(p: &Plan) -> bool {
+    match p {
+        Plan::Join { left, right, meta, .. } => meta.method.is_some() || meta.replanned || planned_join(left) || planned_join(right),
+        Plan::Filter { input, .. } | Plan::Project { input, .. } => planned_join(input),
+        _ => false,
     }
 }
 
@@ -7025,6 +7099,7 @@ impl Search<'_, '_, '_> {
             self.par = None;
         }
         self.const_ecs = self.find_const_ecs();
+        self.note_param_clauses();
         let list = self.joinlist.take().unwrap_or_else(|| (0..n).map(JItem::Leaf).collect());
         let top = self.join_list(&list, true)?;
         self.partial_pass(top);
@@ -8495,6 +8570,7 @@ impl Search<'_, '_, '_> {
                         merge_dirs,
                         kept,
                         method: Some(*method),
+                        replanned: false,
                         material: *material,
                         inner_unique: *inner_unique,
                         rows: Some(*rows),
@@ -10276,6 +10352,7 @@ impl Planner<'_, '_> {
             post: self.post_cost.take(),
             cur_sj: None,
             reduced_semi_classes: false,
+            replanned: false,
             memo: SearchMemo::default(),
             rel_map: Default::default(),
             in_geqo: false,
@@ -11178,6 +11255,7 @@ impl Planner<'_, '_> {
             });
         }
         s.moved_sels();
+        s.replanned = planned_join(p);
         // generate_join_implied_equalities: in a group of inner joins, each pair of an
         // equivalence class's columns from different FROM items can be joined on.
         // (The equalities as written, process_equivalence's order of the classes' members:
