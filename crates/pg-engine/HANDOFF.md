@@ -51523,3 +51523,8 @@ result; a call says the domain it gives by itself (`FuncDef::ret_domain`), since
 
 coerce_type puts a cast under a COLLATE that is written there: `(c COLLATE "x")::dc` is of "x". `(s1(c COLLATE "x"))::dc` is of dc's own, the COLLATE being the argument's. A merged body stands under the call's explicit collation as a COLLATE, and was taken for a written one since 07ccb94422: ORDER BY,
 `<` and CREATE TABLE AS went by "x". So did `CASE WHEN true THEN c COLLATE "x" END::dc`. Such a COLLATE is marked in its location (`WITHIN_COLLATE`, `from_within`), and `collate_under_casts` passes it by; the two forms aren't the same expression (`under_collate`). Test locale a371_domain_over_call.
+
+### A field taken out of a row has its own collation (a371-128)
+
+`(ROW(x COLLATE "a")::q).y` folds into the row's item, and went by "a"; FieldSelect's collation is the one field y is declared with, implicit (`taken_field`). `(rf(x COLLATE "a")).y` over a merged rf the same.
+Test locale a371_taken_out.

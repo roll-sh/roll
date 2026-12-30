@@ -1552,6 +1552,35 @@ impl Binder<'_, '_> {
             && self.scope().rels.iter().any(|r| r.cols.iter().any(|c| c.opaque_record && c.expr.same_as(e)))
     }
 
+    /// `item`, what field `i` of a row constructor of type `row` is, in place of the field: it has the collation the field is declared with
+    /// (FieldSelect's resultcollid), as an implicit one, whatever was written in the row.
+    fn taken_field(&mut self, item: Expr, row: &crate::types::RowType, i: usize) -> Expr {
+        let ty = item.ty();
+        if self.deparse || !ty.collatable() {
+            return item;
+        }
+        let has = self.collation_of(&item).ok();
+        // (A record's: what its value derived. None, where that conflicts.)
+        if row.oid == 0 && matches!(has, None | Some(super::Coll::None | super::Coll::Conflict(..))) {
+            return item;
+        }
+        let own = crate::types::collation::field_collation(&self.cat, row, i).unwrap_or_else(|| ty.default_collation().unwrap_or("default").to_string());
+        let own = super::Coll::Implicit(own);
+        if has.as_ref() == Some(&own) {
+            return item;
+        }
+        let mut item = item;
+        while let Expr::Collate(x, ..) = item {
+            item = *x;
+        }
+        if let Expr::Const(..) = item {
+            self.note_coll_of(&item, own);
+            return item;
+        }
+        let super::Coll::Implicit(own) = own else { return item };
+        Expr::Collate(Box::new(item), own, super::IMPLICIT_COLLATE)
+    }
+
     fn field_select(&mut self, base: Expr, field: &str, loc: i32) -> Result<Expr> {
         // A VALUES list's record column: expandRecordVariable can't see into it, and
         // get_expr_result_tupdesc has no type to describe it by.
@@ -1563,8 +1592,11 @@ impl Binder<'_, '_> {
                 Some(i) => {
                     let ty = fields[i].1.clone();
                     self.note_field_select(&base, i);
-                    if let Expr::Row(items, _) = base {
-                        return Ok(items.into_iter().nth(i).unwrap());
+                    if let Expr::Row(..) = base {
+                        let whole = is_whole_row(&base);
+                        let Expr::Row(items, _) = base else { unreachable!() };
+                        let item = items.into_iter().nth(i).unwrap();
+                        return Ok(if whole { item } else { self.taken_field(item, &fields, i) });
                     }
                     if let Some(item) = self.stale_item(&base, i, &ty) {
                         self.taken_apart(&base);
@@ -1581,7 +1613,8 @@ impl Binder<'_, '_> {
                         && !is_whole_row(inner)
                         && items.get(i).is_some_and(|c| c.ty() == ty)
                     {
-                        return Ok(items[i].clone());
+                        let item = items[i].clone();
+                        return Ok(self.taken_field(item, &fields, i));
                     }
                     // (eval_const_expressions: a field of a whole-row Var is the column, an
                     // outer join's null-extended row's included.)
