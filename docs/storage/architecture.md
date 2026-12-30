@@ -1819,7 +1819,11 @@ One node at a time owns the deployment's metadata; every node serves the APIs.
   timeout), `Store::hand_off` flushes the meter, commits everything and writes a `handoff`
   entry, then the guard goes, the lease is released and the next node takes it over from its
   copy. Only the tenure holds a guard, not each request, so one that runs on after the store
-  closed doesn't keep the lease from moving. A request that waits for the store to open holds
+  closed doesn't keep the lease from moving. What is left of it is its answer: a node that stops stays a member of the
+  cluster until the last of those is handed over to be sent (some MB of it may still be on their way), for up to
+  `handoff_timeout` (30 s), as other nodes end what they pass on from one that is gone. An answer that takes longer is cut (through the edge 30 s after a swap began, about 70 s after a stop did): its
+  client sees the connection end before `Content-Length` bytes came, and goes on from there with `Range`, and `If-Match` with
+  the ETag it was given. The SDKs' transfer managers load large objects in parts anyway. A request that waits for the store to open holds
   one, and lets go when the lease starts moving. Nothing acknowledged is lost and no request fails: requests that arrive meanwhile ride
   it out (tested with a client that doesn't retry, `tests/cluster.rs`). Relaxed writes (usage,
   key `last_used_at`, outbox bookkeeping) are committed too.
