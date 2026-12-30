@@ -523,15 +523,15 @@ impl Secrets {
                     c.execute(
                         "UPDATE leases SET claimed_until = NULL, revoke_failures = ?, expires_at = ?, revoke_error = ? WHERE id = ? AND revoked_at IS NULL",
                         params![failures, now + revoke_wait(failures), why, id],
-                    )?;
-                    if failures == REVOKE_TOLD_AT {
-                        let keys: Vec<String> = Some(l.key.clone()).filter(|k| !k.is_empty()).into_iter().collect();
-                        let event = crate::events::Event::new(crate::events::Kind::RotationFailed, serde_json::json!({ "reason": why, "via": "revoke" }));
-                        let summary = format!("{id}: its credential couldn't be ended {failures} times, and roll keeps trying: {why}");
-                        crate::audit::record_event(c, self.keys()?, &l.project, &Caller::consumer("roll:leases"), "lease.revoke_failed", l.env.as_deref(), l.path.as_deref(), &keys, &summary, now, event)?;
-                    }
-                    Ok::<_, Error>(())
+                    )
                 })?;
+                if failures == REVOKE_TOLD_AT {
+                    // (In a write of its own, and only logged if that fails: a project whose log is closed takes no notice, and the lease waits all the same.)
+                    let keys: Vec<String> = Some(l.key.clone()).filter(|k| !k.is_empty()).into_iter().collect();
+                    let event = crate::events::Event::new(crate::events::Kind::RotationFailed, serde_json::json!({ "reason": why, "via": "revoke" }));
+                    let summary = format!("{id}: its credential couldn't be ended {failures} times, and roll keeps trying: {why}");
+                    self.audit_now_event(&l.project, &Caller::consumer("roll:leases"), "lease.revoke_failed", l.env.as_deref(), l.path.as_deref(), &keys, &summary, Some(event));
+                }
                 return Err(Error::Link(format!("revoking {id}: {e}")));
             }
         };

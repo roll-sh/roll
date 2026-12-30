@@ -5469,6 +5469,20 @@ async fn a_credential_that_isnt_ended_is_tried_less_and_less_often() {
     assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
     let told = api.ok(Method::GET, "/audit?action=lease.revoke_failed", None).await;
     assert!(told.as_array().unwrap().len() == 1 && told[0].to_string().contains("connection refused"), "{told}");
+    // A deleted project that waits for its last credential takes no notices any more, as its log is closed: the credential waits all the same.
+    let set = |closed: Option<i64>, failures: i64| {
+        let (p, id) = (api.project.clone(), id.clone());
+        api.db.write(move |c| {
+            c.execute("UPDATE projects SET closed_at = ?, purged_at = ? WHERE project_id = ?", code_sql::params![closed, closed, p])?;
+            c.execute("UPDATE leases SET revoke_failures = ?, expires_at = 0 WHERE id = ?", code_sql::params![failures, id])
+        }).unwrap()
+    };
+    set(Some(1), 4);
+    let s = api.secrets.clone();
+    tokio::task::spawn_blocking(move || s.sweep().unwrap()).await.unwrap();
+    let (failures, next): (i64, i64) = api.db.query_row("SELECT revoke_failures, expires_at FROM leases WHERE id = ?", [id.as_str()], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((failures, (next - code_sql::now_ms() + 30_000) / 60_000), (5, 16));
+    set(None, 9);
     // By hand it's tried at once: first in vain, then not.
     assert_eq!(api.call(Method::DELETE, &format!("/leases/{id}"), None).await.0, StatusCode::BAD_GATEWAY);
     api.sent.2.store(false, std::sync::atomic::Ordering::Relaxed);
