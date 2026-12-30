@@ -457,11 +457,15 @@ rolld writes these metrics once a minute (namespace `RollCloud`, dimension `serv
 - **`GarbageStoppedHours`**: for how long something hasn't been collected ([garbage.md](garbage.md)). A pass that
   failed because of storage counts from its first failure, so only a day of it is worth waking anybody for.
 - **What roll mysql told its clients** in the last minute, on this node (where roll mysql is on, as all that follow):
-  `MysqlNoPlace` (1040, too many connections), `MysqlNoMemory` (1041) and `MysqlFailed` (1105: the database or its users couldn't be
-  read just now, or what should never happen did). The first two may be one account at its own bound, which is as it
-  should be; with `MysqlMemory` near 100 it's the node. A query over HTTP isn't counted.
+  `MysqlNoPlace` (1040, too many connections), `MysqlNoMemory` (1041) and `MysqlFailed` (1105 and 1030: the database or its users
+  couldn't be read just now, storage failed under a statement, or what should never happen did). What a client raises itself, with
+  `SIGNAL … SET MYSQL_ERRNO = 1105` say, isn't counted. The first two may be one account at its own bound, which is as it
+  should be; with `MysqlMemory` at 50 or more it may be the node. A query over HTTP isn't counted.
 - **`MysqlMemory`** and **`MysqlUnflushed`**, in percent: how much is taken of what clients may hold of the node's memory, and
-  of what commits may take until they are in tables. While the second stays at 100, commits wait for storage.
+  of what commits may take until they are in tables. Neither has to be full before somebody is refused: from half of the memory on
+  those who hold much of it are, from three quarters on all but those who hold next to nothing. Commits wait from three quarters on, and
+  up to half is ordinary, as only then a node writes out more than it has to. (What is kept only to spare, tables' definitions and
+  compiled triggers that nobody uses, isn't in the first: it goes before anybody is refused.)
 - **`MysqlOpen`**: databases that are loaded. Without use it's 0.
 
 All of these come from each node and have no dimension that says which: look at the `Maximum` of a wait or a percentage, as an average

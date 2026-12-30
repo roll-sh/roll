@@ -854,7 +854,7 @@ turns them into metrics without an API call from the node. Namespace `RollCloud`
 | `SystemDatabaseRefused` | Count | `service` | calls of the last minute that were refused or let go for it, or because too many waited |
 | `StoreWait` | Milliseconds | `service` | how long the oldest write of roll sqlite or roll mysql on this node has been waiting for object storage, once a minute (docs/databases/README.md, "What to watch") |
 | `GarbageStoppedHours` | Count | `service` | for how long some of their garbage hasn't been collected; 0 when all is well (docs/databases/garbage.md) |
-| `MysqlNoPlace`, `MysqlNoMemory`, `MysqlFailed` | Count | `service` | how often roll mysql's clients on this node were told 1040, 1041 and 1105 in the last minute (docs/databases/README.md, "What to watch"); only where it's on, like the next |
+| `MysqlNoPlace`, `MysqlNoMemory`, `MysqlFailed` | Count | `service` | how often roll mysql's clients on this node were told 1040, 1041, and 1105 or 1030 in the last minute, without what they raised themselves (docs/databases/README.md, "What to watch"); only where it's on, like the next |
 | `MysqlMemory`, `MysqlUnflushed` | Percent | `service` | how much is taken of what its clients may hold of this node's memory, and of what commits may take until they are in tables, once a minute |
 | `MysqlOpen` | Count | `service` | its databases that are loaded on this node |
 | `PreviewConverges`, `PreviewConvergeFailures` | Count | `service` | roll previews' converges on this node, and those that failed (retried with backoff) |
