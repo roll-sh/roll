@@ -98,14 +98,14 @@ impl Ddl<'_, '_> {
             .map_or_else(|| oid.to_string(), |r| r.name.clone())
     }
 
-    /// The role a RoleSpec names (PUBLIC is 0).
+    /// The role a RoleSpec names (get_rolespec_oid). PUBLIC is none: what may be granted to it asks for `grantees`.
     pub(super) fn role_oid(&self, r: &pb::RoleSpec) -> Result<u32> {
         match pb::RoleSpecType::try_from(r.roletype) {
             Ok(pb::RoleSpecType::RolespecCurrentUser | pb::RoleSpecType::RolespecCurrentRole) => {
                 Ok(self.me())
             }
             Ok(pb::RoleSpecType::RolespecSessionUser) => Ok(self.ctx.sess.session_role(&self.cat)),
-            Ok(pb::RoleSpecType::RolespecPublic) => Ok(0),
+            Ok(pb::RoleSpecType::RolespecPublic) => self.role_by_name("public"),
             _ => self.role_by_name(&r.rolename),
         }
     }
@@ -117,6 +117,16 @@ impl Ddl<'_, '_> {
                 format!("role \"{name}\" does not exist"),
             )
         })
+    }
+
+    /// The roles a GRANT or REVOKE of privileges names (PUBLIC is 0).
+    fn grantees(&self, list: &[pb::Node]) -> Result<Vec<u32>> {
+        let public = |r: &pb::RoleSpec| r.roletype == pb::RoleSpecType::RolespecPublic as i32;
+        let roles = list.iter().filter_map(|n| match inner(n) {
+            Some(NodeEnum::RoleSpec(r)) => Some(if public(r) { Ok(0) } else { self.role_oid(r) }),
+            _ => None,
+        });
+        roles.collect()
     }
 
     /// The roles of a list of RoleSpec nodes.
@@ -573,9 +583,7 @@ impl Ddl<'_, '_> {
     pub(super) fn alter_role_set(&mut self, s: &pb::AlterRoleSetStmt) -> Result<String> {
         let role = match s.role.as_ref() {
             Some(r)
-                if r.roletype != pb::RoleSpecType::RolespecPublic as i32
-                    && !(r.roletype == pb::RoleSpecType::RolespecCstring as i32
-                        && r.rolename.is_empty()) =>
+                if !(r.roletype == pb::RoleSpecType::RolespecCstring as i32 && r.rolename.is_empty()) =>
             {
                 let oid = self.role_oid(r)?;
                 let old = self.cat.roles.get(&oid).cloned().unwrap();
@@ -1264,7 +1272,7 @@ impl Ddl<'_, '_> {
             privs |= bit;
         }
         let all = s.privileges.is_empty();
-        let grantees = self.role_list(&s.grantees)?;
+        let grantees = self.grantees(&s.grantees)?;
         if let Some(g) = &s.grantor {
             let g = self.role_oid(g)?;
             if g != self.me() {
@@ -2137,7 +2145,7 @@ impl Ddl<'_, '_> {
         if g.privileges.is_empty() {
             privs = kind.all();
         }
-        let grantees = self.role_list(&g.grantees)?;
+        let grantees = self.grantees(&g.grantees)?;
         if g.is_grant && g.grant_option && grantees.contains(&0) {
             return Err(Error::new(
                 code::INVALID_GRANT_OPERATION,
