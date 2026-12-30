@@ -8,7 +8,7 @@
 
 use crate::oauth::{Finished, Provider};
 use crate::{Accounts, Error, Issued, Result, SECOND_FACTOR_TTL_MS, SESSION_TTL_MS};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -29,6 +29,9 @@ type Op = Option<Extension<Operator>>;
 type Ip = Option<Extension<roll_auth::ClientIp>>;
 use crate::audit::Who;
 
+/// The most bytes of a browser's answer with a passkey: some KB, and more with an attestation.
+const PASSKEY_BODY: usize = 64 << 10;
+
 pub fn router(accounts: Arc<Accounts>) -> Router {
     Router::new()
         .route("/v1/accounts", get(info))
@@ -45,7 +48,7 @@ pub fn router(accounts: Arc<Accounts>) -> Router {
         .route("/v1/accounts/signin/totp", post(signin_totp))
         .route("/v1/accounts/signin/recovery", post(signin_recovery))
         .route("/v1/accounts/signin/passkey/options", post(signin_passkey_options))
-        .route("/v1/accounts/signin/passkey", post(signin_passkey))
+        .route("/v1/accounts/signin/passkey", post(signin_passkey).layer(DefaultBodyLimit::max(PASSKEY_BODY)))
         .route("/v1/accounts/signin/reset-request", post(request_reset))
         .route("/v1/accounts/reset-requests", get(list_resets))
         .route("/v1/accounts/passkey-policy", get(passkey_policy).put(set_passkey_policy))
@@ -68,8 +71,8 @@ pub fn router(accounts: Arc<Accounts>) -> Router {
         .route("/v1/accounts/me/totp", post(totp_enrol).delete(totp_disable))
         .route("/v1/accounts/me/totp/confirm", post(totp_confirm))
         .route("/v1/accounts/me/recovery-codes", post(recovery_codes))
-        .route("/v1/accounts/me/passkeys", get(my_passkeys).post(add_passkey))
-        .route("/v1/accounts/me/reauth", get(reauth_info).post(reauth))
+        .route("/v1/accounts/me/passkeys", get(my_passkeys).post(add_passkey).layer(DefaultBodyLimit::max(PASSKEY_BODY)))
+        .route("/v1/accounts/me/reauth", get(reauth_info).post(reauth).layer(DefaultBodyLimit::max(PASSKEY_BODY)))
         .route("/v1/accounts/me/export", post(export_me))
         .route("/v1/accounts/me/reauth/email", post(reauth_email))
         .route("/v1/accounts/me/reauth/passkey/options", post(reauth_passkey_options))
