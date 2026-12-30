@@ -203,10 +203,12 @@ fn bucket_row(r: &rusqlite::Row) -> rusqlite::Result<BucketRow> {
     })
 }
 
+/// The bucket `name`: within a request, the one it found by it first ([`crate::named`]).
 pub(crate) fn find_bucket(c: &Connection, name: &str) -> Result<BucketRow> {
     c.prepare_cached(&format!("SELECT {BUCKET_COLS} FROM buckets WHERE name = ?1"))?
         .query_row([name], bucket_row)
         .optional()?
+        .filter(|b| crate::named::is(name, &b.id))
         .ok_or_else(|| StoreError::NoSuchBucket(name.to_string()))
 }
 
@@ -531,6 +533,7 @@ impl Store {
                 &format!("INSERT INTO buckets ({BUCKET_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, NULL, 0, 0, 0, ?7, ?8, 0, 0, ?9)"),
                 params![id, name, region, now, public as i64, recover_days as i64, versioning, lock, account],
             )?;
+            crate::named::made(name, &id);
             Ok(())
         })
         .await?;
@@ -650,6 +653,7 @@ impl Store {
                 params![id, name, now, p.id, policy.is_none()],
             )?;
             crate::config::copy_bucket_config(c, &p.id, &id, denied.as_deref())?;
+            crate::named::made(name, &id);
             Ok(())
         })
         .await?;
