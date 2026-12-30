@@ -73,10 +73,11 @@ over this API run as. Passwords made here are always roll's own random ones
 (`rlmy_…`), and roll keeps only what is needed to check one, so a lost password is replaced, never
 read.
 
-**Whoever fills a database can be thrown out here.** A user with all of its memory or connections in use keeps others from
-running SQL there (error 1041), and from logging in (1041, 1040), the owner too. Deleting them or giving them a new password
-over this API, the dashboard or `roll mysql` works all the same, and ends their connections; `DROP USER` and `ALTER USER` do too,
-on a connection that is there already.
+**Whoever fills a database can be thrown out here.** A user with all of its memory or connections in use keeps others made in SQL
+from running anything (error 1041) and from logging in (1040). Deleting them or giving them a new password over this API, the
+dashboard or `roll mysql` works all the same, and ends their connections; `DROP USER` and `ALTER USER` do too. For the users made
+here some connections and a little memory are kept, so that they can still log in for that (docs/databases/mysql-users.md, "What
+differs from MySQL").
 
 **Restoring** keeps what the database held before as a deleted database of its own, named
 `<name>-before-restore`: undelete it within its days to look at it or go back.
