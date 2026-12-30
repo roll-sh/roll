@@ -32,15 +32,12 @@ pub fn verify(headers: &Headers, body: &[u8], secret: &str) -> Result<()> {
         return Err(invalid("webhook-signature without webhook-id and webhook-timestamp"));
     };
     let key = signing_key(secret);
-    let signed = signatures.split(' ').filter_map(|s| s.strip_prefix("v1,")).filter_map(|s| STANDARD.decode(s).ok()).any(|sig| {
-        let mut mac = Hmac::<Sha256>::new_from_slice(&key).expect("hmac takes any key length");
-        mac.update(id.as_bytes());
-        mac.update(b".");
-        mac.update(timestamp.as_bytes());
-        mac.update(b".");
-        mac.update(body);
-        mac.verify_slice(&sig).is_ok()
-    });
+    // The body is hashed once, however many signatures there are.
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key).expect("hmac takes any key length");
+    for part in [id.as_bytes(), b".", timestamp.as_bytes(), b".", body] {
+        mac.update(part);
+    }
+    let signed = signatures.split(' ').filter_map(|s| s.strip_prefix("v1,")).filter_map(|s| STANDARD.decode(s).ok()).any(|sig| mac.clone().verify_slice(&sig).is_ok());
     if signed { Ok(()) } else { Err(invalid("webhook-signature doesn't verify")) }
 }
 
