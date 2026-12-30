@@ -46,7 +46,8 @@ What `mysql-control` decides:
 - **A login that finds the catalog or the database out of reach** gets 1105 with SQLSTATE 08S01 and "try again". Connector/J
   goes on to its next server then (with HY000 its `loadbalance` gave the error to the application in 13 to 18 of 30 connections);
   mysql2, Go's driver and HikariCP do the same with either. A session that can't wake gets HY000 and keeps its connection.
-  HikariCP throws that away all the same, as after any 1105.
+  HikariCP throws that away all the same, as after any 1105, and Go's driver closes one after any class 08 since its version 1.11.0. If
+  all of several servers say 08S01, Connector/J goes round for about 30 s before the application hears of it (`retriesAllDown`).
 - A branch starts with a user and password of its own and none of its parent's; a restore keeps
   today's users.
 - **Error 1030** ("Got error 168 … from storage engine") may end one query on a branch that keeps no history and whose
@@ -590,6 +591,12 @@ that compute, not for those that want to. If that thread is in a long call meanw
 first place that somebody waits for, stays, and sleeps without a timer while none is on its way.) (That is for a place on its way. Whoever has one keeps it for as
 long as they compute, and also while their own task waits behind something else on a thread that is busy.) Every command counts, not
 only statements.
+
+Those who wait are kept in order, so that who is next is found in the same time however many they are: 0.7 µs with 50,000
+waiting on arm64 and 0.8 on x86-64, where a look at each of them took 13 and 8 ms under the node's one lock (optimised, GitHub's
+machines, 30 December 2026). Where an owner stands goes back while they wait if their other connections work, and comes forward when a
+piece turns out to be less than it looked: whoever would be next is looked at anew before they are. It's the same for turns in long
+calls (1 µs instead of 1 ms).
 
 What no place covers: reading what clients send and sending them answers, which grows with their connections, of which an
 owner has a bounded number; logging in, and opening a database; and what a node does by itself with what was written,

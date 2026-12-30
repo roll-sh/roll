@@ -14,7 +14,7 @@
 //!   and every few seconds.
 //! - **The repo is handed to another node** while the handler runs: it has a quarter of a claim's
 //!   length (5 s) to finish, then it's dropped and the row is due at once for the next owner.
-//! - **Too slow** (past `WEBHOOK_BUDGET`, 1 s): GitHub gets 202 and the part finishes in the
+//! - **Too slow** (past `Options::webhook_budget`, 1 s): GitHub gets 202 and the part finishes in the
 //!   background; if it fails then, it's retried with backoff.
 //!
 //! Each attempt holds a claim on its row (`next_at` moved a claim's length ahead on the

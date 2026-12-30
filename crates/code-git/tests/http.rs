@@ -317,9 +317,8 @@ async fn clone_streams_before_the_history_walk_finishes() {
         held.push((resume, r));
     }
     assert_eq!(get(&format!("{base}/healthz"), false).await.status(), 200);
-    let busy = fetch().await.unwrap();
-    assert_eq!(busy.status(), 503);
-    assert!(busy.headers().contains_key("retry-after"));
+    // And another clone goes through beside them.
+    assert!(fetch().await.unwrap().bytes().await.unwrap().ends_with(b"0000"));
     for (resume, r) in held {
         resume.send(()).unwrap();
         let pack = r.bytes().await.unwrap();
@@ -359,4 +358,123 @@ async fn cold_fetch_streams_the_plan_when_delta_search_stalls() {
         assert!(ids.remove(&o.id));
     }
     assert!(ids.is_empty());
+}
+
+/// A repo with more in it than fits on the way to a client, the request for all of it, and one for a small object.
+fn much() -> (std::sync::Arc<Mem>, String, String) {
+    let mem = Mem::with_repo("r");
+    let mut x = 1u64;
+    let mut noise = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x as u8
+    };
+    let mut wants = String::new();
+    for _ in 0..31 {
+        let blob = code_git::Object::new(code_git::Kind::Blob, (0..1 << 20).map(|_| noise()).collect::<Vec<_>>());
+        wants += &pkt(&format!("want {}\n", blob.id));
+        mem.update("r", |r| { r.objects.insert(blob.id, blob); });
+    }
+    let small = code_git::Object::new(code_git::Kind::Blob, b"small\n".to_vec());
+    let want = pkt(&format!("want {}\n", small.id));
+    mem.update("r", |r| { r.objects.insert(small.id, small); });
+    let body = |wants: &str| pkt("command=fetch\n") + "0001" + wants + &pkt("done\n") + "0000";
+    (mem, body(&wants), body(&want))
+}
+
+async fn fetch(url: &str, body: &str) -> reqwest::Response {
+    reqwest::Client::new().post(format!("{url}/r.git/git-upload-pack")).header("git-protocol", "version=2").body(body.to_string()).send().await.unwrap()
+}
+
+async fn until(what: &str, is: impl Fn() -> bool) {
+    let began = std::time::Instant::now();
+    while !is() {
+        assert!(began.elapsed() < std::time::Duration::from_secs(20), "not {what}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Two clients that stop reading hold up nobody, and after a while they're given up, with all that was held for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_stops_reading_is_given_up() {
+    let (mem, big, small) = much();
+    let budget = ServerConfig::default().budget();
+    let config = ServerConfig { memory_budget: Some(budget.clone()), reader_wait: std::time::Duration::from_secs(8), ..ServerConfig::default() };
+    let url = serve_with(mem, config).await;
+    let mut stopped = [fetch(&url, &big).await, fetch(&url, &big).await];
+    for r in &mut stopped {
+        r.chunk().await.unwrap().unwrap();
+    }
+    let began = std::time::Instant::now();
+    for _ in 0..3 {
+        assert!(fetch(&url, &small).await.bytes().await.unwrap().ends_with(b"0000"));
+    }
+    assert!(began.elapsed() < std::time::Duration::from_secs(6), "{:?}", began.elapsed());
+    assert_eq!(budget.gate().sends.count().0, 2);
+    until("given up", || budget.gate().sends.count().0 == 0 && budget.used() == 0).await;
+    let [r, _] = stopped;
+    assert!(r.bytes().await.is_err(), "it hears that this wasn't all");
+}
+
+/// Whoever finds no place waits for one, for as long as the line lasts. A client that goes away in line, while its pack is prepared, or
+/// while it's sent leaves nothing behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_waits_in_line_for_a_place() {
+    let (mem, big, small) = much();
+    let budget = ServerConfig::default().budget();
+    let config = ServerConfig { memory_budget: Some(budget.clone()), line_wait: std::time::Duration::from_secs(2), ..ServerConfig::default() };
+    let url = serve_with(mem.clone(), config).await;
+    let mut sent = Vec::new();
+    // As many as callers that aren't known may have.
+    while budget.gate().sends.count().0 < 10 {
+        let mut r = fetch(&url, &big).await;
+        r.chunk().await.unwrap().unwrap();
+        sent.push(r);
+    }
+    let began = std::time::Instant::now();
+    let busy = fetch(&url, &small).await;
+    assert_eq!((busy.status().as_u16(), busy.headers()["retry-after"].to_str().unwrap()), (503, "5"));
+    assert!(began.elapsed() >= std::time::Duration::from_secs(2), "{:?}", began.elapsed());
+
+    let waits = |url: String, small: String| tokio::spawn(async move { fetch(&url, &small).await.status().as_u16() });
+    let gone = waits(url.clone(), small.clone());
+    until("in line", || budget.gate().sends.count().1 == 1).await;
+    gone.abort();
+    until("out of the line", || budget.gate().sends.count().1 == 0).await;
+    let next = waits(url.clone(), small.clone());
+    until("in line", || budget.gate().sends.count().1 == 1).await;
+    drop(sent.pop());
+    assert_eq!(next.await.unwrap(), 200);
+    sent.clear();
+    until("all gone", || budget.gate().sends.count() == (0, 0) && budget.used() == 0).await;
+
+    let (started, preparing) = tokio::sync::oneshot::channel();
+    *mem.stall_search.lock().unwrap() = Some(started);
+    let both = big.replace(&(pkt("done\n") + "0000"), &small[small.find("0032want").unwrap()..]);
+    let r = fetch(&url, &both).await;
+    preparing.await.unwrap();
+    let began = std::time::Instant::now();
+    drop(r);
+    until("gone", || budget.gate().sends.count().0 == 0 && budget.used() == 0).await;
+    assert!(began.elapsed() < std::time::Duration::from_secs(1), "{:?}", began.elapsed());
+}
+
+/// A client that takes next to nothing keeps its place while there's room, and gives it to whoever waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_client_makes_room_when_others_wait() {
+    let (mem, big, small) = much();
+    let budget = ServerConfig::default().budget();
+    let config = ServerConfig { memory_budget: Some(budget.clone()), slowest: (8 << 10, std::time::Duration::from_secs(1)), line_wait: std::time::Duration::from_secs(60), ..ServerConfig::default() };
+    let url = serve_with(mem, config).await;
+    let mut sent = Vec::new();
+    while budget.gate().sends.count().0 < 10 {
+        let mut r = fetch(&url, &big).await;
+        r.chunk().await.unwrap().unwrap();
+        sent.push(r);
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    assert_eq!(budget.gate().sends.count(), (10, 0), "nobody needs the room");
+    assert!(fetch(&url, &small).await.bytes().await.unwrap().ends_with(b"0000"));
+    assert!(budget.gate().sends.count().0 < 10);
 }
