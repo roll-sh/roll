@@ -14,7 +14,7 @@ import { useShownOwner } from "../agents/use-connection";
 import { openGatewayMe } from "../agents/gateway/popup-state";
 import { useDismiss, walkArrows } from "@/components/menu-keys";
 import { signOutHere } from "../sign-out-here";
-import { DownloadApp } from "./download-app";
+import { DownloadApp, warmDownloadApp } from "./download-app";
 import { formatUsd } from "@/lib/billing-api";
 import { useContextBilling } from "@/lib/billing-summary";
 
@@ -67,6 +67,8 @@ export function AccountMenu() {
     <div ref={ref} className="relative mt-1" onKeyDown={keys}>
       <button
         ref={trigger}
+        onPointerEnter={warmDownloadApp}
+        onFocus={warmDownloadApp}
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
         data-account
@@ -157,7 +159,7 @@ export function AccountMenu() {
         <Link href="/" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg desktop:hidden`}>
           <Globe className="size-3.5" /> Homepage
         </Link>
-        <DownloadApp onPick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`} />
+        <DownloadApp open={open} onPick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`} />
         <button
           onClick={() => {
             setOpen(false);

@@ -4,9 +4,9 @@ import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { useDocked } from "@/lib/bots-panel";
 import { closeOffer, offersApp } from "@/lib/desktop-app-here";
-import type { DesktopOs } from "@/lib/desktop-os";
+import { SYSTEM, type DesktopOs } from "@/lib/desktop-os";
 import { AppScene } from "./app-scene";
-import { ComputerMark, SYSTEM } from "./download-app";
+import { ComputerMark } from "./computer-mark";
 
 const COMPUTER: Record<DesktopOs, string> = { mac: "Mac", win: "PC", linux: "Linux computer" };
 

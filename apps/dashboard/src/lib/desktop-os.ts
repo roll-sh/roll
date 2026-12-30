@@ -1,5 +1,6 @@
 /** Which computer a visitor is on. Apart from desktop-release.ts: every page has the mark, only the download page the files. */
 export type DesktopOs = "mac" | "win" | "linux";
+export const SYSTEM: Record<DesktopOs, string> = { mac: "Mac", win: "Windows", linux: "Linux" };
 
 /** The computer a browser runs on; null on a phone or a tablet, which the app isn't for. Uses nothing outside itself: the page's head runs its text (`osMark`). */
 export function desktopOs(userAgent: string, touchPoints = 0): DesktopOs | null {
