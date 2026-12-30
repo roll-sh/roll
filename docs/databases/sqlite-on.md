@@ -1,7 +1,7 @@
 # Switching roll sqlite on
 
 The steps for the day, in their order, each with its check and its way back. **None of it is done.** What must be true
-before is in [switching-on.md](switching-on.md). This page is for roll sqlite alone: roll mysql needs a port of its own.
+before is in [switching-on.md](switching-on.md). This page is for roll sqlite alone: roll mysql's is [mysql-on.md](mysql-on.md).
 
 What is prepared, and does nothing until somebody applies it (a merge doesn't: the pipeline touches neither the stack nor DNS):
 
@@ -238,7 +238,7 @@ read of its card in the project's events, and nobody else's work should hang on 
    Expected are seconds in which a write is refused or `uncertain`, no commit that was confirmed and is gone, and
    every alarm OK. A statement that runs on keeps the old process there until its 30 s are over, and a WebSocket without
    work is closed with 1001 by then at the latest.
-2. The two alarms of README.md, "What to watch", into `deploy/cloud/aws/roll-alerts.yaml`, and that stack updated.
+2. The alarms (README.md, "What to watch"): the stack `roll-alerts` updated with `Databases=true` (deploy/cloud/README.md, "Alerts").
 3. **The system database's connections.** Ten minutes without load, then ten with clients on a database of ours that read
    as fast as 50 requests a second, and ten at 200. For each: `deploy/cloud/deploy.sh diagnose 1` (each product's latency
    and slow routes), the reads' own p50 and p99, and on the system database
@@ -262,7 +262,8 @@ read of its card in the project's events, and nobody else's work should hang on 
 
 ## 5. Open to everybody
 
-Its own decision, by the numbers of step 4. Before it: tokens with `*` are announced in the changelog
+Its own decision, by the numbers of step 4. Before it: a test holds that a release reads what the next one stored
+([switching-on.md](switching-on.md), "Before they open to everybody"), and tokens with `*` are announced in the changelog
 ([switching-on.md](switching-on.md), "Who can reach them from that day").
 
 ```sh

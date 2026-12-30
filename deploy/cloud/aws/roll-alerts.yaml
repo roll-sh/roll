@@ -19,6 +19,16 @@ Parameters:
   Api:
     Type: String
     Default: api.roll.sh
+  Databases:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Alarms of roll sqlite and roll mysql, for a fleet that runs one of them (docs/databases/README.md,
+      "What to watch"). None of them rolls a deploy back.
+
+Conditions:
+  HasDatabases: !Equals [!Ref Databases, "true"]
 
 Resources:
   # ── From outside: Route 53's checkers, in several regions, load each every 30 seconds ──
@@ -95,5 +105,114 @@ Resources:
       AlarmName: !Sub ${Cloud}-fleet
       AlarmDescription: !Sub "One of ${Cloud}-healthy-nodes, ${Cloud}-task-failures and ${Cloud}-errors is in ALARM."
       AlarmRule: !Sub 'ALARM("${Cloud}-healthy-nodes") OR ALARM("${Cloud}-task-failures") OR ALARM("${Cloud}-errors")'
+      AlarmActions: [!Ref TopicArn]
+      OKActions: [!Ref TopicArn]
+
+  # ── roll sqlite and roll mysql, with Databases ──
+  DatabaseStoreAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasDatabases
+    Properties:
+      AlarmName: !Sub ${Cloud}-databases-store
+      AlarmDescription: A node hasn't been able to store commits of roll sqlite or roll mysql for two minutes. All nodes at once is S3; one alone is that node.
+      Namespace: RollCloud
+      MetricName: StoreWait
+      Dimensions: [{ Name: service, Value: rolld }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 10000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TopicArn]
+      OKActions: [!Ref TopicArn]
+  DatabaseGarbageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasDatabases
+    Properties:
+      AlarmName: !Sub ${Cloud}-databases-garbage
+      AlarmDescription: Garbage of roll sqlite or roll mysql hasn't been collected for a day (docs/databases/garbage.md). Storage grows; no hurry of hours.
+      Namespace: RollCloud
+      MetricName: GarbageStoppedHours
+      Dimensions: [{ Name: service, Value: rolld }]
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 24
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TopicArn]
+      OKActions: [!Ref TopicArn]
+  # At 40, as from 50 on whoever holds much of it is refused, and from 75 all but those who hold next to nothing
+  # (crates/budget). One account alone gets to about 25, so it takes two that are busy.
+  MysqlMemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasDatabases
+    Properties:
+      AlarmName: !Sub ${Cloud}-mysql-memory
+      AlarmDescription: For three minutes roll mysql's clients held over 40 % of what they may of a node's memory. From 50 % on large statements are refused there (1041), and from 75 % nearly all.
+      Namespace: RollCloud
+      MetricName: MysqlMemory
+      Dimensions: [{ Name: service, Value: rolld }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 40
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TopicArn]
+      OKActions: [!Ref TopicArn]
+  # At 60, as from 75 on commits wait, and are refused after 30 s (crates/kv-store/src/unflushed.rs). Up to 50 is ordinary: only
+  # then a node begins to write out more than it has to.
+  MysqlUnflushedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasDatabases
+    Properties:
+      AlarmName: !Sub ${Cloud}-mysql-unflushed
+      AlarmDescription: For three minutes over 60 % of the room for roll mysql's commits that aren't in tables yet was taken on a node. From 75 % on commits wait there, and are refused after 30 s. S3 is slow, or somebody writes faster than it takes.
+      Namespace: RollCloud
+      MetricName: MysqlUnflushed
+      Dimensions: [{ Name: service, Value: rolld }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 60
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TopicArn]
+      OKActions: [!Ref TopicArn]
+  MysqlFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasDatabases
+    Properties:
+      AlarmName: !Sub ${Cloud}-mysql-failed
+      AlarmDescription: roll mysql told clients more than ten times a minute that a database or its users couldn't be read (1105), or that storage failed under a statement (1030). The system database, or S3.
+      Namespace: RollCloud
+      MetricName: MysqlFailed
+      Dimensions: [{ Name: service, Value: rolld }]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref TopicArn]
+      OKActions: [!Ref TopicArn]
+  NodeMemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasDatabases
+    Properties:
+      AlarmName: !Sub ${Cloud}-node-memory
+      AlarmDescription: For five minutes a node held more memory than is set aside for it (NodeMemory). The instance has some more; when that ends the kernel ends a process.
+      Namespace: AWS/ECS
+      MetricName: MemoryUtilization
+      Dimensions: [{ Name: ClusterName, Value: !Ref Cloud }, { Name: ServiceName, Value: rolld }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 100
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
       AlarmActions: [!Ref TopicArn]
       OKActions: [!Ref TopicArn]

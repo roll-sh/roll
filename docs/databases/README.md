@@ -321,8 +321,6 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
   - **roll itself waits for none.** Closing, restoring, branching and handing over need nothing from a worker, nor does a commit once the
     worker has handed its pages over. Until then a commit is the owner's work, in turn as any other. So are an answer to a client and
     the check of an imported file.
-  - roll mysql isn't in it yet. Its statements are to take their places from the same count, so that an owner has one share
-    of a node, not one in each product.
 - **An answer has room before it's made.** 128 KiB when its statement starts, or it's `busy` and nothing ran.
   Before it grows beyond that it waits in turn for room of the next size, no longer than the statement may run;
   without it only its own connection ends. Who waits holds only what is smaller, so nobody waits for each other:
@@ -449,55 +447,37 @@ This is read from the template, the image and the code. It hasn't been tried on 
 
 ### What to watch
 
-rolld writes two metrics a minute (namespace `RollCloud`, dimension `service` = `rolld`; docs/cloud/README.md):
+rolld writes these metrics once a minute (namespace `RollCloud`, dimension `service` = `rolld`; docs/cloud/README.md):
 
 - **`StoreWait`**: how long the oldest write has been waiting for object storage, in ms. Some milliseconds are
   ordinary. From about 10,000 on, this node can't store commits: clients wait, and are then told that nobody
   knows what became of theirs.
 - **`GarbageStoppedHours`**: for how long something hasn't been collected ([garbage.md](garbage.md)). A pass that
   failed because of storage counts from its first failure, so only a day of it is worth waking anybody for.
+- **What roll mysql told its clients** in the last minute, on this node (where roll mysql is on, as all that follow):
+  `MysqlNoPlace` (1040, too many connections), `MysqlNoMemory` (1041) and `MysqlFailed` (1105: the database or its users couldn't be
+  read just now, or what should never happen did). The first two may be one account at its own bound, which is as it
+  should be; with `MysqlMemory` near 100 it's the node. A query over HTTP isn't counted.
+- **`MysqlMemory`** and **`MysqlUnflushed`**, in percent: how much is taken of what clients may hold of the node's memory, and
+  of what commits may take until they are in tables. While the second stays at 100, commits wait for storage.
+- **`MysqlOpen`**: databases that are loaded. Without use it's 0.
+
+All of these come from each node and have no dimension that says which: look at the `Maximum` of a wait or a percentage, as an average
+hides one full node. The line in the log has the `node`.
+
+**Pauses** of roll mysql are lines of the log, with `db` and `ms`: `mysql: a move held a database's clients up`, for a move to another
+node that nobody could begin anything in for over 100 ms (the next node's part isn't in it), and `mysql: database loaded`, for what
+the first to come to a sleeping database waited.
 
 And in the log, **"what is stored of it is damaged"**, an error line of a database that can't be opened (`tenant_log::is_damage`: an
 object that is missing, a manifest that can't be read, a gap in the log). Its clients hear 503, "try again", as in an outage, and
 trying again doesn't help. **One database that can't be opened for more than ten minutes while others can is damage, not an
 outage**, whatever the line says.
 
-**Proposed alarms.** They aren't in `deploy/cloud/aws/roll-alerts.yaml`, which deploys, until the products are on
-the fleet:
-
-```yaml
-  DatabaseStoreAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub ${Cloud}-databases-store
-      AlarmDescription: A node hasn't been able to store commits of roll sqlite or roll mysql for two minutes. All nodes at once is S3; one alone is that node.
-      Namespace: RollCloud
-      MetricName: StoreWait
-      Dimensions: [{ Name: service, Value: rolld }]
-      Statistic: Maximum
-      Period: 60
-      EvaluationPeriods: 2
-      Threshold: 10000
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: [!Ref TopicArn]
-      OKActions: [!Ref TopicArn]
-  DatabaseGarbageAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub ${Cloud}-databases-garbage
-      AlarmDescription: Garbage of roll sqlite or roll mysql hasn't been collected for a day (docs/databases/garbage.md). Storage grows; no hurry of hours.
-      Namespace: RollCloud
-      MetricName: GarbageStoppedHours
-      Dimensions: [{ Name: service, Value: rolld }]
-      Statistic: Maximum
-      Period: 3600
-      EvaluationPeriods: 1
-      Threshold: 24
-      ComparisonOperator: GreaterThanOrEqualToThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: [!Ref TopicArn]
-```
+**Alarms** are in `deploy/cloud/aws/roll-alerts.yaml`, all with its parameter `Databases` (`false` until one of the products is on
+the fleet): the two metrics of both products, `mysql-memory`, `mysql-unflushed`, `mysql-failed` and `node-memory`. Their numbers are
+proposed, and nobody has seen them on the fleet yet. The fleet's own alarms count both products' leases too (`lease-takeovers`,
+`handoff-failures`), and roll a deploy back.
 
 **The balancer's `/healthz` says nothing of it, on purpose.** It speaks for every product of the node. When S3 is
 down all nodes would fail it together, and the fleet would replace nodes that are well. And it wouldn't help

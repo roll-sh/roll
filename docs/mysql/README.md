@@ -9,7 +9,7 @@ It isn't on roll.sh yet: it waits for a security review of its own. A rolld of y
 
 ```sh
 roll mysql create shop            # prints DATABASE_URL
-mysql "$DATABASE_URL"             # any MySQL client
+mysql -h my-….mysql.us-east-1.roll.sh -u app -p --ssl-mode=VERIFY_IDENTITY app   # any client; MySQL's own takes no URL
 roll mysql query shop "SELECT COUNT(*) FROM users" --read-only
 roll mysql branch shop try-it     # a copy, now or --at 2h; nothing is copied
 roll mysql restore shop --at 15m  # back to what it held then; undelete brings today's back
@@ -155,7 +155,7 @@ A dump loads as it is, with the `mysql` client; nothing in it has to be edited:
 
 ```sh
 mysqldump --single-transaction --routines --events --triggers --databases shop > shop.sql   # where it is now
-mysql "$DATABASE_URL" < shop.sql                                                             # here
+mysql -h my-….mysql.us-east-1.roll.sh -u app -p --ssl-mode=VERIFY_IDENTITY app < shop.sql    # here
 ```
 
 `mysqldump` of 5.7, 8.0 and 8.4, MariaDB's `mariadb-dump`, phpMyAdmin's export and mydumper's files are loaded by

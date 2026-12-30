@@ -8,6 +8,7 @@ use crate::peers::{Asleep, Connections, Counted, Entry, Why, no_memory};
 use crate::results::{Results, Stash};
 use crate::resume::{Resume, Rest};
 use crate::socket::Link;
+use crate::told::tell;
 use budget::Full;
 use budget::cores::{Gate, Runs, Timed, waited};
 use bytes::Bytes;
@@ -222,7 +223,7 @@ impl<E: Engine> Node<E> {
         let entry = match self.peers.of(&db, who).add(id, (&user, account), close, max, of_account) {
             Ok(entry) => entry,
             Err(e) => {
-                wire.output.packets.packet(|o| response::error(o, e.code, Some(&e.state), &e.message));
+                tell(&mut wire.output.packets, &e, true);
                 wire.farewell().await;
                 return None;
             }
@@ -614,7 +615,7 @@ impl<E: Engine> Conn<E> {
     }
 
     fn error(&mut self, e: &SqlError) {
-        self.wire.output.packets.packet(|o| response::error(o, e.code, Some(&e.state), &e.message));
+        tell(&mut self.wire.output.packets, e, true);
     }
 
     fn ok(&mut self, changes: &[Change]) {

@@ -13,7 +13,7 @@ Metadata:
       - Label: { default: Fleet }
         Parameters: [Nodes, MaxNodes, InstanceType, InstanceType2, InstanceType3, OnDemandInstances, OnDemandAbovePercent, MinInstances, MaxInstances, DesiredInstances, NodeCpu, NodeMemory, DiskGiB]
       - Label: { default: Products }
-        Parameters: [Sqlite, SqliteTrial, Apps, AppsTrial, AppsAccountUsd, AppsServiceVcpus]
+        Parameters: [Sqlite, SqliteTrial, Mysql, MysqlTrial, Apps, AppsTrial, AppsAccountUsd, AppsServiceVcpus]
       - Label: { default: Edge }
         Parameters: [Domain, SiteDomain, AcmeEmail, UseElasticIps]
       - Label: { default: Alarms and scaling }
@@ -101,6 +101,20 @@ Parameters:
     Description: >-
       With Sqlite: only roll's admins have roll sqlite, and to everybody else it's a product that's
       off. "false" opens it to everybody.
+  Mysql:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      roll mysql on every node, and port 3306 at the load balancer (docs/databases/mysql-on.md has
+      the steps, and the way back). It needs instances with 8 GB, as roll sqlite does.
+  MysqlTrial:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      With Mysql: only roll's admins have roll mysql, and to everybody else it's a product that's
+      off. "false" opens it to everybody.
   Apps:
     Type: String
     Default: "false"
@@ -171,7 +185,8 @@ Parameters:
     Description: >-
       TCP resets a minute that the NLB's health checks of one instance without a node cause (its
       port 7070 is closed, so every check is reset). An instance waiting for its node or for
-      scale-in has none; the tcp-resets alarm leaves them out.
+      scale-in has none; the tcp-resets alarm leaves them out. With Mysql there is a tenth target
+      group: 1100.
   ErrorsPerMinute:
     Type: Number
     Default: 50
@@ -362,10 +377,21 @@ Rules:
         AssertDescription: Sqlite needs an InstanceType2 with at least 8 GB of memory, or none.
       - Assert: { "Fn::Contains": [["", t4g.large, m6g.large, m7g.large, m8g.large, t4g.xlarge, c6g.xlarge, c7g.xlarge, m6g.xlarge, m7g.xlarge], !Ref InstanceType3] }
         AssertDescription: Sqlite needs an InstanceType3 with at least 8 GB of memory, or none.
+  MysqlNeedsLargeNodes:
+    RuleCondition: !Equals [!Ref Mysql, "true"]
+    Assertions:
+      - Assert: { "Fn::Contains": [[t4g.large, m6g.large, m7g.large, m8g.large, t4g.xlarge, c6g.xlarge, c7g.xlarge, m6g.xlarge, m7g.xlarge], !Ref InstanceType] }
+        AssertDescription: Mysql needs an InstanceType with at least 8 GB of memory.
+      - Assert: { "Fn::Contains": [["", t4g.large, m6g.large, m7g.large, m8g.large, t4g.xlarge, c6g.xlarge, c7g.xlarge, m6g.xlarge, m7g.xlarge], !Ref InstanceType2] }
+        AssertDescription: Mysql needs an InstanceType2 with at least 8 GB of memory, or none.
+      - Assert: { "Fn::Contains": [["", t4g.large, m6g.large, m7g.large, m8g.large, t4g.xlarge, c6g.xlarge, c7g.xlarge, m6g.xlarge, m7g.xlarge], !Ref InstanceType3] }
+        AssertDescription: Mysql needs an InstanceType3 with at least 8 GB of memory, or none.
 
 Conditions:
   HasSqlite: !Equals [!Ref Sqlite, "true"]
   TriesSqlite: !And [!Condition HasSqlite, !Equals [!Ref SqliteTrial, "true"]]
+  HasMysql: !Equals [!Ref Mysql, "true"]
+  TriesMysql: !And [!Condition HasMysql, !Equals [!Ref MysqlTrial, "true"]]
   HasApps: !Equals [!Ref Apps, "true"]
   TriesApps: !And [!Condition HasApps, !Equals [!Ref AppsTrial, "true"]]
   Bootstrapped: !Not [!Equals [!Ref ImageTag, none]]
@@ -973,6 +999,7 @@ Resources:
         - { IpProtocol: tcp, FromPort: 8883, ToPort: 8883, CidrIp: 0.0.0.0/0, Description: MQTTS }
         - { IpProtocol: tcp, FromPort: 61614, ToPort: 61614, CidrIp: 0.0.0.0/0, Description: STOMP TLS }
         - { IpProtocol: tcp, FromPort: 5551, ToPort: 5551, CidrIp: 0.0.0.0/0, Description: RabbitMQ streams TLS }
+        - !If [HasMysql, { IpProtocol: tcp, FromPort: 3306, ToPort: 3306, CidrIp: 0.0.0.0/0, Description: MySQL TLS }, !Ref AWS::NoValue]
       Tags: [{ Key: Name, Value: roll-cloud-nlb }]
   NodeSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -989,6 +1016,7 @@ Resources:
         - { IpProtocol: tcp, FromPort: 8883, ToPort: 8883, SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup, Description: MQTTS from the NLB }
         - { IpProtocol: tcp, FromPort: 61614, ToPort: 61614, SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup, Description: STOMP from the NLB }
         - { IpProtocol: tcp, FromPort: 5551, ToPort: 5551, SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup, Description: RabbitMQ streams from the NLB }
+        - !If [HasMysql, { IpProtocol: tcp, FromPort: 3306, ToPort: 3306, SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup, Description: MySQL from the NLB }, !Ref AWS::NoValue]
         - { IpProtocol: tcp, FromPort: 7070, ToPort: 7070, SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup, Description: health checks from the NLB }
       Tags: [{ Key: Name, Value: roll-cloud-node }]
   NodeToNode:
@@ -1526,7 +1554,7 @@ Resources:
       # Replace Spot instances at elevated risk of interruption before AWS takes them.
       CapacityRebalance: true
       # Instances are the NLB's targets (an ECS service can attach at most five target groups;
-      # there are nine ports). The health check on 7070 decides whether a node gets traffic.
+      # there are nine ports, ten with Mysql). The health check on 7070 decides whether a node gets traffic.
       TargetGroupARNs:
         - !Ref Tg8443
         - !Ref Tg5432
@@ -1537,6 +1565,7 @@ Resources:
         - !Ref Tg8883
         - !Ref Tg61614
         - !Ref Tg5551
+        - !If [HasMysql, !Ref Tg3306, !Ref AWS::NoValue]
       MixedInstancesPolicy:
         InstancesDistribution:
           OnDemandAllocationStrategy: prioritized
@@ -2139,6 +2168,7 @@ Resources:
             - { ContainerPort: 5551, HostPort: 5551, Protocol: tcp }
             - { ContainerPort: 7070, HostPort: 7070, Protocol: tcp }
             - !If [ClosedEgress, { ContainerPort: 3128, HostPort: 3128, Protocol: tcp }, !Ref AWS::NoValue]
+            - !If [HasMysql, { ContainerPort: 3306, HostPort: 3306, Protocol: tcp }, !Ref AWS::NoValue]
           # docs/cloud/README.md, "Node settings". ROLL_NODE_ID, ROLL_ZONE and
           # ROLL_ADVERTISE_URL come from instance metadata (deploy/cloud/entrypoint.sh).
           Environment:
@@ -2166,12 +2196,14 @@ Resources:
             # deploy.sh replaces tasks.
             - { Name: ROLL_SWAP_SOURCE, Value: !Sub "s3://${DataBucket}" }
             # With PreviewsClosedEgress, roll previews' egress proxy too (ROLL_PREVIEWS_EGRESS):
-            # closed tasks reach it on the node that started them, through a swap too.
+            # closed tasks reach it on the node that started them, through a swap too. With Mysql, its
+            # port: a port that isn't named here is any free one, which nobody finds.
             - Name: ROLL_SWAP_SHARE
-              Value: !If
-                - ClosedEgress
-                - ROLL_API=0.0.0.0:7070,ROLL_EDGE_HTTPS=0.0.0.0:8443,ROLL_EDGE_PG=0.0.0.0:5432,ROLL_EDGE_REDIS=0.0.0.0:6379,ROLL_EDGE_KAFKA=0.0.0.0:9092,ROLL_EDGE_NOSQL=0.0.0.0:9042,ROLL_EDGE_AMQPS=0.0.0.0:5671,ROLL_EDGE_MQTTS=0.0.0.0:8883,ROLL_EDGE_STOMPS=0.0.0.0:61614,ROLL_EDGE_MQ_STREAM=0.0.0.0:5551,ROLL_PREVIEWS_EGRESS=0.0.0.0:3128
-                - ROLL_API=0.0.0.0:7070,ROLL_EDGE_HTTPS=0.0.0.0:8443,ROLL_EDGE_PG=0.0.0.0:5432,ROLL_EDGE_REDIS=0.0.0.0:6379,ROLL_EDGE_KAFKA=0.0.0.0:9092,ROLL_EDGE_NOSQL=0.0.0.0:9042,ROLL_EDGE_AMQPS=0.0.0.0:5671,ROLL_EDGE_MQTTS=0.0.0.0:8883,ROLL_EDGE_STOMPS=0.0.0.0:61614,ROLL_EDGE_MQ_STREAM=0.0.0.0:5551
+              Value: !Join
+                - ","
+                - - ROLL_API=0.0.0.0:7070,ROLL_EDGE_HTTPS=0.0.0.0:8443,ROLL_EDGE_PG=0.0.0.0:5432,ROLL_EDGE_REDIS=0.0.0.0:6379,ROLL_EDGE_KAFKA=0.0.0.0:9092,ROLL_EDGE_NOSQL=0.0.0.0:9042,ROLL_EDGE_AMQPS=0.0.0.0:5671,ROLL_EDGE_MQTTS=0.0.0.0:8883,ROLL_EDGE_STOMPS=0.0.0.0:61614,ROLL_EDGE_MQ_STREAM=0.0.0.0:5551
+                  - !If [ClosedEgress, "ROLL_PREVIEWS_EGRESS=0.0.0.0:3128", !Ref AWS::NoValue]
+                  - !If [HasMysql, "ROLL_EDGE_MYSQL=0.0.0.0:3306", !Ref AWS::NoValue]
             - { Name: ROLL_SWAP_MIN_MEMORY_MB, Value: "1024" }
             # JSON lines: the metric filters and the Embedded Metric Format metrics below read them.
             - { Name: ROLL_LOG_FORMAT, Value: json }
@@ -2239,8 +2271,10 @@ Resources:
                 - ","
                 - - postgres,redis,streams,tasks,storage,nosql,queues,code,search
                   - !If [HasSqlite, sqlite, !Ref AWS::NoValue]
+                  - !If [HasMysql, mysql, !Ref AWS::NoValue]
                   - !If [HasApps, apps, !Ref AWS::NoValue]
             - !If [TriesSqlite, { Name: ROLL_SQLITE_TRIAL, Value: "1" }, !Ref AWS::NoValue]
+            - !If [TriesMysql, { Name: ROLL_MYSQL_TRIAL, Value: "1" }, !Ref AWS::NoValue]
             # roll apps (docs/apps/README.md, "On the fleet"): its settings are read only with it on.
             - !If [TriesApps, { Name: ROLL_APPS_TRIAL, Value: "1" }, !Ref AWS::NoValue]
             - !If [HasApps, { Name: ROLL_APPS_RUNTIME, Value: fargate }, !Ref AWS::NoValue]
@@ -2694,6 +2728,28 @@ Resources:
         - { Key: deregistration_delay.timeout_seconds, Value: "10" }
         - { Key: deregistration_delay.connection_termination.enabled, Value: "false" }
         - { Key: target_health_state.unhealthy.connection_termination.enabled, Value: "false" }
+  Tg3306:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: HasMysql
+    Properties:
+      VpcId: !Ref Vpc
+      Protocol: TCP
+      Port: 3306
+      TargetType: instance
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: "7070"
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 5
+      HealthCheckTimeoutSeconds: 3
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Matcher: { HttpCode: "200" }
+      TargetGroupAttributes:
+        - { Key: proxy_protocol_v2.enabled, Value: "true" }
+        - { Key: preserve_client_ip.enabled, Value: "false" }
+        - { Key: deregistration_delay.timeout_seconds, Value: "10" }
+        - { Key: deregistration_delay.connection_termination.enabled, Value: "false" }
+        - { Key: target_health_state.unhealthy.connection_termination.enabled, Value: "false" }
 
   # Listeners: 443 → 8443, the rest 1:1. Idle connections (database pools, MQTT keep-alives,
   # WebSockets) live an hour rather than the NLB's default 350 s.
@@ -2776,6 +2832,16 @@ Resources:
       Protocol: TCP
       Port: 5551
       DefaultActions: [{ Type: forward, TargetGroupArn: !Ref Tg5551 }]
+      ListenerAttributes:
+        - { Key: tcp.idle_timeout.seconds, Value: "3600" }
+  Listener3306:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasMysql
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: TCP
+      Port: 3306
+      DefaultActions: [{ Type: forward, TargetGroupArn: !Ref Tg3306 }]
       ListenerAttributes:
         - { Key: tcp.idle_timeout.seconds, Value: "3600" }
 
