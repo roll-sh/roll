@@ -105,6 +105,16 @@ impl Work {
         self.host.as_ref().map_or(Ok(()), |h| h.aside())
     }
 
+    /// Before so many bytes are made in one piece: a text is filled or copied, a document's members are sorted. 60 MB take a tenth of a
+    /// second where memory is slow to come: others have the thread meanwhile, and it is never an error.
+    pub fn makes(&mut self, bytes: usize) -> Result<()> {
+        if bytes < 4 << 20 {
+            return self.step(1 + bytes / 64);
+        }
+        self.steps = 0;
+        self.host.as_ref().map_or(Ok(()), |h| h.aside_if_there_is_room())
+    }
+
     pub fn rested(&self) {
         if let Some(h) = &self.host {
             h.rested();

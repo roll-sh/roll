@@ -271,6 +271,7 @@ pub(super) fn given(c: &Call, s: String, env: &mut Env) -> Result<Value> {
 /// for it.
 pub(super) fn too_long(c: &Call, len: usize, env: &mut Env) -> Result<bool> {
     if len <= env.max_allowed_packet {
+        env.work.makes(len)?;
         env.work.build(len)?;
         return Ok(false);
     }
