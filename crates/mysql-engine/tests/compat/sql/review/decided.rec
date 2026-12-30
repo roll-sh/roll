@@ -1,0 +1,1092 @@
+>>> 6630a2aa s1 CREATE TABLE t (id INT PRIMARY KEY, a INT, g INT)
+  ok 0
+>>> 36ef2a3e s1 INSERT INTO t VALUES (1, 1, 1), (2, 2, 1), (3, NULL, 2), (4, 1, 2)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 783536b5 s1 CREATE TABLE x (id INT PRIMARY KEY, z INT, g INT NOT NULL, c INT, k INT)
+  ok 0
+>>> 90556cd5 s1 INSERT INTO x VALUES (1, 1, 1, 5, 1), (2, 2, 1, 6, 1), (3, 1, 2, 7, 1)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> a106e10e s1 CREATE TABLE y (id INT PRIMARY KEY, v INT, g INT)
+  ok 0
+>>> 4fc27475 s1 INSERT INTO y VALUES (1, 10, 1), (2, 20, 2), (3, 30, 1)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 0e6ccc3d s1 CREATE TABLE su (s VARCHAR(12) NOT NULL UNIQUE, v INT)
+  ok 0
+>>> 8f5ea785 s1 INSERT INTO su VALUES ('1', 10), ('01', 20), ('1.0', 30), ('2', 40), ('2024-01-01', 50), ('2024-1-1'
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> 1a90ae75 s1 CREATE TABLE oi (i INT, ci VARCHAR(12), d DATE, f DOUBLE)
+  ok 0
+>>> 82b1c063 s1 INSERT INTO oi VALUES (1, 'a', '2024-01-01', 9007199254740992), (2, 'A', '2024-01-02', 5)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 90bcfd15 s1 CREATE TABLE sb (b VARCHAR(12) COLLATE utf8mb4_bin NOT NULL UNIQUE, v INT)
+  ok 0
+>>> aed6dbd7 s1 INSERT INTO sb VALUES ('a', 1), ('A', 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> df66feea s1 CREATE TABLE bb (b BIGINT PRIMARY KEY, v INT)
+  ok 0
+>>> 102a1958 s1 INSERT INTO bb VALUES (9007199254740992, 1), (9007199254740993, 2), (5, 3)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 788a979c s1 CREATE TABLE one (b INT, c INT)
+  ok 0
+>>> 5c578987 s1 INSERT INTO one VALUES (1, 1), (1, 2), (1, 3)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> af261fd1 s1 CREATE TABLE same (c INT)
+  ok 0
+>>> b836714f s1 INSERT INTO same VALUES (1), (1), (1)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 833a15dc s1 ANALYZE TABLE t, x, y, su, oi, sb, bb, one, same
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.x | analyze | status | OK
+  test.y | analyze | status | OK
+  test.su | analyze | status | OK
+  test.oi | analyze | status | OK
+  test.sb | analyze | status | OK
+  test.bb | analyze | status | OK
+  test.one | analyze | status | OK
+  test.same | analyze | status | OK
+  rows 9
+>>> e53c23cf s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT d.k, d.c FROM (SELECT t.a AS c
+# c long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  1 | 3
+  rows 1
+>>> 9246db47 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t LEFT JOIN LATERAL (SELECT d.k, d.c FROM (SELECT
+# c long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  1 | 3
+  rows 1
+>>> d7b01192 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT d.k, d.c FROM (SELECT t.a AS c
+# c long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  1 | 1
+  1 | 1
+  2 | 1
+  \N | 1
+  rows 4
+>>> 9cdaeef8 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT d.k, d.c FROM (SELECT x.k, x.z
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 77cce218 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t LEFT JOIN LATERAL (SELECT d.k, d.c FROM (SELECT
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 30703925 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT d.k, d.c FROM (SELECT x.k, x.z
+# c long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  1 | 1
+  1 | 1
+  2 | 1
+  rows 3
+>>> 3f056c0f s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT d.k, d.c FROM (SELECT 1 AS k, 
+# c longlong(21) charset 63 not_null
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  2 | 3
+  rows 1
+>>> d0acb0a7 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t LEFT JOIN LATERAL (SELECT d.k, d.c FROM (SELECT
+# c longlong(21) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  2 | 3
+  rows 1
+>>> ff5e2e52 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT d.k, d.c FROM (SELECT 1 AS k, 
+# c longlong(21) charset 63 not_null
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  0 | 1
+  1 | 1
+  2 | 1
+  2 | 1
+  rows 4
+>>> 55f53703 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT d.k, d.c FROM (SELECT x.k, COU
+# c longlong(21) charset 63 not_null
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  2 | 2
+  rows 1
+>>> 4cfaf371 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t LEFT JOIN LATERAL (SELECT d.k, d.c FROM (SELECT
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 8f59e4a6 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT d.k, d.c FROM (SELECT x.k, COU
+# c longlong(21) charset 63 not_null
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  2 | 1
+  2 | 1
+  3 | 1
+  rows 3
+>>> 878b953f s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT d.id, d.c FROM (SELECT x.id, x
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 5b77d5db s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t LEFT JOIN LATERAL (SELECT d.id, d.c FROM (SELEC
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> e84ef2e4 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT d.id, d.c FROM (SELECT x.id, x
+# c longlong(12) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  2 | 1
+  2 | 1
+  2 | 1
+  2 | 1
+  3 | 1
+  3 | 1
+  3 | 1
+  3 | 1
+  4 | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  rows 12
+>>> d1ff3357 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (WITH d AS (SELECT x.id, x.z + t.a AS 
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 7aa5fa53 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t LEFT JOIN LATERAL (WITH d AS (SELECT x.id, x.z 
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> b132b4ac s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (WITH d AS (SELECT x.id, x.z + t.a AS 
+# c longlong(12) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  2 | 1
+  2 | 1
+  2 | 1
+  2 | 1
+  3 | 1
+  3 | 1
+  3 | 1
+  3 | 1
+  4 | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  rows 12
+>>> 6c52b78a s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT d.id, d.c, y.v FROM (SELECT x.
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 8f03f548 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t LEFT JOIN LATERAL (SELECT d.id, d.c, y.v FROM (
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> f65dc88d s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT d.id, d.c, y.v FROM (SELECT x.
+# c longlong(12) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  2 | 1
+  2 | 1
+  2 | 1
+  2 | 1
+  3 | 1
+  3 | 1
+  3 | 1
+  3 | 1
+  4 | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  rows 12
+>>> fbe6d561 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT x.k, (SELECT MAX(y.v) FROM y W
+# c longlong(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  30 | 3
+  rows 1
+>>> 11179529 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t LEFT JOIN LATERAL (SELECT x.k, (SELECT MAX(y.v)
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 362145f8 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT x.k, (SELECT MAX(y.v) FROM y W
+# c longlong(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  20 | 1
+  30 | 1
+  30 | 1
+  \N | 1
+  rows 4
+>>> bd6ef796 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT 1 AS k, (SELECT MAX(y.v) FROM 
+# c longlong(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  30 | 3
+  rows 1
+>>> 423b6c9a s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t LEFT JOIN LATERAL (SELECT 1 AS k, (SELECT MAX(y
+# c longlong(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  30 | 3
+  rows 1
+>>> 0c184a5f s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT 1 AS k, (SELECT MAX(y.v) FROM 
+# c longlong(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  20 | 1
+  30 | 1
+  30 | 1
+  \N | 1
+  rows 4
+>>> ad5044fc s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT x.id, x.z + (SELECT MAX(y.v) F
+# c longlong(12) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  31 | 3
+  31 | 3
+  32 | 3
+  rows 3
+>>> f6a1691a s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t LEFT JOIN LATERAL (SELECT x.id, x.z + (SELECT M
+# c longlong(12) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  31 | 3
+  31 | 3
+  32 | 3
+  rows 3
+>>> 9530e0b3 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT x.id, x.z + (SELECT MAX(y.v) F
+# c longlong(12) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  21 | 1
+  21 | 1
+  22 | 1
+  31 | 1
+  31 | 1
+  31 | 1
+  31 | 1
+  32 | 1
+  32 | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  rows 12
+>>> 10ca71b0 s1 SELECT l.v, COUNT(DISTINCT IFNULL(l.v, -1)) n FROM t, LATERAL (SELECT x.id, y.v FROM x LEFT JOIN y O
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.v' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 321f2a80 s1 SELECT l.v, COUNT(DISTINCT IFNULL(l.v, -1)) n FROM t LEFT JOIN LATERAL (SELECT x.id, y.v FROM x LEFT
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.v' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 7e248e27 s1 SELECT l.v, COUNT(DISTINCT IFNULL(l.v, -1)) n FROM t, LATERAL (SELECT x.id, y.v FROM x LEFT JOIN y O
+# v long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  10 | 1
+  10 | 1
+  20 | 1
+  30 | 1
+  30 | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  rows 12
+>>> 0109fd09 s1 SELECT l.v, COUNT(DISTINCT IFNULL(l.v, -1)) n FROM t, LATERAL (SELECT x.id, y.v FROM x LEFT JOIN y O
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.v' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> dc0f8cfd s1 SELECT l.v, COUNT(DISTINCT IFNULL(l.v, -1)) n FROM t LEFT JOIN LATERAL (SELECT x.id, y.v FROM x LEFT
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.v' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 05e644ba s1 SELECT l.v, COUNT(DISTINCT IFNULL(l.v, -1)) n FROM t, LATERAL (SELECT x.id, y.v FROM x LEFT JOIN y O
+# v long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  10 | 1
+  10 | 1
+  20 | 1
+  20 | 1
+  30 | 1
+  30 | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  rows 12
+>>> 9242551c s1 SELECT l.v, COUNT(DISTINCT IFNULL(l.v, -1)) n FROM t, LATERAL (SELECT x.id, y.v FROM x LEFT JOIN y O
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.v' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 0dda4276 s1 SELECT l.v, COUNT(DISTINCT IFNULL(l.v, -1)) n FROM t LEFT JOIN LATERAL (SELECT x.id, y.v FROM x LEFT
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.v' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> eecc68d3 s1 SELECT l.v, COUNT(DISTINCT IFNULL(l.v, -1)) n FROM t, LATERAL (SELECT x.id, y.v FROM x LEFT JOIN y O
+# v long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  20 | 1
+  30 | 1
+  30 | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  rows 12
+>>> d1766458 s1 SELECT l.v, COUNT(DISTINCT IFNULL(l.v, -1)) n FROM t, LATERAL (SELECT x.id, y.v FROM x LEFT JOIN (SE
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.v' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> d90f177c s1 SELECT l.v, COUNT(DISTINCT IFNULL(l.v, -1)) n FROM t LEFT JOIN LATERAL (SELECT x.id, y.v FROM x LEFT
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.v' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 88d9bb5f s1 SELECT l.v, COUNT(DISTINCT IFNULL(l.v, -1)) n FROM t, LATERAL (SELECT x.id, y.v FROM x LEFT JOIN (SE
+# v long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  10 | 1
+  10 | 1
+  20 | 1
+  30 | 1
+  30 | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  rows 12
+>>> 131e5797 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT x.id, x.c FROM x WHERE x.z = t
+# c long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  5 | 1
+  6 | 1
+  7 | 1
+  rows 3
+>>> 436e6e5d s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t LEFT JOIN LATERAL (SELECT x.id, x.c FROM x WHER
+# c long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  5 | 1
+  6 | 1
+  7 | 1
+  \N | 1
+  rows 4
+>>> 6600196c s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT x.id, x.c FROM x WHERE x.z = t
+# c long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  5 | 1
+  5 | 1
+  6 | 1
+  7 | 1
+  7 | 1
+  rows 5
+>>> 9e18c76c s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT x.id, x.z + t.a AS c FROM x) l
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 9f1d0e9c s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t LEFT JOIN LATERAL (SELECT x.id, x.z + t.a AS c 
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 9b8d66c3 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT x.id, x.z + t.a AS c FROM x) l
+# c longlong(12) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  2 | 1
+  2 | 1
+  2 | 1
+  2 | 1
+  3 | 1
+  3 | 1
+  3 | 1
+  3 | 1
+  4 | 1
+  \N | 1
+  \N | 1
+  \N | 1
+  rows 12
+>>> 991af8aa s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT x.k, COUNT(*) AS c FROM x WHER
+# c longlong(21) charset 63 not_null
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  2 | 2
+  rows 1
+>>> e6a65b5a s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t LEFT JOIN LATERAL (SELECT x.k, COUNT(*) AS c FR
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> aa1f6863 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM t, LATERAL (SELECT x.k, COUNT(*) AS c FROM x WHER
+# c longlong(21) charset 63 not_null
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  2 | 1
+  2 | 1
+  3 | 1
+  rows 3
+>>> 8342d087 s1 SELECT d.k, d.c, COUNT(DISTINCT IFNULL(d.c, -1)) n FROM t LEFT JOIN (SELECT NULLIF(x.g, 1) AS k, COU
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'd.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 3c43dd58 s1 SELECT d.k, d.c, COUNT(DISTINCT IFNULL(d.c, -1)) n FROM t LEFT JOIN (SELECT NULLIF(x.g, 1) AS k, x.g
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'd.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 1c87663c s1 SELECT d.k, d.c, COUNT(DISTINCT IFNULL(d.c, -1)) n FROM t LEFT JOIN (SELECT DISTINCT NULLIF(x.g, 1) 
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'd.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> ac7e14cd s1 SELECT d.k, d.c, COUNT(DISTINCT IFNULL(d.c, -1)) n FROM t LEFT JOIN (SELECT IF(x.g > 1, x.g, NULL) A
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'd.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 0a2cb30d s1 SELECT d.k, d.c, COUNT(DISTINCT IFNULL(d.c, -1)) n FROM t LEFT JOIN (SELECT IF(x.g > 1, x.g, NULL) A
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'd.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 8393a645 s1 SELECT d.k, d.c, COUNT(DISTINCT IFNULL(d.c, -1)) n FROM t LEFT JOIN (SELECT DISTINCT IF(x.g > 1, x.g
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'd.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 758aa291 s1 SELECT d.k, d.c, COUNT(DISTINCT IFNULL(d.c, -1)) n FROM t LEFT JOIN (SELECT x.g AS k, COUNT(*) AS c 
+# k long(11) charset 63 no_default_value from test.d (x.k)
+# c longlong(21) charset 63
+# n longlong(21) charset 63 not_null binary
+  = k | c | n
+  1 | 2 | 1
+  2 | 1 | 1
+  \N | \N | 1
+  rows 3
+>>> aa351c0e s1 SELECT d.k, d.c, COUNT(DISTINCT IFNULL(d.c, -1)) n FROM t LEFT JOIN (SELECT x.g AS k, x.g, x.id AS c
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'd.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 1a5fa69e s1 SELECT d.k, d.c, COUNT(DISTINCT IFNULL(d.c, -1)) n FROM t LEFT JOIN (SELECT DISTINCT x.g AS k, 7 AS 
+# k long(11) charset 63 no_default_value from test.d (x.k)
+# c long(2) charset 63
+# n longlong(21) charset 63 not_null binary
+  = k | c | n
+  1 | 7 | 1
+  2 | 7 | 1
+  \N | \N | 1
+  rows 3
+>>> a1a3ed4b s1 SELECT d.k, d.c, COUNT(DISTINCT IFNULL(d.c, -1)) n FROM t LEFT JOIN (SELECT NULLIF(x.g, 1) + 1 AS k,
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'd.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 432f1806 s1 SELECT d.k, d.c, COUNT(DISTINCT IFNULL(d.c, -1)) n FROM t LEFT JOIN (SELECT NULLIF(x.g, 1) + 1 AS k,
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'd.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 861cd1be s1 SELECT d.k, d.c, COUNT(DISTINCT IFNULL(d.c, -1)) n FROM t LEFT JOIN (SELECT DISTINCT NULLIF(x.g, 1) 
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'd.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> d87c84cd s1 SELECT d.k, d.c, COUNT(DISTINCT IFNULL(d.c, -1)) n FROM t LEFT JOIN (SELECT CASE x.g WHEN 2 THEN 5 E
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'd.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 6ce04ffd s1 SELECT d.k, d.c, COUNT(DISTINCT IFNULL(d.c, -1)) n FROM t LEFT JOIN (SELECT CASE x.g WHEN 2 THEN 5 E
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'd.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> cc8b8e0d s1 SELECT d.k, d.c, COUNT(DISTINCT IFNULL(d.c, -1)) n FROM t LEFT JOIN (SELECT DISTINCT CASE x.g WHEN 2
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'd.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> d5e2dbff s1 SELECT s, COUNT(DISTINCT s) n FROM su WHERE s = 1 GROUP BY s = 'q'
+# s var_string(48) charset 255 not_null pri_key no_default_value part_key from test.su
+# n longlong(21) charset 63 not_null binary
+  = s | n
+  01 | 3
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-1-1'
+>>> f2043e9d s1 SELECT s, COUNT(*) n FROM su WHERE s = 1
+# s var_string(48) charset 255 pri_key no_default_value part_key from test.su
+# n longlong(21) charset 63 not_null binary
+  = s | n
+  01 | 3
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-1-1'
+>>> 82ad69e1 s1 SELECT su.v, COUNT(DISTINCT su.v) n FROM oi JOIN su ON su.s = oi.i GROUP BY oi.i
+# v long(11) charset 63 from test.su
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  20 | 3
+  40 | 1
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-1-1'
+>>> 4d77b833 s1 SELECT su.s, COUNT(DISTINCT su.s) n FROM oi JOIN su ON su.s = oi.i GROUP BY oi.i
+# s var_string(48) charset 255 not_null no_default_value from test.su
+# n longlong(21) charset 63 not_null binary
+  = s | n
+  01 | 3
+  2 | 1
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-1-1'
+>>> 97a7f48d s1 SELECT oi.i, COUNT(DISTINCT oi.i) n FROM oi JOIN su ON su.s = oi.i GROUP BY su.s
+# i long(11) charset 63 from test.oi
+# n longlong(21) charset 63 not_null binary
+  = i | n
+  1 | 1
+  1 | 1
+  1 | 1
+  2 | 1
+  rows 4
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-1-1'
+>>> f2b05dd9 s1 SELECT su.v, COUNT(DISTINCT su.v) n FROM oi JOIN su ON su.s = oi.d GROUP BY oi.d
+# v long(11) charset 63 from test.su
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  50 | 2
+  rows 1
+  warning 1292 Incorrect datetime value: '01'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '1.0'
+  warning 1292 Incorrect datetime value: '2'
+>>> 35e91fc3 s1 SELECT su.s, COUNT(DISTINCT su.s) n FROM oi JOIN su ON su.s = oi.d GROUP BY oi.d
+# s var_string(48) charset 255 not_null no_default_value from test.su
+# n longlong(21) charset 63 not_null binary
+  = s | n
+  2024-01-01 | 2
+  rows 1
+  warning 1292 Incorrect datetime value: '01'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '1.0'
+  warning 1292 Incorrect datetime value: '2'
+>>> 01f3667c s1 SELECT v, COUNT(DISTINCT v) n FROM su WHERE s = DATE '2024-01-01' GROUP BY s = 'q'
+# v long(11) charset 63 from test.su
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  50 | 2
+  rows 1
+  warning 1292 Truncated incorrect date value: '01'
+  warning 1292 Truncated incorrect date value: '1'
+  warning 1292 Truncated incorrect date value: '1.0'
+  warning 1292 Truncated incorrect date value: '2'
+>>> 227d2762 s1 SELECT v, COUNT(*) n FROM su WHERE s = 1
+# v long(11) charset 63 from test.su
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  20 | 3
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-1-1'
+>>> 3148bc1c s1 SELECT v, COUNT(*) n FROM su WHERE s = '1'
+# v long(11) charset 63 from test.su
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  10 | 1
+  rows 1
+>>> 601e1362 s1 SELECT sb.v, COUNT(DISTINCT sb.v) n FROM oi JOIN sb ON sb.b = oi.ci GROUP BY oi.ci
+# v long(11) charset 63 from test.sb
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  2 | 2
+  rows 1
+>>> d511b8fa s1 SELECT sb.b, COUNT(DISTINCT sb.b) n FROM oi JOIN sb ON sb.b = oi.ci GROUP BY oi.ci
+# b var_string(48) charset 255 not_null pri_key binary no_default_value part_key from test.sb
+# n longlong(21) charset 63 not_null binary
+  = b | n
+  a | 2
+  rows 1
+>>> 1aa09cd0 s1 SELECT bb.v, COUNT(DISTINCT bb.v) n FROM oi JOIN bb ON bb.b = oi.f GROUP BY oi.f
+# v long(11) charset 63 from test.bb
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  1 | 1
+  3 | 1
+  rows 2
+>>> 4e64d2b4 s1 SELECT v, COUNT(*) n FROM bb WHERE b = 9007199254740992e0
+# v long(11) charset 63 from test.bb
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  1 | 1
+  rows 1
+>>> 2630b3b0 s1 SELECT v, COUNT(*) n FROM bb WHERE b = '9007199254740993'
+# v long(11) charset 63 from test.bb
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  2 | 1
+  rows 1
+>>> 91c00f7e s1 SELECT su.v, COUNT(DISTINCT su.v) n FROM oi LEFT JOIN su ON su.s = oi.i GROUP BY oi.i
+# v long(11) charset 63 from test.su
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  30 | 3
+  40 | 1
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-1-1'
+>>> d870c01d s1 SELECT d.v, COUNT(DISTINCT d.v) n FROM oi JOIN (SELECT s, v FROM su) d ON d.s = oi.i GROUP BY oi.i
+# v long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  20 | 3
+  40 | 1
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-1-1'
+>>> a78d2639 s1 SELECT su.v, COUNT(DISTINCT su.v) n FROM oi JOIN su ON (su.s, 1) = (oi.i, 1) GROUP BY oi.i
+# v long(11) charset 63 from test.su
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  20 | 3
+  40 | 1
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-1-1'
+>>> ed722d9c s1 SELECT su.v, COUNT(DISTINCT su.v) n FROM oi JOIN su ON su.s IN (oi.i) GROUP BY oi.i
+# v long(11) charset 63 from test.su
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  20 | 3
+  40 | 1
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-1-1'
+>>> f3422aca s1 SELECT HEX(oi.ci), COUNT(DISTINCT HEX(oi.ci)) n FROM oi GROUP BY oi.ci
+# HEX(oi.ci) var_string(384,31) charset 255
+# n longlong(21) charset 63 not_null binary
+  = HEX(oi.ci) | n
+  61 | 2
+  rows 1
+>>> 823aa065 s1 SELECT d.h, COUNT(DISTINCT d.h) n FROM (SELECT ci, HEX(ci) h FROM oi) d GROUP BY d.ci
+# h var_string(384,31) charset 255
+# n longlong(21) charset 63 not_null binary
+  = h | n
+  61 | 2
+  rows 1
+>>> 307fefab s1 SELECT DISTINCT a FROM t ORDER BY RAND(1) * 0
+# a long(11) charset 63 num from test.t
+  = a
+  1
+  2
+  \N
+  rows 3
+>>> ce54d583 s1 SELECT DISTINCT a FROM t ORDER BY g
+  error 3065 HY000 Expression #1 of ORDER BY clause is not in SELECT list, references column 'test.t.g' which is not in SELECT list; this is incompatible with DISTINCT
+>>> 733b2c77 s1 SELECT DISTINCT a, g FROM t ORDER BY a + g, g
+# a long(11) charset 63 num from test.t
+# g long(11) charset 63 num from test.t
+  = a | g
+  \N | 2
+  1 | 1
+  2 | 1
+  1 | 2
+  rows 4
+>>> 77ab5fda s1 CREATE TABLE j (id INT PRIMARY KEY, g INT, d JSON)
+  ok 0
+>>> 008e333a s1 INSERT INTO j VALUES (1, 1, '[5, 6]'), (2, 1, '[7]'), (3, 2, '[5]'), (4, 1, NULL)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> f0e34075 s1 CREATE TABLE cust (id INT PRIMARY KEY, code VARCHAR(10) NOT NULL UNIQUE, name VARCHAR(20), city INT)
+  ok 0
+>>> 5cab4472 s1 INSERT INTO cust VALUES (1, 'a', 'Ann', 1), (2, 'b', 'Bob', 1), (3, 'c', NULL, 2)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 49990b29 s1 CREATE TABLE city (id BIGINT UNSIGNED PRIMARY KEY, name VARCHAR(20))
+  ok 0
+>>> ef1574c1 s1 INSERT INTO city VALUES (1, 'Oslo'), (2, 'Rome')
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 903278d9 s1 CREATE TABLE ord (id INT PRIMARY KEY, cust INT, code VARCHAR(10), total DECIMAL(10,2), at TIMESTAMP 
+  ok 0
+>>> b8053c5c s1 INSERT INTO ord VALUES (1, 1, 'A', 10, '2024-01-01 00:00:00', '2024-01-01'), (2, 1, 'a', 20, '2024-0
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 3b1e4d37 s1 CREATE TABLE cust3 (code VARCHAR(10) CHARACTER SET utf8mb3 NOT NULL PRIMARY KEY, v INT)
+  ok 0
+  warning 1287 'utf8mb3' is deprecated and will be removed in a future release. Please use utf8mb4 instead
+>>> 446d2643 s1 INSERT INTO cust3 VALUES ('a', 1), ('b', 2)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 1ba094fe s1 CREATE VIEW vc AS SELECT c.id, c.name, UPPER(c.name) big, CONCAT(c.name, '!') loud, t.name town FROM
+  ok 0
+>>> ff23c594 s1 CREATE VIEW vs AS SELECT cust, SUM(total) s, COUNT(*) n FROM ord GROUP BY cust
+  ok 0
+>>> c17a17b7 s1 ANALYZE TABLE j, cust, city, ord, cust3
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.j | analyze | status | OK
+  test.cust | analyze | status | OK
+  test.city | analyze | status | OK
+  test.ord | analyze | status | OK
+  test.cust3 | analyze | status | OK
+  rows 5
+>>> 5e89fbec s1 SELECT q.c, COUNT(DISTINCT IFNULL(q.c, -1)) n FROM j LEFT JOIN JSON_TABLE(j.d, '$[*]' COLUMNS (c INT
+# c long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  5 | 1
+  5 | 2
+  rows 2
+>>> e4bc3883 s1 SELECT q.c, COUNT(DISTINCT IFNULL(q.c, -1)) n FROM j LEFT JOIN JSON_TABLE(j.d, '$[*]' COLUMNS (c INT
+# c long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  5 | 2
+  rows 1
+>>> 9a822fbe s1 SELECT q.c, COUNT(DISTINCT IFNULL(q.c, -1)) n FROM j LEFT JOIN JSON_TABLE(j.d, '$[*]' COLUMNS (c INT
+# c long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  5 | 1
+  5 | 1
+  \N | 1
+  \N | 1
+  rows 4
+>>> 9e9c6f77 s1 SELECT q.c, COUNT(DISTINCT IFNULL(q.c, -1)) n FROM j JOIN JSON_TABLE(j.d, '$[*]' COLUMNS (c INT PATH
+# c long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  5 | 1
+  5 | 1
+  rows 2
+>>> b213ca91 s1 SELECT q.c, COUNT(DISTINCT IFNULL(q.c, -1)) n FROM j LEFT JOIN JSON_TABLE(j.d, '$[*]' COLUMNS (c INT
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'q.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 4abdacd2 s1 SELECT q.c, COUNT(DISTINCT IFNULL(q.c, -1)) n FROM j LEFT JOIN JSON_TABLE(j.d, '$[*]' COLUMNS (c INT
+# c long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  \N | 1
+  \N | 1
+  rows 2
+>>> 8d09eff4 s1 SELECT x.v, COUNT(DISTINCT IFNULL(x.v, -1)) n FROM j LEFT JOIN (JSON_TABLE(j.d, '$[*]' COLUMNS (c IN
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.x.v' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 9ae6faf2 s1 SELECT x.v, COUNT(DISTINCT IFNULL(x.v, -1)) n FROM j LEFT JOIN (JSON_TABLE(j.d, '$[*]' COLUMNS (c IN
+# v long(11) charset 63 from test.x (y.v)
+# n longlong(21) charset 63 not_null binary
+  = v | n
+  10 | 1
+  10 | 2
+  rows 2
+>>> a6a1df91 s1 SELECT l.c, COUNT(DISTINCT IFNULL(l.c, -1)) n FROM j, LATERAL (SELECT x.id, q.c FROM x LEFT JOIN JSO
+# c long(11) charset 63
+# n longlong(21) charset 63 not_null binary
+  = c | n
+  \N | 1
+  \N | 1
+  \N | 1
+  rows 3
+>>> 763e2f9d s1 SELECT o.id, c.name, SUM(o.total) FROM ord o JOIN cust c ON c.id = o.cust GROUP BY o.id ORDER BY 1
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o (ord.id)
+# name var_string(80) charset 255 from test.c (cust.name)
+# SUM(o.total) newdecimal(34,2) charset 63 binary
+  = id | name | SUM(o.total)
+  1 | Ann | 10.00
+  2 | Ann | 20.00
+  3 | Bob | 30.00
+  rows 3
+>>> 99edc5c6 s1 SELECT c.id, c.name, t.name, SUM(o.total) FROM cust c LEFT JOIN ord o ON o.cust = c.id LEFT JOIN cit
+# id long(11) charset 63 not_null no_default_value from test.c (cust.id)
+# name var_string(80) charset 255 from test.c (cust.name)
+# name var_string(80) charset 255 from test.t (city.name)
+# SUM(o.total) newdecimal(34,2) charset 63
+  = id | name | name | SUM(o.total)
+  1 | Ann | Oslo | 30.00
+  2 | Bob | Oslo | 30.00
+  3 | \N | Rome | \N
+  rows 3
+>>> 5fdae924 s1 SELECT c.name, t.name, COUNT(o.id) FROM cust c JOIN city t ON t.id = c.city LEFT JOIN ord o ON o.cus
+# name var_string(80) charset 255 from test.c (cust.name)
+# name var_string(80) charset 255 from test.t (city.name)
+# COUNT(o.id) longlong(21) charset 63 not_null
+  = name | name | COUNT(o.id)
+  Ann | Oslo | 2
+  Bob | Oslo | 1
+  \N | Rome | 0
+  rows 3
+>>> aabcd7d7 s1 SELECT o.cust, c.name, COUNT(*) FROM ord o LEFT JOIN cust c ON c.id = o.cust GROUP BY o.cust ORDER B
+# cust long(11) charset 63 num from test.o (ord.cust)
+# name var_string(80) charset 255 from test.c (cust.name)
+# COUNT(*) longlong(21) charset 63 not_null
+  = cust | name | COUNT(*)
+  \N | \N | 1
+  1 | Ann | 2
+  2 | Bob | 1
+  rows 3
+>>> bdb78df8 s1 SELECT c.code, c.name, COUNT(*) FROM ord o JOIN cust c ON c.code = o.code GROUP BY o.code ORDER BY 1
+# code var_string(40) charset 255 not_null no_default_value from test.c (cust.code)
+# name var_string(80) charset 255 from test.c (cust.name)
+# COUNT(*) longlong(21) charset 63 not_null
+  = code | name | COUNT(*)
+  a | Ann | 2
+  b | Bob | 1
+  rows 2
+>>> 9f257058 s1 SELECT k.v, COUNT(*) FROM ord o JOIN cust3 k ON k.code = o.code GROUP BY k.code ORDER BY 1
+# v long(11) charset 63 from test.k (cust3.v)
+# COUNT(*) longlong(21) charset 63 not_null
+  = v | COUNT(*)
+  1 | 2
+  2 | 1
+  rows 2
+>>> 08732a04 s1 SELECT k.v, COUNT(*) FROM ord o JOIN cust3 k ON k.code = o.code GROUP BY o.code ORDER BY 1
+# v long(11) charset 63 from test.k (cust3.v)
+# COUNT(*) longlong(21) charset 63 not_null
+  = v | COUNT(*)
+  1 | 2
+  2 | 1
+  rows 2
+>>> afc68ad6 s1 SELECT id, name, COUNT(*) FROM cust WHERE id = '2'
+# id long(11) charset 63 pri_key no_default_value part_key from test.cust
+# name var_string(80) charset 255 from test.cust
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = id | name | COUNT(*)
+  2 | Bob | 1
+  rows 1
+>>> d197634d s1 SELECT name, COUNT(*) FROM cust WHERE code = 'b'
+# name var_string(80) charset 255 from test.cust
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = name | COUNT(*)
+  Bob | 1
+  rows 1
+>>> 61246d27 s1 SELECT name, city, COUNT(*) FROM cust WHERE id = 2 GROUP BY city
+# name var_string(80) charset 255 from test.cust
+# city long(11) charset 63 from test.cust
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = name | city | COUNT(*)
+  Bob | 1 | 1
+  rows 1
+>>> 8d7fd620 s1 SELECT o.total, COUNT(*) FROM ord o WHERE o.at = '2024-01-02 00:00:00' GROUP BY o.at, o.id
+# total newdecimal(12,2) charset 63 from test.o (ord.total)
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = total | COUNT(*)
+  20.00 | 1
+  rows 1
+>>> cea106eb s1 SELECT at, COUNT(*) FROM ord WHERE at = '2024-01-01 00:00:00'
+# at timestamp(19) charset 63 binary no_default_value from test.ord
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = at | COUNT(*)
+  2024-01-01 00:00:00 | 2
+  rows 1
+>>> c91f2adb s1 SELECT day, COUNT(*) FROM ord WHERE day = '2024-01-01'
+# day date(10) charset 63 binary from test.ord
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = day | COUNT(*)
+  2024-01-01 | 2
+  rows 1
+>>> 2a94ee8d s1 SELECT o.day, COUNT(*) FROM ord o JOIN ord p ON p.at = o.day GROUP BY p.at ORDER BY 1
+# day date(10) charset 63 binary from test.o (ord.day)
+# COUNT(*) longlong(21) charset 63 not_null
+  = day | COUNT(*)
+  2024-01-01 | 4
+  2024-01-02 | 1
+  rows 2
+>>> 1c4f33fa s1 SELECT UPPER(name), CONCAT(name, '!'), HEX(name), COUNT(*) FROM cust GROUP BY name ORDER BY 1
+# UPPER(name) var_string(80) charset 255
+# CONCAT(name, '!') var_string(84) charset 255
+# HEX(name) var_string(640) charset 255
+# COUNT(*) longlong(21) charset 63 not_null
+  = UPPER(name) | CONCAT(name, '!') | HEX(name) | COUNT(*)
+  \N | \N | \N | 1
+  ANN | Ann! | 416E6E | 1
+  BOB | Bob! | 426F62 | 1
+  rows 3
+>>> dea9ec51 s1 SELECT v.name, v.big, v.town, COUNT(*) FROM vc v GROUP BY v.id ORDER BY v.id
+# name var_string(80) charset 255 from test.v (cust.name)
+# big var_string(80) charset 255 from test.v (.big)
+# town var_string(80) charset 255 from test.v (city.town)
+# COUNT(*) longlong(21) charset 63 not_null
+  = name | big | town | COUNT(*)
+  Ann | ANN | Oslo | 1
+  Bob | BOB | Oslo | 1
+  \N | \N | Rome | 1
+  rows 3
+>>> 82c6c3a6 s1 SELECT v.big, COUNT(*) FROM vc v GROUP BY v.name ORDER BY 1
+# big var_string(80) charset 255 from test.v (.big)
+# COUNT(*) longlong(21) charset 63 not_null
+  = big | COUNT(*)
+  \N | 1
+  ANN | 1
+  BOB | 1
+  rows 3
+>>> d6a7f090 s1 SELECT v.loud, COUNT(*) FROM vc v GROUP BY v.name ORDER BY 1
+# loud var_string(84) charset 255 from test.v (.loud)
+# COUNT(*) longlong(21) charset 63 not_null
+  = loud | COUNT(*)
+  \N | 1
+  Ann! | 1
+  Bob! | 1
+  rows 3
+>>> 364c330d s1 SELECT c.name, v.s, v.n FROM cust c JOIN vs v ON v.cust = c.id GROUP BY c.id ORDER BY 1
+# name var_string(80) charset 255 from test.c (cust.name)
+# s newdecimal(34,2) charset 63 from test.v (vs.s)
+# n longlong(21) charset 63 not_null from test.v (vs.n)
+  = name | s | n
+  Ann | 30.00 | 2
+  Bob | 30.00 | 1
+  rows 2
+>>> f7a6f311 s1 SELECT c.name, v.s, SUM(o.total) FROM cust c LEFT JOIN vs v ON v.cust = c.id LEFT JOIN ord o ON o.cu
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.v.s' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 9e28831c s1 SELECT d.cust, d.m, c.name FROM (SELECT cust, MAX(total) m FROM ord GROUP BY cust) d JOIN cust c ON 
+# cust long(11) charset 63 num from test.d (ord.cust)
+# m newdecimal(12,2) charset 63
+# name var_string(80) charset 255 from test.c (cust.name)
+  = cust | m | name
+  1 | 20.00 | Ann
+  2 | 30.00 | Bob
+  rows 2
+>>> 40eae221 s1 WITH w AS (SELECT cust, SUM(total) s FROM ord GROUP BY cust) SELECT w.cust, w.s, COUNT(*) FROM w JOI
+# cust long(11) charset 63 num from test.w (ord.cust)
+# s newdecimal(34,2) charset 63
+# COUNT(*) longlong(21) charset 63 not_null
+  = cust | s | COUNT(*)
+  1 | 30.00 | 2
+  2 | 30.00 | 1
+  rows 2
+>>> 40df1f33 s1 SELECT DATE(at), COUNT(*) FROM ord GROUP BY DATE(at) ORDER BY 1
+# DATE(at) date(10) charset 63 binary num
+# COUNT(*) longlong(21) charset 63 not_null
+  = DATE(at) | COUNT(*)
+  2024-01-01 | 2
+  2024-01-02 | 1
+  2024-01-03 | 1
+  rows 3
+>>> ad402f75 s1 SELECT YEAR(day), MONTH(day), COUNT(*) FROM ord GROUP BY YEAR(day), MONTH(day) ORDER BY 1, 2
+# YEAR(day) long(4) charset 63 unsigned num
+# MONTH(day) long(3) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = YEAR(day) | MONTH(day) | COUNT(*)
+  \N | \N | 1
+  2024 | 1 | 3
+  rows 2
+>>> 931814f4 s1 SELECT c.id, c.name, (SELECT MAX(o.total) FROM ord o WHERE o.cust = c.id) m, COUNT(*) FROM cust c JO
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c (cust.id)
+# name var_string(80) charset 255 from test.c (cust.name)
+# m newdecimal(12,2) charset 63 binary
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = id | name | m | COUNT(*)
+  1 | Ann | 20.00 | 1
+  2 | Bob | 30.00 | 1
+  3 | \N | \N | 1
+  rows 3
+>>> ef4eacb1 s1 SELECT c.*, COUNT(o.id) FROM cust c LEFT JOIN ord o ON o.cust = c.id GROUP BY c.id ORDER BY c.id
+# id long(11) charset 63 not_null no_default_value from test.c (cust.id)
+# code var_string(40) charset 255 not_null no_default_value from test.c (cust.code)
+# name var_string(80) charset 255 from test.c (cust.name)
+# city long(11) charset 63 from test.c (cust.city)
+# COUNT(o.id) longlong(21) charset 63 not_null
+  = id | code | name | city | COUNT(o.id)
+  1 | a | Ann | 1 | 2
+  2 | b | Bob | 1 | 1
+  3 | c | \N | 2 | 0
+  rows 3
+>>> 6cd8417d s1 SELECT c.*, t.*, COUNT(o.id) FROM cust c JOIN city t ON t.id = c.city LEFT JOIN ord o USING (id) GRO
+  error 1052 23000 Column 'id' in from clause is ambiguous
+>>> f8128d87 s1 SELECT c.name, l.total FROM cust c, LATERAL (SELECT o.id, o.total FROM ord o WHERE o.cust = c.id ORD
+# name var_string(80) charset 255 from test.c (cust.name)
+# total newdecimal(12,2) charset 63 from test.l (ord.total)
+  = name | total
+  Ann | 20.00
+  Bob | 30.00
+  rows 2
+>>> e76b53de s1 SELECT c.name, l.m FROM cust c LEFT JOIN LATERAL (SELECT MAX(o.total) m FROM ord o WHERE o.cust = c.
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'l.m' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 019861cc s1 SELECT c.name, c.city, COUNT(*) FROM cust c GROUP BY c.name, c.id HAVING c.city > 0 ORDER BY c.code
+# name var_string(80) charset 255 num from test.c (cust.name)
+# city long(11) charset 63 from test.c (cust.city)
+# COUNT(*) longlong(21) charset 63 not_null
+  = name | city | COUNT(*)
+  Ann | 1 | 1
+  Bob | 1 | 1
+  \N | 2 | 1
+  rows 3
+>>> b3fa0c2e s1 SET sql_mode = REPLACE(@@sql_mode, 'ONLY_FULL_GROUP_BY', '')
+  ok 0
+>>> e1d0fe42 s1 SELECT 1 IN (VALUES ROW((SELECT c FROM one GROUP BY b))) r
+# r longlong(1) charset 63 binary
+  = r
+  1
+  rows 1
+>>> cee340cf s1 SELECT 1 IN (VALUES ROW(1), ROW(2)) r, (SELECT c FROM one GROUP BY b) s
+# r longlong(1) charset 63 binary
+# s long(11) charset 63 binary
+  = r | s
+  1 | 1
+  rows 1
+>>> 5e0ebc1c s1 SELECT (SELECT c FROM one GROUP BY b) s, 1 IN (VALUES ROW(1)) r
+# s long(11) charset 63 binary
+# r longlong(1) charset 63 not_null binary
+  = s | r
+  1 | 1
+  rows 1
+>>> 4f8a0264 s1 SELECT 1 = ANY (VALUES ROW(1)) r, (SELECT COUNT(*) FROM (SELECT c FROM one GROUP BY b) q) s
+# r longlong(1) charset 63 not_null binary
+# s longlong(21) charset 63 binary
+  = r | s
+  1 | 1
+  rows 1
+>>> 778eee66 s1 SELECT EXISTS (VALUES ROW(1)) r, (SELECT COUNT(*) FROM (SELECT c FROM one GROUP BY b) q) s
+# r longlong(1) charset 63 not_null binary
+# s longlong(21) charset 63 binary
+  = r | s
+  1 | 1
+  rows 1
+>>> d7376f66 s1 SELECT EXISTS (TABLE one) r, (SELECT COUNT(*) FROM (SELECT c FROM one GROUP BY b) q) s
+# r longlong(1) charset 63 not_null binary
+# s longlong(21) charset 63 binary
+  = r | s
+  1 | 1
+  rows 1
+>>> 3cd77d8e s1 SELECT 3 IN (SELECT q.c FROM (SELECT c FROM one GROUP BY b) q) r
+# r longlong(1) charset 63 binary
+  = r
+  0
+  rows 1
+>>> d96cf983 s1 SELECT 3 IN (SELECT (SELECT c FROM one GROUP BY b)) r
+# r longlong(1) charset 63 binary
+  = r
+  0
+  rows 1
+>>> 21d7d054 s1 SELECT 3 IN (SELECT c FROM one GROUP BY b) r
+# r longlong(1) charset 63 binary
+  = r
+  1
+  rows 1
+>>> e0039382 s1 SELECT 3 IN (WITH q AS (SELECT c FROM one GROUP BY b) SELECT c FROM q) r
+# r longlong(1) charset 63 binary
+  = r
+  0
+  rows 1
+>>> 65e1fc3a s1 SELECT 1 IN (SELECT c FROM same EXCEPT ALL SELECT c FROM same GROUP BY c) r
+# r longlong(1) charset 63 binary
+  = r
+  0
+  rows 1
+>>> db2ff0b4 s1 SELECT 1 IN (SELECT c FROM same GROUP BY c EXCEPT ALL SELECT c FROM same) r
+# r longlong(1) charset 63 binary
+  = r
+  0
+  rows 1
+>>> b367ba90 s1 SELECT 1 IN (SELECT c FROM same INTERSECT ALL SELECT c FROM same GROUP BY c) r
+# r longlong(1) charset 63 binary
+  = r
+  1
+  rows 1
+>>> 53eafeec s1 SELECT EXISTS (SELECT c FROM same EXCEPT ALL SELECT c FROM same GROUP BY c) r
+# r longlong(1) charset 63 binary
+  = r
+  0
+  rows 1
+>>> b22ea495 s1 SELECT 3 IN ((SELECT c FROM one GROUP BY b) UNION SELECT 9) r
+# r longlong(1) charset 63 binary
+  = r
+  1
+  rows 1
+>>> 9cb23741 s1 SELECT 3 IN ((SELECT c FROM one GROUP BY b LIMIT 5) UNION SELECT 9) r
+  error 1235 42000 This version of MySQL doesn't yet support 'LIMIT & IN/ALL/ANY/SOME subquery'
+>>> a5ca20a2 s1 SELECT EXISTS (SELECT c FROM one GROUP BY b LIMIT 1 OFFSET 1) r
+# r longlong(1) charset 63 binary
+  = r
+  1
+  rows 1
+>>> 0c5ca4eb s1 SELECT EXISTS (SELECT DISTINCT b FROM one LIMIT 1 OFFSET 1) r
+# r longlong(1) charset 63 binary
+  = r
+  1
+  rows 1
+>>> 79beec89 s1 SELECT 3 NOT IN (SELECT c FROM one GROUP BY b ORDER BY c) r
+# r longlong(1) charset 63 binary
+  = r
+  0
+  rows 1
+>>> 3924805e s1 SELECT 0 >= ALL (SELECT c - 1 FROM one GROUP BY b) r
+# r longlong(1) charset 63 binary
+  = r
+  0
+  rows 1
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> 12cc2380 s1 DELETE FROM t WHERE id IN (SELECT c FROM one GROUP BY b)
+  ok 3
+>>> 744b24d5 s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 38bf9c9d s1 DELETE FROM t WHERE id NOT IN (SELECT c FROM one GROUP BY b)
+  ok 1
+>>> 734b2342 s1 SELECT id FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  1
+  2
+  3
+  rows 3
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> 8ed2b58e s1 UPDATE t SET g = 9 WHERE id = ANY (SELECT c FROM one GROUP BY b UNION SELECT 4)
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> 0e6cc5f4 s1 SELECT id, g FROM t ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# g long(11) charset 63 from test.t
+  = id | g
+  1 | 9
+  2 | 9
+  3 | 9
+  4 | 9
+  rows 4
+>>> df529696 s1 ROLLBACK
+  ok 0
