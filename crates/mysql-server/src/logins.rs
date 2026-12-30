@@ -8,8 +8,13 @@ use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
+
+/// What all logins together may send that is longer than [`SHORT`], in KB. One that finds no room is refused.
+const LONG_KB: usize = 16 << 10;
+/// A login's packets have a few hundred bytes. Up to so many they are not counted: every place may have them.
+pub(crate) const SHORT: usize = 4 << 10;
 
 /// For each place as many clients may wait, all networks' together. One network's are at most as many
 /// as there are places.
@@ -19,6 +24,7 @@ pub(crate) struct Logins {
     most: usize,
     each: usize,
     state: Mutex<State>,
+    long: Semaphore,
 }
 
 #[derive(Default)]
@@ -62,7 +68,7 @@ fn network(from: IpAddr) -> IpAddr {
 
 impl Logins {
     pub fn new(most: usize, each: usize) -> Logins {
-        Logins { most: most.max(1), each: each.max(1), state: Mutex::default() }
+        Logins { most: most.max(1), each: each.max(1), state: Mutex::default(), long: Semaphore::new(LONG_KB) }
     }
 
     /// A place, once the network has one in its share. `None`: too many wait already.
@@ -103,6 +109,16 @@ impl Logins {
         s.active.insert(n, out.clone());
         drop(s);
         Some(Login { n, out, here, _turn: turn })
+    }
+}
+
+impl<'l> Login<'l> {
+    /// Room for a packet of `bytes`, while what comes back is kept. `None`: others have all there is.
+    pub fn room(&self, bytes: usize) -> Option<Option<SemaphorePermit<'l>>> {
+        match bytes {
+            0..=SHORT => Some(None),
+            _ => self.here.of.long.try_acquire_many(bytes.div_ceil(1 << 10) as u32).ok().map(Some),
+        }
     }
 }
 
@@ -151,5 +167,16 @@ mod tests {
         drop((c, d, e));
         let s = l.state.lock();
         assert!(s.active.is_empty() && s.networks.is_empty() && s.waiting == 0);
+    }
+
+    #[tokio::test]
+    async fn long_packets_have_one_bound_together() {
+        let l = Logins::new(8, 8);
+        let ip = "198.51.100.7".parse().unwrap();
+        let (a, b) = (l.enter(ip).await.unwrap(), l.enter(ip).await.unwrap());
+        let all = a.room(LONG_KB << 10).unwrap();
+        assert!(all.is_some() && b.room(SHORT + 1).is_none() && b.room(SHORT).unwrap().is_none());
+        drop(all);
+        assert!(b.room(SHORT + 1).is_some());
     }
 }
