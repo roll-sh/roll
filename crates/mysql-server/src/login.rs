@@ -223,10 +223,12 @@ impl<E: Engine> Node<E> {
     /// plugin it answered as, its answer, and the nonce that was for. What the client must see
     /// before the OK is left unsent in `wire`.
     pub(crate) async fn check(&self, wire: &mut Wire, peer: SocketAddr, tls: bool, db: &str, user: &str, had: Option<(&str, &[u8], &Nonce)>) -> Result<Account, Refusal> {
+        let turn = self.logins.strangers_turn(peer.ip()).await;
         let known = self.catalog.lookup(db, user).await.map_err(|e| {
             tracing::warn!(db, error = %e, "mysql: the catalog couldn't be read");
             Some(try_again("'s users couldn't be read", true))
         })?;
+        drop(turn);
         let account = known.account(peer.ip(), tls);
         // Nobody learns whether the database or the user exists: both look like a wrong password.
         let verifier = account.as_ref().map_or([0; 32], |a| a.verifier);
