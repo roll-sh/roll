@@ -54,6 +54,8 @@ fn bounded_scan(mut p: &Plan) -> Option<usize> {
 }
 
 pub fn open(plan: &Arc<Plan>, ctx: &ExecCtx) -> Result<BoxNode> {
+    let others = super::others::opened(plan, ctx);
+    let plan = others.as_ref().unwrap_or(plan);
     // (Taken first: a mask is for this node alone, whatever happens next.)
     let mut need = ctx.need.take();
     // (Under EXPLAIN ANALYZE a join or a window is told what its parent reads all the
@@ -3851,7 +3853,7 @@ impl ProjectNode {
     }
 }
 /// Whether a filter or an inner join's condition has quals that gate it (`GateNode`).
-fn gating(pred: &Expr) -> bool {
+pub(super) fn gating(pred: &Expr) -> bool {
     let gate = crate::sql::binder::optimize::pseudo_constant;
     match pred {
         Expr::And(list) => list.iter().any(gate),
@@ -3860,7 +3862,7 @@ fn gating(pred: &Expr) -> bool {
 }
 
 /// The gating quals of `pred` (`gating`).
-fn gates_of(pred: &Expr) -> Vec<Expr> {
+pub(super) fn gates_of(pred: &Expr) -> Vec<Expr> {
     match pred {
         Expr::And(list) => list.iter().filter(|e| gating(e)).cloned().collect(),
         e => vec![e.clone()],

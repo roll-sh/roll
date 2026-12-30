@@ -445,8 +445,12 @@ impl Binder<'_, '_> {
                     let unread = refs.as_ref().is_some_and(|r| !r.contains_key(&cte.ctename));
                     let skip = self.skip_procs;
                     self.skip_procs |= unread;
+                    let scanned = self.perms.scanned.len();
                     let r = self.in_sibling(|b| b.bind_select_node(q));
                     self.skip_procs = skip;
+                    if unread {
+                        self.perms.scanned.truncate(scanned);
+                    }
                     deferred = self.defer_plan.borrow_mut().pop().flatten();
                     r?
                 }
@@ -5212,6 +5216,7 @@ impl Binder<'_, '_> {
                 )?;
                 let mark = locking.and_then(|l| l.mark_for(&name));
                 let (mark, lock_order) = (mark.map(|(m, w, _)| (m, w)), mark.map_or(0, |(_, _, o)| o));
+                self.scans(&t);
                 // FOR UPDATE / SHARE needs UPDATE too (of a view's tables, when the view is
                 // locked).
                 self.require_rel(

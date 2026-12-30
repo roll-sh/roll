@@ -5331,6 +5331,13 @@ impl Binder<'_, '_> {
     /// `row`: `ROW(...) op (SELECT ...)`, a ROWCOMPARE_SUBLINK: the operator, the ROW() and
     /// the operator's location.
     fn bind_sublink_in(&mut self, s: &pb::SubLink, row: Option<(&str, &Node, i32)>) -> Result<Expr> {
+        let scanned = self.perms.scanned.len();
+        let r = self.bind_sublink_as(s, row);
+        self.perms.scanned.iter_mut().skip(scanned).for_each(|t| t.1 = true);
+        r
+    }
+
+    fn bind_sublink_as(&mut self, s: &pb::SubLink, row: Option<(&str, &Node, i32)>) -> Result<Expr> {
         use pb::SubLinkType as T;
         if let Some(role) = self.marked_role(s.location) {
             let own = pb::SubLink { location: -1, ..s.clone() };

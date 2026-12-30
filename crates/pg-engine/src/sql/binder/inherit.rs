@@ -28,8 +28,9 @@ fn expand(
     let my_temp = cat.schema_unchecked("pg_temp").map(|s| s.oid);
     for oid in cat.expansion_in_order(parent.oid) {
         let Some(t) = cat.table(oid) else { continue };
-        // Another session's temporary child isn't scanned (RELATION_IS_OTHER_TEMP).
-        if oid != parent.oid && t.temporary && Some(t.schema) != my_temp {
+        // Another session's temporary child isn't scanned (RELATION_IS_OTHER_TEMP), but its partitions, of a table of its own, are looked at:
+        // `perms::planned_temporary` refuses what is left of them.
+        if oid != parent.oid && t.temporary && Some(t.schema) != my_temp && !(parent.temporary && parent.partkey.is_some()) {
             continue;
         }
         // Partitioned tables hold no rows of their own.
