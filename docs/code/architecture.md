@@ -767,13 +767,35 @@ Upload-pack starts the pack section before planning when the protocol permits. P
 clients that negotiate `sideband-all` can also receive progress before shallow boundaries.
 An idle sideband sends a keepalive every ten seconds. A disconnect drops the producer.
 
-Git reads run on blocking threads, including routing, synchronous SQL, planning,
-prefetch and compression. The HTTP runtime can still serve health checks. Each
-node admits eight negotiations and two pack producers across its routers. A
-full pool answers 503 with Retry-After before a transfer starts. The producer
-combines small storage reads into sideband frames of up to 65,515 data bytes.
-The eight-frame channel bounds read-ahead and stops a slow client from buffering
-the pack in memory.
+Git reads run on blocking threads, including routing, synchronous SQL, planning, prefetch and
+compression. The HTTP runtime can still serve health checks. Each node starts eight reads at a
+time and sends up to 16 packs, across its routers (`code_git::places`). Whoever finds no place
+waits in line, up to ten seconds for both together, and then gets a 503 with Retry-After before
+a transfer starts. When a node stops, whoever waits goes on to the node that has the repo next.
+One caller has at most eight of the 16: whose token it is, or without one the client's address
+(an IPv6 /64), as roll's edge saw it and also after a forward. The last six go only to callers
+who have none, so whoever pulls once finds one while others clone. Callers without a token have
+at most twelve together, and of them those whose address isn't known ten. The line goes on past
+those whose caller has enough. Git sends its token only when it's asked for one, so on a public
+repository a member counts by the address too, like everybody there: an office or a CI behind one
+address shares its places (`roll clone` sends the token at once). What a read asks for has to arrive within 30 seconds, as it has a
+place to start meanwhile. A push has the time it needs.
+
+Computing has places of its own, one less than there are processors (landings and pages need one
+too): deltas, compression, checksums and Git's pack-objects. A pack holds one only while it
+computes, not while it waits for its client, the database, storage or memory, and lets others go
+first after 5 ms, whoever computed least so far. Git's pack-objects takes up to two seconds and
+is only used when a place is free at once. Each pack has a thread of its own with a lower
+priority than the rest of the process. Planning mostly waits for the database, so at most four
+plan at once instead, two for one caller. However many packs are under way, they ask Postgres
+one after the other (`code_sql::in_turn`), so landings and pages find a connection. A client
+that takes less than 8 KiB a second for two minutes, or nothing, gives its place to whoever
+waits for it. While nobody does it keeps it, unless it takes nothing for half an hour. (The
+system's send buffer empties in steps of up to a MB, so shorter times say nothing about a
+client.) While there's room nobody is cut off for being slow. A pack being sent holds up to
+about 25 MiB of the memory budget, so 16 hold 400 MiB. The producer combines small storage reads
+into sideband frames of up to 65,515 data bytes. The eight-frame channel bounds read-ahead and
+stops a slow client from buffering the pack in memory.
 
 For a fresh clone, code-store reads the derived commit graph in pages and walks the requested
 tips, then reads unique trees in batches. A depth-one clone skips the graph scan. Lazy blob

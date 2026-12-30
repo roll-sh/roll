@@ -478,6 +478,8 @@ impl Code {
     pub async fn drain(&self, timeout: Duration) {
         let Some(c) = self.cluster() else { return };
         self.duties.draining.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Whoever waits in line for git goes on to the node that has the repo next: it's only handed over once its requests are answered.
+        self.git_budget.gate().close();
         c.drain(timeout).await;
     }
     /// Pass an event to the repo's owner, whose feed (`/events`) its subscribers read. In order
@@ -713,6 +715,13 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
             roll_cluster::read_off(req.into_body());
             return roll_cluster::unavailable(Duration::from_millis(50));
         }
+    }
+    // A git read that another node answers, or that waits for its repo to have moved, makes room for others here.
+    if let (Some(asked), Some(from)) = (req.extensions().get::<code_git::Asked>().cloned(), req.extensions().get::<code_git::Who>().cloned())
+        && !matches!(cluster.route_async(&key).await, Ok(roll_cluster::Route::Local(_)))
+        && !asked.passed_on(code.git_budget.gate(), &from).await
+    {
+        return crate::git::busy(&code);
     }
     let first_node = roll_cluster::hops(&req) == 0;
     let small = http_body::Body::size_hint(req.body()).exact().is_some_and(|n| n <= RETRY_BODY as u64);

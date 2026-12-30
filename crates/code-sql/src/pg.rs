@@ -401,13 +401,14 @@ impl Pool {
     fn get(&self) -> Result<Lease<'_>> {
         let inner = &*self.inner;
         let most = waits_for(inner.opts.acquire_timeout);
+        let turn = turn(most)?;
         let deadline = Instant::now() + most;
         inner.here()?;
         let mut st = inner.state.lock();
         loop {
             while let Some(c) = st.idle.pop() {
                 if !c.client.is_closed() && c.generation >= st.generation {
-                    return Ok(Lease::new(inner, c));
+                    return Ok(Lease::new(inner, c, turn));
                 }
                 st.open -= 1;
             }
@@ -416,7 +417,7 @@ impl Pool {
                 let generation = st.generation;
                 drop(st);
                 return match inner.open_conn(true, generation) {
-                    Ok(c) => Ok(Lease::new(inner, c)),
+                    Ok(c) => Ok(Lease::new(inner, c, turn)),
                     Err(e) => {
                         inner.state.lock().open -= 1;
                         inner.freed.notify_one();
@@ -1210,6 +1211,7 @@ async fn watch<F: Future<Output = Result<(), tokio_postgres::Error>>>(conn: F, u
 struct Lease<'a> {
     pool: &'a PoolInner,
     conn: Option<PgConn>,
+    _turn: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 thread_local! {
@@ -1217,13 +1219,54 @@ thread_local! {
     static HAS: RefCell<Vec<Arc<str>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Those who ask the database one after the other, however many they are ([`in_turn`]).
+#[derive(Clone)]
+pub struct Turns(Arc<tokio::sync::Semaphore>);
+
+impl Default for Turns {
+    fn default() -> Turns {
+        Turns(Arc::new(tokio::sync::Semaphore::new(1)))
+    }
+}
+
+thread_local!(static TURNS: RefCell<Option<Turns>> = const { RefCell::new(None) });
+
+/// `f`, in which every call to Postgres waits until none of the others in `turns` has a connection, in the order they came. (One after
+/// another for each call, not for all of `f`; SQLite has readers of its own.)
+pub async fn in_turn<F: Future>(turns: &Turns, f: F) -> F::Output {
+    struct Before(Option<Turns>);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            TURNS.set(self.0.take());
+        }
+    }
+    let mut f = std::pin::pin!(f);
+    std::future::poll_fn(|cx| {
+        let _before = Before(TURNS.replace(Some(turns.clone())));
+        f.as_mut().poll(cx)
+    })
+    .await
+}
+
+/// This thread's turn, if it takes turns and hasn't a connection already.
+fn turn(within: Duration) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+    let Some(Turns(turns)) = TURNS.with_borrow(Clone::clone).filter(|_| HAS.with_borrow(Vec::is_empty)) else { return Ok(None) };
+    if let Ok(turn) = turns.clone().try_acquire_owned() {
+        return Ok(Some(turn));
+    }
+    match run(async move { tokio::time::timeout(within, turns.acquire_owned()).await }) {
+        Ok(turn) => Ok(turn.ok()),
+        Err(_) => Err(Error::PoolTimeout(within)),
+    }
+}
+
 /// Whoever has a connection and waits longer than this for another is told of.
 const LONG: Duration = Duration::from_secs(5);
 
 impl<'a> Lease<'a> {
-    fn new(pool: &'a PoolInner, conn: PgConn) -> Lease<'a> {
+    fn new(pool: &'a PoolInner, conn: PgConn, turn: Option<tokio::sync::OwnedSemaphorePermit>) -> Lease<'a> {
         HAS.with_borrow_mut(|has| has.push(pool.schema.clone()));
-        Lease { pool, conn: Some(conn) }
+        Lease { pool, conn: Some(conn), _turn: turn }
     }
 }
 
