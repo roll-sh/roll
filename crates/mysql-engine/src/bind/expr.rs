@@ -293,8 +293,11 @@ impl Binder<'_> {
                 let mut ty = self.types.cast_type(ty)?;
                 // (A new table's column is as wide as what is cast, if no length is said.)
                 if self.makes_columns && ty.length == u32::MAX && !a.ty.is_blob() && a.ty.kind != Kind::Json {
-                    let bytes = if ty.is_binary() && a.ty.is_string() { a.ty.charset().max_len() } else { 1 };
-                    ty = Type::varchar(cast::text_width(&a.ty).saturating_mul(bytes), ty.collation);
+                    let bytes = if ty.is_binary() && (a.ty.is_string() || matches!(a.ty.kind, Kind::Enum | Kind::Set)) { a.ty.charset().max_len() } else { 1 };
+                    // (MySQL writes a small number with an exponent where it isn't short enough otherwise. Here it has all its zeros:
+                    // -0.0000000000000012345678901234568.)
+                    let width = if a.ty.is_real() { 34 } else { cast::text_width(&a.ty) };
+                    ty = Type::varchar(width.saturating_mul(bytes), ty.collation);
                 }
                 // (Also to the type it has: a quotient has no more digits than that says then.)
                 if a.ty == ty {

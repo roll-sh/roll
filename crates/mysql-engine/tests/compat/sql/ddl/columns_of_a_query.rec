@@ -50,6 +50,30 @@
   = Table | Create Table
   c6 | CREATE TABLE `c6` (\n  `a` varchar(40) DEFAULT NULL,\n  `b` longtext,\n  `c` varchar(11) DEFAULT NULL,\n  `d` text,\n  `e` varbinary(160) DEFAULT NULL,\n  `f` blob,\n  `g` varbinary(11) DEFAULT NULL,\n  `h` varchar(10) NOT NULL DEFAULT '',\n  `i` varchar(11) DEFAULT NULL,\n  `j` text,\n  `k` text,\n  `m` varchar(3) CHARACTER SET latin1 NOT NULL DEFAULT '',\n  `o` varbinary(1) NOT NULL DEFAULT '',\n  `p` varbinary(1) NOT NULL DEFAULT '',\n  `q` varchar(1) NOT NULL DEFAULT '',\n  `s` varchar(0) NOT NULL DEFAULT '',\n  `t` varbinary(0) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
   rows 1
+>>> 3586774e s1 CREATE TABLE em (e ENUM('é', '日本語', 'a'), s SET('é', '日本語', 'a'))
+  ok 0
+>>> 0984b941 s1 INSERT INTO em VALUES ('日本語', 'é,日本語'), ('é', 'a'), (NULL, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 0062296b s1 CREATE TABLE c6b SELECT CAST(e AS BINARY) a, CAST(s AS BINARY) b, CONVERT(e, BINARY) c, CAST(e AS CH
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 8ae1e14a s1 SELECT HEX(a), HEX(b), HEX(c), d, f, HEX(g) FROM c6b
+# HEX(a) var_string(96,31) charset 255
+# HEX(b) var_string(224,31) charset 255
+# HEX(c) var_string(96,31) charset 255
+# d var_string(12) charset 255 from test.c6b
+# f var_string(28) charset 255 from test.c6b
+# HEX(g) var_string(128,31) charset 255
+  = HEX(a) | HEX(b) | HEX(c) | d | f | HEX(g)
+  C3A9 | 61 | C3A9 | é | a | C3A978
+  E697A5E69CACE8AA9E | C3A92CE697A5E69CACE8AA9E | E697A5E69CACE8AA9E | 日本語 | é,日本語 | E697A5E69CACE8AA9E78
+  \N | \N | \N | \N | \N | \N
+  rows 3
+>>> 4ae9f9ba s1 SHOW CREATE TABLE c6b
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  c6b | CREATE TABLE `c6b` (\n  `a` varbinary(12) DEFAULT NULL,\n  `b` varbinary(28) DEFAULT NULL,\n  `c` varbinary(12) DEFAULT NULL,\n  `d` varchar(3) DEFAULT NULL,\n  `f` varchar(7) DEFAULT NULL,\n  `g` varbinary(16) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
 >>> c53097de s1 CREATE TABLE c7 SELECT MAX(w3) a, MAX(CONCAT(w3, '')) b, GROUP_CONCAT(v) c, GROUP_CONCAT(vb) d, GROU
   ok 1 Records: 1  Duplicates: 0  Warnings: 0
 >>> 143940f7 s1 SHOW CREATE TABLE c7

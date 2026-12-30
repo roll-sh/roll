@@ -245,7 +245,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 39228 of 42623 answers right (2716 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 39233 of 42628 answers right (2716 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -480,7 +480,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | basic/temporary | 44 | 47 | 3 |
 | basic/writes | 47 | 50 | 0 |
 | ddl/alter | 31 | 32 | 0 |
-| ddl/columns_of_a_query | 81 | 84 | 0 |
+| ddl/columns_of_a_query | 86 | 89 | 0 |
 | ddl/foreign_keys | 34 | 34 | 0 |
 | ddl/fulltext | 27 | 30 | 1 |
 | ddl/handlers | 81 | 81 | 5 |

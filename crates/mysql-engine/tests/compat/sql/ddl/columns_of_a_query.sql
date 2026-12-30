@@ -19,6 +19,11 @@ CREATE TABLE c5 SELECT CONCAT(w, '') a, CONCAT(w3, '') b, COALESCE(w3, 'a') c, U
 SHOW CREATE TABLE c5;
 CREATE TABLE c6 SELECT CAST(v AS CHAR) a, CAST(tx AS CHAR) b, CAST(n AS CHAR) c, CAST(v AS CHAR(600)) d, CAST(v AS BINARY) e, CAST(v AS BINARY(600)) f, CAST(n AS BINARY) g, COALESCE(d, 'a') h, COALESCE(d, n) i, COALESCE(d, w3) j, ELT(1, w3) k, _latin1'abc' m, x'41' o, b'101' p, 'a' q, '' s, NULL t FROM r;
 SHOW CREATE TABLE c6;
+CREATE TABLE em (e ENUM('é', '日本語', 'a'), s SET('é', '日本語', 'a'));
+INSERT INTO em VALUES ('日本語', 'é,日本語'), ('é', 'a'), (NULL, NULL);
+CREATE TABLE c6b SELECT CAST(e AS BINARY) a, CAST(s AS BINARY) b, CONVERT(e, BINARY) c, CAST(e AS CHAR) d, CAST(s AS CHAR) f, CONCAT(CAST(e AS BINARY), 'x') g FROM em;
+SELECT HEX(a), HEX(b), HEX(c), d, f, HEX(g) FROM c6b;
+SHOW CREATE TABLE c6b;
 CREATE TABLE c7 SELECT MAX(w3) a, MAX(CONCAT(w3, '')) b, GROUP_CONCAT(v) c, GROUP_CONCAT(vb) d, GROUP_CONCAT(l) e, GROUP_CONCAT(n) f, ANY_VALUE(w3) g FROM r;
 SHOW CREATE TABLE c7;
 SET group_concat_max_len = 512;
