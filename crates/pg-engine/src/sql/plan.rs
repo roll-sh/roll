@@ -2090,7 +2090,8 @@ pub enum Plan {
         left: Arc<Plan>,
         right: Arc<Plan>,
         /// Per output column, the nondeterministic collation it compares under (empty when
-        /// none does): rows it finds equal are duplicates.
+        /// none does): rows it finds equal are duplicates. Another collation where an arm's column has a nondeterministic one of
+        /// its own and the operation doesn't compare by that.
         nondet: Vec<Option<String>>,
         /// The FROM subquery it is (its alias and column names), for EXPLAIN's Subquery
         /// Scan.

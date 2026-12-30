@@ -1478,14 +1478,16 @@ impl Binder<'_, '_> {
                 tree,
             }
         } else {
-            // Columns under a nondeterministic collation compare by it.
+            // Columns under a nondeterministic collation compare by it. (One under another is named too where an arm's plan says a
+            // nondeterministic one: a COLLATE inside its subquery, which outside that counts as a column's own, not as written.)
+            let loose = |n: &str| crate::types::collation::by_name(&self.cat, n).is_some_and(|k| !k.deterministic);
             let nondet: Vec<Option<String>> = (&cols as &Vec<OutCol>)
                 .iter()
-                .map(|c| match self.out_col_collation(c, &c.ty) {
+                .enumerate()
+                .map(|(i, c)| match self.out_col_collation(c, &c.ty) {
                     super::Coll::Implicit(n) | super::Coll::Explicit(n, _)
                         if c.ty.collatable()
-                            && crate::types::collation::by_name(&self.cat, &n)
-                                .is_some_and(|k| !k.deterministic) =>
+                            && (loose(&n) || [&lp, &rp].into_iter().any(|p| crate::sql::paths::colls::plan_col_collation(p, i).is_some_and(|m| loose(&m)))) =>
                     {
                         Some(n)
                     }
