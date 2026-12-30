@@ -702,6 +702,10 @@ fn word(v: &Value) -> Option<&str> {
     v.as_str().or_else(|| v.as_object().filter(|o| o.len() == 1)?.iter().find(|(_, v)| v.is_null()).map(|(k, _)| k.as_str()))
 }
 
+/// So many links, repos to build with or folders to import from a request names at most: more than any product takes at once
+/// (roll secrets 20 imports, roll apps 32 submodules).
+pub(crate) const MAX_NAMED: usize = 100;
+
 impl Row {
     /// Whether the gate reads the request's body before it decides: for what the row is about and
     /// does ([`Row::needs_body`]), or for what it needs beside that ([`Row::needs_too`]).
@@ -745,18 +749,33 @@ impl Row {
     }
 
     /// Whether a JSON body has the shape this row decides from: an object (an array of them where
-    /// the row says so), and an [`Inside`] of this route's as it's read.
+    /// the row says so), and an [`Inside`] of this route's as it's read; and names no more than [`MAX_NAMED`] others.
     pub fn check_body(&self, body: Option<&Value>) -> Result<(), String> {
         let Some(b) = body.filter(|_| self.reads_json()) else { return Ok(()) };
         if self.array_body && b.is_array() {
-            return if objects(b) { Ok(()) } else { Err("the body is a JSON array of objects".into()) };
-        }
-        if !b.is_object() {
+            if !objects(b) {
+                return Err("the body is a JSON array of objects".into());
+            }
+        } else if !b.is_object() {
             return Err(if self.array_body { "the body is a JSON array of objects" } else { "the body is a JSON object" }.into());
         }
         match INSIDE.iter().find(|f| f.routes.contains(&self.route) && !f.fits(b)) {
             Some(f) => Err(format!("{} is {}", f.at.join("."), if f.list { "a list of objects" } else { "an object" })),
+            None if self.names(b) > MAX_NAMED => Err(format!("the body names more than {MAX_NAMED} other resources")),
             None => Ok(()),
+        }
+    }
+
+    /// How many resources beside its own a body names, each of which is looked up. (Not its own product's: roll tasks' batch has a
+    /// limit of its own.)
+    fn names(&self, b: &Value) -> usize {
+        let lent = match self.lends {
+            Some(Lend::Each(f)) => f(b).len(),
+            _ => 0,
+        };
+        lent + match self.copies_from {
+            Some(CopyFrom::Each(f)) => f(b).len(),
+            _ => 0,
         }
     }
 
@@ -1863,10 +1882,7 @@ fn update_by_query_action(b: &[u8]) -> Action {
     if b.iter().all(u8::is_ascii_whitespace) {
         return Action::Write;
     }
-    let mut keys = Vec::new();
-    let mut de = serde_json::Deserializer::from_slice(b);
-    let read = serde::de::DeserializeSeed::deserialize(KeyPaths { prefix: String::new(), out: &mut keys }, &mut de).and_then(|()| de.end());
-    if read.is_err() || keys.iter().any(|k| k.split('.').next() == Some("script")) { Action::Delete } else { Action::Write }
+    if any_key(b, |k, top| top && k.split('.').next() == Some("script")) { Action::Delete } else { Action::Write }
 }
 
 /// Writing an index's settings: `delete` when the body names a lifecycle (ILM's
@@ -1875,47 +1891,50 @@ fn update_by_query_action(b: &[u8]) -> Action {
 /// read, duplicates included, in every form a settings body takes (`{"index": {"lifecycle": …}}`,
 /// `"index.lifecycle.name"`, under `settings`).
 fn index_settings_action(b: &[u8]) -> Action {
-    let mut keys = Vec::new();
-    let mut de = serde_json::Deserializer::from_slice(b);
-    let read = serde::de::DeserializeSeed::deserialize(KeyPaths { prefix: String::new(), out: &mut keys }, &mut de).and_then(|()| de.end());
-    let lifecycle = |k: &String| {
+    let lifecycle = |k: &str, _| {
         let k = k.to_ascii_lowercase();
         k.contains("lifecycle") || k.contains("index_state_management")
     };
-    if read.is_err() || keys.iter().any(lifecycle) { Action::Delete } else { Action::Write }
+    if any_key(b, lifecycle) { Action::Delete } else { Action::Write }
 }
 
-/// Collects every key of a JSON document as a dotted path, as it's parsed: a duplicate key is
-/// seen as often as it appears (a `Value` would keep only the last).
-struct KeyPaths<'a> {
-    prefix: String,
-    out: &'a mut Vec<String>,
+/// Whether `is` holds of a key of the JSON document `b`, or `b` isn't JSON. Each key is looked at as it's parsed: a duplicate as
+/// often as it appears (a `Value` would keep only the last). `is` is told whether the key is in no other object's.
+fn any_key(b: &[u8], is: impl Fn(&str, bool) -> bool) -> bool {
+    let (mut de, mut found) = (serde_json::Deserializer::from_slice(b), false);
+    let read = serde::de::DeserializeSeed::deserialize(Keys { top: true, is: &is, found: &mut found }, &mut de).and_then(|()| de.end());
+    read.is_err() || found
 }
 
-impl<'de> serde::de::DeserializeSeed<'de> for KeyPaths<'_> {
+/// See [`any_key`].
+struct Keys<'a, F> {
+    top: bool,
+    is: &'a F,
+    found: &'a mut bool,
+}
+
+impl<'de, F: Fn(&str, bool) -> bool> serde::de::DeserializeSeed<'de> for Keys<'_, F> {
     type Value = ();
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
         d.deserialize_any(self)
     }
 }
 
-impl<'de> serde::de::Visitor<'de> for KeyPaths<'_> {
+impl<'de, F: Fn(&str, bool) -> bool> serde::de::Visitor<'de> for Keys<'_, F> {
     type Value = ();
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("JSON")
     }
     fn visit_map<M: serde::de::MapAccess<'de>>(self, mut m: M) -> Result<(), M::Error> {
-        let out = self.out;
         while let Some(k) = m.next_key::<String>()? {
-            let path = if self.prefix.is_empty() { k } else { format!("{}.{k}", self.prefix) };
-            out.push(path.clone());
-            m.next_value_seed(KeyPaths { prefix: path, out: &mut *out })?;
+            *self.found |= (self.is)(&k, self.top);
+            // (An empty key's own are as good as in no other's.)
+            m.next_value_seed(Keys { top: self.top && k.is_empty(), is: self.is, found: &mut *self.found })?;
         }
         Ok(())
     }
     fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut s: S) -> Result<(), S::Error> {
-        let out = self.out;
-        while s.next_element_seed(KeyPaths { prefix: self.prefix.clone(), out: &mut *out })?.is_some() {}
+        while s.next_element_seed(Keys { top: self.top, is: self.is, found: &mut *self.found })?.is_some() {}
         Ok(())
     }
     fn visit_bool<E>(self, _: bool) -> Result<(), E> {
@@ -4319,34 +4338,16 @@ pub const UNREAD_PUSH: [Action; 3] = [Action::Write, Action::Delete, Action::Dep
 /// `delete` when it deletes a ref, else `write`. A push needs every action its updates take:
 /// actions don't imply each other.
 pub fn git_push(prefix: &[u8], default_branch: Option<&str>) -> Push {
-    let mut rest = prefix;
+    let mut commands = Commands::default();
     let mut out = Vec::new();
     loop {
-        let Some(head) = rest.get(..4) else { return Push::More };
-        let Some(len) = std::str::from_utf8(head).ok().and_then(|h| usize::from_str_radix(h, 16).ok()) else { return Push::Bad };
-        if len == 0 {
-            return if out.is_empty() { Push::Bad } else { Push::Commands(out) };
-        }
-        if len < 4 {
-            return Push::Bad;
-        }
-        if rest.len() < len {
-            return Push::More;
-        }
-        let line = &rest[4..len];
-        rest = &rest[len..];
-        let line = line.split(|b| *b == 0).next().unwrap_or(line);
-        let Ok(text) = std::str::from_utf8(line) else { return Push::Bad };
-        let text = text.trim_end_matches('\n');
-        // A shallow client says which commits it has the history of before its commands.
-        if out.is_empty() && text.strip_prefix("shallow ").is_some_and(is_oid) {
-            continue;
-        }
-        let mut parts = text.split(' ');
-        let (Some(old), Some(new), Some(name), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return Push::Bad };
-        if !is_oid(old) || !is_oid(new) || name.is_empty() {
-            return Push::Bad;
-        }
+        let (old, new, name) = match commands.next(prefix) {
+            Line::More => return Push::More,
+            Line::Bad => return Push::Bad,
+            Line::End => return Push::Commands(out),
+            Line::Shallow => continue,
+            Line::Update { old, new, name } => (old, new, name),
+        };
         let onto = name.strip_prefix("refs/heads/").or_else(|| name.strip_prefix("refs/land/"));
         let ships = match (onto, default_branch) {
             (Some(b), Some(d)) => b == d,
@@ -4361,6 +4362,65 @@ pub fn git_push(prefix: &[u8], default_branch: Option<&str>) -> Push {
             Action::Write
         };
         out.push(RefUpdate { name: name.to_string(), old: old.to_string(), new: new.to_string(), action });
+    }
+}
+
+/// How far a push's commands were read: more of them may arrive, and none is read twice.
+#[derive(Default)]
+pub(crate) struct Commands {
+    at: usize,
+    any: bool,
+}
+
+enum Line<'a> {
+    More,
+    Bad,
+    End,
+    /// Which commits a shallow client has the history of: it says so before its commands.
+    Shallow,
+    Update { old: &'a str, new: &'a str, name: &'a str },
+}
+
+impl Commands {
+    /// Whether the commands go on after `prefix`, which is what was there the last time and more.
+    pub(crate) fn go_on(&mut self, prefix: &[u8]) -> bool {
+        loop {
+            match self.next(prefix) {
+                Line::More => return true,
+                Line::Bad | Line::End => return false,
+                Line::Shallow | Line::Update { .. } => {}
+            }
+        }
+    }
+
+    fn next<'a>(&mut self, prefix: &'a [u8]) -> Line<'a> {
+        let rest = &prefix[self.at..];
+        let Some(head) = rest.get(..4) else { return Line::More };
+        let Some(len) = std::str::from_utf8(head).ok().and_then(|h| usize::from_str_radix(h, 16).ok()) else { return Line::Bad };
+        if len == 0 {
+            return if self.any { Line::End } else { Line::Bad };
+        }
+        if len < 4 {
+            return Line::Bad;
+        }
+        if rest.len() < len {
+            return Line::More;
+        }
+        let line = &rest[4..len];
+        let line = line.split(|b| *b == 0).next().unwrap_or(line);
+        let Ok(text) = std::str::from_utf8(line) else { return Line::Bad };
+        let text = text.trim_end_matches('\n');
+        if !self.any && text.strip_prefix("shallow ").is_some_and(is_oid) {
+            self.at += len;
+            return Line::Shallow;
+        }
+        let mut parts = text.split(' ');
+        let (Some(old), Some(new), Some(name), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return Line::Bad };
+        if !is_oid(old) || !is_oid(new) || name.is_empty() {
+            return Line::Bad;
+        }
+        (self.at, self.any) = (self.at + len, true);
+        Line::Update { old, new, name }
     }
 }
 
