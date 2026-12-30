@@ -221,7 +221,16 @@ impl DomainCoerce {
     /// Why `v` isn't a value of the domain; an error is one that a CHECK raised (18.6's soft and hard errors).
     pub fn refusal(&self, v: &Value, ctx: &ExecCtx) -> Result<Option<Error>> {
         // (A literal of a stored definition was checked when that was made.)
-        if self.tag || ctx.sess.nobodys() {
+        if ctx.sess.nobodys() {
+            return Ok(None);
+        }
+        self.refusal_even_nobodys(v, ctx)
+    }
+
+    /// `refusal`, though nothing of a role's may run (`SessionState::nobodys`): only where the CHECKs are known to be made of what the
+    /// engine brings alone (`Binder::plain_domains`).
+    pub fn refusal_even_nobodys(&self, v: &Value, ctx: &ExecCtx) -> Result<Option<Error>> {
+        if self.tag {
             return Ok(None);
         }
         // The first of `items` that `f` refuses.
@@ -246,7 +255,7 @@ impl DomainCoerce {
             if let Value::Record(r) = v {
                 for (i, d) in &self.fields {
                     if let Some(x) = r.get(*i)
-                        && let Some(e) = d.refusal(x, ctx)?
+                        && let Some(e) = d.refusal_even_nobodys(x, ctx)?
                     {
                         return Ok(Some(e));
                     }
@@ -255,7 +264,7 @@ impl DomainCoerce {
             return Ok(None);
         }
         if let Some(b) = &self.base
-            && let Some(e) = b.refusal(v, ctx)?
+            && let Some(e) = b.refusal_even_nobodys(v, ctx)?
         {
             return Ok(Some(e));
         }

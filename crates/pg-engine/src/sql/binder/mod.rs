@@ -1309,6 +1309,8 @@ pub struct Binder<'b, 'a> {
     pub(super) for_a_row: bool,
     /// The body of an immutable SQL function was run for its value as something was bound.
     pub(crate) ran_body: bool,
+    /// What is bound is asked whether it could be written now: the literals of `plain_domains` are checked, though nothing runs.
+    pub(crate) as_written: bool,
     /// A CHECK is being bound (`bind_late`, `domain_coerce`).
     pub(super) in_check: bool,
     /// Where the text being bound starts in the definition's (`Function::body_at`).
@@ -1506,6 +1508,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             late_domain: None,
             for_a_row: false,
             ran_body: false,
+            as_written: false,
             in_check: false,
             definer: None,
             rls_stack: Vec::new(),

@@ -2500,6 +2500,7 @@ impl Engine {
         }
         self.validate_again(db)?;
         self.tell_of_settings(db)?;
+        self.tell_of_literals(db)?;
         self.check_partition_order(db, from)?;
         Self::warn_of_generated(db, from);
         if from < 6 {
@@ -2539,6 +2540,22 @@ impl Engine {
         for ix in by {
             let t = cat.index_table(ix.table).map_or(0, |t| t.schema);
             Self::tell(db, Class::Known, format!("index {}", name(t, &ix.name)), "it converts a constant by a setting, which isn't immutable: no query uses it, and a restored dump doesn't have it".into(), "", "make it again with the converted value itself, or drop it".into())?;
+        }
+        Ok(())
+    }
+
+    /// What is stored, fails when it is computed and is refused when a dump is restored (`old_defs::refused_anew`).
+    fn tell_of_literals(&self, db: &Arc<Database>) -> Result<()> {
+        let cat = db.catalog();
+        if cat.no_field_domains() {
+            return Ok(());
+        }
+        let mut s = self.upgrade_session(db)?;
+        s.apply_begin();
+        let found = s.apply_step(|ctx| Ok(crate::sql::binder::only_looking(|| crate::catalog::old_defs::refused_anew(&cat, ctx))));
+        s.apply_commit()?;
+        for (object, why, until) in found? {
+            Self::tell(db, Class::Refused, object, format!("a literal in it is no value of its type ({why}), which an older version didn't look at when it was made"), until, "make it again with a value that is allowed, before the next dump".into())?;
         }
         Ok(())
     }

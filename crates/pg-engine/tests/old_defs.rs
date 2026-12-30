@@ -427,6 +427,31 @@ fn what_a_restore_would_refuse_is_not_valid_or_not_dumped() {
     s.query("ALTER TABLE calls_stored ALTER COLUMN g DROP EXPRESSION; COPY calls_stored TO STDOUT").unwrap();
 }
 
+/// A literal of a composite type that breaks the CHECK of a field's domain was taken by builds before in a default, a view, a policy, and
+/// failed where it was computed. It does still, and a restore refuses it, and with it the table and its rows: the report says so. Nobody's
+/// function runs for it.
+#[test]
+fn literals_a_restore_refuses_are_told() {
+    let log = logged();
+    let dir = unpack("old_literals");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    assert!(ask(&mut s, "SELECT count(*) FROM lit_view").contains("violates check constraint \"pos_check\""));
+    assert_eq!(ask(&mut s, "SELECT count(*) FROM lit_good"), "2");
+    assert_eq!(ask(&mut s, "SELECT count(*) FROM lit_default"), "1");
+    assert!(ask(&mut s, "CREATE TABLE again (r ct DEFAULT '(-1,x)')").contains("violates check constraint \"pos_check\""));
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    let told: Vec<&str> = text.lines().filter(|l| l.contains("no value of its type") && l.contains("public.lit")).collect();
+    let one = |parts: &[&str]| assert_eq!(told.iter().filter(|l| parts.iter().all(|p| l.contains(p))).count(), 1, "{parts:?}: {text}");
+    one(&["column r of table public.lit_default", "neither the table nor its rows"]);
+    one(&["view public.lit_view", "what reads it fails"]);
+    one(&["policy lit_policy on table public.lit", "a restored dump doesn't have it"]);
+    // (A CHECK that is NOT VALID stands behind the tables and the views in a dump, before the policies and the indexes.)
+    one(&["policy lit_late on table public.lit_later", "a restored dump doesn't have it"]);
+    one(&["index public.lit_late_ix", "a restored dump doesn't have it"]);
+    assert_eq!(told.len(), 5, "{told:#?}");
+}
+
 /// A constant converted by a setting was immutable to builds before. No restore makes a table with a generated column or a partition
 /// key over one, so its rows aren't dumped in silence; it goes on working, and says how it is mended.
 #[test]

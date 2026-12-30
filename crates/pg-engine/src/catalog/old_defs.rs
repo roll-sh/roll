@@ -95,13 +95,16 @@ impl Shape<'_> {
 
     /// Bind it once, for what is wrong with it.
     fn try_bind(self, b: &mut Binder, sql: &str) -> Result<()> {
-        let n = self.parse(sql, true)?;
+        self.bind(b, &self.parse(sql, true)?, sql, true)
+    }
+
+    fn bind(self, b: &mut Binder, n: &Node, sql: &str, old: bool) -> Result<()> {
         match self {
-            Shape::At(p) => b.bind_at(p, &n).map(|_| ()),
-            Shape::View(_) => b.analyze_statement(&n).map(|_| ()),
-            Shape::Rule(t, event, instead, true) => b.check_rule(t, event, Some(&n), &[], instead).map(|_| ()),
-            Shape::Rule(t, event, instead, false) => b.check_rule(t, event, None, std::slice::from_ref(&n), instead).map(|_| ()),
-            Shape::Body(_) => print::bind_body(b, &self.body(sql, true).expect("a body")),
+            Shape::At(p) => b.bind_at(p, n).map(|_| ()),
+            Shape::View(_) => b.analyze_statement(n).map(|_| ()),
+            Shape::Rule(t, event, instead, true) => b.check_rule(t, event, Some(n), &[], instead).map(|_| ()),
+            Shape::Rule(t, event, instead, false) => b.check_rule(t, event, None, std::slice::from_ref(n), instead).map(|_| ()),
+            Shape::Body(_) => print::bind_body(b, &self.body(sql, old).expect("a body")),
         }
     }
 
@@ -380,6 +383,116 @@ pub fn by_a_setting(cat: &Catalog, t: &Arc<Table>, ctx: &ExecCtx) -> Option<(Str
         }
         None
     })
+}
+
+/// The definitions of `cat` that would be refused if they were written now: a literal of a composite type in them breaks a CHECK of a
+/// field's domain, which the builds before didn't look at. Each with why, and what a restored dump is without. Asked once the upgrade has
+/// ended: a CHECK that is NOT VALID, of the user's or since, stands behind the data in a dump, and so behind the tables, views and functions;
+/// only what is made after it meets it. (Only a CHECK that calls nothing of a user's is asked: nobody's function runs here, nor where such
+/// a literal is written.)
+pub fn refused_anew(cat: &Arc<Catalog>, ctx: &ExecCtx) -> Vec<(String, String, &'static str)> {
+    const ROWS: &str = "what computes it fails, and a restored dump has neither the table nor its rows";
+    const READ: &str = "what reads it fails, and a restored dump has neither it nor that";
+    const GONE: &str = "what computes it fails, and a restored dump doesn't have it";
+    const USED: &str = "what computes it fails, and a restored dump has neither it nor what uses it, a table with its rows too";
+    if cat.no_field_domains() {
+        return Vec::new();
+    }
+    let mut before = (**cat).clone();
+    for d in cat.domains.values().filter(|d| !d.invalid.is_empty()) {
+        let mut n = (**d).clone();
+        n.checks.retain(|c| !d.invalid.contains(&c.0));
+        before.domains.insert(n.oid, Arc::new(n));
+    }
+    let before = Arc::new(before);
+    let mut out: Vec<(String, String, &'static str)> = Vec::new();
+    let mut ask = |all: bool, shape: Shape, d: &Def, object: &dyn Fn() -> String, without: &'static str| {
+        let cat = if all { cat } else { &before };
+        let ctx = ctx.child_over(cat.clone());
+        let mut b = Binder::new(&ctx, Vec::new());
+        b.cat = cat.clone();
+        crate::sql::binder::note_catalog(cat);
+        // (Not `following`: a domain's CHECK would be stood in for, and refuse nothing.)
+        (b.skip_procs, b.nothing_runs, b.unplanned, b.closed_bodies, b.as_written) = (true, true, true, true, true);
+        let Ok(n) = shape.parse(&d.sql, false) else { return };
+        if let Err(e) = b.with_mode(d.uses.stored(), |b| shape.bind(b, &n, &d.sql, false)).0
+            && matches!(e.code, code::CHECK_VIOLATION | code::NOT_NULL_VIOLATION)
+        {
+            let one = (object(), e.message.to_string(), without);
+            if !out.contains(&one) {
+                out.push(one);
+            }
+        }
+    };
+    let named = |kind: &str, schema: u32, name: &str| Upgrade::named(cat, kind, schema, name);
+    let quote = |name: &str| super::quote_ident(name);
+    for t in cat.tables.values() {
+        let table = || named("table", t.schema, &t.name);
+        for (i, c) in t.live_columns() {
+            if let Some(d) = c.default.as_ref().or(c.generated.as_ref()) {
+                ask(false, Shape::At(Place::column(t, i)), d, &|| format!("column {} of {}", quote(&c.name), table()), ROWS);
+            }
+        }
+        for con in &t.constraints {
+            if let ConstraintKind::Check { expr, .. } = &con.kind {
+                ask(!con.validated, Shape::At(Place::Check(t)), expr, &|| format!("constraint {} of {}", quote(&con.name), table()), if con.validated { ROWS } else { GONE });
+            }
+        }
+        for d in t.partkey.iter().flat_map(|k| &k.cols).filter_map(|k| k.expr.as_ref()) {
+            ask(false, Shape::At(Place::Key(t)), d, &table, ROWS);
+        }
+    }
+    for x in cat.domains.values() {
+        let domain = || named("domain", x.schema, &x.name);
+        if let Some(d) = &x.default {
+            ask(false, Shape::At(Place::Default(&x.base, &x.name)), d, &domain, USED);
+        }
+        for c in &x.checks {
+            let later = x.invalid.contains(&c.0);
+            ask(later, Shape::At(Place::Domain(&x.base, x.over())), &c.1, &domain, if later { GONE } else { USED });
+        }
+    }
+    for f in cat.functions.values() {
+        for (i, d) in f.defaults.iter().enumerate().filter_map(|(i, d)| Some((i, d.as_ref()?))) {
+            ask(false, Shape::At(Place::arg(f, i)), d, &|| named("function", f.schema, &f.name), GONE);
+        }
+    }
+    for v in cat.views.values().filter(|v| v.oid >= super::FIRST_USER_OID) {
+        ask(false, Shape::View(v), &v.query, &|| named("view", v.schema, &v.name), READ);
+    }
+    let relation = |oid: u32| cat.tables.get(&oid).cloned().or_else(|| cat.views.get(&oid).map(|v| v.as_table()));
+    for ix in cat.indexes.values() {
+        let Some(t) = cat.index_table(ix.table) else { continue };
+        let index = || named("index", t.schema, &ix.name);
+        for d in ix.columns.iter().filter_map(|c| if let IndexKey::Expr(d) = &c.key { Some(d) } else { None }) {
+            ask(true, Shape::At(Place::Key(&t)), d, &index, GONE);
+        }
+        if let Some(d) = &ix.predicate {
+            ask(true, Shape::At(Place::Predicate(&t)), d, &index, GONE);
+        }
+    }
+    for p in cat.policies.values() {
+        let Some(t) = cat.tables.get(&p.table) else { continue };
+        for d in p.qual.iter().chain(&p.with_check) {
+            ask(true, Shape::At(Place::Policy(t)), d, &|| format!("policy {} on {}", quote(&p.name), named("table", t.schema, &t.name)), GONE);
+        }
+    }
+    for x in cat.triggers.values() {
+        let (Some(t), Some(d)) = (relation(x.table), &x.when) else { continue };
+        let over = cat.when_table(x).unwrap_or_else(|| t.clone());
+        ask(true, Shape::At(Place::When(&over)), d, &|| format!("trigger {} on {}", quote(&x.name), named("table", t.schema, &t.name)), GONE);
+    }
+    for r in cat.rules.values() {
+        let Some(t) = relation(r.table) else { continue };
+        let rule = || format!("rule {} on {}", quote(&r.name), named("table", t.schema, &t.name));
+        if let Some(d) = &r.qual {
+            ask(true, Shape::Rule(&t, r.event, r.instead, true), d, &rule, GONE);
+        }
+        for d in &r.actions {
+            ask(true, Shape::Rule(&t, r.event, r.instead, false), d, &rule, GONE);
+        }
+    }
+    out
 }
 
 /// Whether `cat` has an index or a partition key that is computed: a rebuild may follow (`Upgrade::doubted`).

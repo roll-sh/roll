@@ -1944,10 +1944,14 @@ impl Binder<'_, '_> {
     /// The checks of domain `dc` over `v`, the value of a literal, which PostgreSQL makes as it reads the literal: of what the
     /// command itself has written, though that is only analyzed. In a stored definition that is looked at, it is the value it was.
     pub(super) fn check_literal(&self, dc: &crate::sql::expr::DomainCoerce, v: &Value) -> Result<()> {
-        if self.nothing_runs || self.bound_before && (self.unplanned || self.deparse) {
+        let asked = self.as_written && self.plain_domains(dc);
+        if !asked && (self.nothing_runs || self.bound_before && (self.unplanned || self.deparse)) {
             return Ok(());
         }
         super::computing(|| {
+            if asked {
+                return dc.refusal_even_nobodys(v, self.ctx)?.map_or(Ok(()), Err);
+            }
             // (Where it is bound to be shown, `dc` is too: bound again to be computed.)
             if self.deparse {
                 let mut b = Binder::new(self.ctx, Vec::new());
