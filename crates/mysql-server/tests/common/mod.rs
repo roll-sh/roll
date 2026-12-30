@@ -32,6 +32,8 @@ pub struct Fake(pub Arc<Counts>);
 #[derive(Default)]
 pub struct Counts {
     pub opened: AtomicUsize,
+    /// No database can be opened.
+    pub broken: AtomicBool,
     pub closed: AtomicUsize,
     /// Rows statements have made.
     pub rows: AtomicUsize,
@@ -88,7 +90,7 @@ pub struct FakeSession {
 impl Engine for Fake {
     type Database = FakeDb;
     async fn open(&self, id: &str, connections: Arc<Connections>) -> anyhow::Result<FakeDb> {
-        anyhow::ensure!(id != "my-broken", "storage is on fire");
+        anyhow::ensure!(id != "my-broken" && !self.0.broken.load(Ordering::SeqCst), "storage is on fire");
         self.0.opened.fetch_add(1, Ordering::SeqCst);
         Ok(FakeDb { counts: self.0.clone(), connections })
     }

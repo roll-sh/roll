@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// What the turn's receipt says.
-pub(crate) const RECEIPT: &str = "read outside text: commands ask from now on";
+pub(crate) const RECEIPT: &str = "read outside text: from now on its commands run without the internet, or ask first";
 
 /// How long an answer that brings outside text waits for its turn's threads to ask first: the
 /// whole of it, the database and the daemon's answer included.
@@ -175,7 +175,7 @@ pub(crate) async fn lower_here(code: &Code, machine: &str, turn: &str) -> bool {
 }
 
 /// What the chat of another turn on the same sandbox says ([`lowered`]).
-pub(crate) const SANDBOX_RECEIPT: &str = "another turn on its sandbox read outside text: commands ask from now on";
+pub(crate) const SANDBOX_RECEIPT: &str = "another turn on its sandbox read outside text: from now on its commands run without the internet, or ask first";
 
 /// The daemon lowered the turn: roll asks no more for it, and its chat says so once. Every other
 /// turn on its sandbox (they all run as its one agent user, and the daemon lowered the ones it

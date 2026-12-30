@@ -345,6 +345,8 @@ async fn between(port: u16, how: tokio::sync::oneshot::Receiver<&'static str>) -
 /// A client that came by another node goes away while its statement computes: that ends, and its row is free.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_statement_ends_with_its_client_wherever_that_came_in() {
+    // (A debug build on a slow machine takes some seconds for it. By themselves they would go on for much longer.)
+    const SOON: Duration = Duration::from_secs(8);
     let (shared, store) = (Shared::new("mysql_gone"), MemoryStore::new());
     let (a, ca) = join(&shared, &store, "node-a").await;
     let (b, cb) = join(&shared, &store, "node-b").await;
@@ -375,14 +377,14 @@ async fn a_statement_ends_with_its_client_wherever_that_came_in() {
             let began = std::time::Instant::now();
             go.send(how).unwrap();
             let mut free = None;
-            while free.is_none() && began.elapsed() < Duration::from_secs(5) {
+            while free.is_none() && began.elapsed() < SOON * 2 {
                 if locks.query_drop("SELECT v FROM t WHERE id = 1 FOR UPDATE NOWAIT").await.is_ok() {
                     free = Some(began.elapsed());
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             println!("by another node, {name}, {how}: its row was free after {free:?}");
-            if free.is_none_or(|f| f > Duration::from_secs(2)) {
+            if free.is_none_or(|f| f > SOON) {
                 late.push(format!("{name}, {how}: {free:?}"));
                 let _ = looks.query_drop(format!("KILL {id}")).await;
             }

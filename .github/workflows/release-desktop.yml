@@ -115,6 +115,14 @@ jobs:
             xcrun stapler validate "$app"
             spctl --assess --type execute --verbose "$app"
           done
+      - name: It starts
+        working-directory: apps/desktop
+        run: |
+          case ${{ matrix.os }} in
+            mac) node scripts/check-start.ts release/mac-arm64/roll.app/Contents/MacOS/roll ;;
+            win) node scripts/check-start.ts release/win-unpacked/roll-desktop.exe ;;
+            linux) xvfb-run -a node scripts/check-start.ts release/linux-unpacked/roll-desktop ;;
+          esac
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: desktop-${{ matrix.os }}

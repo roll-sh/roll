@@ -1309,7 +1309,7 @@ impl Ask<'_> {
             return Some(Choice { index, access: Access::Full, covering, reverse, answered: vec![], rows: out, cost, stops: ordered && self.limit.is_some(), reads: rows });
         }
         // Conditions a unique key answers, `<=>` of a NULL apart, find one row.
-        let whole_key = |fixed: usize| i.is_unique() && fixed == parts.len() && parts.iter().all(|p| p.prefix.is_none()) && !null_safe.contains(&true);
+        let whole_key = |fixed: usize| i.is_key() && fixed == parts.len() && parts.iter().all(|p| p.prefix.is_none()) && !null_safe.contains(&true);
         let mut found = match fixed {
             0 => rows,
             n if whole_key(n) => 1.0,
@@ -1339,7 +1339,7 @@ impl Ask<'_> {
             None if whole_key(fixed) => Access::Points(vec![prefix]),
             None => {
                 if equal {
-                    found = match i.is_unique() && fixed + 1 == parts.len() {
+                    found = match i.is_key() && fixed + 1 == parts.len() {
                         true => 1.0,
                         false => self.table.distinct(i.id, fixed + 1 + within).map(|d| d / self.read.1).map_or(found * 0.1, |d| rows / d).max(1.0),
                     };

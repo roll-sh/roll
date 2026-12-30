@@ -124,6 +124,9 @@ fn observed(s: &SandboxRow, state: BackendState) -> (SandboxStatus, Option<Fault
 const SWEEP: &str = "sandbox-sweep";
 /// How often a server reads the published sandbox image again (seconds).
 const IMAGE_EVERY: u64 = 60;
+/// What a bot's own sandbox moves to a newer image for while it sleeps: its provider's own memory
+/// off, and commands that need no one there.
+const BOTS_NEED: [&str; 2] = [agent_proto::feature::BOT_NO_MEMORY, agent_proto::feature::BOT_SEALED];
 /// A create that couldn't be made yet is tried again this often for this long (someone's
 /// waiting for it), then at the usual pace.
 const MAKE_AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
@@ -554,7 +557,7 @@ impl Code {
         match b.update_image(backend_id, &s.spec(), false).await {
             Ok(image) => {
                 tracing::info!(sandbox = %s.id, image = %image.name, gateway, bot = bot.as_ref().map(|b| b.id.as_str()), "updating an asleep sandbox");
-                let detail = serde_json::json!({ "sandbox": s.id, "image": image.name, "for": [agent_proto::feature::BOT_NO_MEMORY] });
+                let detail = serde_json::json!({ "sandbox": s.id, "image": image.name, "for": BOTS_NEED });
                 if let Err(e) = self.save_sandbox_image(s, image).await {
                     tracing::warn!(sandbox = %s.id, error = %e, "recording an asleep sandbox's update");
                 }
@@ -570,12 +573,12 @@ impl Code {
     }
 
     /// The bot whose own sandbox `s` is, and whether it's to move: its daemon runs bots' sessions
-    /// with their provider's memory (its last hello doesn't name `bot.no_memory`) and no newer image
+    /// without something they count on (its last hello doesn't name [`BOTS_NEED`]) and no newer image
     /// waits there already.
     fn bots_home(&self, s: &SandboxRow) -> code_sql::Result<(Option<crate::bots::BotRow>, bool)> {
         let Some(m) = crate::agents::store::machine(self.db.sql(), &s.machine_id)? else { return Ok((None, false)) };
         let bot = crate::bots::whose_sandbox(self, &s.id, &m)?;
-        let older = bot.is_some() && !s.image_pending() && m.info.as_ref().is_some_and(|i| !i.has(agent_proto::feature::BOT_NO_MEMORY));
+        let older = bot.is_some() && !s.image_pending() && m.info.as_ref().is_some_and(|i| !BOTS_NEED.iter().all(|f| i.has(f)));
         Ok((bot, older))
     }
 

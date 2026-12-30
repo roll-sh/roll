@@ -13,12 +13,22 @@ export interface Updater {
   check(): void;
 }
 
-export async function startUpdater(s: Settings["autoUpdate"], packaged: boolean, log: Log): Promise<Updater | null> {
+/** Null when it's off, and when it can't start: the app opens either way. */
+export function startUpdater(s: Settings["autoUpdate"], packaged: boolean, log: Log): Updater | null {
   if (!s.enabled || !packaged) return null;
+  try {
+    return start(s.url ?? FEED, log);
+  } catch (e) {
+    log.event(`updates are off: ${(e as Error).message}`);
+    return null;
+  }
+}
+
+function start(url: string, log: Log): Updater {
   // A plain require (main.cjs is CommonJS): ESM interop can't see electron-updater's getter exports.
   const { autoUpdater } = require("electron-updater") as typeof import("electron-updater");
   autoUpdater.logger = { info: log.event.bind(log), warn: log.event.bind(log), error: log.event.bind(log), debug() {} };
-  autoUpdater.setFeedURL({ provider: "generic", url: s.url ?? FEED });
+  autoUpdater.setFeedURL({ provider: "generic", url });
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
   const check = () => {

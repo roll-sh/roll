@@ -2,6 +2,7 @@
 
 use crate::cluster::{Ask, Cluster, Guard, Node, Route, Said};
 use crate::hop::answer;
+use crate::keep::{Counted, Keep, Passed, Place, read_off};
 use crate::sign::{self, ACTING_HEADER, CLIENT_HEADER, Carried, DECIDED_HEADER, HEADERS, HOP_HEADER, INDEXING_HEADER, MARK_HEADER, MCP_HEADER, PIN_HEADER, UNAVAILABLE_HEADER, VerifyError};
 use crate::{Error, Result};
 use axum::body::{Body, HttpBody};
@@ -229,7 +230,7 @@ enum Body2 {
     /// Not read yet.
     Fresh(Body),
     /// Read into memory: can be sent again.
-    Buffered(Bytes),
+    Buffered(Bytes, Option<Place>),
     /// Streamed to a node: gone.
     Spent,
 }
@@ -264,9 +265,10 @@ impl Cluster {
             }
             return unavailable(self.inner.cfg.sweep_every);
         }
+        let counted = parts.extensions.get::<Counted>().is_some();
         let mut body = Body2::Fresh(body);
         for attempt in 0..2 {
-            let (rb, replayable) = match self.body_for_send(&mut body).await {
+            let (rb, replayable) = match self.body_for_send(&mut body, counted).await {
                 Ok(b) => b,
                 Err(r) => return *r,
             };
@@ -302,101 +304,115 @@ impl Cluster {
         let from = req.extensions().get::<Forwarded>().map(|f| f.node.clone());
         let (parts, body) = req.into_parts();
         let pq = path_and_query(&parts.uri, &parts.extensions);
+        let counted = parts.extensions.get::<Counted>().is_some();
+        // (Who expects to be told to go on sends nothing until it's asked for.)
+        let waits = parts.headers.contains_key(header::EXPECT);
         let mut body = Body2::Fresh(body);
         let mut parts = Some(parts);
         let mut local = Some(local);
-        for attempt in 0..2 {
-            let last = attempt == 1;
-            let mut route = match self.route_async(key).await {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(key, error = %e, "routing failed");
-                    return unavailable(Duration::from_secs(1));
-                }
-            };
-            // Back to the node that sent it: what this node remembered is stale. Ask the backend
-            // instead (the lease free mid-handoff is taken by its preferred node, maybe this one),
-            // rather than bounce it until the hop limit.
-            if let (Route::Forward(n), Some(f)) = (&route, &from)
-                && n.id == *f
-            {
-                self.forget_now(key);
-                let (inner, k) = (self.inner.clone(), key.to_string());
-                route = match tokio::task::spawn_blocking(move || inner.route(&k)).await {
-                    Ok(Ok(r)) => r,
-                    _ => return unavailable(Duration::from_secs(1)),
+        let resp = async {
+            for attempt in 0..2 {
+                let last = attempt == 1;
+                let mut route = match self.route_async(key).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!(key, error = %e, "routing failed");
+                        return unavailable(Duration::from_secs(1));
+                    }
                 };
-            }
-            let wait = match route {
-                Route::Local(guard) => {
-                    let b = match std::mem::replace(&mut body, Body2::Spent) {
-                        Body2::Fresh(b) => b,
-                        Body2::Buffered(b) => Body::from(b),
-                        Body2::Spent => return unavailable(self.inner.cfg.sweep_every),
+                // Back to the node that sent it: what this node remembered is stale. Ask the backend
+                // instead (the lease free mid-handoff is taken by its preferred node, maybe this one),
+                // rather than bounce it until the hop limit.
+                if let (Route::Forward(n), Some(f)) = (&route, &from)
+                    && n.id == *f
+                {
+                    self.forget_now(key);
+                    let (inner, k) = (self.inner.clone(), key.to_string());
+                    route = match tokio::task::spawn_blocking(move || inner.route(&k)).await {
+                        Ok(Ok(r)) => r,
+                        _ => return unavailable(Duration::from_secs(1)),
                     };
-                    let (Some(p), Some(f)) = (parts.take(), local.take()) else { return unavailable(self.inner.cfg.sweep_every) };
-                    return f(Request::from_parts(p, b), guard).await;
                 }
-                Route::Unavailable { retry_after } => {
-                    if last || matches!(body, Body2::Spent) {
-                        return unavailable(retry_after);
+                let wait = match route {
+                    Route::Local(guard) => {
+                        let b = match std::mem::replace(&mut body, Body2::Spent) {
+                            Body2::Fresh(b) => b,
+                            Body2::Buffered(b, _) => Body::from(b),
+                            Body2::Spent => return unavailable(self.inner.cfg.sweep_every),
+                        };
+                        let (Some(mut p), Some(f)) = (parts.take(), local.take()) else { return unavailable(self.inner.cfg.sweep_every) };
+                        // (What this node asks on its behalf from here on has bodies of its own.)
+                        p.extensions.remove::<Counted>();
+                        return f(Request::from_parts(p, b), guard).await;
                     }
-                    retry_after
-                }
-                Route::Forward(node) => {
-                    if hops >= MAX_HOPS {
-                        return loop_detected();
+                    Route::Unavailable { retry_after } => {
+                        if last || matches!(body, Body2::Spent) {
+                            return unavailable(retry_after);
+                        }
+                        retry_after
                     }
-                    let p = parts.as_ref().expect("parts are taken only on return");
-                    if is_upgrade(&p.headers) {
-                        // An upgrade (a WebSocket) carries no body: nothing to buffer or spend.
-                        match self.send_upgrade(&node, p, &pq, hops, &carry).await {
+                    Route::Forward(node) => {
+                        if hops >= MAX_HOPS {
+                            return loop_detected();
+                        }
+                        let p = parts.as_ref().expect("parts are taken only on return");
+                        if is_upgrade(&p.headers) {
+                            // An upgrade (a WebSocket) carries no body: nothing to buffer or spend.
+                            match self.send_upgrade(&node, p, &pq, hops, &carry).await {
+                                Ok(r) => return r,
+                                Err(Failed::Connect(e)) => {
+                                    self.forget(key);
+                                    if last {
+                                        return node_unreachable(&node, &e);
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    continue;
+                                }
+                                Err(Failed::Unavailable(d, r)) => {
+                                    self.forget(key);
+                                    if last {
+                                        return *r;
+                                    }
+                                    tokio::time::sleep(d.min(self.inner.cfg.max_retry_wait)).await;
+                                    continue;
+                                }
+                            }
+                        }
+                        let (rb, replayable) = match self.body_for_send(&mut body, counted).await {
+                            Ok(b) => b,
+                            Err(r) => return *r,
+                        };
+                        let p = parts.as_ref().expect("parts are taken only on return");
+                        match self.send(&node, p, &pq, rb, replayable, hops, &carry).await {
                             Ok(r) => return r,
                             Err(Failed::Connect(e)) => {
                                 self.forget(key);
-                                if last {
+                                if last || !replayable {
                                     return node_unreachable(&node, &e);
                                 }
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                                continue;
+                                Duration::from_millis(50)
                             }
                             Err(Failed::Unavailable(d, r)) => {
                                 self.forget(key);
-                                if last {
+                                if last || !replayable {
                                     return *r;
                                 }
-                                tokio::time::sleep(d.min(self.inner.cfg.max_retry_wait)).await;
-                                continue;
+                                d
                             }
                         }
                     }
-                    let (rb, replayable) = match self.body_for_send(&mut body).await {
-                        Ok(b) => b,
-                        Err(r) => return *r,
-                    };
-                    let p = parts.as_ref().expect("parts are taken only on return");
-                    match self.send(&node, p, &pq, rb, replayable, hops, &carry).await {
-                        Ok(r) => return r,
-                        Err(Failed::Connect(e)) => {
-                            self.forget(key);
-                            if last || !replayable {
-                                return node_unreachable(&node, &e);
-                            }
-                            Duration::from_millis(50)
-                        }
-                        Err(Failed::Unavailable(d, r)) => {
-                            self.forget(key);
-                            if last || !replayable {
-                                return *r;
-                            }
-                            d
-                        }
-                    }
-                }
-            };
-            tokio::time::sleep(wait.min(self.inner.cfg.max_retry_wait)).await;
+                };
+                tokio::time::sleep(wait.min(self.inner.cfg.max_retry_wait)).await;
+            }
+            unavailable(self.inner.cfg.sweep_every)
         }
-        unavailable(self.inner.cfg.sweep_every)
+        .await;
+        if let Body2::Fresh(unread) = body
+            && !waits
+        {
+            read_off(unread);
+        }
+        resp
     }
 
     /// How long a request waits for a tenant that's moving: a lease, two sweeps and a margin.
@@ -418,6 +434,7 @@ impl Cluster {
                 && n.id == from
             {
                 self.forget_now(key);
+                read_off(req.into_body());
                 return unavailable(Duration::from_millis(50));
             }
         }
@@ -433,14 +450,14 @@ impl Cluster {
             return self.dispatch(key, req, run(local)).await;
         }
         let (parts, body) = req.into_parts();
-        let body = match axum::body::to_bytes(body, RETRY_BODY).await {
-            Ok(b) => b,
+        let kept = match self.keep(body, RETRY_BODY).await {
+            Ok(Keep::Whole(kept)) => kept,
+            Ok(Keep::Once(body)) => return self.dispatch(key, Request::from_parts(parts, body), run(local)).await,
             Err(e) => return plain(StatusCode::BAD_REQUEST, format!("reading the request body: {e}")),
         };
         let deadline = tokio::time::Instant::now() + self.ride_out();
         loop {
-            let req = Request::from_parts(parts.clone(), Body::from(body.clone()));
-            let resp = self.dispatch(key, req, run(local.clone())).await;
+            let resp = self.dispatch(key, kept.request(&parts), run(local.clone())).await;
             let wait = match unavailable_for(&resp) {
                 Some(w) => w,
                 None if resp.status() == StatusCode::LOOP_DETECTED => {
@@ -483,23 +500,26 @@ impl Cluster {
     }
 
     /// The body to send this attempt, and whether it can be sent again.
-    async fn body_for_send(&self, body: &mut Body2) -> std::result::Result<(reqwest::Body, bool), Box<Response>> {
+    /// `counted`: who sends the request keeps its body, and has room for it ([`Counted`]).
+    async fn body_for_send(&self, body: &mut Body2, counted: bool) -> std::result::Result<(reqwest::Body, bool), Box<Response>> {
         match std::mem::replace(body, Body2::Spent) {
-            Body2::Buffered(b) => {
-                *body = Body2::Buffered(b.clone());
+            Body2::Buffered(b, place) => {
+                *body = Body2::Buffered(b.clone(), place);
                 Ok((reqwest::Body::from(b), true))
             }
-            Body2::Fresh(b) => match b.size_hint().exact() {
-                Some(n) if n <= self.inner.cfg.forward_buffer as u64 => match b.collect().await {
+            Body2::Fresh(b) => match b.size_hint().exact().filter(|n| *n <= self.inner.cfg.forward_buffer as u64).and_then(|n| {
+                if counted { Some(None) } else { self.inner.room.take(n as usize).map(Some) }
+            }) {
+                Some(place) => match b.collect().await {
                     Ok(c) => {
                         let b = c.to_bytes();
-                        *body = Body2::Buffered(b.clone());
+                        *body = Body2::Buffered(b.clone(), place);
                         Ok((reqwest::Body::from(b), true))
                     }
                     Err(e) => Err(Box::new(plain(StatusCode::BAD_REQUEST, format!("reading the request body failed: {e}\n")))),
                 },
-                // Big or of unknown size: stream it, once.
-                _ => Ok((reqwest::Body::wrap_stream(b.into_data_stream()), false)),
+                // Big, of unknown size, or without room: stream it, once.
+                None => Ok((reqwest::Body::wrap_stream(Passed::on(b).into_data_stream()), false)),
             },
             Body2::Spent => Err(Box::new(unavailable(self.inner.cfg.sweep_every))),
         }

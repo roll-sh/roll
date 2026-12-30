@@ -221,6 +221,10 @@ impl Collation {
 
     /// `space`: the weight that the shorter one goes on with, if its end isn't the end.
     fn compare_with(self, a: &[u8], b: &[u8], space: Option<u32>) -> Ordering {
+        // (Long texts that are the same would be weighed to their ends, at each level.)
+        if a == b {
+            return Ordering::Equal;
+        }
         let cs = self.charset();
         match self.0.order {
             Order::Bytes if space.is_none() => a.cmp(b),
