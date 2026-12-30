@@ -147,3 +147,6 @@ async fn h1_a_client_hangs_up() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);

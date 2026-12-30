@@ -327,3 +327,6 @@ async fn r2_random_writes_with_triggers() {
 async fn r3_random_writes_with_a_self_reference() {
     seeds("self reference", false, true).await;
 }
+
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);

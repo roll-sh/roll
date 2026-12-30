@@ -310,3 +310,6 @@ async fn a5_a_local_time_that_was_twice() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);

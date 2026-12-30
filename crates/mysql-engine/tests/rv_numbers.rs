@@ -131,3 +131,6 @@ async fn g1_numbers_of_other_types() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n").chars().take(12_000).collect::<String>());
 }
+
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);

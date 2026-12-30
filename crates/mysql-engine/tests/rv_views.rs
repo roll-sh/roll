@@ -288,3 +288,6 @@ async fn v6_a_view_at_the_same_place_is_no_group() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);

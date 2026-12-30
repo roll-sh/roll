@@ -184,3 +184,6 @@ async fn p1_parameters_as_drivers_send_them() {
     println!("{} questions: {same} the same, {warned} but for warnings, {} differ", ours.len(), wrong.len());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);

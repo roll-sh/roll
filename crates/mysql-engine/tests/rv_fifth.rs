@@ -425,3 +425,6 @@ async fn e6_the_next_job_behind_the_finished_ones() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
