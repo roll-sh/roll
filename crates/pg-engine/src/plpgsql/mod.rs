@@ -4051,7 +4051,13 @@ impl<'c, 'a> Interp<'c, 'a> {
                 } else {
                     p.ty.clone()
                 };
-                self.store(&p, v, &vty)?;
+                // (Without a row it becomes NULL as a whole, exec_move_row: no domain has a say, its fields' or its own.)
+                let domain = if have_row { None } else { self.vars[p.slot].domain.take() };
+                let stored = self.store(&p, v, &vty);
+                if domain.is_some() {
+                    self.vars[p.slot].domain = domain;
+                }
+                stored?;
                 self.reshaped(&p, Some(cols.len()));
                 return Ok(());
             }
