@@ -51290,3 +51290,10 @@ rewritten table fails with is kept (`Operation::or_later`, `Passes::late`): 18.6
 values within the passes goes through `index_operation` or `at_its_time`.** SET LOGGED, SET UNLOGGED and another access method rewrite a table whatever its passes do (`passes_of`). What
 is left of a retyped column's indexes and constraints for the end, of a table that isn't rewritten, runs as the owner before (`owner_before`). Golden a364_alter_owner_rewrite.
 Open, older: a new identity or serial column beside OWNER TO is refused in 18.6 (55000, the sequence's owner), not here. SET UNLOGGED and SET LOGGED keep a unique index's entries, where 18.6 builds it again and calls its operator class's function, which may fail. And a cached plan of the index's function is used again in 18.6, which then names the table that may not be read, and we the schema (refused with 42501 in both).
+
+### PUBLIC is no role (a364-99)
+
+`role_oid` refuses PUBLIC (42704, get_rolespec_oid); what may be given to it asks `grantees`, policies and user mappings look for it themselves. Before, OWNER TO PUBLIC left an object to
+role 0. Such objects of an older database work as they did, and any superuser can give them to a role. Default privileges FOR ROLE PUBLIC go as a database is opened (`Catalog::open_upgrades`).
+**For a release note:** everybody has the owner's rights on the contents of a table that belongs to PUBLIC (role 0 in an ACL is PUBLIC): `SELECT oid::regclass FROM pg_class WHERE relowner = 0`, then
+ALTER .. OWNER TO a role; the same for functions, types, schemas, databases, publications and statistics. pg_dump fails on a database with one ("role with OID 0 does not exist"), as before.
