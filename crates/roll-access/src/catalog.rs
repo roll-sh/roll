@@ -2553,6 +2553,16 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/orgs/{org}/billing/cap", "workspace", ADMIN, one(&["org"], "org")),
     row("POST", "/v1/orgs/{org}/billing/checkout", "workspace", ADMIN, one(&["org"], "org")).session_only("choosing an org's plan", "/dashboard/orgs/{org}/billing"),
     row("POST", "/v1/orgs/{org}/billing/portal", "workspace", ADMIN, one(&["org"], "org")).session_only("opening an org's billing portal", "/dashboard/orgs/{org}/billing"),
+    // An org's notifications (docs/notifications.md): its members read where they go, what's wrong
+    // and what was sent, and turn their own email off, as the person they're signed in as; its
+    // owners and admins change where they go.
+    row("GET", "/v1/orgs/{org}/notifications", "workspace", R, one(&["org"], "org")),
+    row("PUT", "/v1/orgs/{org}/notifications/email", "workspace", R, one(&["org"], "org")).session_only("turning your own notification email on or off", "/dashboard/orgs/{org}/notifications"),
+    row("POST", "/v1/orgs/{org}/notifications/places", "workspace", ADMIN, one(&["org"], "org")),
+    row("PATCH", "/v1/orgs/{org}/notifications/places/{place}", "workspace", ADMIN, one(&["org"], "org")),
+    row("DELETE", "/v1/orgs/{org}/notifications/places/{place}", "workspace", ADMIN, one(&["org"], "org")),
+    row("POST", "/v1/orgs/{org}/notifications/places/{place}/test", "workspace", ADMIN, one(&["org"], "org")),
+    row("GET", "/v1/orgs/{org}/notifications/places/{place}/deliveries", "workspace", R, one(&["org"], "org")),
     // ── Postgres ──
     row("GET", "/v1/health", "postgres", R, Tgt::AnyGrant),
     row("GET", "/v1/projects", "postgres", R, list("id")).reveals(PG_SECRETS),

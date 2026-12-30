@@ -92,7 +92,7 @@ it("⌘K finds a page by other words it's known by", () => {
   expect(hrefs("passkeys")).toEqual(["/dashboard/account"]);
   expect(hrefs("invite")).toEqual(["/dashboard/invites", "/dashboard/people", "/dashboard/projects/prj_1/members"]);
   expect(hrefs("shop flows")).toEqual(["/dashboard/projects/prj_1/previews"]);
-  expect(hrefs("alerts")).toEqual(["/dashboard/projects/prj_1?place=settings&item=notifications"]);
+  expect(hrefs("alerts")).toEqual(["/dashboard/settings/notifications", "/dashboard/projects/prj_1?place=settings&item=notifications"]);
   expect(hrefs("organisation")).toEqual(["/dashboard/orgs/new"]);
 });
 
@@ -106,7 +106,7 @@ it("⌘K has no page of what this rolld doesn't run, and none about apps for a p
 /** ⌘K reaches an organisation's page, settings, members and billing by name, and the other desks. */
 it("finds an organisation's places and the desks to go to", () => {
   const jumps = [...orgJumps([{ id: "org_1", name: "acme", display_name: "Acme" }]), ...deskJumps([{ id: "personal", name: "Personal" }, { id: "org_1", name: "Acme" }, { id: "dsk_1", name: "Launch week" }], "personal")];
-  expect(findJumps(jumps, "acme").map((j) => j.label)).toEqual(["Acme", "Acme settings", "Acme members", "Acme billing", "Switch to Acme"]);
+  expect(findJumps(jumps, "acme").map((j) => j.label)).toEqual(["Acme", "Acme settings", "Acme members", "Acme notifications", "Acme billing", "Switch to Acme"]);
   expect(findJumps(jumps, "launch")[0]).toMatchObject({ label: "Switch to Launch week", desk: "dsk_1" });
   expect(jumps.some((j) => j.label === "Switch to Personal")).toBe(false);
 });

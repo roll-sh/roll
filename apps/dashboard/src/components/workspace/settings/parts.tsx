@@ -121,7 +121,7 @@ export function useWho(project: WorkspaceProject) {
 }
 
 /** One of several, with what's set for it under its name. */
-export function Place({ name, says, open, toggle, children }: { name: string; says: string; open: boolean; toggle: () => void; children: ReactNode }) {
+export function Place({ name, says, open, toggle, children }: { name: string; says: ReactNode; open: boolean; toggle: () => void; children: ReactNode }) {
   const here = useRef<HTMLDivElement>(null);
   const used = useRef(false);
   // Taken away by somebody who used it, the focus would be nowhere: it goes to the one beside it, or to the button that adds one, once the question that was asked is gone too.
