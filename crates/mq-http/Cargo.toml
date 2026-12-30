@@ -12,6 +12,7 @@ roll-net.workspace = true
 anyhow.workspace = true
 axum = { workspace = true, features = ["ws"] }
 base64.workspace = true
+budget = { path = "../budget" }
 bytes.workspace = true
 futures-util.workspace = true
 hex.workspace = true
