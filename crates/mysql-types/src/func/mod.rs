@@ -274,6 +274,7 @@ impl Call {
             return Ok(Value::Null);
         }
         // A long text is gone through in one piece: whether the statement is to end is asked before each.
+        env.work.begins();
         env.work.before(args.iter().map(|a| if let Value::Bytes(b) = a { b.len() } else { 0 }).sum())?;
         match (self.def.eval)(self, args, env) {
             // (A calculation that comes to nothing has no digits at all, but for a sum of two zeros.)
