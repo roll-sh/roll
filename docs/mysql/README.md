@@ -793,6 +793,10 @@ in both.
 - **An UPDATE that looks for a text among cut quotients**, `UPDATE t SET z = 1 WHERE v IN (SELECT a / b FROM r UNION SELECT 'none')` with 100000067 / 7 in `r`: if `t`
   holds the text with all digits, '14285723.857142857', MySQL refuses the UPDATE with 1406, "Data too long for column 'a / b'". Here it's done, and takes the
   rows that a DELETE or an INSERT … SELECT with the same condition takes in both.
+- **Texts looked for among numbers and a text or NULL**, `SELECT … WHERE v IN (SELECT price FROM r UNION SELECT 'none')`, and a DELETE the same: where a price is
+  0.00 MySQL also finds a `v` that is '' or 'n/a', which are 0 as numbers. Here they are compared as texts and not found. And with `UNION SELECT NULL` a DELETE
+  over such a `v` is refused with 1292 here, where MySQL does it; the SELECT has the same rows and a warning more. To avoid both, `CAST(price AS CHAR)` in the
+  subquery.
 - **What the last comparison before the switch didn't cover** (`tests/compat/last_round.py`: 5,292 changes with quotients, written and with their
   constants sent as whole numbers, texts and doubles; a LIMIT
   not as a double, which MySQL refuses). A decimal that a driver sends as a DECIMAL was only asked with `EXECUTE … USING`: beside a text

@@ -40,7 +40,7 @@ impl Binder<'_> {
             Some((s, _)) if s.options.calc_found_rows => Some(s.span),
             _ => None,
         };
-        self.hands_out = self.settings.said && matches!(&q.body, QueryBody::Select(s) if !s.options.distinct);
+        self.hands_out = self.settings.said && q.into.is_none() && matches!(&q.body, QueryBody::Select(s) if !s.options.distinct);
         let out = match counting {
             None => self.nested(q).map(|(q, _)| q),
             // All its rows are asked for.
