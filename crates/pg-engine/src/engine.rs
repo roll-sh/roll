@@ -2050,7 +2050,7 @@ impl Engine {
     /// Whether expressions kept their value under one collation before the upgrade from format `from` and have another now
     /// (format 6: a simple CASE's comparisons, a SQL function's parameters), as far as the catalog says it: one that isn't
     /// the bytes' own is in use somewhere, the database's default, a column's, a domain's, or named in a function.
-    fn recollated(cat: &Catalog, from: u32) -> bool {
+    pub(crate) fn recollated(cat: &Catalog, from: u32) -> bool {
         let other = |c: &Option<String>| c.as_deref().is_some_and(|c| !matches!(c, "C" | "POSIX" | "ucs_basic" | "default"));
         let named = |s: &str| s.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"collate"));
         from < 6
@@ -2419,6 +2419,7 @@ impl Engine {
             c.catalog_format = crate::catalog::persist::CATALOG_FORMAT;
             c.index_keys_begun = true;
             c.index_keys_for = crate::storage::keys::INDEX_KEY_FORMAT;
+            crate::catalog::old_defs::compared_before(c, from);
             names.iter().for_each(|(_, oid)| Self::to_rebuild(c, *oid));
         })?;
         if !names.is_empty() {
@@ -2615,7 +2616,6 @@ impl Engine {
                         held.insert((d.oid, name.clone()));
                         continue;
                     }
-                    Err(e) if e.code == code::FEATURE_NOT_SUPPORTED => "values inside an array, a range or a composite type can't be looked at".to_string(),
                     Err(e) => Self::without_values(e),
                 };
                 let (domain, name) = (format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(d.schema)), crate::catalog::quote_ident(&d.name)), crate::catalog::quote_ident(name));
@@ -2625,7 +2625,11 @@ impl Engine {
                     format!("constraint {name} of domain {domain}"),
                     format!("constraint left NOT VALID: {why}, as a literal, a collation or a function in it is taken now"),
                     "new values are checked, those from before may break it",
-                    format!("mend the values, then ALTER DOMAIN {domain} VALIDATE CONSTRAINT {name}, or make the constraint again"),
+                    match cat.columns_of_domain(d) {
+                        Ok(_) => format!("mend the values, then ALTER DOMAIN {domain} VALIDATE CONSTRAINT {name}, or make the constraint again"),
+                        // (Nor does an ALTER DOMAIN .. ADD there: who drops it only gets it back NOT VALID.)
+                        Err(_) => "mend the values. The constraint stays NOT VALID, in a restored dump too, as long as a column has the domain inside an array, a range or a composite type, where ALTER DOMAIN .. VALIDATE doesn't look: don't drop it".to_string(),
+                    },
                 )?;
             }
         }

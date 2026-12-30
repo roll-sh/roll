@@ -427,6 +427,25 @@ fn what_a_restore_would_refuse_is_not_valid_or_not_dumped() {
     s.query("ALTER TABLE calls_stored ALTER COLUMN g DROP EXPRESSION; COPY calls_stored TO STDOUT").unwrap();
 }
 
+/// What builds before compared under another collation (index key formats 5 and 6; the latter had its definitions settled already):
+/// a CHECK that a row breaks now is NOT VALID, one that holds stays valid, and a query by the partition key finds every row.
+#[test]
+fn rows_that_compare_otherwise_since_are_looked_at() {
+    for (from, broken) in [(5, "cased.k cased_gen.k dheld.k dmerged.k merged.k merged_gen.k"), (6, "dheld.k dmerged.k merged.k merged_gen.k")] {
+        let dir = unpack(&format!("old_compared{from}"));
+        let engine = open(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        let named = "SELECT string_agg(CASE WHEN contypid <> 0 THEN contypid::regtype::text ELSE conrelid::regclass::text END || '.' || conname, ' ' ORDER BY contypid::regtype::text || conrelid::regclass::text) FROM pg_constraint WHERE contype = 'c' AND oid >= 16384 AND convalidated =";
+        let mut found: Vec<String> = ask(&mut s, &format!("{named} false")).split(' ').map(Into::into).collect();
+        found.sort();
+        assert_eq!(found.join(" "), broken, "from {from}");
+        assert_eq!(ask(&mut s, &format!("{named} true AND conname LIKE 'fine%'")), "merged.fine few.fine_few mail.fine_mail pos.fine_pos", "from {from}");
+        assert_eq!(ask(&mut s, "SELECT string_agg(v, ' ') FROM merged_key WHERE (cc(v) = 'A')"), "a", "from {from}");
+        // Mended, the constraint is valid again.
+        s.query("UPDATE merged SET v = 'b'; ALTER TABLE merged VALIDATE CONSTRAINT k").unwrap();
+    }
+}
+
 /// Older builds called what fits best at each use, also what was made after the definition. Each means what it was made with
 /// again, and what the other computed is not taken for its: indexes and partitions find the rows, a unique index refuses a
 /// duplicate, and a CHECK that a row breaks is NOT VALID.

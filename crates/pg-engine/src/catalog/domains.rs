@@ -2,7 +2,62 @@
 
 use super::{Catalog, Domain, Table};
 use crate::error::{Error, Result, code};
+use crate::types::Value;
 use std::sync::Arc;
+
+/// Where a type has values of a domain (`Catalog::within`).
+pub(crate) enum Within {
+    Itself,
+    /// In each element of an array.
+    Items(Box<Within>),
+    /// In these fields of a row.
+    Fields(Vec<(usize, Within)>),
+    /// In the bounds of a range or a multirange.
+    Bounds(Box<Within>),
+}
+
+impl Within {
+    /// Whether `f` says yes to one of them in `v`.
+    pub(crate) fn any(&self, v: &Value, f: &mut impl FnMut(&Value) -> Result<bool>) -> Result<bool> {
+        fn bounds(w: &Within, r: &crate::types::range::Range, f: &mut impl FnMut(&Value) -> Result<bool>) -> Result<bool> {
+            for b in [&r.lower, &r.upper].into_iter().flatten() {
+                if w.any(b, f)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        match (self, v) {
+            (Within::Itself, v) => return f(v),
+            (Within::Items(w), Value::Array(a)) => {
+                for x in &a.items {
+                    if w.any(x, f)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            (Within::Fields(fields), Value::Record(r)) => {
+                for (i, w) in fields {
+                    if let Some(x) = r.get(*i)
+                        && w.any(x, f)?
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            (Within::Bounds(w), Value::Range(r)) => return bounds(w, r, f),
+            (Within::Bounds(w), Value::Multirange(m)) => {
+                for r in m.iter() {
+                    if bounds(w, r, f)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+}
 
 impl Catalog {
     /// Every table column declared with the domain or one derived from it: (table, column
@@ -52,6 +107,32 @@ impl Catalog {
         }
         out.sort_by_key(|(t, i)| (t.oid, *i));
         Ok(out)
+    }
+
+    /// Where a value of type `ty`, declared as `domain` (or an array of one), has values of domain `of` or one derived from it.
+    pub(crate) fn within(&self, ty: &crate::types::DataType, domain: Option<u32>, of: u32, depth: usize) -> Option<Within> {
+        use crate::types::DataType as T;
+        if depth > 16 {
+            return None;
+        }
+        if let Some((d, array)) = domain.and_then(|o| self.domain_type(o)) {
+            let one = match self.domain_derives(d, of) {
+                true => Within::Itself,
+                false => self.within(&d.base, self.domain_array_base(d), of, depth + 1)?,
+            };
+            return Some(if array { Within::Items(Box::new(one)) } else { one });
+        }
+        match ty {
+            T::Array(e) => Some(Within::Items(Box::new(self.within(e, None, of, depth + 1)?))),
+            T::Range(r) | T::Multirange(r) => Some(Within::Bounds(Box::new(self.within(&r.subtype, r.subtype_domain, of, depth + 1)?))),
+            T::Row(r) => {
+                let domains = self.row_field_domains(r);
+                let field = |i: usize| domains.as_ref().and_then(|d| d.get(i).copied().flatten());
+                let fields: Vec<_> = r.fields.iter().enumerate().filter_map(|(i, (_, f))| Some((i, self.within(f, field(i), of, depth + 1)?))).collect();
+                (!fields.is_empty()).then_some(Within::Fields(fields))
+            }
+            _ => None,
+        }
     }
 
     /// Whether type `ty` has a value of domain `of` (or one derived from it) inside: a

@@ -371,11 +371,7 @@ fn settled(cat: &Catalog, collations: &HashSet<String>) -> HashSet<u32> {
     };
     // (Or any that compares, or whose result is compared, where the collation of a function's result can have changed.)
     let compares = crate::engine::Engine::results_compare_anew(cat);
-    let brings = |f: &Function| {
-        let mut domains = f.ret_domain.iter().chain(f.out_domains.iter().flatten());
-        compares && (matches!(f.language.as_str(), "sql" | "plpgsql") || domains.any(|d| cat.typcollation(*d).is_some()))
-    };
-    let of = cat.functions.values().filter(|f| f.sql_body.is_some() || f.defaults.iter().any(Option::is_some) || !collations.is_empty() && names(f) || gone(f) || brings(f)).map(|f| f.oid).collect();
+    let of = cat.functions.values().filter(|f| f.sql_body.is_some() || f.defaults.iter().any(Option::is_some) || !collations.is_empty() && names(f) || gone(f) || compares && brings(cat, f)).map(|f| f.oid).collect();
     calling(cat, of, cat.views.values().filter(|v| v.oid >= super::FIRST_USER_OID).map(|v| v.name.clone()).collect(), true)
 }
 
@@ -1436,26 +1432,9 @@ impl Upgrade<'_, '_> {
         Ok(())
     }
 
-    /// Generated column `i` of `t` may be computed otherwise by a dump's restore than it is: its rows are tried
-    /// (`Engine::validate_again`), and so is what its domains check.
+    /// `stale` of the catalog that is upgraded.
     fn stale(&mut self, t: &Table, i: usize, doubt: Doubt) {
-        let c = &t.columns[i];
-        if c.virtual_gen {
-            return;
-        }
-        self.cat.recollated.entry(c.def_oid).or_insert(doubt);
-        let mut at = c.domain;
-        while let Some(mut d) = at.and_then(|o| self.cat.domains.get(&o)).map(|d| (**d).clone()) {
-            for (name, _) in d.checks.iter().filter(|c| !c.1.uses.is_broken()) {
-                let oid = d.con_oids.iter().find(|c| c.0 == *name).map_or(d.oid, |c| c.1);
-                if !d.invalid.contains(name) {
-                    d.invalid.push(name.clone());
-                    self.cat.recollated.entry(oid).or_insert(doubt);
-                }
-            }
-            at = d.parent;
-            self.cat.domains.insert(d.oid, Arc::new(d));
-        }
+        stale(&mut self.cat, t, i, doubt);
     }
 
     /// Whether `sql`, over table `t`, reads a column that compares otherwise now than some rows were written under, or may
@@ -1749,63 +1728,177 @@ impl Upgrade<'_, '_> {
     /// rows isn't known: a literal in it may have been another value there, a name another object. So every index computed with
     /// one is built again, and the rows of such partitions and CHECKs are looked at, as where the literal is their own.
     fn computed(&mut self) {
-        let cat = &self.cat;
         // (A body that is a string is read anew by each call, as it was: this changed nothing for it, but for what it calls.)
-        let settled = settled(cat, &self.otherwise.2);
-        let reads = |oid: u32| settled.contains(&oid);
-        let does = |oid: u32| reads(oid) || cat.operators.get(&oid).is_some_and(|o| reads(o.func));
-        let theirs = |d: &Def| {
-            // (An operator's or a cast's function as well.)
-            d.uses.users().any(|(_, oid)| does(oid))
-                || d.uses.casts.iter().any(|(source, target, _)| cat.casts.values().any(|c| reads(c.func) && (c.source, c.target) == (*source, *target)))
-        };
-        let compares = |class: u32| cat.opclasses.get(&class).is_some_and(|c| cat.opmembers.values().any(|m| m.family == c.family && does(m.object)));
+        let settled = settled(&self.cat, &self.otherwise.2);
+        let calls = Calls { cat: &self.cat, of: &settled, every: false };
         // (And what an operator class that isn't built in compares by.)
-        let index = |ix: &super::Index| ix.columns.iter().any(|c| compares(c.opclass)) || ix.predicate.iter().chain(ix.columns.iter().filter_map(|c| if let IndexKey::Expr(d) = &c.key { Some(d) } else { None })).any(theirs);
-        let mut look: Vec<u32> = cat.indexes.values().filter(|ix| index(ix)).map(|ix| ix.oid).collect();
-        let (mut tables, mut stale) = (Vec::new(), Vec::new());
-        let mut domains = Vec::new();
-        for d in cat.domains.values() {
-            let mut n = None;
-            for (name, _) in d.checks.iter().filter(|c| !d.invalid.contains(&c.0) && theirs(&c.1)) {
-                n.get_or_insert_with(|| (**d).clone()).invalid.push(name.clone());
-                look.push(d.con_oids.iter().find(|c| c.0 == *name).map_or(d.oid, |c| c.1));
-            }
-            domains.extend(n);
-        }
-        for t in cat.tables.values() {
-            let class = |k: &super::partition::PartKeyCol| k.opclass.as_ref().is_some_and(|n| cat.opclasses.values().any(|o| n.ends_with(&o.name) && compares(o.oid)));
-            if t.partkey.iter().flat_map(|k| &k.cols).any(|k| class(k) || k.expr.as_ref().is_some_and(theirs)) {
-                look.push(t.oid);
-            }
-            let anew: Vec<usize> = t.live_columns().filter(|(_, c)| c.generated.as_ref().is_some_and(theirs)).map(|(i, _)| i).collect();
-            stale.extend(anew.iter().map(|i| (t.clone(), *i)));
-            let columns = self.virtually.contains(&t.oid);
-            let mut n = None;
-            for (i, con) in t.constraints.iter().enumerate().filter(|(_, c)| c.validated) {
-                let doubted = match &con.kind {
-                    ConstraintKind::Check { expr, .. } => columns || theirs(expr) || reads_any(t, &expr.sql, &anew),
-                    ConstraintKind::NotNull { column } => anew.contains(column),
-                    _ => false,
-                };
-                if doubted {
-                    n.get_or_insert_with(|| (**t).clone()).constraints[i].validated = false;
-                    look.push(con.oid);
-                }
-            }
-            tables.extend(n);
-        }
-        for t in tables {
-            self.cat.put_storage(t);
-        }
-        for d in domains {
-            self.cat.domains.insert(d.oid, Arc::new(d));
-        }
-        for (t, i) in stale {
-            self.stale(&t, i, Doubt::Called);
-        }
+        let index = |ix: &super::Index| ix.columns.iter().any(|c| calls.compares(c.opclass)) || ix.predicate.iter().chain(ix.columns.iter().filter_map(|c| if let IndexKey::Expr(d) = &c.key { Some(d) } else { None })).any(|d| calls.theirs(d, |_| None));
+        let look: Vec<u32> = self.cat.indexes.values().filter(|ix| index(ix)).map(|ix| ix.oid).collect();
         for oid in look {
             self.cat.recollated.entry(oid).or_insert(Doubt::Called);
         }
+        doubt_rows(&mut self.cat, &settled, false, &self.virtually);
+    }
+}
+
+/// Which definitions of `cat` call one of the functions `of`; `every`: all that may compare strings.
+struct Calls<'c> {
+    cat: &'c Catalog,
+    of: &'c HashSet<u32>,
+    every: bool,
+}
+
+impl Calls<'_> {
+    fn does(&self, oid: u32) -> bool {
+        self.of.contains(&oid) || self.cat.operators.get(&oid).is_some_and(|o| self.of.contains(&o.func))
+    }
+
+    /// `column`: the type of what a word names in `d`, a column or VALUE.
+    fn theirs<'t>(&self, d: &Def, column: impl Fn(&str) -> Option<&'t DataType>) -> bool {
+        // (An operator's or a cast's function as well.)
+        self.every && !compares_no_string(d, column)
+            || d.uses.users().any(|(_, oid)| self.does(oid))
+            || d.uses.casts.iter().any(|(source, target, _)| self.cat.casts.values().any(|c| self.of.contains(&c.func) && (c.source, c.target) == (*source, *target)))
+    }
+
+    /// Whether operator class `class` compares by one.
+    fn compares(&self, class: u32) -> bool {
+        self.cat.opclasses.get(&class).is_some_and(|c| self.cat.opmembers.values().any(|m| m.family == c.family && self.does(m.object)))
+    }
+}
+
+/// Whether no string can be compared in `d`: it is made of columns of plain types, constants of such and what gives such of them alone.
+fn compares_no_string<'t>(d: &Def, column: impl Fn(&str) -> Option<&'t DataType>) -> bool {
+    if !d.uses.is_made() || d.uses.is_broken() || d.uses.users().next().is_some() {
+        return false;
+    }
+    let Ok(look) = d.look_expr() else { return false };
+    let (node, _) = look.apart();
+    plain(&node, &|name| {
+        use DataType as T;
+        column(name).is_some_and(|ty| matches!(ty, T::Bool | T::Int2 | T::Int4 | T::Int8 | T::Float4 | T::Float8 | T::Numeric(..) | T::Date | T::Time(..) | T::Timestamp(..) | T::Timestamptz(..) | T::Interval(..) | T::Uuid))
+    })
+}
+
+/// `compares_no_string` of an expression; `column`: whether one of the name is of a plain type.
+fn plain(n: &Node, column: &dyn Fn(&str) -> bool) -> bool {
+    use pg_query::protobuf::{SqlValueFunctionOp, a_const::Val};
+    let all = |l: &[Node]| l.iter().all(|n| plain(n, column));
+    let one = |n: &Option<Box<Node>>| n.as_deref().is_none_or(|n| plain(n, column));
+    match n.node.as_ref() {
+        Some(NodeEnum::ColumnRef(c)) => ast::names(&c.fields).last().is_some_and(|name| column(name)),
+        // (A string that isn't cast is whatever stands beside it.)
+        Some(NodeEnum::AConst(c)) => !matches!(c.val, Some(Val::Sval(_) | Val::Bsval(_))),
+        Some(NodeEnum::TypeCast(c)) => {
+            const PLAIN: [&str; 14] = ["bool", "int2", "int4", "int8", "float4", "float8", "numeric", "date", "time", "timestamp", "timestamptz", "interval", "uuid", "boolean"];
+            let to = c.type_name.as_ref().is_some_and(|t| t.array_bounds.is_empty() && matches!(ast::names(&t.names).iter().map(String::as_str).collect::<Vec<_>>()[..], [n] | ["pg_catalog", n] if PLAIN.contains(&n)));
+            to && (matches!(c.arg.as_deref().and_then(|a| a.node.as_ref()), Some(NodeEnum::AConst(_))) || one(&c.arg))
+        }
+        Some(NodeEnum::AExpr(e)) => one(&e.lexpr) && one(&e.rexpr),
+        Some(NodeEnum::BoolExpr(e)) => all(&e.args),
+        Some(NodeEnum::NullTest(e)) => one(&e.arg),
+        Some(NodeEnum::BooleanTest(e)) => one(&e.arg),
+        Some(NodeEnum::CaseExpr(e)) => one(&e.arg) && all(&e.args) && one(&e.defresult),
+        Some(NodeEnum::CaseWhen(e)) => one(&e.expr) && one(&e.result),
+        Some(NodeEnum::CoalesceExpr(e)) => all(&e.args),
+        Some(NodeEnum::MinMaxExpr(e)) => all(&e.args),
+        Some(NodeEnum::AArrayExpr(e)) => all(&e.elements),
+        Some(NodeEnum::List(l)) => all(&l.items),
+        Some(NodeEnum::SqlvalueFunction(f)) => f.op < SqlValueFunctionOp::SvfopCurrentRole as i32,
+        Some(NodeEnum::FuncCall(f)) => ast::names(&f.funcname).last().is_some_and(|n| matches!(n.as_str(), "now" | "abs")) && all(&f.args),
+        _ => false,
+    }
+}
+
+/// The rows of what calls one of the functions `of` (`every`: of all that may compare strings) are to be looked at: CHECKs, of domains
+/// too, stored generated columns and partition keys (`Engine::validate_again`, `Engine::check_partition_order`). `virtually`: tables
+/// whose CHECKs are, whatever they call.
+fn doubt_rows(cat: &mut Catalog, of: &HashSet<u32>, every: bool, virtually: &HashSet<u32>) {
+    let calls = Calls { cat, of, every };
+    let (mut look, mut tables, mut anews, mut domains) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for d in cat.domains.values() {
+        let mut n = None;
+        for (name, _) in d.checks.iter().filter(|c| !d.invalid.contains(&c.0) && calls.theirs(&c.1, |w| (w == "value").then_some(&d.base))) {
+            n.get_or_insert_with(|| (**d).clone()).invalid.push(name.clone());
+            look.push(d.con_oids.iter().find(|c| c.0 == *name).map_or(d.oid, |c| c.1));
+        }
+        domains.extend(n);
+    }
+    for t in cat.tables.values() {
+        let theirs = |d: &Def| calls.theirs(d, |w| t.live_columns().find(|(_, c)| c.name == w).map(|(_, c)| &c.ty));
+        let class = |k: &super::partition::PartKeyCol| k.opclass.as_ref().is_some_and(|n| cat.opclasses.values().any(|o| n.ends_with(&o.name) && calls.compares(o.oid)));
+        if t.partkey.iter().flat_map(|k| &k.cols).any(|k| class(k) || k.expr.as_ref().is_some_and(&theirs)) {
+            look.push(t.oid);
+        }
+        let anew: Vec<usize> = t.live_columns().filter(|(_, c)| c.generated.as_ref().is_some_and(&theirs)).map(|(i, _)| i).collect();
+        anews.extend(anew.iter().map(|i| (t.clone(), *i)));
+        let columns = virtually.contains(&t.oid);
+        let mut n = None;
+        for (i, con) in t.constraints.iter().enumerate().filter(|(_, c)| c.validated) {
+            let doubted = match &con.kind {
+                ConstraintKind::Check { expr, .. } => columns || theirs(expr) || reads_any(t, &expr.sql, &anew),
+                ConstraintKind::NotNull { column } => anew.contains(column),
+                _ => false,
+            };
+            if doubted {
+                n.get_or_insert_with(|| (**t).clone()).constraints[i].validated = false;
+                look.push(con.oid);
+            }
+        }
+        tables.extend(n);
+    }
+    for t in tables {
+        cat.put_storage(t);
+    }
+    for d in domains {
+        cat.domains.insert(d.oid, Arc::new(d));
+    }
+    for (t, i) in anews {
+        stale(cat, &t, i, Doubt::Called);
+    }
+    for oid in look {
+        cat.recollated.entry(oid).or_insert(Doubt::Called);
+    }
+}
+
+/// As `cat`, whose definitions are settled already, comes from index key format `from`: the rows of what compares otherwise since are to
+/// be looked at, as its indexes are built again. Before format 6 any that compares strings may (a simple CASE), before 7 what calls a function whose
+/// result has another collation (`Engine::results_compare_anew`).
+pub fn compared_before(cat: &mut Catalog, from: u32) {
+    use crate::engine::Engine;
+    let results = from < 7 && Engine::results_compare_anew(cat);
+    let every = from < 6 && (results || Engine::recollated(cat, from));
+    if !every && !results {
+        return;
+    }
+    let of = calling(cat, cat.functions.values().filter(|f| brings(cat, f)).map(|f| f.oid).collect(), Vec::new(), true);
+    doubt_rows(cat, &of, every, &HashSet::new());
+}
+
+/// Whether function `f` compares something itself, or gives what a domain's collation compares by.
+fn brings(cat: &Catalog, f: &Function) -> bool {
+    let mut domains = f.ret_domain.iter().chain(f.out_domains.iter().flatten());
+    matches!(f.language.as_str(), "sql" | "plpgsql") || f.defaults.iter().any(Option::is_some) || domains.any(|d| cat.typcollation(*d).is_some())
+}
+
+/// Generated column `i` of `t` may be computed otherwise by a dump's restore than it is: its rows are tried
+/// (`Engine::validate_again`), and so is what its domains check.
+fn stale(cat: &mut Catalog, t: &Table, i: usize, doubt: Doubt) {
+    let c = &t.columns[i];
+    if c.virtual_gen {
+        return;
+    }
+    cat.recollated.entry(c.def_oid).or_insert(doubt);
+    let mut at = c.domain;
+    while let Some(mut d) = at.and_then(|o| cat.domains.get(&o)).map(|d| (**d).clone()) {
+        for (name, _) in d.checks.iter().filter(|c| !c.1.uses.is_broken()) {
+            let oid = d.con_oids.iter().find(|c| c.0 == *name).map_or(d.oid, |c| c.1);
+            if !d.invalid.contains(name) {
+                d.invalid.push(name.clone());
+                cat.recollated.entry(oid).or_insert(doubt);
+            }
+        }
+        at = d.parent;
+        cat.domains.insert(d.oid, Arc::new(d));
     }
 }

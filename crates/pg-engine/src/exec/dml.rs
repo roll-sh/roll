@@ -1366,13 +1366,16 @@ pub(crate) fn restored(t: &Arc<Table>, look: &[&crate::catalog::Constraint], ctx
 /// domain's owner.
 pub(crate) fn breaks_domain_check(d: &crate::catalog::Domain, check: &crate::catalog::Def, ctx: &ExecCtx) -> Result<bool> {
     let cat = ctx.catalog();
-    let mut columns = cat.columns_of_domain(d)?;
-    let stored = |t: &Arc<Table>| t.live_columns().filter(|(_, c)| c.generated.is_some() && !c.virtual_gen && c.domain.and_then(|o| cat.domains.get(&o)).is_some_and(|x| cat.domain_derives(x, d.oid))).map(|x| x.0).collect::<Vec<_>>();
-    for t in cat.tables.values() {
-        columns.extend(stored(t).into_iter().map(|i| (t.clone(), i)));
+    // (Those inside arrays, composites and ranges too, where an ALTER DOMAIN doesn't look.)
+    let saved = cat.views.values().filter(|v| v.materialized).filter_map(|v| cat.index_table(v.oid));
+    let mut columns = Vec::new();
+    for t in cat.tables.values().cloned().chain(saved).filter(|t| t.foreign.is_none()) {
+        for (i, c) in t.live_columns().filter(|(_, c)| !c.virtual_gen) {
+            columns.extend(cat.within(&c.ty, c.domain, d.oid, 0).map(|w| (t.clone(), i, w)));
+        }
     }
     let check = crate::sql::binder::Binder::new(ctx, Vec::new()).bind_def_at(crate::sql::binder::place::Place::Domain(&d.base, d.over()), check)?;
-    for (t, i) in columns.iter().filter(|(t, _)| t.foreign.is_none()) {
+    for (t, i, within) in &columns {
         let anew = computed_now(t, ctx).into_iter().find(|x| x.0 == *i).and_then(|x| x.1.ok());
         let start = index_prefix(t.oid, 0);
         let rows = ctx.txn.borrow().scan(&start, &prefix_end(&start));
@@ -1384,7 +1387,7 @@ pub(crate) fn breaks_domain_check(d: &crate::catalog::Domain, check: &crate::cat
                 Some(e) => crate::sql::expr::eval(e, &row, ctx).unwrap_or_else(|_| row[*i].clone()),
                 None => row[*i].clone(),
             };
-            if crate::sql::expr::eval(&check, std::slice::from_ref(&value), ctx)? == Value::Bool(false) {
+            if within.any(&value, &mut |v| Ok(crate::sql::expr::eval(&check, std::slice::from_ref(v), ctx)? == Value::Bool(false)))? {
                 return Ok(true);
             }
         }
