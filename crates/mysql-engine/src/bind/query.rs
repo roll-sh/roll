@@ -491,6 +491,7 @@ impl Binder<'_> {
                 digits::of_exists(&mut from.filter, found);
             }
         }
+        digits::keep_constants(&mut from, &mut having, &b.subqueries);
         planner::unnest(&mut from, &b.subqueries);
         from.used = over.iter().map(|e| &**e).chain(from.conditions()).flat_map(|e| e.slots()).chain(b.lent.iter().copied()).filter(|s| *s < from.width).collect();
         b.width = from.width;

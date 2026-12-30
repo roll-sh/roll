@@ -29,7 +29,7 @@
 //!
 //! [`Subquery::shown`]: crate::plan::Subquery::shown
 
-use crate::plan::{Aggregate, Expr, ExprKind, Join, Node, Op, Query, SetOp, Subquery};
+use crate::plan::{Aggregate, By, Compare, Expr, ExprKind, Join, Node, Op, Query, SetOp, Subquery};
 use crate::planner::{self, From, Item, Tree};
 use mysql_types::agg::Kinds;
 use mysql_types::types::NOT_FIXED;
@@ -59,8 +59,48 @@ pub fn as_shown_beside(e: &mut Expr, other: &Type) {
     }
 }
 
+/// **Constants of a condition**, `IF(id > 0, 1 / 3, 5.5) IN (SELECT …)`. Where a condition is asked for each row, MySQL has put its constants into values of
+/// their own before the first one, and what a choice hands on of them has the digits the choice shows. They have all of theirs where nothing is asked for
+/// each row: where IN is made a join, or NOT IN if neither side can be NULL, and where the tables' rows are known beforehand, by a whole key.
+pub fn keep_constants(from: &mut From, having: &mut [Expr], subqueries: &[Subquery]) {
+    let known = known_rows(from);
+    let choice = |left: &mut [(Expr, By)], query: usize| {
+        let (Some(s), [(e, _)]) = (subqueries.get(query), left) else { return };
+        let slots = e.slots();
+        if s.free && !matches!(s.query.root.op, Op::Set { .. }) && !slots.iter().all(|s| known.iter().any(|t| t.contains(s))) {
+            as_chosen(e);
+        }
+    };
+    let ask = |e: &mut Expr, joins: bool| {
+        let (mut e, mut not) = (e, false);
+        while matches!(e.kind, ExprKind::Not(_)) {
+            let ExprKind::Not(its) = &mut e.kind else { unreachable!("looked at") };
+            (e, not) = (its, !not);
+        }
+        if let ExprKind::Quantified { op: Compare::Eq, all: false, left, query, .. } = &e.kind && joins && let [(its, _)] = &left[..] && let Some(s) = subqueries.get(*query)
+            && !s.query.gathers && (!not || !its.nullable && !s.query.columns[0].nullable)
+        {
+            return;
+        }
+        e.change(&mut |e| if let ExprKind::Quantified { op: Compare::Eq, all: false, left, query, .. } = &mut e.kind {
+            choice(left, *query);
+        });
+    };
+    from.conditions_mut().into_iter().for_each(|e| ask(e, true));
+    having.iter_mut().for_each(|e| ask(e, false));
+}
+
+/// The slots of tables of which a condition gives a whole unique key, by constants.
+fn known_rows(f: &From) -> Vec<Range<usize>> {
+    joined(f).into_iter().filter_map(|i| {
+        let Item::Table { table, first_slot, .. } = i else { return None };
+        let constant = |e: &Expr| e.slots().is_empty() && !e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..)));
+        has_key(f, table, *first_slot, &constant).then(|| *first_slot..first_slot + table.columns.len())
+    }).collect()
+}
+
 /// A choice whose constants have the digits that it shows itself; anything else as it is.
-pub fn as_chosen(e: &mut Expr) {
+fn as_chosen(e: &mut Expr) {
     if e.ty.kind == Kind::Decimal && e.ty.scale != NOT_FIXED {
         cut_constants(e, e.ty.scale);
     }
@@ -217,14 +257,16 @@ pub fn is_from_apart(query: &Query) -> bool {
 
 /// WHERE gives a whole unique key of one of its tables, by constants or by the row around it.
 pub fn is_by_key(f: &From) -> bool {
-    joined(f).iter().any(|i| {
-        let Item::Table { table, first_slot, .. } = i else { return false };
-        let named = |id: u32| table.columns.iter().position(|c| c.id == id).is_some_and(|at| f.filter.iter().any(|c| {
-            let ExprKind::Compare(crate::plan::Compare::Eq, a, b, _) = &c.kind else { return false };
-            [(a, b), (b, a)].iter().any(|(a, b)| a.kind == ExprKind::Slot(first_slot + at) && b.slots().is_empty())
-        }));
-        table.indexes.iter().any(|i| i.is_key() && table.parts(i).iter().all(|p| p.prefix.is_none() && named(p.column)))
-    })
+    joined(f).iter().any(|i| matches!(i, Item::Table { table, first_slot, .. } if has_key(f, table, *first_slot, &|e| e.slots().is_empty())))
+}
+
+/// WHERE gives a whole unique key of this table by what `is` takes.
+fn has_key(f: &From, table: &crate::catalog::Table, first_slot: usize, is: &dyn Fn(&Expr) -> bool) -> bool {
+    let named = |id: u32| table.columns.iter().position(|c| c.id == id).is_some_and(|at| f.filter.iter().any(|c| {
+        let ExprKind::Compare(Compare::Eq, a, b, _) = &c.kind else { return false };
+        [(a, b), (b, a)].iter().any(|(a, b)| a.kind == ExprKind::Slot(first_slot + at) && is(b))
+    }));
+    table.indexes.iter().any(|i| i.is_key() && table.parts(i).iter().all(|p| p.prefix.is_none() && named(p.column)))
 }
 
 /// Whether the select list alone keeps a query from being made part of the one around it.
