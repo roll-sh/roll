@@ -1802,7 +1802,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
             biased;
             r = &mut api => (None, r.map_err(anyhow::Error::from)),
             (r, ..) = futures::future::select_all(serving) => (None, r),
-            (grace, left, since) = stop(code.as_ref(), queues.as_ref(), databases.as_ref(), &cluster, &args, &hand, &mut signals) => {
+            (grace, left, since) = stop(code.as_ref(), queues.as_ref(), &cluster, &args, &hand, &mut signals) => {
                 metrics.flush();
                 // Queue clients go while the API finishes its requests: gradually, so they don't
                 // all reconnect at once (a node alone closes them quickly, as it always did).
@@ -2015,7 +2015,7 @@ const SWITCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// SIGUSR2 is the supervisor's handover (`rolld supervise`): the next process already takes
 /// connections on the shared listeners, so this one stops accepting there at once (`hand`) and
 /// drains as on SIGTERM, without waiting for the load balancer, which keeps sending to the instance.
-async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, databases: Option<&databases::Databases>, cluster: &roll_cluster::Cluster, args: &Args, hand: &tokio::sync::watch::Sender<bool>, signals: &mut StopSignals) -> (std::time::Duration, std::time::Duration, std::time::Instant) {
+async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, cluster: &roll_cluster::Cluster, args: &Args, hand: &tokio::sync::watch::Sender<bool>, signals: &mut StopSignals) -> (std::time::Duration, std::time::Duration, std::time::Instant) {
     let handover = signals.next().await == Signal::Handover;
     let started = std::time::Instant::now();
     if handover {
@@ -2046,20 +2046,12 @@ async fn stop(code: Option<&CodeNode>, queues: Option<&queues::Queues>, database
                 info!("drained");
             }
         }
-        // Behind the edge, clients of queues and of roll mysql are the edge's connections served here: both
-        // close them gradually (they reconnect to other nodes) before the edge closes what's left.
-        if args.edge.enabled {
-            let of_queues = async {
-                if let Some(q) = queues {
-                    q.close_clients(grace()).await;
-                }
-            };
-            let of_databases = async {
-                if let Some(d) = databases {
-                    d.close_clients(grace()).await;
-                }
-            };
-            tokio::join!(of_queues, of_databases);
+        // Behind the edge, queue clients are the edge's connections served here: queues closes
+        // them gradually (they reconnect to other nodes) before the edge closes what's left.
+        if args.edge.enabled
+            && let Some(q) = queues
+        {
+            q.close_clients(grace()).await;
         }
     };
     let edge = edge::stopping(products, handover, timeout).await;

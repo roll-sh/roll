@@ -287,6 +287,41 @@ async fn who_waits_for_a_database_of_a_node_that_leaves_is_answered() {
     drop(held);
 }
 
+/// Clients ask something ten times a second, directly at a node that goes. Each of its connections ends, but while nobody waits for
+/// anything on it: a command that was sent before that has its answer. (rv-wire's)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_asks_while_a_node_goes_is_answered() {
+    let (_w, mut all, id, url) = patient_pair("mysql_asks_going").await;
+    let at = owner(&all, &id).await;
+    let mut clients = Vec::new();
+    for n in 0..40 {
+        clients.push((n, all[at].node.connect(&url).await.unwrap()));
+    }
+    let leaves = all.remove(at);
+    let asks = clients.into_iter().map(|(n, mut c)| async move {
+        let (mut rng, mut stored) = (StdRng::seed_from_u64(n as u64), Vec::new());
+        for row in n * 10_000.. {
+            let asked = Instant::now();
+            if let Err(e) = c.query_drop(format!("INSERT INTO t VALUES ({row})")).await {
+                // (A connection that had ended before says so at once.)
+                let lost = asked.elapsed() > MS * 10 && !e.to_string().contains("1053");
+                return (stored, lost.then_some((Instant::now(), row, e.to_string())));
+            }
+            stored.push(row);
+            sleep(MS * rng.gen_range(50..150)).await;
+        }
+        (stored, None)
+    });
+    let began = Instant::now();
+    let (of, ()) = tokio::join!(futures::future::join_all(asks), leaves.leave());
+    let there: BTreeSet<i64> = rows(&mut all[0].node.connect(&url).await.unwrap()).await.into_iter().collect();
+    assert!(of.iter().flat_map(|o| &o.0).all(|row| there.contains(row)), "an acknowledged row is lost");
+    let lost: Vec<_> = of.iter().filter_map(|o| o.1.as_ref()).map(|(at, row, e)| format!("after {:.1?}, stored: {}: {e}", at.duration_since(began), there.contains(row))).collect();
+    println!("ASKS {} of 40 had no answer: {lost:#?}", lost.len());
+    // (At the end of its time a node can't wait for the last.)
+    assert!(lost.len() <= 4, "{} of 40 had no answer: {lost:#?}", lost.len());
+}
+
 /// A database is to move, and a transaction holds that up: until it does, whoever logs in by another node is served
 /// where it still is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -195,6 +195,9 @@ struct Through {
     count: AtomicUsize,
     /// This node stops: each ends once nobody waits for anything on it.
     leaving: CancellationToken,
+    /// Its time is nearly over: each ends as soon as nobody waits for an answer, though its client never pauses for long. (It may
+    /// be in a transaction, which is undone. But nobody is left not knowing whether a commit was made.)
+    soon: CancellationToken,
     /// And now, whatever goes on.
     over: CancellationToken,
 }
@@ -424,7 +427,14 @@ impl Front {
             },
             () = async {
                 t.leaving.cancelled().await;
-                talk.rests(cfg.idle_grace, cfg.spread, link).await
+                let soon = async {
+                    t.soon.cancelled().await;
+                    talk.rests(Duration::ZERO, Duration::ZERO, link).await
+                };
+                tokio::select! {
+                    () = talk.rests(cfg.idle_grace, cfg.spread, link) => {}
+                    () = soon => {}
+                }
             } => {}
             () = t.over.cancelled() => {}
         }
@@ -433,11 +443,19 @@ impl Front {
     /// Before the process ends. Who waited for a database that has just left hears its next owner, by this node; and connections
     /// that pass through it have as long as its own.
     pub async fn shutdown(&self) {
+        self.shutdown_within(self.node.cfg.grace).await
+    }
+
+    /// The same, if there is less time than that.
+    pub async fn shutdown_within(&self, most: Duration) {
         let t = &self.through;
         t.leaving.cancel();
         let passing = async {
-            let until = Instant::now() + self.node.cfg.grace;
-            while t.count.load(SeqCst) > 0 && Instant::now() < until {
+            let (began, all) = (Instant::now(), self.node.cfg.grace.min(most));
+            while t.count.load(SeqCst) > 0 && began.elapsed() < all {
+                if began.elapsed() >= all * 4 / 5 {
+                    t.soon.cancel();
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             t.over.cancel();
