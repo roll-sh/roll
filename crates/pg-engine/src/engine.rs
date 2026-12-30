@@ -2206,7 +2206,8 @@ impl Engine {
     /// SQL or PL/pgSQL, whose body may call such a one. (C code compares as it always did.) Or one with a DEFAULT, in any language: that
     /// had a say in the call's collation where the call leaves it out. Or a built-in that compares and didn't take the call's collation:
     /// an operator's function by its name (`text_lt`), or a user's LANGUAGE internal one. Or if it names a range type that is asked for an
-    /// element by its bounds' order now. Yes, where what is called isn't known.
+    /// element by its bounds' order now. Or a COALESCE (format 9): it had the collation of the arguments that were left once its NULLs and
+    /// what follows a constant had gone. Yes, where what is called isn't known.
     pub(crate) fn asks_function(cat: &Catalog, d: &crate::catalog::Def) -> bool {
         use crate::catalog::depend;
         let counts = |oid: u32| {
@@ -2219,7 +2220,7 @@ impl Engine {
         let by_name = || {
             let mut words = Vec::new();
             crate::catalog::relindex::words_in(d.text(), &mut words);
-            words.iter().any(|w| crate::sql::func::opfuncs::recollated_by_name(w))
+            words.iter().any(|w| w == "coalesce" || crate::sql::func::opfuncs::recollated_by_name(w))
         };
         !d.uses.is_made()
             || d.uses.is_broken()

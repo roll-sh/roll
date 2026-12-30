@@ -143,7 +143,8 @@ pub fn with_legacy_index_keys<R>(f: impl FnOnce() -> R) -> R {
 /// 8 keys a column by a made operator class over a type's own comparison function as the type's own class does (`Catalog::class_keys`), not by the bytes;
 /// and it says format 7 again, whose rules grew after databases had been opened with it (no build with format 7 was shipped): everything since 6 is built again;
 /// 9 is the same keys again: a hash partitioned table by a made operator class has its rows where its function puts them under the key's
-/// collation (`partition::rehashed_by_class`), and what an expression has of hashbpchar goes by the collation of its call.
+/// collation (`partition::rehashed_by_class`), and what an expression has of hashbpchar goes by the collation of its call,
+/// and a COALESCE by that of all its arguments.
 pub const INDEX_KEY_FORMAT: u32 = 9;
 
 thread_local! {

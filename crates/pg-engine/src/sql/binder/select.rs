@@ -2822,6 +2822,7 @@ impl Binder<'_, '_> {
                 };
                 having = keep;
                 if let Some(w) = push {
+                    let w = self.simplify_where(w);
                     plan = optimize::add_filter(&self.cat, plan, w);
                 }
             }

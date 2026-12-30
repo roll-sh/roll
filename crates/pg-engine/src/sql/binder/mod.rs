@@ -11,7 +11,7 @@ pub(crate) mod dml;
 mod expr;
 pub(crate) use expr::{argument_values, domain_tag, numeric_const};
 pub(crate) mod fold;
-pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, body_of, conflict_of, NO_COLLATION, wants_collation, indeterminate_eq, no_collation, is_indeterminate};
+pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, body_of, conflict_of, given_of, NO_COLLATION, wants_collation, indeterminate_eq, no_collation, is_indeterminate};
 pub(crate) use expr::{check_sql_retval, sql_fn_frame};
 pub use expr::{check_folds, is_whole_row, nullable_whole_row};
 pub mod inherit;
@@ -3866,6 +3866,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         kid: &mut dyn FnMut(&Expr) -> Result<Coll>,
     ) -> Result<Coll> {
         let col = match e {
+            Expr::Collate(_, c, IMPLICIT_COLLATE) if let Some(coll) = given_of(c) => return Ok(coll),
             Expr::Collate(_, c, IMPLICIT_COLLATE) if let Some((a, b)) = conflict_of(c) => return Ok(Coll::Conflict(a.to_string(), b.to_string())),
             Expr::Collate(_, c, IMPLICIT_COLLATE) if c == NO_COLLATION => return Ok(Coll::None),
             Expr::Collate(_, c, IMPLICIT_COLLATE | OMITTED_COLLATE) => return Ok(Coll::Implicit(c.clone())),
@@ -4221,6 +4222,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             if relabel || coerced {
                 let Expr::Cast(inner, a, ..) = e else { unreachable!("matched above") };
                 return Ok(match () {
+                    // (A domain's value stays relabelled: `d::varchar::text` is of type text.)
+                    _ if relabel && a == to && self.declared_domain(&inner).is_some() => Expr::Relabel(inner, to),
                     _ if relabel && a == to => *inner,
                     _ if relabel => Expr::Cast(inner, a, to, explicit),
                     _ => Expr::Cast(inner, a.without_typmod(), to, explicit),
@@ -4782,6 +4785,14 @@ pub enum KeyCollation {
 }
 
 impl Coll {
+    /// Its name; empty: none, or they conflict.
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Coll::Implicit(c) | Coll::Explicit(c, _) => c,
+            _ => "",
+        }
+    }
+
     /// The collation as a column of a query's output carries it: implicit, and none when
     /// the inputs conflicted.
     pub(crate) fn implicit(self) -> Coll {

@@ -1181,7 +1181,7 @@ fn made_collation(colls: &[Option<String>], e: &Expr, calls: bool) -> Option<(St
         return Some((c.to_string(), false));
     }
     let made_of: Vec<&Expr> = match e {
-        Expr::Collate(_, c, _) if let Some(own) = crate::sql::binder::body_of(c) => return Some((own.to_string(), false)).filter(|(c, _)| c != "default"),
+        Expr::Collate(_, c, _) if let Some(own) = crate::sql::binder::body_of(c) => return Some((own.to_string(), false)).filter(|(c, _)| !matches!(c.as_str(), "default" | "")),
         Expr::Collate(_, c, l) if *l <= crate::sql::binder::IMPLICIT_COLLATE => {
             // (The default, too: what is under it doesn't say another, a merged function's body say.)
             return Some((c.clone(), false)).filter(|(c, _)| c != "default");

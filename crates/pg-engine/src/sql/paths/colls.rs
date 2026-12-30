@@ -28,6 +28,26 @@ pub(crate) fn plan_col_collation(p: &Plan, c: usize) -> Option<String> {
     column(p, c, Around::Planned).map(|f| f.0)
 }
 
+/// The collation of `p`'s output column `c` where that is a constant left of an expression of another collation (`binder::given_of`): its
+/// own. Empty: none.
+pub(crate) fn given_own(p: &Plan, c: usize) -> Option<String> {
+    match p {
+        Plan::Project { input, exprs } => {
+            let mut e = exprs.get(c)?;
+            while let Expr::Relabel(x, _) | Expr::Cast(x, ..) = e {
+                e = x;
+            }
+            match e {
+                Expr::Col(j, _) => given_own(input, *j),
+                Expr::Collate(_, n, _) if crate::sql::binder::given_of(n).is_some() => crate::sql::binder::body_of(n).map(str::to_string),
+                _ => None,
+            }
+        }
+        Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Barrier { input, .. } => given_own(input, c),
+        _ => None,
+    }
+}
+
 /// Whether `p`'s output column `c` has a collation `loose` says yes to, or, where the arms of a UNION ALL have different ones, one of them has.
 pub(crate) fn plan_col_any(p: &Plan, c: usize, loose: &dyn Fn(&str) -> bool) -> bool {
     if let Some(n) = plan_col_collation(p, c) {
@@ -235,7 +255,7 @@ fn expr(e: &Expr, col: &dyn Fn(usize) -> Found, around: Around) -> Found {
         // (A column's, wherever it comes from: not written here.)
         Expr::Col(c, _) => col(*c).map(|f| (f.0, false)),
         // (A merged body of a call whose arguments' conflict: its own, exprCollation of what is planned.)
-        Expr::Collate(_, c, _) if let Some(own) = crate::sql::binder::body_of(c) => Some((own.to_string(), false)),
+        Expr::Collate(_, c, _) if let Some(own) = crate::sql::binder::body_of(c) => Some((own.to_string(), false)).filter(|f| !f.0.is_empty()),
         Expr::Collate(_, c, l) => Some((c.clone(), *l > crate::sql::binder::IMPLICIT_COLLATE)),
         // (A mark on a value that has the call's.)
         Expr::CoerceToDomain(x, d) if d.tag && let Expr::Collate(_, c, ..=crate::sql::binder::IMPLICIT_COLLATE) = &**x => Some((c.clone(), false)),

@@ -4951,6 +4951,11 @@ impl Ddl<'_, '_> {
             // (The type's own said, where the column's domain has another: a column of a domain without a COLLATE has the domain's.)
             let other = || c.domain.filter(|_| ty.collatable()).and_then(|d| b.cat.typcollation(d));
             let own = || other().map(|_| ty.default_collation().unwrap_or("default").to_string());
+            // (What is planned says it: a constant that is left of an expression has its own.)
+            if ty.collatable() && let Some(n) = crate::sql::paths::colls::given_own(&bq.plan, i).filter(|n| !n.is_empty()) {
+                collations.push(Some(n).filter(|n| ty.default_collation() != Some(n.as_str())).or_else(own));
+                continue;
+            }
             let coll = b.stored_collation(c, &ty, true).or_else(|e| {
                 // (Where the call of a merged function has none its body does: it is taken from what is planned.)
                 let planned = crate::sql::paths::colls::plan_col_collation(&bq.plan, i).ok_or(e)?;

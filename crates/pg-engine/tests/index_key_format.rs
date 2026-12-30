@@ -1682,3 +1682,36 @@ fn an_index_that_asks_for_a_functions_collation_is_built_again() {
     engine.connect(3, "postgres", "postgres", "t").unwrap();
     assert_eq!(engine.index_key_format_for_test("postgres").unwrap(), pg_engine::storage::keys::INDEX_KEY_FORMAT);
 }
+
+/// What a COALESCE compares by is the collation all its arguments derive, not only of those left once a constant ends it: its indexes are built again from
+/// formats 6 to 8, and not from 9, and its CHECKs looked at.
+#[test]
+fn an_index_over_a_coalesce_is_built_again() {
+    for start in [6, 8, 9] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        engine.connect(1, "postgres", "postgres", "t").unwrap().query("CREATE DATABASE icu LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C' TEMPLATE template0").unwrap();
+        for db in ["icu", "postgres"] {
+            let mut s = engine.connect(1, db, "postgres", "t").unwrap();
+            s.query("CREATE TABLE t (i int, n text, c text COLLATE \"C\", CONSTRAINT k CHECK (coalesce(n, 'b', c) <> 'z')); INSERT INTO t SELECT x, (ARRAY['a', 'B', NULL])[1 + x % 3], 'q' FROM generate_series(1, 6) x; \
+                     CREATE INDEX t_o ON t (coalesce(n, 'b', c)); CREATE INDEX t_w ON t (i) WHERE coalesce(n, 'b', c) < 'a'; CREATE INDEX t_l ON t (lower(n)); CREATE INDEX t_n ON t (n)").unwrap();
+            drop(s);
+            engine.set_index_key_format_for_test(db, start).unwrap();
+        }
+        let mut names = engine.reencoded_indexes_for_test("icu", start).unwrap();
+        names.sort();
+        assert_eq!(names, if start < 9 { vec!["public.t_o", "public.t_w"] } else { vec![] }, "from {start}");
+        // (Where every collation sorts by bytes nothing has changed.)
+        assert_eq!(engine.reencoded_indexes_for_test("postgres", start).unwrap(), [""; 0], "from {start}");
+        engine.shutdown();
+        drop(engine);
+        let engine = open(dir.path());
+        let mut s = engine.connect(2, "icu", "postgres", "t").unwrap();
+        s.query("SET enable_seqscan = off; SET enable_sort = off").unwrap();
+        for (q, want) in [("coalesce(n, 'b', c) = 'b'", "2 5"), ("coalesce(n, 'b', c) < 'a'", "1 4"), ("coalesce(n, 'b', c) < 'a' AND i > 1", "4")] {
+            assert_eq!(rows(&mut s, &format!("SELECT string_agg(i::text, ' ' ORDER BY i) FROM t WHERE {q}")), [format!("Text({want:?})")], "from {start}: {q}");
+        }
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_index WHERE NOT indisvalid"), ["Int8(0)"]);
+        assert_eq!(rows(&mut s, "SELECT convalidated FROM pg_constraint WHERE conname = 'k'"), ["Bool(true)"]);
+    }
+}

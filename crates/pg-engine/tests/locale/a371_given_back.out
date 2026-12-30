@@ -1,0 +1,444 @@
+> CREATE DATABASE locale_gbk TEMPLATE template0 LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_gbk
+
+> CREATE COLLATION ci (provider=icu, locale='und-u-ks-level2', deterministic=false)
+-- CREATE COLLATION
+
+> CREATE TABLE t(k int, c text COLLATE "C", u text COLLATE "en-US-x-icu", n text)
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 'b', 'b', 'b'), (2, 'A', 'A', 'A'), (3, 'a', 'a', 'a'), (4, 'B', 'B', 'B'), (5, '_', '_', NULL), (6, NULL, NULL, 'x')
+-- INSERT 0 6
+
+> CREATE FUNCTION one(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION two(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $2'
+-- CREATE FUNCTION
+
+> SELECT count(*) FROM t WHERE u = two(c, u)
+count:int8
+5
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE two(c, u) = u
+count:int8
+5
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE c = two(c, u)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT count(*) FROM t WHERE u < two(c, u)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT count(*) FROM t WHERE two(c, u) = 'b'
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT count(*) FROM t FULL JOIN t z ON one(NULL::text, t.c) = z.c
+count:int8
+12
+-- SELECT 1
+
+> SELECT count(*) FROM t FULL JOIN t z ON (NULL::text COLLATE "C") = z.c
+count:int8
+12
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE (NULL::text COLLATE "C") = (u COLLATE ci)
+ERROR 42P21: collation mismatch between explicit collations "C" and "ci" (at 60)
+
+> SELECT count(*) FROM t WHERE one(NULL::text, c) = c
+count:int8
+0
+-- SELECT 1
+
+> CREATE INDEX i1 ON t (coalesce(one('b', c), now()::text))
+-- CREATE INDEX
+
+> CREATE INDEX i2 ON t (coalesce(c, one('b', c), now()::text))
+-- CREATE INDEX
+
+> CREATE INDEX i3 ON t (coalesce(c, now()::text))
+ERROR 42P17: functions in index expression must be marked IMMUTABLE
+
+> SELECT count(*) FROM t WHERE coalesce(one('b', c), n) = 'b'
+count:int8
+6
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE coalesce(one('b', c), n COLLATE ci) = 'B'
+count:int8
+6
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE coalesce(one('b', c), u) = 'b'
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT string_agg(k::text, '' ORDER BY coalesce(n, one('b', c), u COLLATE "en-US-x-icu"), k) a, string_agg(k::text, '' ORDER BY coalesce(n, 'b', u COLLATE "en-US-x-icu"), k) b, string_agg(k::text, '' ORDER BY coalesce(n, one('b', c)), k) c, string_agg(k::text, '' ORDER BY coalesce(NULL, n, NULL::text COLLATE "en-US-x-icu"), k) d FROM t
+a:text | b:text | c:text | d:text
+321546 | 321546 | 243156 | 321465
+-- SELECT 1
+
+> SELECT pg_collation_for(coalesce(one('b', c), n)), pg_collation_for(coalesce(NULL, n)), pg_collation_for(one('b', c)), pg_collation_for(coalesce(n, 'b', c)) FROM t LIMIT 1
+pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text
+"C" | "default" | "C" | "C"
+-- SELECT 1
+
+> CREATE TABLE z1 AS SELECT coalesce(one('b', c), n) a, coalesce('b', u) b, coalesce(n, 'b', c) d, one(NULL::text, c) e, coalesce(NULL, n COLLATE ci) f FROM t
+-- SELECT 6
+
+> SELECT attname, attcollation::regcollation FROM pg_attribute WHERE attrelid = 'z1'::regclass AND attnum > 0 ORDER BY attnum
+attname:name | attcollation:4191
+a | "C"
+b | "default"
+d | "C"
+e | "C"
+f | ci
+-- SELECT 5
+
+> CREATE FUNCTION nm(a text, b text) RETURNS name LANGUAGE sql IMMUTABLE AS 'SELECT $1::name'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION np(a text) RETURNS name LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN a::name; END'
+-- CREATE FUNCTION
+
+> SELECT count(*) FROM t WHERE (nm('B', 'B'))::text = u
+count:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE (np('B'))::text = u
+count:int8
+1
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE (nm('B', 'B'))::text = ANY (ARRAY(SELECT z.u FROM t z))
+count:int8
+6
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE ('B'::name)::text = u
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT pg_collation_for(nm('B', 'B')), pg_collation_for(np('B')), pg_collation_for('B'::name) FROM t LIMIT 1
+pg_collation_for:text | pg_collation_for:text | pg_collation_for:text
+"default" | "default" | "C"
+-- SELECT 1
+
+> CREATE DOMAIN dc AS text COLLATE "C" CHECK (value <> 'no')
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dv AS varchar(5) CHECK (value <> 'no')
+-- CREATE DOMAIN
+
+> ALTER TABLE t ADD d dc, ADD v dv
+-- ALTER TABLE
+
+> CREATE FUNCTION vc(a text, b text) RETURNS varchar LANGUAGE sql IMMUTABLE AS 'SELECT $1::varchar'
+-- CREATE FUNCTION
+
+> CREATE TABLE z2 AS SELECT d::varchar::text a, vc(d, n)::text b, vc(d COLLATE "en-US-x-icu", n)::text c, vc(d, d) e, v::text::varchar(5) f, v::text g, d::text::varchar::text h FROM t
+-- SELECT 6
+
+> SELECT attname, format_type(atttypid, atttypmod), attcollation::regcollation FROM pg_attribute WHERE attrelid = 'z2'::regclass AND attnum > 0 ORDER BY attnum
+attname:name | format_type:text | attcollation:4191
+a | text | "C"
+b | text | "C"
+c | text | "en-US-x-icu"
+e | character varying | "C"
+f | character varying(5) | "default"
+g | text | "default"
+h | text | "C"
+-- SELECT 7
+
+> INSERT INTO z2 VALUES ('no', 'no', 'no', 'no', 'no', 'no', 'no')
+-- INSERT 0 1
+
+> SELECT coalesce('b' COLLATE "en-US-x-icu", n COLLATE "C") FROM t
+ERROR 42P21: collation mismatch between explicit collations "en-US-x-icu" and "C" (at 46)
+
+> SELECT coalesce(NULL::text COLLATE "en-US-x-icu", n COLLATE "C") FROM t
+ERROR 42P21: collation mismatch between explicit collations "en-US-x-icu" and "C" (at 53)
+
+> SELECT count(*) FROM t WHERE coalesce(one('b' COLLATE "en-US-x-icu", 'x'), n COLLATE "C") < 'c'
+ERROR 42P21: collation mismatch between explicit collations "en-US-x-icu" and "C" (at 78)
+
+> UPDATE t SET d = n
+-- UPDATE 6
+
+> SELECT count(*) FROM t WHERE d = two(u, d)
+count:int8
+5
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE d::text = two(u, d)
+count:int8
+5
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE d = two(u, d COLLATE ci)
+count:int8
+5
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE NOT (u = two(c, u))
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT k FROM t GROUP BY k, u, c HAVING u = two(c, u) ORDER BY k
+k:int4
+1
+2
+3
+4
+5
+-- SELECT 5
+
+> SELECT k FROM t GROUP BY k, u, c HAVING u < two(c, u) ORDER BY k
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> CREATE FUNCTION pn(a text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN NULL; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION pl(a text) RETURNS text LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN a; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sl(a text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT $1 LIMIT 1'
+-- CREATE FUNCTION
+
+> SELECT count(*) FROM t FULL JOIN t z ON pn(two(t.c, pl('b'))) = z.n
+count:int8
+12
+-- SELECT 1
+
+> SELECT count(*) FROM t FULL JOIN t z ON pn('b' COLLATE "C") = z.n
+count:int8
+12
+-- SELECT 1
+
+> CREATE INDEX i4 ON t (coalesce(sl(two(c, 'zz')), n, now()::text))
+-- CREATE INDEX
+
+> SELECT count(*) FROM t WHERE pl('b' COLLATE ci) = 'B'
+count:int8
+6
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE sl('b' COLLATE ci) = 'B'
+count:int8
+6
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE pl('b' COLLATE ci) = (n COLLATE "C")
+ERROR 42P21: collation mismatch between explicit collations "ci" and "C" (at 54)
+
+> SELECT pg_collation_for(pl('b' COLLATE ci)), pg_collation_for(sl(one('b', c))) FROM t LIMIT 1
+pg_collation_for:text | pg_collation_for:text
+ci | "C"
+-- SELECT 1
+
+> CREATE FUNCTION ps(a text, b text) RETURNS text LANGUAGE plpgsql IMMUTABLE STRICT AS 'BEGIN RETURN a; END'
+-- CREATE FUNCTION
+
+> SELECT count(*) FROM t WHERE coalesce(pn('a' COLLATE ci), n) = 'B'
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE coalesce(one(n, u), pn('a' COLLATE ci)) = 'B'
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE coalesce(ps(NULL, 'b' COLLATE ci), n) = 'B'
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE coalesce(pn(one('B', n COLLATE ci)), n) = 'B'
+count:int8
+2
+-- SELECT 1
+
+> SELECT pg_collation_for(coalesce(NULL, pn('a' COLLATE ci))), pg_collation_for(ps(NULL, c)), pg_collation_for(coalesce(NULL::text COLLATE ci, NULL)) FROM t LIMIT 1
+pg_collation_for:text | pg_collation_for:text | pg_collation_for:text
+ci | "C" | ci
+-- SELECT 1
+
+> SELECT coalesce(pn('a' COLLATE ci), n COLLATE "C") FROM t
+ERROR 42P21: collation mismatch between explicit collations "ci" and "C" (at 39)
+
+> CREATE TABLE z3 AS SELECT pn('b' COLLATE "C") a, ps(NULL, c) b, ps(NULL, n) d, pl(one('b', c)) e FROM t
+-- SELECT 6
+
+> SELECT attname, attcollation::regcollation FROM pg_attribute WHERE attrelid = 'z3'::regclass AND attnum > 0 ORDER BY attnum
+attname:name | attcollation:4191
+a | "C"
+b | "C"
+d | "default"
+e | "C"
+-- SELECT 4
+
+> SELECT count(*) FROM t WHERE coalesce((NULL COLLATE ci), 'B') = n
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE coalesce('B', n COLLATE ci) = 'b'
+count:int8
+6
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE coalesce(one(upper(NULL), c), 'b') = u
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT count(*) FROM t WHERE coalesce(coalesce((NULL COLLATE "C"), 'b'), n COLLATE ci) = 'B'
+ERROR 42P21: collation mismatch between explicit collations "C" and "ci" (at 76)
+
+> SELECT count(*) FROM t WHERE coalesce(coalesce((NULL COLLATE ci), 'b'), n) = 'B'
+count:int8
+6
+-- SELECT 1
+
+> SELECT string_agg(k::text, '' ORDER BY coalesce(n, coalesce(NULL COLLATE "en-US-x-icu", 'a')), k) FROM t
+string_agg:text
+352146
+-- SELECT 1
+
+> SELECT pg_collation_for(coalesce('b', n COLLATE ci)), pg_collation_for(coalesce('b', c)), pg_collation_for(coalesce((NULL COLLATE ci), 'b')), pg_collation_for(coalesce('b', n)) FROM t LIMIT 1
+pg_collation_for:text | pg_collation_for:text | pg_collation_for:text | pg_collation_for:text
+ci | "C" | ci | "default"
+-- SELECT 1
+
+> CREATE TABLE z4 AS SELECT coalesce('b', n COLLATE ci) a, coalesce('b', c) b, coalesce(one('b', c), n COLLATE ci) d, coalesce(one(NULL, c), 'b') e, coalesce(n, 'b', c) f, coalesce(one(NULL, c), NULL) g, one(coalesce('b', c), c) h FROM t ORDER BY k
+-- SELECT 6
+
+> SELECT attname, attcollation::regcollation FROM pg_attribute WHERE attrelid = 'z4'::regclass AND attnum > 0 ORDER BY attnum
+attname:name | attcollation:4191
+a | "default"
+b | "default"
+d | "C"
+e | "default"
+f | "C"
+g | "C"
+h | "C"
+-- SELECT 7
+
+> CREATE TABLE z5 AS SELECT one(coalesce(u, c), c) a FROM t
+ERROR 42P22: no collation was derived for column "a" with collatable type text
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> CREATE TABLE z5 AS SELECT coalesce(u, one(NULL, c)) a FROM t
+ERROR 42P22: no collation was derived for column "a" with collatable type text
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> CREATE TABLE z5 AS SELECT one(lower(two(c, u)), c) a FROM t
+ERROR 42P22: no collation was derived for column "a" with collatable type text
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> CREATE TABLE z5 AS SELECT one(two(c, u), c) a FROM t
+-- SELECT 6
+
+> SELECT coalesce('b', c) || 'x', (coalesce('b', c) || 'x')::varchar(1), upper(coalesce('b', n COLLATE ci)) FROM t LIMIT 1
+?column?:text | varchar:varchar | upper:text
+bx | b | B
+-- SELECT 1
+
+> CREATE TABLE z6 AS SELECT coalesce(pn(two(c, NULL)), NULL, one('b', 'x')) a, coalesce(sl((NULL::text COLLATE "C")::varchar::text), one('B' || 'b', n COLLATE ci)) b, coalesce(one(NULL, u)) d, coalesce(NULL, one(NULL, n COLLATE ci)) e, ps(one(NULL, c), 'x') f, pl(one(NULL, u)) g FROM t
+ERROR 42P21: collation mismatch between explicit collations "C" and "ci" (at 150)
+
+> SELECT attname, attcollation::regcollation FROM pg_attribute WHERE attrelid = 'z6'::regclass AND attnum > 0 ORDER BY attnum
+ERROR 42P01: relation "z6" does not exist (at 79)
+
+> CREATE TABLE z7 AS SELECT coalesce(one(NULL, c), one(NULL, u)) a FROM t
+ERROR 42P22: no collation was derived for column "a" with collatable type text
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT count(*) FROM t WHERE coalesce(pl(one(NULL, n COLLATE ci)), 'b') = 'B'
+count:int8
+6
+-- SELECT 1
+
+> CREATE VIEW v1 AS SELECT k, coalesce(pl(NULL COLLATE "en-US-x-icu"), n) a FROM t
+-- CREATE VIEW
+
+> CREATE VIEW v2 AS SELECT k, coalesce(sl(NULL COLLATE "en-US-x-icu"), sl(n)) a, pl('b' COLLATE ci) b, ps(NULL COLLATE ci, 'x') d FROM t
+-- CREATE VIEW
+
+> SELECT string_agg(k::text, ',' ORDER BY a, k) FROM v1
+string_agg:text
+3,2,1,4,6,5
+-- SELECT 1
+
+> SELECT string_agg(k::text, ',' ORDER BY a, k) FROM v2
+string_agg:text
+3,2,1,4,6,5
+-- SELECT 1
+
+> SELECT string_agg(k::text, ',' ORDER BY a, k) FROM (SELECT k, coalesce(pl(NULL COLLATE "en-US-x-icu"), sl(n)) a FROM t) s
+string_agg:text
+3,2,1,4,6,5
+-- SELECT 1
+
+> SELECT string_agg(k::text, ',' ORDER BY a, k) FROM (SELECT k, coalesce(pl(NULL COLLATE "en-US-x-icu"), n) a FROM t OFFSET 0) s
+string_agg:text
+3,2,1,4,6,5
+-- SELECT 1
+
+> SELECT count(*) FROM v2 WHERE b = 'B'
+count:int8
+6
+-- SELECT 1
+
+> SELECT count(*) FROM v1 WHERE a < 'a'
+count:int8
+0
+-- SELECT 1
+
+> SELECT attrelid::regclass, attname, attcollation::regcollation FROM pg_attribute WHERE attrelid IN ('v1'::regclass, 'v2'::regclass) AND attnum > 1 ORDER BY 1, attnum
+attrelid:regclass | attname:name | attcollation:4191
+v1 | a | "en-US-x-icu"
+v2 | a | "en-US-x-icu"
+v2 | b | ci
+v2 | d | ci
+-- SELECT 4
+
+> PREPARE q AS SELECT string_agg(k::text, ',' ORDER BY a, k) FROM (SELECT k, coalesce(pl(NULL COLLATE "en-US-x-icu"), n) a FROM t) s
+-- PREPARE
+
+> EXECUTE q
+string_agg:text
+3,2,1,4,6,5
+-- SELECT 1
+
+> EXECUTE q
+string_agg:text
+3,2,1,4,6,5
+-- SELECT 1
+
+> CREATE FUNCTION bo(a text) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT coalesce($1, ''b'') = ''B'' LIMIT 1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION bp(a text) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN coalesce(a, ''b'') = ''B''; END'
+-- CREATE FUNCTION
+
+> SELECT bo(NULL COLLATE ci), bo('b' COLLATE ci), bo(NULL), bo('b'), bo(one(NULL, n COLLATE ci)), bp(NULL COLLATE ci), bp('b' COLLATE ci), bp(NULL), bp('b'), bp(one(NULL, n COLLATE ci)) FROM t LIMIT 1
+bo:bool | bo:bool | bo:bool | bo:bool | bo:bool | bp:bool | bp:bool | bp:bool | bp:bool | bp:bool
+t | t | f | f | t | t | t | f | f | t
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE bo(NULL COLLATE ci) AND bp('b' COLLATE ci) AND NOT bp('b' COLLATE "C")
+count:int8
+6
+-- SELECT 1
+
