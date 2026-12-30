@@ -66,6 +66,7 @@ pub(crate) enum Target {
 pub(crate) struct RouterRef {
     pub key: String,
     pub handle: Weak<QueueHandle>,
+    pub shared: Arc<QueueShared>,
     pub ctl: mpsc::UnboundedSender<Ctl>,
     /// The owner's node, while the queue runs elsewhere.
     pub remote: Mutex<Option<Arc<Peer>>>,
@@ -445,7 +446,7 @@ impl Router {
             _ => (None, None),
         };
         let handle = Arc::new(handle);
-        let rref = Arc::new(RouterRef { key: key.clone(), handle: Arc::downgrade(&handle), ctl: ctl_tx.clone(), remote: Mutex::new(None), missing: AtomicU32::new(0), ended: watch::channel(false).0 });
+        let rref = Arc::new(RouterRef { key: key.clone(), handle: Arc::downgrade(&handle), shared: shared.clone(), ctl: ctl_tx.clone(), remote: Mutex::new(None), missing: AtomicU32::new(0), ended: watch::channel(false).0 });
         let host = start.host.clone();
         let mut r = Router {
             key,
@@ -780,8 +781,8 @@ impl Router {
                         }
                     }
                     Some(Ctl::Release { epoch }) => {
-                        if self.tenure.as_ref().is_some_and(|t| t.guard.epoch() == epoch) {
-                            self.release().await;
+                        if self.tenure.as_ref().is_some_and(|t| t.guard.epoch() == epoch) && self.release(&mut rx).await {
+                            break;
                         }
                     }
                 },
@@ -825,10 +826,19 @@ impl Router {
             // Only a deleted queue gives its lease up for good: the log of a queue that still
             // exists refuses lease epochs older than its last owner's, and a deleted lease starts
             // over at 1. (A new queue of the same name has a new log.)
-            let deleted = deleted || self.shared.deleted.load(Ordering::Acquire);
-            if self.tenure.take().is_some() && deleted {
-                c.nodes.retire(&self.key);
+            if deleted || self.shared.deleted.load(Ordering::Acquire) {
+                // For as long as the queue's row is there, another node would take the lease and open it.
+                if self.tenure.is_some() {
+                    self.shared.row_settled(Duration::from_secs(1)).await;
+                }
+                // Said before it lets go: the lease may be on its way to another node already. (Whoever has only
+                // just got it has no tenure yet.) If the queue has been declared anew, the lease is that one's.
+                let routers = c.routers.read();
+                if !routers.contains_key(&self.key) {
+                    c.nodes.retire(&self.key);
+                }
             }
+            self.tenure = None;
         }
         self.target = Target::None;
         self.shared.deleted.store(true, Ordering::Release);
@@ -910,23 +920,36 @@ impl Router {
 
     /// The lease is moving: pause deliveries, let in-flight acks and dead letters land, stop the actor (its log
     /// flushed and closed), then let go of the lease, so the next owner starts from everything
-    /// this one confirmed. Consumers on other nodes are told to subscribe again.
-    async fn release(&mut self) {
-        let Some(c) = self.cluster() else { return };
+    /// this one confirmed. Consumers on other nodes are told to subscribe again. True when the router
+    /// should stop.
+    async fn release(&mut self, rx: &mut mpsc::Receiver<QueueCmd>) -> bool {
+        let Some(c) = self.cluster() else { return false };
         let Target::Local(o) = self.target.clone() else {
             self.tenure = None;
-            return;
+            return false;
         };
         o.paused.store(true, Ordering::Release);
-        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
-        let shared = &o.inner.shared;
-        let busy = || shared.unacked.load(Ordering::Relaxed) > 0 || shared.leaving.load(Ordering::Relaxed) > shared.stuck.load(Ordering::Relaxed);
-        while busy() && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let shared = o.inner.shared.clone();
+        let letters = || shared.leaving.load(Ordering::Relaxed) > shared.stuck.load(Ordering::Relaxed);
+        let mut held = Vec::new();
+        let ends = self.serve_while(rx, &mut held, Duration::from_millis(1200), || shared.unacked.load(Ordering::Acquire) > 0 || letters()).await;
+        // A deleted queue has no next owner. (Its clients may hold on to it for long, so this doesn't wait for
+        // them to let go.)
+        if ends || self.shared.deleted.load(Ordering::Acquire) {
+            return true;
         }
         c.owned.write().remove(&self.key);
         c.notify_moved(&self.key);
+        // Nothing comes from other nodes any more: the last letters arrive.
+        let ends = self.serve_while(rx, &mut held, Duration::from_millis(300), letters).await;
+        if ends || self.shared.deleted.load(Ordering::Acquire) {
+            return true;
+        }
         o.inner.stop().await;
+        // A deletion that was under way is done now.
+        if self.shared.deleted.load(Ordering::Acquire) {
+            return true;
+        }
         if self.start.durable {
             let _ = tokio::time::timeout(Duration::from_secs(10), c.broker_logs().released(&self.start.log_key)).await;
         }
@@ -934,6 +957,39 @@ impl Router {
         info!(queue = %self.key, "queue handed off");
         self.target = Target::None;
         let _ = self.resolve(false).await;
+        for cmd in held {
+            if self.handle(cmd).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Go on with the queue here for as long as it's `busy`, but no longer than that: what it waits for may
+    /// come through this router, as acks of this node's clients do, and letters that go back to the queue.
+    /// Whoever wants a message gets it from the next owner (`held`), or its ack would come too late. (What a
+    /// client sends without waiting for that answer can overtake it.) True when the router should stop.
+    async fn serve_while(&mut self, rx: &mut mpsc::Receiver<QueueCmd>, held: &mut Vec<QueueCmd>, most: Duration, busy: impl Fn() -> bool) -> bool {
+        let until = tokio::time::Instant::now() + most;
+        while busy() && !self.shared.deleted.load(Ordering::Acquire) && tokio::time::Instant::now() < until {
+            let cmd = match tokio::time::timeout(Duration::from_millis(20), rx.recv()).await {
+                Ok(Some(cmd)) => cmd,
+                Ok(None) => return true,
+                Err(_) => continue,
+            };
+            match &cmd {
+                QueueCmd::Get { .. } | QueueCmd::Lease { .. } => {
+                    held.push(cmd);
+                    continue;
+                }
+                QueueCmd::ChannelClosed { channel: closed } => held.retain(|c| !matches!(c, QueueCmd::Get { channel, .. } if channel == closed)),
+                _ => {}
+            }
+            if self.handle(cmd).await {
+                return true;
+            }
+        }
+        false
     }
 
     /// Ask the owner, retrying through the router mailbox if the queue moved.

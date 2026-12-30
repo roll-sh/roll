@@ -255,6 +255,19 @@ impl QueueShared {
         self.deleted.store(true, Ordering::Release);
     }
 
+    /// It's deleted here: wait until its row is, too, or can't be, but no longer than that. Nor when it's given
+    /// up: whoever starts a queue of this name here waits for this one to end.
+    pub async fn row_settled(&self, most: std::time::Duration) {
+        let (mut gone, mut stopping) = (self.row_gone.subscribe(), self.stopping.subscribe());
+        let settled = async {
+            tokio::select! {
+                _ = gone.wait_for(|g| g.is_some()) => {}
+                _ = stopping.wait_for(|s| *s) => {}
+            }
+        };
+        let _ = tokio::time::timeout(most, settled).await;
+    }
+
     /// Whoever looks for the queue's owner stops looking.
     pub fn give_up(&self) {
         self.stopping.send_replace(true);
