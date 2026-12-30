@@ -467,6 +467,40 @@ fn rows_that_compare_otherwise_since_are_looked_at() {
     }
 }
 
+/// Whatever compares otherwise since index key format 6: no constraint is VALID over a row that breaks it, no domain refuses a value
+/// that is stored under it, and a query by a partition key finds what a look at every partition finds. (By a built-in function that is
+/// called by its name, as a user's own, or by a user's operator. It holds while those compare as they did, too: what changes that has
+/// to be doubted by the upgrade, `old_defs::Calls::theirs`.)
+#[test]
+fn no_constraint_stays_valid_over_a_row_that_breaks_it() {
+    let dir = unpack("old_called");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let mut wrong = Vec::new();
+    for (table, check) in [("named", "text_lt(d, 'b')"), ("own", "mine(d, 'b')"), ("oper", "d ### 'b'"), ("gen", "case when text_lt(d, 'b') then 1 else 2 end = 1")] {
+        let valid = ask(&mut s, &format!("SELECT convalidated FROM pg_constraint WHERE conname = 'k' AND conrelid = '{table}'::regclass"));
+        let breaking = ask(&mut s, &format!("SELECT count(*) FROM {table} WHERE NOT ({check})"));
+        if valid == "true" && breaking != "0" {
+            wrong.push(format!("{table}: VALID, {breaking} rows break it"));
+        }
+    }
+    if ask(&mut s, "SELECT convalidated FROM pg_constraint WHERE conname = 'kd'") == "true" {
+        for value in ["Z", "a"] {
+            if ask(&mut s, &format!("SELECT '{value}'::text::dn IS NOT NULL")) != "true" {
+                wrong.push(format!("domain dn: VALID, refuses {value}"));
+            }
+        }
+    }
+    let by_key = "SELECT count(*) FROM keyed WHERE NOT text_lt(d, 'b')";
+    let pruned = ask(&mut s, by_key);
+    s.query("SET enable_partition_pruning = off").unwrap();
+    let all = ask(&mut s, by_key);
+    if pruned != all {
+        wrong.push(format!("keyed: {pruned} rows by the key, {all} in all partitions"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Older builds called what fits best at each use, also what was made after the definition. Each means what it was made with
 /// again, and what the other computed is not taken for its: indexes and partitions find the rows, a unique index refuses a
 /// duplicate, and a CHECK that a row breaks is NOT VALID.

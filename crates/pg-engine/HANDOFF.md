@@ -51384,6 +51384,8 @@ Another, too: `pg_partitioned_table.partclass` (and pg_opclass joined to it) doe
 
 ### Rows are looked at from index key format 6 too (agent 367, cand/a367-86, 2026-12-30)
 
+This matters from format 5 as much, which real databases have: there a CHECK with a simple CASE over a collation, or over a stored column with one, stayed VALID over rows that break it, for it calls no function. Test `no_constraint_stays_valid_over_a_row_that_breaks_it` has to go on holding when more comes to compare otherwise: whatever changes a comparison is named in `old_defs::Calls::theirs`.
+
 An upgrade tried the rows of CHECKs, stored generated columns, domains and partition keys only where it settled the definitions too (`old_defs::upgrade`). A database of index key format 6 has them settled, so nothing was looked at: a CHECK stayed VALID over rows that break it now, and a partition key lost rows by pruning. `old_defs::compared_before` marks them as the index key upgrade begins, by the rule its rebuilds go by: before format 7 what calls a function whose result may compare otherwise, before 6 every expression that may compare strings (a simple CASE). A domain's values are looked for inside arrays, composites and ranges too (`Catalog::within`): ALTER DOMAIN .. VALIDATE refuses those columns, so a sound constraint left NOT VALID would stay so for good. What later changes how a stored expression compares needs a new `INDEX_KEY_FORMAT`, and has to be named there.
 
 ### One report of an upgrade (agent 367, cand/a367-78, 2026-12-29)
