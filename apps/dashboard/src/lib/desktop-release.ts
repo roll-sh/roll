@@ -1,7 +1,7 @@
 /** The desktop app's newest release, as its feed's `latest.json` says (apps/desktop/scripts/feed.ts). */
+import type { DesktopOs } from "./desktop-os";
 import { GITHUB_REPO } from "./own-stars";
 
-export type DesktopOs = "mac" | "win" | "linux";
 export type DesktopChip = "arm64" | "x64";
 /** How a Linux takes the app: its own package, or the file that runs on any. */
 export type LinuxKind = "arch" | "debian" | "fedora" | "any";
@@ -40,15 +40,6 @@ export function pickDownload(all: DesktopDownload[], os: DesktopOs, chip: Deskto
   const kind = own.filter((d) => !d.linux || d.linux === linux);
   const from = kind.length ? kind : own;
   return from.find((d) => d.chip === chip) ?? from[0];
-}
-
-/** The computer a browser runs on; null on a phone or a tablet, which the app isn't for. Uses nothing outside itself: the page's head runs its text (`OS_MARK`). */
-export function desktopOs(userAgent: string, touchPoints = 0): DesktopOs | null {
-  if (/iPhone|iPad|Android/.test(userAgent)) return null;
-  // An iPad says it's a Mac; no Mac has a touch screen.
-  if (/Macintosh/.test(userAgent)) return touchPoints > 1 ? null : "mac";
-  if (/Windows/.test(userAgent)) return "win";
-  return /Linux|X11/.test(userAgent) ? "linux" : null;
 }
 
 /** The Linux a browser names. Most name none, and then it's any. */

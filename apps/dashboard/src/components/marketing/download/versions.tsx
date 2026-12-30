@@ -1,5 +1,6 @@
 import { ArrowDownToLine } from "lucide-react";
-import type { DesktopChip, DesktopDownload, DesktopOs, LinuxKind } from "@/lib/desktop-release";
+import type { DesktopOs } from "@/lib/desktop-os";
+import type { DesktopChip, DesktopDownload, LinuxKind } from "@/lib/desktop-release";
 
 export const SYSTEMS: { os: DesktopOs; name: string; needs: string }[] = [
   { os: "mac", name: "macOS", needs: "macOS 13 or later" },

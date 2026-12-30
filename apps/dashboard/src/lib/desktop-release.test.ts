@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
-import { desktopChip, desktopDownloads, desktopOs, linuxKind, parseRelease, pickDownload } from "./desktop-release";
+import { desktopOs } from "./desktop-os";
+import { desktopChip, desktopDownloads, linuxKind, parseRelease, pickDownload } from "./desktop-release";
 
 const NAMES = [
   "mac-arm64.dmg", "mac-x64.dmg", "win-x64.exe", "win-arm64.exe",

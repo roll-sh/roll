@@ -1,7 +1,8 @@
 import { renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emptyData, type AgentsData } from "./agents-store";
-import { DESKTOP_MARK, OS_MARK, sidebarHidden, toggleSidebar } from "./desktop-frame";
+import { DESKTOP_MARK, sidebarHidden, toggleSidebar } from "./desktop-frame";
+import { osMark } from "./desktop-os";
 import { useDesktop, type DeepLink, type RollDesktop } from "./desktop";
 import { approval, machine, M1, thread } from "@/test/agents";
 
@@ -28,7 +29,7 @@ describe("the desktop app's frame", () => {
     const on = (userAgent: string) => {
       delete html.dataset.os;
       vi.stubGlobal("navigator", { userAgent, maxTouchPoints: 0 });
-      new Function(OS_MARK)();
+      new Function(osMark())();
       vi.unstubAllGlobals();
       return html.dataset.os;
     };

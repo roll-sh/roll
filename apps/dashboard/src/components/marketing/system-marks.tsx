@@ -1,4 +1,4 @@
-import type { DesktopOs } from "@/lib/desktop-release";
+import type { DesktopOs } from "@/lib/desktop-os";
 
 /** The computer systems' logos: Apple's and Linux's are the text's colour, Windows' its own. Apple's and Linux's paths from simple-icons (CC0). */
 const PATHS: Record<DesktopOs, string> = {
@@ -15,7 +15,7 @@ export function SystemMark({ os, className = "" }: { os: DesktopOs; className?: 
   );
 }
 
-/** The visitor's own system's logo, chosen by `html[data-os]` before the first paint (`OS_MARK`). Nothing on a phone. */
+/** The visitor's own system's logo, chosen by `html[data-os]` before the first paint (`osMark`). Nothing on a phone. */
 export function OwnSystemMark({ className = "" }: { className?: string }) {
   return (
     <>

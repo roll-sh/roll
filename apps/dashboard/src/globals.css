@@ -74,7 +74,7 @@
 
 /* The desktop app (lib/desktop-frame.ts marks the document before the first paint). */
 @custom-variant desktop (html[data-desktop] &);
-/* The computer the visitor is on, marked before the first paint (OS_MARK); none of these on a phone. */
+/* The computer the visitor is on, marked before the first paint (osMark); none of these on a phone. */
 @custom-variant computer (html[data-os] &);
 @custom-variant os-mac (html[data-os="mac"] &);
 @custom-variant os-win (html[data-os="win"] &);

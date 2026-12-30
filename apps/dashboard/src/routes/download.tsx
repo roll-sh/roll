@@ -5,7 +5,8 @@ import { Installer } from "@/components/marketing/download/installer";
 import { CHIPS, EveryVersion } from "@/components/marketing/download/versions";
 import { InstallCommand } from "@/components/marketing/install";
 import { WRAP } from "@/components/marketing/layout";
-import { desktopChip, desktopDownloads, desktopOs, linuxKind, pickDownload, type DesktopChip, type DesktopOs, type LinuxKind } from "@/lib/desktop-release";
+import { desktopOs, type DesktopOs } from "@/lib/desktop-os";
+import { desktopChip, desktopDownloads, linuxKind, pickDownload, type DesktopChip, type LinuxKind } from "@/lib/desktop-release";
 import { pageHead } from "@/lib/head";
 
 export const Route = createFileRoute("/download")({
