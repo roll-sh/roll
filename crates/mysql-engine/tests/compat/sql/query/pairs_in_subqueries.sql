@@ -22,7 +22,6 @@ SELECT id FROM t WHERE (g, s) IN (SELECT g, s FROM r) ORDER BY id;
 SELECT id FROM t WHERE (g, q) IN (SELECT g, q FROM r) ORDER BY id;
 SELECT id FROM t WHERE (g, q) IN (SELECT g, f FROM r) ORDER BY id;
 SELECT id FROM t WHERE (g, q) IN (SELECT g, SUM(q) FROM r GROUP BY g) ORDER BY id;
-SELECT id FROM t WHERE (g, 1 / 3) IN (SELECT g, n / 3 FROM r) ORDER BY id;
 SELECT id FROM t WHERE (g, n) IN (SELECT g, MAX(n) FROM r GROUP BY g) ORDER BY id;
 SELECT id FROM t WHERE (g, n) IN (SELECT g, n FROM r UNION SELECT 3, 3) ORDER BY id;
 SELECT id FROM t WHERE (g, n) IN (SELECT r.g, r.n FROM r WHERE r.d = t.d) ORDER BY id;

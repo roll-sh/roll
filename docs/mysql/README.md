@@ -813,6 +813,8 @@ in both.
   join or a second subquery, in HAVING with a LIMIT; and where a text is handed on beside the quotient. So it can over tables of one to four rows,
   and beside a list of constants for the row, `t.id IN (4, 5) AND IF(t.g > 3, 1 / 3, t.q4) NOT IN (SELECT ROUND(c / d, 4) …)`. The answers differ only if the quotient has more digits
   than it shows, as 1 / 3 has. To avoid it, round both sides, `ROUND(IF(…), 4) NOT IN (SELECT ROUND(c / d, 4) …)`, or compare the columns.
+- **A constant quotient in a pair**, `(g, 1 / 3) IN (SELECT g, n / 3 FROM r)`: MySQL compares the digits that both sides show and finds the rows, here all digits
+  count and none is found. For a single column it's right. To avoid it, `(g, ROUND(1 / 3, 4)) IN (SELECT g, ROUND(n / 3, 4) …)`.
 - **A UNION that reads the row around it, with a text sent for a branch**, `0.3333 IN (SELECT a / b FROM r WHERE r.g = t.g UNION SELECT ?)`: MySQL compares the digits
   that `a / b` shows, and here all of them count. (With DISTINCT or GROUP BY in that branch all of them count there too.)
 - **An UPDATE that looks for a text among cut quotients**, `UPDATE t SET z = 1 WHERE v IN (SELECT a / b FROM r UNION SELECT 'none')` with 100000067 / 7 in `r`: if `t`
