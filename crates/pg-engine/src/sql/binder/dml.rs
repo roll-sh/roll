@@ -399,9 +399,17 @@ impl Binder<'_, '_> {
         // (While a row is checked, that context is there: a notice has it now or never.)
         let frames = (!self.for_a_row).then(|| std::mem::take(&mut *sess.frames.borrow_mut()));
         let r = f(self);
-        if let Some(frames) = frames {
-            *sess.frames.borrow_mut() = frames;
-        }
+        let r = match frames {
+            Some(frames) => {
+                *sess.frames.borrow_mut() = frames;
+                // (It gets the lines of what runs where it is raised, a row's or the statement's.)
+                r.map_err(|mut e| {
+                    e.stacked = false;
+                    e
+                })
+            }
+            None => r,
+        };
         (self.fold_err, self.defer_fold, self.in_check) = (folds, defer, outer);
         match r {
             Err(e) if of_the_definition(&e) => {

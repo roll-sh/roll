@@ -165,3 +165,12 @@ update app.d set c = 3 where c = 1;
 update app.n set e = 2;
 select c from app.d order by c;
 drop schema app cascade;
+-- The CONTEXT of a domain's CHECK that fails before it sees a value.
+reset search_path;
+create function ctx_fails(int) returns int language plpgsql immutable as 'begin raise ''ctx fails''; end';
+create domain ctx_d as int check (value > ctx_fails(0));
+create table ctx_t(k ctx_d);
+create function ctx_ins() returns void language plpgsql as 'begin insert into ctx_t values (1); end';
+insert into ctx_t values (1);
+select ctx_ins();
+do 'begin execute ''insert into ctx_t values (1)''; end';

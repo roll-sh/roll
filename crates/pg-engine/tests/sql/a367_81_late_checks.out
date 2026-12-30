@@ -472,3 +472,34 @@ DETAIL: drop cascades to function app.im(integer)
 DETAIL: drop cascades to table app.a6
 -- DROP SCHEMA
 
+> reset search_path
+-- RESET
+
+> create function ctx_fails(int) returns int language plpgsql immutable as 'begin raise ''ctx fails''; end'
+-- CREATE FUNCTION
+
+> create domain ctx_d as int check (value > ctx_fails(0))
+-- CREATE DOMAIN
+
+> create table ctx_t(k ctx_d)
+-- CREATE TABLE
+
+> create function ctx_ins() returns void language plpgsql as 'begin insert into ctx_t values (1); end'
+-- CREATE FUNCTION
+
+> insert into ctx_t values (1)
+ERROR P0001: ctx fails
+CONTEXT: PL/pgSQL function ctx_fails(integer) line 1 at RAISE
+
+> select ctx_ins()
+ERROR P0001: ctx fails
+CONTEXT: PL/pgSQL function ctx_fails(integer) line 1 at RAISE
+CONTEXT: SQL statement "insert into ctx_t values (1)"
+CONTEXT: PL/pgSQL function ctx_ins() line 1 at SQL statement
+
+> do 'begin execute ''insert into ctx_t values (1)''; end'
+ERROR P0001: ctx fails
+CONTEXT: PL/pgSQL function ctx_fails(integer) line 1 at RAISE
+CONTEXT: SQL statement "insert into ctx_t values (1)"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at EXECUTE
+
