@@ -252,7 +252,8 @@ struct St {
     linked: Option<u64>,
     /// `first` moved without the epoch marker saying so yet (written at the next flush).
     first_dirty: bool,
-    /// Objects before `first`. They're deleted once `epoch` says where the log starts.
+    /// Objects before `first`. They're deleted once `epoch` says so: whoever opens the log before
+    /// that starts further ahead, and has to find what was settled together with its settles.
     cut: Vec<Obj>,
 }
 
@@ -442,7 +443,7 @@ async fn read_marker(ctx: &Ctx, dir: &Path) -> anyhow::Result<(Marker, Option<Up
 }
 
 /// Replace the marker last seen as `known`. If somebody else wrote it since, a later owner's stands:
-/// `Ok(Err(epoch))`. Of an earlier one's the start is taken over.
+/// `Ok(Err(epoch))`. Of an earlier one's the start is kept, since what's before it may be deleted.
 async fn write_marker(ctx: &Ctx, dir: &Path, known: &mut Option<UpdateVersion>, mut marker: Marker) -> anyhow::Result<Result<Marker, u64>> {
     let path = dir.clone().join("epoch");
     for _ in 0..10 {
@@ -471,7 +472,7 @@ async fn write_marker(ctx: &Ctx, dir: &Path, known: &mut Option<UpdateVersion>, 
                     // Ours: it landed and the answer got lost.
                     return Ok(Ok(found));
                 }
-                // The last word of the owner before us.
+                // The last word of the owner before us: what it cut is cut.
                 marker.first = marker.first.max(found.first);
             }
             Err(e) => return Err(e).context("write epoch marker"),
@@ -498,7 +499,7 @@ struct Seen {
     gap: Option<(u64, u64)>,
 }
 
-/// List a log, keeping only objects of which each starts and ends later than the one before. Reading
+/// List a log, leaving only objects of which each starts and ends later than the one before. Reading
 /// goes by where they start: the last one that starts before an entry has to have it. More can be
 /// there: a writer that still runs writes down in one object what somebody else copies record by record
 /// from its stream, or has merged by then.
@@ -604,7 +605,7 @@ async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc
     let heads = Heads::default();
     // Side by side. An object that goes meanwhile has the log looked at again.
     let ((marker, mut version), seen) = tokio::try_join!(read_marker(&ctx, &dir), look_at(&ctx, &dir, &heads))?;
-    // The older of the two answers doesn't count: then the log is listed once more.
+    // A start behind the end of the list means that the list is the older one: somebody wrote since.
     let mut seen = Some(seen).filter(|s| s.end >= marker.first);
     let writer = mq_core::rand_u64();
     let mut last_epoch = marker.epoch;
@@ -673,7 +674,7 @@ async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc
     if marker.first > tail {
         bail!("{key} was cut at {} while it was opened at {tail}", marker.first);
     }
-    // Behind our claim only a later owner writes: the log is theirs.
+    // Behind our claim only a later owner writes, and nothing of theirs is ours to tidy up.
     if seen.end > tail + 1 {
         bail!("{key} was taken over while it was opened at {tail}");
     }
@@ -1030,7 +1031,8 @@ async fn copy_again(ctx: &Ctx, left: &Left, key: &str, share: &Share, dir: &Path
             objects.push(object);
         }
     }
-    // All of it before the first is copied: its writer may still run, and write the log meanwhile.
+    // All of it before the first is copied: if its writer writes the log meanwhile and deletes some of
+    // these, then what's copied and what isn't would lie across each other.
     let mut recs = Vec::new();
     let mut gets = futures_util::stream::iter(objects.into_iter().map(|o| get_stream_object(ctx, left.objects[o as usize].1.clone()))).buffered(4);
     while let Some(data) = gets.try_next().await? {
@@ -1233,7 +1235,8 @@ async fn delete_stream_objects(ctx: &Ctx, paths: Vec<Path>) {
 ///
 /// Each record gets an object of its own, never several one: another node may be doing the same,
 /// and then all the objects of one are the other's, too. The log is listed here, after the records
-/// were read. `heads` learns of the objects that are there afterwards.
+/// were read: if its writer still runs, stream objects that were gone by then are in what it wrote to
+/// the log before. `heads` learns of the objects that are there afterwards.
 async fn materialize(ctx: &Ctx, dir: &Path, recs: &[Record], heads: &Heads) -> anyhow::Result<()> {
     let store = ctx.cfg.store.as_ref();
     ctx.requests.list();
@@ -1411,7 +1414,8 @@ impl Shared {
                 }
                 Err(PutErr::Other(e)) => return Err(e.context(format!("log {}: put marker", self.key))),
             };
-            // One of ours is there: if it's for another stream, this one follows it.
+            // An earlier one of ours can be there whose answer got lost, and the stream has changed
+            // since: this one has to follow, or the next owner looks for entries in the wrong stream.
             let stored = match there {
                 true => self.ctx.cfg.store.get(&self.dir.clone().join(format!("{idx:020}"))).await?.bytes().await?,
                 false => body.clone(),
@@ -1736,7 +1740,8 @@ impl Shared {
             };
             let seg = self.fetch(obj.0, &obj.1).await?;
             let next_at = seg.read_into(at, max, max_bytes, &mut out, &mut bytes);
-            // Up to where the next one starts.
+            // Up to where the next one starts. What this one has beyond that may be another owner's
+            // place: older builds could claim a log in the middle of what was never confirmed.
             let end = obj.1.end;
             for (_, e) in out.drain(out.partition_point(|(i, _)| *i < end)..) {
                 bytes -= e.len();
@@ -1805,8 +1810,8 @@ impl Shared {
                 }
             }
             if grouped {
-                // Written with the next flush, and then deleted: until then a reader starts earlier
-                // and replays records that cancel out, which costs time, not correctness.
+                // Written with the next flush, and only then deleted: until then a reader starts
+                // earlier and replays records that cancel out, which costs time, not correctness.
                 st.first_dirty = true;
                 st.cut.append(&mut gone);
             }
@@ -1851,7 +1856,7 @@ impl Shared {
         let mut entries = Vec::new();
         for (i, o) in &run {
             if o.kind == Kind::Batch {
-                // Up to where the next one starts: an entry can be in both ([`look_at`]).
+                // Up to where the next one starts: the two may lie across each other ([`look_at`]).
                 entries.extend(self.fetch(*i, o).await?.entries.iter().filter(|(at, _)| *at < o.end).cloned());
             }
         }

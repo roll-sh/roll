@@ -315,6 +315,10 @@ struct Launch {
     no_web: bool,
     /// Auto memory off ([`SessionConfig::no_memory`]).
     no_memory: bool,
+    /// [`SessionConfig::sealed`].
+    sealed: bool,
+    /// [`SessionConfig::unattended`].
+    unattended: bool,
     /// roll's own MCP tools never ask (T3 pre-approves its MCP tools the same way).
     allowed_tools: Vec<String>,
     instructions: Option<String>,
@@ -396,8 +400,33 @@ impl Launch {
             allowed_tools: cfg.mcp.iter().map(|s| format!("mcp__{}__*", s.name)).collect(),
             no_web: cfg.no_web,
             no_memory: cfg.no_memory,
+            sealed: cfg.sealed,
+            unattended: cfg.unattended,
             instructions: cfg.instructions.clone().filter(|i| !i.trim().is_empty()),
             isolated: cfg.isolated,
+        })
+    }
+
+    /// Whether a session launched in `mode` seals its commands: never one that starts in full access.
+    fn seals(&self, mode: &str) -> bool {
+        self.sealed && mode != permission_mode(RuntimeMode::FullAccess, InteractionMode::Default)
+    }
+
+    /// Claude Code's sandbox for a sealed session (docs/code/bots.md, "Sealed commands"): no
+    /// network, writes only in the checkout and the session's own temporary folder, the logins and
+    /// the turn's tokens unreadable. A command it can't seal fails, it never runs without. With
+    /// someone there, one that needs more may still ask to run outside it.
+    fn seal(&self) -> Value {
+        let mut hidden = crate::seal::logins();
+        hidden.extend(self.mcp.as_ref().map(|m| m.dir.clone()));
+        let write: Vec<&String> = self.env.iter().filter(|(k, _)| k == "TMPDIR").map(|(_, v)| v).collect();
+        json!({
+            "enabled": true,
+            "failIfUnavailable": true,
+            "autoAllowBashIfSandboxed": true,
+            "allowUnsandboxedCommands": !self.unattended,
+            "network": { "allowedDomains": [] },
+            "filesystem": { "denyRead": hidden, "allowWrite": write },
         })
     }
 
@@ -435,6 +464,9 @@ impl Launch {
         // `settings.json` goes over that one, and over `autoMemoryEnabled` here.
         if self.no_memory {
             settings["env"] = json!({"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"});
+        }
+        if self.seals(mode) {
+            settings["sandbox"] = self.seal();
         }
         push(&["--settings", &settings.to_string()]);
         if let Some(model) = &self.model.model {
@@ -514,6 +546,8 @@ impl Shared {
     /// Launch the CLI and initialize the control protocol.
     async fn spawn(self: &Arc<Self>, mode: &str, session: &str, open: Open) -> anyhow::Result<()> {
         let l = &self.launch;
+        // Before it can ask for anything.
+        self.state.lock().unwrap().tr.set_sealed(l.seals(mode));
         let mut cmd = Command::new(&l.binary);
         cmd.args(l.args(mode, session, &open));
         cmd.env_remove("CLAUDECODE").env("CLAUDE_CODE_ENTRYPOINT", "sdk-ts").envs(l.env.iter().cloned());

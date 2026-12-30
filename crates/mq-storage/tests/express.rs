@@ -6,10 +6,11 @@ use bytes::Bytes;
 use common::entries;
 use futures::StreamExt;
 use mq_core::log::{Log, LogStore};
-use mq_storage::{ExpressConfig, FencedError, S3ExpressStore};
+use mq_storage::{ExpressConfig, FencedError, GroupConfig, S3ExpressStore};
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub async fn read_all(log: &dyn Log) -> Vec<(u64, Bytes)> {
     let (first, next) = log.bounds();
@@ -258,4 +259,46 @@ async fn a_log_opened_while_it_is_destroyed_starts_anew() {
     store.released("q/%2F/a/1").await;
     let again = S3ExpressStore::new(grouped(os)).open("q/%2F/a/1", 2).await.unwrap();
     assert_eq!(read_all(again.as_ref()).await.into_iter().map(|(_, e)| e).collect::<Vec<_>>(), entries("new", 0..5));
+}
+
+/// A settled message can be in the stream for longer than its settle: another log's entry keeps that
+/// object there. The log's own objects have both until `epoch` says that it starts after them.
+#[tokio::test]
+async fn a_settle_goes_no_sooner_than_what_it_settles() {
+    let os: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let group = GroupConfig { linger: Duration::from_millis(20), flush_after: Duration::from_secs(3600), flush_bytes: 1000, ..GroupConfig::default() };
+    let config = || ExpressConfig { group: Some(group.clone()), ..ExpressConfig::new(os.clone(), "express") };
+    let texts = async |log: &dyn Log| read_all(log).await.into_iter().filter(|(_, e)| !e.is_empty()).map(|(_, e)| String::from_utf8_lossy(&e[..e.len().min(12)]).into_owned()).collect::<Vec<_>>();
+    let one = |s: &str| vec![Bytes::from(s.to_string())];
+    let stored = async || os.list(None).count().await;
+    let store = S3ExpressStore::new(config());
+    let (log, other) = (store.open_log("jobs", 1).await.unwrap(), store.open_log("other", 1).await.unwrap());
+    // One object of the stream has both.
+    let (a, b) = tokio::join!(log.append(one("message")), other.append(one("not settled")));
+    a.and(b).unwrap();
+    log.append(one("its settle")).await.unwrap();
+    // It writes down what it has, and with that the settle leaves the stream.
+    log.append(vec![Bytes::from(vec![b'x'; 2000])]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let next = log.append(one("the next one")).await.unwrap();
+    let before = stored().await;
+    assert_eq!(log.truncate_prefix(next).await.unwrap(), next);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(texts(log.as_ref()).await, ["the next one"]);
+    assert!(stored().await >= before, "nothing is deleted yet");
+    // The node is gone before the next flush.
+    std::mem::forget((log, other, store));
+    let store = S3ExpressStore::new(config());
+    let log = store.open_log("jobs", 2).await.unwrap();
+    let there = texts(log.as_ref()).await;
+    assert_eq!(there.contains(&"message".to_string()), there.contains(&"its settle".to_string()), "{there:?}");
+    assert_eq!(there.last().unwrap(), "the next one");
+    // This one lives to write it down, and what was cut goes.
+    let before = stored().await;
+    assert_eq!(log.truncate_prefix(next).await.unwrap(), next);
+    drop(log);
+    store.released("jobs").await;
+    assert!(stored().await < before, "it's deleted");
+    let log = S3ExpressStore::new(config()).open_log("jobs", 3).await.unwrap();
+    assert_eq!((log.bounds().0, texts(log.as_ref()).await), (next, vec!["the next one".to_string()]));
 }

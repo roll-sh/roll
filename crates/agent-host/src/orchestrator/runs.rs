@@ -625,6 +625,8 @@ impl Host {
             no_web: bots,
             // What a bot remembers is roll's to keep (docs/code/bots.md §7.8).
             no_memory: bots,
+            sealed: false,
+            unattended: false,
         };
         // A bot's turn: roll code's MCP server with the turn's token instead of this daemon's own
         // (both are `roll`; a bot delegates through roll code, docs/code/bots.md §6), and none of
@@ -683,6 +685,22 @@ impl Host {
                 Err(e) => tracing::warn!(thread = %rt.thread.id, error = %e, "making a bot session's temporary folder"),
             }
         }
+        // A bot's turn on its own sandbox, and its agents: their commands run sealed, so nothing
+        // waits for a yes (docs/code/bots.md, "Sealed commands"). With no one there, what's asked
+        // all the same is refused at once, here too should this machine not seal.
+        if rt.private.sealed() && cfg.runtime_mode != RuntimeMode::FullAccess && rt.thread.provider.turns_web_off() {
+            cfg.sealed = crate::seal::works().await;
+            cfg.unattended = rt.private.unattended();
+            // Go builds nothing without a cache it can write, and the home's is out of a sealed
+            // command's reach.
+            if cfg.sealed && let Some((_, tmp)) = cfg.env.iter().find(|(k, _)| k == "TMPDIR") {
+                cfg.env.push(("GOCACHE".into(), format!("{tmp}/go-build")));
+            }
+            let told = [cfg.sealed.then_some(super::instructions::SEALED), cfg.unattended.then_some(super::instructions::ALONE)];
+            for more in told.into_iter().flatten() {
+                cfg.instructions = Some(cfg.instructions.take().map_or(more.to_string(), |i| format!("{i}\n\n{more}")));
+            }
+        }
         // A fork's first session settles how it gets its parent's conversation.
         let settling = cfg.resume.is_none() && matches!(rt.private.transfer, Some(super::Transfer::Pending { .. }));
         if settling && caps.fork {
@@ -735,6 +753,7 @@ impl Host {
             options: cfg.options,
             runtime: cfg.runtime_mode,
             interaction: cfg.interaction_mode,
+            alone: cfg.unattended,
         });
         self.spawn_pump(rt.thread.id.clone(), rt.generation, events);
         Ok(())
@@ -930,11 +949,19 @@ impl Host {
                     (RequestBody::Approval(asked), Some(active)) => active.preapproved.take_if(|(_, _, a)| same_ask(a, asked)),
                     _ => None,
                 };
+                let alone = pre.is_none() && rt.live.as_ref().is_some_and(|l| l.alone);
+                let asked = body.clone();
                 let rid = self.on_request(rt, id, item, body.clone())?;
-                if let (Some((by, decision, _)), Some(rid)) = (pre, rid)
+                if let (Some((by, decision, _)), Some(rid)) = (pre, rid.clone())
                     && let Err(fail) = self.respond_locked(rt, &by, &rid, &body, Response::Decision { decision, message: None }).await
                 {
                     tracing::warn!("answering {rid} as approved before: {:?}", fail.into_reply());
+                }
+                // A turn no one is there for never waits: the agent hears so and goes on.
+                if let Some(rid) = alone.then_some(rid).flatten()
+                    && let Err(fail) = self.respond_locked(rt, "roll", &rid, &asked, no_one(&asked)).await
+                {
+                    tracing::warn!("answering {rid} with no one there: {:?}", fail.into_reply());
                 }
             }
             ProviderEvent::RequestCancelled { id } => {
@@ -1461,7 +1488,7 @@ impl Host {
             return Ok(());
         }
         let note = format!(
-            "roll lowered this thread's runtime mode to {}: from now on commands ask before they run. Go on with the task where you left off.",
+            "roll lowered this thread's runtime mode to {}: from now on commands run without the network, or ask before they run. Go on with the task where you left off.",
             super::tasks::name(&runtime)
         );
         // A steer waiting for the turn to end goes with it.
@@ -1734,6 +1761,19 @@ impl Host {
         *rt.private.turns.entry(ordinal).or_default() += 1;
         self.save_private(rt)?;
         Ok(())
+    }
+}
+
+/// The answer to what a turn asks with no one there: no, and why.
+fn no_one(body: &RequestBody) -> Response {
+    match body {
+        RequestBody::Questions { questions } => {
+            Response::Answers { answers: questions.iter().map(|q| (q.id.clone(), "No one is there to answer. Choose what's sensible, and say in your report what you chose.".to_string())).collect() }
+        }
+        _ => Response::Decision {
+            decision: Decision::Decline,
+            message: Some("No one is there to approve this. Do it another way, or go on without it and say so in your report.".into()),
+        },
     }
 }
 

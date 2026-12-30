@@ -39,11 +39,12 @@ impl Binder<'_> {
         }
         self.work.step(EXPRESSION)?;
         // What goes on with a text, a truth or a query of its own doesn't hand digits on.
-        let (kept, valued) = (self.types.kept, self.valued);
+        let (kept, valued, looks_up) = (self.types.kept, self.valued, self.looks_up);
         self.types.kept = kept && params::hands_on(e);
         self.valued = valued || !is_condition(e);
+        self.looks_up = looks_up.filter(|_| is_choice(e));
         let bound = walk::deeper(|| self.expr_here(e));
-        (self.types.kept, self.valued) = (kept, valued);
+        (self.types.kept, self.valued, self.looks_up) = (kept, valued, looks_up);
         bound
     }
 
@@ -490,8 +491,8 @@ impl Binder<'_> {
         let answers: Vec<&ast::Expr> = whens.iter().map(|(_, b)| b).chain(otherwise).collect();
         self.sits = self.judged(Sits::Among);
         let mut answers = self.open_operands(&answers, wanted, text.clone(), By::Together)?;
-        if std::mem::take(&mut self.looks_up) {
-            params::looked_up(answers.iter_mut(), self.types.env.collation);
+        if let Some(beside_text) = self.looks_up.take() {
+            params::looked_up(answers.iter_mut(), beside_text, self.types.env.collation);
         }
         let last = if otherwise.is_some() { answers.pop() } else { None };
         let (of, asked) = match operand {
@@ -806,11 +807,14 @@ impl Binder<'_> {
         let joins = is_found && !anew && itself && (its.query.by_key || its.query.otherwise);
         let hashed = joins && !its.query.by_key && reads_only;
         its.shown = is_found && !anew && !joins && (its.once || itself);
-        if is_found && !its.shown && columns.iter().any(|c| c.ty.kind == Kind::Decimal) {
+        // (A UNION with an arm that isn't a DECIMAL, or was sent as one, writes nothing down at all.)
+        let calculated = is_union || columns.iter().any(|c| c.ty.kind == Kind::Decimal);
+        let of_shown = is_union && by_extreme && columns.iter().any(|c| c.ty.kind == Kind::Decimal && !c.ty.is_widest());
+        if is_found && !its.shown && calculated {
             crate::digits::with_all(Arc::make_mut(&mut its.query), is_fixed && itself && !row_by_row);
         }
         // (Nothing is written down for a DISTINCT or groups under `= ALL`, `> ANY` and the like either, but for a UNION's extreme.)
-        if !is_found && !(is_union && by_extreme) && columns.iter().any(|c| c.ty.kind == Kind::Decimal) {
+        if !is_found && !of_shown && calculated {
             crate::digits::with_all(Arc::make_mut(&mut its.query), false);
         }
         let as_text = is_found && !its.shown && !joins;
@@ -831,9 +835,9 @@ impl Binder<'_> {
             // (Prepared anew it is a DECIMAL beside any number.)
             (None, Some(ty)) if by_column => self.expr_as(w, if ty.is_numeric() && self.is_prepared_anew(w) { &exact } else { ty }),
             (None, Some(ty)) => {
-                self.looks_up = is_looked_up && ty.is_numeric() && is_choice(w);
+                self.looks_up = (is_looked_up && ty.is_numeric() && is_choice(w)).then(|| self.hands_on_text(w));
                 let bound = self.expr_as_sent(w, ty);
-                self.looks_up = false;
+                self.looks_up = None;
                 bound
             }
             (None, None) => self.expr(w),
@@ -1083,7 +1087,7 @@ impl Binder<'_> {
     }
 }
 
-fn is_choice(e: &ast::Expr) -> bool {
+pub(super) fn is_choice(e: &ast::Expr) -> bool {
     use ast::ExprKind as A;
     match &e.kind {
         A::Case { .. } => true,

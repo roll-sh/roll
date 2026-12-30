@@ -614,6 +614,7 @@
           "thread.agent_ceiling",
           "bot.no_project_config",
           "bot.no_memory",
+          "bot.sealed",
           "machine.usage",
           "sandbox.runs"
         ]

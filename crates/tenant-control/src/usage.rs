@@ -346,9 +346,14 @@ mod tests {
         usage.on_written(Box::new(move |ids| t.lock().push(ids.len())));
         for _ in 0..2 {
             usage.add("sq-a", Used { queries: 1, ..Default::default() });
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // (A write is on the disk before it's told of, and a machine's disk may take a second for that.)
+            let ends = async {
+                while usage.pending.lock().timer {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), ends).await.expect("its timer runs on an idle node");
             assert_eq!(std::mem::take(&mut *told.lock()), [1, 0]);
-            assert!(!usage.pending.lock().timer, "its timer runs on an idle node");
         }
     }
 
