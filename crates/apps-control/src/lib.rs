@@ -3933,8 +3933,8 @@ impl Apps {
                 // sessions are signed over it, and only a new password ends them.
                 let password_hash = match (password, stored.as_ref().and_then(|a| a.password_hash.as_deref())) {
                     (None, _) => None,
-                    (Some(p), Some(h)) if crate::password::verify(p, h).await => Some(h.to_string()),
-                    (Some(p), _) => Some(crate::password::hash(p).await.map_err(Error::Internal)?),
+                    (Some(p), Some(h)) if crate::password::verify(p, h).await? => Some(h.to_string()),
+                    (Some(p), _) => Some(crate::password::hash(p).await?.map_err(Error::Internal)?),
                 };
                 // A preview's key (`ROLL_PREVIEW_KEY`, its services calling each other) and whether
                 // its code is from outside the repo: roll previews' (the API lets only the operator

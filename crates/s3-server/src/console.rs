@@ -124,6 +124,7 @@ pub async fn sign_in(server: &Arc<Server>, account: &str, user: &str, password: 
         E::PasswordExpired => ConsoleError::new(401, "PasswordExpired", "Your password has expired. Ask an administrator to reset it."),
         E::Policy(m) => ConsoleError::new(400, "PasswordPolicyViolation", m),
         E::Throttled => ConsoleError::new(429, "Throttled", "Too many failed sign-in attempts. Try again in a few minutes."),
+        E::Busy => ConsoleError::new(429, "Busy", "Too many people are signing in right now. Try again in a few seconds."),
         E::Failed(e) => ConsoleError::from_sts(e),
     })?;
     let mut s = Session::new(Permission::Read);

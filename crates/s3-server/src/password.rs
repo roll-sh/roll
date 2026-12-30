@@ -4,45 +4,59 @@
 //!   (`roll_crypto::password`): argon2id (19 MiB, 2 passes, 1 lane: OWASP's recommendation), or
 //!   PBKDF2-HMAC-SHA256 in a FIPS build, which moves an argon2id hash to PBKDF2 at its user's next
 //!   sign-in. Passwords and hashes are never logged, and no error echoes one.
-//! - Hashing runs on the blocking pool, so a sign-in doesn't stall the request threads.
+//! - Hashing runs on the blocking pool, so a sign-in doesn't stall the request threads, and a few at a time
+//!   (`roll_auth::passwords`).
 //! - The policy is IAM's: `UpdateAccountPasswordPolicy`'s rules when the account has one, else
 //!   AWS's default policy (at least 8 characters, three of uppercase, lowercase, numbers and
 //!   symbols, not the account's name or email address). Passwords are printable ASCII, at most
 //!   128 characters.
 
+use roll_auth::passwords::{self, Busy, Who};
 use s3_store::iam::PasswordPolicy;
 
 pub(crate) const MAX_LEN: usize = 128;
 /// IAM's symbols.
 const SYMBOLS: &str = "!@#$%^&*()_+-=[]{}|'";
 
-/// Hash a password (on the blocking pool).
-pub(crate) async fn hash(password: &str) -> Result<String, String> {
+/// Hash a password, once it's its turn.
+pub(crate) async fn hash(who: Who, password: &str) -> Result<Result<String, String>, Busy> {
     let pw = zeroize::Zeroizing::new(password.to_string());
-    tokio::task::spawn_blocking(move || roll_crypto::password::hash(pw.as_bytes())).await.map_err(|e| e.to_string())?
+    passwords::run(who, move || roll_crypto::password::hash(pw.as_bytes())).await
 }
 
-/// Whether `password` is the one `hash` was made from, and whether to store a new hash (on the
-/// blocking pool). A hash that doesn't parse matches nothing.
-pub(crate) async fn verified(password: &str, hash: &str) -> roll_crypto::password::Check {
+/// Whether `password` is the one `hash` was made from, and whether to store a new hash, once it's its turn. A hash that doesn't
+/// parse matches nothing.
+pub(crate) async fn verified(who: Who, password: &str, hash: &str) -> Result<roll_crypto::password::Check, Busy> {
     let pw = zeroize::Zeroizing::new(password.to_string());
     let hash = hash.to_string();
-    tokio::task::spawn_blocking(move || roll_crypto::password::verify(pw.as_bytes(), &hash)).await.unwrap_or(roll_crypto::password::Check { matches: false, rehash: false })
+    passwords::run(who, move || roll_crypto::password::verify(pw.as_bytes(), &hash)).await
 }
 
 /// Whether `password` is the one `hash` was made from ([`verified`]).
-pub(crate) async fn verify(password: &str, hash: &str) -> bool {
-    verified(password, hash).await.matches
+pub(crate) async fn verify(who: Who, password: &str, hash: &str) -> Result<bool, Busy> {
+    Ok(verified(who, password, hash).await?.matches)
+}
+
+/// Takes the time and the turn of [`verified`] for a user who isn't there, so a sign-in takes as long either way (no telling
+/// which user names exist).
+pub(crate) async fn verify_nobody(password: &str) -> Result<(), Busy> {
+    static NOBODY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let pw = zeroize::Zeroizing::new(password.to_string());
+    passwords::run(Who::Stranger, move || {
+        let hash = NOBODY.get_or_init(|| roll_crypto::password::hash(b"roll: no such user").unwrap_or_default());
+        std::hint::black_box(roll_crypto::password::verify(pw.as_bytes(), hash));
+    })
+    .await
 }
 
 /// Whether `password` is any of `hashes` (`PasswordReusePrevention`).
-pub(crate) async fn reused(password: &str, hashes: &[String]) -> bool {
+pub(crate) async fn reused(password: &str, hashes: &[String]) -> Result<bool, Busy> {
     for h in hashes {
-        if verify(password, h).await {
-            return true;
+        if verify(Who::Known, password, h).await? {
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Check a new password against the account's policy (`None`: AWS's default policy).
@@ -103,15 +117,16 @@ mod tests {
 
     #[tokio::test]
     async fn hashes_verify_and_are_salted() {
-        let h = hash("correct horse Battery 9").await.unwrap();
+        let new = async |p: &str| hash(Who::Known, p).await.unwrap().unwrap();
+        let h = new("correct horse Battery 9").await;
         assert!(h.starts_with(if roll_crypto::FIPS { "$pbkdf2-sha256$" } else { "$argon2id$v=19$m=19456,t=2,p=1$" }), "{h}");
         assert!(!h.contains("correct"));
-        assert!(verify("correct horse Battery 9", &h).await);
-        assert!(!verify("correct horse battery 9", &h).await);
-        assert!(!verify("x", "not a hash").await);
-        assert_ne!(hash("same").await.unwrap(), hash("same").await.unwrap(), "salted");
-        assert!(reused("same", &[h.clone(), hash("same").await.unwrap()]).await);
-        assert!(!reused("other", &[h]).await);
+        assert!(verify(Who::Known, "correct horse Battery 9", &h).await.unwrap());
+        assert!(!verify(Who::Known, "correct horse battery 9", &h).await.unwrap());
+        assert!(!verify(Who::Known, "x", "not a hash").await.unwrap());
+        assert_ne!(new("same").await, new("same").await, "salted");
+        assert!(reused("same", &[h.clone(), new("same").await]).await.unwrap());
+        assert!(!reused("other", &[h]).await.unwrap());
     }
 
     #[test]
