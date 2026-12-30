@@ -769,7 +769,7 @@ impl Apps {
         log.stream(Stream::System).line(format!("{} ({}; one transaction: a failure leaves postgres {target_ref}'s tables as they were)", job.command, image.split('@').next().unwrap_or(&image)));
         let cancel = CancellationToken::new();
         self.cancels.lock().insert(job.id.clone(), cancel.clone());
-        let (this, live, id, sid, target_ref) = (self.clone(), live.clone(), job.id.clone(), service.to_string(), target_ref.to_string());
+        let (this, live, id, sid, target_ref, stay) = (self.clone(), live.clone(), job.id.clone(), service.to_string(), target_ref.to_string(), self.stay(service));
         let host = source.host.clone();
         tokio::spawn(async move {
             // The environment's copy slot and the rest, let go however this ends.
@@ -931,11 +931,16 @@ impl Apps {
                         }
                     }
                 }
-                this.follow_job_ended(&id, status, following);
+                // Moved away: the owner's minute ends what a copy left ([`Apps::follow_pass`]).
+                if this.owns(&sid) {
+                    this.follow_job_ended(&id, status, following);
+                }
             }
             drop(held);
             let id2 = id.clone();
-            let _ = this.db(move |s| s.finish_job(&id2, status, code)).await;
+            if let Some(end) = this.end_of(&sid, stay, status) {
+                let _ = this.db(move |s| s.finish_job(&id2, end, code)).await;
+            }
             this.changed(&sid);
             this.logs.flush().await;
             this.logs.retire(&log_key);

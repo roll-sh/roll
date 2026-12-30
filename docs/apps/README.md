@@ -836,7 +836,8 @@ whole. The environment's log
   new image with the deployment's variables on the project network (not the volume: the old
   instance may still have it), as Railway's pre-deploy command and Render's do. Its output is in
   the deploy log; a non-zero exit, a timeout (the build timeout) or a cancel fails the deploy, and
-  the old one keeps serving. For migrations, which must suit both the old and the new code.
+  the old one keeps serving. For migrations, which must suit both the old and the new code, and be
+  safe to run again: when the service moves to another node meanwhile, the command starts over there.
 - **One release across a project's services** (`run.release_after`, `roll apps set
   --release-after web`, roll.toml's `[app.run]` or `[apps.<name>.run] release_after`; Heroku's
   release phase, Fly's `release_command`, Northflank's release flows): a service names another of
@@ -2521,9 +2522,18 @@ that the person asks for it themselves (403 `reveal_approval_required`).
   (`a_takeover_keeps_the_instances_the_dead_owner_ran` and
   `a_handoff_on_a_shared_runtime_keeps_the_instances`, two nodes on one runtime;
   `fargate.rs::a_restart_keeps_the_running_task`, on the fake ECS; an independent review found
-  the job, handoff, TCP-probe and naming cases). Deploys in flight on a lost
-  node fail and are retried once by the new owner (builds are idempotent: same revision, same
-  image tag).
+  the job, handoff, TCP-probe and naming cases). A deploy in flight when its
+  service leaves the node goes on at the new owner, from the start (builds are idempotent: same
+  revision, same image tag). The node that lost the service stores no end of it and reports none,
+  whether its lease ran out or was handed over (`Apps::goes_on`,
+  `cluster.rs::a_deploy_in_flight_on_a_killed_owner_finishes_on_the_node_left`); one a person
+  canceled stays canceled. An image that was built already goes on as it is
+  (`a_deploy_in_flight_goes_on_with_the_image_its_dead_owner_built`). An upload stays until the
+  owner that goes on has built from it; one whose deploy ended without that is deleted by the
+  service's owner within a minute (`sweep_uploads`), or with the service. Jobs, cron runs and data copies aren't run again: the new owner ends
+  those it finds running as failed (`Apps::end_of`,
+  `cluster.rs::a_run_stopped_with_its_nodes_lease_isnt_canceled`); so one a person canceled shows
+  as failed when the service leaves the node before it has stopped.
 - Every catalog write that belongs to a service is a `code_sql` write closure; the switch of an
   environment's active deployment is a compare-and-swap on the previous pointer, so two nodes
   that briefly both think they own a service can't both switch it.
@@ -3413,8 +3423,9 @@ advance|all|abort` does the same (`POST …/deploys/{dep}/rollout`, audited as
 `rollout.decided`). It's still judged while it waits, so a deployment that starts failing at
 10% rolls back by itself whether or not anyone is looking. Advancing past the last step puts it
 live. A held rollout is a running deploy: the environment's next deploy queues behind it until
-it's decided or canceled. The wait is in the owning node's memory; a takeover fails the deploy,
-as it does any rollout, and every request stays on the old deployment.
+it's decided or canceled. The wait is in the owning node's memory: after a takeover the new owner
+rolls the deployment out again from its first step, as it does any rollout, and until then every
+request stays on the old deployment.
 
 With `rollout.checks` (Checkly's deployment checks, through Vercel; Settings' "Its browser checks
 fail", among the reasons to go back, `roll apps set --rollout-checks true`), the canary starts with
