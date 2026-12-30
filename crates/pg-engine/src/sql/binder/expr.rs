@@ -2098,11 +2098,14 @@ impl Binder<'_, '_> {
     }
 
     /// Whether the CHECKs of the domains in `c`, those they are over and in their fields too, are made of what the engine brings
-    /// alone: constants compared, a length.
+    /// alone: constants compared, a length, a field of a composite value.
     fn plain_domains(&self, c: &crate::sql::expr::DomainCoerce) -> bool {
         let plain = |d: &crate::catalog::Def| {
             let u = &d.uses;
-            u.is_made() && !u.is_broken() && u.casts.is_empty() && u.objects().next().is_none() && u.users().next().is_none()
+            // (A composite type of the engine's types alone, of which a field is read, brings nothing of a user's to run.)
+            let quiet = |oid: u32| self.cat.of_built_in_types(oid);
+            let types = u.objects().all(|(class, oid)| class == crate::catalog::depend::TYPE && quiet(oid)) && u.users().all(|(_, oid)| quiet(oid));
+            u.is_made() && !u.is_broken() && u.casts.is_empty() && types
         };
         let own = match self.cat.domain_type(c.oid) {
             Some((d, _)) => self.cat.domain_constraints(d).1.iter().all(|x| plain(&x.1)),

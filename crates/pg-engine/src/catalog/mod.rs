@@ -4172,6 +4172,17 @@ impl Catalog {
         false
     }
 
+    /// Whether `oid` is a composite type, or a table's or view's row type, whose fields are of the engine's own types, or of such a
+    /// composite type: none of a domain, nor of a type that can have a user's comparison.
+    pub fn of_built_in_types(&self, oid: u32) -> bool {
+        let built_in = |t: &DataType| t.oid() < FIRST_USER_OID || self.of_built_in_types(t.oid());
+        if let Some(t) = self.composites.get(&oid) {
+            return !self.composite_domains.contains_key(&oid) && t.fields.iter().all(|f| built_in(&f.1));
+        }
+        let Some((rel, false)) = self.rowtype_rel(oid) else { return false };
+        self.tables.get(&rel).is_some_and(|t| t.live_columns().all(|(_, c)| c.domain.is_none() && built_in(&c.ty)))
+    }
+
     /// A type as format_type_be shows it (a domain, or an array of one, when `domain` is
     /// set): user types are schema-qualified unless visible through the path.
     pub fn format_type(&self, t: &DataType, domain: Option<u32>, search_path: &[String]) -> String {
