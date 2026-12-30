@@ -51290,3 +51290,9 @@ a371_partial_proof.
 `index_order` gave a btree index's keys in the type's order whatever its operator class, so everything above a scan in the order of a made one (`ORDER BY d USING <<<` in a subquery or a materialized CTE) took its rows as sorted by the type's: ORDER BY d came out in
 the class's order, a LIMIT over it took other rows, EXCEPT and INTERSECT over it lost rows and invented some, at default settings too. Its keys say `USING` the class's operator now, as the ORDER BY does. EXPLAIN shows NULLS FIRST / LAST after `USING`.
 Golden a371_class_order.
+
+### A join over a pattern class's index isn't in an ORDER BY's order (a371-106)
+
+An index by text_pattern_ops (or by a made class over the same comparison function) is in the order of bytes. A join read from it was taken for sorted by the column's collation: `ORDER BY a.d, a.id LIMIT 6` over it gave other rows in a database whose default isn't "C" (rv-a371-5, tpo.py), older than
+this branch. Two faults: the join search named the index's order by the column's collation alone (`PathKey::op`, `GKey::op` name the operator now, a merge join still goes by it), and `order_of` believed a merge join that compares under a collation to give its rows in that one's order, also where
+its outer side came from an index as it was. EXPLAIN names a descending `USING ~>~`. Test locale a371_pattern_order.

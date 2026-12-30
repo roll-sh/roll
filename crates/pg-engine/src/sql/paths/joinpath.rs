@@ -347,6 +347,8 @@ struct GKey {
     ec: usize,
     desc: bool,
     nulls_first: bool,
+    /// `PathKey::op`: a merge join can go by such an order on both sides, an ORDER BY isn't in it.
+    op: Option<&'static str>,
 }
 
 /// A join candidate's clause lists and pathkeys: short, and most candidates are turned
@@ -2678,6 +2680,7 @@ impl Search<'_, '_, '_> {
                 ec: self.value_ec(g),
                 desc: k.desc,
                 nulls_first: k.nulls_first,
+                op: None,
             };
             if out.iter().any(|x| x.ec == gk.ec) {
                 continue;
@@ -2889,6 +2892,7 @@ impl Search<'_, '_, '_> {
                         nulls_first: q.nulls_first,
                         cmp: 0,
                         coll: 0,
+                        op: None,
                     })
                 }
                 None => break,
@@ -2927,7 +2931,7 @@ impl Search<'_, '_, '_> {
         for k in 0..leaf.ncols {
             let g = leaf.off + k;
             if self.ec_has_other(g, set) {
-                let key = vec![GKey { ec: self.ec[g], desc: false, nulls_first: false }];
+                let key = vec![GKey { ec: self.ec[g], desc: false, nulls_first: false, op: None }];
                 if !cands.iter().any(|c| c[0].ec == key[0].ec) {
                     cands.push(key);
                 }
@@ -3021,7 +3025,7 @@ impl Search<'_, '_, '_> {
                 }
                 let mut gk: Vec<GKey> = Vec::new();
                 for &(c, desc, nulls_first) in &p.order {
-                    let k = GKey { ec: self.order_ec(leaf.off + c), desc, nulls_first };
+                    let k = GKey { ec: self.order_ec(leaf.off + c), desc, nulls_first, op: None };
                     if !gk.iter().any(|x| x.ec == k.ec) {
                         gk.push(k);
                     }
@@ -3220,6 +3224,7 @@ impl Search<'_, '_, '_> {
                     },
                     desc: k.desc,
                     nulls_first: k.nulls_first,
+                    op: k.op,
                 }),
                 _ => break,
             }
@@ -5850,6 +5855,7 @@ impl Search<'_, '_, '_> {
                 ec: iec,
                 desc: ok.is_some_and(|k| k.desc),
                 nulls_first: ok.is_some_and(|k| k.nulls_first),
+                op: ok.and_then(|k| k.op),
             };
             if !out.iter().any(|x| x.ec == k.ec) {
                 out.push(k);
@@ -5908,6 +5914,7 @@ impl Search<'_, '_, '_> {
                 ec: ecs[best].0,
                 desc: false,
                 nulls_first: false,
+                op: None,
             });
         }
         out
@@ -7401,6 +7408,7 @@ impl Search<'_, '_, '_> {
                         ec: if o.hint { self.order_ec(g) } else { self.value_ec(g) },
                         desc,
                         nulls_first,
+                        op: None,
                     })
                     .collect()
             })

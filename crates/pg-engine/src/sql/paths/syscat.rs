@@ -253,6 +253,8 @@ pub(super) fn sys_index_infos(t: SysTable, tuples: f64) -> Vec<IndexInfo> {
             let height = if pages <= 2.0 { 0 } else { 1 };
             let n = keys.len();
             IndexInfo {
+                // (A system index is by its types' own classes.)
+                ops_order: Vec::new(),
                 canreturn: keys
                     .iter()
                     .filter_map(|k| match k {
@@ -431,6 +433,7 @@ impl Planner<'_, '_> {
                     cmp: 0,
                     coll: 0,
                     ident: None,
+                    op: None,
                 })
                 .collect(),
             limit: lim,

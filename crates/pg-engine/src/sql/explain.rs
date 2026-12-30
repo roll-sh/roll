@@ -4881,7 +4881,13 @@ fn sort_suffix(k: &SortKey) -> String {
         !(matches!(op.name, "<" | ">")
             && default_coll)
     }) {
-        let _ = write!(s, " USING {}", op.name);
+        // (`~<~` with the descending mark is `~>~`.)
+        let name = match (op.name, k.desc) {
+            ("~<~", true) => "~>~",
+            ("*<", true) => "*>",
+            (n, _) => n,
+        };
+        let _ = write!(s, " USING {name}");
     } else if k.desc {
         s.push_str(" DESC");
     }

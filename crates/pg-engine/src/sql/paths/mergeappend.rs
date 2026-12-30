@@ -144,6 +144,7 @@ impl Planner<'_, '_> {
                     coll: *coll,
                     // (The member's key sorts under the collation the parent's derives.)
                     ident: super::derived_collation(&rel.table, e),
+                    op: None,
                 })
                 .collect(),
             limit: None,
