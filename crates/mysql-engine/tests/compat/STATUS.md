@@ -245,7 +245,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 39233 of 42628 answers right (2716 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 39279 of 42674 answers right (2716 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -550,6 +550,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | session/processes | 29 | 31 | 2 |
 | session/query_beside_numbers | 313 | 421 | 0 |
 | session/read_as_times | 390 | 482 | 0 |
+| session/refused_when_prepared | 46 | 46 | 0 |
 | session/rows_refused | 38 | 41 | 0 |
 | session/sent_into_lists | 65 | 65 | 0 |
 | session/status | 20 | 21 | 1 |
