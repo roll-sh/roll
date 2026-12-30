@@ -1645,7 +1645,8 @@ impl Resources for RollResources {
         }
         // Ending a credential always works: no guard.
         let Some(p) = crate::secrets::link_provider(&self.products, kind.as_str(), None) else { return Ok(()) };
-        let handles: Vec<serde_json::Value> = serde_json::from_str(kept).unwrap_or_default();
+        // (What can't be read isn't nothing: its credentials may still work.)
+        let handles: Vec<serde_json::Value> = serde_json::from_str(kept).map_err(|_| anyhow::anyhow!("what is kept of a link to {} {ref} can't be read, so its credentials weren't ended", kind.as_str()))?;
         let r = r#ref.to_string();
         // Each is tried: one that fails doesn't leave the rest alive.
         blocking(move || {
@@ -2506,6 +2507,7 @@ mod tests {
         // Listing what a link sets reads; it never makes a credential.
         let listed = r.link_vars(LinkKind::Bucket, "photos").await.unwrap();
         assert!(listed.iter().all(|(k, _)| !k.starts_with("AWS_ACCESS")), "{listed:?}");
+        assert!(r.unlink(LinkKind::Bucket, "photos", &m.kept[1..]).await.is_err(), "what can't be read isn't ended");
         r.unlink(LinkKind::Bucket, "photos", &m.kept).await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [r#"key roll apps svc_a "write" ["photos"]"#.to_string(), "revoked AKIA1".to_string()]);
     }
