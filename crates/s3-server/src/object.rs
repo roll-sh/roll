@@ -399,10 +399,11 @@ pub(crate) async fn get(ctx: &mut Ctx, bucket: &Bucket, head: bool) -> Reply {
     if head || len == 0 {
         return Ok(r);
     }
+    let bytes = ctx.store().blob_reader(&meta, enc.as_ref(), key.as_ref()).s3()?;
     let stream = match &ctx.server.cache {
         // Hot objects come from the gateway's cache (blobs never change, so it's never stale).
-        Some(c) if c.eligible(&meta, enc.as_ref()) => c.open(ctx.store(), &meta, range.map_or(0..meta.size, |(a, b)| a..b + 1)).await.s3()?,
-        _ => ctx.store().open_blob_sse(&meta, range.map(|(a, b)| a..b + 1), key.as_ref()).await.s3()?.1,
+        Some(c) if c.eligible(&meta, enc.as_ref()) => c.open(bytes, &meta, range.map_or(0..meta.size, |(a, b)| a..b + 1)).await.s3()?,
+        _ => bytes.open(range.map(|(a, b)| a..b + 1)).await.s3()?.1,
     };
     let metered = Metered { inner: stream, store: ctx.store().clone(), bucket_id: bucket.id.clone(), internal: ctx.internal(), sent: 0, payer: ctx.payer(&bucket.id), cdn: ctx.cdn.is_some() };
     let headers = std::mem::take(r.headers_mut());
