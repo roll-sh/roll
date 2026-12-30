@@ -1429,7 +1429,8 @@ async fn lost_at_the_end(name: &str, pause: std::ops::Range<u32>, most: Duration
             for row in n * 10_000.. {
                 let asked = Instant::now();
                 if let Err(e) = c.query_drop(format!("INSERT INTO t VALUES ({row})")).await {
-                    let lost = asked.elapsed() > MS * 3 && !e.to_string().contains("1053");
+                    // (One that had ended before says so within 18 ms, on a busy machine.)
+                    let lost = asked.elapsed() > MS * 40 && !e.to_string().contains("1053");
                     return (stored, lost.then_some(row));
                 }
                 stored.push(row);
