@@ -22,7 +22,8 @@ static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Count
 struct Node {
     engine: Arc<Engine>,
     bucket: Arc<Bucket>,
-    _dir: tempfile::TempDir,
+    store: Arc<Store>,
+    dir: tempfile::TempDir,
 }
 
 impl Node {
@@ -32,9 +33,13 @@ impl Node {
         let log = Log::start("test", bucket.objects(), bucket::quick()).await.unwrap();
         let store = Store::new(log, options).unwrap();
         store.create("mysql/a", Duration::from_secs(3600)).await.unwrap();
+        let engine = Node::open(&store, &dir).await;
+        Node { engine, bucket, store, dir }
+    }
+
+    async fn open(store: &Arc<Store>, dir: &tempfile::TempDir) -> Arc<Engine> {
         let work = Work::new(WorkOptions::new(dir.path())).unwrap();
-        let engine = Engine::open(Options { store, tenant: "mysql/a".into(), work, directory: None, sleepers: None, room: None }).await.unwrap();
-        Node { engine, bucket, _dir: dir }
+        Engine::open(Options { store: store.clone(), tenant: "mysql/a".into(), work, directory: None, sleepers: None, room: None }).await.unwrap()
     }
 
     /// Its database may have 2 MB of commits that aren't in tables yet, and has 1.4 MB of them: storage takes none.
@@ -201,4 +206,62 @@ async fn ddl_waits_for_a_commit_that_nobody_waits_for() {
         committed += u32::from(all != "Int(0)\n");
     }
     assert!(committed > 0);
+}
+
+/// Whoever changes a definition, or takes a right away, may be gone while that is being stored. This node goes by what is stored then,
+/// as whoever opens the database next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_known_is_what_is_stored_also_when_nobody_waited() {
+    let mut n = Node::start(StoreOptions::default()).await;
+    let mut s = n.session().await;
+    assert_eq!(run(&mut s, "CREATE DATABASE test; USE test").await, "");
+    n.bucket.faults.lock().latency = Duration::from_millis(40);
+    let table = "CREATE TABLE NAME (id INT PRIMARY KEY, k INT); INSERT INTO NAME VALUES (1, 1), (2, 2)";
+    let mut looks = Vec::new();
+    for (kind, (make, change, look)) in [
+        (table, "ALTER TABLE NAME ADD INDEX (k)", "SELECT COUNT(*) FROM NAME FORCE INDEX (k) WHERE k > 0"),
+        (table, "ALTER TABLE NAME MODIFY k BIGINT, ADD COLUMN c INT", "SELECT COUNT(*), COUNT(c) FROM NAME"),
+        (table, "DROP TABLE NAME", "SELECT COUNT(*) FROM NAME"),
+        ("CREATE ROLE NAME; GRANT SELECT ON test.* TO NAME", "REVOKE SELECT ON test.* FROM NAME", "SHOW GRANTS FOR NAME"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut whole = Duration::MAX;
+        for i in 0..9 {
+            let named = |sql: &str| sql.replace("NAME", &format!("n{kind}{i}"));
+            assert_eq!(run(&mut s, &named(make)).await, "", "{}", named(make));
+            // (So that it's known.)
+            run(&mut s, &named(look)).await;
+            let mut c = n.session().await;
+            assert_eq!(run(&mut c, "USE test").await, "");
+            // The first says how long it takes, and those who change the others go a little earlier each.
+            let began = Instant::now();
+            let ended = tokio::time::timeout(whole.saturating_sub(Duration::from_millis(8 * i)), run(&mut c, &named(change))).await;
+            if i == 0 {
+                assert_eq!(ended.unwrap(), "", "{}", named(change));
+                whole = began.elapsed();
+            }
+            looks.push(named(look));
+        }
+    }
+    drop(s);
+    // What is on its way is stored by then.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    n.bucket.faults.lock().latency = Duration::ZERO;
+    let mut said = Vec::new();
+    for _ in 0..2 {
+        let mut s = n.session().await;
+        assert_eq!(run(&mut s, "USE test").await, "");
+        let mut all = Vec::new();
+        for look in &looks {
+            all.push(run(&mut s, look).await);
+        }
+        drop(s);
+        said.push(all);
+        n.engine.close().await.unwrap();
+        n.engine = Node::open(&n.store, &n.dir).await;
+    }
+    let wrong: Vec<_> = looks.iter().zip(said[0].iter().zip(&said[1])).filter(|(_, (known, stored))| known != stored).collect();
+    assert!(wrong.is_empty(), "what this node said, and whoever opened it next: {wrong:#?}");
 }
