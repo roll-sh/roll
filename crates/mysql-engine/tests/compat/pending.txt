@@ -569,6 +569,7 @@ ddl/views_write 58b15776 columns
 ddl/views_write 8d1a6c50 answer
 ddl/views_write c16af0cd columns
 ddl/views_write d2300a72 columns
+ddl/wide_rows 7d9a78fe columns
 meta/show 077507f3 columns
 meta/show 0be70867 columns
 meta/show 14828053 columns
