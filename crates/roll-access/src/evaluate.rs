@@ -2,6 +2,7 @@
 //! that bears a scoped token or an OAuth access token, on every route; it answers it or sends it
 //! on as the operator's, with the [`roll_auth::Grant`] in its extensions.
 
+use crate::body::{Json, decoded};
 use crate::catalog::{self, EnvFrom, Row, Tgt};
 use futures::StreamExt;
 use crate::store::{Ask, AuditEvent, Grant, Part, REFRESH_PREFIX};
@@ -21,7 +22,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// Bodies read to decide or ask about a request, at most.
-const MAX_BODY: usize = 4 << 20;
 /// Answers read to filter or redact, at most.
 const MAX_ANSWER: usize = 64 << 20;
 /// Names a request's approval when it's sent again.
@@ -70,7 +70,7 @@ pub struct DecidedPin {
     pub resource: Option<(String, String)>,
     /// The call's body as the gate parsed it, when it's JSON. The handler takes its `arguments`
     /// from here, never from a second parse of the bytes: what was decided is what's sent.
-    pub body: Option<Arc<Value>>,
+    pub body: Option<Arc<Json>>,
     /// The pin's argument constraint sets then (`upstreams::Curation::constraints`), which the
     /// call's arguments in `body` were checked against: the handler runs it only while they're
     /// still these.
@@ -1057,6 +1057,30 @@ async fn elevation_offer(access: &Arc<Access>, ctx: &Ctx, person: Option<&roll_a
     blocking(move || Ok(a.elevation_offer(&user, &target, action, product))).await.ok().flatten()
 }
 
+/// Whose a body is, in what the gate reads at a time: the person's, with all of their sessions, tokens, logins of CI and bots
+/// (each is a grant of the person who made it). A grant without one (a bot's turn that nobody asked for) is the project's that its
+/// rules name, or whoever's made it, never one for all.
+fn reader(g: &Grant) -> budget::Who {
+    let named = || {
+        let of = g.rules.0.iter().filter_map(|r| match &r.resources {
+            Resources::Some(some) => Some(some),
+            Resources::All => None,
+        });
+        let project = |s: &roll_auth::scope::Selector| match s {
+            roll_auth::scope::Selector::Project { project } => Some(format!("project {project}")),
+            roll_auth::scope::Selector::Id { .. } => None,
+        };
+        let id = |s: &roll_auth::scope::Selector| match s {
+            roll_auth::scope::Selector::Id { id, .. } => Some(format!("resource {id}")),
+            roll_auth::scope::Selector::Project { .. } => None,
+        };
+        let all: Vec<_> = of.flatten().collect();
+        all.iter().filter_map(|s| project(s)).min().or_else(|| all.iter().filter_map(|s| id(s)).min())
+    };
+    let whose = g.user.clone().or_else(named).unwrap_or_else(|| format!("made by {}", g.created_by));
+    budget::Who::new(&whose, &whose)
+}
+
 /// The decision itself, once the grant is known: the route's row, the resource, the rules.
 async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let Judge { session, as_user, decided_before, approved_before, agent_before, limit, person, mut within, elevated } = j;
@@ -1203,39 +1227,63 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let mut body = Some(body);
     // A bot's turn's new project names the org it goes in (its space: the crossing below).
     let turn_project = crate::turns::is_turn(&ctx.grant.created_by) && ctx.method == "POST" && ctx.route == "/v1/workspace/projects";
-    if row.reads_body() || (row.own_deploy && ctx.mcp.is_some()) || turn_project {
-        match axum::body::to_bytes(body.take().unwrap_or_default(), MAX_BODY).await {
-            Ok(b) => buffered = Some(b),
-            Err(_) => {
-                ctx.audit(Some(row), None, None, "deny", None, StatusCode::PAYLOAD_TOO_LARGE);
-                return deny(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("the body is over {} MiB", MAX_BODY >> 20), json!({}));
-            }
-        }
+    // Whoever may do nothing at all with what the path names is refused whatever the body says: only a short one is read, which
+    // says what to answer. (A person who may ask for more for a while is offered what the body needs, and so is an agent's.)
+    let mut target_now = None;
+    let mut may_nothing = false;
+    let reads = row.reads_body() || (row.own_deploy && ctx.mcp.is_some()) || turn_project;
+    if reads && !decided_before && ctx.mcp.is_none() && !ctx.grant.ask_otherwise && !crate::elevation::reaches(&ctx.grant) && row.path_decides() && catalog::placement(row, &params).is_none() {
+        let (a, q, h, path) = (access.clone(), original.query().map(str::to_string), parts.headers.clone(), original.path().to_string());
+        let params = params.clone();
+        let Ok(t) = tokio::task::spawn_blocking(move || target(&a, row, &path, &params, q.as_deref(), &h, None, as_user)).await else { return unavailable() };
+        may_nothing = !unread(&t) && Action::ALL.iter().all(|a| scope.outcome(&t, *a) == Outcome::Deny);
+        target_now = Some(t);
     }
-    // One it can't read is refused before anything is decided, asked or counted.
-    let json_body = match buffered.as_deref().map_or(Ok(None), |b| row.body(b)) {
-        Ok(v) => v.map(Arc::new),
-        Err(why) => {
-            ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
-            return deny(StatusCode::BAD_REQUEST, "bad_request", why, json!({}));
+    let who = reader(&ctx.grant);
+    let read = async {
+        if reads {
+            let most = if may_nothing { crate::body::SHORT } else { crate::body::MOST };
+            buffered = Some(access.bodies.bytes(&who, body.take().unwrap_or_default(), most).await?);
+        }
+        match &buffered {
+            Some(b) => access.bodies.json(&who, row, b).await,
+            None => Ok(None),
         }
     };
-    if lends_bucket(row, &params, json_body.as_deref())
+    // One it can't read is refused before anything is decided, asked or counted.
+    let json_body = match read.await {
+        Ok(v) => v,
+        // (What it would need nobody knows, so no action is named. The audit row has the resource as the path spells it.)
+        Err(crate::body::Unread::TooLarge) if may_nothing => {
+            ctx.audit(Some(row), None, named.clone(), "deny", None, StatusCode::FORBIDDEN);
+            let on = named.as_deref().map_or(String::new(), |n| format!(" {n}"));
+            return deny(StatusCode::FORBIDDEN, "forbidden", format!("this token may do nothing with {}{on}", row.product), json!({}));
+        }
+        Err(why) => {
+            let (status, code, why) = why.says();
+            ctx.audit(Some(row), None, None, "deny", None, status);
+            return deny(status, code, why, json!({}));
+        }
+    };
+    if lends_bucket(row, &params, decoded(&json_body))
         && let Err(why) = access.learn_default_account("storage").await
     {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::SERVICE_UNAVAILABLE);
         return deny(StatusCode::SERVICE_UNAVAILABLE, "unavailable", why, json!({}));
     }
-    let mut target = {
-        let (a, q, h, path) = (access.clone(), original.query().map(str::to_string), parts.headers.clone(), original.path().to_string());
-        let (params, body_env) = (params.clone(), row.env_in_body(json_body.as_deref()));
-        match tokio::task::spawn_blocking(move || target(&a, row, &path, &params, q.as_deref(), &h, body_env, as_user)).await {
-            Ok(t) => t,
-            Err(e) => return Error::Internal(e.to_string()).into_response(),
+    let mut target = match target_now {
+        Some(t) => t,
+        None => {
+            let (a, q, h, path) = (access.clone(), original.query().map(str::to_string), parts.headers.clone(), original.path().to_string());
+            let (params, body_env) = (params.clone(), row.env_in_body(decoded(&json_body)));
+            match tokio::task::spawn_blocking(move || target(&a, row, &path, &params, q.as_deref(), &h, body_env, as_user)).await {
+                Ok(t) => t,
+                Err(e) => return Error::Internal(e.to_string()).into_response(),
+            }
         }
     };
     // A create that names its project in its body is decided by it (and by nothing else).
-    if let Err(why) = project_from_body(row, &mut target, json_body.as_deref()).and_then(|()| folder_from_body(row, &mut target, json_body.as_deref())) {
+    if let Err(why) = project_from_body(row, &mut target, decoded(&json_body)).and_then(|()| folder_from_body(row, &mut target, decoded(&json_body))) {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
         return deny(StatusCode::BAD_REQUEST, "bad_request", why, json!({}));
     }
@@ -1268,7 +1316,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             // A tool with a resource argument: the call is about that argument's value under the
             // tool (`create_issue:acme/site`), read from the body as it was parsed here once.
             // The handler sends the upstream these same arguments (`DecidedPin::body`).
-            let value = match p.resource_value(json_body.as_deref().map_or(&Value::Null, |b| &b["arguments"])) {
+            let value = match p.resource_value(decoded(&json_body).map_or(&Value::Null, |b| &b["arguments"])) {
                 Ok(v) => v,
                 Err(why) => {
                     no_value = Some(why);
@@ -1285,7 +1333,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 // Which of its constraint sets the arguments meet, from the same parse: a rule
                 // within a set reaches the call only when they do (docs/mcp.md, "Argument
                 // constraints").
-                r.args = roll_auth::scope::Args::Checked(Arc::new(p.met(json_body.as_deref().map_or(&Value::Null, |b| &b["arguments"]))));
+                r.args = roll_auth::scope::Args::Checked(Arc::new(p.met(decoded(&json_body).map_or(&Value::Null, |b| &b["arguments"]))));
             }
             let constraints = p.curation.constraints.clone();
             pin = Some(DecidedPin { action: p.action(), hash: p.hash, resource: p.curation.resource_arg.zip(value), body: json_body.clone(), constraints });
@@ -1293,21 +1341,21 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         unpinned = pin.is_none();
         // The audit row names the tool (the route's pattern doesn't); an MCP call's has its own.
         ctx.args = Some(json!({ "tool": tool }));
-        let arguments = json_body.as_deref().map_or(&Value::Null, |b| &b["arguments"]);
+        let arguments = decoded(&json_body).map_or(&Value::Null, |b| &b["arguments"]);
         asked_args = Some(json!({ "tool": tool, "arguments": redact::value(arguments, row.product) }));
     }
     // What the request needs: one action, or every action a push's ref updates take.
     let mut needs = vec![match row.act {
         catalog::Act::Raw(f) => f(buffered.as_deref().unwrap_or_default()),
         catalog::Act::Pinned(_) => pin.as_ref().map_or(Action::Read, |p| p.action),
-        _ => row.action_with(&ctx.method, &params, json_body.as_deref(), &parts.headers),
+        _ => row.action_with(&ctx.method, &params, decoded(&json_body), &parts.headers),
     }];
     // Raised to admin, it's still what it was: a deploy past a freeze needs both.
-    let raised = raised(&access, row, &ctx.method, &params, (json_body.as_deref(), buffered.as_deref()), &parts.headers).await;
+    let raised = raised(&access, row, &ctx.method, &params, (decoded(&json_body), buffered.as_deref()), &parts.headers).await;
     needs.extend(raised);
     // Judged on an empty body too: a call that sends none needs what its row says such a call needs.
     if let Some(more) = row.needs_too {
-        needs.extend(more(json_body.as_deref().unwrap_or(&Value::Null)));
+        needs.extend(more(decoded(&json_body).unwrap_or(&Value::Null)));
     }
     // A git push: its ref updates come first; the pack after them streams on untouched.
     let mut git_commands: Option<bytes::Bytes> = None;
@@ -1404,7 +1452,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // and asked again by the product inside its write (`roll_auth::Fixed`).
     if row.takes_out.is_some() {
         if outcome != Outcome::Deny {
-            crate::takes_out::check(&access, &guard, row, &ctx.method, &params, json_body.as_deref()).await;
+            crate::takes_out::check(&access, &guard, row, &ctx.method, &params, decoded(&json_body)).await;
         }
         parts.extensions.insert(guard.fixed().clone());
     }
@@ -1413,7 +1461,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // reach every bucket already, or the request is refused.
     let left = match outcome {
         Outcome::Deny => None,
-        _ => crate::opens::check(&access, &guard, row, ctx.list_prefix.as_deref(), json_body.as_deref(), as_user).await,
+        _ => crate::opens::check(&access, &guard, row, ctx.list_prefix.as_deref(), decoded(&json_body), as_user).await,
     };
     // Copying another environment's values (apps' `variables_from`) is reading them: it needs
     // reveal on the same resource there too, and the request gets the weaker of the two. When the
@@ -1443,7 +1491,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // What it names beside its own resource decides nothing once its own action is refused, and nobody is asked instead.
     let refused = outcome == Outcome::Deny && !ctx.grant.ask_otherwise;
     if !refused
-        && let Some(c) = copy_outcome(&access, row, &params, &target, (json_body.as_deref(), original.query()), &scope, Some(&guard)).await
+        && let Some(c) = copy_outcome(&access, row, &params, &target, (decoded(&json_body), original.query()), &scope, Some(&guard)).await
     {
         seconds.push((row.product, Action::Reveal, own.1.clone(), c.rule));
         if rank(c.outcome) < rank(outcome) {
@@ -1472,7 +1520,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let turn_bot = ctx.grant.created_by.strip_prefix(crate::turns::CREATED_BY).filter(|_| crate::turns::is_turn(&ctx.grant.created_by)).map(str::to_string);
     let turn = turn_bot.as_deref().map(|b| (b, &*ctx.grant.id));
     if !refused
-        && let Some(l) = lend_outcome(&access, row, &params, json_body.as_deref(), &target, &scope, as_user, session_of.as_deref(), Some(&guard), turn).await
+        && let Some(l) = lend_outcome(&access, row, &params, decoded(&json_body), &target, &scope, as_user, session_of.as_deref(), Some(&guard), turn).await
     {
         seconds.extend(l.all.into_iter().map(|(p, a, r, rule)| (p, a, Some(r), rule)));
         // A lend with secrets to hand over decides a tie too: an approval then names the secret,
@@ -1524,7 +1572,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     if !refused
         && let Some(w) = &within
         && roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product)
-        && let Some(l) = lend_outcome(&access, row, &params, json_body.as_deref(), &target, &w.scope, true, ctx.grant.user.as_deref(), None, None).await
+        && let Some(l) = lend_outcome(&access, row, &params, decoded(&json_body), &target, &w.scope, true, ctx.grant.user.as_deref(), None, None).await
         && l.outcome != Outcome::Allow
     {
         ctx.audit(Some(row), Some(l.action), Some(l.every.clone()), "deny", None, StatusCode::NOT_FOUND);
@@ -1535,7 +1583,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     if !refused
         && let Some(w) = &within
         && roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product)
-        && let Some(c) = copy_outcome(&access, row, &params, &target, (json_body.as_deref(), original.query()), &w.scope, None).await
+        && let Some(c) = copy_outcome(&access, row, &params, &target, (decoded(&json_body), original.query()), &w.scope, None).await
         && c.outcome != Outcome::Allow
     {
         ctx.audit(Some(row), Some(Action::Reveal), describe(&target), "deny", None, StatusCode::FORBIDDEN);
@@ -1583,7 +1631,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                         (outcome, action) = (o, a);
                     }
                 }
-                if let Some(l) = lend_outcome(&access, row, &params, json_body.as_deref(), &target, &rules, asked_person, None, None, None).await {
+                if let Some(l) = lend_outcome(&access, row, &params, decoded(&json_body), &target, &rules, asked_person, None, None, None).await {
                     asked_allows &= l.outcome == Outcome::Allow;
                     if rank(l.outcome) < rank(outcome) {
                         (outcome, action) = (l.outcome, l.action);
@@ -1597,7 +1645,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                     beside.extend(l.asks);
                 }
                 // So are the values it copies from another environment (`variables_from`).
-                if let Some(c) = copy_outcome(&access, row, &params, &target, (json_body.as_deref(), original.query()), &rules, None).await {
+                if let Some(c) = copy_outcome(&access, row, &params, &target, (decoded(&json_body), original.query()), &rules, None).await {
                     asked_allows &= c.outcome == Outcome::Allow;
                     if rank(c.outcome) < rank(outcome) {
                         (outcome, action) = (c.outcome, Action::Reveal);
@@ -1642,7 +1690,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let (a, g, t, user) = (access.clone(), ctx.grant.id.clone(), target.clone(), ctx.grant.user.clone());
         let own_create = ctx.method == "POST" && ctx.route == "/v1/workspace/projects";
         // A new project in an org it names is that org's, not its person's own.
-        let org = own_create.then(|| json_body.as_deref().and_then(|b| b["org"].as_str()).map(str::to_string)).flatten();
+        let org = own_create.then(|| decoded(&json_body).and_then(|b| b["org"].as_str()).map(str::to_string)).flatten();
         match blocking(move || a.turn_crossing(&g, &t, user.as_deref(), own_create, org.as_deref())).await {
             Ok(Some(dest)) => {
                 // Whether the bot may work there at all (an org's `personal_bots`, an owner's
@@ -1805,7 +1853,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     parts.headers.remove(roll_auth::OWN_DEPLOY_HEADER);
     // An admin's override (past a freeze, a hold) is never a service's own deploy.
     let overriding = row.admin_if.is_some_and(|h| parts.headers.contains_key(h));
-    let own_pin = if row.own_deploy && ctx.mcp.is_some() && !overriding { own_deploy(&access, &params, json_body.as_deref()).await } else { None };
+    let own_pin = if row.own_deploy && ctx.mcp.is_some() && !overriding { own_deploy(&access, &params, decoded(&json_body)).await } else { None };
     let hop_pin = parts.extensions.get::<roll_cluster::Forwarded>().filter(|_| row.own_deploy).and_then(|f| f.pin.clone());
     if let Some(pin) = own_pin.clone().or(hop_pin)
         && let Ok(v) = axum::http::HeaderValue::from_str(&pin)
@@ -1837,7 +1885,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         && !decided_before
         && policy.flow_guard != crate::flow::FlowGuard::Off
         && let Some(m) = &ctx.mcp
-        && let Some((why, egress)) = flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_deref(), own_pin.is_some(), &ctx.grant.taint, flow_acts(&ctx.grant, policy.flow_guard_acts)).await
+        && let Some((why, egress)) = flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, decoded(&json_body), own_pin.is_some(), &ctx.grant.taint, flow_acts(&ctx.grant, policy.flow_guard_acts)).await
     {
         // What a yes lets through for the hour: this call (its tool and arguments) to this
         // destination, never another tool's or other arguments' (docs/mcp.md, "Flow guard").
@@ -1976,7 +2024,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         (Outcome::Ask, Some(_), Some(m)) if standing_may && !decided_before && flow.is_none() && unusual.is_none() && over_quota.is_none() => {
             let held = match policy.flow_guard {
                 crate::flow::FlowGuard::Off => None,
-                _ => flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_deref(), true, &ctx.grant.taint, flow_acts(&ctx.grant, policy.flow_guard_acts)).await,
+                _ => flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, decoded(&json_body), true, &ctx.grant.taint, flow_acts(&ctx.grant, policy.flow_guard_acts)).await,
             };
             match held {
                 Some((why, true)) => {
@@ -2111,9 +2159,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 buffered = Some(c.clone());
             }
             if buffered.is_none() {
-                match axum::body::to_bytes(body.take().unwrap_or_default(), MAX_BODY).await {
+                match access.bodies.bytes(&who, body.take().unwrap_or_default(), crate::body::MOST).await {
                     Ok(b) => buffered = Some(b),
-                    Err(_) => return deny(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the body is too large to ask about".into(), json!({})),
+                    Err(why) => {
+                        let large = why == crate::body::Unread::TooLarge;
+                        let (status, code, why) = why.says();
+                        ctx.audit(Some(row), Some(action), describe(&target), "deny", None, status);
+                        return deny(status, code, if large { "the body is too large to ask about".into() } else { why }, json!({}));
+                    }
                 }
             }
             let bytes = buffered.clone().unwrap_or_default();
@@ -2207,7 +2260,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             let end = summary.rfind(&format!(" ({} ", ctx.method)).unwrap_or(summary.len());
             summary.insert_str(end, &crate::carries::in_words(&carries.told));
             let asked_rule = crate::decided::with_unmet(quota_decided.clone().or_else(|| decided(rule)), &unmet);
-            let asked = Asked { headers: &parts.headers, path: original.path(), query: original.query().filter(|q| !q.is_empty()), path_and_query: original.path_and_query().map_or_else(|| original.path(), |p| p.as_str()), agent, body: &bytes, request_hash, args: asked_args.clone().or_else(|| ctx.args.clone()), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also, rule: asked_rule.clone(), flow: flow.clone(), unusual: unusual.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))), crossing: crossing.clone(), because: crate::decided::AskedBecause::gate(flow.is_some(), unusual.is_some(), agent_asked, over_quota.is_some(), asked_rule), asked_under, agents_ask: &policy.agents_ask, carries: carries.told };
+            let asked = Asked { headers: &parts.headers, path: original.path(), query: original.query().filter(|q| !q.is_empty()), path_and_query: original.path_and_query().map_or_else(|| original.path(), |p| p.as_str()), agent, body: &bytes, json: json_body.clone(), request_hash, args: asked_args.clone().or_else(|| ctx.args.clone()), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also, rule: asked_rule.clone(), flow: flow.clone(), unusual: unusual.clone(), quota: over_quota.as_ref().map(|o| (o.words(), o.json(now))), crossing: crossing.clone(), because: crate::decided::AskedBecause::gate(flow.is_some(), unusual.is_some(), agent_asked, over_quota.is_some(), asked_rule), asked_under, agents_ask: &policy.agents_ask, carries: carries.told };
             match ask(&ctx, row, action, resource.clone(), asked).await {
                 Ok(a) => {
                     // What the person approved reaches the product too, for this request alone: a
@@ -3014,6 +3067,8 @@ struct Asked<'a> {
     path_and_query: &'a str,
     agent: bool,
     body: &'a [u8],
+    /// The same as the gate decoded it, for a row that it decides.
+    json: Option<Arc<Json>>,
     request_hash: String,
     /// The headers that change what it does, as the approval tells them.
     carries: Vec<crate::carries::Carried>,
@@ -3106,7 +3161,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     if ctx.mcp.as_ref().is_some_and(|m| m.quiet || m.unattended) {
         return Err(Box::new(deny(StatusCode::FORBIDDEN, "would_ask", "this would ask a person, and roll's own work for a connection never does".into(), json!({}))));
     }
-    let Asked { headers, path, query, path_and_query, agent, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary, also, rule: req_rule, flow, unusual, quota, crossing, because, asked_under, agents_ask, carries } = req;
+    let Asked { headers, path, query, path_and_query, agent, body, json, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary, also, rule: req_rule, flow, unusual, quota, crossing, because, asked_under, agents_ask, carries } = req;
     let access = &ctx.access;
     let mut existing = headers.get(APPROVAL_HEADER).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string());
     // The same request again (a client retrying after the person opened the approval, an agent
@@ -3148,7 +3203,20 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     let approval = match approval {
         Some(found) => found,
         None => {
-            let args = args.unwrap_or_else(|| redact::body(row, body));
+            let args = match args {
+                Some(args) => args,
+                None if body.is_empty() => Value::Null,
+                None => match access.bodies.asked(&reader(&ctx.grant), body, json.as_deref()).await {
+                    Ok(json) => redact::asked(row, &json),
+                    // What isn't JSON is told by its length. Nobody is asked about what can't be shown to them.
+                    Err(crate::body::Unread::Bad(_)) => json!({ "bytes": body.len() }),
+                    Err(why) => {
+                        let (status, code, why) = why.says();
+                        ctx.audit(Some(row), Some(action), resource.clone(), "deny", None, status);
+                        return Err(Box::new(deny(status, code, why, json!({}))));
+                    }
+                },
+            };
             // A flow guard's ask is about the call: one whose request carries nothing of it (a
             // fronted tool's `POST …/enable`) shows the call's arguments, as roll's MCP server kept them.
             let args = match (&flow, &ctx.mcp) {
@@ -3243,9 +3311,8 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
         if !enough(&decided, &policy) || asks_more(ctx, asked_under, agents_ask, agent).await? {
             return Err(Box::new(deny(StatusCode::FORBIDDEN, "approval_short", format!("{} was approved, but that isn't enough for what this needs now (roll's policy or the token's rules changed since it was asked): send the request again to ask for the rest", decided.id), json!({ "approval": decided.id }))));
         }
-        // A row decided by its body got here with one the gate could read; the others don't need it.
-        let json = row.body(body).ok().flatten();
-        decided_again(ctx, &GateRequest { method: &ctx.method, path: path_and_query, headers, body: json.as_ref(), raw: Some(body), agent }).await?;
+        // (The body and what it became were kept, and counted, while this waited.)
+        decided_again(ctx, &GateRequest { method: &ctx.method, path: path_and_query, headers, body: decoded(&json), raw: Some(body), agent }).await?;
     }
     let url = format!("{}/dashboard/access/approvals?id={}", access.config.web_url.trim_end_matches('/'), decided.id);
     match decided.state.as_str() {
@@ -3704,5 +3771,32 @@ mod forwarded_tests {
         assert_eq!(super::forwarded_client("1.1.1.1, 203.0.113.9:443", edge, &trusted), None, "an entry that doesn't parse stops the walk");
         // An IPv4 address as a dual-stack listener reports it.
         assert_eq!(super::forwarded_client("203.0.113.9", Some("::ffff:10.1.2.3".parse().unwrap()), &trusted), Some("203.0.113.9".parse().unwrap()));
+    }
+}
+
+#[cfg(test)]
+mod reader_tests {
+    use super::*;
+
+    /// A person's grants share what the gate reads at a time, and nobody's grant shares it with other customers or the operator.
+    #[test]
+    fn a_body_counts_for_whose_it_is() {
+        let whose = |g: Grant| reader(&g);
+        let rules = |json: Value| serde_json::from_value::<Scope>(json).unwrap();
+        let of = |project: &str| rules(json!([{ "product": "apps", "resources": [{ "project": project }], "actions": { "write": "allow" } }]));
+        let ana = |id: &str, project: &str| Grant { id: id.into(), user: Some("usr_ana".into()), rules: of(project), ..Default::default() };
+        assert_eq!(whose(ana("tok_1", "prj_1")), whose(ana("tok_2", "prj_2")));
+        // Bots' turns that nobody asked for: by their project, however many turns.
+        let turn = |id: &str, project: &str| Grant { id: id.into(), created_by: "bot:bot_1".into(), rules: of(project), ..Default::default() };
+        assert_eq!(whose(turn("tok_3", "prj_1")), whose(turn("tok_4", "prj_1")));
+        assert_ne!(whose(turn("tok_3", "prj_1")), whose(turn("tok_3", "prj_2")));
+        assert_ne!(whose(turn("tok_3", "prj_1")), whose(ana("tok_1", "prj_1")));
+        // One resource, and every one.
+        let one = Grant { created_by: "operator".into(), rules: rules(json!([{ "product": "redis", "resources": [{ "id": "rds_1" }], "actions": { "read": "allow" } }])), ..Default::default() };
+        let all = Grant { created_by: "operator".into(), rules: rules(json!([{ "product": "*", "resources": "*", "actions": { "read": "allow" } }])), ..Default::default() };
+        assert_ne!(whose(one.clone()), whose(all.clone()));
+        for g in [one, all, turn("tok_3", "prj_1")] {
+            assert_ne!(whose(g), crate::body::operator());
+        }
     }
 }

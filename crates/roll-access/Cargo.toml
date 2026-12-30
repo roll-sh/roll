@@ -14,6 +14,7 @@ roll-secrets-chain.workspace = true
 roll-region.workspace = true
 axum.workspace = true
 base64.workspace = true
+budget = { path = "../budget" }
 bytes.workspace = true
 chrono.workspace = true
 code-review.workspace = true
@@ -22,6 +23,7 @@ crc32fast.workspace = true
 futures.workspace = true
 hex.workspace = true
 html5ever.workspace = true
+http-body-util.workspace = true
 ipnet.workspace = true
 percent-encoding.workspace = true
 roll-auth.workspace = true
@@ -32,7 +34,7 @@ roll-otlp.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
 roll-workspace.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -42,8 +44,8 @@ url.workspace = true
 async-trait.workspace = true
 ed25519-dalek.workspace = true
 futures.workspace = true
-http-body-util.workspace = true
 rusqlite = { workspace = true, features = ["backup"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 zeroize.workspace = true

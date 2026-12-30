@@ -5,6 +5,7 @@
 //! admins too (unless the policy's `exempt_admins`); only the operator's own token
 //! (`ROLL_ADMIN_TOKEN`) passes, as break-glass.
 
+use crate::body::decoded;
 use crate::{Access, catalog};
 use axum::extract::{MatchedPath, OriginalUri, RawPathParams, Request};
 use axum::http::StatusCode;
@@ -559,16 +560,17 @@ pub(crate) async fn admin(access: Arc<Access>, mut req: Request, next: Next) -> 
         return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({ "error": why, "code": "unavailable" }))).into_response();
     }
     let (body, json_body, raw) = if row.reads_body() {
-        match axum::body::to_bytes(body, 4 << 20).await {
-            Ok(b) => match row.body(&b) {
-                Ok(v) => (axum::body::Body::from(b.clone()), v, Some(b)),
-                Err(why) => {
-                    let refused = (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": why, "code": "bad_request" }))).into_response();
-                    return crate::audit::witness(access, Request::from_parts(parts, axum::body::Body::empty()), next, Some(refused)).await;
-                }
-            },
-            Err(_) => {
-                let refused = (StatusCode::PAYLOAD_TOO_LARGE, axum::Json(json!({ "error": "the body is too large to check against roll's policy", "code": "too_large" }))).into_response();
+        // (An admin's is their own.)
+        let who = parts.extensions.get::<roll_auth::SignedIn>().map_or_else(crate::body::operator, |p| budget::Who::new(&p.user, &p.user));
+        let read = async {
+            let bytes = access.bodies.bytes(&who, body, crate::body::MOST).await?;
+            Ok::<_, crate::body::Unread>((access.bodies.json(&who, row, &bytes).await?, bytes))
+        };
+        match read.await {
+            Ok((v, b)) => (axum::body::Body::from(b.clone()), v, Some(b)),
+            Err(why) => {
+                let (status, code, why) = why.says();
+                let refused = (status, axum::Json(json!({ "error": why, "code": code }))).into_response();
                 return crate::audit::witness(access, Request::from_parts(parts, axum::body::Body::empty()), next, Some(refused)).await;
             }
         }
@@ -576,18 +578,18 @@ pub(crate) async fn admin(access: Arc<Access>, mut req: Request, next: Next) -> 
         (body, None, None)
     };
     if guard.touches("storage")
-        && crate::evaluate::lends_bucket(row, &params, json_body.as_ref())
+        && crate::evaluate::lends_bucket(row, &params, decoded(&json_body))
         && let Err(why) = access.learn_default_account("storage").await
     {
         return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({ "error": why, "code": "unavailable" }))).into_response();
     }
     let mut action = match (row.act, raw.as_deref()) {
         (catalog::Act::Raw(f), Some(b)) => f(b),
-        _ => row.action_with(&method, &params, json_body.as_ref(), &parts.headers),
+        _ => row.action_with(&method, &params, decoded(&json_body), &parts.headers),
     };
-    let raised = crate::evaluate::raised(&access, row, &method, &params, (json_body.as_ref(), raw.as_deref()), &parts.headers).await;
+    let raised = crate::evaluate::raised(&access, row, &method, &params, (decoded(&json_body), raw.as_deref()), &parts.headers).await;
     let (a, path, query, headers, params2) = (access.clone(), original.path().to_string(), original.query().map(str::to_string), parts.headers.clone(), params.clone());
-    let body_env = row.env_in_body(json_body.as_ref());
+    let body_env = row.env_in_body(decoded(&json_body));
     let Ok(mut target) = tokio::task::spawn_blocking(move || crate::evaluate::target(&a, row, &path, &params2, query.as_deref(), &headers, body_env, false)).await else {
         return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({ "error": "checking roll's policy failed" }))).into_response();
     };
@@ -600,7 +602,7 @@ pub(crate) async fn admin(access: Arc<Access>, mut req: Request, next: Next) -> 
         let (a, up, t) = (access.clone(), r.id.clone().unwrap_or_default(), tool.clone());
         if let Ok(Ok(Some(pin))) = tokio::task::spawn_blocking(move || a.pinned_tool(&up, &t)).await {
             action = pin.action();
-            let arguments = json_body.as_ref().map_or(&Value::Null, |b| &b["arguments"]);
+            let arguments = decoded(&json_body).map_or(&Value::Null, |b| &b["arguments"]);
             if let Ok(Some(value)) = pin.resource_value(arguments) {
                 r.index = Some(roll_auth::scope::valued_part(&tool, &value));
             }
@@ -610,9 +612,9 @@ pub(crate) async fn admin(access: Arc<Access>, mut req: Request, next: Next) -> 
     // A new password is in the answer, and nobody asks an admin whether they may see it: what keeps
     // everyone from revealing keeps them from this too.
     let shows = row.answers_credential().then_some(Action::Reveal);
-    let needs: Vec<Action> = std::iter::once(action).chain(raised).chain(shows).chain(row.needs_too.map(|f| f(json_body.as_ref().unwrap_or(&Value::Null))).unwrap_or_default()).collect();
-    let _ = crate::evaluate::project_from_body(row, &mut target, json_body.as_ref());
-    let _ = crate::evaluate::folder_from_body(row, &mut target, json_body.as_ref());
+    let needs: Vec<Action> = std::iter::once(action).chain(raised).chain(shows).chain(row.needs_too.map(|f| f(decoded(&json_body).unwrap_or(&Value::Null))).unwrap_or_default()).collect();
+    let _ = crate::evaluate::project_from_body(row, &mut target, decoded(&json_body));
+    let _ = crate::evaluate::folder_from_body(row, &mut target, decoded(&json_body));
     for need in needs.iter().filter(|n| catalog::held_before(row, **n)) {
         guard.check(&target, *need);
     }
@@ -626,13 +628,13 @@ pub(crate) async fn admin(access: Arc<Access>, mut req: Request, next: Next) -> 
     }
     // A storage credential in its answer opens buckets the request only names, or every one.
     let account = crate::evaluate::storage_account(&access, row, original.query(), &parts.headers).ok().flatten();
-    let left = crate::opens::check(&access, &guard, row, account.as_deref(), json_body.as_ref(), false).await;
+    let left = crate::opens::check(&access, &guard, row, account.as_deref(), decoded(&json_body), false).await;
     // What it hands over from elsewhere (a copy's source, a link's credentials) is held too.
     let empty = Scope::default();
-    let _ = crate::evaluate::copy_outcome(&access, row, &params, &target, (json_body.as_ref(), original.query()), &empty, Some(&guard)).await;
-    let _ = crate::evaluate::lend_outcome(&access, row, &params, json_body.as_ref(), &target, &empty, false, None, Some(&guard), None).await;
+    let _ = crate::evaluate::copy_outcome(&access, row, &params, &target, (decoded(&json_body), original.query()), &empty, Some(&guard)).await;
+    let _ = crate::evaluate::lend_outcome(&access, row, &params, decoded(&json_body), &target, &empty, false, None, Some(&guard), None).await;
     if moves {
-        crate::takes_out::check(&access, &guard, row, &method, &params, json_body.as_ref()).await;
+        crate::takes_out::check(&access, &guard, row, &method, &params, decoded(&json_body)).await;
         parts.extensions.insert(guard.fixed().clone());
     }
     // Storage asks about a second bucket (evaluate.rs): an admin reaches all but what's kept from
