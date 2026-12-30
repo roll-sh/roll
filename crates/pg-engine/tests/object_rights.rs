@@ -347,7 +347,7 @@ fn a_barrier_condition_without_columns_hides_every_row() {
 }
 
 /// DETACH of a partition that a row refers to is refused whoever asks, and the row's key is shown only to who may read it. (Not a golden:
-/// 18.6 says 42501 without SELECT, and detaches where row security hides the row, which then refers to nothing.)
+/// 18.6 says 42501 without SELECT. A row that row security hides keeps the partition here.)
 #[test]
 fn the_key_of_a_row_that_keeps_a_partition_is_shown_to_who_may_read_it() {
     let dir = tempfile::tempdir().unwrap();
