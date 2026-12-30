@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use roll_cluster::Cluster;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tenant_control::{Catalog, Closed, Database, Error, Fut, Payer, Result, Room, SizeNow, Usage, Used, count, lease_key};
@@ -39,6 +39,8 @@ pub struct Engine {
     users: Users,
     pays: Pays,
     rooms: Rooms,
+    /// [`MAX_QUERIES`], but in tests.
+    queries: Arc<AtomicUsize>,
     opened: Opened,
     cluster: Leases,
 }
@@ -87,8 +89,9 @@ impl Engine {
     /// `work` is what all statements of the node sort and keep rows in; `cfg` says where clients connect and what they are told; `usage` counts what databases did.
     pub fn start(log: Arc<Log>, store: Arc<Store>, work: Arc<Work>, cfg: Config, catalog: Catalog, usage: Arc<Usage>, users: Users) -> Arc<Self> {
         let (pays, rooms, opened, cluster) = (Pays::default(), Rooms::default(), Opened::default(), Leases::default());
-        let stored = Stored { store: store.clone(), work: work.clone(), catalog, usage, users: users.clone(), pays: pays.clone(), rooms: rooms.clone(), opened: opened.clone(), cluster: cluster.clone() };
-        Arc::new(Self { log, store, work, node: Node::new(cfg, Arc::new(Logins { users: users.clone(), pays: pays.clone() }), stored), users, pays, rooms, opened, cluster })
+        let queries = Arc::new(AtomicUsize::new(MAX_QUERIES));
+        let stored = Stored { store: store.clone(), work: work.clone(), catalog, usage, users: users.clone(), pays: pays.clone(), rooms: rooms.clone(), queries: queries.clone(), opened: opened.clone(), cluster: cluster.clone() };
+        Arc::new(Self { log, store, work, node: Node::new(cfg, Arc::new(Logins { users: users.clone(), pays: pays.clone() }), stored), users, pays, rooms, queries, opened, cluster })
     }
 
     /// Whose part of the node's memory a database's connections and statements take. Set once.
@@ -99,6 +102,11 @@ impl Engine {
     /// What the databases an account pays for may do ([`Control::room`](tenant_control::Control::room)). Set once.
     pub fn rooms(&self, f: impl Fn(&str) -> Room + Send + Sync + 'static) {
         let _ = self.rooms.set(Box::new(f));
+    }
+
+    /// So many queries over HTTP at a time for each database that is opened from now on, instead of the usual 500: a test fills them all.
+    pub fn queries_at_a_time(&self, most: usize) {
+        self.queries.store(most, Ordering::Relaxed);
     }
 
     /// What whoever runs roll hears of (docs/databases/README.md, "What to watch").
@@ -156,6 +164,7 @@ pub struct Stored {
     users: Users,
     pays: Pays,
     rooms: Rooms,
+    queries: Arc<AtomicUsize>,
     opened: Opened,
     cluster: Leases,
 }
@@ -191,7 +200,7 @@ impl mysql_server::Engine for Stored {
             let (usage, id) = (self.usage.clone(), id.to_string());
             Arc::new(move |work| usage.add(&id, Used { work_us: work.as_micros() as i64, ..Default::default() }))
         };
-        Ok(Open { served, id: id.to_string(), tenant, catalog: self.catalog.clone(), usage: self.usage.clone(), works, opened: self.opened.clone(), closed: AtomicBool::new(false), cluster: self.cluster.clone(), queries: Arc::new(Semaphore::new(MAX_QUERIES)), own_queries: Arc::new(Semaphore::new(OWN_QUERIES)) })
+        Ok(Open { served, id: id.to_string(), tenant, catalog: self.catalog.clone(), usage: self.usage.clone(), works, opened: self.opened.clone(), closed: AtomicBool::new(false), cluster: self.cluster.clone(), queries: Arc::new(Semaphore::new(self.queries.load(Ordering::Relaxed))), own_queries: Arc::new(Semaphore::new(OWN_QUERIES)) })
     }
 
     async fn is_current(&self, id: &str, db: &Open) -> bool {

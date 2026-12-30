@@ -2,7 +2,7 @@
 
 use super::sort::{Sorter, compare};
 use super::spill::{Kept, List, Reader};
-use super::work::Charge;
+use super::work::{Charge, in_blocks};
 use super::{Block, Cx, one_key, stored};
 use crate::plan::{Edge, Expr, ExprKind, Order, Window, WindowFunction, WindowKind};
 use crate::typing;
@@ -76,8 +76,8 @@ pub async fn run(windows: &[Window], mut rows: Arc<Kept>, cx: &mut Cx<'_>, block
                     charge.clear();
                 }
                 its = partition;
-                charge.row(&row)?;
-                charge.row(&order)?;
+                // (Their blocks count for the sort, which is there as long as its rows are.)
+                charge.add(in_blocks(&row) + in_blocks(&order))?;
                 let mut rest = row.split_off(width).into_iter();
                 let args = w.functions.iter().map(|f| {
                     let values = rest.by_ref().take(f.args().len()).collect();
@@ -104,7 +104,7 @@ impl WindowFunction {
 /// A whole partition, with its functions' values.
 async fn give(mut rows: Vec<Asked>, w: &Window, out: &mut List, cx: &mut Cx<'_>) -> Result<()> {
     // Their values are in memory twice for a moment, here and in the list.
-    let mut charge = cx.charge();
+    let (mut charge, mut met) = (cx.charge(), 0);
     for (n, f) in w.functions.iter().enumerate() {
         let values = partition(&rows, &w.order, n, f, &mut charge, cx).await?;
         let ty = match &f.kind {
@@ -112,11 +112,13 @@ async fn give(mut rows: Vec<Asked>, w: &Window, out: &mut List, cx: &mut Cx<'_>)
             WindowKind::Ranking(_, _, ty) => ty,
         };
         for (a, mut v) in rows.iter_mut().zip(values) {
+            cx.row(&mut met).await?;
             stored(&mut v, ty);
             a.row[f.slot] = v;
         }
     }
     for a in rows {
+        cx.row(&mut met).await?;
         out.push(a.row).await?;
     }
     Ok(())
@@ -136,7 +138,7 @@ async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, c
             peers = at..at + rows[at..].iter().take_while(|r| compare(&r.order, &rows[at].order, by).is_eq()).count();
         }
         let args = &rows[at].args[n].0;
-        let value = match &f.kind {
+        let mut value = match &f.kind {
             WindowKind::Aggregate(a) => {
                 let frame = frame(rows, by, n, f, at, &peers, cx)?;
                 let func = &a.func.as_ref().expect("a function").0;
@@ -180,7 +182,8 @@ async fn partition(rows: &[Asked], by: &[Order], n: usize, f: &WindowFunction, c
                 }
             },
         };
-        charge.add(value.heap_size())?;
+        value.keep();
+        charge.add(value.holds())?;
         out.push(value);
     }
     Ok(out)

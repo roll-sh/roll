@@ -271,6 +271,8 @@ struct KillState {
     waits_for: std::sync::Mutex<Option<&'static str>>,
     /// Its place in its database's memory.
     place: crate::exec::place::Place,
+    /// What it needs no more and has still to let go of.
+    left: crate::exec::many::Left,
     /// Whether its client has closed the connection ([`Killer::ask`]), and when that was last asked, in microseconds
     /// since [`EPOCH`].
     closed: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
@@ -373,6 +375,10 @@ impl Killer {
 
     pub(crate) fn place(&self) -> &crate::exec::place::Place {
         &self.0.place
+    }
+
+    pub(crate) fn left(&self) -> &crate::exec::many::Left {
+        &self.0.left
     }
 
     pub(crate) fn begin(&self) {

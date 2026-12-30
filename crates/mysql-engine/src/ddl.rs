@@ -5,7 +5,7 @@ use crate::plan::{Origin, Output};
 use mysql_parser::print::{self, Style};
 use mysql_parser::ast::{self, ColumnDefault, IndexKey, IntSize, Literal, TableElement, TableOption, TypeKind};
 use mysql_types::types::NOT_FIXED;
-use mysql_types::{Collation, Env, Error, Kind, Result, Type, Value, cast, value};
+use mysql_types::{Collation, Env, Error, Kind, Result, Text, Type, Value, cast, value};
 
 /// Columns and indexes a table may have, as InnoDB does.
 const MAX_COLUMNS: usize = 1017;
@@ -537,9 +537,9 @@ fn literal_value(l: &Literal, negative: bool, env: &Env) -> Result<(Value, Type)
                 Some(c) => Collation::default_of(crate::typing::charset(&c.name)?),
                 None => env.collation,
             };
-            (Value::Bytes(value.clone()), Type::varchar(c.charset().chars(value) as u32, c))
+            (Value::Bytes(Text::whole(value.clone())), Type::varchar(c.charset().chars(value) as u32, c))
         }
-        Literal::Hex { value, .. } | Literal::Bit { value, .. } => (Value::Bytes(value.clone()), Type::bits_literal(value.len() as u32, matches!(l, Literal::Hex { .. }))),
+        Literal::Hex { value, .. } | Literal::Bit { value, .. } => (Value::Bytes(Text::whole(value.clone())), Type::bits_literal(value.len() as u32, matches!(l, Literal::Hex { .. }))),
         Literal::Temporal { value, .. } => (Value::bytes(value.clone()), Type::varchar(value.len() as u32, Collation::DEFAULT)),
     })
 }

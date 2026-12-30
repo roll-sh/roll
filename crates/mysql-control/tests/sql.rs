@@ -426,13 +426,21 @@ async fn parameters_as_drivers_send_them() {
 async fn queries_nobody_waits_for_leave_their_places_to_others() {
     let shared = Shared::new("mysql_places");
     let n = std::sync::Arc::new(shared.node("test", None).await);
+    // (Few of them: all have to be at work before the first is over, on a busy machine too.)
+    n.engine.queries_at_a_time(20);
     let (id, _) = n.create("shop").await;
     let path = format!("/v1/mysql/databases/{id}/query");
     n.console(&id, "CREATE USER ann IDENTIFIED BY 'a long password of hers'").await;
-    let mut all = tokio::task::JoinSet::new();
-    for _ in 0..600 {
+    let mut all = tokio::task::JoinSet::<()>::new();
+    for _ in 0..24 {
         let (n, path) = (n.clone(), path.clone());
-        all.spawn(async move { n.call("POST", &path, json!({ "sql": "SELECT SLEEP(29)" })).await });
+        // (Again, when it's refused: the query that looks may have had the last place just then, and nobody took it afterwards.)
+        all.spawn(async move {
+            loop {
+                n.call("POST", &path, json!({ "sql": "SELECT SLEEP(29)" })).await;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        });
     }
     let is_answered = async |with: StatusCode| {
         let looks = async {
