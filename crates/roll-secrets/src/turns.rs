@@ -116,7 +116,8 @@ impl Turns {
     /// After the grace period: the old login's password replaced by one nobody knows, unless the
     /// login was handed out again since.
     pub fn retire(&self, db: &Db, id: &str, logins: &[String], handle: &Json, password: impl Fn() -> String, set: impl Fn(&str, &str) -> std::result::Result<(), String>) -> Result<()> {
-        let (Some(login), Some(generation)) = (handle[self.key].as_str(), handle["generation"].as_u64()) else { return Ok(()) };
+        let login = crate::links::named(handle, self.key, id)?;
+        let generation = handle["generation"].as_u64().ok_or_else(|| Error::Internal(format!("what roll kept of {login}'s password on {id} doesn't say which it is: change it there")))?;
         if db.read(|c| self.state(c, id))?.generation.get(login).copied() != Some(generation) {
             return Ok(());
         }
