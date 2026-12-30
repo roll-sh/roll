@@ -162,7 +162,7 @@ async fn looping(State(s): State<AppState>, req: Request) -> Response {
 async fn start(env: &Env, id: &str) -> TestNode {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    start_at(env, id, listener, addr).await
+    start_at(env, id, listener, addr, |_| {}).await
 }
 
 /// A node behind something that can fall silent, like a machine that dies: it accepts nothing then, passes nothing on and closes
@@ -190,12 +190,13 @@ async fn start_mutable(env: &Env, id: &str) -> (TestNode, tokio::sync::watch::Se
             });
         }
     });
-    (start_at(env, id, listener, addr).await, silent)
+    (start_at(env, id, listener, addr, |_| {}).await, silent)
 }
 
 /// `addr`: where it says it is.
-async fn start_at(env: &Env, id: &str, listener: tokio::net::TcpListener, addr: SocketAddr) -> TestNode {
-    let cfg = env.scaled(ClusterConfig::for_tests(id, format!("http://{addr}"), SECRET));
+async fn start_at(env: &Env, id: &str, listener: tokio::net::TcpListener, addr: SocketAddr, set: impl FnOnce(&mut ClusterConfig)) -> TestNode {
+    let mut cfg = env.scaled(ClusterConfig::for_tests(id, format!("http://{addr}"), SECRET));
+    set(&mut cfg);
     let backend = env.backend();
     let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg).unwrap()).await.unwrap();
     let state = AppState { cluster: cluster.clone(), flaky: Arc::default(), loops: Arc::default(), peer: Arc::default() };
@@ -210,8 +211,15 @@ async fn start_at(env: &Env, id: &str, listener: tokio::net::TcpListener, addr: 
 }
 
 async fn pair(name: &str) -> (Env, TestNode, TestNode) {
+    pair_with(name, |_| {}).await
+}
+
+/// `set`: for node a.
+async fn pair_with(name: &str, set: impl FnOnce(&mut ClusterConfig)) -> (Env, TestNode, TestNode) {
     let env = Env::new(Kind::Memory, name).unwrap();
-    let a = start(&env, "a").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let a = start_at(&env, "a", listener, addr, set).await;
     let b = start(&env, "b").await;
     let _ = a.peer.set(b.cluster.node());
     let _ = b.peer.set(a.cluster.node());
@@ -276,6 +284,25 @@ async fn forwards_methods_headers_and_queries_to_the_owner() {
 
 fn pattern(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect()
+}
+
+/// A node that has no room to keep a request's body passes it on all the same, once: when the owner can't serve it just then, that's
+/// the answer. One without a body needs no room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_without_room_goes_once() {
+    let (_env, a, _b) = pair_with("fwd_room", |c| c.keep = 1000).await;
+    let key = key_for(&["a", "b"], "b", "repo");
+    let http = client();
+    let post = |path: &str, body: Vec<u8>| http.post(a.url(&format!("/r/{key}/{path}"))).body(body).send();
+    let data = pattern(100_000);
+    let resp = post("upload", data.clone()).await.unwrap();
+    assert_eq!((resp.status(), resp.headers()["x-echo-node"].to_str().unwrap()), (StatusCode::OK, "b"));
+    assert!(resp.bytes().await.unwrap() == data, "it arrives whole");
+    // (The first of these is told "unavailable", and the next one is served.)
+    assert_eq!(post("flaky", data).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let (_env, a, _b) = pair_with("fwd_no_body", |c| c.keep = 0).await;
+    assert_eq!(client().get(a.url(&format!("/r/{key}/flaky"))).send().await.unwrap().text().await.unwrap(), "ok 0 bytes");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

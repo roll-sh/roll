@@ -730,6 +730,9 @@ impl StorageNode {
         };
         // The client's own time isn't the metadata's.
         deadline = deadline.map(|d| d + reading.elapsed());
+        // It has its place in `room`: a forward needs no other for the same bytes.
+        let mut parts = parts;
+        parts.extensions.insert(roll_cluster::Counted);
         loop {
             let resp = self.dispatch(surface, Request::from_parts(parts.clone(), Body::from(body.clone()))).await;
             let Some(wait) = self.again(&resp, &mut deadline) else { return resp };
