@@ -133,7 +133,7 @@ struct Logins {
 impl mysql_server::Catalog for Logins {
     fn lookup<'a>(&'a self, db: &'a str, user: &'a str) -> BoxFuture<'a, anyhow::Result<Known>> {
         Box::pin(async move {
-            let Some((_, logins)) = self.users.records(db, user)? else { return Ok(Known::default()) };
+            let Some(logins) = self.users.records(db, user)? else { return Ok(Known::default()) };
             Ok(Known { logins, max_connections: MAX_CONNECTIONS })
         })
     }

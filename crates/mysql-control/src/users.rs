@@ -11,7 +11,7 @@ use code_sql::{OptionalExtension, Row, now_ms, params};
 use mysql_engine::{Directory, LoginRecord, Managed, ROLL, Verifier};
 use mysql_types::Error as SqlError;
 use serde::{Deserialize, Serialize};
-use tenant_control::{Catalog, Database, Error, Result};
+use tenant_control::{Catalog, Error, Result};
 
 /// Of one database, made through the API.
 pub const MAX_USERS: i64 = 100;
@@ -246,15 +246,18 @@ impl Users {
     /// Everything that may let `user` into database `db`, one for each host; [`LoginRecord::choose`] picks by
     /// where the client is. `None`: the database isn't there or is deleted. Asked on every connection, never
     /// remembered.
-    pub fn records(&self, db: &str, user: &str) -> Result<Option<(Database, Vec<LoginRecord>)>> {
-        let Some(database) = self.catalog.find(db)?.filter(|d| d.deleted_ms.is_none()) else { return Ok(None) };
-        let sql = "SELECT id, name, host, verifier, locked, require_tls, max_connections, access FROM logins WHERE db_id = ?1 AND name = ?2 AND inherited = 0";
-        let records = self.catalog.sql().query(sql, [db, user], |r| {
+    ///
+    /// One question, whatever there is: how long the answer takes doesn't tell whether there is such a database.
+    pub fn records(&self, db: &str, user: &str) -> Result<Option<Vec<LoginRecord>>> {
+        let sql = "SELECT l.id, l.name, l.host, l.verifier, l.locked, l.require_tls, l.max_connections, l.access FROM databases d
+                   LEFT JOIN logins l ON l.db_id = d.id AND l.name = ?2 AND l.inherited = 0 WHERE d.id = ?1 AND d.deleted_ms IS NULL";
+        let found = self.catalog.sql().query(sql, [db, user], |r| {
+            let Some(id) = r.get::<_, Option<i64>>(0)? else { return Ok(None) };
             // (One that can't be read lets nobody in.)
             let verifier = r.get::<_, Option<String>>(3)?.and_then(|v| hex::decode(v).ok()?.try_into().ok()).map_or(Verifier::None, Verifier::Is);
-            Ok(LoginRecord { id: r.get::<_, i64>(0)? as u64, user: r.get(1)?, host: r.get(2)?, verifier, locked: r.get(4)?, require_tls: r.get(5)?, max_connections: r.get::<_, i64>(6)?.try_into().unwrap_or(0), owners: r.get::<_, Option<String>>(7)?.is_some() })
+            Ok(Some(LoginRecord { id: id as u64, user: r.get(1)?, host: r.get(2)?, verifier, locked: r.get(4)?, require_tls: r.get(5)?, max_connections: r.get::<_, i64>(6)?.try_into().unwrap_or(0), owners: r.get::<_, Option<String>>(7)?.is_some() }))
         })?;
-        Ok(Some((database, records)))
+        Ok((!found.is_empty()).then(|| found.into_iter().flatten().collect()))
     }
 
     /// What access a user of the API has, by when it was made; `None` for any other.
