@@ -782,8 +782,9 @@ impl Binder<'_> {
         let joins = is_found && !anew && itself && (its.query.by_key || its.query.otherwise);
         let hashed = joins && !its.query.by_key && reads_only;
         its.shown = is_found && !anew && !joins && (its.once || itself);
-        // (A UNION with an arm that isn't a DECIMAL, or was sent as one, writes nothing down at all.)
-        let calculated = is_union || columns.iter().any(|c| c.ty.kind == Kind::Decimal);
+        // (A UNION with an arm that isn't a DECIMAL, or was sent as one, writes nothing down at all. But one that reads the row around it makes
+        // texts of what it shows where one of them was sent.)
+        let calculated = columns.iter().any(|c| c.ty.kind == Kind::Decimal || is_union && (its.free || !c.ty.is_string()));
         let of_shown = is_union && by_extreme && columns.iter().any(|c| c.ty.kind == Kind::Decimal && !c.ty.is_widest());
         if is_found && !its.shown && calculated {
             crate::digits::with_all(Arc::make_mut(&mut its.query), is_fixed && itself && !row_by_row);

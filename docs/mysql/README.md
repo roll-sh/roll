@@ -792,6 +792,11 @@ column of the subquery MySQL refuses a change of the second kind, with 1366. Her
 every statement. MySQL gives no answer one can count on: from some 30 rows on `IN` mostly finds nothing, or is refused where `d` has an index, and
 `DELETE FROM c WHERE d NOT IN (SELECT i FROM p)` deletes every row, those too that are in the list. Here it deletes those that aren't.
 
+**A number beside the texts of a subquery**, `n > ALL (SELECT v FROM s)` with '9', '10', '5e1' and '70' in `v`: MySQL contradicts itself. As a condition
+of WHERE it compares with the greatest text, '9', and finds 91 of the numbers 1 to 100. In the select list the same is true for 30 of them, as `n` is
+greater than every one of the texts as a number. Here it is the 30 in both places, and so with the other orderings (`< ANY`, `<= ALL`). A DELETE or an UPDATE
+with such a condition therefore takes other rows than in MySQL, with this one fewer: 30, not 91.
+
 **Where a change does something else than in MySQL.** Of 3,866 UPDATEs and DELETEs that were written to find such places
 (`tests/compat/sql/{query,types}`), these are not copied, because MySQL itself does what is done here once the tables have more rows, or with its
 own settings. They compare quotients, texts with numbers, and dates with numbers:
