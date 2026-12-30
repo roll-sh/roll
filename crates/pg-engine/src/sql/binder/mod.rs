@@ -3734,10 +3734,12 @@ impl<'b, 'a> Binder<'b, 'a> {
         kid: &mut dyn FnMut(&Expr) -> Result<Coll>,
     ) -> Result<Coll> {
         let col = match e {
-            Expr::Collate(_, c, IMPLICIT_COLLATE) => return Ok(Coll::Implicit(c.clone())),
+            Expr::Collate(_, c, IMPLICIT_COLLATE | OMITTED_COLLATE) => return Ok(Coll::Implicit(c.clone())),
             Expr::Collate(_, c, l) => return Ok(Coll::Explicit(c.clone(), *l)),
             // (A cast goes under a COLLATE: coerce_type's CollateExpr.)
             Expr::CoerceToDomain(x, _) if let Some((c, l)) = collate_under_casts(x) => return Ok(Coll::Explicit(c.to_string(), l)),
+            // (A mark on a value that has the call's: a PL/pgSQL parameter's.)
+            Expr::CoerceToDomain(x, d) if d.tag && let Expr::Collate(_, c, IMPLICIT_COLLATE | OMITTED_COLLATE) = &**x => return Ok(Coll::Implicit(c.clone())),
             // A domain declared with a collation gives its values that collation
             // (information_schema's text domains "C": `system::domain_collation`).
             Expr::CoerceToDomain(_, d)
@@ -3889,7 +3891,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                 kid(op)?;
                 e.children().into_iter().filter(|k| !std::ptr::eq(*k, &**op)).collect()
             }
-            _ => e.children(),
+            _ => e.children().into_iter().filter(|k| !omitted(k)).collect(),
         };
         for c in kids {
             let k = kid(c)?;
@@ -4515,10 +4517,19 @@ fn reg_class_of(t: &DataType) -> Option<u32> {
 /// virtual generated column's own).
 pub(crate) const IMPLICIT_COLLATE: i32 = -2;
 
+/// The location of a COLLATE over an argument that a call left out, its parameter's DEFAULT: the collation of the parameter's type, as an
+/// implicit one. The planner puts such an argument in when the call has its collation, so it has no say in that (`omitted`).
+pub(crate) const OMITTED_COLLATE: i32 = -3;
+
+/// Whether `e` is an argument that the call left out (`OMITTED_COLLATE`).
+pub(crate) fn omitted(e: &Expr) -> bool {
+    matches!(e, Expr::Collate(_, _, OMITTED_COLLATE))
+}
+
 /// The COLLATE clause `e` is once the casts over it are put under it.
 pub(crate) fn collate_under_casts(e: &Expr) -> Option<(&str, i32)> {
     match e {
-        Expr::Collate(_, c, l) if *l != IMPLICIT_COLLATE => Some((c, *l)),
+        Expr::Collate(_, c, l) if *l > IMPLICIT_COLLATE => Some((c, *l)),
         Expr::Cast(x, _, t, _) | Expr::Relabel(x, t) if t.collatable() => collate_under_casts(x),
         Expr::CoerceToDomain(x, _) => collate_under_casts(x),
         _ => None,

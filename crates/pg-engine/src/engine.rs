@@ -2094,12 +2094,15 @@ impl Engine {
     }
 
     /// Whether an expression or the predicate of `ix` calls a function whose result's collation counts: one that returns a domain with
-    /// a collation of its own, or one in SQL or PL/pgSQL, whose body may call such a one. (C code compares as it always did.) Yes, where
-    /// what is called isn't known.
+    /// a collation of its own, or one in SQL or PL/pgSQL, whose body may call such a one. (C code compares as it always did.) Or one with
+    /// a DEFAULT, in any language: that had a say in the call's collation where the call leaves it out. Yes, where what is called isn't
+    /// known.
     fn asks_functions(cat: &Catalog, ix: &crate::catalog::Index) -> bool {
         use crate::catalog::depend;
         let counts = |oid: u32| {
-            cat.functions.get(&oid).is_none_or(|f| matches!(f.language.as_str(), "sql" | "plpgsql") || f.ret_domain.is_some_and(|d| cat.typcollation(d).is_some()))
+            cat.functions.get(&oid).is_none_or(|f| {
+                matches!(f.language.as_str(), "sql" | "plpgsql") || f.ret_domain.is_some_and(|d| cat.typcollation(d).is_some()) || f.defaults.iter().any(Option::is_some)
+            })
         };
         Self::computes(ix).any(|d| {
             !d.uses.is_made()

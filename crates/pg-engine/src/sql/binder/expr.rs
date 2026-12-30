@@ -3185,7 +3185,7 @@ impl Binder<'_, '_> {
             return self.record_compare_def(def, args);
         }
         let mut coll = super::Coll::None;
-        for a in args {
+        for a in args.iter().filter(|a| !super::omitted(a)) {
             match self.collation_of(a).and_then(|c| coll.clone().merge(c)) {
                 Ok(c) => coll = c,
                 Err(_) => return def,
@@ -8826,6 +8826,7 @@ impl Binder<'_, '_> {
         let mut out = Vec::with_capacity(ps.len());
         // The arguments' own types (unknown literals don't resolve polymorphic types).
         let mut written = Vec::with_capacity(ps.len());
+        let mut omitted = Vec::new();
         // (A call prints, and is stored, as written: the planner puts the defaults in,
         // expand_function_arguments.)
         let given = if self.deparse && !call { slots.iter().rposition(Option::is_some).map_or(0, |i| i + 1) } else { ps.len() };
@@ -8845,6 +8846,7 @@ impl Binder<'_, '_> {
                         self.rowtype_deps.truncate(rows);
                     }
                     self.mutable_default |= !e.is_immutable_after_planning();
+                    omitted.push(i);
                     e
                 }
             };
@@ -8885,6 +8887,16 @@ impl Binder<'_, '_> {
             };
             out.push(e);
         }
+        // (The planner puts the defaults in, when the call has its collation from the arguments written: where one of theirs is another than
+        // the default, all of them are marked, and count nowhere in it.)
+        omitted.retain(|&i| out[i].ty().collatable());
+        if omitted.iter().any(|&i| !matches!(self.collation_of(&out[i]), Ok(super::Coll::Implicit(c)) if c == "default")) {
+            for i in omitted {
+                let own = own_collation(&self.cat, &fdef, i, &out[i].ty());
+                let e = std::mem::replace(&mut out[i], Expr::Const(Value::Null, DataType::Unknown));
+                out[i] = Expr::Collate(Box::new(e), own, super::OMITTED_COLLATE);
+            }
+        }
         Ok(Some((resolve_polymorphic(fdef, &ps, &out, &written)?, out)))
     }
 
@@ -8892,7 +8904,7 @@ impl Binder<'_, '_> {
     /// arguments derive; None for the default, or when implicit collations conflict.
     pub(crate) fn call_collation(&self, args: &[Expr]) -> Result<Option<String>> {
         let mut merged = super::Coll::None;
-        for a in args.iter().filter(|a| a.ty().collatable()) {
+        for a in args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)) {
             merged = merged.merge(self.collation_of(a)?)?;
         }
         Ok(match merged {
@@ -8904,13 +8916,10 @@ impl Binder<'_, '_> {
     /// `call_collation` as a call of `fdef` that runs apart takes it along. The default is named to a parameter that has a collation of
     /// its own without one, a `name`'s "C" or a domain's: `x::name` of a text derives the default, and the parameter has that.
     fn passed_collation(&self, fdef: &crate::catalog::Function, args: &[Expr]) -> Option<String> {
-        let own = |(i, a): (usize, &Expr)| {
-            let declared = fdef.arg_domain(i).and_then(|d| self.cat.domain_collation(d));
-            declared.as_deref().or(a.ty().default_collation()).is_some_and(|c| c != "default")
-        };
+        let own = |(i, a): (usize, &Expr)| a.ty().collatable() && own_collation(&self.cat, fdef, i, &a.ty()) != "default";
         let named = args.iter().enumerate().any(own);
         self.call_collation(args).ok()?.or_else(|| {
-            let mut all = args.iter().filter(|a| a.ty().collatable()).map(|a| self.collation_of(a)).peekable();
+            let mut all = args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)).map(|a| self.collation_of(a)).peekable();
             (named && all.peek().is_some() && all.all(|c| matches!(c, Ok(super::Coll::Implicit(c) | super::Coll::Explicit(c, _)) if c == "default"))).then(|| "default".into())
         })
     }
@@ -8919,7 +8928,7 @@ impl Binder<'_, '_> {
     pub(crate) fn param_collations(&self, fdef: &crate::catalog::Function, args: &[Expr]) -> Vec<Option<String>> {
         let mut input = super::Coll::None;
         if fdef.sql_body.is_none() {
-            for a in args.iter().filter(|a| a.ty().collatable()) {
+            for a in args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)) {
                 input = self.collation_of(a).and_then(|c| input.clone().merge(c)).unwrap_or(super::Coll::None);
             }
         }
@@ -8929,8 +8938,7 @@ impl Binder<'_, '_> {
         };
         let one = |(i, a): (usize, &Expr)| {
             let ty = a.ty();
-            let declared = || fdef.arg_domain(i).and_then(|d| self.cat.domain_collation(d));
-            ty.collatable().then(|| input.clone().or_else(declared).unwrap_or_else(|| ty.default_collation().unwrap_or("default").into()))
+            ty.collatable().then(|| input.clone().unwrap_or_else(|| own_collation(&self.cat, fdef, i, &ty)))
         };
         args.iter().enumerate().map(one).collect()
     }
@@ -10337,7 +10345,7 @@ impl Binder<'_, '_> {
     ) -> Result<(Plan, usize, super::perms::Perms)> {
         use crate::sql::plan::SqlFnPlace;
         let f = &*c.func;
-        let consts = argument_values(args, &c.arg_types, c.coll.as_deref());
+        let consts = argument_values(&ctx.catalog(), f, args, &c.arg_types, c.coll.as_deref());
         let mut b = Binder::new(ctx, Vec::new());
         b.sql_fn_statement = true;
         b.known_folds = known;
@@ -10363,16 +10371,31 @@ impl Binder<'_, '_> {
     }
 }
 
-/// A call's arguments as their values, under its input collation `coll`, which its parameters have.
-pub(crate) fn argument_values<'t>(args: &[Value], types: impl IntoIterator<Item = &'t DataType>, coll: Option<&str>) -> Vec<Expr> {
-    let one = |(v, t): (&Value, &DataType)| {
+/// The collation parameter `i` of `fdef`, of type `ty`, has of its own: its domain's, or its type's.
+fn own_collation(cat: &crate::catalog::Catalog, fdef: &crate::catalog::Function, i: usize, ty: &DataType) -> String {
+    fdef.arg_domain(i).and_then(|d| cat.domain_collation(d)).unwrap_or_else(|| ty.default_collation().unwrap_or("default").into())
+}
+
+/// The arguments of a call of `fdef` as their values, under its input collation `coll`, which its parameters have; without one each has its
+/// own (marked as such where they aren't all the default: the values say nothing about each other).
+pub(crate) fn argument_values<'t>(
+    cat: &crate::catalog::Catalog,
+    fdef: &crate::catalog::Function,
+    args: &[Value],
+    types: impl IntoIterator<Item = &'t DataType>,
+    coll: Option<&str>,
+) -> Vec<Expr> {
+    let types: Vec<&DataType> = types.into_iter().collect();
+    let apart = coll.is_none() && types.iter().enumerate().any(|(i, t)| t.collatable() && own_collation(cat, fdef, i, t) != "default");
+    let one = |(i, (v, t)): (usize, (&Value, &DataType))| {
         let k = Expr::Const(v.clone(), t.clone());
         match coll {
             Some(c) if t.collatable() => Expr::Collate(Box::new(k), c.to_string(), super::IMPLICIT_COLLATE),
+            None if apart && t.collatable() => Expr::Collate(Box::new(k), own_collation(cat, fdef, i, t), super::OMITTED_COLLATE),
             _ => k,
         }
     };
-    args.iter().zip(types).map(one).collect()
+    args.iter().zip(types).enumerate().map(one).collect()
 }
 
 impl SqlFnCall {

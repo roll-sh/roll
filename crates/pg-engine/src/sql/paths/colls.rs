@@ -207,7 +207,7 @@ fn column(p: &Plan, c: usize, around: Around) -> Found {
 /// The collation of a value of type `ty` made of `made_of`; `own`: the one its type is declared with (`FuncDef::ret_coll`).
 fn result(ty: &DataType, own: Option<&str>, made_of: Vec<&Expr>, col: &dyn Fn(usize) -> Found, around: Around) -> Found {
     let of_type = ty.default_collation()?;
-    let made_of: Vec<&Expr> = made_of.into_iter().filter(|x| x.ty().collatable()).collect();
+    let made_of: Vec<&Expr> = made_of.into_iter().filter(|x| x.ty().collatable() && !crate::sql::binder::omitted(x)).collect();
     let own = own.filter(|_| made_of.is_empty()).unwrap_or(of_type);
     common(made_of.into_iter().map(|x| expr(x, col, around)), own)
 }
@@ -219,7 +219,9 @@ fn expr(e: &Expr, col: &dyn Fn(usize) -> Found, around: Around) -> Found {
     crate::stack::grow(|| match e {
         // (A column's, wherever it comes from: not written here.)
         Expr::Col(c, _) => col(*c).map(|f| (f.0, false)),
-        Expr::Collate(_, c, l) => Some((c.clone(), *l != crate::sql::binder::IMPLICIT_COLLATE)),
+        Expr::Collate(_, c, l) => Some((c.clone(), *l > crate::sql::binder::IMPLICIT_COLLATE)),
+        // (A mark on a value that has the call's.)
+        Expr::CoerceToDomain(x, d) if d.tag && let Expr::Collate(_, c, ..=crate::sql::binder::IMPLICIT_COLLATE) = &**x => Some((c.clone(), false)),
         Expr::CoerceToDomain(x, d) if let Some(c) = &d.coll => match crate::sql::binder::collate_under_casts(x) {
             Some((c, _)) => Some((c.to_string(), true)),
             None => Some((c.clone(), false)),

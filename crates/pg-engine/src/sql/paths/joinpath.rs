@@ -1146,7 +1146,7 @@ fn call_collation(e: &Expr) -> Option<&str> {
         Expr::Subquery(s) => (&s.call.as_ref()?.def, &s.params),
         _ => return None,
     };
-    def.ret_coll.as_deref().filter(|_| !args.iter().any(|a| a.ty().collatable()))
+    def.ret_coll.as_deref().filter(|_| !args.iter().any(|a| a.ty().collatable() && !crate::sql::binder::omitted(a)))
 }
 
 /// Whether some call in `e` has a collation of its own.
@@ -1164,7 +1164,7 @@ fn made_collation(colls: &[Option<String>], e: &Expr, calls: bool) -> Option<(St
         return Some((c.to_string(), false));
     }
     let made_of: Vec<&Expr> = match e {
-        Expr::Collate(x, c, l) if *l == crate::sql::binder::IMPLICIT_COLLATE => {
+        Expr::Collate(x, c, l) if *l <= crate::sql::binder::IMPLICIT_COLLATE => {
             return Some((c.clone(), false)).filter(|(c, _)| c != "default").or_else(|| made_collation(colls, x, calls));
         }
         Expr::Collate(_, c, _) => return Some((c.clone(), true)),
@@ -1179,7 +1179,7 @@ fn made_collation(colls: &[Option<String>], e: &Expr, calls: bool) -> Option<(St
         e => e.children(),
     };
     let mut found: Option<(String, bool)> = None;
-    for x in made_of {
+    for x in made_of.into_iter().filter(|x| !crate::sql::binder::omitted(x)) {
         match made_collation(colls, x, calls) {
             Some((c, true)) => return Some((c, true)),
             c => found = found.or(c),
