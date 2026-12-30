@@ -24,5 +24,5 @@ pub use client::{Client, FetchArgs, Fetched, PushReport, too_large};
 pub use history::{Batch, History};
 pub use object::{CommitInfo, Kind, Object, ObjectId, TreeEntry, mode, parse_commit, parse_tag, tree_entries};
 pub use pack::Limits;
-pub use places::{Asked, Who};
+pub use places::{Asked, Planned, Who};
 pub use server::{ServerConfig, router};

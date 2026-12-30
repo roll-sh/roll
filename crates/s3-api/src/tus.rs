@@ -150,8 +150,7 @@ struct Writer {
 async fn writer(r: &Req, signed: bool, bucket: &str, key: &str, upsert_header: bool) -> ApiResult<(Writer, s3_store::Bucket)> {
     if signed {
         let token = r.h("x-signature").filter(|t| !t.is_empty()).ok_or_else(|| ApiError::invalid_signature("Missing x-signature header"))?;
-        let claims = crate::sign::verify_token(r, token, &format!("{bucket}/{key}"), crate::sign::UPLOAD).await?;
-        let b = r.store().bucket(bucket)?;
+        let (claims, b) = crate::sign::verify_token(r, token, bucket, key, crate::sign::UPLOAD).await?;
         let owner = claims.get("owner").and_then(|v| v.as_str()).map(str::to_string);
         let upsert = claims.get("upsert").and_then(|v| v.as_bool()).unwrap_or(false);
         return Ok((Writer { owner, upsert, account: None }, b));
@@ -167,7 +166,7 @@ async fn load(r: &Req, signed: bool, id: &str, writing: bool) -> ApiResult<ApiUp
     let up = r.store().api_upload(id)?.ok_or_else(|| err(404, "NoSuchUpload", "Upload not found"))?;
     if signed {
         let token = r.h("x-signature").filter(|t| !t.is_empty()).ok_or_else(|| ApiError::invalid_signature("Missing x-signature header"))?;
-        crate::sign::verify_token(r, token, &format!("{}/{}", up.bucket, up.upload.key), crate::sign::UPLOAD).await?;
+        crate::sign::verify_token(r, token, &up.bucket, &up.upload.key, crate::sign::UPLOAD).await?;
         return Ok(up);
     }
     let caller = auth::required(r).await?;

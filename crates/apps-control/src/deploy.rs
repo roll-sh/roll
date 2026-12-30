@@ -1125,10 +1125,19 @@ impl Apps {
             if self.stop.is_cancelled() {
                 break;
             }
+            // What waits is read once no earlier owner can put any of it live any more.
+            let fenced = match self.owns(&service) {
+                true => self.fence(&service).await.map(|()| true),
+                false => Ok(false),
+            };
             // Deploys waiting at `ready` for a leader's release: what the store says now.
-            let waiting = self.owns(&service) && self.settle_releases(&service, &env).await;
+            let waiting = matches!(fenced, Ok(true)) && self.settle_releases(&service, &env).await;
             let (s, e) = (service.clone(), env.clone());
-            let next = self.db(move |st| Ok(st.pending_deployments(&s)?.into_iter().find(|d| d.environment == e))).await;
+            let next = match fenced {
+                Ok(true) => self.db(move |st| Ok(st.pending_deployments(&s)?.into_iter().find(|d| d.environment == e))).await,
+                Ok(false) => Ok(None),
+                Err(e) => Err(e),
+            };
             match next {
                 Ok(Some(d)) if self.owns(&service) => {
                     self.run(d).await;
@@ -1895,14 +1904,9 @@ impl Apps {
         // A preview's first deployment: its seed's record goes with the switch.
         let seed = (crate::preview_seed::seeds(&env) && env.active.is_none()).then(|| crate::preview_seed::seed_key(&svc.id, &env.name, env.created_at));
         let switched: anyhow::Result<()> = async {
-            // Epochs only grow on a backend that outlives the process; the in-memory one starts
-            // again at 1, and a fence kept in the store would then refuse every later switch.
-            // A node whose lease lapsed mid-rollout has no epoch: it isn't the owner any more and
-            // never switches (the node that took the service over does).
-            let epoch = match Some(&self.deps.cluster).filter(|c| c.backend_name() != "memory") {
-                Some(c) => Some(c.epoch(&crate::lease_key(&svc.id)).ok_or_else(|| anyhow::anyhow!("this node no longer holds the service; the node that took it over deploys"))?),
-                None => None,
-            };
+            // A node whose lease lapsed mid-rollout never switches (the one that took the service
+            // over does).
+            let epoch = self.fencing_epoch(&svc.id)?;
             let ready = (!made.is_empty()).then_some(took.as_millis() as i64);
             let ok = self
                 .db(move |s| s.switch_active(&Switch { service: &sid, env: &e, from: from.as_deref(), to: &to, ready_ms: ready, epoch, vars_hash: Some(&vh), snapshot: Some(&snap), seed: seed.as_deref() }))
@@ -3198,6 +3202,12 @@ impl Apps {
         if self.db(move |s| s.service(&sid)).await.is_err() {
             return;
         }
+        // Before anything of it is read ([`Apps::fence`]). Refused though it's this node's, it goes on
+        // as ever, but for its deploys (the worker's). Lost again already: nothing here is this
+        // node's to decide.
+        if self.fence(service).await.is_err() && !self.owns(service) {
+            return;
+        }
         // A transfer accepted here whose after-steps a crash left: finished first, so what ran
         // with its old project's secrets is stopped before anything of it is kept.
         self.settle_transfers(service).await;
@@ -3311,6 +3321,7 @@ impl Apps {
     async fn release_service(self: &Arc<Self>, service: &str) {
         // Its cached answers: the next owner's deploys never clear this node's.
         self.responses.clear_service(service);
+        self.fenced.lock().remove(service);
         // Another node owns it now: what this one cached may change there, and its shells go.
         {
             let mut cache = self.access.lock();
@@ -3373,10 +3384,17 @@ impl Apps {
     /// Uploads of owned services that no build will read: of deploys that ended (canceled,
     /// replaced or failed, their environment removed) with nobody left who built from them. Each
     /// minute, on the service's owner; a deleted service's go with it.
-    async fn sweep_uploads(self: &Arc<Self>) {
-        let Ok(spent) = self.db(|s| s.spent_uploads(100)).await else { return };
-        for (_, id, key) in spent.into_iter().filter(|(service, _, _)| self.owns(service)) {
-            self.drop_upload(&id, &key).await;
+    pub async fn sweep_uploads(self: &Arc<Self>) {
+        // All of them, a page at a time: other nodes' stay in the list for as long as they do.
+        let mut after = String::new();
+        loop {
+            let from = after.clone();
+            let Ok(spent) = self.db(move |s| s.spent_uploads(&from, 100)).await else { return };
+            let Some((_, last, _)) = spent.last() else { break };
+            after = last.clone();
+            for (_, id, key) in spent.into_iter().filter(|(service, _, _)| self.owns(service)) {
+                self.drop_upload(&id, &key).await;
+            }
         }
         // Pruned deployments' sources whose delete failed: again.
         let Ok(left) = self.db(|s| s.pruned_sources(100)).await else { return };

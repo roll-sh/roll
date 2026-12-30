@@ -1688,6 +1688,13 @@ pub struct Pruned {
     pub view: bool,
 }
 
+/// [`Store::raise_fence`]. The row lock serializes two owners: the older epoch finds nothing to
+/// update.
+fn fence(c: &code_sql::Conn<'_>, service: &str, epoch: i64) -> Result<bool> {
+    c.execute("INSERT INTO fences (service, epoch) VALUES (?, ?) ON CONFLICT (service) DO NOTHING", params![service, epoch])?;
+    Ok(c.execute("UPDATE fences SET epoch = ? WHERE service = ? AND epoch <= ?", params![epoch, service, epoch])? > 0)
+}
+
 const DEPLOY_COLS: &str = "id, service, env, status, cause, revision, message, image, plan, rollback_of, error, created_at, started_at, finished_at, ready_ms, run, vars_hash, actor, pruned_at, error_detail, image_bytes, pinned_at";
 
 fn json<T: serde::de::DeserializeOwned>(s: &str) -> code_sql::Result<T> {
@@ -3566,6 +3573,19 @@ impl Store {
         })
     }
 
+    /// The service is its owner's of `epoch` from here: what an earlier one still sends
+    /// ([`Store::switch_active`]) is refused, and what it had written is there to read. False:
+    /// a later owner has it already.
+    pub fn raise_fence(&self, service: &str, epoch: i64) -> Result<bool> {
+        self.write(|c| {
+            // (Deleted meanwhile: there is nothing to refuse, and nobody would remove the row.)
+            match c.query_row("SELECT 1 FROM services WHERE id = ?", [service], |_| Ok(())).optional()? {
+                Some(()) => fence(c, service, epoch),
+                None => Ok(true),
+            }
+        })
+    }
+
     /// Point the environment at `to`, if it still points at `from` (a compare-and-swap, so two
     /// nodes can't both switch it): `to` becomes active and `from` inactive. False if it moved.
     /// Move an environment's active deployment from `from` to `to` (a compare-and-swap). With
@@ -3575,12 +3595,10 @@ impl Store {
         let Switch { service, env, from, to, ready_ms, epoch, vars_hash, snapshot, seed } = *w;
         let now = self.now()?;
         self.write(|c| {
-            if let Some(ep) = epoch {
-                c.execute("INSERT INTO fences (service, epoch) VALUES (?, ?) ON CONFLICT (service) DO NOTHING", params![service, ep])?;
-                // The row lock serializes two owners: the older epoch finds nothing to update.
-                if c.execute("UPDATE fences SET epoch = ? WHERE service = ? AND epoch <= ?", params![ep, service, ep])? == 0 {
-                    return Ok(false);
-                }
+            if let Some(ep) = epoch
+                && !fence(c, service, ep)?
+            {
+                return Ok(false);
             }
             let current: Option<Option<String>> =
                 c.query_row("SELECT active FROM environments WHERE service = ? AND name = ?", [service, env], |r| r.get(0)).optional()?;
@@ -4563,11 +4581,11 @@ impl Store {
     }
 
     /// Uploads no build will read again (the deployment is past building, or never will build):
-    /// `(service, deployment, key)`.
-    pub fn spent_uploads(&self, limit: usize) -> Result<Vec<(String, String, String)>> {
+    /// `(service, deployment, key)`, by deployment, from the one after `after`.
+    pub fn spent_uploads(&self, after: &str, limit: usize) -> Result<Vec<(String, String, String)>> {
         Ok(self.db.query(
-            "SELECT service, id, upload FROM deployments WHERE upload IS NOT NULL AND status NOT IN ('queued', 'building') LIMIT ?",
-            [limit as i64],
+            "SELECT service, id, upload FROM deployments WHERE upload IS NOT NULL AND status NOT IN ('queued', 'building') AND id > ? ORDER BY id LIMIT ?",
+            params![after, limit as i64],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?)
     }
