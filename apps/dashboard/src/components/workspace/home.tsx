@@ -46,6 +46,7 @@ const LoosePanel = onDemand(() => import("./home-panels").then((m) => m.LoosePan
 const MonthPanel = onDemand(() => import("./home-panels").then((m) => m.MonthPanel));
 const BotsPanel = onDemand(() => import("./home-numbers").then((m) => m.BotsPanel));
 const SecretsToFix = onDemand(() => import("./secrets-to-fix").then((m) => m.SecretsToFix));
+const GetApp = onDemand(() => import("./get-app").then((m) => m.GetApp));
 const HomeCi = onDemand(() => import("../ci/home-ci").then((m) => m.HomeCi));
 const HomeCiSetup = onDemand(() => import("../ci/home-ci-setup").then((m) => m.HomeCiSetup));
 const RecentlyDeleted = onDemand(() => import("./recently-deleted").then((m) => m.RecentlyDeleted));
@@ -270,6 +271,7 @@ function Overview() {
       <Suspense>
         <RecentlyDeleted desk={desk} />
       </Suspense>
+      <Suspense>{viewer.status === "signed_in" && viewer.user && <GetApp />}</Suspense>
     </AppShell>
   );
 }

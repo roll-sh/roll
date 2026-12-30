@@ -91,7 +91,7 @@ pub struct Statement {
 impl Query {
     /// Statements of roll's own, that only read.
     pub fn reading(statements: Vec<Statement>) -> Self {
-        Self { statements, read_only: true, accounts: false, schema: None }
+        Self { statements, read_only: true, accounts: false, schema: None, own: false }
     }
 }
 
@@ -111,6 +111,8 @@ pub struct Query {
     pub accounts: bool,
     /// MySQL's current database.
     pub schema: Option<String>,
+    /// roll asks, to let somebody in or throw them out: it doesn't stand behind clients' queries.
+    pub own: bool,
 }
 
 /// The body of `query`: one statement, or several.
@@ -133,7 +135,7 @@ impl QueryBody {
             (None, Some(_)) => return Err(Error::Invalid(format!("statements: 1 to {MAX_STATEMENTS}"))),
             _ => return Err(Error::Invalid("give either sql or statements".into())),
         };
-        Ok(Query { statements, read_only: self.read_only, accounts: false, schema: self.schema })
+        Ok(Query { statements, read_only: self.read_only, accounts: false, schema: self.schema, own: false })
     }
 }
 

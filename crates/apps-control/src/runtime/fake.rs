@@ -653,6 +653,9 @@ impl Runtime for Fake {
     }
 
     async fn pull(&self, image: &str, log: &LogSink, login: Option<&super::RegistryLogin>) -> anyhow::Result<String> {
+        // As on a real one: what roll built is in no registry a pull reaches (Docker), or in roll's
+        // own, which a customer's image may not name (the fleet).
+        anyhow::ensure!(!image.starts_with(super::PREFIX), "{image} isn't in a registry roll pulls from");
         *self.pulled_as.lock() = login.map(|l| l.username.clone());
         self.counts.pulls.fetch_add(1, Ordering::SeqCst);
         log.line(format!("pulled {image}"));
