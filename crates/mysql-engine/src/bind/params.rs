@@ -23,12 +23,14 @@ use mysql_parser::ast::{AggregateFunc, CastType, IntervalUnit};
 use mysql_types::{Decimal, Kind, cast};
 
 /// How the operands that have a type say what the others are.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum By {
     /// The first of them.
     First,
     /// The type they have together.
     Together,
+    /// The same, but beside a DECIMAL a text that was sent stays one: IF and CASE hand it on as it is.
+    Choice,
 }
 
 /// Where a parameter stands that has to be a date.
@@ -399,12 +401,15 @@ impl Binder<'_> {
             match by {
                 _ if out.iter().all(Option::is_none) => return Err(Fail::Open(Box::new(default))),
                 By::First => beside(known.next().expect("one has a type"), text),
-                By::Together => beside(&mysql_types::compare::unify(known, self.types.env.collation).expect("one has a type"), text),
+                By::Together | By::Choice => beside(&mysql_types::compare::unify(known, self.types.env.collation).expect("one has a type"), text),
             }
         };
         out.into_iter().zip(list).map(|(x, e)| match x {
             Some(x) => Ok(x),
-            None => self.settle(e, ty.clone(), sits),
+            None => {
+                let handed_on = if by == By::Choice && ty.kind == Kind::Decimal { self.sent_as(e, false).filter(Type::is_string) } else { None };
+                self.settle(e, handed_on.unwrap_or_else(|| ty.clone()), sits)
+            }
         }).collect()
     }
 
@@ -459,7 +464,7 @@ impl Binder<'_> {
             }
             ("greatest" | "least" | "nullif", _) => self.open_operands(&all, wanted, text, By::Together),
             ("if", [c, a, b]) => {
-                let mut two = self.looking_later(|s| { s.sits = s.judged(Sits::Among); s.open_operands(&[a, b], wanted, text, By::Together) })?;
+                let mut two = self.looking_later(|s| { s.sits = s.judged(Sits::Among); s.open_operands(&[a, b], wanted, text, By::Choice) })?;
                 if let Some(beside_text) = self.looks_up.take() {
                     looked_up(two.iter_mut(), beside_text, self.types.env.collation);
                 }

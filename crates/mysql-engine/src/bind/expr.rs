@@ -485,7 +485,7 @@ impl Binder<'_> {
         let text = Type::varchar(0, self.types.env.collation);
         let answers: Vec<&ast::Expr> = whens.iter().map(|(_, b)| b).chain(otherwise).collect();
         self.sits = self.judged(Sits::Among);
-        let mut answers = self.open_operands(&answers, wanted, text.clone(), By::Together)?;
+        let mut answers = self.open_operands(&answers, wanted, text.clone(), By::Choice)?;
         if let Some(beside_text) = self.looks_up.take() {
             params::looked_up(answers.iter_mut(), beside_text, self.types.env.collation);
         }
