@@ -76,7 +76,7 @@ So the update isn't made from main's, but from the live template with roll mysql
 
 All of [sqlite-on.md](sqlite-on.md), step 0, with these differences:
 
-- **The release on every node knows `ROLL_MYSQL_TRIAL`** (#3319 or later) **and `MysqlNoMemory`** (the metrics of this page).
+- **The release on every node knows `ROLL_MYSQL_TRIAL`** (#3319 or later) **and `MysqlNoMemory`** (the metrics of this page; with 1030 in `MysqlFailed`, and without what a client raises itself).
 - No owner is called `mysql`: `https://roll.sh/mysql` is a 404.
 - `nodes` there, with `mysql` for `sqlite`:
 
@@ -187,9 +187,9 @@ All databases of the trial are in **one project whose members are all roll's adm
 | Look at | Good | Bad, and then |
 | --- | --- | --- |
 | `StoreWait` (commits that wait for S3) | some milliseconds | over 10,000: this node can't store. All nodes: S3. One: replace it |
-| `MysqlNoPlace` (1040), `MysqlNoMemory` (1041) | 0, but for what we fill on purpose | with `MysqlMemory` under 90 it's one database or account at its own bound. Over 90 it's the node: go back if it's not us |
-| `MysqlFailed` (1105) | 0 | the system database or S3 didn't answer; the log has the reason |
-| `MysqlUnflushed` | under 50 | at 100 commits wait, and are refused after 30 s |
+| `MysqlNoPlace` (1040), `MysqlNoMemory` (1041) | 0, but for what we fill on purpose | with `MysqlMemory` under 50 it's one database or account at its own bound. From 50 on it may be the node, which refuses whoever holds much then, and from 75 nearly everybody: go back if it's not us. Between 30 and 50 it may be too, when somebody asks for some 100 MB at once. The alarm is at 40 |
+| `MysqlFailed` (1105, 1030) | 0 | the system database or S3 didn't answer; the log has the reason |
+| `MysqlUnflushed` | up to 50 | from 75 on commits wait, and are refused after 30 s. The alarm is at 60. Nobody has measured where a node settles that writes a lot and is well: if it's above 60, move the alarm |
 | `LeaseTakeovers`, `HandoffFailures` | 0, through deploys too | a node died or let go badly: `deploy/cloud/deploy.sh diagnose 1` |
 | Pauses: the log's `mysql: a move held a database's clients up` | only in a deploy, up to about 3,000 ms | at other times: why did a database move? |
 | `mysql: database loaded`, `ms` | up to about 100 ms: three round trips to S3 are in it | several hundred: S3 or the system database is slow |
