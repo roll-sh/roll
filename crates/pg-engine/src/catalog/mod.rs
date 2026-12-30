@@ -5316,6 +5316,34 @@ impl Catalog {
         None
     }
 
+    /// What column `col` of the relation `rel`, whatever kind of one it is, is of (`rel.col%TYPE`): its type, and its domain (or array of
+    /// one). None: there is no such relation; in it None: no such column.
+    #[allow(clippy::type_complexity)]
+    pub fn type_of_column(&self, schema: Option<&str>, rel: &str, col: &str, path: &names::SearchPath) -> Result<Option<Option<(DataType, Option<u32>)>>> {
+        let within = match schema {
+            Some(s) => match path.namespace(self, s)? {
+                Some(s) => Some(s),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        if let Some(c) = self.composite_by_name(within, rel, path) {
+            let domain = self.composite_domains.get(&c.oid).and_then(|d| d.get(col).copied());
+            return Ok(Some(c.fields.iter().find(|f| f.0 == col).map(|f| (f.1.clone(), domain))));
+        }
+        Ok(match self.find(schema, rel, path)? {
+            Some(Relation::Table(t)) => Some(t.column_index(col).map(|i| (t.columns[i].ty.clone(), t.columns[i].domain))),
+            Some(Relation::View(v)) => Some(v.columns.iter().position(|c| c.0 == col).map(|i| (v.columns[i].1.clone(), v.domains.get(i).copied().flatten()))),
+            Some(Relation::Sequence(_)) => Some(match col {
+                "last_value" | "log_cnt" => Some((DataType::Int8, None)),
+                "is_called" => Some((DataType::Bool, None)),
+                _ => None,
+            }),
+            Some(Relation::Index(_)) => None,
+            None => system::SysTable::lookup(schema, rel, path).map(|t| t.columns().iter().find(|c| c.0 == col).map(|c| (c.1.clone(), None))),
+        })
+    }
+
     pub fn role_by_name(&self, name: &str) -> Option<&Role> {
         self.roles.values().find(|r| r.name == name)
     }
