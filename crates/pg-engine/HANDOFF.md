@@ -51410,3 +51410,14 @@ Such a key's collation is a stand-in (`partition::comparator`) that looks bytewi
 "en-US-x-icu" cls)` and `WHERE d < 'b'` lost rows, also in UPDATE and DELETE. New in a "C" database with a371-110, which calls the function under the key's collation; in an ICU one older. `coll_matches` asks `Collation::under_order` too. It prunes no more than before: under a
 collation that isn't bytewise nothing is pruned by such a key, where 18.6 does. To prune there, the upgrade has to look at every table with such a class first (`partition::reordered_by_class` leaves out keys under the default collation, whose function may order otherwise since
 a371-109), and needs a new index key format for it. Test locale a371_class_key_collation.
+
+### ALTER TABLE computes the indexes of a table it rewrites as its last owner (a364-99)
+
+18.6 rewrites a table after all passes (ATRewriteTables) and builds its indexes then, as the owner the table has by then; where nothing is rewritten, an index is built in its
+pass, as the owner before an OWNER TO (that is in the last pass). We write the rows in the pass that changes them, and computed their index values as the owner by then, the old
+one: since the parts run in passes, `OWNER TO o2, ALTER c TYPE bigint` was refused where only o2 may call the index's function; written the other way round it always was. The
+ALTER knows its last owner now (`Passes`, `Ddl::index_owner`), and whether the caller may hand the table over is asked before anything is computed as that one. What an index of a
+rewritten table fails with is kept (`Operation::or_later`, `Passes::late`): 18.6 comes to it after what is wrong with any other part. **Whatever computes an index's
+values within the passes goes through `index_operation` or `at_its_time`.** SET LOGGED, SET UNLOGGED and another access method rewrite a table whatever its passes do (`passes_of`). What
+is left of a retyped column's indexes and constraints for the end, of a table that isn't rewritten, runs as the owner before (`owner_before`). Golden a364_alter_owner_rewrite.
+Open, older: a new identity or serial column beside OWNER TO is refused in 18.6 (55000, the sequence's owner), not here. SET UNLOGGED and SET LOGGED keep a unique index's entries, where 18.6 builds it again and calls its operator class's function, which may fail. And a cached plan of the index's function is used again in 18.6, which then names the table that may not be read, and we the schema (refused with 42501 in both).

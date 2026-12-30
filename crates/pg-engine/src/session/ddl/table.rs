@@ -2951,7 +2951,7 @@ impl Ddl<'_, '_> {
         }
         let con = t.constraints.iter().find(|k| matches!(k.kind, ConstraintKind::Exclusion { index, .. } if index == ix_oid));
         match con.filter(|_| t.partkey.is_none()).map(|k| k.name.clone()) {
-            Some(name) => self.as_owner(t.owner, |d| d.validate_exclusion(t, ix_oid, &name)),
+            Some(name) => self.at_its_time(t, |d, owner| d.as_owner(owner, |d| d.validate_exclusion(t, ix_oid, &name))).map(|_| ()),
             None => Ok(()),
         }
     }
@@ -4043,7 +4043,8 @@ impl Ddl<'_, '_> {
         ix: &Index,
         given: Option<&super::parbuild::ClusterRows>,
     ) -> Result<Option<super::vacuum::RowMeasure>> {
-        self.as_owner(t.owner, |d| d.build_index_rows(t, ix, given))
+        // (Of a table that the ALTER rewrites, 18.6 builds it after that: ATExecAddIndex's skip_build.)
+        self.at_its_time(t, |d, owner| d.as_owner(owner, |d| d.build_index_rows(t, ix, given))).map(Option::flatten)
     }
 
     fn build_index_rows(
@@ -4409,7 +4410,7 @@ impl Ddl<'_, '_> {
         cat2.put_table(new.clone());
         let nt = Arc::new(new.clone());
         // (Its rows are made as the caller, its indexes' values as its owner: reindex_relation's.)
-        let owner = Operation::new(self.ctx, new.owner);
+        let owner = self.index_operation(new);
         let bixs = owner.bound_indexes(&nt, Arc::new(cat2))?;
         let mut written = rekey.then(|| Vec::with_capacity(rows.len()));
         // A NOT VALID not-null isn't checked by a rewrite.
@@ -4454,6 +4455,12 @@ impl Ddl<'_, '_> {
         }
         // With new row ids the heap and all its index entries are fresh.
         let entries = self.rewrite_rows(new, &mut rows, stay, &checked, &bixs, &owner, written.as_mut())?;
+        let failed = owner.failed();
+        if let Some(p) = &mut self.passes {
+            // (All of its indexes are computed anew: what an earlier pass's rows failed with doesn't count.)
+            p.late.retain(|l| l.table != new.oid || !l.rows);
+            p.late.extend(failed.map(|error| Late { table: new.oid, rows: true, error }));
+        }
         // ATRewriteTables has drained the pending rewrites by the time it
         // materializes missing values or adopts a newer snapshot. It already
         // marked the new storage, but the old estimate is still here.
@@ -5748,6 +5755,7 @@ impl Ddl<'_, '_> {
             })
             .collect();
         cmds.sort_by_key(|c| alter_pass(c));
+        let around = self.passes.replace(self.passes_of(&t, &cmds));
         for cmd in cmds {
             // ATPrepCmd: a partition pending detach takes nothing but FINALIZE.
             if t.detach_pending
@@ -5761,6 +5769,9 @@ impl Ddl<'_, '_> {
             }
             self.foreign_alter_check(&t, cmd)?;
             self.inh_precheck(&t, cmd, rv.inh)?;
+            if !before_old_index_pass(cmd) {
+                self.failed_in_pass()?;
+            }
             // What ALTER COLUMN TYPE re-creates comes back before the later passes' work.
             if !self.type_rebuilds.is_empty() && !before_old_index_pass(cmd) {
                 self.flush_type_rebuilds(Some(&mut t))?;
@@ -5789,6 +5800,12 @@ impl Ddl<'_, '_> {
         for n in std::mem::take(&mut self.merge_notices) {
             self.notice(n);
         }
+        // (What the rewrites failed with: 18.6 comes to them only here.)
+        let rewritten = self.rewritten_at_end(t.oid);
+        if let Some(Late { error, .. }) = std::mem::replace(&mut self.passes, around).and_then(|p| p.late.into_iter().next()) {
+            return Err(error);
+        }
+        self.owner_before = (!rewritten && t.owner != orig.owner).then_some((t.oid, orig.owner));
         // The end of ATRewriteCatalogs: a TOAST table if the table now needs one; then the
         // rewrites (ATRewriteTables), the table's and those of inheritors the commands reached.
         self.cat.add_toast(&mut t);
@@ -5854,6 +5871,7 @@ impl Ddl<'_, '_> {
         self.store_row_readers(false)?;
         self.flush_stat_rebuilds(None)?;
         self.build_retyped()?;
+        self.owner_before = None;
         self.save()?;
         Ok(if kind == pb::ObjectType::ObjectForeignTable {
             "ALTER FOREIGN TABLE".into()
@@ -5880,7 +5898,7 @@ impl Ddl<'_, '_> {
         for (oid, i) in built {
             let Some(t) = self.cat.tables.get(&oid).cloned() else { continue };
             if let Some(c) = t.constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Exclusion { index, .. } if index == i)) {
-                self.as_owner(t.owner, |d| d.validate_exclusion(&t, i, &c.name))?;
+                self.as_owner(self.owner_in_pass(&t), |d| d.validate_exclusion(&t, i, &c.name))?;
             }
         }
         self.check_retyped_keys()?;
@@ -7856,7 +7874,7 @@ impl Ddl<'_, '_> {
                     ConstraintKind::Exclusion { index, ops } if t.partkey.is_none() => {
                         let anew = |ix: &Index| index_reads(ix, &t, &r.columns) && (r.rewritten || !index_compatible(ix, &r.old_cols, &t, Some(ops)));
                         if self.cat.index(*index).is_some_and(|ix| anew(ix)) {
-                            self.as_owner(t.owner, |d| d.validate_exclusion(&t, *index, &c.name))?;
+                            self.as_owner(self.owner_in_pass(&t), |d| d.validate_exclusion(&t, *index, &c.name))?;
                         }
                     }
                     _ => {}
@@ -11456,6 +11474,98 @@ fn index_compatible(
         );
         (c.opclass != 0 || (a == b && a != 0)) && !polymorphic && same_coll
     })
+}
+
+/// An ALTER TABLE while its passes run. 18.6 rewrites its tables after them, and builds the indexes of these then: as the owner the table has by
+/// then, and what fails there comes after what fails in any pass. Here the rows are written in the pass that changes them.
+pub(super) struct Passes {
+    table: u32,
+    /// Whom its (last) OWNER TO names.
+    owner: Option<pb::RoleSpec>,
+    /// It is rewritten whatever the passes do (ATPrepChangePersistence, ATPrepSetAccessMethod).
+    rewrites: bool,
+    late: Vec<Late>,
+}
+
+/// What an index of table `table` failed with: its values as the rows were written (`rows`), or the build of a new one.
+struct Late {
+    table: u32,
+    rows: bool,
+    error: Error,
+}
+
+impl<'c> Ddl<'c, '_> {
+    fn passes_of(&self, t: &Table, cmds: &[&pb::AlterTableCmd]) -> Passes {
+        use pb::AlterTableType as A;
+        let of = |a: A| cmds.iter().filter(move |c| c.subtype == a as i32);
+        // (A name that is none fails in its pass.)
+        let another_am = |c: &&pb::AlterTableCmd| {
+            let am = if c.name.is_empty() { self.default_table_am() } else { self.table_am(&c.name) };
+            am.is_ok_and(|am| am != self.cat.rel_am.get(&t.oid).copied().unwrap_or(2))
+        };
+        let rewrites = of(if t.unlogged { A::AtSetLogged } else { A::AtSetUnLogged }).next().is_some() || of(A::AtSetAccessMethod).any(|c| another_am(c));
+        Passes {
+            table: t.oid,
+            owner: of(A::AtChangeOwner).next_back().and_then(|c| c.newowner.clone()),
+            rewrites: t.partkey.is_none() && rewrites,
+            late: Vec::new(),
+        }
+    }
+
+    /// As whom the indexes of `t` are built where it isn't rewritten: 18.6 does that in a pass before OWNER TO's (`owner_before`).
+    fn owner_in_pass(&self, t: &Table) -> u32 {
+        self.owner_before.filter(|o| o.0 == t.oid).map_or(t.owner, |o| o.1)
+    }
+
+    /// Whether the ALTER TABLE running rewrites table `oid` after its passes, as far as they have come.
+    fn rewritten_at_end(&self, oid: u32) -> bool {
+        self.passes.as_ref().is_some_and(|p| self.rewrites.contains(&oid) || p.rewrites && p.table == oid)
+    }
+
+    /// As whom an index of `t` is computed. The owner the ALTER gives it is asked for first whether they may have it, as OWNER TO does.
+    fn index_owner(&self, t: &Table) -> Result<u32> {
+        let to = self.passes.as_ref().filter(|p| p.table == t.oid && self.rewritten_at_end(t.oid)).and_then(|p| p.owner.as_ref());
+        let Some(to) = to else { return Ok(t.owner) };
+        let new = self.role_oid(to)?;
+        if new != t.owner {
+            self.require_owner(t.owner, "table", &t.name)?;
+            self.check_new_owner(new, Some(t.schema))?;
+        }
+        Ok(new)
+    }
+
+    fn index_operation(&self, t: &Table) -> Operation<'c> {
+        if self.passes.is_none() {
+            return Operation::new(self.ctx, t.owner);
+        }
+        match self.index_owner(t) {
+            Ok(o) => Operation::or_later(self.ctx, o, None),
+            Err(e) => Operation::or_later(self.ctx, t.owner, Some(e)),
+        }
+    }
+
+    /// `f`, work on an index of `t` that is given whom it runs as. Of a table that is rewritten at the end it fails there (None).
+    fn at_its_time<R>(&mut self, t: &Table, f: impl FnOnce(&mut Self, u32) -> Result<R>) -> Result<Option<R>> {
+        if !self.rewritten_at_end(t.oid) {
+            return f(self, self.owner_in_pass(t)).map(Some);
+        }
+        match (self.index_owner(t).and_then(|o| f(self, o)), &mut self.passes) {
+            (Err(error), Some(p)) => {
+                p.late.push(Late { table: t.oid, rows: false, error });
+                Ok(None)
+            }
+            (r, _) => r.map(Some),
+        }
+    }
+
+    /// AT_PASS_OLD_INDEX is over: an index of a table that isn't rewritten has been built in it.
+    fn failed_in_pass(&mut self) -> Result<()> {
+        let at = self.passes.as_ref().and_then(|p| p.late.iter().position(|l| !self.rewritten_at_end(l.table)));
+        match (at, &mut self.passes) {
+            (Some(i), Some(p)) => Err(p.late.remove(i).error),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The pass an ALTER TABLE subcommand runs in (AlterTablePass; an added constraint's by its kind: ATParseTransformCmd).
