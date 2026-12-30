@@ -71,4 +71,4 @@ pub use append::{AppendBase, PreparedAppend};
 pub use objects::multipart_etag_of;
 pub use rename::RenameCondition;
 pub use setters::Setter;
-pub use store::{Clock, Follower, Store, StoreConfig, StoreStats, system_clock};
+pub use store::{BlobReader, Clock, Follower, Store, StoreConfig, StoreStats, system_clock};

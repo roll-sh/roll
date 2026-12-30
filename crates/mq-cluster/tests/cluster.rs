@@ -1337,6 +1337,35 @@ fn a_deletion_that_takes_long_ends_a_drain() {
     deleted_while_handed_on(true);
 }
 
+/// A queue is deleted and declared anew under its name, again and again, while a client still holds messages of
+/// the ones before. The last one is handed on with its message like any other.
+#[test]
+fn a_queue_that_was_declared_again_is_handed_on() {
+    let env = Env::memory();
+    let (a, b) = (Node::start(&env, "a"), Node::start(&env, "b"));
+    let client = Runtime::new().unwrap();
+    client.block_on(async {
+        let (_c, ch) = channel(&a.url).await;
+        wait_until("they see each other", Duration::from_secs(5), async || a.nodes.nodes().len() == 2 && b.nodes.nodes().len() == 2).await;
+        let q = (0..).map(|i| format!("q{i}")).find(|q| a.nodes.preferred(&mq_cluster::queue_key("/", q, 0)).is_some_and(|p| p.id == "a")).unwrap();
+        ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        let mut held = Vec::new();
+        for i in 0..40 {
+            declare(&ch, &q).await;
+            assert_eq!(publish_confirmed(&ch, &q, i..i + 1).await, [i]);
+            held.push(ch.basic_get(q.as_str().into(), BasicGetOptions::default()).await.unwrap().expect("its message"));
+            ch.queue_delete(q.as_str().into(), QueueDeleteOptions::default()).await.unwrap();
+        }
+        declare(&ch, &q).await;
+        assert_eq!(publish_confirmed(&ch, &q, 100..101).await, [100]);
+        known_on(&b, &q).await;
+        let nodes = a.nodes.clone();
+        a.spawn(async move { nodes.drain(Duration::from_secs(15)).await }).await.unwrap();
+        wait_until("it runs on b", Duration::from_secs(10), async || b.owns(&q)).await;
+        assert_eq!(consume_ids(&b.url, &q, 1, Duration::from_secs(5)).await, HashSet::from([100]));
+    });
+}
+
 /// A queue whose log is slow answers a new consumer late, and a stream a new subscription. What a
 /// consumer of another queue held on the same node goes back to that queue at once all the same.
 #[test]

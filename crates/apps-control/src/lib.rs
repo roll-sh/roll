@@ -487,6 +487,9 @@ pub struct AppsConfig {
     /// What custom domains point a CNAME at (default: the environment's own hostname).
     pub cname_target: Option<String>,
     pub build_timeout: Duration,
+    /// The cluster's epochs outlive its nodes though it's kept in memory: a test's fleet. (A
+    /// single node's begin again at 1 with every start, and fence nothing.)
+    pub epochs_kept: bool,
     /// How often a push's build looks for a newer push that replaces it.
     pub supersede_every: Duration,
     /// How often the notifier queues and sends what's due (2 s).
@@ -581,6 +584,7 @@ impl AppsConfig {
             reserved: Vec::new(),
             cname_target: None,
             build_timeout: Duration::from_secs(30 * 60),
+            epochs_kept: false,
             supersede_every: Duration::from_secs(3),
             notify_every: Duration::from_secs(2),
             host_ttl: Duration::from_secs(1),
@@ -653,6 +657,8 @@ pub struct Apps {
     /// The copies' own logins this process still uses (what ends each, `copy_logins`' `kept`):
     /// the minute's pass ends every other one of a service this node has.
     copy_logins: Mutex<std::collections::HashSet<String>>,
+    /// The stay each service's fence was raised for ([`Apps::fence`]).
+    fenced: Mutex<HashMap<String, u64>>,
     /// The rollbacks with their data this process is driving (`data_rollback.rs`): one driver each.
     data_rollbacks: Mutex<std::collections::HashSet<String>>,
     /// Followed copies (`data_follow`) whose cutover or end runs in this process now: the
@@ -1299,6 +1305,7 @@ impl Apps {
             running_jobs: Mutex::new(HashMap::new()),
             copies: Mutex::default(),
             copy_logins: Mutex::default(),
+            fenced: Mutex::default(),
             data_rollbacks: Mutex::default(),
             follows_busy: Mutex::default(),
             follow_retry_at: Mutex::default(),
@@ -1461,6 +1468,36 @@ impl Apps {
     /// decides what becomes of the work begun then.
     pub(crate) fn still_here(&self, service: &str, stay: Option<u64>) -> bool {
         stay.is_some() && self.stay(service) == stay
+    }
+
+    /// The epoch of this node's lease on the service, which fences its switches; None where epochs
+    /// don't outlive the process (a single node's: a fence kept in the store would then refuse
+    /// every later switch). A node whose lease lapsed has none: it isn't the owner any more.
+    pub(crate) fn fencing_epoch(&self, service: &str) -> Result<Option<i64>> {
+        let c = &self.deps.cluster;
+        if c.backend_name() == "memory" && !self.cfg.epochs_kept {
+            return Ok(None);
+        }
+        c.epoch(&lease_key(service)).map(Some).ok_or_else(|| Error::Unavailable("this node no longer holds the service; the node that took it over deploys".into()))
+    }
+
+    /// Before an owner reads what it acts on: a switch that an earlier owner sent has landed by
+    /// then, or never does. Once a stay.
+    pub(crate) async fn fence(self: &Arc<Self>, service: &str) -> Result<()> {
+        let stay = self.stay(service);
+        let Some(epoch) = self.fencing_epoch(service)? else { return Ok(()) };
+        if stay.is_some() && self.fenced.lock().get(service).copied() == stay {
+            return Ok(());
+        }
+        let sid = service.to_string();
+        if !self.db(move |s| s.raise_fence(&sid, epoch)).await? {
+            return Err(Error::Unavailable("the service is another node's; try again in a moment".into()));
+        }
+        // (Only for the stay whose epoch it was.)
+        if let Some(n) = stay.filter(|_| self.still_here(service, stay)) {
+            self.fenced.lock().insert(service.to_string(), n);
+        }
+        Ok(())
     }
 
     /// How a job or a cron run that ran here since `stay` is stored as ended, asked once it's out
@@ -4928,6 +4965,13 @@ impl Apps {
         let known = self.lives.lock().get(&env_key(service, env)).cloned();
         if let Some(live) = known.filter(|l| l.template().is_some()) {
             return Ok(live);
+        }
+        // Refused, what's live is loaded and served all the same: only deploys stop on it (the
+        // worker). A cluster table made anew counts epochs from 1 again, and the fences stay.
+        if let Err(e) = self.fence(service).await
+            && self.owns(service)
+        {
+            tracing::warn!(service, env, error = %e, "apps: a service's fence couldn't be raised; it's loaded as it is, and nothing deploys until it can be");
         }
         // Only an environment that exists gets live state.
         let (sid, e) = (service.to_string(), env.to_string());

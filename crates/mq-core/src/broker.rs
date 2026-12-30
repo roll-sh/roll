@@ -1534,6 +1534,7 @@ impl Broker {
         // Read under the lock its own declarations take: what's read is not older than they are.
         let vh = self.vhost(parts[0]).filter(|_| in_vhost);
         let _topo = match &vh {
+            Some(vh) if kind_name == kind::QUEUE && parts.len() == 2 => Some(vh.topo_for(parts[1]).await),
             Some(vh) => Some(vh.topo.lock().await),
             None => None,
         };

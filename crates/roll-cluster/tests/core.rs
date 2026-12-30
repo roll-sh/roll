@@ -25,6 +25,43 @@ fn rec(n: &Cluster, k: &str) -> Option<Lease> {
     record(n, k).map(|(node, epoch)| Lease { node, epoch })
 }
 
+/// A node that drains hands its keys over at once, and leaves once the answers it still sends are sent, or a handoff's time is over.
+#[test]
+fn a_node_that_drains_stays_until_its_answers_are_sent() {
+    use axum::body::{Body, HttpBody};
+    let env = Env::new(Kind::Memory, "sending").unwrap();
+    for (id, patience, is_read) in [("a", 60, true), ("b", 2, false)] {
+        let mut cfg = env.config(id);
+        cfg.handoff_timeout = Duration::from_secs(patience);
+        let node = env.join_with(cfg);
+        // (The node before it may just have left.)
+        assert!(eventually(Duration::from_secs(10), || matches!(node.route("k").unwrap(), Route::Local(_))));
+        let answer = node.guard("k").unwrap().let_go().until_sent(axum::response::Response::new(Body::from("abc")));
+        assert_eq!(answer.body().size_hint().exact(), Some(3), "its length is still known");
+        rt().block_on(async {
+            let drain = tokio::spawn({
+                let node = node.clone();
+                async move { node.drain(Duration::from_secs(60)).await }
+            });
+            let began = Instant::now();
+            while node.owns("k") {
+                assert!(began.elapsed() < Duration::from_secs(10), "its key waits for the answer");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!drain.is_finished(), "it left with an answer to send");
+            let unread = if is_read {
+                assert_eq!(axum::body::to_bytes(answer.into_body(), 10).await.unwrap(), "abc");
+                None
+            } else {
+                Some(answer)
+            };
+            tokio::time::timeout(Duration::from_secs(10), drain).await.expect("it leaves").unwrap();
+            drop(unread);
+        });
+    }
+}
+
 /// A joining node gets the keys it's now preferred for by handoff, a few per round, never
 /// owned by two nodes at once; a guard held on one key holds that key back until it's dropped.
 #[test]
