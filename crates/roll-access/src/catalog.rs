@@ -358,7 +358,7 @@ pub struct Lent {
 /// Apps' `links: [{kind, ref}]`: each linked resource's credentials go to the service (reveal).
 /// An entry that isn't `{kind, ref}` names a kind roll doesn't know, so it's refused.
 fn apps_links(b: &Value) -> Vec<Lent> {
-    items(b, &LINKS).map(|l| Lent { kind: l["kind"].as_str().unwrap_or("").into(), r#ref: l["ref"].as_str().unwrap_or("").into(), action: Action::Reveal, folder: None, key: None }).collect()
+    items(b, &LINKS).take(PAST_NAMED).map(|l| Lent { kind: l["kind"].as_str().unwrap_or("").into(), r#ref: l["ref"].as_str().unwrap_or("").into(), action: Action::Reveal, folder: None, key: None }).collect()
 }
 
 /// The queues, topics, schedules and functions roll tasks keeps, by the name a request gives one.
@@ -449,6 +449,7 @@ fn apps_push(b: &Value) -> Vec<Lent> {
             let action = if r.get("dead_letter").is_some_and(|d| !d.is_null()) { Action::Write } else { Action::Read };
             Some(Lent { kind: "stream".into(), r#ref: s.into(), action, folder: None, key: None })
         })
+        .take(PAST_NAMED)
         .collect()
 }
 
@@ -486,7 +487,7 @@ fn apps_dns_token(b: &Value) -> Vec<Lent> {
 fn apps_repo(b: &Value) -> Vec<Lent> {
     let source = inside(b, &SOURCE);
     let from_source = source["repo"].as_str().filter(|_| source["kind"] == "repo");
-    let subs = inside(b, &BUILD).get("submodule_repos").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    let subs = inside(b, &BUILD).get("submodule_repos").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(PAST_NAMED);
     b.get("repo").and_then(Value::as_str).or(from_source).into_iter().chain(subs).map(|r| Lent { kind: "repo".into(), r#ref: r.into(), action: Action::Read, folder: None, key: None }).collect()
 }
 
@@ -702,6 +703,13 @@ fn word(v: &Value) -> Option<&str> {
     v.as_str().or_else(|| v.as_object().filter(|o| o.len() == 1)?.iter().find(|(_, v)| v.is_null()).map(|(k, _)| k.as_str()))
 }
 
+/// So many links, repos to build with or folders to import from a request names at most: more than any product takes at once
+/// (roll secrets 20 imports, roll apps 32 submodules).
+pub(crate) const MAX_NAMED: usize = 100;
+/// What is read of a longer list: enough to see that it's too long ([`Row::check_body`] refuses it). It counts what names something:
+/// a list is never cut before that, or what comes after it would be let through unseen.
+const PAST_NAMED: usize = MAX_NAMED + 1;
+
 impl Row {
     /// Whether the gate reads the request's body before it decides: for what the row is about and
     /// does ([`Row::needs_body`]), or for what it needs beside that ([`Row::needs_too`]).
@@ -745,18 +753,33 @@ impl Row {
     }
 
     /// Whether a JSON body has the shape this row decides from: an object (an array of them where
-    /// the row says so), and an [`Inside`] of this route's as it's read.
+    /// the row says so), and an [`Inside`] of this route's as it's read; and names no more than [`MAX_NAMED`] others.
     pub fn check_body(&self, body: Option<&Value>) -> Result<(), String> {
         let Some(b) = body.filter(|_| self.reads_json()) else { return Ok(()) };
         if self.array_body && b.is_array() {
-            return if objects(b) { Ok(()) } else { Err("the body is a JSON array of objects".into()) };
-        }
-        if !b.is_object() {
+            if !objects(b) {
+                return Err("the body is a JSON array of objects".into());
+            }
+        } else if !b.is_object() {
             return Err(if self.array_body { "the body is a JSON array of objects" } else { "the body is a JSON object" }.into());
         }
         match INSIDE.iter().find(|f| f.routes.contains(&self.route) && !f.fits(b)) {
             Some(f) => Err(format!("{} is {}", f.at.join("."), if f.list { "a list of objects" } else { "an object" })),
+            None if self.names(b) > MAX_NAMED => Err(format!("the body names more than {MAX_NAMED} other resources")),
             None => Ok(()),
+        }
+    }
+
+    /// How many resources beside its own a body names, each of which is looked up. (Not its own product's: roll tasks' batch has a
+    /// limit of its own.)
+    fn names(&self, b: &Value) -> usize {
+        let lent = match self.lends {
+            Some(Lend::Each(f)) => f(b).len(),
+            _ => 0,
+        };
+        lent + match self.copies_from {
+            Some(CopyFrom::Each(f)) => f(b).len(),
+            _ => 0,
         }
     }
 
@@ -1953,6 +1976,7 @@ fn secrets_import_sources(b: &Value) -> Sources {
     list.iter()
         .filter(|i| i.get("project").is_none_or(Value::is_null))
         .filter_map(|i| Some((i.get("environment")?.as_str()?.to_string(), i.get("path").and_then(Value::as_str).map(str::to_string))))
+        .take(PAST_NAMED)
         .collect()
 }
 
@@ -4319,34 +4343,16 @@ pub const UNREAD_PUSH: [Action; 3] = [Action::Write, Action::Delete, Action::Dep
 /// `delete` when it deletes a ref, else `write`. A push needs every action its updates take:
 /// actions don't imply each other.
 pub fn git_push(prefix: &[u8], default_branch: Option<&str>) -> Push {
-    let mut rest = prefix;
+    let mut commands = Commands::default();
     let mut out = Vec::new();
     loop {
-        let Some(head) = rest.get(..4) else { return Push::More };
-        let Some(len) = std::str::from_utf8(head).ok().and_then(|h| usize::from_str_radix(h, 16).ok()) else { return Push::Bad };
-        if len == 0 {
-            return if out.is_empty() { Push::Bad } else { Push::Commands(out) };
-        }
-        if len < 4 {
-            return Push::Bad;
-        }
-        if rest.len() < len {
-            return Push::More;
-        }
-        let line = &rest[4..len];
-        rest = &rest[len..];
-        let line = line.split(|b| *b == 0).next().unwrap_or(line);
-        let Ok(text) = std::str::from_utf8(line) else { return Push::Bad };
-        let text = text.trim_end_matches('\n');
-        // A shallow client says which commits it has the history of before its commands.
-        if out.is_empty() && text.strip_prefix("shallow ").is_some_and(is_oid) {
-            continue;
-        }
-        let mut parts = text.split(' ');
-        let (Some(old), Some(new), Some(name), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return Push::Bad };
-        if !is_oid(old) || !is_oid(new) || name.is_empty() {
-            return Push::Bad;
-        }
+        let (old, new, name) = match commands.next(prefix) {
+            Line::More => return Push::More,
+            Line::Bad => return Push::Bad,
+            Line::End => return Push::Commands(out),
+            Line::Shallow => continue,
+            Line::Update { old, new, name } => (old, new, name),
+        };
         let onto = name.strip_prefix("refs/heads/").or_else(|| name.strip_prefix("refs/land/"));
         let ships = match (onto, default_branch) {
             (Some(b), Some(d)) => b == d,
@@ -4361,6 +4367,65 @@ pub fn git_push(prefix: &[u8], default_branch: Option<&str>) -> Push {
             Action::Write
         };
         out.push(RefUpdate { name: name.to_string(), old: old.to_string(), new: new.to_string(), action });
+    }
+}
+
+/// How far a push's commands were read: more of them may arrive, and none is read twice.
+#[derive(Default)]
+pub(crate) struct Commands {
+    at: usize,
+    any: bool,
+}
+
+enum Line<'a> {
+    More,
+    Bad,
+    End,
+    /// Which commits a shallow client has the history of: it says so before its commands.
+    Shallow,
+    Update { old: &'a str, new: &'a str, name: &'a str },
+}
+
+impl Commands {
+    /// Whether the commands go on after `prefix`, which is what was there the last time and more.
+    pub(crate) fn go_on(&mut self, prefix: &[u8]) -> bool {
+        loop {
+            match self.next(prefix) {
+                Line::More => return true,
+                Line::Bad | Line::End => return false,
+                Line::Shallow | Line::Update { .. } => {}
+            }
+        }
+    }
+
+    fn next<'a>(&mut self, prefix: &'a [u8]) -> Line<'a> {
+        let rest = &prefix[self.at..];
+        let Some(head) = rest.get(..4) else { return Line::More };
+        let Some(len) = std::str::from_utf8(head).ok().and_then(|h| usize::from_str_radix(h, 16).ok()) else { return Line::Bad };
+        if len == 0 {
+            return if self.any { Line::End } else { Line::Bad };
+        }
+        if len < 4 {
+            return Line::Bad;
+        }
+        if rest.len() < len {
+            return Line::More;
+        }
+        let line = &rest[4..len];
+        let line = line.split(|b| *b == 0).next().unwrap_or(line);
+        let Ok(text) = std::str::from_utf8(line) else { return Line::Bad };
+        let text = text.trim_end_matches('\n');
+        if !self.any && text.strip_prefix("shallow ").is_some_and(is_oid) {
+            self.at += len;
+            return Line::Shallow;
+        }
+        let mut parts = text.split(' ');
+        let (Some(old), Some(new), Some(name), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return Line::Bad };
+        if !is_oid(old) || !is_oid(new) || name.is_empty() {
+            return Line::Bad;
+        }
+        (self.at, self.any) = (self.at + len, true);
+        Line::Update { old, new, name }
     }
 }
 
@@ -4714,6 +4779,17 @@ mod tests {
         assert_eq!(actions(git_push(&push(&[pkt(&format!("{z} {a} refs/land/main\0caps\n"))]), Some("main"))), [Action::Deploy]);
         assert_eq!(actions(git_push(&push(&[pkt(&format!("{z} {a} refs/land/feature\0caps\n"))]), None)), [Action::Deploy]);
         assert_eq!(git_push(b"00", Some("main")), Push::More);
+        // In pieces of one byte they end where they do in one.
+        let commands = [pkt(&format!("shallow {a}")), pkt(&format!("shallow {b}\n", b = a.replace('a', "b"))), pkt(&format!("{z} {a} refs/heads/x\0caps\n")), pkt(&format!("{a} {z} refs/tags/v1\n"))];
+        for sent in [push(&commands), (commands.join("") + "0009oops\n0000").into_bytes(), b"0000PACK".to_vec()] {
+            let (mut commands, mut pieces) = (Commands::default(), 0);
+            while pieces < sent.len() && commands.go_on(&sent[..pieces]) {
+                assert_eq!(git_push(&sent[..pieces], None), Push::More, "{pieces}");
+                pieces += 1;
+            }
+            assert_ne!(git_push(&sent[..pieces], None), Push::More, "{pieces}");
+            assert_eq!(git_push(&sent[..pieces], None), git_push(&sent, None));
+        }
         assert_eq!(git_push(b"0000", Some("main")), Push::Bad);
         assert_eq!(git_push(pkt(&format!("{z} {a}")).as_bytes(), Some("main")), Push::Bad);
         assert_eq!(action("POST", "/v1/previews/projects/{p}/bypass", "/v1/previews/projects/prj_a/bypass"), Some(Action::Reveal));
@@ -4920,6 +4996,37 @@ mod tests {
         let unsaid = |r: &&Row| !told.contains(&(r.method, r.route)) || r.raises.is_some() && !besides.contains(&(r.method, r.route));
         let missing: Vec<String> = ROWS.iter().filter(by_body).filter(unsaid).map(|r| format!("{} {}", r.method, r.route)).collect();
         assert!(missing.is_empty(), "list a body from the product's documentation in body-rows.txt that decides each, its fields where the product has them:\n{}", missing.join("\n"));
+    }
+
+    /// The gate looks up nothing that a refused request names beside its own resource. A person's list isn't refused, it's
+    /// narrowed: so none may name others.
+    #[test]
+    fn no_list_names_other_resources() {
+        let naming: Vec<_> = ROWS.iter().filter(|r| matches!(r.target, Tgt::List { .. }) && (r.lends.is_some() || r.copies_from.is_some())).map(|r| r.route).collect();
+        assert!(naming.is_empty(), "{naming:?}");
+    }
+
+    /// Whatever stands in a list beside what names something, no name is missed.
+    #[test]
+    fn a_body_names_so_many_and_no_more() {
+        let row = |method, path| by_path(method, path).unwrap().row;
+        let (service, imports) = (row("POST", "/v1/apps/services"), row("PUT", "/v1/secrets/projects/prj_1/environments/staging/imports"));
+        let links = |n: usize| serde_json::json!({ "links": vec![serde_json::json!({ "kind": "redis", "ref": "rds_1" }); n] });
+        let subs = |n: usize| {
+            let mut all = vec![serde_json::json!(1); 200];
+            all.extend(vec![serde_json::json!("acme/lib"); n]);
+            serde_json::json!({ "build": { "submodule_repos": all } })
+        };
+        let folders = |n: usize| {
+            let mut all = vec![serde_json::json!({ "project": "prj_2", "environment": "base" }); 200];
+            all.extend(vec![serde_json::json!({ "environment": "base" }); n]);
+            Value::Array(all)
+        };
+        for (row, body) in [(service, &links as &dyn Fn(usize) -> Value), (service, &subs), (imports, &folders)] {
+            assert_eq!(row.check_body(Some(&body(MAX_NAMED))), Ok(()));
+            assert!(row.check_body(Some(&body(MAX_NAMED + 1))).is_err(), "{}", row.route);
+            assert_eq!(row.names(&body(3)), 3);
+        }
     }
 
     /// A field's own fields are read through [`inside`] and [`items`] alone, and on a route that
