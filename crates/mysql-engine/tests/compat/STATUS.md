@@ -46,9 +46,9 @@ In capitals: rows that are wrong.
 | 1 | 18 | 506 | answer: a warning's text or how many | apps/hibernate: `update orders o1_0 set total=(o1_0.total*1.1),kind='PAID' where o1_0.total>1` |
 | 1 | 15 | 59 | column definitions: type long is longlong | apps/pma: `SHOW WARNINGS` |
 | 1 | 9 | 73 | column definitions: length of longlong | apps/wordpress: `SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_i` |
+| 1 | 5 | 22 | column definitions: length of newdecimal | apps/wordpress: `SELECT SUM(data_length) AS data_length, SUM(index_length) AS index_length FROM information_schema.TABLES where` |
 | 1 | 5 | 7 | column definitions: extra zerofill | apps/hibernate: `select year(o1_0.at),month(o1_0.at),cast(o1_0.at as date),hour(o1_0.at),timestampadd(day,1,o1_0.at),coalesce(o` |
 | 1 | 5 | 6 | column definitions: extra no_default_value, length of blob, length of longlong | apps/drizzle: `select * from information_schema.columns where table_schema = 'drizzle' and table_name != '__drizzle_migration` |
-| 1 | 4 | 21 | column definitions: length of newdecimal | apps/wordpress: `SELECT SUM(data_length) AS data_length, SUM(index_length) AS index_length FROM information_schema.TABLES where` |
 | 1 | 4 | 11 | column definitions: extra binary, type long is longlong | apps/metabase: `-- Metabase:: userID: 1 queryType: MBQL queryHash: bec01d898788574c57c7b37aa8638927e445bf123c98db3a445abfd2ad0` |
 | 1 | 4 | 7 | column definitions: length of blob, length of var_string, no blob, … | apps/tools: `SHOW FUNCTION STATUS WHERE Db = 'tools'` |
 | 1 | 2 | 5 | column definitions: extra blob, length of blob | apps/prisma: `SELECT TABLE_NAME AS view_name, VIEW_DEFINITION AS view_sql FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_SCHEMA =` |
@@ -158,6 +158,7 @@ In capitals: rows that are wrong.
 | 0 | 1 | 6 | column definitions: type newdecimal is blob | types/digits_into_texts: `EXECUTE q USING @v5` |
 | 0 | 1 | 5 | 1235 42000 This version of MySQL doesn'…'XA' | txn/implicit: `XA START 'x'` |
 | 0 | 1 | 5 | 1525 HY000 Incorrect DATE value: '…' | review/random_finds: `SELECT t.id FROM t WHERE @x >= t.da ORDER BY t.id` |
+| 0 | 1 | 5 | column definitions: type newdecimal is var_string | types/sent_and_stored: `SELECT id, IF(id = 1, ?, n) FROM k ORDER BY id` |
 | 0 | 1 | 4 | 1690 22003 BIGINT value is out of range in '…' | session/unreached: `UPDATE a SET z = z WHERE 9223372036854775807 + 1 = 0` |
 | 0 | 1 | 4 | 3020 HY000 Invalid argument for logarithm | session/unreached: `UPDATE a SET z = z WHERE LOG(0) = 0` |
 | 0 | 1 | 4 | column definitions: charset, extra binary, length of time | types/stored_as_numbers: `SELECT id, LEAST(t, NULL) FROM x WHERE id IN (1, 8) ORDER BY id` |
@@ -166,7 +167,6 @@ In capitals: rows that are wrong.
 | 0 | 1 | 4 | column definitions: extra binary, table | query/calculated_digits: `SELECT s.id, s.x * 3 FROM (SELECT DISTINCT i id, 1 g, i / 3 x FROM k) s ORDER BY s.id` |
 | 0 | 1 | 4 | column definitions: extra not_null, extra zerofill | types/digits_into_texts: `EXECUTE q USING @v, @v` |
 | 0 | 1 | 4 | column definitions: length of var_string, no num | query/any_value: `SELECT n, ANY_VALUE(v) x FROM t GROUP BY n ORDER BY n` |
-| 0 | 1 | 4 | column definitions: type newdecimal is var_string | types/sent_and_stored: `SELECT id, IF(id = 1, ?, n) FROM k ORDER BY id` |
 | 0 | 1 | 3 | 1292 22007 Truncated incorrect date value: '…' | session/read_as_times: `UPDATE t5 SET z = z WHERE CASE d WHEN s THEN 1 ELSE 0 END` |
 | 0 | 1 | 3 | 1525 HY000 Incorrect TIMESTAMP value: '…' | review/random_finds: `SELECT t.id FROM t WHERE t.ts <> @x ORDER BY t.id` |
 | 0 | 1 | 3 | answer: no warning 1265 | query/calculated_digits_by_plan: `INSERT INTO o VALUES (11, (SELECT MAX(t.x) FROM (SELECT id, i / 3 x FROM k) t WHERE t.id = 1), (SELECT MAX(t.x` |
@@ -248,7 +248,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 39776 of 43256 answers right (2917 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 39779 of 43259 answers right (2919 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -591,7 +591,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/numbers_into_tables | 777 | 857 | 154 |
 | types/quotients_into_columns | 1170 | 1221 | 1 |
 | types/refused_changes | 29 | 68 | 0 |
-| types/sent_and_stored | 93 | 97 | 7 |
+| types/sent_and_stored | 96 | 100 | 9 |
 | types/sent_bounds | 759 | 998 | 0 |
 | types/stored_and_looked_up | 942 | 1054 | 0 |
 | types/stored_as_numbers | 853 | 861 | 18 |

@@ -5500,8 +5500,10 @@ types/sent_and_stored 68989681 columns
 types/sent_and_stored 6c3abbcb columns
 types/sent_and_stored 7a7a95a3 answer
 types/sent_and_stored 816961af answer
+types/sent_and_stored 88d6dc00 columns
 types/sent_and_stored 97f266da columns
 types/sent_and_stored b8f4b39e columns
+types/sent_and_stored bbee96c0 columns
 types/sent_and_stored de52d76f answer
 types/sent_and_stored e125761f columns
 types/sent_bounds 002027ea answer
