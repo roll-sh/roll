@@ -27,13 +27,21 @@ async fn packet(io: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 
 /// Says that it is `app` of database `id`, with a password that is wrong.
 async fn stranger(addr: SocketAddr, id: &str) -> std::io::Result<()> {
+    refused(addr, &format!("app.{id}")).await.map(drop)
+}
+
+/// How long `user` waits for the answer, with a password that is wrong.
+async fn refused(addr: SocketAddr, user: &str) -> std::io::Result<Duration> {
     let mut io = TcpStream::connect(addr).await?;
     packet(&mut io).await?;
     let caps = 0x200u32 | 0x8000 | 0x8_0000;
-    let user = format!("app.{id}\0");
-    let body = [&caps.to_le_bytes()[..], &(1u32 << 24).to_le_bytes(), &[255], &[0; 23], user.as_bytes(), &[32], &[7; 32], b"caching_sha2_password\0"].concat();
-    io.write_all(&[&(body.len() as u32 | 1 << 24).to_le_bytes()[..], &body].concat()).await?;
-    packet(&mut io).await.map(drop)
+    let body = [&caps.to_le_bytes()[..], &(1u32 << 24).to_le_bytes(), &[255], &[0; 23], user.as_bytes(), &[0, 32], &[7; 32], b"caching_sha2_password\0"].concat();
+    let whole = [&(body.len() as u32 | 1 << 24).to_le_bytes()[..], &body].concat();
+    let began = Instant::now();
+    io.write_all(&whole).await?;
+    let said = packet(&mut io).await?;
+    assert_eq!((said[0], u16::from_le_bytes([said[1], said[2]])), (0xff, 1045));
+    Ok(began.elapsed())
 }
 
 type Took = Arc<Mutex<Vec<Duration>>>;
@@ -136,4 +144,42 @@ async fn strangers_slow_nobody_else_down() {
     }
     let most = [Duration::from_millis(500), Duration::from_millis(500), Duration::from_millis(100)];
     assert!(p99[1].iter().zip(most).all(|(p, most)| *p < most), "{p99:?}");
+}
+
+/// Whether the time of a refusal tells that a database is there, or one of its users: by turns, one after the other, from beside the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement, on a Postgres of its own"]
+async fn how_long_a_refusal_takes() {
+    let url = std::env::var(code_sql::TEST_DATABASE_ENV).expect("ROLL_CODE_TEST_DATABASE");
+    let shared = Shared::on(code_sql::Db::connect(&url, &format!("refusals_{}", std::process::id()), code_sql::PgOptions { max_connections: 1, ..Default::default() }).unwrap());
+    let n = shared.node("test", None).await;
+    let (id, _) = n.create("shop").await;
+    for i in 0..50 {
+        n.create(&format!("s{i}")).await;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], n.port));
+    // (An id of the same letters, which nobody has.)
+    let other: String = id[..3].chars().chain(id[3..].chars().rev()).collect();
+    assert_ne!(other, id);
+    let users = [("a user of a database", format!("app.{id}")), ("nobody of a database", format!("ap2.{id}")), ("a database that isn't there", format!("app.{other}")), ("a user of a database, again", format!("app.{id}"))];
+    let mut took = vec![Vec::new(); users.len()];
+    for round in 0..5000 {
+        for i in 0..users.len() {
+            let i = (i + round) % users.len();
+            let t = refused(addr, &users[i].1).await.unwrap();
+            // (The first ones find nothing warm.)
+            if round >= 200 {
+                took[i].push(t.as_nanos() as f64 / 1000.0);
+            }
+        }
+    }
+    for ((what, _), t) in users.iter().zip(&mut took) {
+        t.sort_by(f64::total_cmp);
+        let at = |p: usize| t[(t.len() - 1) * p / 100];
+        // (Without the slowest twentieth, which says how busy the machine was.)
+        let most = &t[..t.len() * 95 / 100];
+        let mean = most.iter().sum::<f64>() / most.len() as f64;
+        let spread = (most.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / most.len() as f64).sqrt();
+        println!("STRANGERS   {what:30} 10% {:7.1} us, median {:7.1}, 90% {:7.1}, mean {mean:7.1} with a spread of {spread:5.1}, of {}", at(10), at(50), at(90), t.len());
+    }
 }
