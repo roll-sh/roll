@@ -489,6 +489,9 @@ source's.
   deletes it, so a write that lands during the delete fails the delete (`BucketNotEmpty`)
   instead of being deleted with it. With `force`, current, noncurrent and trashed rows go in
   batches. Either way, a bucket with any version under Object Lock isn't deleted.
+- **A request's bucket.** Requests name buckets; the store keeps to the one that a request found first by a name
+  (`s3_store::named`), and compares its id in every read and in the write that commits. Work that isn't a request's (lifecycle,
+  inventory, logs) does the same for each bucket. URLs that roll presigns itself are for the bucket that was there.
 - **Orphan scan (daily).** A blob without a `blobs` row, an active upload or any version row
   pointing at it is left when a crash hits between the blob upload and its metadata commit.
   That write was never acknowledged. Deletion takes two scans, so a node that lost the log to another one (and

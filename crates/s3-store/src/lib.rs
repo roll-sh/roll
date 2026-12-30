@@ -37,6 +37,7 @@ mod lifecycle;
 pub mod log;
 mod meter;
 mod model;
+pub mod named;
 mod objects;
 mod rename;
 mod rows;

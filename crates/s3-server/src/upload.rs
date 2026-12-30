@@ -70,8 +70,12 @@ impl Stream for Hashing {
 
 /// Store `body` (exactly `len` bytes) as `bucket/key`, the way PutObject does: a fresh blob,
 /// committed only once it's fully uploaded and hashed. A body of the wrong length is an
-/// `InvalidArgument`, and nothing is committed.
+/// `InvalidArgument`, and nothing is committed; nor is anything once `bucket` is gone, whatever has its name.
 pub async fn put_object(store: &Arc<Store>, bucket: &Bucket, key: &str, headers: ObjectHeaders, body: ByteStream, len: u64, cond: &WriteCondition) -> Result<ObjectMeta, StoreError> {
+    s3_store::named::with_bucket(&bucket.name, &bucket.id, put(store, bucket, key, headers, body, len, cond)).await
+}
+
+async fn put(store: &Arc<Store>, bucket: &Bucket, key: &str, headers: ObjectHeaders, body: ByteStream, len: u64, cond: &WriteCondition) -> Result<ObjectMeta, StoreError> {
     s3_store::validate::key(key)?;
     s3_store::validate::headers(&headers)?;
     let outcome: Outcome = Arc::new(Mutex::new(None));
