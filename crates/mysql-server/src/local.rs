@@ -39,7 +39,7 @@ impl LocalUsers {
 
 /// How a user of the API logs in: from anywhere.
 pub fn managed_login(m: &Managed, verifier: [u8; 32]) -> LoginRecord {
-    LoginRecord { id: m.created_ms as u64, user: m.name.clone(), host: "%".into(), verifier: Verifier::Is(verifier), locked: false, require_tls: false, max_connections: 0 }
+    LoginRecord { id: m.created_ms as u64, user: m.name.clone(), host: "%".into(), verifier: Verifier::Is(verifier), locked: false, require_tls: false, max_connections: 0, owners: true }
 }
 
 impl Catalog for LocalUsers {

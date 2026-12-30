@@ -105,6 +105,23 @@ async fn a_databases_connections_are_limited() {
     Client::connect(s.addr, "app.my-1").await;
 }
 
+/// Somebody whose user was made in SQL takes all the places they can get. The last ones are the API's users'.
+#[tokio::test]
+async fn an_owner_finds_a_place_when_others_have_taken_theirs() {
+    let s = server(quick(), None).await;
+    *s.users.max_connections.lock() = Some(100);
+    let ann = LoginRecord { id: 9, user: "ann".into(), host: "%".into(), verifier: Verifier::Is(mysql_proto::auth::verifier(PASSWORD)), locked: false, require_tls: false, max_connections: 0, owners: false };
+    s.users.local.directory("my-1").put(ann).await.unwrap();
+    let mut hers = Vec::new();
+    for _ in 0..99 {
+        hers.push(Client::connect(s.addr, "ann.my-1").await);
+    }
+    let refused = async |user: &str| error(&Client::with(TcpStream::connect(s.addr).await.unwrap(), CAPS, user, None).await.err().unwrap()).0;
+    assert_eq!(refused("ann.my-1").await, 1040);
+    let _owner = Client::connect(s.addr, "app.my-1").await;
+    assert_eq!(refused("app.my-1").await, 1040);
+}
+
 #[tokio::test]
 async fn com_change_user_logs_in_again() {
     let s = server(quick(), None).await;

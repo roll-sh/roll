@@ -121,6 +121,8 @@ pub(crate) struct Account {
     pub most: u32,
     pub who: Option<Who>,
     pub max_connections: u32,
+    /// The API made it.
+    pub owners: bool,
 }
 
 impl Known {
@@ -132,7 +134,9 @@ impl Known {
         if l.locked || l.require_tls && !tls {
             return None;
         }
-        Some(Account { host: l.host.clone(), id: l.id, verifier, most: l.max_connections, who: None, max_connections: self.max_connections })
+        // The last hundredth of them is for the API's users: whoever else takes all there are doesn't keep the owner out.
+        let kept = if l.owners { 0 } else { self.max_connections / 100 };
+        Some(Account { host: l.host.clone(), id: l.id, verifier, most: l.max_connections, who: None, max_connections: self.max_connections - kept, owners: l.owners })
     }
 }
 

@@ -30,15 +30,22 @@ pub struct Who {
     /// How much of what one owner may have is theirs, in percent: their plan's. It is never less than
     /// one database may have: what fits a database fits for everybody.
     pub percent: u8,
+    /// So much more than what its database and its owner may have is for them: whatever others of the database hold, there
+    /// is a little for who must get in.
+    pub beyond: usize,
 }
 
 impl Who {
     pub fn new(owner: &str, database: &str) -> Self {
-        Who { owner: owner.into(), database: database.into(), percent: 100 }
+        Who { owner: owner.into(), database: database.into(), percent: 100, beyond: 0 }
     }
 
     pub fn with_percent(self, percent: u8) -> Self {
         Who { percent: percent.min(100), ..self }
+    }
+
+    pub fn with_beyond(self, beyond: usize) -> Self {
+        Who { beyond, ..self }
     }
 }
 
@@ -388,7 +395,7 @@ impl Budget {
         let mut got = {
             // First what is kept without need goes, and then it is waited.
             // (Whoever waits in the middle comes before a statement's place.)
-            let first = |h: &Held| (!place || !h.middle.contains_key(&who.database)) && (h.waiting.is_empty() || n <= self.small);
+            let first = |h: &Held| self.goes_before(who, n) || (!place || !h.middle.contains_key(&who.database)) && (h.waiting.is_empty() || n <= self.small);
             if first(&self.held.lock()) && self.get(who, n, false).is_ok() {
                 return Ok(self.hold(who, n));
             }
@@ -463,7 +470,12 @@ impl Budget {
     fn bounds(&self, who: &Who) -> (usize, usize) {
         let part = |n: usize| (n as u128 * who.percent as u128 / 100) as usize;
         let database = part(self.share.database).max(self.least);
-        (database, part(self.share.owner).max(database.min(self.share.owner)))
+        (database + who.beyond, part(self.share.owner).max(database.min(self.share.owner)) + who.beyond)
+    }
+
+    /// Who asks for little of what is kept for them stands in no line.
+    fn goes_before(&self, who: &Who, n: usize) -> bool {
+        who.beyond > 0 && n <= self.small
     }
 
     /// How far the node may be filled by an owner who holds so much then.
@@ -533,7 +545,7 @@ impl Budget {
                 if w.to.is_closed() {
                     continue;
                 }
-                if w.place && h.middle.contains_key(&w.who.database) {
+                if w.place && h.middle.contains_key(&w.who.database) && !self.goes_before(&w.who, w.n) {
                     h.waiting.push_back(w);
                     continue;
                 }

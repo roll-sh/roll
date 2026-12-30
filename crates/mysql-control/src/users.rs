@@ -248,11 +248,11 @@ impl Users {
     /// remembered.
     pub fn records(&self, db: &str, user: &str) -> Result<Option<(Database, Vec<LoginRecord>)>> {
         let Some(database) = self.catalog.find(db)?.filter(|d| d.deleted_ms.is_none()) else { return Ok(None) };
-        let sql = "SELECT id, name, host, verifier, locked, require_tls, max_connections FROM logins WHERE db_id = ?1 AND name = ?2 AND inherited = 0";
+        let sql = "SELECT id, name, host, verifier, locked, require_tls, max_connections, access FROM logins WHERE db_id = ?1 AND name = ?2 AND inherited = 0";
         let records = self.catalog.sql().query(sql, [db, user], |r| {
             // (One that can't be read lets nobody in.)
             let verifier = r.get::<_, Option<String>>(3)?.and_then(|v| hex::decode(v).ok()?.try_into().ok()).map_or(Verifier::None, Verifier::Is);
-            Ok(LoginRecord { id: r.get::<_, i64>(0)? as u64, user: r.get(1)?, host: r.get(2)?, verifier, locked: r.get(4)?, require_tls: r.get(5)?, max_connections: r.get::<_, i64>(6)?.try_into().unwrap_or(0) })
+            Ok(LoginRecord { id: r.get::<_, i64>(0)? as u64, user: r.get(1)?, host: r.get(2)?, verifier, locked: r.get(4)?, require_tls: r.get(5)?, max_connections: r.get::<_, i64>(6)?.try_into().unwrap_or(0), owners: r.get::<_, Option<String>>(7)?.is_some() })
         })?;
         Ok(Some((database, records)))
     }

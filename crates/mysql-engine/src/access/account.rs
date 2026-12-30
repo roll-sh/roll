@@ -243,6 +243,8 @@ pub struct LoginRecord {
     pub require_tls: bool,
     /// 0: as many as the database may have.
     pub max_connections: u32,
+    /// The API made it: the database's owner did, or somebody who may for them.
+    pub owners: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -630,7 +632,7 @@ impl Draft<'_> {
         let Some(a) = self.new.accounts.get(who).filter(|a| a.managed.is_none()) else { return };
         self.put.retain(|l| l.id != a.id);
         self.put.push(LoginRecord {
-            id: a.id, user: who.user.clone(), host: who.host.clone(), verifier, locked: a.locked, require_tls: a.require_tls, max_connections: a.max_user_connections,
+            id: a.id, user: who.user.clone(), host: who.host.clone(), verifier, locked: a.locked, require_tls: a.require_tls, max_connections: a.max_user_connections, owners: false,
         });
     }
 
@@ -708,7 +710,7 @@ mod tests {
     use super::*;
 
     fn record(host: &str) -> LoginRecord {
-        LoginRecord { id: 1, user: "u".into(), host: host.into(), verifier: Verifier::Is([7; 32]), locked: false, require_tls: false, max_connections: 0 }
+        LoginRecord { id: 1, user: "u".into(), host: host.into(), verifier: Verifier::Is([7; 32]), locked: false, require_tls: false, max_connections: 0, owners: false }
     }
 
     #[test]

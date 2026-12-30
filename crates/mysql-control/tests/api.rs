@@ -225,7 +225,7 @@ async fn users_made_in_sql_are_the_same_records() {
     let id = d["id"].as_str().unwrap();
     let users = format!("/v1/mysql/databases/{id}/users");
     let sql = Logins { users: n.mysql.users.clone(), db: id.into() };
-    let record = |verifier, locked| LoginRecord { id: 7, user: "o'neil".into(), host: "10.%".into(), verifier, locked, require_tls: true, max_connections: 3 };
+    let record = |verifier, locked| LoginRecord { id: 7, user: "o'neil".into(), host: "10.%".into(), verifier, locked, require_tls: true, max_connections: 3, owners: false };
     sql.put(record(Verifier::Is([9; 32]), false)).await.unwrap();
     // Locked, with the password it had.
     sql.put(record(Verifier::Unchanged, true)).await.unwrap();

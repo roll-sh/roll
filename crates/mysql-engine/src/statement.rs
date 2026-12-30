@@ -837,7 +837,7 @@ impl Session {
     /// A place for more than `wanted` beside what it holds: 1041 if there can't be one, or not in time.
     pub(crate) async fn larger_place(&self, wanted: usize, tries: u32) -> Result<()> {
         let place = self.killer.place();
-        let Some(room) = &self.engine.room else { return Ok(()) };
+        let Some(room) = self.killer.room(&self.engine) else { return Ok(()) };
         let hold = room.hold();
         // What there is beside what sessions and transactions hold. (The two aren't counted at one moment, and a
         // transaction may end.)

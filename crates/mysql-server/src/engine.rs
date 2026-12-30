@@ -74,6 +74,8 @@ pub struct Start<'a> {
     /// The account of the database's that they are: its host and id.
     pub host: &'a str,
     pub account: u64,
+    /// It is one that the API made.
+    pub owners: bool,
     pub peer: SocketAddr,
     /// TLS's version and cipher suite, as OpenSSL names them.
     pub tls: Option<&'a (String, String)>,
