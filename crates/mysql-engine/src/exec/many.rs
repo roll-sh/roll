@@ -193,18 +193,46 @@ impl Killer {
 }
 
 async fn in_turns(parts: impl Iterator<Item = ()>) {
-    let mut since = Instant::now();
+    let mut pace = Pace::default();
     for () in parts {
-        if since.elapsed() >= SLICE {
+        pace.part().await;
+    }
+}
+
+/// Gives others turns in a loop that has no [`super::Cx`].
+pub struct Pace {
+    since: Instant,
+    rows: usize,
+}
+
+impl Default for Pace {
+    fn default() -> Pace {
+        Pace { since: Instant::now(), rows: 0 }
+    }
+}
+
+impl Pace {
+    /// After each row, which is little work.
+    pub async fn row(&mut self) {
+        self.rows += 1;
+        if self.rows % super::BATCH == 0 {
+            self.part().await;
+        }
+    }
+
+    pub async fn part(&mut self) {
+        if self.since.elapsed() >= SLICE {
             tokio::task::yield_now().await;
-            since = Instant::now();
+            self.since = Instant::now();
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::work::{Budget, Work, WorkOptions};
     use super::*;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn many_are_in_small_pieces_and_all_there() {
@@ -227,5 +255,30 @@ mod tests {
         m.insert(key(1), 5);
         *m.or_default(key(2)) += 7;
         assert_eq!((m.get(&key(1)), m.get(&key(2)), m.len()), (Some(&5), Some(&7), 2));
+    }
+
+    #[tokio::test]
+    async fn what_a_statement_needs_no_more_is_counted_until_it_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = Work::new(WorkOptions::new(dir.path())).unwrap();
+        let budget = Budget::new(work.clone(), None);
+        let there = Arc::new(());
+        let mut held = Held::new(Charge::new(&budget));
+        for n in 0..100_000 {
+            held.charge.add(100).unwrap();
+            held.insert(format!("key {n}").into_bytes(), there.clone());
+        }
+        drop(held);
+        // A LIMIT ended it, say: all of it waits, and is counted.
+        assert_eq!(Arc::strong_count(&there), 100_001);
+        assert!(work.used().0 >= 10_000_000);
+        let (mut parts, charge) = budget.killer.next_left().unwrap();
+        parts.next();
+        assert!((99_000..100_000).contains(&Arc::strong_count(&there)) && charge.bytes() == 10_000_000);
+        budget.killer.left().0.lock().unwrap().push((parts, charge));
+        budget.killer.clone().lets_go().await;
+        assert_eq!(Arc::strong_count(&there), 1);
+        drop(budget);
+        assert_eq!(work.used(), (0, 0));
     }
 }

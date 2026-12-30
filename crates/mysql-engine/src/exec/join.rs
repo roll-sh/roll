@@ -1,6 +1,6 @@
 //! Joins: by looking up each left row's matches, and by a hash table of the right side.
 
-use super::many::Held;
+use super::many::{Held, Pace};
 use super::spill::{Parts, Run, RunReader};
 use super::work::{Budget, Charge, row_size};
 use super::{BATCH, BATCH_BYTES, Block, Cursor, Cx, key_part};
@@ -123,10 +123,11 @@ impl Build {
         self.table.charge.add(key.len() + 48)?;
         self.table.or_default(key).push(row);
         if self.table.charge.is_full() && self.level < DEEPEST {
-            let mut parts = Parts::new(&self.table.charge.budget, self.level);
+            let (mut parts, mut pace) = (Parts::new(&self.table.charge.budget, self.level), Pace::default());
             for (key, rows) in self.table.take() {
                 let head = [Value::bytes(key.clone())];
                 for r in rows {
+                    pace.row().await;
                     parts.push(&key, &[&head, &r]).await?;
                 }
             }
@@ -212,8 +213,9 @@ impl Hash {
                 let Some((level, right, left)) = self.pieces.pop() else { return Ok(false) };
                 let mut b = Build { table: Held::new(Charge::new(&self.budget)), parts: None, level };
                 if let Some(right) = right {
-                    let mut right = right.read();
+                    let (mut right, mut pace) = (right.read(), Pace::default());
                     while let Some(row) = right.next().await? {
+                        pace.row().await;
                         let (key, row) = keyed(row);
                         b.push(key, row).await?;
                     }

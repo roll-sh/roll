@@ -1,7 +1,7 @@
 //! Rows each once: DISTINCT, and UNION. What doesn't fit in memory is split by its hash and gone
 //! through piece by piece after the rest.
 
-use super::many::Held;
+use super::many::{Held, Pace};
 use super::spill::{Parts, Run, RunReader};
 use super::work::{Budget, Charge, row_size};
 use super::{BATCH, BATCH_BYTES};
@@ -44,7 +44,7 @@ impl Dedup {
     /// After the last row was offered: the new ones among those that had to wait. `None` when that is all.
     pub async fn rest(&mut self) -> Result<Option<Vec<Row>>> {
         let mut out = Vec::new();
-        let mut bytes = 0;
+        let (mut bytes, mut pace) = (0, Pace::default());
         while out.len() < BATCH && bytes < BATCH_BYTES {
             let Some(piece) = &mut self.piece else {
                 if let Some(parts) = self.later.take() {
@@ -60,6 +60,7 @@ impl Dedup {
                 self.piece = None;
                 continue;
             };
+            pace.row().await;
             let Value::Bytes(key) = row.remove(0) else { unreachable!("a waiting row begins with its key") };
             if let Some(row) = self.offer(key.to_vec(), row).await? {
                 bytes += row_size(&row);

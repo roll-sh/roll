@@ -4,7 +4,7 @@
 //! When memory is full, the groups there are go on; rows of others are split by the hash of their
 //! key onto disk, and grouped piece by piece after the rest.
 
-use super::many::{Held, Many};
+use super::many::{Held, Many, Pace};
 use super::spill::{Parts, Run};
 use super::work::{Budget, Charge, own_short};
 use super::{BATCH, one_key, row_key};
@@ -134,8 +134,9 @@ impl Grouping {
                 self.charge.clear();
                 let Some((level, run)) = self.pieces.pop() else { return Ok(None) };
                 self.level = level;
-                let mut run = run.read();
+                let (mut run, mut pace) = (run.read(), Pace::default());
                 while let Some(mut key) = run.next().await? {
+                    pace.row().await;
                     let mut rest = key.split_off(self.keys.len()).into_iter();
                     let args = aggregates.iter().map(|a| rest.by_ref().take(a.args.len() + a.order.len()).collect()).collect();
                     self.add(key, args, aggregates, env).await?;
