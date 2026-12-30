@@ -245,17 +245,26 @@ ord o JOIN cust c ON c.id = o.cust_id GROUP BY o.id` is one. What is refused in 
 a few that are right whatever the tables hold: `i + 1 + 1` with `GROUP BY i + 1` is made of the key alone. Asked by IN, ANY, ALL or EXISTS,
 a GROUP BY without an aggregate, HAVING, ROLLUP or window function is left out, as there: all rows' values count.
 
-These are answered there and refused here:
+MySQL answers any row's value for these, and here they are refused:
 
+- a text that is compared with a number or a date, or in another collation than its own: `WHERE s = 5` is true of '5' and '05'. (A number
+  column beside a text, `id = '5'`, is as good as `id = 5`.)
+- what a function other than UPPER and LOWER makes of a text in a view or a derived table: `h` with `GROUP BY s`, where `h` is `HEX(s)`.
+  In the same query `SELECT HEX(s) … GROUP BY s` is answered, as there;
+- a derived table's `RAND()` or window function beside a GROUP BY that doesn't decide it;
+- what a LATERAL derived table finds, or a query inside it, where that hangs on the row beside it: an aggregate, a subquery in its list.
+
+These are answered there with the one value there is, and refused here:
 
 - `j BETWEEN 1 AND 1`, and `s = DATABASE()` or `s = VERSION()`, as conditions that make a column a constant;
 - a nullable unique column of a derived table that only the query around it takes no NULL of:
   `SELECT d.j FROM (SELECT u, j FROM a) d WHERE d.u > 1 GROUP BY d.u`;
 - an outer join that is an inner one because of a condition with OR or with a calculated column (`c.x + 1 = o.y`), where a column of
   the other side is to follow from it; and a column that is equal to a view's calculated one;
-- where MySQL answers any row's value: a derived table's `RAND()` or window function beside a GROUP BY that doesn't decide it, and an
-  aggregate of a LATERAL one that is another one for each row beside it;
-- most columns of a LATERAL derived table on the right of a LEFT JOIN.
+- some columns of a LATERAL derived table where the row beside it isn't decided in full;
+- a TIMESTAMP that is equal to a date and time, in a time zone whose clock is put back.
+
+`EXISTS (SELECT DISTINCT b … LIMIT 1 OFFSET 1)` counts the different values here. MySQL leaves the DISTINCT out and counts rows.
 
 ## Collations
 

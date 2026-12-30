@@ -157,6 +157,7 @@ impl Binder<'_> {
                 self.select(&all, order, limit, locking)
             }
             QueryBody::Values(rows) => {
+                self.which = false;
                 let (query, reads) = self.values(rows)?;
                 self.ordered(query, reads, order, limit)
             }
@@ -349,8 +350,9 @@ impl Binder<'_> {
         let named = self.apart > 0 || self.views > 0;
         let mut rules = None;
         if self.settings.only_full_group_by && !s.rollup && (groups || named) {
+            let local = matches!(self.settings.env.zone, mysql_types::Zone::Named(_));
             let b = self.blocks.last_mut().unwrap();
-            let its = Rules::of(&from, &b.sent, &b.subqueries);
+            let its = Rules::of(&from, &b.sent, &b.subqueries, local);
             if groups {
                 b.decided = its.known(&b.keys);
             }
@@ -392,10 +394,10 @@ impl Binder<'_> {
             conjuncts(self.during("having clause", phase, |b| b.truth(h))?, &mut having);
         }
 
-        let around = self.blocks.len().checked_sub(2);
+        let varies = self.varying != varying;
         let b = self.blocks.last_mut().unwrap();
-        let lateral = around.is_some_and(|n| b.reads.contains(&n));
-        if let Some(mut r) = rules.and_then(|r| r.into_table(&exprs, groups.then_some(&b.keys[..]), lateral, &b.subqueries)) {
+        let varies = varies || !b.reads.is_empty();
+        if let Some(mut r) = rules.and_then(|r| r.into_table(&exprs, groups.then_some(&b.keys[..]), varies, &b.subqueries)) {
             r.held = self.settings.grown.hold(r.size())?;
             b.rules = Some(Arc::new(r));
         }

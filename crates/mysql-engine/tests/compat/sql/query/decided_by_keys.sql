@@ -103,6 +103,29 @@ INSERT INTO into_it SELECT o.id, c.name, SUM(o.total), y.name FROM ord o JOIN cu
 SELECT * FROM into_it ORDER BY id;
 INSERT INTO into_it SELECT o.cust_id, o.note, 1, 'x' FROM ord o GROUP BY o.cust_id;
 
+-- Columns of several types that are equal, and what is made of a key.
+CREATE TABLE n (id INT PRIMARY KEY, big BIGINT UNSIGNED NOT NULL UNIQUE, price DECIMAL(9,2) NOT NULL UNIQUE, d DATE NOT NULL UNIQUE, at DATETIME NOT NULL UNIQUE, ts TIMESTAMP NOT NULL UNIQUE, s VARCHAR(20) NOT NULL UNIQUE, m VARCHAR(40) CHARACTER SET utf8mb3 NOT NULL UNIQUE, v INT);
+INSERT INTO n VALUES (1, 1, 1, '2024-01-01', '2024-01-01', '2024-01-01', 'Ann', 'Ann', 10), (2, 2, 2, '2024-01-02', '2024-01-02 10:00:00', '2024-01-02 10:00:00', 'Bob', 'Bob', 20), (3, 3, 3.5, '2024-01-03', '2024-01-03', '2024-01-03', 'Zoe', 'Zoe', 30);
+SELECT v, COUNT(*) FROM n WHERE big = '2';
+SELECT v, COUNT(*) FROM n WHERE price = '3.5';
+SELECT v, COUNT(*) FROM n WHERE price = 2;
+SELECT v, COUNT(*) FROM n WHERE d = '2024-01-02';
+SELECT v, COUNT(*) FROM n WHERE at = '2024-01-03';
+SELECT v, COUNT(*) FROM n WHERE ts = '2024-01-02 10:00:00';
+SELECT v, COUNT(*) FROM n WHERE s = 'ann';
+SELECT v, COUNT(*) FROM n WHERE m = 'bob';
+SELECT a.id, b.v FROM n a JOIN n b ON b.big = a.id GROUP BY a.id ORDER BY a.id;
+SELECT a.id, b.v FROM n a JOIN n b ON b.price = a.id GROUP BY a.id ORDER BY a.id;
+SELECT a.id, b.v FROM n a JOIN n b ON b.id = a.price GROUP BY a.id ORDER BY a.id;
+SELECT a.id, b.v FROM n a JOIN n b ON b.d = a.at GROUP BY a.id ORDER BY a.id;
+SELECT a.id, b.v FROM n a JOIN n b ON b.at = a.d GROUP BY a.id ORDER BY a.id;
+SELECT a.s, b.v FROM n a JOIN n b ON b.s = a.s GROUP BY a.s ORDER BY a.s;
+SELECT a.id, b.v FROM n a LEFT JOIN n b ON b.s = a.m GROUP BY a.id ORDER BY a.id;
+SELECT UPPER(name), CONCAT(name, '!'), HEX(name), COUNT(*) FROM cust GROUP BY name ORDER BY name;
+CREATE VIEW loud AS SELECT id, name, UPPER(name) big, LOWER(name) small FROM cust;
+SELECT big, small FROM loud GROUP BY name ORDER BY name;
+SELECT d.big FROM (SELECT name, UPPER(name) big FROM cust LIMIT 9) d GROUP BY d.name ORDER BY d.name;
+
 -- Which values there are is asked of all rows: IN, ANY, ALL and EXISTS leave out a GROUP BY that nothing is asked of.
 CREATE TABLE w (id INT, b INT NOT NULL, c INT, n DECIMAL(10,2), k INT);
 INSERT INTO w VALUES (1, 1, 3, 1, 3), (2, 1, 5, 2, 7), (3, 2, 7, 5, 9), (4, 2, NULL, NULL, 1);
