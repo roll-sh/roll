@@ -763,11 +763,9 @@ in both.
   - `IF(t.id > 3, 1 / 3, 5.5) IN (SELECT MAX(a / b) … GROUP BY id)`, and over `GROUP BY id HAVING …`: MySQL finds the rows with 1/3, here none.
 - **A UNION that reads the row around it, with a text sent for a branch**, `0.3333 IN (SELECT a / b FROM r WHERE r.g = t.g UNION SELECT ?)`: MySQL compares the digits
   that `a / b` shows, and here all of them count. (With DISTINCT or GROUP BY in that branch all of them count there too.)
-- **A large quotient beside a text that is sent**, `INSERT INTO s (v) SELECT a / b FROM r UNION SELECT ?` with 100000067 / 7: MySQL's column has room for all digits of
-  14285723.857142857. Here it is as wide as the quotient shows, 16 characters: a change is refused with 1292, and a SELECT shows 14285723.8571428. Still
-  to be repaired. (With the text written out both cut it so.)
-- **`> ALL` and `< ANY` over quotients and a text that is a number written with an exponent**, `a / b > ALL (SELECT c / d … UNION SELECT ?)` with '5e-1': MySQL compares with
-  the greatest text, which that is, and here with the greatest number.
+- **A large quotient beside a text in a UNION**, `INSERT INTO s (v) SELECT a / b FROM r UNION SELECT 'none'` with 100000067 / 7, whose digits are more than the 16
+  characters the column has for it: MySQL cuts it to 14285723.8571428 and says nothing. Here a change is refused with 1292, and a SELECT shows the
+  same with a warning. Where the text is sent, MySQL's column has room for all of 14285723.857142857; here it's as with a written one. Still to be repaired.
 - **What the last comparison before the switch didn't cover** (`tests/compat/last_round.py`: 5,292 changes with quotients, written and with their
   constants sent as whole numbers, texts and doubles; a LIMIT
   not as a double, which MySQL refuses). A decimal that a driver sends as a DECIMAL was only asked with `EXECUTE … USING`: beside a text
@@ -836,6 +834,12 @@ column of the subquery MySQL refuses a change of the second kind, with 1366. Her
 **A DATE beside the whole numbers of another table**, `d IN (SELECT i FROM p)` with 20240102 in `i`: here the day is the number it is written as, in
 every statement. MySQL gives no answer one can count on: from some 30 rows on `IN` mostly finds nothing, or is refused where `d` has an index, and
 `DELETE FROM c WHERE d NOT IN (SELECT i FROM p)` deletes every row, those too that are in the list. Here it deletes those that aren't.
+
+**A number beside the texts of a subquery**, `n > ALL (SELECT v FROM s)` with '9', '10', '5e1' and '70' in `v`: MySQL contradicts itself. As a condition
+of WHERE it compares with the greatest text, '9', and finds 91 of the numbers 1 to 100. In the select list the same is true for 30 of them, as `n` is
+greater than every one of the texts as a number. Here it is the 30 in both places, and so with the other orderings: `< ANY` finds 8 there and 69 here,
+`> ANY` 90 and 91, `< ALL` 9 and 8. A DELETE or an UPDATE with such a condition therefore takes other rows than in MySQL, with `> ALL` 30, not 91. So does
+`a / b > ALL (SELECT c / d … UNION SELECT ?)` with a text sent, '5e-1' say.
 
 **Where a change does something else than in MySQL.** Of 3,866 UPDATEs and DELETEs that were written to find such places
 (`tests/compat/sql/{query,types}`), these are not copied, because MySQL itself does what is done here once the tables have more rows, or with its
