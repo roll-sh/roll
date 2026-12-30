@@ -1195,8 +1195,8 @@ async fn query_that_hangs(name: &str, moves: bool) -> (axum::http::StatusCode, s
     if moves {
         assert!(all[at].cluster.handoff(&lease(&id)));
     }
-    // (By itself it gives up after 40 s or so. Once the lease has gone, nothing is left to wait for.)
-    let (status, said) = timeout(MS * if moves { 15_000 } else { 45_000 }, asks).await.expect("an answer").unwrap();
+    // (By itself it gives up after 40 s. Once the lease has gone it only has 10 s left, for a commit on its way.)
+    let (status, said) = timeout(MS * if moves { 25_000 } else { 45_000 }, asks).await.expect("an answer").unwrap();
     all[at].bucket.hold(None);
     sleep(MS * 1000).await;
     let there = async {
