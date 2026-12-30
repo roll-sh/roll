@@ -3,7 +3,7 @@
  * (those come from lib/marketing.ts). Every link here is a route or an anchor that exists: add a
  * page before adding its link.
  */
-import { Calculator, Eye, FolderGit2, GitBranch, KeyRound, LayoutGrid, LogIn, Palette, Play, Plug, Route, Waypoints, type LucideIcon } from "lucide-react";
+import { Calculator, Download, Eye, FolderGit2, GitBranch, KeyRound, LayoutGrid, LogIn, Palette, Play, Plug, Route, Waypoints, type LucideIcon } from "lucide-react";
 import type { MouseEvent } from "react";
 import { LEGAL, legalHref } from "@/lib/company";
 import { productBySlug, productHref, type Scene } from "@/lib/marketing";
@@ -30,6 +30,7 @@ export const DEVELOPERS: { name: string; links: NavLink[] }[] = [
     name: "Get started",
     links: [
       { title: "Dashboard", body: "A project's products on one canvas.", href: "/dashboard", icon: LayoutGrid },
+      { title: "Desktop app", body: "For macOS, Windows and Linux.", href: "/download", icon: Download },
       { title: "Sandbox pricing", body: "Estimate a month of usage.", href: "/#pricing", icon: Calculator },
       { title: "Sign in", body: "Google, GitHub or a link by email.", href: "/signin", icon: LogIn },
     ],

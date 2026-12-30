@@ -1,8 +1,9 @@
 // Bundles the main process and the preload into dist/ (CommonJS, as Electron loads them).
 // Run: pnpm --filter @roll/desktop build
+import { fileURLToPath } from "node:url";
 import { build, type BuildOptions } from "esbuild";
 
-const root = new URL("..", import.meta.url).pathname;
+const root = fileURLToPath(new URL("..", import.meta.url));
 const common: BuildOptions = {
   absWorkingDir: root,
   bundle: true,

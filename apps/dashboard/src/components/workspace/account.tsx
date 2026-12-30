@@ -1,4 +1,4 @@
-import { Cable, ChartNoAxesColumn, ChevronsUpDown, CircleUserRound, KeyRound, LogOut, Plus, Settings, UserRound, Users } from "lucide-react";
+import { Cable, ChartNoAxesColumn, ChevronsUpDown, CircleUserRound, Download, KeyRound, LogOut, Plus, Settings, UserRound, Users } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import { useCallback, useRef, useState, type KeyboardEvent } from "react";
 import { useSession } from "@/lib/accounts-session";
@@ -144,6 +144,10 @@ export function AccountMenu() {
         >
           <Settings className="size-3.5" /> Agent settings
         </button>
+        {/* Not on a phone, nor in the app itself. */}
+        <Link href="/download" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg max-md:hidden desktop:hidden`}>
+          <Download className="size-3.5" /> Get the desktop app
+        </Link>
         <button
           onClick={() => {
             setOpen(false);

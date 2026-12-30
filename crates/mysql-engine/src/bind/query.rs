@@ -70,9 +70,9 @@ impl Binder<'_> {
             self.exists = Stands::Within;
         }
         let ctes = self.ctes.len();
-        let around = (std::mem::take(&mut self.changing), std::mem::take(&mut self.optional_side));
+        let around = (std::mem::take(&mut self.changing), std::mem::take(&mut self.optional_side), std::mem::take(&mut self.valued));
         let out = walk::deeper(|| self.with(q));
-        (self.changing, self.optional_side) = around;
+        (self.changing, self.optional_side, self.valued) = around;
         self.ctes.truncate(ctes);
         self.level -= 1;
         match out {
@@ -338,7 +338,7 @@ impl Binder<'_> {
         let mut exprs = Vec::with_capacity(items.len());
         for (n, i) in items.iter().enumerate() {
             let into = goes_into.types.get(n);
-            let e = self.during("field list", phase, |b| b.keeping(into.is_some() && goes_into.at_once, |b| match into {
+            let e = self.during("field list", phase, |b| b.keeping(into.is_some() && goes_into.at_once || goes_into.types.is_empty() && b.through, |b| match into {
                 Some(ty) if !matches!(i.ast.kind, ast::ExprKind::Param(_)) => b.expr_as(&i.ast, ty),
                 _ => b.expr(&i.ast),
             })).map_err(|e| nth(e, n + 1, "SELECT list"))?;
