@@ -119,7 +119,7 @@ impl<'a> Cx<'a> {
     /// [`Cx::step`] after every so many rows of a loop that takes them one by one.
     async fn row(&mut self, rows: &mut usize) -> Result<()> {
         *rows += 1;
-        if *rows % BATCH == 0 { self.step().await } else { Ok(()) }
+        if rows.is_multiple_of(BATCH) { self.step().await } else { Ok(()) }
     }
 
     /// Before functions are computed: a statement with long calls has a turn for them. (Whatever it waited for since the last ones, it

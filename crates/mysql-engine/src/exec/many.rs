@@ -159,9 +159,12 @@ impl<V: Send + 'static> Drop for Held<V> {
     }
 }
 
-/// What a statement needs no more, each with the memory it takes until it's gone. A part of it goes with each `next`.
+/// A part goes with each `next`.
+type Parts = Box<dyn Iterator<Item = ()> + Send>;
+
+/// What a statement needs no more, each with the memory it takes until it's gone.
 #[derive(Default)]
-pub struct Left(Mutex<Vec<(Box<dyn Iterator<Item = ()> + Send>, Charge)>>);
+pub struct Left(Mutex<Vec<(Parts, Charge)>>);
 
 impl Left {
     pub fn clear(&self) {
@@ -180,7 +183,7 @@ impl Charge {
 }
 
 impl Killer {
-    fn next_left(&self) -> Option<(Box<dyn Iterator<Item = ()> + Send>, Charge)> {
+    fn next_left(&self) -> Option<(Parts, Charge)> {
         self.left().0.lock().unwrap().pop()
     }
 
@@ -215,7 +218,7 @@ impl Pace {
     /// After each row, which is little work.
     pub async fn row(&mut self) {
         self.rows += 1;
-        if self.rows % super::BATCH == 0 {
+        if self.rows.is_multiple_of(super::BATCH) {
             self.part().await;
         }
     }
