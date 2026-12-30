@@ -165,7 +165,9 @@ impl Binder<'_> {
             QueryBody::SetOperation(s) => {
                 let mut reads = BTreeSet::new();
                 let mut arms = Vec::with_capacity(s.rest.len() + 1);
-                let (into, which) = (std::mem::take(&mut self.goes_into), self.which);
+                // (EXCEPT ALL and INTERSECT ALL count how often a value comes.)
+                let which = self.which && s.rest.iter().all(|a| a.op == ast::SetOp::Union);
+                let into = std::mem::take(&mut self.goes_into);
                 for body in std::iter::once(&s.first).chain(s.rest.iter().map(|a| &a.body)) {
                     (self.goes_into, self.which) = (into.clone(), which);
                     let (q, r) = self.body(body, &[], None, &[])?;
@@ -575,8 +577,12 @@ impl Binder<'_> {
         if !windows.is_empty() {
             node = planner::window(node, windows);
         }
+        // To IN and its like DISTINCT says nothing, and it may take a value away that they look for: of 'a' and 'A' in a column without case one is left, and
+        // a column that is compared by its bytes asks for the other. (A calculated DECIMAL has the digits then that it shows.)
+        let is_calculated = |e: &Expr| e.ty.kind == Kind::Decimal && !matches!(e.kind, ExprKind::Slot(_));
+        let unasked = which && limit.is_none() && exprs[..width].iter().any(|e| e.ty.is_string()) && !exprs[..width].iter().any(is_calculated);
         node = planner::project(node, exprs);
-        if s.options.distinct && !differ {
+        if s.options.distinct && !differ && !unasked {
             node = planner::distinct(node, width);
         }
         if ordered {
