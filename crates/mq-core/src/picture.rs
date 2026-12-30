@@ -1,9 +1,10 @@
 //! What a node knows of the metadata the other nodes write: it follows their changes (`mq-cluster`)
 //! and applies them here. One that can't be applied is kept, and tried again until it can.
 
+use crate::meta::{kind, split_key};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{error, info};
@@ -21,6 +22,8 @@ struct Missed {
     last: u64,
     tries: u32,
     next: Instant,
+    /// It could be read, but not applied: it won't be better for waiting.
+    unfit: bool,
 }
 
 #[derive(Default)]
@@ -41,6 +44,8 @@ pub struct Picture {
     missed: AtomicUsize,
     /// Changes are applied one after another: of two for the same key the later one stays.
     pub(crate) applying: tokio::sync::Mutex<()>,
+    /// The latest version this node wrote that its clients count on.
+    wrote: AtomicU64,
 }
 
 impl Picture {
@@ -53,6 +58,26 @@ impl Picture {
 
     pub fn has_missed(&self) -> bool {
         self.missed.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether changes to the vhost's exchanges, queues or bindings are among those to be tried again, and
+    /// it's worth waiting for them.
+    pub fn has_missed_in(&self, vhost: &str) -> bool {
+        let of_it = |k: &str, key: &str| [kind::EXCHANGE, kind::QUEUE, kind::BINDING].contains(&k) && split_key(key).first() == Some(&vhost);
+        self.has_missed() && self.state.lock().missed.iter().any(|((k, key), m)| !m.unfit && of_it(k, key))
+    }
+
+    /// Nobody waits for this one any more, unless it changes. Whether that's new.
+    pub(crate) fn is_unfit(&self, kind: &str, key: &str) -> bool {
+        self.state.lock().missed.get_mut(&(kind.into(), key.into())).is_some_and(|m| !std::mem::replace(&mut m.unfit, true))
+    }
+
+    pub(crate) fn wrote(&self, version: i64) {
+        self.wrote.fetch_max(version.max(0) as u64, Ordering::AcqRel);
+    }
+
+    pub fn last_written(&self) -> u64 {
+        self.wrote.load(Ordering::Acquire)
     }
 
     /// The changes (kind, key) it's time to try, each with what [`Picture::applied`] asks for. Those
@@ -69,9 +94,10 @@ impl Picture {
         let (mut s, now) = (self.state.lock(), Instant::now());
         s.noted += 1;
         let nth = s.noted;
-        let m = s.missed.entry((kind.into(), key.into())).or_insert(Missed { nth, last: nth, tries: 0, next: now });
+        let m = s.missed.entry((kind.into(), key.into())).or_insert(Missed { nth, last: nth, tries: 0, next: now, unfit: false });
         m.last = nth;
         m.tries += tried as u32;
+        m.unfit &= tried;
         m.next = now + if tried { (Duration::from_secs(1) * m.tries).min(TRY_AGAIN) } else { Duration::ZERO };
         let tries = m.tries;
         self.missed.store(s.missed.len(), Ordering::Release);

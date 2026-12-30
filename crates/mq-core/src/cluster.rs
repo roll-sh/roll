@@ -13,7 +13,8 @@ use crate::queue::{QueueConfig, QueueMeta, QueueRef, QueueType};
 use async_trait::async_trait;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use crate::vhost::VHost;
+use std::sync::{Arc, Weak};
 
 /// Where a queue's actor runs.
 pub enum Located {
@@ -36,11 +37,16 @@ pub struct QueueStart {
     pub host: Arc<dyn QueueHost>,
     /// Partition index of a partitioned queue (`x-partitions`), else 0.
     pub partition: u32,
+    /// It isn't a queue but what a delayed exchange of this vhost holds ([`crate::delayed`]).
+    pub delayed: Option<Weak<VHost>>,
 }
 
 impl QueueStart {
     /// Run the actor here, opening the log with `epoch` (fencing older owners).
     pub async fn spawn_local(&self, logs: &dyn LogStore, epoch: u64) -> Result<QueueRef> {
+        if let Some(vh) = &self.delayed {
+            return Ok(crate::delayed::spawn(self, vh.clone()).await?);
+        }
         let (meta, config, host) = (self.meta.clone(), self.config.clone(), self.host.clone());
         Ok(match self.kind {
             QueueType::Stream => {
@@ -68,6 +74,12 @@ pub trait Placement: Send + Sync {
     async fn start(&self, start: QueueStart) -> Result<QueueRef>;
     /// The queue is gone cluster-wide (deleted, or its vhost was).
     fn forget(&self, vhost: &str, name: &str);
+    /// A delayed exchange is gone cluster-wide, and so is its row.
+    fn forget_delayed(&self, _vhost: &str, _exchange: &str) {}
+    /// Whether what it holds is held on this node.
+    fn runs_delayed(&self, _vhost: &str, _exchange: &str) -> bool {
+        true
+    }
     /// The queue's row names another log now (its generation): it's the same queue.
     fn renamed(&self, _vhost: &str, _name: &str, _generation: &str) {}
     /// Where the queue runs now (`None`: not placed by the cluster).

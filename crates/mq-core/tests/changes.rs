@@ -286,14 +286,15 @@ impl LogStore for Logs {
 /// on at once.
 #[tokio::test(start_paused = true)]
 async fn a_delayed_exchange_whose_log_opens_later_delays() {
-    let logs = Arc::new(Logs { all: MemStore::new(), slow: "none", fails: Mutex::new(("d/", 1)) });
-    let mut n = Nodes::start_with(logs).await;
+    let logs = Arc::new(Logs { all: MemStore::new(), slow: "none", fails: Mutex::new(("d/", usize::MAX)) });
+    let mut n = Nodes::start_with(logs.clone()).await;
     exchange(&n.there, "later", "x-delayed-message").await;
     queue(&n.there, "jobs").await;
     bind(&n.there, "later", "jobs").await;
     n.follow().await;
     assert!(!publish(&n.here, "later", Some(5_000)).await.1);
     assert_eq!(n.here.queue("jobs").unwrap().shared.messages(), 0);
+    logs.fails.lock().1 = 0;
     n.settle().await;
     assert!(publish(&n.here, "later", Some(5_000)).await.1);
 }
