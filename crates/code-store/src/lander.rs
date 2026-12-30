@@ -154,6 +154,8 @@ pub enum Asker {
         /// The ref's head as the client was told it. If the copy isn't in its history, the client can't know of it.
         saw: Option<ChangesetId>,
     },
+    /// A request its client gave a name (`Idempotency-Key`): the same one each time it's sent, whatever happened since.
+    Named,
 }
 
 /// A commit that landed as a rebased copy (`landed_as`).
@@ -374,6 +376,37 @@ impl Store {
         let (reply, rx) = oneshot::channel();
         self.lander(repo, &name).send(Cmd::Land { cs, asker, reply }).await.map_err(|_| anyhow::anyhow!("lander stopped"))?;
         rx.await.map_err(|_| anyhow::anyhow!("lander stopped"))?
+    }
+
+    /// What `cs` landed on a ref as, if that is in the ref's history: itself, or its rebased copy.
+    pub fn landing_of(&self, repo: &str, ref_name: &str, cs: &ChangesetId) -> anyhow::Result<Option<Landed>> {
+        let name = crate::full_ref(ref_name);
+        let (Some(head), Some(src)) = (self.get_ref(repo, &name)?, self.meta(repo, cs)?) else { return Ok(None) };
+        let copy = match self.is_fp_ancestor(repo, cs, &head)? {
+            true => None,
+            false => match self.landed_as(repo, &name, &[*cs])?.remove(cs) {
+                Some(l) if self.meta(repo, &l.copy)?.is_some() && self.is_fp_ancestor(repo, &l.copy, &head)? => Some(l),
+                _ => return Ok(None),
+            },
+        };
+        let landed = self.meta_or_404(repo, copy.as_ref().map_or(cs, |l| &l.copy))?;
+        Ok(Some(Landed {
+            repo: repo.to_string(),
+            ref_name: name,
+            changeset: landed.id,
+            git_commit: self.derive_git(repo, &landed.id)?.0,
+            source: *cs,
+            previous: copy.as_ref().map(|l| l.previous).or_else(|| landed.cs.parents.first().copied()),
+            generation: landed.generation,
+            fast_forward: copy.is_none(),
+            already: true,
+            merged_paths: Vec::new(),
+            count: copy.map_or(1, |l| l.count),
+            summary: src.cs.summary(),
+            author: src.cs.author.name(),
+            files: src.cs.files.len(),
+            at_ms: now_ms(),
+        }))
     }
 
     /// Running landers (one per `(repo, ref)` with recent activity).
@@ -855,7 +888,8 @@ impl Lander {
         // Already on the ref? (First-parent history only: checking every merged side branch
         // would walk the whole region between the change and the head.)
         if batch.fast_forwarded.contains(&cs) || store.is_fp_ancestor(&self.repo, &cs, &anchor)? {
-            return Ok(self.landed(&head, &src, Some(head.meta.id), true, false, vec![], 0));
+            let commit = store.derive_git(&self.repo, &src.id)?.0;
+            return Ok(Landed { git_commit: commit, ..self.landed(&head, &src, Some(head.meta.id), true, false, vec![], 0) });
         }
         let head_committed = !batch.metas.contains_key(&head.meta.id);
         if head_committed && store.is_ancestor(&self.repo, &head.meta.id, &cs)? {
@@ -888,11 +922,14 @@ impl Lander {
         };
         self.read_landed_as(batch, &chain.iter().map(|m| m.id).collect::<Vec<_>>())?;
         let mut orig_parent = base;
-        if let Asker::Push { saw } = asker {
+        if asker != Asker::Other {
             // The newest that landed before, and is only sent again: what's on top of it lands alone.
             for (i, item) in chain.iter().enumerate() {
                 if let Some(l) = self.landed_as(batch, &item.id)?
-                    && self.is_repeat(batch, &l, saw)?
+                    && match asker {
+                        Asker::Push { saw } => self.is_repeat(batch, &l, saw)?,
+                        _ => true,
+                    }
                 {
                     if i == 0 {
                         return Ok(self.landed_before(&head, &src, &l));

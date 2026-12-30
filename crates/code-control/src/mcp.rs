@@ -956,7 +956,7 @@ fn every_tool() -> Vec<Value> {
             "land",
             "Land",
             "Land a change, or edits directly. Returns status landed, queued (merge queue), blocked (with blockers) or conflict (with paths).",
-            json!({ "change": change, "repo": s("For a direct land: repository, \"owner/repo\""), "base": s("Direct land: base revision"), "message": s("Direct land: commit message"), "files": files_schema(), "ref": s("Direct land: branch (default: the default branch)"), "lane": json!({ "type": "string", "enum": ["normal", "urgent"], "description": "Merge queue lane" }), "method": json!({ "type": "string", "enum": ["rebase", "squash"], "description": "A change: land its commits as they are (rebase), or as one commit with its title and number (squash); kept for its later landings" }) }),
+            json!({ "change": change, "repo": s("For a direct land: repository, \"owner/repo\""), "base": s("Direct land: base revision"), "message": s("Direct land: commit message"), "files": files_schema(), "ref": s("Direct land: branch (default: the default branch)"), "idempotency_key": s("Direct land: a name of your own for this landing (1–200 characters). Call again with the same key and the same arguments if no answer came, and it lands once; a new landing, or another try after a conflict, takes a new key"), "lane": json!({ "type": "string", "enum": ["normal", "urgent"], "description": "Merge queue lane" }), "method": json!({ "type": "string", "enum": ["rebase", "squash"], "description": "A change: land its commits as they are (rebase), or as one commit with its title and number (squash); kept for its later landings" }) }),
             &[],
             false,
         ),
@@ -2045,6 +2045,11 @@ struct Held<'a> {
 
 impl Call<'_> {
     async fn api(&self, method: Method, path: &str, body: Option<Value>) -> Api {
+        self.api_named(method, path, body, None).await
+    }
+
+    /// `key`: the request's `Idempotency-Key`.
+    async fn api_named(&self, method: Method, path: &str, body: Option<Value>, key: Option<&str>) -> Api {
         let refused = |body: Value| Api { status: StatusCode::FORBIDDEN, body, raw: Vec::new(), content_type: "application/json".into(), outside: false };
         if let Some(h) = self.held {
             if h.agents_ask
@@ -2063,6 +2068,9 @@ impl Call<'_> {
             if let Some(v) = self.headers.get(name) {
                 b = b.header(name, v.clone());
             }
+        }
+        if let Some(k) = key {
+            b = b.header("idempotency-key", k);
         }
         let req = match body {
             Some(v) => b.header(header::CONTENT_TYPE, "application/json").body(AxumBody::from(v.to_string())),
@@ -2640,10 +2648,10 @@ async fn run(c: &Call<'_>, name: &str, args: &Value) -> std::result::Result<Outc
         "land" => {
             let r = if args.get("change").is_some() {
                 let id = c.change_id(args).await?;
-                c.post(&format!("/v1/code/changes/{}/land", seg(&id)), body_of(args, &["change"])).await
+                c.post(&format!("/v1/code/changes/{}/land", seg(&id)), body_of(args, &["change", "idempotency_key"])).await
             } else {
                 let base = c.repo(args).map_err(|_| fail("land needs a change, or a repo with base, message and files"))?;
-                c.post(&format!("{base}/land"), body_of(args, &["repo", "change"])).await
+                c.api_named(Method::POST, &format!("{base}/land"), Some(body_of(args, &["repo", "change", "idempotency_key"])), str_arg(args, "idempotency_key")).await
             };
             land_outcome(r)
         }

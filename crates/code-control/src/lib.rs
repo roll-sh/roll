@@ -23,6 +23,7 @@ mod diff_room;
 mod documents;
 pub mod ext;
 pub mod feed;
+mod first;
 pub mod pricing;
 pub mod profile;
 pub mod git;
@@ -743,6 +744,8 @@ pub struct Code {
     /// Statuses for a repo's default branch are handled one at a time (one broken-main item
     /// per context).
     main_status_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Landings whose requests have a name, while they run ([`Code::named_lock`]).
+    named_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Outbound repo webhooks.
     pub(crate) webhooks: webhooks::Webhooks,
     /// Open event streams, per caller and in total.
@@ -941,6 +944,7 @@ impl Code {
             ai,
             worktrees: checkout::Worktrees::default(),
             main_status_locks: Mutex::new(HashMap::new()),
+            named_locks: Mutex::new(HashMap::new()),
             webhooks: webhooks::Webhooks::default(),
             streams: Default::default(),
             me: me.clone(),

@@ -207,3 +207,48 @@ async fn tokens_work_and_revoke_across_nodes() {
     let (s, _) = b.req("GET", "/v1/code/owners/acme/tokens", None, Some(victim["token"].as_str().unwrap())).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 }
+
+/// The same landing by its name on two nodes at the same moment, neither knowing of the other, beside landings of others: it lands
+/// once, and both are answered with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_landing_with_a_name_on_two_nodes_lands_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str| code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join(format!("{name}.db"))), name).unwrap();
+    let (store, control) = (open("st"), open("ct"));
+    let [a, b] = std::array::from_fn(|_| {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = Config::local(home.path().to_path_buf());
+        config.admin_token = ADMIN.map(str::to_string);
+        let objects = Objects::new(&StorageConfig::Local(dir.path().join("objects"))).unwrap();
+        let dbs = code_control::Databases { store: store.clone(), control: control.clone(), cluster: None };
+        let code = Code::open_on(config, objects, dbs).unwrap();
+        App { router: code_control::api::router(code.clone()), code, dir: home }
+    });
+    a.req("POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" })), ADMIN).await;
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "app" })), ADMIN).await;
+    const LAND: &str = "/v1/code/repos/acme/app/land";
+    let file = |name: String| json!({ "message": name, "files": { &name: { "content": "x\n" } } });
+    let (s, init) = a.req("POST", LAND, Some(file("init".into())), ADMIN).await;
+    assert_eq!(s, StatusCode::OK, "{init}");
+    let named = async |node: &App, key: &str, body: &Value| {
+        let r = axum::http::Request::post(LAND).header("content-type", "application/json").header("idempotency-key", key).header("authorization", format!("Bearer {}", ADMIN.unwrap()));
+        let r = node.send(r.body(axum::body::Body::from(body.to_string())).unwrap()).await;
+        let s = r.status();
+        (s, serde_json::from_slice::<Value>(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap())
+    };
+    const ROUNDS: usize = 30;
+    for i in 0..ROUNDS {
+        let mut body = file(format!("named {i}"));
+        // Every other one from an old base, so that it lands as a copy.
+        if i % 2 == 0 {
+            body["base"] = init["changeset"].clone();
+        }
+        let key = format!("k{i}");
+        let (one, two, other) = tokio::join!(named(&a, &key, &body), named(&b, &key, &body), b.req("POST", LAND, Some(file(format!("other {i}"))), ADMIN));
+        assert_eq!((one.0, two.0, other.0), (StatusCode::OK, StatusCode::OK, StatusCode::OK), "{i}: {} {} {}", one.1, two.1, other.1);
+        assert_eq!((&one.1["changeset"], &one.1["git_commit"]), (&two.1["changeset"], &two.1["git_commit"]), "{i}");
+    }
+    let (_, log) = a.req("GET", "/v1/code/repos/acme/app/log?limit=500", None, ADMIN).await;
+    let log: Vec<&str> = log["items"].as_array().unwrap().iter().map(|i| i["message"].as_str().unwrap()).collect();
+    assert_eq!((log.len(), log.iter().collect::<BTreeSet<_>>().len()), (1 + 2 * ROUNDS, 1 + 2 * ROUNDS), "{log:?}");
+}

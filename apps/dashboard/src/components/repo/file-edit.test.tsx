@@ -33,7 +33,7 @@ it("edits a file in the browser and lands it on its branch, keeping its mode and
     message: "Update run.sh",
     files: { "bin/run.sh": { content: "\ufeffecho a\r\necho b\r\n", mode: "100755" } },
     ref: "main",
-  });
+  }, expect.any(String));
   expect(navigate).toHaveBeenCalledWith({ href: "/acme/web/blob/main/bin/run.sh" });
 });
 
@@ -55,7 +55,7 @@ it("renames a file in the editor: written at its new name and taken from the old
     message: "Rename run.sh to start.sh",
     files: { "bin/start.sh": { content: "echo a\n", mode: "100755" }, "bin/run.sh": { delete: true } },
     ref: "main",
-  });
+  }, expect.any(String));
   expect(navigate).toHaveBeenCalledWith({ href: "/acme/web/blob/main/bin/start.sh" });
 });
 
@@ -67,7 +67,7 @@ it("deletes a file, and uploads files to a folder keeping a replaced file's mode
   const del = await screen.findByRole("button", { name: "Delete it" });
   await waitFor(() => expect(del).toBeEnabled());
   await userEvent.click(del);
-  expect(land).toHaveBeenLastCalledWith("acme/web", { base: "cs_base", message: "Delete run.sh", files: { "bin/run.sh": { delete: true } }, ref: "main" });
+  expect(land).toHaveBeenLastCalledWith("acme/web", { base: "cs_base", message: "Delete run.sh", files: { "bin/run.sh": { delete: true } }, ref: "main" }, expect.any(String));
   expect(navigate).toHaveBeenLastCalledWith({ href: "/acme/web/tree/main/bin" });
   unmount();
 
@@ -82,7 +82,7 @@ it("deletes a file, and uploads files to a folder keeping a replaced file's mode
     message: "Add files via upload",
     files: { "bin/run.sh": { content_b64: "aGk=", mode: "100755" }, "bin/new.txt": { content_b64: "eA==" } },
     ref: "main",
-  });
+  }, expect.any(String));
 });
 
 it("previews an empty file's first lines as added, nothing removed, and switches views with the arrows", async () => {

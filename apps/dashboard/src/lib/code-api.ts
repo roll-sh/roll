@@ -2623,9 +2623,9 @@ export function createCodeApi(
    * errors. A 202 is the queue taking the change. Anything else (403 for a bypass without the admin
    * token, 409 for a landed change) stays an error.
    */
-  const land = async (path: string, body?: unknown): Promise<LandResult> => {
+  const land = async (path: string, body?: unknown, key?: string): Promise<LandResult> => {
     try {
-      return await call<LandResult>("POST", path, body);
+      return await call<LandResult>("POST", path, body, key);
     } catch (e) {
       const settled = landOutcome(e);
       if (settled) return settled;
@@ -2735,8 +2735,9 @@ export function createCodeApi(
     /** Tree to tree (`base..head`): what differs between two revisions, not since one left the other. */
     compareTrees: (repo: string, base: string, head: string) => call<Compare>("GET", `${rp(repo)}/compare/${enc(base)}..${enc(head)}`),
     writeChangeset: (repo: string, body: WriteChangeset) => call<Changeset>("POST", `${rp(repo)}/changesets`, body),
-    land: (repo: string, body: (WriteChangeset | { changeset: string }) & { ref?: string; bypass?: boolean }) =>
-      land(`${rp(repo)}/land`, body),
+    /** `key` names the request (`Idempotency-Key`): the same one sent again with the same body lands once. */
+    land: (repo: string, body: (WriteChangeset | { changeset: string }) & { ref?: string; bypass?: boolean }, key?: string) =>
+      land(`${rp(repo)}/land`, body, key),
 
     /** Newest first, 200 at most. `state`: one or several, comma-separated; `before`: numbered
      *  below it (the next page); `q`: the title holds it, any case. */

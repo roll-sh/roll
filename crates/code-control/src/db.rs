@@ -903,6 +903,7 @@ impl Db {
         for schema in [
             SCHEMA,
             crate::review::store::SCHEMA,
+            crate::first::SCHEMA,
             crate::ai::store::SCHEMA,
             crate::webhooks::SCHEMA,
             crate::leaks::SCHEMA,

@@ -589,7 +589,18 @@ POST /land  {base, message, files…, ref?, bypass?} | {changeset, ref?, bypass?
      422 {error, blockers: Blocker[]}                              it can't be queued (see Blocker)
      409 {status: "conflict", error, paths: string[], head, ref,
           conflicts: [{path, kind: "content" | "delete_modify" | "mode" | "file_directory" | "missing"}]}
+     422 {error, code: "idempotency_key_reused"}                   see below
+     503 {error, code: "outcome_unknown"}                          see below
 ```
+
+**`Idempotency-Key` on `POST /land`** (optional, 1-200 printable ASCII characters): the request's own name. Send the same
+request with the same key again when no answer came, and it lands once: the answer is its landing, by the `changeset`
+and `git_commit` it landed as, whatever landed since and also if it was reverted (`merged_paths` is empty then). A key
+counts for its caller and repo, for a day, and for a request with `files`: a `changeset` names itself, so it's landed as
+without a key (again too, if it was taken back since). The same key with another body is a 422
+(`idempotency_key_reused`). For a request with `files` and a key, a 503 with `outcome_unknown` may have landed: ask again
+with the same key. Any other 503 to it hasn't. The request keeps the base it had the first time, so after a 409 conflict
+try again with a new key. Without a key every request is a landing of its own.
 
 ## Changes
 

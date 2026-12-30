@@ -2,6 +2,7 @@
 
 use crate::change_reads::{Listed, Reads};
 use crate::db::{NewChange, NewWork, now};
+use crate::first::First;
 use crate::model::*;
 use crate::{Caller, Code, Error, Result, cs_id, hash_token, names, new_id, new_token, webhooks};
 use base64::Engine;
@@ -757,6 +758,11 @@ impl Code {
 
     /// The changeset a write names, or a new one written from files.
     pub async fn write(&self, r: &RepoRow, caller: &Caller, w: &WriteFiles) -> Result<ChangesetId> {
+        self.write_named(r, caller, w, None).await
+    }
+
+    /// [`write`](Self::write), for a request with a name (and its body): the same changeset each time it's sent.
+    async fn write_named(&self, r: &RepoRow, caller: &Caller, w: &WriteFiles, named: Option<(&str, &Value)>) -> Result<ChangesetId> {
         Code::refuse_lead_code(caller)?;
         if let Some(id) = &w.changeset {
             return Ok(self.store.resolve_or_404(&r.id, id)?);
@@ -806,7 +812,11 @@ impl Code {
             };
             edits.push((path, edit));
         }
-        let author = self.signature(caller, w.author.as_ref());
+        let now = First { base, author: self.signature(caller, w.author.as_ref()) };
+        let First { base, author } = match named {
+            Some((name, body)) => self.first(r, caller, name, body, now)?,
+            None => now,
+        };
         let id = self
             .store
             .create_changeset(
@@ -853,8 +863,37 @@ impl Code {
     /// On a queue repo, landing on the default branch queues it instead (`status: "queued"`),
     /// unless an admin asks to `bypass` the queue.
     pub async fn land_api(&self, r: &RepoRow, caller: &Caller, w: &WriteFiles, ref_name: Option<&str>, bypass: bool) -> Result<Value> {
-        let cs = self.write(r, caller, w).await?;
+        self.land_named(r, caller, w, ref_name, bypass, None).await
+    }
+
+    /// [`land_api`](Self::land_api) for a request with an `Idempotency-Key` (and its body): sent again, it's answered with its landing.
+    pub async fn land_named(&self, r: &RepoRow, caller: &Caller, w: &WriteFiles, ref_name: Option<&str>, bypass: bool, named: Option<(&str, &Value)>) -> Result<Value> {
+        // (A changeset names itself: a new key for one that was taken back since asks to land it anew.)
+        let named = named.filter(|_| w.changeset.is_none());
+        let turn = named.map(|(name, _)| self.named_lock(r, name));
+        let _turn = match &turn {
+            Some(t) => Some(t.lock().await),
+            None => None,
+        };
+        let cs = self.write_named(r, caller, w, named).await?;
         let branch = ref_name.map(str::to_string).unwrap_or_else(|| r.default_branch.clone());
+        // Before any rule: they may have changed since it landed.
+        if named.is_some()
+            && let Some(l) = self.landing_of(r, &branch, &cs)?
+        {
+            return Ok(landed_json(&l));
+        }
+        match self.land_written(r, caller, cs, branch, bypass, named.is_some()).await {
+            // From here on it may have landed all the same: whoever can ask again hears that they should.
+            Err(Error::Unavailable(why)) if named.is_some() => {
+                tracing::warn!(repo = %r.id, error = %why, "whether a landing with a key went through isn't known");
+                Err(Error::Coded(503, "outcome_unknown", why))
+            }
+            done => done,
+        }
+    }
+
+    async fn land_written(&self, r: &RepoRow, caller: &Caller, cs: ChangesetId, branch: String, bypass: bool, named: bool) -> Result<Value> {
         if r.land_policy == LandPolicy::Queue && branch == r.default_branch {
             if !bypass {
                 return self.land_via_queue(r, caller, cs, Lane::Normal, None, None).await;
@@ -871,7 +910,8 @@ impl Code {
                 self.audit_review_bypass(r, caller, None, &cs)?;
             }
         }
-        match self.land(r, Some(&branch), cs, None).await? {
+        let asker = if named { Asker::Named } else { Asker::Other };
+        match self.land_for(r, Some(&branch), cs, None, asker).await? {
             LandOutcome::Landed(l) => {
                 self.landed_by(self.credit(caller).as_ref(), r, &l);
                 Ok(landed_json(&l))

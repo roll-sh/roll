@@ -64,6 +64,8 @@ mod github {
 pub(super) struct Unreachable {
     pub api: String,
     pub why: String,
+    /// Something took the request before that, and may have carried it out.
+    pub taken: bool,
 }
 
 impl std::fmt::Display for Unreachable {

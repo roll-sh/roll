@@ -620,7 +620,9 @@ requests and issues; the mirror loop) are `crates/code-control/src/hosts/` (`ing
   publish falls back on GitHub only. The credentials go to
   GitHub only, never to roll, a file or a log, and the default branch is never pushed. "Down"
   means a connection that can't be made or 502/503/504 after the CLI's retries (honouring
-  `Retry-After`). The CLI records the intent in `~/.config/roll/code/queued.json` and replays it
+  `Retry-After`). `roll land` names its landing (`Idempotency-Key`), the same over its retries; if a 502, a
+  504 or a lost connection was among them, roll may have it already, so it opens nothing on the host and says how to ask
+  again (`--key`). The CLI records the intent in `~/.config/roll/code/queued.json` and replays it
   on the next command that reaches roll, once roll has ingested the pull request (webhook or
   reconcile): a land goes through roll's rules (on a queue repo, the merge queue);
   `roll code queued` lists what's waiting. Which repos are connected is remembered from roll's

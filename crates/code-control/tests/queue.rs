@@ -1309,6 +1309,104 @@ async fn a_push_sent_again_finishes_what_the_first_began() {
     assert_eq!(file(&a, "a.txt").await.as_deref(), Some("fixed\n"));
 }
 
+/// `POST /land` with an `Idempotency-Key`.
+async fn land_as(a: &App, key: &str, body: &Value, token: Option<&str>) -> (StatusCode, Value) {
+    let mut b = axum::http::Request::builder().method("POST").uri(format!("{P}/land")).header("content-type", "application/json").header("idempotency-key", key);
+    if let Some(t) = token {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    let r = a.send(b.body(axum::body::Body::from(body.to_string())).unwrap()).await;
+    let s = r.status();
+    (s, serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap_or(Value::Null))
+}
+
+/// A landing with a name is the same one each time it's sent: at once, after others landed, after its lines changed and after a revert.
+/// The name is its caller's, for one request; and without one, every request is a landing of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_landing_with_a_name_lands_once() {
+    let a = app(Some("root"));
+    let root = Some("root");
+    a.code.create_user_owner("acme", "Acme").unwrap().unwrap();
+    a.req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "api" })), root).await;
+    let acme = a.req("POST", "/v1/code/owners/acme/tokens", Some(json!({ "name": "laptop" })), root).await.1["token"].as_str().unwrap().to_string();
+    let land = async |body: Value| {
+        let (s, v) = a.req("POST", &format!("{P}/land"), Some(body), root).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v
+    };
+    let times = async |message: &str| {
+        let log = a.req("GET", &format!("{P}/log?limit=100"), None, root).await.1;
+        log["items"].as_array().unwrap().iter().filter(|i| i["message"] == message).count()
+    };
+    let text = |v: &str| (0..20).map(|i| if i == 3 { format!("{v}\n") } else { format!("line {i}\n") }).collect::<String>();
+    let init = land(json!({ "message": "init", "files": { "a.txt": { "content": text("a") } } })).await;
+    let of = |v: &Value| (v["status"].clone(), v["changeset"].clone(), v["git_commit"].clone());
+
+    // Without a base, and the second while the first is under way.
+    let body = json!({ "message": "one", "files": { "one.txt": { "content": "1\n" }, "a.txt": { "content": text("one") } } });
+    let ((s, first), (s2, second)) = tokio::join!(land_as(&a, "k1", &body, root), land_as(&a, "k1", &body, root));
+    assert_eq!((s, s2, &first["status"]), (StatusCode::OK, StatusCode::OK, &json!("landed")), "{first} {second}");
+    assert_eq!(of(&first), of(&second));
+    // From an older base: a rebased copy.
+    let rebased = json!({ "base": init["changeset"], "message": "two", "files": { "two.txt": { "content": "2\n" } } });
+    let two = land_as(&a, "k2", &rebased, root).await.1;
+    land(json!({ "message": "later", "files": { "a.txt": { "content": text("later") }, "two.txt": { "content": "later\n" } } })).await;
+    land(json!({ "message": "back", "files": { "a.txt": { "content": text("a") }, "one.txt": { "delete": true }, "two.txt": { "delete": true } } })).await;
+    assert_eq!(of(&land_as(&a, "k1", &body, root).await.1), of(&first));
+    assert_eq!(of(&land_as(&a, "k2", &rebased, root).await.1), of(&two));
+    assert_eq!((times("one").await, times("two").await), (1, 1));
+    assert_eq!(file_as(&a, "one.txt", root).await, None, "still taken back");
+
+    let (s, v) = land_as(&a, "k1", &rebased, root).await;
+    assert_eq!((s, &v["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("idempotency_key_reused")), "{v}");
+    assert_eq!(land_as(&a, "", &body, root).await.0, StatusCode::BAD_REQUEST);
+    // Another caller's name, another name, and none: landings of their own.
+    assert_eq!(land_as(&a, "k1", &json!({ "message": "one", "files": { "acme.txt": { "content": "x\n" } } }), Some(&acme)).await.1["status"], "landed");
+    for _ in 0..2 {
+        land(json!({ "message": "again", "files": { "again.txt": { "content": "x\n" } } })).await;
+    }
+    assert_eq!((times("one").await, times("again").await), (2, 2));
+
+    // A changeset names itself: taken back, it lands anew with a new key, as without one.
+    let made = json!({ "base": init["changeset"], "message": "made", "files": { "made.txt": { "content": "m\n" } } });
+    let made = a.req("POST", &format!("{P}/changesets"), Some(made), root).await.1;
+    for (n, key) in ["m1", "m2"].into_iter().enumerate() {
+        let (s, v) = land_as(&a, key, &json!({ "changeset": made["id"] }), root).await;
+        assert_eq!((s, &v["status"]), (StatusCode::OK, &json!("landed")), "{v}");
+        assert_eq!((times("made").await, file_as(&a, "made.txt", root).await.as_deref()), (n + 1, Some("m\n")));
+        land(json!({ "message": "taken back", "files": { "made.txt": { "delete": true } } })).await;
+    }
+
+    // Its landing is gone from the branch: it lands anew, as the same changeset.
+    let r = a.code.find_repo("acme", "api").unwrap();
+    let to = a.code.store.resolve(&r.id, init["changeset"].as_str().unwrap()).unwrap();
+    a.code.store.update_ref(&r.id, "refs/heads/main", code_store::Expect::Any, to).await.unwrap();
+    assert_eq!(of(&land_as(&a, "k1", &body, root).await.1), of(&first));
+    assert_eq!((times("one").await, file_as(&a, "one.txt", root).await.as_deref()), (1, Some("1\n")));
+}
+
+async fn file_as(a: &App, path: &str, token: Option<&str>) -> Option<String> {
+    let (s, b) = a.raw("GET", &format!("{P}/blob/main/{path}"), None, token).await;
+    s.is_success().then(|| String::from_utf8(b).unwrap())
+}
+
+/// On a queue repo a named landing becomes one change, and once that landed it's answered with where.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_landing_with_a_name_is_queued_once() {
+    let a = queue_app("", Arc::new(QueueRunner::default())).await;
+    let body = json!({ "message": "named", "files": { "n.txt": { "content": "n\n" } } });
+    let (s, first) = land_as(&a, "q1", &body, None).await;
+    assert_eq!((s, &first["status"]), (StatusCode::ACCEPTED, &json!("queued")), "{first}");
+    let (_, again) = land_as(&a, "q1", &body, None).await;
+    assert_eq!(again["change"]["id"], first["change"]["id"], "{again}");
+    a.code.start_queues().unwrap();
+    let c = a.wait_change(first["change"]["id"].as_str().unwrap(), "landed").await;
+    drained(&a).await;
+    let (s, landed) = land_as(&a, "q1", &body, None).await;
+    assert_eq!((s, &landed["status"], &landed["changeset"]), (StatusCode::OK, &json!("landed"), &c["landed_as"]), "{landed}");
+    assert_eq!(&main_log(&a).await[1..], ["named"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revert_on_a_queue_repo_jumps_the_line() {
     let a = queue_app("[queue]\nbatch_size = 1\n", Arc::new(QueueRunner::default())).await;

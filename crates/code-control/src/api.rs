@@ -1126,13 +1126,15 @@ async fn land(
     State(code): S,
     caller: Caller,
     Path((owner, repo)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
     Body(b): Body,
 ) -> Result<(StatusCode, Json<Value>)> {
     let r = code.writable(&caller, &owner, &repo)?;
     Code::refuse_bot_land(&caller)?;
+    let name = crate::first::name(&headers)?;
     let w = write_files(&b)?;
     let ref_name = b.get("ref").and_then(Value::as_str).map(|s| short_ref(s.trim()));
-    Ok(landed_or_queued(code.land_api(&r, &caller, &w, ref_name.as_deref(), bypass(&b)?).await?))
+    Ok(landed_or_queued(code.land_named(&r, &caller, &w, ref_name.as_deref(), bypass(&b)?, name.as_deref().map(|n| (n, &b))).await?))
 }
 
 // ── changes ──
