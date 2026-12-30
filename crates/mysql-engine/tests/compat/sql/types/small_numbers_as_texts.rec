@@ -398,3 +398,303 @@
   = id
   1
   rows 1
+>>> bd3cc046 s1 CREATE TABLE sh (id INT, a VARCHAR(5), b VARCHAR(10), c CHAR(12), d VARCHAR(20), e VARCHAR(24), h VA
+  ok 0
+>>> c0e3b7c0 s1 CREATE TABLE some (id INT PRIMARY KEY, f DOUBLE, g FLOAT)
+  ok 0
+>>> bc56700e s1 INSERT INTO some VALUES (1, 0.1, 0.1), (2, 19.99, 19.99), (3, 0.30000000000000004, 0.3), (4, 0.12345
+  ok 8 Records: 8  Duplicates: 0  Warnings: 0
+>>> d6e07015 s1 INSERT INTO sh SELECT id, f, f, f, f, f, f, f FROM some
+  ok 8 Records: 8  Duplicates: 0  Warnings: 0
+>>> 79c5cdf4 s1 INSERT INTO sh SELECT id + 10, g, g, g, g, g, g, g FROM some
+  ok 8 Records: 8  Duplicates: 0  Warnings: 0
+>>> fa645d37 s1 SELECT * FROM sh ORDER BY id
+# id long(11) charset 63 from test.sh
+# a var_string(20) charset 255 from test.sh
+# b var_string(40) charset 255 from test.sh
+# c string(48) charset 255 from test.sh
+# d var_string(80) charset 255 from test.sh
+# e var_string(96) charset 255 from test.sh
+# h var_string(10) charset 63 binary from test.sh
+# t blob(262140) charset 255 blob from test.sh
+  = id | a | b | c | d | e | h | t
+  1 | 0.1 | 0.1 | 0.1 | 0.1 | 0.1 | 0.1 | 0.1
+  2 | 19.99 | 19.99 | 19.99 | 19.99 | 19.99 | 19.99 | 19.99
+  3 | 0.3 | 0.3 | 0.3 | 0.30000000000000004 | 0.30000000000000004 | 0.3 | 0.30000000000000004
+  4 | 0.123 | 0.12345679 | 0.123456789 | 0.12345678901234566 | 0.12345678901234566 | 0.12345679 | 0.12345678901234566
+  5 | 12346 | 12345.6789 | 12345.678901 | 12345.678901234567 | 12345.678901234567 | 12345.6789 | 12345.678901234567
+  6 | 1e5 | 100000 | 100000 | 99999.99999999999 | 99999.99999999999 | 100000 | 99999.99999999999
+  7 | 33.33 | 33.3333333 | 33.333333333 | 33.333333333333336 | 33.333333333333336 | 33.3333333 | 33.333333333333336
+  8 | -1.5 | -1.5 | -1.5 | -1.5 | -1.5 | -1.5 | -1.5
+  11 | 0.1 | 0.1 | 0.1000000015 | 0.10000000149011612 | 0.10000000149011612 | 0.1 | 0.1
+  12 | 19.99 | 19.9899998 | 19.989999771 | 19.989999771118164 | 19.989999771118164 | 19.9899998 | 19.99
+  13 | 0.3 | 0.30000001 | 0.3000000119 | 0.30000001192092896 | 0.30000001192092896 | 0.30000001 | 0.3
+  14 | 0.123 | 0.1234567 | 0.1234567016 | 0.12345670163631439 | 0.12345670163631439 | 0.1234567 | 0.123457
+  15 | 12346 | 12345.6777 | 12345.677734 | 12345.677734375 | 12345.677734375 | 12345.6777 | 12345.7
+  16 | 1e5 | 99999.9922 | 99999.992188 | 99999.9921875 | 99999.9921875 | 99999.9922 | 100000
+  17 | 33.33 | 33.3333321 | 33.333332062 | 33.33333206176758 | 33.33333206176758 | 33.3333321 | 33.3333
+  18 | -1.5 | -1.5 | -1.5 | -1.5 | -1.5 | -1.5 | -1.5
+  rows 16
+>>> 29b7fd17 s1 UPDATE sh JOIN some USING (id) SET sh.b = some.g, sh.d = some.g + 0, sh.e = some.f * 3
+  ok 8 Rows matched: 8  Changed: 8  Warnings: 0
+>>> d7ff274c s1 SELECT b, d, e FROM sh ORDER BY id
+# b var_string(40) charset 255 from test.sh
+# d var_string(80) charset 255 from test.sh
+# e var_string(96) charset 255 from test.sh
+  = b | d | e
+  0.1 | 0.10000000149011612 | 0.30000000000000004
+  19.9899998 | 19.989999771118164 | 59.97
+  0.30000001 | 0.30000001192092896 | 0.9000000000000001
+  0.1234567 | 0.12345670163631439 | 0.37037036703703696
+  12345.6777 | 12345.677734375 | 37037.0367037037
+  99999.9922 | 99999.9921875 | 299999.99999999994
+  33.3333321 | 33.33333206176758 | 100
+  -1.5 | -1.5 | -4.5
+  0.1 | 0.10000000149011612 | 0.10000000149011612
+  19.9899998 | 19.989999771118164 | 19.989999771118164
+  0.30000001 | 0.30000001192092896 | 0.30000001192092896
+  0.1234567 | 0.12345670163631439 | 0.12345670163631439
+  12345.6777 | 12345.677734375 | 12345.677734375
+  99999.9922 | 99999.9921875 | 99999.9921875
+  33.3333321 | 33.33333206176758 | 33.33333206176758
+  -1.5 | -1.5 | -1.5
+  rows 16
+>>> 3c4b1410 s1 CREATE TABLE sx (id INT, b VARCHAR(10), c CHAR(7), d VARCHAR(20), h VARBINARY(12))
+  ok 0
+>>> ffea1770 s1 INSERT INTO sx SELECT id, f, f, f, f FROM z WHERE id IN (1, 2, 3, 4, 5, 9, 10)
+  ok 7 Records: 7  Duplicates: 0  Warnings: 0
+>>> 3eea9e54 s1 INSERT INTO sx SELECT id + 20, g, g, g, g FROM z
+  ok 10 Records: 10  Duplicates: 0  Warnings: 0
+>>> 03f13307 s1 SELECT * FROM sx ORDER BY id
+# id long(11) charset 63 from test.sx
+# b var_string(40) charset 255 from test.sx
+# c string(28) charset 255 from test.sx
+# d var_string(80) charset 255 from test.sx
+# h var_string(12) charset 63 binary from test.sx
+  = id | b | c | d | h
+  1 | -1.235e-10 | -1e-10 | -1.2345678901235e-10 | -1.23457e-10
+  2 | 1.23457e15 | 1.23e15 | 1234567890123456.8 | 1.2345679e15
+  3 | -1.2346e-4 | -1.2e-4 | -1.23456789012346e-4 | -1.234568e-4
+  4 | 1.5e-10 | 1.5e-10 | 0.00000000015 | 1.5e-10
+  5 | 1e15 | 1e15 | 1e15 | 1e15
+  9 | 0 | 0 | 0 | 0
+  10 | 2.5 | 2.5 | 2.5 | 2.5
+  21 | -1.235e-10 | -1e-10 | -1.2345599542662e-10 | -1.23456e-10
+  22 | 1.23456e13 | 1.23e13 | 12345600376832 | 1.23456e13
+  23 | -1.2346e-5 | -1.2e-5 | -1.23456702567637e-5 | -1.234567e-5
+  24 | 1.5e-8 | 1.5e-8 | 1.499999946474873e-8 | 1.4999999e-8
+  25 | 1e11 | 1e11 | 99999997952 | 99999997952
+  26 | 1e10 | 1e10 | 10000000000 | 10000000000
+  27 | 1e-10 | 1e-10 | 1.00000001335143e-10 | 1e-10
+  28 | 3.40282e38 | 3.4e38 | 3.402820018375656e38 | 3.40282e38
+  29 | 0 | 0 | 0 | 0
+  30 | 2.5 | 2.5 | 2.5 | 2.5
+  rows 17
+>>> 5c3bbdc8 s1 INSERT INTO sx (id, b) VALUES (50, 1.2345678901234567e-10), (51, 0.1e0), (52, 2e0 / 3)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> cdde3134 s1 INSERT INTO sx (id, c) VALUES (53, 1.2345678901234567e-300)
+  ok 1
+>>> 210e711f s1 INSERT INTO sx (id, c) SELECT 54, f FROM z WHERE id = 8
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 53f790b7 s1 SELECT id, b, c FROM sx WHERE id >= 50 ORDER BY id
+# id long(11) charset 63 from test.sx
+# b var_string(40) charset 255 from test.sx
+# c string(28) charset 255 from test.sx
+  = id | b | c
+  50 | 1.2346e-10 | \N
+  51 | 0.1 | \N
+  52 | 0.66666667 | \N
+  53 | \N | 1e-300
+  54 | \N | 1.8e308
+  rows 5
+>>> 2ef848a1 s1 CREATE TABLE ws (w VARCHAR(60), s VARCHAR(5), t TEXT)
+  ok 0
+>>> 44a3a06e s1 INSERT INTO ws VALUES ('wide', 'short', 'text')
+  ok 1
+>>> dca70147 s1 SELECT f FROM z UNION ALL SELECT w FROM ws
+# f var_string(240) charset 255
+  = f
+  -0.00000000012345678901234568
+  -0.00012345678901234567
+  0
+  0.0000000000000012345678
+  0.00000000000000123456789
+  0.00000000015
+  1.7976931348623157e308
+  1234567890123456.8
+  1e15
+  2.5
+  wide
+  rows 11
+>>> 8c839d28 s1 SELECT g FROM z UNION ALL SELECT w FROM ws
+# g var_string(240) charset 255
+  = g
+  -0.00000000012345599542662455
+  -0.000012345670256763697
+  0
+  0.0000000001000000013351432
+  0.000000014999999464748726
+  10000000000
+  12345600376832
+  2.5
+  3.402820018375656e38
+  99999997952
+  wide
+  rows 11
+>>> 10314a17 s1 SELECT f + 0 FROM z UNION SELECT s FROM ws
+# f + 0 var_string(88) charset 255
+  = f + 0
+  -1.2345678901234567e-4
+  -1.234567890123457e-10
+  0
+  0.00000000015
+  1.23456789e-15
+  1.2345678e-15
+  1.7976931348623157e308
+  1234567890123456.8
+  1e15
+  2.5
+  short
+  rows 11
+>>> ade4d9dc s1 SELECT g FROM z UNION ALL SELECT s FROM ws
+# g var_string(48) charset 255
+  = g
+  -1.234567e-5
+  -1.23456e-10
+  0
+  1.23456e13
+  1.4999999e-8
+  10000000000
+  1e-10
+  2.5
+  3.40282e38
+  99999997952
+  short
+  rows 11
+>>> 6e990c32 s1 SELECT f FROM z UNION ALL SELECT t FROM ws
+# f blob(1048560) charset 255 blob
+  = f
+  -0.00012345678901234567
+  -1.2345678901234568e-10
+  0
+  0.0000000000000012345678
+  0.00000000015
+  1.23456789e-15
+  1.7976931348623157e308
+  1234567890123456.8
+  1e15
+  2.5
+  text
+  rows 11
+>>> 79f805ec s1 SELECT 'x' UNION ALL SELECT f FROM z
+# x var_string(88) charset 255
+  = x
+  -1.2345678901234567e-4
+  -1.234567890123457e-10
+  0
+  0.00000000015
+  1.23456789e-15
+  1.2345678e-15
+  1.7976931348623157e308
+  1234567890123456.8
+  1e15
+  2.5
+  x
+  rows 11
+>>> d7df152b s1 CREATE TABLE x3 (id INT, a TEXT, b TINYTEXT, c LONGTEXT, d BLOB, e TEXT, h TEXT)
+  ok 0
+>>> 4c6c1dcf s1 INSERT INTO x3 SELECT id, f, f, f, f, f + 0, g FROM z
+  ok 10 Records: 10  Duplicates: 0  Warnings: 0
+>>> 546130d5 s1 SELECT * FROM x3 ORDER BY id
+# id long(11) charset 63 from test.x3
+# a blob(262140) charset 255 blob from test.x3
+# b blob(1020) charset 255 blob from test.x3
+# c blob(4294967295) charset 255 blob from test.x3
+# d blob(65535) charset 63 blob binary from test.x3
+# e blob(262140) charset 255 blob from test.x3
+# h blob(262140) charset 255 blob from test.x3
+  = id | a | b | c | d | e | h
+  1 | -1.2345678901234568e-10 | -1.2345678901234568e-10 | -1.2345678901234568e-10 | -1.2345678901234568e-10 | -1.234567890123457e-10 | -1.23456e-10
+  2 | 1234567890123456.8 | 1234567890123456.8 | 1234567890123456.8 | 1234567890123456.8 | 1234567890123456.8 | 1.23456e13
+  3 | -0.00012345678901234567 | -0.00012345678901234567 | -0.00012345678901234567 | -0.00012345678901234567 | -1.2345678901234567e-4 | -1.23457e-5
+  4 | 0.00000000015 | 0.00000000015 | 0.00000000015 | 0.00000000015 | 0.00000000015 | 0.000000015
+  5 | 1e15 | 1e15 | 1e15 | 1e15 | 1e15 | 100000000000
+  6 | 0.0000000000000012345678 | 0.0000000000000012345678 | 0.0000000000000012345678 | 0.0000000000000012345678 | 1.2345678e-15 | 10000000000
+  7 | 1.23456789e-15 | 1.23456789e-15 | 1.23456789e-15 | 1.23456789e-15 | 1.23456789e-15 | 0.0000000001
+  8 | 1.7976931348623157e308 | 1.7976931348623157e308 | 1.7976931348623157e308 | 1.7976931348623157e308 | 1.7976931348623157e308 | 3.40282e38
+  9 | 0 | 0 | 0 | 0 | 0 | 0
+  10 | 2.5 | 2.5 | 2.5 | 2.5 | 2.5 | 2.5
+  rows 10
+>>> eed2f039 s1 UPDATE x3 JOIN z USING (id) SET x3.a = g + 0, x3.b = g, x3.d = g
+  ok 8 Rows matched: 10  Changed: 8  Warnings: 0
+>>> 41f0d8bd s1 SELECT id, a, b, d FROM x3 ORDER BY id
+# id long(11) charset 63 from test.x3
+# a blob(262140) charset 255 blob from test.x3
+# b blob(1020) charset 255 blob from test.x3
+# d blob(65535) charset 63 blob binary from test.x3
+  = id | a | b | d
+  1 | -1.234559954266246e-10 | -1.23456e-10 | -1.23456e-10
+  2 | 12345600376832 | 1.23456e13 | 1.23456e13
+  3 | -1.2345670256763697e-5 | -1.23457e-5 | -1.23457e-5
+  4 | 1.4999999464748726e-8 | 0.000000015 | 0.000000015
+  5 | 99999997952 | 100000000000 | 100000000000
+  6 | 10000000000 | 10000000000 | 10000000000
+  7 | 1.000000013351432e-10 | 0.0000000001 | 0.0000000001
+  8 | 3.402820018375656e38 | 3.40282e38 | 3.40282e38
+  9 | 0 | 0 | 0
+  10 | 2.5 | 2.5 | 2.5
+  rows 10
+>>> ed5af13e s1 INSERT INTO x3 (id, a, b) VALUES (90, -1.2345678901234567e-10, 1.2345678901234567e-5)
+  ok 1
+>>> a7335123 s1 SELECT id, a, b FROM x3 WHERE id = 90
+# id long(11) charset 63 from test.x3
+# a blob(262140) charset 255 blob from test.x3
+# b blob(1020) charset 255 blob from test.x3
+  = id | a | b
+  90 | -1.234567890123457e-10 | 1.2345678901234568e-5
+  rows 1
+>>> 89dbf16b s1 SELECT f + 0 FROM z UNION ALL SELECT t FROM ws
+# f + 0 blob(1048560) charset 255 blob
+  = f + 0
+  -1.2345678901234567e-4
+  -1.234567890123457e-10
+  0
+  0.00000000015
+  1.23456789e-15
+  1.2345678e-15
+  1.7976931348623157e308
+  1234567890123456.8
+  1e15
+  2.5
+  text
+  rows 11
+>>> e4814de9 s1 SELECT g FROM z UNION ALL SELECT t FROM ws
+# g blob(1048560) charset 255 blob
+  = g
+  -1.23456e-10
+  -1.23457e-5
+  0
+  0.0000000001
+  0.000000015
+  1.23456e13
+  10000000000
+  100000000000
+  2.5
+  3.40282e38
+  text
+  rows 11
+>>> e221aa14 s1 SELECT g + 0 FROM z UNION ALL SELECT t FROM ws
+# g + 0 blob(1048560) charset 255 blob
+  = g + 0
+  -1.234559954266246e-10
+  -1.2345670256763697e-5
+  0
+  1.000000013351432e-10
+  1.4999999464748726e-8
+  10000000000
+  12345600376832
+  2.5
+  3.402820018375656e38
+  99999997952
+  text
+  rows 11

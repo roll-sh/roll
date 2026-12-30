@@ -12,7 +12,7 @@ In capitals: rows that are wrong.
 | ---: | ---: | ---: | --- | --- |
 | 9 | 41 | 265 | answer: VALUES | apps/django: `SELECT VERSION(), @@sql_mode, @@default_storage_engine, @@sql_auto_is_null, @@lower_case_table_names, CONVERT_` |
 | 9 | 16 | 42 | column definitions: extra not_null, length of var_string | apps/hibernate: `SELECT @@session.transaction_isolation` |
-| 7 | 19 | 38 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
+| 7 | 20 | 43 | column definitions: length of var_string | apps/django: `SELECT engine FROM information_schema.tables WHERE table_name = 'auth_permission' AND table_schema = DATABASE(` |
 | 5 | 17 | 85 | column definitions: extra binary | apps/django: `(SELECT `shopapp_item`.`id` AS `id` FROM `shopapp_item`) UNION (SELECT `shopapp_tag`.`id` AS `id` FROM `shopap` |
 | 5 | 11 | 38 | column definitions: length of var_string, type blob is var_string, type string is var_string | apps/nodeorms: `show columns from `k`` |
 | 5 | 8 | 13 | column definitions: extra no_default_value | apps/django: `SELECT kc.`constraint_name`, kc.`column_name`, kc.`referenced_table_name`, kc.`referenced_column_name`, c.`con` |
@@ -128,6 +128,7 @@ In capitals: rows that are wrong.
 | 0 | 2 | 5 | 3140 22032 Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column '…'. | query/sent_quotients: `EXECUTE p USING @day, @one` |
 | 0 | 2 | 5 | column definitions: extra binary, type longlong is long | query/made_once: `SELECT (SELECT MAX(b.id) FROM t b WHERE b.n = a.n) AS m, COUNT(*) FROM t a GROUP BY m ORDER BY m` |
 | 0 | 2 | 5 | column definitions: extra part_key, extra pri_key, no num | query/calculated_digits_of_groups: `SELECT id, s, SUM(i / 3) * 3 FROM t GROUP BY id, s ORDER BY id, s` |
+| 0 | 2 | 5 | column definitions: length of blob, no blob | query/all_and_any_quotients: `EXECUTE p USING @tx` |
 | 0 | 2 | 3 | 1292 22007 Incorrect date value: '' for column '…' at row 1 | session/changes_refused: `UPDATE m SET k = k WHERE d BETWEEN 5 AND ''` |
 | 0 | 2 | 3 | 1292 22007 Truncated incorrect DECIMAL value: '…' | session/unreached: `UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n = CONCAT('x')` |
 | 0 | 2 | 3 | 1582 42000 Incorrect parameter count in the call to native function '…' | session/user_locks: `SELECT GET_LOCK('a')` |
@@ -219,7 +220,6 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: extra not_null, length of longlong, length of var_string, … | query/rollup: `SELECT y, c, p, SUM(n), GROUPING(y), GROUPING(c), GROUPING(p), GROUPING(y, c, p) FROM s GROUP BY y, c, p WITH ` |
 | 0 | 1 | 1 | column definitions: extra part_key, extra pri_key, table | query/decided_by_keys: `SELECT * FROM sums ORDER BY id` |
 | 0 | 1 | 1 | column definitions: extra part_key, extra unique_key, no num | query/decided_by_keys: `SELECT y.code, y.name FROM city y JOIN ord o ON o.id = y.code GROUP BY y.code ORDER BY 1` |
-| 0 | 1 | 1 | column definitions: length of blob, no blob | query/all_and_any_quotients: `EXECUTE p USING @tx` |
 | 0 | 1 | 1 | column definitions: length of longlong, no binary | types/json_table: `SELECT JSON_VALUE('{"a": "7"}', '$.a'), JSON_VALUE('{"a": "7"}', '$.a' RETURNING UNSIGNED), JSON_VALUE('{"a": ` |
 | 0 | 1 | 1 | column definitions: length of var_string, no binary, table | query/rollup: `SELECT y, c, SUM(n), COUNT(*), SUM(d) FROM s GROUP BY y, c WITH ROLLUP` |
 | 0 | 1 | 1 | column definitions: length of var_string, no no_default_value, type long is longlong | meta/show: `SHOW CHARACTER SET LIKE 'utf8%'` |
@@ -244,7 +244,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 39328 of 42723 answers right (2676 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 39362 of 42757 answers right (2685 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -590,7 +590,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/refused_changes | 29 | 68 | 0 |
 | types/sent_and_stored | 89 | 97 | 3 |
 | types/sent_bounds | 759 | 998 | 0 |
-| types/small_numbers_as_texts | 49 | 49 | 8 |
+| types/small_numbers_as_texts | 83 | 83 | 17 |
 | types/stored_and_looked_up | 942 | 1054 | 0 |
 | types/stored_as_numbers | 853 | 861 | 18 |
 | types/stored_casts | 100 | 100 | 6 |

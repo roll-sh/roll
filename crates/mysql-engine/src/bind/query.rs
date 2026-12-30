@@ -1187,9 +1187,9 @@ impl Query {
                 // (A number among texts is a text with all its digits.)
                 if b.ty.is_string() {
                     typing::with_its_digits(&mut e);
-                    // (And of a DOUBLE with as many as a calculated one has: [`mysql_types::cast::real_width`].)
-                    if e.ty.kind == Kind::Double {
-                        e.ty.length = 23;
+                    // (A DOUBLE or FLOAT is written into the room that they have together: [`mysql_types::cast::real_width`].)
+                    if e.ty.is_real() && e.ty.scale == mysql_types::types::NOT_FIXED && !b.ty.is_blob() {
+                        (e.ty.length, e.ty.loose) = (b.ty.length, true);
                     }
                 }
                 types.cast(e, b.ty.clone())

@@ -110,26 +110,57 @@ pub fn real_text(v: f64) -> String {
     text_of(v, format!("{v:e}"))
 }
 
-/// The same where it becomes a text that has room for so many characters: with an exponent if it's too long without, and then with as
-/// many digits as there is room for.
+/// The same where it becomes a text that has room for so many characters. If the plain form is longer it's written with an exponent, or
+/// plainly with fewer digits, whichever has room for more of them. One that doesn't fit at all is as [`real_text`] writes it.
+/// (What 8.4.13 wrote of 168 numbers into columns of 1 to 26 characters. Not the same: next to a power of ten 0.0001 may be 1e-4,
+/// and 0.1 has no text of two characters, where MySQL stores a 0.)
 pub fn real_text_within(v: f64, width: usize) -> String {
     let plain = real_text(v);
-    if plain.len() <= width {
-        return plain;
-    }
-    let short = |sci: String| {
-        let (m, e) = sci.split_once('e').unwrap_or((&sci, "0"));
-        let m = if m.contains('.') { m.trim_end_matches('0').trim_end_matches('.') } else { m };
-        format!("{m}e{e}")
+    if plain.len() <= width || !v.is_finite() { plain } else { fitted(v, width).unwrap_or(plain) }
+}
+
+fn fitted(v: f64, width: usize) -> Option<String> {
+    let sign = if v < 0.0 { "-" } else { "" };
+    let room = width.checked_sub(sign.len())? as i32;
+    let (digits, exp) = digits_of(&format!("{:e}", v.abs()));
+    let all = digits.len() as i32;
+    let with_exponent = room - format!("e{exp}").len() as i32 - (all > 1) as i32;
+    let plainly = match exp {
+        -15..0 => room - 1 + exp,
+        0..15 if room >= exp + 3 => room - 1,
+        0..15 if room > exp => exp + 1,
+        _ => 0,
     };
-    let all = short(format!("{v:e}"));
-    match all.len().saturating_sub(width) {
-        0 => all,
-        over => {
-            let digits = all.split('e').next().unwrap_or("").chars().filter(char::is_ascii_digit).count();
-            short(format!("{v:.*e}", digits.saturating_sub(over + 1)))
-        }
+    let rounded = |n: i32| digits_of(&format!("{:.*e}", n.min(all) as usize - 1, v.abs()));
+    let fits = |s: String| (s.len() as i32 <= room).then(|| format!("{sign}{s}"));
+    if plainly > 0 && plainly.min(all) >= with_exponent.min(all) {
+        let (d, e) = rounded(plainly);
+        return fits(plain_form(&d, e)).or_else(|| fits(exponent_form(&d, e)));
     }
+    // (With no room for a point, only what is one digit.)
+    let (d, e) = rounded(if with_exponent > 0 { with_exponent } else { 2 });
+    if with_exponent > 0 || d.len() == 1 { fits(exponent_form(&d, e)) } else { None }
+}
+
+/// `1.230e-7`: its digits without zeros at the end, and the exponent.
+fn digits_of(sci: &str) -> (String, i32) {
+    let (mantissa, exp) = sci.split_once('e').unwrap_or((sci, "0"));
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let kept = digits.trim_end_matches('0').len().max(1);
+    (digits[..kept].into(), exp.parse().unwrap_or(0))
+}
+
+fn plain_form(digits: &str, exp: i32) -> String {
+    match exp {
+        ..0 => format!("0.{}{digits}", "0".repeat(-exp as usize - 1)),
+        _ if digits.len() as i32 <= exp + 1 => format!("{digits}{}", "0".repeat((exp + 1) as usize - digits.len())),
+        _ => format!("{}.{}", &digits[..exp as usize + 1], &digits[exp as usize + 1..]),
+    }
+}
+
+fn exponent_form(digits: &str, exp: i32) -> String {
+    let (first, rest) = digits.split_at(1);
+    if rest.is_empty() { format!("{first}e{exp}") } else { format!("{first}.{rest}e{exp}") }
 }
 
 /// A FLOAT: six significant digits.
@@ -153,39 +184,14 @@ pub fn fixed_text(r: f64, digits: u8) -> String {
 }
 
 fn text_of(v: f64, sci: String) -> String {
+    let sign = if v.is_sign_negative() { "-" } else { "" };
     if v == 0.0 {
-        return if v.is_sign_negative() { "-0".into() } else { "0".into() };
+        return format!("{sign}0");
     }
-    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
-    let exp: i32 = exp.parse().unwrap_or(0);
-    let neg = mantissa.starts_with('-');
-    let digits: String = mantissa.chars().filter(|c| c.is_ascii_digit()).collect();
-    let digits = digits.trim_end_matches('0');
-    let mut s = String::from(if neg { "-" } else { "" });
-    // (One of 1e15 and more only if it has a fraction.)
-    if (-15..15).contains(&exp) || exp == 15 && digits.len() > 16 {
-        if exp < 0 {
-            s.push_str("0.");
-            s.push_str(&"0".repeat(-exp as usize - 1));
-            s.push_str(digits);
-        } else if digits.len() as i32 <= exp + 1 {
-            s.push_str(digits);
-            s.push_str(&"0".repeat((exp + 1) as usize - digits.len()));
-        } else {
-            let (a, b) = digits.split_at(exp as usize + 1);
-            s.push_str(a);
-            s.push('.');
-            s.push_str(b);
-        }
-    } else {
-        s.push_str(&digits[..1]);
-        if digits.len() > 1 {
-            s.push('.');
-            s.push_str(&digits[1..]);
-        }
-        s.push_str(&format!("e{exp}"));
-    }
-    s
+    let (digits, exp) = digits_of(&sci);
+    // (One of 1e15 and more plainly only if it has a fraction.)
+    let is_plain = (-15..15).contains(&exp) || exp == 15 && digits.len() > 16;
+    format!("{sign}{}", if is_plain { plain_form(&digits, exp) } else { exponent_form(&digits, exp) })
 }
 
 /// A value's text in the type's character set where it is a string, in ASCII where it isn't: what
@@ -270,6 +276,9 @@ mod tests {
         for (v, width, s) in [
             (-1.2345678901234567e-10, 24, "-1.2345678901234568e-10"), (-1.2345678901234567e-10, 22, "-1.234567890123457e-10"), (1.5e-10, 22, "0.00000000015"),
             (0.0000000000000012345678, 24, "0.0000000000000012345678"), (0.00000000000000123456789, 24, "1.23456789e-15"), (-0.00012345678901234567, 22, "-1.2345678901234567e-4"),
+            (0.1f32 as f64, 10, "0.1"), (0.1f32 as f64, 12, "0.1000000015"), (0.12345678901234567, 10, "0.12345679"), (-0.00012345678901234567, 10, "-1.2346e-4"),
+            (1234567890123456.8, 10, "1.23457e15"), (12345.678901234567, 5, "12346"), (12345.678901234567, 4, "1e4"), (99999.99999999999, 5, "1e5"),
+            (999999.5, 3, "1e6"), (19.99f32 as f64, 5, "19.99"), (0.30000000000000004, 10, "0.3"), (123456789.0, 3, "123456789"),
             (-1.7976931348623157e308, 22, "-1.797693134862316e308"), (-1.7976931348623157e308, 24, "-1.7976931348623157e308"), (1e15, 22, "1e15"),
         ] {
             assert_eq!(real_text_within(v, width), s);

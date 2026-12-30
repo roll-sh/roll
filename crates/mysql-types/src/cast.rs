@@ -10,7 +10,7 @@ use crate::error::{Error, Level, Result};
 use crate::json::{Doc, Json};
 use crate::temporal::{self, DateTime, MAX_TIME, MICROS, Time, days_in_month};
 use crate::types::{Kind, NOT_FIXED, Type};
-use crate::value::{Value, float_text, part, real_text, real_text_within, text, timestamp_local};
+use crate::value::{Value, float_text, part, real_text_within, text, timestamp_local};
 use bytes::Bytes;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -269,6 +269,7 @@ pub fn to_bool(v: &Value, t: &Type, env: &mut Env) -> Result<Option<bool>> {
 /// How long the text of a number with an exponent may be before it's written with one: a column's, or a calculated one's.
 pub fn real_width(t: &Type) -> usize {
     match t.length {
+        n if t.loose => n as usize,
         _ if t.kind == Kind::Float => 12,
         22 => 24,
         _ => 22,
@@ -280,7 +281,7 @@ pub fn real_width(t: &Type) -> usize {
 pub fn to_text(v: &Value, t: &Type, env: &Env) -> Bytes {
     let b = match v {
         Value::Real(r) if t.is_real() && t.scale == NOT_FIXED => {
-            let shown = if t.kind == Kind::Float { float_text(*r as f32).parse().unwrap_or(*r) } else { *r };
+            let shown = if t.kind == Kind::Float && !t.loose { float_text(*r as f32).parse().unwrap_or(*r) } else { *r };
             Bytes::from(real_text_within(shown, real_width(t)))
         }
         _ => text(v, t, &env.zone).unwrap_or_default(),
@@ -1407,8 +1408,8 @@ fn set_bits(b: &[u8], t: &Type, members: &[Arc<[u8]>], all: u64) -> (u64, bool) 
 
 fn store_string(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Result<Bytes> {
     let b = match v {
-        // (All of its digits and zeros, a FLOAT's as a DOUBLE.)
-        Value::Real(r) if from.is_real() && from.scale == NOT_FIXED => Bytes::from(real_text(*r)),
+        // (With as much room as the column has, and a FLOAT with the digits of its DOUBLE. A TEXT takes what it is elsewhere.)
+        Value::Real(r) if from.is_real() && from.scale == NOT_FIXED && matches!(to.kind, Kind::Char | Kind::VarChar) => Bytes::from(real_text_within(*r, to.length as usize)),
         _ => text_of(v, from, env)?,
     };
     let (cs, target) = (text_collation(from, env).charset(), to.charset());

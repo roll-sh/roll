@@ -880,7 +880,8 @@ digits, and here the digits that show are compared, as MySQL does it once the ta
 
 **A DOUBLE or FLOAT that becomes a text** is written plainly while there is room and with an exponent else, as in MySQL: 24 characters for a DOUBLE column, 22 for
 a calculated or sent one, 12 for a FLOAT (`tests/compat/sql/types/small_numbers_as_texts.sql`). `CAST(d AS CHAR(22))` of a DOUBLE column has all 24
-characters it needs, where MySQL cuts the exponent's last digit off and warns. `CONCAT(IFNULL(g, 1))` of a FLOAT has its six digits here, and there those of
+characters it needs, where MySQL cuts the exponent's last digit off and warns. What is stored into a CHAR or VARCHAR, or is in a UNION with such, has as much room as the
+column has characters: 0.12345678901234567 is 0.12345679 in a VARCHAR(10). (In columns of up to five characters some are refused with 1406 that MySQL stores as 0.) `CONCAT(IFNULL(g, 1))` of a FLOAT has its six digits here, and there those of
 a DOUBLE, 19.989999771118164 for 19.99.
 
 **Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a

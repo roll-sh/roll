@@ -14,7 +14,7 @@ SELECT CAST(-1.2345678901234567e-10 AS CHAR), CONCAT(1.2345e-9), CONCAT(-1.23456
 SET @f = -1.2345678901234567e-10;
 SELECT @f, CONCAT(@f), CAST(@f AS CHAR);
 SELECT JSON_ARRAY(f, f + 0), CAST(JSON_ARRAY(f) AS CHAR) FROM z WHERE id < 5;
--- What is stored has all its zeros, and a FLOAT the digits of a DOUBLE.
+-- What is stored has as much room as its column, and a FLOAT the digits of a DOUBLE.
 UPDATE z SET v = f;
 SELECT v FROM z;
 UPDATE z SET v = f + 0;
@@ -55,3 +55,39 @@ CREATE TABLE ge (id INT, f DOUBLE, c VARCHAR(60) AS (CONCAT(f)) STORED, d VARCHA
 INSERT INTO ge (id, f) SELECT id, f FROM z WHERE id < 4;
 SELECT * FROM ge ORDER BY id;
 SELECT id FROM ge WHERE CAST(f AS CHAR(40)) = '-1.2345678901234568e-10';
+CREATE TABLE sh (id INT, a VARCHAR(5), b VARCHAR(10), c CHAR(12), d VARCHAR(20), e VARCHAR(24), h VARBINARY(10), t TEXT);
+CREATE TABLE some (id INT PRIMARY KEY, f DOUBLE, g FLOAT);
+INSERT INTO some VALUES (1, 0.1, 0.1), (2, 19.99, 19.99), (3, 0.30000000000000004, 0.3), (4, 0.12345678901234567, 0.1234567), (5, 12345.678901234567, 12345.678), (6, 99999.99999999999, 99999.99), (7, 33.333333333333336, 33.333333), (8, -1.5, -1.5);
+INSERT INTO sh SELECT id, f, f, f, f, f, f, f FROM some;
+INSERT INTO sh SELECT id + 10, g, g, g, g, g, g, g FROM some;
+SELECT * FROM sh ORDER BY id;
+UPDATE sh JOIN some USING (id) SET sh.b = some.g, sh.d = some.g + 0, sh.e = some.f * 3;
+SELECT b, d, e FROM sh ORDER BY id;
+CREATE TABLE sx (id INT, b VARCHAR(10), c CHAR(7), d VARCHAR(20), h VARBINARY(12));
+INSERT INTO sx SELECT id, f, f, f, f FROM z WHERE id IN (1, 2, 3, 4, 5, 9, 10);
+INSERT INTO sx SELECT id + 20, g, g, g, g FROM z;
+SELECT * FROM sx ORDER BY id;
+INSERT INTO sx (id, b) VALUES (50, 1.2345678901234567e-10), (51, 0.1e0), (52, 2e0 / 3);
+INSERT INTO sx (id, c) VALUES (53, 1.2345678901234567e-300);
+INSERT INTO sx (id, c) SELECT 54, f FROM z WHERE id = 8;
+SELECT id, b, c FROM sx WHERE id >= 50 ORDER BY id;
+-- And in a UNION with texts as much as the column that they have together.
+CREATE TABLE ws (w VARCHAR(60), s VARCHAR(5), t TEXT);
+INSERT INTO ws VALUES ('wide', 'short', 'text');
+SELECT f FROM z UNION ALL SELECT w FROM ws;
+SELECT g FROM z UNION ALL SELECT w FROM ws;
+SELECT f + 0 FROM z UNION SELECT s FROM ws;
+SELECT g FROM z UNION ALL SELECT s FROM ws;
+SELECT f FROM z UNION ALL SELECT t FROM ws;
+SELECT 'x' UNION ALL SELECT f FROM z;
+-- A TEXT takes what a conversion makes elsewhere.
+CREATE TABLE x3 (id INT, a TEXT, b TINYTEXT, c LONGTEXT, d BLOB, e TEXT, h TEXT);
+INSERT INTO x3 SELECT id, f, f, f, f, f + 0, g FROM z;
+SELECT * FROM x3 ORDER BY id;
+UPDATE x3 JOIN z USING (id) SET x3.a = g + 0, x3.b = g, x3.d = g;
+SELECT id, a, b, d FROM x3 ORDER BY id;
+INSERT INTO x3 (id, a, b) VALUES (90, -1.2345678901234567e-10, 1.2345678901234567e-5);
+SELECT id, a, b FROM x3 WHERE id = 90;
+SELECT f + 0 FROM z UNION ALL SELECT t FROM ws;
+SELECT g FROM z UNION ALL SELECT t FROM ws;
+SELECT g + 0 FROM z UNION ALL SELECT t FROM ws;
