@@ -17,12 +17,26 @@ use rand::Rng;
 /// The longest password that crypt(3)'s formats are made of or compared with. (bcrypt takes the first 72 bytes, however many there are.)
 pub const LONGEST: usize = 1024;
 
+/// The highest cost a stored hash may have (`HASHED PASSWORD` brings its own).
+const MOST_BCRYPT: u32 = 14;
+const MOST_ROUNDS: u64 = 1_000_000;
+
+/// Whether `hash` has no higher cost than that.
+pub fn affordable(hash: &str) -> bool {
+    let cost = |at: &str| at.split_once('$').and_then(|(n, _)| n.parse::<u64>().ok());
+    if is_bcrypt(hash) || hash.starts_with("$2$") {
+        return hash.splitn(3, '$').nth(2).and_then(cost).is_none_or(|n| n <= u64::from(MOST_BCRYPT));
+    }
+    let rounds = ["$5$rounds=", "$6$rounds="].iter().find_map(|p| hash.strip_prefix(p));
+    rounds.and_then(cost).is_none_or(|n| n <= MOST_ROUNDS)
+}
+
 const B64: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 /// A new hash of `password` in the dialect's format.
 pub fn hash(password: &str, dialect: Dialect, bcrypt_cost: u32) -> String {
     match dialect {
-        Dialect::Cassandra => bcrypt::hash_with_result(password, bcrypt_cost.clamp(4, 31))
+        Dialect::Cassandra => bcrypt::hash_with_result(password, bcrypt_cost.clamp(4, MOST_BCRYPT))
             .map(|h| h.format_for_version(bcrypt::Version::TwoA))
             // Unreachable with a clamped cost; fall back to the reference's default.
             .unwrap_or_else(|_| hash(password, dialect, bcrypt::DEFAULT_COST)),
@@ -37,6 +51,9 @@ pub fn hash(password: &str, dialect: Dialect, bcrypt_cost: u32) -> String {
 /// Whether `password` matches `hash` (any malformed hash fails, as the references log and
 /// reject).
 pub fn verify(password: &str, hash: &str, dialect: Dialect) -> bool {
+    if !affordable(hash) {
+        return false;
+    }
     if is_bcrypt(hash) {
         if dialect == Dialect::Cassandra && !jbcrypt_salt_ok(hash) {
             return false;

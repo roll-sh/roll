@@ -59,10 +59,12 @@ pub mod store;
 pub mod tables;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 use nosql_storage::PartitionUpdate;
 use nosql_types::Dialect;
+use tokio::sync::Semaphore;
 
 pub use resource::Resource;
 pub use store::{Snapshot, State};
@@ -173,12 +175,44 @@ pub(crate) async fn hash_password(db: &Database, password: &str) -> Result<Strin
     if db.dialect() == Dialect::Scylla && password.len() > hash::LONGEST {
         return Err(m::password_too_long(hash::LONGEST));
     }
-    Ok(new_hash(
-        password,
-        db.dialect(),
-        db.settings().auth_bcrypt_log2_rounds,
-    )
-    .await)
+    let (pw, d, cost) = (password.to_string(), db.dialect(), db.settings().auth_bcrypt_log2_rounds);
+    in_turn(db, move || hash::hash(&pw, d, cost)).await
+}
+
+/// So many passwords are hashed at once on a node, and so many of them for one database.
+static NODE: Semaphore = Semaphore::const_new(4);
+const OURS: usize = 2;
+/// So many of one database wait for that, or are at it, and for so long. Others are told to come back.
+const PLACES: usize = 512;
+const WAIT: Duration = Duration::from_secs(10);
+
+/// Whose turn it is to have a password hashed, in one database.
+pub(crate) struct Turns {
+    pub(crate) places: Arc<Semaphore>,
+    pub(crate) ours: Arc<Semaphore>,
+}
+
+impl Default for Turns {
+    fn default() -> Self {
+        Turns { places: Arc::new(Semaphore::new(PLACES)), ours: Arc::new(Semaphore::new(OURS)) }
+    }
+}
+
+/// `work` off the async workers, when it's its turn.
+async fn in_turn<T: Send + 'static>(db: &Database, work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    let turns = &db.auth.turns;
+    let place = turns.places.clone().try_acquire_owned().map_err(|_| m::too_many_logins())?;
+    let turn = async {
+        let ours = turns.ours.clone().acquire_owned().await.expect("never closed");
+        (ours, NODE.acquire().await.expect("never closed"))
+    };
+    let turn = tokio::time::timeout(WAIT, turn).await.map_err(|_| m::too_many_logins())?;
+    let done = tokio::task::spawn_blocking(move || {
+        // (Until it is done, also if nobody waits for it any more.)
+        let _turn = (place, turn);
+        work()
+    });
+    done.await.map_err(|_| Error::server("a password couldn't be hashed"))
 }
 
 /// A new hash of `password` for a database that isn't open.
@@ -308,9 +342,7 @@ pub async fn authenticate(
     };
     let ok = {
         let (pw, h) = (password.clone(), hash.clone());
-        tokio::task::spawn_blocking(move || hash::verify(&pw, &h, d))
-            .await
-            .unwrap_or(false)
+        in_turn(db, move || hash::verify(&pw, &h, d)).await?
     };
     if !ok {
         return Err(m::bad_credentials(d, &user));

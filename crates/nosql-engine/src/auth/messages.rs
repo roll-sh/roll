@@ -204,6 +204,16 @@ pub fn invalid_bcrypt() -> Error {
     Error::invalid("Invalid hashed password value. Please use jBcrypt.")
 }
 
+/// roll's own ([`super::hash::affordable`]).
+pub fn hash_too_costly() -> Error {
+    Error::invalid("A hashed password can't have a cost over 14 (bcrypt) or 1000000 rounds (SHA-crypt)")
+}
+
+/// roll's own: drivers try again.
+pub fn too_many_logins() -> Error {
+    Error::new(ErrorCode::Overloaded, "Too many logins at once, try again")
+}
+
 /// roll's own: a longer one isn't hashed.
 pub fn password_too_long(longest: usize) -> Error {
     Error::invalid(format!("A password can't be longer than {longest} bytes"))

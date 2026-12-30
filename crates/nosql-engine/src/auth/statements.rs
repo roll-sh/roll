@@ -342,6 +342,7 @@ async fn create_role(
     let ks = roles_ks(d);
     let mut writes = Vec::new();
     let hash = match (&o.password, &o.hashed) {
+        (_, Some(h)) if !super::hash::affordable(h) => return Err(m::hash_too_costly()),
         (_, Some(h)) => Some(h.clone()),
         (Some(p), None) => Some(super::hash_password(db, p).await?),
         (None, None) => None,
@@ -518,6 +519,9 @@ async fn alter_role(
                 values.push(p_text(&h));
             }
             "HASHED_PASSWORD" => {
+                if !o.hashed.as_deref().is_none_or(super::hash::affordable) {
+                    return Err(m::hash_too_costly());
+                }
                 sets.push("salted_hash = ?");
                 values.push(p_text(o.hashed.as_deref().unwrap_or("")));
             }
