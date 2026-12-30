@@ -84,10 +84,12 @@ async fn three_nodes_while_storage_is_away() {
     // it lasts, but for two that log in each time.
     let (phase, over, wakes) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     let quiet = Arc::new(AtomicBool::new(false));
+    // A bit for each client whose write was answered.
+    let wrote = Arc::new(AtomicU64::new(0));
     let mut clients = Vec::new();
     for (i, (_, url)) in databases.iter().enumerate() {
         let (nodes, url) = (nodes.iter().map(|n| n.0.clone()).collect::<Vec<_>>(), url.clone());
-        let (phase, over, wakes, quiet) = (phase.clone(), over.clone(), wakes.clone(), quiet.clone());
+        let (phase, over, wakes, quiet, wrote) = (phase.clone(), over.clone(), wakes.clone(), quiet.clone(), wrote.clone());
         clients.push(tokio::spawn(async move {
             let (mut told, mut n, mut logins, mut kept) = (Told::default(), 0, i, None::<Conn>);
             while !over.load(SeqCst) {
@@ -124,7 +126,10 @@ async fn three_nodes_while_storage_is_away() {
                     let (not, said) = heard(&r);
                     told.hears(&format!("{now} {kind} write"), &said, at.elapsed());
                     match (&r, not) {
-                        (Ok(_), _) => told.done.insert(n),
+                        (Ok(_), _) => {
+                            wrote.fetch_or(1 << i, SeqCst);
+                            told.done.insert(n)
+                        }
                         (_, true) => told.not.insert(n),
                         _ => told.maybe.insert(n),
                     };
@@ -138,7 +143,12 @@ async fn three_nodes_while_storage_is_away() {
             told
         }));
     }
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Until each of those that write has written, and the others sleep.
+    let at = Instant::now();
+    while wrote.load(SeqCst) != 0b01_1011 || nodes.iter().any(|n| databases[6..].iter().any(|d| n.0.engine.node.is_loaded(&d.0))) {
+        assert!(at.elapsed() < Duration::from_secs(60), "who has written: {:b}", wrote.load(SeqCst));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     // (Of each node, by the databases' numbers.)
     let open = |what: &str| eprintln!("{what}: open {:?}", nodes.iter().map(|n| databases.iter().enumerate().filter(|(_, d)| n.0.engine.node.is_loaded(&d.0)).map(|(i, _)| i).collect::<Vec<_>>()).collect::<Vec<_>>());
     let mut last = shared.storage.so_far();
@@ -151,7 +161,7 @@ async fn three_nodes_while_storage_is_away() {
     };
     open("before");
     asked("3 s before");
-    shared.storage.away(true);
+    shared.storage.away_with_a_commit().await;
     phase.store(1, SeqCst);
     wakes.store(true, SeqCst);
     tokio::time::sleep(away / 3).await;
@@ -194,12 +204,16 @@ async fn three_nodes_while_storage_is_away() {
     assert!(well.len() == databases.len() && well.values().all(|t| *t < Duration::from_secs(20)), "{well:?}");
     tokio::time::sleep(Duration::from_secs(1)).await;
     over.store(true, SeqCst);
-    let mut all = BTreeMap::<String, (u64, Duration)>::new();
+    let (mut all, mut there) = (BTreeMap::<String, (u64, Duration)>::new(), 0);
     for (client, (_, url)) in clients.into_iter().zip(&databases) {
         let told = client.await.unwrap();
         let mut c = nodes[2].0.connect(url).await.unwrap();
-        let rows: BTreeSet<i64> = c.query::<i64, _>("SELECT a FROM t").await.unwrap().into_iter().collect();
-        eprintln!("done {}, not {}, maybe {} of which {} are there", told.done.len(), told.not.len(), told.maybe.len(), told.maybe.intersection(&rows).count());
+        let all_rows = c.query::<i64, _>("SELECT a FROM t").await.unwrap();
+        let rows: BTreeSet<i64> = all_rows.iter().copied().collect();
+        assert_eq!(all_rows.len(), rows.len(), "a row is there twice");
+        let unsure = told.maybe.intersection(&rows).count();
+        there += unsure;
+        eprintln!("done {}, not {}, maybe {} of which {unsure} are there", told.done.len(), told.not.len(), told.maybe.len());
         assert!(told.done.is_subset(&rows), "lost: {:?}", told.done.difference(&rows));
         assert!(told.not.is_disjoint(&rows), "there, though it was to be tried again: {:?}", told.not.intersection(&rows));
         for (k, v) in told.answers {
@@ -209,7 +223,7 @@ async fn three_nodes_while_storage_is_away() {
     }
     all.iter().for_each(|(k, (n, most))| eprintln!("{k:80} {n:6}  at most {most:?}"));
     asked("after it");
-    let landed = shared.storage.landed.load(SeqCst);
-    assert!(landed > 0, "no write landed without an answer");
-    eprintln!("{landed} writes landed that were refused");
+    // The commit that storage had when it went, at least: whoever made it heard neither that it's done nor that it isn't.
+    assert!(there > 0, "nobody was unsure of a write that is there");
+    eprintln!("{} writes landed that were refused", shared.storage.landed.load(SeqCst));
 }
