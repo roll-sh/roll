@@ -38,6 +38,14 @@ The user's message is a goal to get done with other agents, not by yourself. The
 
 Do small glue work yourself (a one-line fix, putting results together); delegate the rest.";
 
+/// A roll bot's session whose commands run sealed (`crate::seal`).
+pub(crate) const SEALED: &str = "## Commands on this machine
+
+Commands run at once, with no one asked, and sealed: no network at all (not `curl`, not installing a package, not `git push`), and they write only in your working directory and `$TMPDIR`. Read the web, files of other repos and logs, and publish your work, through your MCP tools: they aren't sealed. Commit with git as usual. If a command fails because it needs the network, don't try it another way: say what you couldn't do.";
+
+/// A roll bot's session no one is there for (a routine's), on its own sandbox.
+pub(crate) const ALONE: &str = "No one is there to answer you now. Whatever would wait for a person's yes on this machine is refused at once, and a question gets no answer: choose what's sensible, finish the rest, and say in your report what you left out and why.";
+
 /// The instructions for a session of `thread`.
 pub(crate) fn for_thread(thread: &Thread) -> String {
     let role = if thread.orchestrator {
@@ -71,7 +79,7 @@ mod tests {
     fn sections_fit_one_codex_context_entry_each() {
         // Codex truncates an `additionalContext` value over 4,000 bytes; the adapter splits longer
         // text at line breaks, so a section that fits is never cut.
-        for s in [DELEGATION, SUBAGENT, ORCHESTRATOR] {
+        for s in [DELEGATION, SUBAGENT, ORCHESTRATOR, SEALED, ALONE] {
             assert!(s.len() < 4_000, "{} bytes", s.len());
         }
     }
