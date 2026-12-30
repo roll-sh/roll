@@ -71,6 +71,10 @@ pub struct Options {
     /// How often a repo's owner compares GitHub's branches and pull requests with roll's
     /// ([`reconcile`]); it also does when it takes the repo.
     pub reconcile_every: std::time::Duration,
+    /// How long a webhook delivery is processed before GitHub gets a 202 and it finishes in the
+    /// background, retried from the inbox if it fails. Short: GitHub's wait is a request's latency
+    /// on roll's own alarms, and an import's push can take seconds.
+    pub webhook_budget: std::time::Duration,
 }
 
 impl Default for Options {
@@ -80,6 +84,7 @@ impl Default for Options {
             client: ClientOptions::default(),
             catchup_every: std::time::Duration::from_secs(5 * 60),
             reconcile_every: std::time::Duration::from_secs(10 * 60),
+            webhook_budget: std::time::Duration::from_secs(1),
         }
     }
 }

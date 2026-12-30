@@ -1,6 +1,6 @@
 {
   "name": "@roll/desktop",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "roll desktop: the agents canvas with this machine's agent daemon",
   "author": "roll",
