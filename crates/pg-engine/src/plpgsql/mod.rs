@@ -4137,6 +4137,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 let any = !rows.is_empty();
                 // (The portal is open until the loop ends.)
                 let sess = self.cx().sess;
+                sess.portal_ran();
                 let _portal = sess.still_uses();
                 for row in rows {
                     self.assign_row(targets, Some(row), &cols)?;
@@ -5467,6 +5468,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         };
         c.subxact = self.cx().txn.borrow().subtxn_depth();
         let sess = self.cx().sess;
+        sess.portal_ran();
         c.rels = sess.in_use.borrow()[sess.in_use_from.get()..].iter().map(|u| u.0).collect();
         self.cx().sess.cursors.borrow_mut().insert(name.clone(), c);
         self.vars[slot].value = Value::Text(name.as_str().into());
