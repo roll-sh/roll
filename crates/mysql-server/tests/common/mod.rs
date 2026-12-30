@@ -98,6 +98,10 @@ impl Engine for Fake {
     async fn is_current(&self, _: &str, _: &FakeDb) -> bool {
         true
     }
+
+    fn fits(&self, _: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl FakeDb {

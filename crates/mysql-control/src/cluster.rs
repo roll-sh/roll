@@ -354,6 +354,8 @@ impl Front {
                 let Some(m) = &me.cluster else { return };
                 let arriving = async {
                     let (from, resume) = m.seal.receive(&m.cluster.config().advertise_url, &hop.tenant, &mut io).await?;
+                    // (Not taken, it's offered again, and a node that knows more may have the database by then.)
+                    me.node.fits(&resume).map_err(|why| std::io::Error::new(std::io::ErrorKind::InvalidData, why))?;
                     // What this node remembers of the owner is older than what brought it here.
                     m.cluster.forget_now(&key(&hop.tenant));
                     // (While it's on its way to another node, this one gives out no more guards.)

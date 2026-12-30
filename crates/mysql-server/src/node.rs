@@ -3,6 +3,7 @@
 use crate::engine::{Database, Engine};
 use crate::logins::Logins;
 use crate::peers::{Budgets, ByDatabase, Why, shrink};
+use crate::resume::{Rest, Resume};
 use crate::scratch::{BLOCK, Scratch};
 use crate::socket::Socket;
 use budget::cores::Cores;
@@ -673,6 +674,15 @@ impl<E: Engine> Node<E> {
                 self.close(&slot, Close::Now).await;
             })
             .await;
+    }
+
+    /// Whether a connection that another node offers can go on here with all it had; why not, if it can't. To be asked before
+    /// it's taken: until then that node still has it.
+    pub fn fits(&self, resume: &Resume) -> Result<(), String> {
+        match &resume.session {
+            Rest::Asleep { state, .. } => self.engine.fits(state),
+            Rest::New { .. } => Ok(()),
+        }
     }
 
     /// Whether the database is loaded here.
