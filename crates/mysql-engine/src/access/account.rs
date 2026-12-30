@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Accounts of one database, and what one of them takes as it is stored.
 const MAX_ACCOUNTS: usize = 1000;
@@ -496,7 +496,7 @@ pub struct Accounts {
     directory: Option<Arc<dyn Directory>>,
     read: Arc<Read>,
     /// One statement changes accounts at a time.
-    turn: tokio::sync::Mutex<()>,
+    turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// What was read, and is as it's stored until a change of it is.
@@ -506,19 +506,24 @@ struct Read {
 }
 
 /// A change's commit has this, and lets go of it as soon as others see it, also if nobody waits for that any more: a right that was
-/// taken away is gone then. After an error too: whether it was stored isn't sure.
-struct Forgets(Arc<Read>);
+/// taken away is gone then. After an error too: whether it was stored isn't sure. And only then it's the next change's turn: one that
+/// was made of the accounts from before would give that right back.
+struct Forgets {
+    read: Arc<Read>,
+    _turn: tokio::sync::OwnedMutexGuard<()>,
+}
 
 impl Drop for Forgets {
     fn drop(&mut self) {
-        self.0.forget();
+        self.read.forget();
     }
 }
 
 impl Read {
     fn forget(&self) {
         // (Both under the lock: whoever puts a list there looks whether it is still what was read.)
-        let mut known = self.known.lock().unwrap();
+        // (While a commit unwinds a second panic would end the process.)
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         self.version.fetch_add(1, Ordering::AcqRel);
         *known = None;
     }
@@ -534,7 +539,7 @@ fn broken(e: serde_json::Error) -> Error {
 
 impl Accounts {
     pub fn new(db: Db, directory: Option<Arc<dyn Directory>>) -> Accounts {
-        Accounts { db, directory, read: Arc::new(Read { known: Mutex::default(), version: AtomicU64::new(1) }), turn: tokio::sync::Mutex::default() }
+        Accounts { db, directory, read: Arc::new(Read { known: Mutex::default(), version: AtomicU64::new(1) }), turn: Arc::default() }
     }
 
     /// Is there somebody to keep passwords?
@@ -619,9 +624,9 @@ impl Accounts {
 
     /// Begin a change. Nobody else's goes on until it is dropped or stored.
     pub async fn change(&self) -> Result<Draft<'_>> {
-        let turn = self.turn.lock().await;
+        let turn = self.turn.clone().lock_owned().await;
         let known = self.load().await?;
-        Ok(Draft { accounts: self, _turn: turn, new: (*known).clone(), old: known, put: Vec::new() })
+        Ok(Draft { accounts: self, turn, new: (*known).clone(), old: known, put: Vec::new() })
     }
 }
 
@@ -636,7 +641,7 @@ fn managed_or_known(m: &Managed, known: &Known) -> Arc<Account> {
 /// Accounts as one statement leaves them: all of it, or nothing.
 pub struct Draft<'a> {
     accounts: &'a Accounts,
-    _turn: tokio::sync::MutexGuard<'a, ()>,
+    turn: tokio::sync::OwnedMutexGuard<()>,
     pub old: Arc<Known>,
     pub new: Known,
     /// For the control plane.
@@ -710,16 +715,8 @@ impl Draft<'_> {
                 d.put(l).await?;
             }
         }
-        tx.commit_holding(Forgets(self.accounts.read.clone())).await.map_err(from_store)?;
-        {
-            let mut known = self.accounts.read.known.lock().unwrap();
-            let version = self.accounts.version();
-            // A user of the API may be gone since the old list was read, and the new one was made of it.
-            if version == self.old.version + 1 {
-                self.new.version = version;
-                *known = Some(Arc::new(self.new));
-            }
-        }
+        // (Whoever asks next reads them again.)
+        tx.commit_holding(Forgets { read: self.accounts.read.clone(), _turn: self.turn }).await.map_err(from_store)?;
         if let Some(d) = &self.accounts.directory {
             for id in gone {
                 // A record nobody has an account for opens nothing, and the next of its name replaces it.
