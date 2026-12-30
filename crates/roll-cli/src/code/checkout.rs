@@ -99,9 +99,6 @@ pub struct LandArgs {
     /// Land around the merge queue (admin token; recorded in the audit log).
     #[arg(long)]
     bypass: bool,
-    /// With -R: this landing's name. Run again with the same name and the same files, it lands once (default: a new one each time).
-    #[arg(long, value_name = "NAME", requires = "repo", value_parser = landing_name)]
-    key: Option<String>,
 }
 
 #[derive(Args)]
@@ -867,14 +864,6 @@ async fn land(c: &Client<'_>, json_out: bool, a: LandArgs) -> anyhow::Result<()>
     land_result(json_out, status, &v)
 }
 
-/// What an `Idempotency-Key` can hold.
-fn landing_name(s: &str) -> Result<String, String> {
-    match (1..=200).contains(&s.len()) && s.bytes().all(|b| (b' '..=b'~').contains(&b)) && s.trim() == s {
-        true => Ok(s.to_string()),
-        false => Err("1 to 200 printable ASCII characters, with none of them a space at either end".into()),
-    }
-}
-
 /// Files, with no checkout at all: one request, and while roll can't be reached a connected
 /// repo's land waits on its host as a pull request ([`fallback`]).
 async fn land_files(c: &Client<'_>, json_out: bool, spec: &Spec, a: LandArgs) -> anyhow::Result<()> {
@@ -886,17 +875,7 @@ async fn land_files(c: &Client<'_>, json_out: bool, spec: &Spec, a: LandArgs) ->
     if a.bypass {
         body.insert("bypass".into(), true.into());
     }
-    // One for the whole command: what's sent again is the same landing. One that was given may have landed in an earlier run.
-    let again = a.key.is_some();
-    let key = a.key.unwrap_or_else(|| {
-        let mut b = [0u8; 16];
-        roll_crypto::random(&mut b);
-        b.iter().map(|x| format!("{x:02x}")).collect()
-    });
-    let (status, v) = match c.send_named(Method::POST, &format!("{}/land", spec.path()), Some(Value::Object(body.clone())), Some(&key)).await {
-        Err(ref e) if let Some(down) = fallback::unreachable(e).filter(|d| d.taken || again) => {
-            bail!("{down}. It may have landed all the same, so nothing was opened anywhere else. Run it again with --key {key}: it lands once, and says where");
-        }
+    let (status, v) = match c.send(Method::POST, &format!("{}/land", spec.path()), Some(Value::Object(body.clone()))).await {
         Err(ref e) if to_default && let Some(down) = fallback::unreachable(e) => {
             let title = body.get("message").and_then(Value::as_str).unwrap_or("").lines().next().unwrap_or("").to_string();
             return fallback::queue(c, json_out, spec, true, &title, &body, down).await;
@@ -1083,7 +1062,7 @@ mod tests {
     #[test]
     fn args() {
         match parse(&["land", "-R", "acme/api", "--base", "main", "-m", "msg", "a.rs", "src=b.rs", "--delete", "c.rs"]) {
-            Verb::Land(LandArgs { repo: Some(repo), edit, target: None, bypass: false, key: None }) => {
+            Verb::Land(LandArgs { repo: Some(repo), edit, target: None, bypass: false }) => {
                 assert_eq!(repo, "acme/api");
                 assert_eq!(edit.files, vec!["a.rs", "src=b.rs"]);
                 assert_eq!(edit.deletes, vec!["c.rs"]);

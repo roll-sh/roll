@@ -19,8 +19,6 @@ struct Env {
     _code: Arc<Code>,
     /// The API answers 503 to everything while set (roll is down).
     down: Arc<std::sync::atomic::AtomicBool>,
-    /// So many landings are carried out and answered with a 502.
-    lost: Arc<std::sync::atomic::AtomicUsize>,
     /// Every `Authorization` header the API received.
     auth_seen: Arc<std::sync::Mutex<Vec<String>>>,
 }
@@ -45,10 +43,8 @@ async fn env_with(f: impl FnOnce(&mut Config)) -> Env {
     let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let auth_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (d, seen) = (down.clone(), auth_seen.clone());
-    let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let gone = lost.clone();
     let router = code_control::api::router(code.clone()).layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
-        let (d, seen, gone) = (d.clone(), seen.clone(), gone.clone());
+        let (d, seen) = (d.clone(), seen.clone());
         async move {
             if let Some(a) = req.headers().get("authorization").and_then(|v| v.to_str().ok()) {
                 seen.lock().unwrap().push(a.to_string());
@@ -56,22 +52,13 @@ async fn env_with(f: impl FnOnce(&mut Config)) -> Env {
             if d.load(std::sync::atomic::Ordering::SeqCst) {
                 return axum::response::IntoResponse::into_response((axum::http::StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "0")], "down"));
             }
-            let lands = req.method() == axum::http::Method::POST && req.uri().path().ends_with("/land");
-            let answer = next.run(req).await;
-            if lands && let Ok(n) = gone.try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1)) {
-                // Many: roll itself says that it can't tell. Few: nobody says anything.
-                return match n > 50 {
-                    true => axum::response::IntoResponse::into_response((axum::http::StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "0")], axum::Json(serde_json::json!({ "error": "busy", "code": "outcome_unknown" })))),
-                    false => axum::response::IntoResponse::into_response((axum::http::StatusCode::BAD_GATEWAY, [("retry-after", "0")], "lost")),
-                };
-            }
-            answer
+            next.run(req).await
         }
     }));
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let work = dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
-    Env { api, work, _dir: dir, _code: code, down, lost, auth_seen }
+    Env { api, work, _dir: dir, _code: code, down, auth_seen }
 }
 
 impl Env {
@@ -1445,32 +1432,6 @@ async fn github_pulls() -> (String, Arc<std::sync::Mutex<Vec<(String, Value)>>>)
     (url, opened)
 }
 
-/// A landing whose answer is lost lands once, however often it's sent. If no answer comes at all, `roll land` says so, opens nothing
-/// elsewhere, and names the landing: run again with that name, it says where it landed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_landing_without_an_answer_lands_once() {
-    let e = env(None).await;
-    e.ok(&["code", "owners", "create", "acme", "--org"]).await;
-    e.ok(&["code", "create", "acme/app"]).await;
-    e.write("one.txt", "1\n");
-    e.ok(&["land", "-R", "acme/app", "one.txt", "-m", "init"]).await;
-    let times = async |m: &str| e.json(&["log", "-R", "acme/app"]).await.to_string().matches(&format!("\"{m}\"")).count();
-    e.lost.store(2, std::sync::atomic::Ordering::SeqCst);
-    e.write("one.txt", "2\n");
-    e.ok(&["land", "-R", "acme/app", "one.txt", "-m", "lost twice"]).await;
-    assert_eq!(times("lost twice").await, 1);
-
-    e.lost.store(100, std::sync::atomic::Ordering::SeqCst);
-    e.write("one.txt", "3\n");
-    let out = e.run(&["land", "-R", "acme/app", "one.txt", "-m", "no answer"], None).await;
-    let said = stderr(&out);
-    assert!(!out.status.success() && said.contains("may have landed"), "{said}");
-    let key = said.split("--key ").nth(1).unwrap().split(':').next().unwrap().to_string();
-    e.lost.store(0, std::sync::atomic::Ordering::SeqCst);
-    e.ok(&["land", "-R", "acme/app", "one.txt", "-m", "no answer", "--key", &key]).await;
-    assert_eq!(times("no answer").await, 1);
-}
-
 /// roll is down (503s past the retry budget). `land` on a GitHub-connected repo pushes a branch
 /// to GitHub and opens a pull request with the user's own token, which never reaches roll, and
 /// records the intent; a native repo gets a clear error. Once roll is back and has the pull
@@ -1521,22 +1482,6 @@ async fn land_falls_back_to_a_github_pull_request_while_roll_is_down() {
     assert_eq!(native.status.code(), Some(1));
     assert!(stderr(&native).contains("native roll repo"), "{}", stderr(&native));
     assert!(e.ok(&["code", "queued"]).await.contains("PR #7"));
-
-    // A landing without an answer, run again by its name while roll is down: nothing is opened for it.
-    let landing = |key: &[&str]| {
-        let args = [&["land", "-R", "acme/app", "new.txt", "-m", "no answer", "--base", "main"], key].concat();
-        let out = e.cmd(&args).env("GH_TOKEN", &gh_token).env("ROLL_GITHUB_API_URL", &rest).output().unwrap();
-        assert!(!out.status.success(), "{}", stdout(&out));
-        stderr(&out)
-    };
-    e.down.store(false, std::sync::atomic::Ordering::SeqCst);
-    e.lost.store(100, std::sync::atomic::Ordering::SeqCst);
-    let said = landing(&[]);
-    let key = said.split("--key ").nth(1).unwrap().split(':').next().unwrap().to_string();
-    e.lost.store(0, std::sync::atomic::Ordering::SeqCst);
-    e.down.store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(landing(&["--key", &key]).contains(&format!("--key {key}")));
-    assert_eq!(opened.lock().unwrap().len(), 1);
 
     // roll is back and has ingested the pull request (a webhook or the reconcile; here, by hand).
     e.down.store(false, std::sync::atomic::Ordering::SeqCst);

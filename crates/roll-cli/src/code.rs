@@ -727,55 +727,37 @@ impl Client<'_> {
     /// can't be made and 502/503/504 are retried a few times (waiting what `Retry-After` asks, up
     /// to 10 s); then it's [`fallback::Unreachable`].
     async fn send(&self, method: Method, path: &str, body: Option<Value>) -> anyhow::Result<(StatusCode, Value)> {
-        self.send_named(method, path, body, None).await
-    }
-
-    /// [`send`](Self::send) with an `Idempotency-Key`: the same one each time, so roll does it once, and it's sent again after a connection
-    /// that ended without an answer too.
-    async fn send_named(&self, method: Method, path: &str, body: Option<Value>, key: Option<&str>) -> anyhow::Result<(StatusCode, Value)> {
         let base_ms = std::env::var("ROLL_CODE_RETRY_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(500);
         let mut wait = std::time::Duration::from_millis(base_ms);
-        let (mut why, mut taken) = (String::new(), false);
+        let mut why = String::new();
         for attempt in 0..=RETRIES {
             if attempt > 0 {
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(std::time::Duration::from_secs(10));
             }
-            match self.send_as(method.clone(), path, body.clone(), key).await {
+            match self.send_once(method.clone(), path, body.clone()).await {
                 Err(e) => match fallback::unreachable(&e) {
                     Some(u) => why = u.why.clone(),
-                    None if key.is_some() => (why, taken) = (format!("{:#}", e.root_cause()), true),
                     None => return Err(e),
                 },
-                Ok((status, v)) if matches!(status.as_u16(), 502..=504) => {
-                    why = format!("HTTP {status}");
-                    // (A 503 says that nobody took it, unless it says that it can't tell.)
-                    taken |= status != StatusCode::SERVICE_UNAVAILABLE || v["code"] == "outcome_unknown";
-                }
+                Ok((status, _)) if matches!(status.as_u16(), 502..=504) => why = format!("HTTP {status}"),
                 Ok(r) => return Ok(r),
             }
             if let Some(after) = self.retry_after.lock().unwrap().take() {
                 wait = after.min(std::time::Duration::from_secs(10));
             }
         }
-        Err(fallback::Unreachable { api: self.api.base.clone(), why, taken }.into())
+        Err(fallback::Unreachable { api: self.api.base.clone(), why }.into())
     }
     /// One attempt of [`Client::send`].
     async fn send_once(&self, method: Method, path: &str, body: Option<Value>) -> anyhow::Result<(StatusCode, Value)> {
-        self.send_as(method, path, body, None).await
-    }
-
-    async fn send_as(&self, method: Method, path: &str, body: Option<Value>, key: Option<&str>) -> anyhow::Result<(StatusCode, Value)> {
         let mut req = self.request(method, path);
-        if let Some(k) = key {
-            req = req.header("idempotency-key", k);
-        }
         if let Some(b) = body {
             req = req.json(&b);
         }
         let res = match req.send().await {
             Ok(r) => r,
-            Err(e) if e.is_connect() => return Err(fallback::Unreachable { api: self.api.base.clone(), why: "connection refused".into(), taken: false }.into()),
+            Err(e) if e.is_connect() => return Err(fallback::Unreachable { api: self.api.base.clone(), why: "connection refused".into() }.into()),
             Err(e) => return Err(e).with_context(|| format!("can't reach {} (is rolld running?)", self.api.base)),
         };
         let status = res.status();
