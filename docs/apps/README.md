@@ -836,7 +836,8 @@ whole. The environment's log
   new image with the deployment's variables on the project network (not the volume: the old
   instance may still have it), as Railway's pre-deploy command and Render's do. Its output is in
   the deploy log; a non-zero exit, a timeout (the build timeout) or a cancel fails the deploy, and
-  the old one keeps serving. For migrations, which must suit both the old and the new code.
+  the old one keeps serving. For migrations, which must suit both the old and the new code, and be
+  safe to run again: when the service moves to another node meanwhile, the command starts over there.
 - **One release across a project's services** (`run.release_after`, `roll apps set
   --release-after web`, roll.toml's `[app.run]` or `[apps.<name>.run] release_after`; Heroku's
   release phase, Fly's `release_command`, Northflank's release flows): a service names another of
@@ -2526,7 +2527,10 @@ that the person asks for it themselves (403 `reveal_approval_required`).
   revision, same image tag). The node that lost the service stores no end of it and reports none,
   whether its lease ran out or was handed over (`Apps::goes_on`,
   `cluster.rs::a_deploy_in_flight_on_a_killed_owner_finishes_on_the_node_left`); one a person
-  canceled stays canceled. Jobs, cron runs and data copies aren't run again: the new owner ends
+  canceled stays canceled. An image that was built already goes on as it is
+  (`a_deploy_in_flight_goes_on_with_the_image_its_dead_owner_built`). An upload stays until the
+  owner that goes on has built from it; one whose deploy ended without that is deleted by the
+  service's owner within a minute (`sweep_uploads`), or with the service. Jobs, cron runs and data copies aren't run again: the new owner ends
   those it finds running as failed (`Apps::end_of`,
   `cluster.rs::a_run_stopped_with_its_nodes_lease_isnt_canceled`); so one a person canceled shows
   as failed when the service leaves the node before it has stopped.

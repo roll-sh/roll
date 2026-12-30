@@ -1503,6 +1503,9 @@ impl Apps {
     }
 
     async fn run_inner(self: &Arc<Self>, d: &Deployment, log: &LogSink, cancel: CancellationToken, stay: Option<u64>) -> anyhow::Result<()> {
+        // The service may have left while the deploy's begin was reported: its status is the next
+        // owner's to move from then on.
+        anyhow::ensure!(self.still_here(&d.service, stay), "canceled");
         // Queued before its project reached its spend limit: it doesn't build or start now.
         anyhow::ensure!(!self.capped(&d.service), "the project reached its spending limit for the month");
         let (sid, e) = (d.service.clone(), d.environment.clone());
@@ -1517,18 +1520,27 @@ impl Apps {
         let did = d.id.clone();
         let released = self.db(move |s| s.release_wait(&did)).await?.filter(|r| r.state == ReleaseState::Released);
         self.step(&d.service, &d.id, "build").await;
+        let again = matches!(d.trigger, Trigger::Rollback | Trigger::Settings | Trigger::Promote);
+        // Built by a node that has lost the service since: only a build stores a plan with the
+        // image, and only an upload's brings an image of its own. (Any other image was named by
+        // whoever deployed it, on a service with any source: it's checked and pulled below.)
+        let built = !again && (d.plan.is_some() || d.trigger == Trigger::Upload);
         let (image, run) = match &d.image {
             // A rollback, a redeploy or a promotion: an image roll already has, nothing to build
             // or pull.
-            Some(img) if released.is_some() || matches!(d.trigger, Trigger::Rollback | Trigger::Settings | Trigger::Promote) => {
-                self.db(move |s| s.set_status(&id, &[DeployStatus::Queued, DeployStatus::Building], DeployStatus::Deploying, None)).await?;
+            Some(img) if released.is_some() || again || built => {
+                if built {
+                    self.settle_upload(&d.id, true).await;
+                }
+                self.db(move |s| s.set_status(&id, &UNDER_WAY, DeployStatus::Deploying, None)).await?;
                 match &released {
+                    None if built => log.line("its image is built already: going on with it"),
                     Some(r) => log.line(format!("{}'s release is live ({}): going live with the build made before", r.leader_name, r.leader)),
                     None => log.line(format!("using the image of {}", d.rollback_of.as_deref().unwrap_or("the deployment it redeploys"))),
                 }
                 // An image service's image meets the signing rule as it stands now (it may have
                 // been turned on since that image went live).
-                if matches!(svc.source, Source::Image { .. }) {
+                if !built && matches!(svc.source, Source::Image { .. }) {
                     let login = self.pull_login(&svc.id, img).await?;
                     self.check_signed(&svc.project, img, login.as_ref(), log).await?;
                 }
@@ -1598,7 +1610,7 @@ impl Apps {
                     anyhow::bail!("the deployment was canceled");
                 }
                 let _watch = self.supersede_on_newer_push(d, cancel.clone());
-                self.build(&svc, d, log, cancel.clone()).await?
+                self.build(&svc, d, log, cancel.clone(), stay).await?
             }
         };
         // Canceled, or the service left this node: the deployment's status is its owner's to move.
@@ -2268,29 +2280,36 @@ impl Apps {
         Ok(())
     }
 
-    async fn build(self: &Arc<Self>, svc: &ServiceRow, d: &Deployment, log: &LogSink, cancel: CancellationToken) -> anyhow::Result<(String, Run)> {
+    async fn build(self: &Arc<Self>, svc: &ServiceRow, d: &Deployment, log: &LogSink, cancel: CancellationToken, stay: Option<u64>) -> anyhow::Result<(String, Run)> {
         let began = Instant::now();
         let dir = self.cfg.home.join("apps").join("builds").join(&d.id);
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await?;
         let result = self.build_in(svc, d, log, cancel, &dir).await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
-        // The image is the deployment's from here (a rollback never rebuilds). A folder upload's
-        // bundle that built is kept as its source (Vercel's Source tab) until it's pruned; any
-        // other upload goes.
-        let id = d.id.clone();
-        if let Ok(Some(key)) = self.db(move |s| s.deployment_upload(&id)).await {
-            if result.is_ok() && key.ends_with(".tgz") {
-                let (id, k) = (d.id.clone(), key.clone());
-                let _ = self.db(move |s| s.keep_source(&id, &k)).await;
-            } else {
-                self.drop_upload(&d.id, &key).await;
-            }
+        // The service left meanwhile: its next owner builds from the upload, or goes on with the
+        // image, and settles it then.
+        if self.still_here(&d.service, stay) {
+            self.settle_upload(&d.id, result.is_ok()).await;
         }
         // Metered by its builder's size where the builder gives it one.
         let factor = if self.deps.builder.sizes_builds() { svc.build.size.unwrap_or_default().factor() } else { 1.0 };
         self.live(&svc.id, &d.environment).meter.lock().build(code_sql::now_ms(), began.elapsed().as_secs_f64() * factor);
         result
+    }
+
+    /// What becomes of a deployment's upload once no build reads it any more. The image is the
+    /// deployment's from here (a rollback never rebuilds). A folder upload's bundle that built is
+    /// kept as its source (Vercel's Source tab) until it's pruned; any other upload goes.
+    async fn settle_upload(self: &Arc<Self>, dep: &str, built: bool) {
+        let id = dep.to_string();
+        let Ok(Some(key)) = self.db(move |s| s.deployment_upload(&id)).await else { return };
+        if built && key.ends_with(".tgz") {
+            let id = dep.to_string();
+            let _ = self.db(move |s| s.keep_source(&id, &key)).await;
+        } else {
+            self.drop_upload(dep, &key).await;
+        }
     }
 
     async fn build_in(self: &Arc<Self>, svc: &ServiceRow, d: &Deployment, log: &LogSink, cancel: CancellationToken, dir: &Path) -> anyhow::Result<(String, Run)> {
@@ -3351,8 +3370,9 @@ impl Apps {
         }
     }
 
-    /// Uploads of owned services that no build will read: superseded or canceled before they
-    /// built, or left by a process that stopped mid-build.
+    /// Uploads of owned services that no build will read: of deploys that ended (canceled,
+    /// replaced or failed, their environment removed) with nobody left who built from them. Each
+    /// minute, on the service's owner; a deleted service's go with it.
     async fn sweep_uploads(self: &Arc<Self>) {
         let Ok(spent) = self.db(|s| s.spent_uploads(100)).await else { return };
         for (_, id, key) in spent.into_iter().filter(|(service, _, _)| self.owns(service)) {

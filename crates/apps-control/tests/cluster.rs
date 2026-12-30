@@ -49,6 +49,8 @@ struct Fleet {
     shared: Option<Arc<Fake>>,
     /// The data products every node reaches (one roll stream for push), else none.
     resources: Option<Arc<dyn Resources>>,
+    /// Where every node reads repos, else nowhere.
+    sources: Option<Arc<dyn apps_control::integrations::Sources>>,
     _dir: tempfile::TempDir,
 }
 
@@ -65,7 +67,7 @@ async fn fleet_on(n: usize, shared: Option<Arc<Fake>>) -> Fleet {
     let project = ws.create("", "acme", "", None).unwrap().id;
     let db = code_sql::Db::open_sqlite(&dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
     let members = roll_cluster::MemoryStore::new();
-    let mut f = Fleet { nodes: Vec::new(), project, ws, db, members, shared, resources: None, _dir: dir };
+    let mut f = Fleet { nodes: Vec::new(), project, ws, db, members, shared, resources: None, sources: None, _dir: dir };
     for i in 0..n {
         f.join(&format!("n{i}")).await;
     }
@@ -90,7 +92,7 @@ impl Fleet {
         let deps = Deps {
             runtime: fake.clone(),
             builder: fake.clone(),
-            sources: None,
+            sources: self.sources.clone(),
             secrets: Arc::new(NoSecrets),
             resources: self.resources.clone().unwrap_or_else(|| Arc::new(NoResources)),
             resolver: Arc::new(StaticDns::default()),
@@ -376,12 +378,12 @@ async fn a_killed_owners_service_moves_to_the_node_left() {
 
 /// A deploy in flight when its owner dies finishes on the node left, from the store: while its new
 /// instance boots (one that's up before the next owner has the service, and one that's up after)
-/// and while it builds (the build ends once the next owner runs it too). The dead node, still
-/// running here as a partitioned process would, can't switch the environment live any more, and
-/// stores no end of a deploy that goes on.
+/// and while it builds (the build ends once the next owner runs it too, or is stopped with the
+/// lease). The dead node, still running here as a partitioned process would, can't switch the
+/// environment live any more, stores no end of a deploy that goes on, and leaves its upload alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deploy_in_flight_on_a_killed_owner_finishes_on_the_node_left() {
-    for (boot, build) in [("1200", None), ("2000", None), ("0", Some("2500"))] {
+    for (boot, build, stopped) in [("1200", None, false), ("2000", None, false), ("0", Some("2500"), false), ("0", Some("2500"), true)] {
         let mut f = fleet(2).await;
         let (id, dep) = match build {
             None => {
@@ -406,7 +408,11 @@ async fn a_deploy_in_flight_on_a_killed_owner_finishes_on_the_node_left() {
         let owner = f.nodes.iter().position(|n| n.apps.deps.cluster.owns(&key)).unwrap();
         let dead = f.nodes.remove(owner);
         dead.server.abort();
-        dead.apps.deps.cluster.fault_kill();
+        // Its lease can't be renewed, and it's told so; or it's never told.
+        match stopped {
+            true => dead.apps.deps.cluster.fault_db(true),
+            false => dead.apps.deps.cluster.fault_kill(),
+        }
         let left = &f.nodes[0];
         let mut d = Value::Null;
         for _ in 0..600 {
@@ -425,6 +431,10 @@ async fn a_deploy_in_flight_on_a_killed_owner_finishes_on_the_node_left() {
         let events = call(&left.api, "GET", "/v1/apps/events", None).await.1;
         if build.is_some() {
             assert_eq!(Fake::count(&dead.fake.counts.creates), 0, "the dead node went no further than its build");
+            // Kept as the deployment's source, by the node that built it in the end.
+            let (a, b) = (dep.clone(), dep.clone());
+            let kept = left.apps.db(move |s| Ok((s.deployment_upload(&a)?, s.deployment_source(&b)?))).await.unwrap();
+            assert!(matches!(&kept, (None, Some(key)) if key.ends_with(".tgz")), "{kept:?}");
         }
         assert!(!events["events"].as_array().unwrap().iter().any(|e| e["kind"] == "deploy.failed"), "nobody was told it failed (boot {boot}, build {build:?}): {events}");
         drop(dead);
@@ -454,6 +464,140 @@ async fn a_deploy_in_flight_that_the_node_before_moved_on_is_run_by_its_owner() 
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(d["status"], "active", "{d}");
+}
+
+/// A deploy whose image is built when its owner dies goes on with that image at the next owner, as
+/// roll.toml has it: nothing is pulled or built again. The upload is its source as ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deploy_in_flight_goes_on_with_the_image_its_dead_owner_built() {
+    let mut f = fleet(2).await;
+    let made = json!({ "project": f.project, "name": "site", "source": {"kind": "upload"}, "variables": {"FAKE_BOOT_MS": "2500"} });
+    let id = call(&f.nodes[0].api, "POST", "/v1/apps/services", Some(made)).await.1["id"].as_str().unwrap().to_string();
+    let files = [("Dockerfile", "FROM alpine:3.20\nCMD [\"./web\"]\n"), ("roll.toml", "[app.run]\nport = 4321\n")];
+    let dep = f.up(&f.nodes[0], &id, &files).await;
+    let path = format!("/v1/apps/services/{id}/environments/production/deploys/{dep}");
+    let mut d = Value::Null;
+    for _ in 0..400 {
+        d = call(&f.nodes[0].api, "GET", &path, None).await.1;
+        if d["status"] == "deploying" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(d["status"], "deploying", "{d}");
+    let image = d["image"].clone();
+    let owner = f.nodes.iter().position(|n| n.apps.owns(&id)).unwrap();
+    let dead = f.nodes.remove(owner);
+    dead.server.abort();
+    dead.apps.deps.cluster.fault_kill();
+    let left = &f.nodes[0];
+    for _ in 0..600 {
+        d = call(&left.api, "GET", &path, None).await.1;
+        if d["status"] == "active" || d["status"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!((d["status"].as_str(), &d["image"]), (Some("active"), &image), "{d}");
+    assert_eq!((Fake::count(&left.fake.counts.builds), Fake::count(&left.fake.counts.pulls)), (0, 0), "nothing built or pulled again");
+    let (a, b) = (dep.clone(), dep.clone());
+    let (port, source) = left.apps.db(move |s| Ok((s.deployment(&a)?.run.port, s.deployment_source(&b)?))).await.unwrap();
+    assert_eq!(port, Some(4321), "as roll.toml says");
+    assert!(source.is_some(), "its source is kept");
+    // An image somebody names is pulled (and checked) as ever, whatever the service's source is.
+    let deploys = path.rsplit_once('/').unwrap().0;
+    let (st, d) = call(&left.api, "POST", deploys, Some(json!({ "image": "nginx:1.27" }))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+    for _ in 0..600 {
+        if Fake::count(&left.fake.counts.pulls) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(Fake::count(&left.fake.counts.pulls), 1);
+    drop(dead);
+}
+
+/// A repo whose host is slow to take the first commit status.
+#[derive(Default)]
+struct SlowHost {
+    /// Statuses asked for so far.
+    asked: std::sync::atomic::AtomicUsize,
+    go: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl apps_control::integrations::Sources for SlowHost {
+    async fn resolve(&self, _repo: &str, _branch: Option<&str>) -> anyhow::Result<apps_control::integrations::Revision> {
+        Ok(apps_control::integrations::Revision { sha: "a1".repeat(20), message: "one".into() })
+    }
+    async fn default_branch(&self, _repo: &str) -> anyhow::Result<String> {
+        Ok("main".into())
+    }
+    async fn revision(&self, repo: &str, _rev: &str) -> anyhow::Result<apps_control::integrations::Revision> {
+        self.resolve(repo, None).await
+    }
+    async fn materialize(&self, _repo: &str, _revision: &str, dir: &std::path::Path) -> anyhow::Result<()> {
+        Ok(std::fs::write(dir.join("Dockerfile"), "FROM alpine:3.20\nCMD [\"./web\"]\n")?)
+    }
+    async fn landings(&self, _after: i64, _limit: usize) -> anyhow::Result<Vec<apps_control::integrations::Landing>> {
+        Ok(Vec::new())
+    }
+    async fn head(&self) -> anyhow::Result<i64> {
+        Ok(0)
+    }
+    async fn set_status(&self, _repo: &str, _sha: &str, _status: &apps_control::integrations::CommitStatus) -> anyhow::Result<()> {
+        if self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            self.go.notified().await;
+        }
+        Ok(())
+    }
+}
+
+/// A node that lost the service while it reported a deploy's begin doesn't begin it any more: the
+/// next owner is rolling it out by then, and its status stays that owner's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deploy_in_flight_isnt_set_back_by_a_node_that_lost_it_first() {
+    let mut f = fleet(0).await;
+    let host = Arc::new(SlowHost::default());
+    f.sources = Some(host.clone());
+    f.join("n0").await;
+    f.join("n1").await;
+    let made = json!({ "project": f.project, "name": "web", "source": {"kind": "repo", "repo": "acme/site"}, "variables": {"FAKE_BOOT_MS": "2500"} });
+    let (st, svc) = call(&f.nodes[0].api, "POST", "/v1/apps/services", Some(made)).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/apps/services/{id}/environments/production/deploys/{}", svc["environments"][0]["latest"]["id"].as_str().unwrap());
+    for _ in 0..400 {
+        // (The first request for a service gives it its owner.)
+        call(&f.nodes[0].api, "GET", &path, None).await;
+        if host.asked.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let owner = f.nodes.iter().position(|n| n.apps.owns(&id)).unwrap();
+    let dead = f.nodes.remove(owner);
+    dead.server.abort();
+    dead.apps.deps.cluster.fault_kill();
+    let left = &f.nodes[0];
+    let mut seen: Vec<String> = Vec::new();
+    for _ in 0..1000 {
+        let status = call(&left.api, "GET", &path, None).await.1["status"].as_str().unwrap_or("").to_string();
+        if status == "deploying" && !seen.contains(&status) {
+            host.go.notify_one();
+        }
+        if seen.last() != Some(&status) {
+            seen.push(status.clone());
+        }
+        if status == "active" || status == "failed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let from = seen.iter().position(|s| s == "deploying").unwrap_or_else(|| panic!("{seen:?}"));
+    assert_eq!(seen[from..], ["deploying", "active"], "{seen:?}");
+    assert_eq!(Fake::count(&dead.fake.counts.builds), 0, "the node that lost it built nothing");
 }
 
 /// A cron run stopped because its node lost the service wasn't canceled by anybody: the node
