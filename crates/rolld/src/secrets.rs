@@ -965,6 +965,7 @@ fn queue_worker(secrets: Arc<Secrets>, cluster: Arc<roll_cluster::Cluster>, queu
 fn sweeper(s: Arc<Secrets>, cluster: Arc<roll_cluster::Cluster>, what: &'static str, pass: fn(&Secrets) -> roll_secrets::Result<roll_secrets::Swept>) {
     tokio::spawn(async move {
         let key = format!("secrets:{what}");
+        code_sql::started().await;
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

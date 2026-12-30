@@ -51,6 +51,8 @@ struct Column {
 pub struct Table {
     name: String,
     columns: Vec<Column>,
+    /// No two rows have the same id.
+    unique: bool,
 }
 
 pub struct Schema {
@@ -129,7 +131,16 @@ pub fn schema(r: &mut Rng) -> Schema {
             format!("{}{prefix}{}", c.name, if r.pct(15) { " DESC" } else { "" })
         };
         let second = columns.iter().zip(&nullable).position(|(c, null)| c.ty != "TEXT" && c.name != "id" && !null);
-        match (r.below(4), second) {
+        let may_be_null = columns.iter().zip(&nullable).position(|(c, null)| c.ty != "TEXT" && *null);
+        // (Without a key at all, and with one that takes several NULLs: rows may be there twice.)
+        let (kind, mut unique) = (r.below(6), true);
+        match (kind, second) {
+            (4 | 5, _) => {
+                unique = false;
+                if let (5, Some(c)) = (kind, may_be_null) {
+                    parts.push(format!("UNIQUE KEY ({})", columns[c].name));
+                }
+            }
             (0, _) => parts.push("UNIQUE KEY (id)".into()),
             (1, Some(c)) => parts.push(format!("PRIMARY KEY ({}, id), UNIQUE KEY (id)", columns[c].name)),
             _ => parts.push("PRIMARY KEY (id)".into()),
@@ -148,9 +159,13 @@ pub fn schema(r: &mut Rng) -> Schema {
         for id in 1..=rows {
             let values: Vec<String> =
                 columns.iter().zip(&nullable).skip(1).map(|(c, null)| value(r, c, *null)).collect();
-            setup.push(format!("INSERT INTO {name} VALUES ({id}, {})", values.join(", ")));
+            let ignore = if kind == 5 { "IGNORE " } else { "" };
+            setup.push(format!("INSERT {ignore}INTO {name} VALUES ({id}, {})", values.join(", ")));
+            if !unique && r.pct(30) {
+                setup.push(setup.last().unwrap().clone());
+            }
         }
-        tables.push(Table { name, columns });
+        tables.push(Table { name, columns, unique });
     }
     Schema { setup, tables }
 }
@@ -306,8 +321,9 @@ impl Gen<'_> {
                 (format!("({}) {alias}", inner.sql), columns)
             } else {
                 let t = self.r.pick(self.tables).clone();
-                if let Some(keys) = &mut keys {
-                    keys.push(format!("{alias}.id"));
+                match &mut keys {
+                    Some(keys) if t.unique => keys.push(format!("{alias}.id")),
+                    _ => keys = None,
                 }
                 let columns: Vec<Seen> = t.columns.iter().map(|c| Seen { sql: format!("{alias}.{}", c.name), kind: c.kind }).collect();
                 (format!("{} {alias}", t.name), columns)

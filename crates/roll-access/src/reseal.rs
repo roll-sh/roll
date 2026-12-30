@@ -145,6 +145,7 @@ impl Access {
         }
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
+            code_sql::started().await;
             loop {
                 let Some(a) = weak.upgrade() else { return };
                 let _ = tokio::task::spawn_blocking(move || {

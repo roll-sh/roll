@@ -126,6 +126,8 @@ pub(crate) struct Server {
     next_try: Mutex<Instant>,
     /// How long a check has: twice what the last answer to one took, and at least [`Patience::check`].
     patient: Mutex<Duration>,
+    /// Whether it takes `client_connection_check_interval`: what the first session heard.
+    pub looks: OnceLock<bool>,
 }
 
 /// How the call of this thread takes it that the server is away.
@@ -208,7 +210,7 @@ pub(crate) struct Wonders {
 
 impl Server {
     pub fn new(name: String, patience: Patience, check: Check) -> Arc<Server> {
-        let s = Arc::new(Server { patience, check, name, answers: AtomicU64::new(0), waiting: AtomicUsize::new(0), looking: AtomicBool::new(false), away: watch::Sender::new(false), is_away: AtomicBool::new(false), gone: Mutex::new(None), next_try: Mutex::new(Instant::now()), patient: Mutex::new(patience.check) });
+        let s = Arc::new(Server { patience, check, name, answers: AtomicU64::new(0), waiting: AtomicUsize::new(0), looking: AtomicBool::new(false), away: watch::Sender::new(false), is_away: AtomicBool::new(false), gone: Mutex::new(None), next_try: Mutex::new(Instant::now()), patient: Mutex::new(patience.check), looks: OnceLock::new() });
         let mut all = SERVERS.lock();
         all.retain(|s| s.strong_count() > 0);
         all.push(Arc::downgrade(&s));
