@@ -826,6 +826,40 @@ fn a_table_isnt_attached_under_a_writer() {
     });
 }
 
+/// A partition isn't attached or made while a statement writes the default one directly, or a table below that: rows that belong in the
+/// new one stayed in the default one, and a search by the key didn't find them. (18.6 refuses the first such row: 23514.)
+#[test]
+fn a_partition_isnt_made_under_a_writer_of_the_default_one() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+        s.query("CREATE FUNCTION f(q text, v int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN IF v = 3 THEN EXECUTE q; END IF; RETURN v; END $$").unwrap();
+        for (below, leaf) in [("", "d"), (" PARTITION BY LIST (z); CREATE TABLE d1 PARTITION OF d DEFAULT", "d1")] {
+            for ddl in ["ALTER TABLE p ATTACH PARTITION n FOR VALUES FROM (0) TO (4)", "CREATE TABLE n2 PARTITION OF p FOR VALUES FROM (0) TO (4)"] {
+                for what in ["INSERT INTO {t} SELECT 6 - f('{q}', g), g FROM generate_series(1, 5) g", "UPDATE {t} SET k = 16 - f('{q}', k - 10)", "DELETE FROM {t} WHERE f('{q}', k - 10) > 9"] {
+                    for t in ["d", leaf] {
+                        s.query(&format!("DROP TABLE IF EXISTS p, n; CREATE TABLE p (k int NOT NULL, z int) PARTITION BY RANGE (k); CREATE TABLE d PARTITION OF p DEFAULT{below}; CREATE TABLE n (k int NOT NULL, z int)")).unwrap();
+                        if !what.starts_with("INSERT") {
+                            s.query("INSERT INTO p SELECT g, g FROM generate_series(11, 15) g").unwrap();
+                        }
+                        let sql = what.replace("{t}", t).replace("{q}", ddl);
+                        assert_eq!(s.query(&sql).unwrap_err().code, "55006", "{sql}");
+                    }
+                }
+                // (Not in the way: who only reads it, who writes another partition, an AFTER trigger.)
+                s.query(&format!("TRUNCATE p; INSERT INTO p SELECT g, g FROM generate_series(11, 15) g; BEGIN; SELECT f('{ddl}', k - 10) FROM d; ROLLBACK")).unwrap();
+                s.query(&format!("CREATE TABLE o PARTITION OF p FOR VALUES FROM (50) TO (60); BEGIN; INSERT INTO o SELECT 50 + f('{ddl}', g) FROM generate_series(1, 5) g; ROLLBACK")).unwrap();
+                s.query(&format!("CREATE OR REPLACE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM f('{ddl}', 3); RETURN NULL; END $$; CREATE TRIGGER t AFTER INSERT ON d FOR EACH STATEMENT EXECUTE FUNCTION tf(); INSERT INTO d VALUES (20, 1)")).unwrap();
+                s.query("INSERT INTO p VALUES (2, 2)").unwrap();
+                assert!(s.query("INSERT INTO d VALUES (2, 2)").is_err_and(|e| e.code == "23514"), "{ddl}");
+            }
+        }
+        drop(s);
+        e.shutdown();
+    });
+}
+
 /// ALTER TABLE parent ADD UNIQUE, PRIMARY KEY or EXCLUDE, by a function that a statement writing a partition calls, is refused (18.6
 /// takes the first and the last): that statement goes on without the new index, which had the first row of five, and duplicates came in.
 #[test]
