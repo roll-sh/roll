@@ -29,9 +29,9 @@ for (const feed of feeds) {
 }
 
 const files = names
-  .filter((n) => /\.(dmg|exe|AppImage|deb)$/.test(n))
+  .filter((n) => /\.(dmg|exe|AppImage|deb|rpm|pacman)$/.test(n))
   .sort()
   .map((name) => ({ name, size: statSync(join(from, name)).size }));
-if (files.length !== 8) throw new Error(`expected 8 downloads, found ${files.map((f) => f.name).join(", ")}`);
+if (files.length !== 12) throw new Error(`expected 12 downloads, found ${files.map((f) => f.name).join(", ")}`);
 writeFileSync(join(out, "latest.json"), JSON.stringify({ version, files }, null, 2) + "\n");
 console.log(`wrote ${version}'s feed to ${out}`);
