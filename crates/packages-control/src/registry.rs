@@ -258,7 +258,10 @@ async fn base(State(pk): S, req: Request) -> Response {
 async fn token(State(pk): S, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let now = pk.now();
-    let ip = parts.extensions.get::<roll_auth::ClientIp>().map(|c| c.0.to_string()).unwrap_or_default();
+    let failed = format!("fail:{}", address(&parts).unwrap_or_default());
+    if pk.limits.count(&failed, now) >= 10 {
+        return too_many(60);
+    }
     // The query, or an OAuth2 form (containerd's `grant_type=password`).
     let mut q: Vec<(String, String)> = parts.uri.query().map(parse_query).unwrap_or_default();
     let mut password = None;
@@ -292,7 +295,7 @@ async fn token(State(pk): S, req: Request) -> Response {
         match pk.credentials.authenticate(secret.as_deref()).await {
             Ok(Some(c)) => c,
             Ok(None) if secret.is_some() => {
-                if !pk.limits.hit(&format!("fail:{ip}"), 10, now) {
+                if !pk.limits.hit(&failed, 10, now) {
                     return too_many(60);
                 }
                 return challenge(&pk, None, false);
@@ -301,7 +304,12 @@ async fn token(State(pk): S, req: Request) -> Response {
             Err(e) => return unavailable(e),
         }
     };
-    if pk.limits.count(&format!("fail:{ip}"), now) >= 10 {
+    let issued_at = chrono::DateTime::from_timestamp_millis(now).unwrap_or_default().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let Some(handle) = caller.handle.clone() else {
+        let t = crate::ANONYMOUS_TOKEN.to_string();
+        return with_version(axum::Json(TokenAnswer { token: t.clone(), access_token: t, expires_in: crate::TOKEN_SECONDS as u64, issued_at }).into_response());
+    };
+    if !pk.limits.hit(&format!("mint:{handle}"), pk.config.mint_rate, now) {
         return too_many(60);
     }
     // Each scope: what the caller may do now, never more than asked (`*` is pull and push).
@@ -314,14 +322,6 @@ async fn token(State(pk): S, req: Request) -> Response {
         };
         granted.push(Granted { name: s.name, actions });
     }
-    let issued_at = chrono::DateTime::from_timestamp_millis(now).unwrap_or_default().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let Some(handle) = caller.handle.clone() else {
-        let t = crate::ANONYMOUS_TOKEN.to_string();
-        return with_version(axum::Json(TokenAnswer { token: t.clone(), access_token: t, expires_in: crate::TOKEN_SECONDS as u64, issued_at }).into_response());
-    };
-    if !pk.limits.hit(&format!("mint:{handle}"), pk.config.mint_rate, now) {
-        return too_many(60);
-    }
     let t = roll_auth::credentials::new_secret(TOKEN_PREFIX);
     let access = serde_json::to_string(&granted).unwrap_or_else(|_| "[]".into());
     let expires = now + crate::TOKEN_SECONDS * 1000;
@@ -329,6 +329,15 @@ async fn token(State(pk): S, req: Request) -> Response {
         return unavailable(e);
     }
     with_version(axum::Json(TokenAnswer { token: t.clone(), access_token: t, expires_in: crate::TOKEN_SECONDS as u64, issued_at }).into_response())
+}
+
+/// Whose requests are counted together: an address, or an IPv6 one's /64, all of which one host has.
+fn address(parts: &Parts) -> Option<String> {
+    let ip = parts.extensions.get::<roll_auth::ClientIp>()?.0.to_canonical();
+    Some(match ip {
+        std::net::IpAddr::V6(v6) => std::net::Ipv6Addr::from_bits(v6.to_bits() >> 64 << 64).to_string(),
+        v4 => v4.to_string(),
+    })
 }
 
 fn too_many(secs: u64) -> Response {
@@ -455,8 +464,8 @@ async fn get_manifest(pk: &Packages, req: Req, name: &str, reference: &str, head
         Err(r) => return r,
     };
     if a.caller.is_anonymous()
-        && let Some(ip) = req.parts.extensions.get::<roll_auth::ClientIp>()
-        && !pk.limits.hit(&format!("anon:{}", ip.0), pk.config.anon_rate, pk.now())
+        && let Some(ip) = address(&req.parts)
+        && !pk.limits.hit(&format!("anon:{ip}"), pk.config.anon_rate, pk.now())
     {
         return too_many(60);
     }
