@@ -14,6 +14,9 @@
 use nosql_types::Dialect;
 use rand::Rng;
 
+/// The longest password that crypt(3)'s formats are made of or compared with. (bcrypt takes the first 72 bytes, however many there are.)
+pub const LONGEST: usize = 1024;
+
 const B64: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
 /// A new hash of `password` in the dialect's format.
@@ -40,7 +43,7 @@ pub fn verify(password: &str, hash: &str, dialect: Dialect) -> bool {
         }
         return bcrypt::verify(password, hash).unwrap_or(false);
     }
-    if dialect == Dialect::Cassandra {
+    if dialect == Dialect::Cassandra || password.len() > LONGEST {
         return false;
     }
     let computed = if let Some(rest) = hash.strip_prefix("$6$") {
@@ -114,6 +117,19 @@ impl Sha {
             Sha::S512 => roll_crypto::sha2::Sha512::digest(data).to_vec(),
         }
     }
+
+    /// Of `data`, `times` one after the other.
+    fn digest_often(self, data: &[u8], times: usize) -> Vec<u8> {
+        fn of<D: roll_crypto::sha2::Digest>(data: &[u8], times: usize) -> Vec<u8> {
+            let mut d = D::new();
+            (0..times).for_each(|_| d.update(data));
+            d.finalize().to_vec()
+        }
+        match self {
+            Sha::S256 => of::<roll_crypto::sha2::Sha256>(data, times),
+            Sha::S512 => of::<roll_crypto::sha2::Sha512>(data, times),
+        }
+    }
 }
 
 /// SHA-crypt (`$5$` / `$6$`).
@@ -141,7 +157,7 @@ fn sha_crypt(pw: &[u8], salt: &str, rounds: Option<u64>, sha: Sha) -> String {
         bits >>= 1;
     }
     let a = sha.digest(&a_in);
-    let dp = sha.digest(&pw.repeat(pw.len()));
+    let dp = sha.digest_often(pw, pw.len());
     let p: Vec<u8> = dp.iter().cycle().take(pw.len()).copied().collect();
     let ds = sha.digest(&salt.repeat(16 + a[0] as usize));
     let s: Vec<u8> = ds.iter().cycle().take(salt.len()).copied().collect();

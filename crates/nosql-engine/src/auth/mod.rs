@@ -113,7 +113,7 @@ pub async fn set_password(db: &Arc<Database>, role: &str, password: &str) -> Res
     if !s.exists(role) {
         return Ok(false);
     }
-    let h = hash_password(db, password).await;
+    let h = hash_password(db, password).await?;
     store_hash(db, &s, role, &h).await?;
     store::reload(db).await?;
     db.auth.caches.invalidate(role);
@@ -168,14 +168,17 @@ async fn only_password_of(
     roles.compact_major().await.map_err(failed)
 }
 
-/// A new hash of `password` in the dialect's format, computed off the async workers.
-pub(crate) async fn hash_password(db: &Database, password: &str) -> String {
-    new_hash(
+/// A new hash of `password` in the dialect's format, computed off the async workers. One that nobody could log in with is refused.
+pub(crate) async fn hash_password(db: &Database, password: &str) -> Result<String> {
+    if db.dialect() == Dialect::Scylla && password.len() > hash::LONGEST {
+        return Err(m::password_too_long(hash::LONGEST));
+    }
+    Ok(new_hash(
         password,
         db.dialect(),
         db.settings().auth_bcrypt_log2_rounds,
     )
-    .await
+    .await)
 }
 
 /// A new hash of `password` for a database that isn't open.
@@ -219,7 +222,7 @@ pub async fn bootstrap(db: &Arc<Database>) -> Result<()> {
     if let Some(su) = &db.cfg.superuser
         && !s.exists(&su.name)
     {
-        let h = hash_password(db, &su.password).await;
+        let h = hash_password(db, &su.password).await?;
         store::apply(
             db,
             vec![Write::new(
