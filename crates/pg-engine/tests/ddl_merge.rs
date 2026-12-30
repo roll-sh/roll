@@ -1284,6 +1284,33 @@ fn a_catalog_without_the_same_partitions_has_the_same_version() {
     assert_eq!(versions.len(), 6);
 }
 
+/// A superuser's bound SELECT over an aggregate whose final function its weaker owner has made SECURITY DEFINER since: the new body never runs
+/// with the superuser's rights. (18.6 runs the old one, as the transaction has taken no lock since the Bind.)
+#[test]
+fn an_aggregates_new_definer_function_never_runs_as_a_stronger_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_engine, srv) = open(dir.path());
+    let (mut a, mut b) = (srv.connect("postgres"), srv.connect("postgres"));
+    let fin = |tag: &str, more: &str| format!("CREATE OR REPLACE FUNCTION fin(bigint) RETURNS text LANGUAGE plpgsql {more} AS 'BEGIN RETURN ''{tag} '' || current_user; END'");
+    run(&mut b, "CREATE ROLE weaker; CREATE TABLE rows (k int); INSERT INTO rows VALUES (1), (2)");
+    run(&mut b, &fin("old", ""));
+    run(&mut b, "ALTER FUNCTION fin(bigint) OWNER TO weaker; CREATE AGGREGATE tot(int) (SFUNC = int4_sum, STYPE = bigint, INITCOND = 0, FINALFUNC = fin)");
+    let step = |a: &mut PgClient, s: &str| {
+        a.send_step(s).unwrap();
+        line(&a.results().unwrap())
+    };
+    assert_eq!(step(&mut a, "\\parse s SELECT tot(k) FROM rows"), "");
+    run(&mut a, "BEGIN");
+    assert_eq!(step(&mut a, "\\bind s p"), "");
+    assert_eq!(step(&mut a, "\\sync"), "");
+    run(&mut b, &fin("new", "SECURITY DEFINER"));
+    let said = step(&mut a, "\\execute p");
+    assert!(["old postgres", "new weaker"].contains(&said.as_str()), "the final function said {said:?}");
+    assert_eq!(step(&mut a, "\\sync"), "");
+    run(&mut a, "COMMIT");
+    assert_eq!(ask(&mut a, "SELECT tot(k) FROM rows"), "new weaker");
+}
+
 /// A bound UPDATE is planned again at its Execute, for a partition that another session has attached since, and waits for that one's
 /// lock: a function that is given a SET clause meanwhile runs under the settings of the call, as the plan's other calls do.
 #[test]

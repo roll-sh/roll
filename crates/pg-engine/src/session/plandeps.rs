@@ -253,26 +253,35 @@ impl Started {
         Started { bound: Some(was.clone()), began: None, writes }
     }
 
-    /// Function `now`, called where the plan has `f`.
-    pub fn called_as(&self, f: &Function, now: &Arc<Function>) -> Arc<Function> {
+    /// Function `now`, called where the plan has `f`. `above`: whether the caller has all the rights of a role.
+    pub fn called_as(&self, f: &Function, now: &Arc<Function>, above: impl FnOnce(u32) -> bool) -> Arc<Function> {
         let began = self.began.as_ref().filter(|_| self.writes);
-        as_set_up(began.and_then(|c| c.functions.get(&f.oid)).map_or(f, |then| then), now)
+        as_set_up(began.and_then(|c| c.functions.get(&f.oid)).map_or(f, |then| then), now, |owner| self.writes && above(owner))
+    }
+
+    /// The same where the plan is made anew. A SELECT's too, if the transaction hadn't heard of `now`: 18.6 has the old one there.
+    pub fn bound_as(&self, f: &Function, now: &Arc<Function>, above: impl FnOnce(u32) -> bool) -> Arc<Function> {
+        match &self.began {
+            None => as_set_up(f, now, above),
+            Some(_) => self.called_as(f, now, above),
+        }
     }
 
     /// Function `now`, called by what is bound while the statement runs (in a function's body, a partition's trigger), if that isn't it.
-    pub fn called_within(&self, now: &Arc<Function>) -> Option<Arc<Function>> {
+    pub fn called_within(&self, now: &Arc<Function>, above: impl FnOnce(u32) -> bool) -> Option<Arc<Function>> {
         let known = |c: &Option<Arc<Catalog>>| c.as_ref().and_then(|c| c.functions.get(&now.oid)).cloned();
-        let f = as_set_up(&*known(&self.began).or_else(|| known(&self.bound))?, now);
+        let f = as_set_up(&*known(&self.began).or_else(|| known(&self.bound))?, now, above);
         (!Arc::ptr_eq(&f, now)).then_some(f)
     }
 }
 
 /// Function `now` by a call that was set up with `then`. One that had SECURITY DEFINER or a SET clause then is looked up at the call,
 /// with its rights, owner and settings. Any other runs its body as it is by now, but as the caller and under the caller's settings,
-/// whatever the function says by now.
-fn as_set_up(then: &Function, now: &Arc<Function>) -> Arc<Function> {
+/// whatever the function says by now. But not where that is more than its owner may (`above`): then SECURITY DEFINER takes rights away, and
+/// it runs as its owner. (18.6 does, or it runs the old body. The calls of a SELECT or an INSERT it has set up at the Bind, as the caller's.)
+fn as_set_up(then: &Function, now: &Arc<Function>, above: impl FnOnce(u32) -> bool) -> Arc<Function> {
     let looked_up = then.security_definer || !then.config.is_empty();
-    match looked_up || !now.security_definer && now.config.is_empty() {
+    match looked_up || !now.security_definer && now.config.is_empty() || now.security_definer && above(now.owner) {
         true => now.clone(),
         false => Arc::new(Function { security_definer: false, config: Vec::new(), ..(**now).clone() }),
     }

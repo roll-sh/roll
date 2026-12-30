@@ -2366,6 +2366,56 @@ s1: DROP TABLE seen, other, said
 s1: DROP ROLE replaced_owner
   s1 <- ok
 F1
+== a function that another session makes SECURITY DEFINER runs as its owner where the caller has all of the owner's rights and more
+s1: CREATE ROLE weaker_owner
+  s1 <- ok
+s1: CREATE TABLE said(a int, x text)
+  s1 <- ok
+s1: INSERT INTO said VALUES (1, '')
+  s1 <- ok
+s1: CREATE FUNCTION public.who() RETURNS text LANGUAGE plpgsql AS 'BEGIN RETURN ''old '' || current_user; END'
+  s1 <- ok
+s1: CREATE FUNCTION public.calls_who(a int) RETURNS text LANGUAGE plpgsql AS 'BEGIN RETURN public.who(); END'
+  s1 <- ok
+s1: ALTER FUNCTION public.who() OWNER TO weaker_owner
+  s1 <- ok
+s2: BEGIN
+  s2 <- ok
+s2: \parse a UPDATE said SET x = public.who() WHERE a = 1 RETURNING x
+  s2 <- ok
+s2: \bind a pa
+  s2 <- ok
+s2: \sync
+  s2 <- ok
+s3: BEGIN
+  s3 <- ok
+s3: \parse b SELECT public.calls_who(1)
+  s3 <- ok
+s3: \bind b pb
+  s3 <- ok
+s3: \sync
+  s3 <- ok
+s1: CREATE OR REPLACE FUNCTION public.who() RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS 'BEGIN RETURN ''new '' || current_user; END'
+  s1 <- ok
+s2: \execute pa
+  s2 <- new weaker_owner
+s2: \sync
+  s2 <- ok
+s2: COMMIT
+  s2 <- ok
+s3: \execute pb
+  s3 <- new weaker_owner
+s3: \sync
+  s3 <- ok
+s3: COMMIT
+  s3 <- ok
+s1: DROP FUNCTION public.calls_who, public.who
+  s1 <- ok
+s1: DROP TABLE said
+  s1 <- ok
+s1: DROP ROLE weaker_owner
+  s1 <- ok
+F1
 == a bound statement runs the plan it was bound with when the transaction itself replaces or drops a function: what is inlined or folded stays, what is called is the new one
 s1: CREATE TABLE kept(a int, b int)
   s1 <- ok

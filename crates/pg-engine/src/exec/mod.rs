@@ -1876,7 +1876,7 @@ impl<'a> ExecCtx<'a> {
     /// `f` as `cat` has it, if that is another. An error if it has none.
     pub fn function_in(&self, cat: &Catalog, f: &Arc<crate::catalog::Function>) -> Result<Option<Arc<crate::catalog::Function>>> {
         match cat.functions.get(&f.oid) {
-            Some(now) => Ok(Some(now).filter(|now| !Arc::ptr_eq(now, f)).map(|now| self.sess.started.borrow().called_as(f, now))),
+            Some(now) => Ok(Some(now).filter(|now| !Arc::ptr_eq(now, f)).map(|now| self.sess.started.borrow().called_as(f, now, |owner| self.caller_is_above(owner)))),
             None if f.oid >= crate::catalog::FIRST_USER_OID => Err(crate::error::internal(format!("cache lookup failed for function {}", f.oid))),
             None => Ok(None),
         }
@@ -1889,7 +1889,13 @@ impl<'a> ExecCtx<'a> {
         if plain || !self.sess.definer.borrow().is_empty() || self.txn.borrow().own_function(f.oid).is_some() {
             return None;
         }
-        self.sess.started.borrow().called_within(f)
+        self.sess.started.borrow().called_within(f, |owner| self.caller_is_above(owner))
+    }
+
+    /// Whether the current user has all the rights of role `owner`.
+    fn caller_is_above(&self, owner: u32) -> bool {
+        let db_owner = self.db_owner();
+        self.with_catalog(|cat| cat.has_privs_of_role(self.current_user(), owner, db_owner))
     }
 
     /// Whether the plan's own calls run, of a portal's statement whose catalog has changed since its Bind.
@@ -1913,7 +1919,7 @@ impl<'a> ExecCtx<'a> {
     /// Function `f`, found for a call that is bound now, as the call runs it (`SessionState::functions_as`).
     pub fn function_to_call(&self, f: Arc<crate::catalog::Function>) -> Arc<crate::catalog::Function> {
         match self.sess.functions_as.borrow().as_ref().filter(|_| self.sess.within.get() == 0) {
-            Some((was, started)) => was.functions.get(&f.oid).map_or_else(|| f.clone(), |was| started.called_as(was, &f)),
+            Some((was, started)) => was.functions.get(&f.oid).map_or_else(|| f.clone(), |was| started.bound_as(was, &f, |owner| self.caller_is_above(owner))),
             None => f,
         }
     }
