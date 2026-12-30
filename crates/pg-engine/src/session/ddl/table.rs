@@ -4935,7 +4935,10 @@ impl Ddl<'_, '_> {
             } else {
                 c.ty.clone()
             };
-            collations.push(b.stored_collation(c, &ty, true)?);
+            // (The type's own said, where the column's domain has another: a column of a domain without a COLLATE has the domain's.)
+            let other = || c.domain.filter(|_| ty.collatable()).and_then(|d| b.cat.typcollation(d));
+            let own = || other().map(|_| ty.default_collation().unwrap_or("default").to_string());
+            collations.push(b.stored_collation(c, &ty, true)?.or_else(own));
         }
         // (DefineRelation: who may make it there.)
         self.check_on_commit(into.on_commit, rv)?;

@@ -9786,6 +9786,20 @@ impl Binder<'_, '_> {
             && let Some(e) = inline_scalar(&plan, &coerced)
             && let Some(e) = self.under_call(&fdef, &coerced, e)
         {
+            // (Of the type the function returns: the body's domain isn't the call's, inline_function's RelabelType.)
+            if fdef.ret_domain.is_none() && self.declared_domain(&e).is_some() {
+                let ty = e.ty();
+                let coll = self.collation_of(&e).ok();
+                let e = match e {
+                    // (Of a domain that checks nothing: the value itself, under the collation it had there.)
+                    Expr::CoerceToDomain(x, d) if super::optimize::free_any(&d) => match coll {
+                        Some(super::Coll::Implicit(c)) if self.collation_of(&x).ok() != Some(super::Coll::Implicit(c.clone())) => Box::new(Expr::Collate(x, c, super::IMPLICIT_COLLATE)),
+                        _ => x,
+                    },
+                    e => Box::new(e),
+                };
+                return Ok(Expr::Relabel(e, ty));
+            }
             return Ok(e);
         }
         // A call that isn't inlined plans its body on its own: the body's relations aren't

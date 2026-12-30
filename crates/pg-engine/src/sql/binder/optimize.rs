@@ -726,7 +726,7 @@ fn strip_free_domains(e: Expr) -> Expr {
 
 /// A coercion to a domain (or an array of one) that checks nothing: a relabel to 18.6's
 /// planner.
-fn free_any(d: &crate::sql::expr::DomainCoerce) -> bool {
+pub(super) fn free_any(d: &crate::sql::expr::DomainCoerce) -> bool {
     !d.tag && !d.not_null && d.checks.is_empty() && d.base.is_none() && d.fields.is_empty()
 }
 
