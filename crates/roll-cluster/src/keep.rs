@@ -6,7 +6,7 @@ use crate::Cluster;
 use axum::body::{Body, HttpBody};
 use axum::extract::Request;
 use axum::http::request::Parts;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::body::{Frame, SizeHint};
 use std::pin::Pin;
@@ -120,7 +120,7 @@ pub(crate) enum Filled {
 
 /// Read `body`, of up to `most` bytes, for as long as [`ARRIVES`].
 pub(crate) async fn fill(mut body: Body, most: usize) -> Result<Filled, axum::Error> {
-    let (mut read, until) = (BytesMut::new(), tokio::time::Instant::now() + ARRIVES);
+    let (mut read, until) = (Vec::new(), tokio::time::Instant::now() + ARRIVES);
     loop {
         match tokio::time::timeout_at(until, body.frame()).await {
             Ok(Some(frame)) => {
@@ -128,15 +128,32 @@ pub(crate) async fn fill(mut body: Body, most: usize) -> Result<Filled, axum::Er
                 if data.len() > most - read.len() {
                     return Err(axum::Error::new(std::io::Error::other("the body is longer than it may be")));
                 }
-                read.extend_from_slice(&data);
+                add(&mut read, &data, most);
             }
-            Ok(None) => return Ok(Filled::Whole(read.freeze())),
-            Err(_) => return Ok(Filled::Partly(Body::new(Begun { first: read.freeze(), rest: body }))),
+            Ok(None) => return Ok(Filled::Whole(exact(read))),
+            Err(_) => return Ok(Filled::Partly(Body::new(Begun { first: exact(read), rest: body }))),
         }
     }
 }
 
-/// A body of which the beginning has been read. It doesn't say how long it is: nobody down the way is to begin to keep it again.
+/// `more`, which is copied: a small piece may hold on to all that was read from the connection with it. There is never room for more than
+/// `most`, which is what its place counts.
+fn add(read: &mut Vec<u8>, more: &[u8], most: usize) {
+    let needs = read.len() + more.len();
+    if needs > read.capacity() {
+        let room = needs.max(read.capacity().saturating_mul(2).min(most));
+        read.reserve_exact(room - read.len());
+    }
+    read.extend_from_slice(more);
+}
+
+fn exact(mut read: Vec<u8>) -> Bytes {
+    read.shrink_to_fit();
+    read.into()
+}
+
+/// A body of which the beginning has been read. It doesn't say how long it is, so that it isn't kept again here. (Its request may still
+/// say so: then it's forwarded with that, as any that is passed on.)
 struct Begun {
     first: Bytes,
     rest: Body,
@@ -221,6 +238,22 @@ impl Drop for Passed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_read_takes_no_more_than_its_place() {
+        for (most, piece) in [(2_100_000, 8_000), (100, 1), (4 << 20, 1_000_003)] {
+            let mut read = Vec::new();
+            while read.len() < most {
+                let n = piece.min(most - read.len());
+                add(&mut read, &vec![7; n], most);
+                assert!(read.capacity() <= most, "{} for {most}", read.capacity());
+            }
+        }
+        let mut read = Vec::new();
+        add(&mut read, &[7; 10], 4 << 20);
+        add(&mut read, &[7; 1], 4 << 20);
+        assert!(read.capacity() < 100 && exact(read) == [7; 11][..]);
+    }
 
     #[test]
     fn large_ones_leave_room_for_small_ones() {
