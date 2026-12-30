@@ -5,7 +5,7 @@ use crate::engine::{Interrupt, SqlError};
 use budget::{Budget, Full, Hold, Who};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::time::Instant as Until;
@@ -178,8 +178,8 @@ pub(crate) struct Handle {
     /// The name, and the account's id. COM_CHANGE_USER changes them.
     pub user: Mutex<(String, u64)>,
     pub close: CancellationToken,
-    /// Its session holds the database open.
-    pub awake: AtomicBool,
+    /// Its session holds the database open, since the round of this number ([`crate::Lease::round`]). 0: it doesn't.
+    pub awake: AtomicU32,
     /// Its session, asleep since then.
     pub asleep: Mutex<Option<(Instant, Arc<Asleep>)>>,
     now: Mutex<Now>,
@@ -289,9 +289,14 @@ impl Connections {
         true
     }
 
-    /// Close the connections of everybody or one user, all or just those whose session is awake.
-    pub(crate) fn shut(&self, user: Option<&str>, awake: bool, why: Why) {
-        self.shut_if(why, |h| user.is_none_or(|u| h.user.lock().0 == u) && (!awake || h.awake.load(Ordering::SeqCst)));
+    /// Close the connections of everybody or one user.
+    pub(crate) fn shut(&self, user: Option<&str>, why: Why) {
+        self.shut_if(why, |h| user.is_none_or(|u| h.user.lock().0 == u));
+    }
+
+    /// Close those whose session is awake, since this round or an earlier one.
+    pub(crate) fn shut_awake(&self, round: u32, why: Why) {
+        self.shut_if(why, |h| (1..=round).contains(&h.awake.load(Ordering::SeqCst)));
     }
 
     pub(crate) fn shut_if(&self, why: Why, which: impl Fn(&Handle) -> bool) {
@@ -301,7 +306,7 @@ impl Connections {
 
     /// Close those whose session is awake, holding something, and whose client says nothing for so long.
     pub(crate) fn shut_idle(&self, long: Duration, why: Why) {
-        self.by_id.lock().values().filter(|h| h.awake.load(Ordering::SeqCst)).for_each(|h| h.shut_idle(long, why));
+        self.by_id.lock().values().filter(|h| h.awake.load(Ordering::SeqCst) > 0).for_each(|h| h.shut_idle(long, why));
     }
 
     pub fn count(&self) -> usize {
@@ -317,7 +322,7 @@ impl Connections {
             return Err(too_many());
         }
         few(&map, id, user, account, most)?;
-        let handle = Arc::new(Handle { id, user: Mutex::new((user.to_string(), account)), close, awake: AtomicBool::new(false), asleep: Mutex::default(), now: Mutex::default() });
+        let handle = Arc::new(Handle { id, user: Mutex::new((user.to_string(), account)), close, awake: AtomicU32::new(0), asleep: Mutex::default(), now: Mutex::default() });
         let place = self.budgets.connections.take(&self.who.lock(), 1).map_err(|_| too_many())?;
         map.insert(id, handle.clone());
         drop(map);

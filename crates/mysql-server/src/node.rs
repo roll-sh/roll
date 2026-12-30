@@ -221,6 +221,11 @@ impl<E: Engine> Lease<E> {
         self.round.over.cancelled().await
     }
 
+    /// Which of the database's rounds this is of.
+    pub(crate) fn round(&self) -> u32 {
+        self.round.number
+    }
+
     /// The database's stay here, which is over once this can't be upgraded. `None`: nobody else serves it.
     pub(crate) fn tenure(&self) -> Option<Weak<dyn Tenure>> {
         self.tenure.clone()
@@ -257,10 +262,18 @@ struct Slot<E: Engine> {
 /// Those who began to use a loaded database, until it was to leave this node: whoever holds it open holds
 /// their round. When it can't leave yet, others begin another ([`Node::clear`]).
 struct Round {
+    /// From 1 on.
+    number: u32,
     /// Nobody new uses the database here, and who can lets go of it.
     leaving: CancellationToken,
-    /// And everybody else too: the same for all rounds.
+    /// And everybody else of this round too.
     over: CancellationToken,
+}
+
+impl Round {
+    fn new(number: u32) -> Arc<Round> {
+        Arc::new(Round { number, leaving: CancellationToken::new(), over: CancellationToken::new() })
+    }
 }
 
 enum State<E: Engine> {
@@ -289,7 +302,7 @@ impl<E: Engine> Slot<E> {
     async fn let_in(&self) -> Option<Weak<Round>> {
         let mut state = self.state.lock().await;
         let State::Open { round, .. } = &mut *state else { return None };
-        let next = Arc::new(Round { leaving: CancellationToken::new(), over: round.over.clone() });
+        let next = Round::new(round.number + 1);
         Some(Arc::downgrade(&std::mem::replace(round, next)))
     }
 }
@@ -423,7 +436,7 @@ impl<E: Engine> Node<E> {
             }
         };
         tracing::info!(db = slot.id, ms = began.elapsed().as_millis() as u64, "mysql: database loaded");
-        let (round, closed) = (Arc::new(Round { leaving: CancellationToken::new(), over: CancellationToken::new() }), CancellationToken::new());
+        let (round, closed) = (Round::new(1), CancellationToken::new());
         let ending = tenure.as_ref().map(|t| t.ending());
         let lease = self.lease(slot, &db, &round, tenure.as_ref());
         let (node, watched, watching, done) = (self.clone(), slot.clone(), Arc::downgrade(&db), closed.clone());
@@ -519,8 +532,9 @@ impl<E: Engine> Node<E> {
     /// Nobody begins anything, and who has nothing open sleeps, to wake there. That takes milliseconds. If somebody is
     /// in the middle of something for longer, the others don't wait for all of it: after a tenth of `grace` they go
     /// on here as ever, for most of the rest. Then nobody begins anything again, and what isn't over with `grace` is
-    /// closed. (Sooner, if its client is silent for `idle_grace`.) If what was in the way is over before that, it's tried
-    /// once more, for a moment.
+    /// closed. (Sooner, if its client is silent for `idle_grace`.) First what was in the way from the beginning: the others
+    /// may wait for its locks, and end well then. If all that was in the way is over before that, it's tried once more, for a
+    /// moment.
     ///
     /// Nobody has any time if it is another node's already.
     async fn clear(&self, slot: &Arc<Slot<E>>, tenure: Option<Weak<dyn Tenure>>) {
@@ -533,6 +547,7 @@ impl<E: Engine> Node<E> {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         let (mut tries, last) = ([grace / 10, grace / 40].into_iter(), grace * 4 / 5);
+        let mut earlier = Vec::new();
         loop {
             slot.turn_away().await;
             let until = tries.next().map(|long| began.elapsed() + long).filter(|until| *until < last).unwrap_or(grace);
@@ -545,6 +560,19 @@ impl<E: Engine> Node<E> {
             let Some(in_the_way) = slot.let_in().await else { return };
             while goes_on() && began.elapsed() < last && (tries.len() == 0 || in_the_way.strong_count() > 0) {
                 a_moment().await;
+            }
+            earlier.push(in_the_way);
+        }
+        if goes_on() && !earlier.is_empty() {
+            for round in earlier.iter().filter_map(Weak::upgrade) {
+                round.over.cancel();
+            }
+            if let Some(c) = self.peers.get(&slot.id) {
+                // (Rounds count from 1.)
+                c.shut_awake(earlier.len() as u32, Why::Shutdown);
+            }
+            while goes_on() && began.elapsed() < grace + grace / 10 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
         if slot.uses.load(Ordering::SeqCst) > 0 {
@@ -579,14 +607,14 @@ impl<E: Engine> Node<E> {
     /// Close the connections that hold a database open; those asleep stay.
     fn disconnect_awake(&self, id: &str, why: Why) {
         if let Some(c) = self.peers.get(id) {
-            c.shut(None, true, why);
+            c.shut_awake(u32::MAX, why);
         }
     }
 
     /// Close every connection of a database, or of one of its users (deleted, say).
     pub fn disconnect(&self, id: &str, user: Option<&str>) {
         if let Some(c) = self.peers.get(id) {
-            c.shut(user, false, Why::Killed);
+            c.shut(user, Why::Killed);
         }
     }
 
@@ -617,7 +645,7 @@ impl<E: Engine> Node<E> {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         for c in self.peers.all() {
-            c.shut(None, false, Why::Shutdown);
+            c.shut(None, Why::Shutdown);
         }
         let slots: Vec<_> = self.loaded.lock().values().cloned().collect();
         futures::stream::iter(slots)

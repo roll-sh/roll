@@ -199,6 +199,12 @@ async fn pair(name: &str) -> (Arc<World>, Vec<Machine>, String, String) {
     pair_in(World::new(name, 1, Faults { latency: MS * 5, ..Default::default() })).await
 }
 
+/// As on a real node, where a lease waits for longer than statements and transactions may go on.
+async fn patient_pair(name: &str) -> (Arc<World>, Vec<Machine>, String, String) {
+    let w = World::new(name, 1, Faults { latency: MS * 5, ..Default::default() });
+    pair_in(Arc::new(World { waits: MS * 10_000, ..Arc::into_inner(w).unwrap() })).await
+}
+
 async fn pair_in(w: Arc<World>) -> (Arc<World>, Vec<Machine>, String, String) {
     let all = vec![w.start("node-a").await, w.start("node-b").await];
     // (One that knows of no other takes every database for its own, and hands half of them over when it does.)
@@ -219,7 +225,7 @@ async fn rows(c: &mut Conn) -> Vec<i64> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transaction_that_is_open_when_its_database_moves() {
-    let (_w, all, id, url) = pair("mysql_open_tx").await;
+    let (_w, all, id, url) = patient_pair("mysql_open_tx").await;
     // One that ends in time is stored, and found at the next owner.
     let at = owner(&all, &id).await;
     let mut c = all[at].node.connect(&url).await.unwrap();
@@ -230,7 +236,7 @@ async fn a_transaction_that_is_open_when_its_database_moves() {
     for m in &all {
         assert_eq!(rows(&mut m.node.connect(&url).await.unwrap()).await, [1]);
     }
-    // One that doesn't is undone, its client told, and nobody waits for its locks.
+    // One that doesn't is undone, its client told, and who waits for its locks gets them.
     let at = owner(&all, &id).await;
     let mut c = all[at].node.connect(&url).await.unwrap();
     c.query_drop("BEGIN").await.unwrap();
@@ -246,9 +252,7 @@ async fn a_transaction_that_is_open_when_its_database_moves() {
 /// where it still is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn who_comes_by_another_node_while_a_move_waits_is_served() {
-    let world = World::new("mysql_move_waits", 1, Faults { latency: MS * 5, ..Default::default() });
-    let world = Arc::new(World { waits: MS * 10_000, ..Arc::into_inner(world).unwrap() });
-    let (_w, all, id, url) = pair_in(world).await;
+    let (_w, all, id, url) = patient_pair("mysql_move_waits").await;
     let at = owner(&all, &id).await;
     let mut c = all[at].node.connect(&url).await.unwrap();
     c.query_drop("BEGIN").await.unwrap();
