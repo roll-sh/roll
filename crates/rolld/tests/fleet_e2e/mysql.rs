@@ -422,6 +422,10 @@ const SWAP_PROTOCOL: &str = "roll-swap-protocol-2";
 /// RST, and a swap of every node to another build. Beside the pools here, those of other languages' drivers write ([`Driver`]).
 pub async fn alone(w: &Arc<World>, ddb: &aws_sdk_dynamodb::Client) {
     let mut tl = Timeline { lines: Vec::new() };
+    // (Not while a node is to go silent.)
+    if docker_try(&["image", "inspect", &net_image()]).is_none() {
+        docker(&["pull", "-q", &net_image()]);
+    }
     storm(w, ddb, &mut tl).await;
 
     let s = setup(w, PATIENCE).await;
@@ -531,10 +535,15 @@ async fn storm(w: &Arc<World>, ddb: &aws_sdk_dynamodb::Client, tl: &mut Timeline
     }
 }
 
+/// Something with iptables.
+fn net_image() -> String {
+    std::env::var("ROLL_E2E_NET_IMAGE").unwrap_or_else(|_| "nicolaka/netshoot:latest".into())
+}
+
 /// Node `i` hears nothing and nobody hears it, and its processes go on: a machine that is gone, as the others see it. From a container that
 /// shares this node's network and nothing else.
 fn silent(i: usize, is: bool) {
-    let image = std::env::var("ROLL_E2E_NET_IMAGE").unwrap_or_else(|_| "nicolaka/netshoot:latest".into());
+    let image = net_image();
     let rules = if is { "iptables -A OUTPUT -j DROP && iptables -A INPUT -j DROP" } else { "iptables -F OUTPUT && iptables -F INPUT" };
     docker(&["run", "--rm", "--network", &format!("container:{}", container(i)), "--cap-add", "NET_ADMIN", "--entrypoint", "sh", &image, "-c", rules]);
 }
