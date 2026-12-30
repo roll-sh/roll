@@ -13,10 +13,9 @@ import type { User } from "./accounts-api";
 import type { CodeInfo, Repo } from "./code-api";
 import { codeCall } from "./code-call";
 import { getToken, subscribeToken } from "./code-token";
-import { drawnSignedIn } from "./public-pages";
 import { canWrite, isAdmin } from "./code-perms";
 import { ROLL_API } from "./roll-api";
-import { hintIn } from "./signed-in-hint";
+import { useSignedInHere } from "./signed-in-here";
 
 export type Viewer =
   | { status: "anonymous" }
@@ -77,14 +76,11 @@ function subscribe(l: () => void) {
   return () => listeners.delete(l);
 }
 
-const noop = () => () => {};
-
 /** The viewer, kept current: sign-in and sign-out here or in another tab show at once. */
 export function useViewer(): Viewer {
   const session = useSession();
   const token = useSyncExternalStore(subscribeToken, () => getToken() ?? null, () => null);
-  // On the server and while hydrating, the request's hint; then this browser's cookie.
-  const hinted = useSyncExternalStore(noop, () => hintIn(document.cookie), drawnSignedIn);
+  const hinted = useSignedInHere();
   const known = useSyncExternalStore(subscribe, () => info, () => undefined);
   const someone = session.status === "signed_in" || Boolean(token);
   useEffect(() => {

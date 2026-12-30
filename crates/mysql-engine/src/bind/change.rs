@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::catalog;
-use crate::plan::{Lock, Order, Wait};
+use crate::plan::{Lock, Order, Origin, Wait};
 use crate::planner::{self, From, Item};
 use super::parts::{put_part, put_parts};
 use crate::typing;
@@ -442,7 +442,7 @@ impl Binder<'_> {
         let (root, mut tables) = bound?;
         self.all_found()?;
         // Only how many there are counts here: each slot is a column.
-        let column = Output { name: String::new(), ty: Type::new(mysql_types::Kind::Null), strength: mysql_types::Coercibility::Ignorable, nullable: true, source: None };
+        let column = Output { name: String::new(), ty: Type::new(mysql_types::Kind::Null), strength: mysql_types::Coercibility::Ignorable, nullable: true, source: None, origin: Origin::Computed };
         let query = Query::new(root, b.width, vec![column; b.width], b.subqueries.into());
         if let Some(t) = tables.iter().find(|t| self.reread.iter().any(|(id, _)| *id == t.table.id)) {
             return Err(reads_target(&t.table).into());

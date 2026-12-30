@@ -442,7 +442,7 @@ fn unify2(a: &Type, b: &Type, collation: Collation) -> Type {
             3 => Kind::MediumInt,
             4 => Kind::Int,
             5 => Kind::BigInt,
-            _ => return Type::decimal(20, 0),
+            _ => return Type::decimal(digits(a).0.max(digits(b).0), 0),
         };
         return Type { length: a.length.max(b.length), ..Type::new(kind) };
     }

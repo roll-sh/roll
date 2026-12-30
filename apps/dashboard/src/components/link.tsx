@@ -2,6 +2,7 @@ import { Link as RouterLink, type LinkComponentProps } from "@tanstack/react-rou
 import { useContext, type MouseEvent } from "react";
 import { PanelLinks, isExpandedPage, openTeammate, panelViewOf } from "@/lib/bots-panel";
 import { parseSearch } from "@/lib/search";
+import { hintIn } from "@/lib/signed-in-hint";
 
 type Props = Omit<LinkComponentProps<"a">, "to" | "href" | "search" | "hash" | "params" | "from"> & { href: string };
 
@@ -21,7 +22,15 @@ export function Link({ href, onClick, ...props }: Props) {
   const target = href.startsWith("?") ? { to: ".", search: parseSearch(href) } : { href };
   const click = (e: MouseEvent<HTMLAnchorElement>) => {
     onClick?.(e);
-    if (!shell || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || props.target === "_blank") return;
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || props.target === "_blank") return;
+    // Signed in, the marketing page is loaded whole: Safari reloads one the router opened as if its
+    // address had been typed, and that goes to the app (`homeOrApp`, lib/public-pages.ts).
+    if (href === "/" && window.location.pathname !== "/" && hintIn(document.cookie)) {
+      e.preventDefault();
+      window.location.assign("/");
+      return;
+    }
+    if (!shell) return;
     if (isExpandedPage(window.location.pathname)) return;
     const view = panelViewOf(href);
     if (!view) return;

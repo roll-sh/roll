@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tenant_control::api::{Body, Params, on_owner, project_of, routes, view, with};
+use tenant_control::api::{Body, Params, on_owner, project_of, routes, view, whole, with};
 use tenant_control::sql::MAX_STATEMENTS;
 use tenant_control::{Database, Error, HISTORY_DAYS, MAX_HISTORY_DAYS, PRICES, RECOVER_DAYS, Result, Settings};
 
@@ -137,37 +137,54 @@ async fn new_password(State(s): Me, Path((id, user)): Path<(String, String)>, ex
         return Err(Error::Forbidden(format!("a new password for {user} is a credential: it needs reveal allowed on the database as well as admin")));
     }
     let login = s.users.login(&id, &user)?;
-    let new = if s.users.is_of_sql(&id, &user)? {
-        // (By the database: it knows when the password was set, and that it hasn't expired.)
-        let password = crate::users::new_password();
-        if !of_account(&s, &id, &user, |who| format!("ALTER USER {who} IDENTIFIED BY '{password}'")).await? {
-            return Err(no_such(&user));
-        }
-        s.users.with(&id, &user, password)?
-    } else {
-        s.users.rotate(&id, &user)?
-    };
-    s.engine.end_user(&login).await;
-    Ok(Json(new))
+    // (Whoever came in with the old one goes, also if nobody waits for the new one.)
+    whole(async move {
+        let new = async {
+            if !s.users.is_of_sql(&id, &user)? {
+                return s.users.rotate(&id, &user);
+            }
+            // (By the database: it knows when the password was set, and that it hasn't expired.)
+            let password = crate::users::new_password();
+            match of_account(&s, &id, &user, |who| format!("ALTER USER {who} IDENTIFIED BY '{password}'")).await? {
+                true => s.users.with(&id, &user, password),
+                false => Err(no_such(&user)),
+            }
+        };
+        ending(&s, &login, new.await).await.map(Json)
+    })
+    .await
 }
 
 async fn delete_user(State(s): Me, Path((id, user)): Path<(String, String)>) -> Result<Json<Value>> {
     let login = s.users.login(&id, &user)?;
-    if s.users.is_of_sql(&id, &user)? {
-        of_account(&s, &id, &user, |who| format!("DROP USER {who}")).await?;
-        s.users.forget_login(&id, &user)?;
-    } else {
-        s.users.delete(&id, &user)?;
-        s.engine.users_changed(&id).await;
+    whole(async move {
+        let gone = async {
+            if s.users.is_of_sql(&id, &user)? {
+                of_account(&s, &id, &user, |who| format!("DROP USER {who}")).await?;
+                return s.users.forget_login(&id, &user);
+            }
+            s.users.delete(&id, &user)?;
+            s.engine.users_changed(&id).await;
+            Ok(())
+        };
+        ending(&s, &login, gone.await).await?;
+        Ok(Json(json!({ "deleted": user })))
+    })
+    .await
+}
+
+/// A user was changed, or nobody knows whether they were: whoever came in as them goes. (If they are the same still, they log in again.)
+async fn ending<T>(s: &Mysql, login: &Login, changed: Result<T>) -> Result<T> {
+    if matches!(changed, Ok(_) | Err(Error::Uncertain(_) | Error::Internal(_))) {
+        s.engine.end_user(login).await;
     }
-    s.engine.end_user(&login).await;
-    Ok(Json(json!({ "deleted": user })))
+    changed
 }
 
 /// Run a statement about accounts, as roll.
 async fn accounts(s: &Mysql, id: &str, statement: Statement) -> Result<Answer> {
     let d = s.control.catalog.live(id)?;
-    s.engine.run(&d, Query { statements: vec![statement], read_only: false, accounts: true, schema: None }).await
+    s.engine.run(&d, Query { statements: vec![statement], read_only: false, accounts: true, schema: None, own: true }).await
 }
 
 /// The same about the account of `user` (`name@host`). False: the database has none, and its login is gone now.
