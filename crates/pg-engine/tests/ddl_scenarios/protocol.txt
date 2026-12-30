@@ -1231,3 +1231,76 @@ s1: SELECT * FROM kept ORDER BY a, b
 s1: COMMIT
 s1: DROP TABLE kept
 s1: DROP FUNCTION public.fold, public.called
+== a function that another session replaced before the Execute runs its new body under the settings of the call, in what writes and holds its table's lock too
+s1: CREATE TABLE kept(a int PRIMARY KEY, x text)
+s1: INSERT INTO kept VALUES (1, 'was')
+s1: SET work_mem = '4MB'
+s1: CREATE FUNCTION public.who() RETURNS text LANGUAGE plpgsql AS 'BEGIN RETURN ''old '' || current_setting(''work_mem''); END'
+s1: CREATE FUNCTION public.whq() RETURNS text LANGUAGE plpgsql AS 'BEGIN RETURN ''old '' || current_setting(''work_mem''); END'
+s1: \parse a INSERT INTO kept VALUES (2, public.who()) ON CONFLICT DO NOTHING RETURNING x
+s1: \parse b INSERT INTO kept VALUES (1, 'new') ON CONFLICT (a) DO UPDATE SET x = public.whq() RETURNING x
+s1: \parse c WITH w AS (UPDATE kept SET x = public.whq() WHERE a = 1 RETURNING x) INSERT INTO kept SELECT 3, x FROM w RETURNING x
+s1: BEGIN
+s1: UPDATE kept SET x = x
+s1: \bind a pa
+s1: \bind b pb
+s1: \bind c pc
+s1: \sync
+s2: CREATE OR REPLACE FUNCTION public.who() RETURNS text LANGUAGE plpgsql SET work_mem = '3MB' AS 'BEGIN RETURN ''new '' || current_setting(''work_mem''); END'
+s2: CREATE OR REPLACE FUNCTION public.whq() RETURNS text LANGUAGE plpgsql SET work_mem = '3MB' AS 'BEGIN RETURN ''new '' || current_setting(''work_mem''); END'
+s1: \execute pa
+s1: \execute pb
+s1: \execute pc
+s1: \sync
+s1: COMMIT
+s1: SELECT * FROM kept ORDER BY a
+s1: DROP TABLE kept
+s1: DROP FUNCTION public.who, public.whq
+== an aggregate's function that another session replaced is the new one in a bound statement
+s1: CREATE TABLE kept(a int, x text)
+s1: INSERT INTO kept VALUES (1, 'was'), (2, 'was')
+s1: CREATE TABLE other(a int)
+s1: SET work_mem = '4MB'
+s1: CREATE FUNCTION public.fin(a bigint) RETURNS text LANGUAGE plpgsql AS 'BEGIN RETURN ''old '' || a || '' '' || current_setting(''work_mem''); END'
+s1: CREATE AGGREGATE public.tot(int) (SFUNC = int4_sum, STYPE = bigint, INITCOND = 0, FINALFUNC = public.fin)
+s1: \parse a SELECT public.tot(a) FROM kept
+s1: \parse b INSERT INTO kept SELECT 3, public.tot(a) FROM kept
+s1: \parse c UPDATE kept SET x = (SELECT public.tot(a) FROM kept) WHERE a = 1
+s1: BEGIN
+s1: \bind a pa
+s1: \bind b pb
+s1: \bind c pc
+s1: \sync
+s2: CREATE OR REPLACE FUNCTION public.fin(a bigint) RETURNS text LANGUAGE plpgsql SET work_mem = '3MB' AS 'BEGIN RETURN ''new '' || a || '' '' || current_setting(''work_mem''); END'
+s1: SELECT * FROM other
+s1: \execute pa
+s1: \execute pc
+s1: \execute pb
+s1: \sync
+s1: SELECT * FROM kept ORDER BY a, x
+s1: COMMIT
+s1: RESET work_mem
+s1: DROP TABLE kept, other
+s1: DROP AGGREGATE public.tot(int)
+s1: DROP FUNCTION public.fin
+== a prepared statement's column of a domain is of another type once it is of the domain's base
+s1: CREATE DOMAIN whole AS int
+s1: CREATE TABLE kept(d whole, ds whole[])
+s1: INSERT INTO kept VALUES (1, '{2}')
+s1: PREPARE p AS SELECT d FROM kept
+s1: PREPARE q AS SELECT ds FROM kept
+s1: PREPARE r AS UPDATE kept SET d = 3 RETURNING d
+s1: \parse a SELECT d FROM kept
+s1: \sync
+s1: EXECUTE p
+s1: ALTER TABLE kept ALTER d TYPE int, ALTER ds TYPE int[]
+s1: EXECUTE p
+s1: EXECUTE q
+s1: EXECUTE r
+s1: EXPLAIN (COSTS OFF) EXECUTE p
+s1: \bind a pa
+s1: \sync
+s1: SELECT * FROM kept
+s1: DEALLOCATE ALL
+s1: DROP TABLE kept
+s1: DROP DOMAIN whole

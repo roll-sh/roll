@@ -270,6 +270,7 @@ impl Binder<'_, '_> {
                 .functions
                 .get(&trig.function)
                 .cloned()
+                .map(|f| self.ctx.function_to_call(f))
                 .or_else(|| crate::catalog::Function::builtin_trigger(trig.function, ""))
             else {
                 continue;

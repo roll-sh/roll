@@ -356,6 +356,9 @@ impl Cluster for SingleCluster {
     }
 }
 
+/// The catalog of a portal's Bind, and as what the functions run that were replaced since.
+pub type FunctionsAs = (Arc<crate::catalog::Catalog>, crate::session::plandeps::Started);
+
 pub struct SessionState {
     pub db: Arc<Database>,
     pub cluster: Arc<dyn Cluster>,
@@ -514,9 +517,10 @@ pub struct SessionState {
     pub knew: RefCell<Option<Option<Arc<crate::catalog::Catalog>>>>,
     /// With it: the portal's statement writes.
     pub anew_writes: Cell<bool>,
-    /// Of one that writes: the catalog the transaction knew as it started to run, if that is newer than the Bind's. 18.6 sets up its
-    /// functions then, a SELECT's at the Bind (`ExecCtx::called_as`).
-    pub started: RefCell<Option<Arc<crate::catalog::Catalog>>>,
+    /// And as what the functions it calls run.
+    pub started: RefCell<crate::session::plandeps::Started>,
+    /// While a portal's statement is planned again at its Execute: that, and the catalog of its Bind.
+    pub functions_as: RefCell<Option<FunctionsAs>>,
     /// Above 0: notices are collected, not sent as they are raised (code that looks at or
     /// drops what a step raised: `hold_notices`).
     pub notice_hold: Cell<u32>,
@@ -704,7 +708,8 @@ impl SessionState {
             bodies_anew: Cell::new(None),
             knew: RefCell::new(None),
             anew_writes: Cell::new(false),
-            started: RefCell::new(None),
+            started: Default::default(),
+            functions_as: RefCell::new(None),
             notice_hold: Cell::new(0),
             remote: RefCell::new(Default::default()),
             peer: Cell::new(None),

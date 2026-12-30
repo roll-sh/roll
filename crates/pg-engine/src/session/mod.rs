@@ -255,15 +255,20 @@ struct ResultCol {
 
 impl ResultRow {
     fn of(cat: &crate::catalog::Catalog, cols: &[OutCol]) -> ResultRow {
-        let col = |c: &OutCol| ResultCol { name: c.name.clone(), ty: c.type_oid(), typmod: c.ty.typmod(), table: c.table, collation: c.collation_oid(cat) };
+        let col = |c: &OutCol| ResultCol { name: c.name.clone(), ty: Self::type_of(c), typmod: c.ty.typmod(), table: c.table, collation: c.collation_oid(cat) };
         ResultRow { cols: cols.iter().map(col).collect(), version: cat.version }
+    }
+
+    /// The type a column is declared as: a domain is another than its base.
+    fn type_of(c: &OutCol) -> u32 {
+        c.domain.unwrap_or_else(|| c.type_oid())
     }
 
     /// Whether `cols`, bound over `cat`, are this row. (The same column's collation is only another by DDL.)
     fn is(&self, cat: &crate::catalog::Catalog, cols: &[OutCol]) -> bool {
         let collation = |a: &ResultCol, c: &OutCol| (cat.version == self.version && a.table == c.table) || a.collation == c.collation_oid(cat);
         self.cols.len() == cols.len()
-            && self.cols.iter().zip(cols).all(|(a, c)| a.name == c.name && a.ty == c.type_oid() && a.typmod == c.ty.typmod() && collation(a, c))
+            && self.cols.iter().zip(cols).all(|(a, c)| a.name == c.name && a.ty == Self::type_of(c) && a.typmod == c.ty.typmod() && collation(a, c))
     }
 }
 
@@ -2712,22 +2717,35 @@ impl Session {
         }
     }
 
-    /// `planned_again` of a portal's plan: under the settings of its Bind (`under`), where another statement ran since.
-    fn planned_as_bound(&mut self, p: &Prepared, stmt: &Node, params: &[Value], rounds: &mut Rounds, under: Option<&settings::Settings>) -> Result<Arc<BoundQuery>> {
-        let Some(under) = under else {
+    /// `planned_again` of a portal's plan: under the settings of its Bind (`under`), where another statement ran since, and with
+    /// the functions it calls as `functions` has them.
+    fn planned_as_bound(
+        &mut self,
+        p: &Prepared,
+        stmt: &Node,
+        params: &[Value],
+        rounds: &mut Rounds,
+        under: Option<&settings::Settings>,
+        functions: Option<&state::FunctionsAs>,
+    ) -> Result<Arc<BoundQuery>> {
+        if under.is_none() && functions.is_none() {
             return self.planned_again(p, stmt, params, rounds);
-        };
+        }
         // (What is kept for the statement has such bodies in it, or was made without, for this execution alone.)
         let drop_kept = |me: &mut Self| {
             *p.bound.lock() = None;
             me.forget_plans(p);
         };
         drop_kept(self);
-        let now = self.state.settings.replace(under.clone());
-        self.state.bodies_when_called.set(true);
+        let now = under.map(|under| self.state.settings.replace(under.clone()));
+        self.state.bodies_when_called.set(under.is_some());
+        *self.state.functions_as.borrow_mut() = functions.cloned();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.planned_again(p, stmt, params, rounds)));
         self.state.bodies_when_called.set(false);
-        self.state.settings.replace(now);
+        *self.state.functions_as.borrow_mut() = None;
+        if let Some(now) = now {
+            self.state.settings.replace(now);
+        }
         drop_kept(self);
         r.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
@@ -2981,10 +2999,11 @@ impl Session {
         let given = params;
         let mut fused = true;
         let mut rounds = Rounds::default();
+        let mut functions = None;
         let (r, streams, sink, suspended, made, sent, parallel, workers, ae, ae_plan, ran, keyed) = loop {
             if !fused {
                 while !self.with_ctx(given, |ctx| crate::sql::binder::perms::lock(&bq.perms, ctx))? {
-                    bq = self.planned_as_bound(p, own(p)?, given, &mut rounds, under.as_deref())?;
+                    bq = self.planned_as_bound(p, own(p)?, given, &mut rounds, under.as_deref(), functions.as_ref())?;
                     lit_vals.clear();
                 }
                 if timed {
@@ -3029,21 +3048,27 @@ impl Session {
                     let read_otherwise = bq.procs.bodies && under.is_some();
                     let own = bind_took.is_some() && bq.perms.own_since(ctx);
                     let moved = own || bind_took.is_some() && !bq.perms.over_this(ctx);
-                    let stays = moved && !read_otherwise && bound_over.as_deref().is_some_and(|was| ctx.with_catalog(|now| {
+                    let as_bound = moved && !read_otherwise && bound_over.as_deref().is_some_and(|was| ctx.with_catalog(|now| {
                         let others = own.then(|| ctx.txn.borrow().catalog_base()).flatten();
                         plandeps::runs_as_bound(was, now, &bq, others.as_deref().or(own.then_some(now)))
                     }));
-                    if bind_took.is_some() && read_otherwise || moved && !stays && (own || bq.plan.writes()) {
+                    let bound = bound_over.as_ref().filter(|_| moved);
+                    let writes = moved && bq.plan.writes();
+                    let started = bound.filter(|_| writes).map(|was| plandeps::Started::of(was.version, &ctx.txn.borrow())).unwrap_or_default();
+                    // (What a plan made anew calls runs as what this one's calls do.)
+                    functions = bound.filter(|was| ctx.with_catalog(|now| !was.functions.ptr_eq(&now.functions))).map(|was| (was.clone(), started.clone()));
+                    let aggregates = |was: &Arc<crate::catalog::Catalog>| ctx.with_catalog(|now| plandeps::aggregates_run_as_bound(was, now, &bq, writes && own || bq.plan.changes_rows()));
+                    if bind_took.is_some() && read_otherwise || moved && !as_bound && (own || writes) || bound.is_some_and(|was| !aggregates(was)) {
                         return Ok(None);
                     }
-                    ctx.sess.bodies_anew.set(bound_over.as_ref().filter(|_| moved).map(|c| c.version));
-                    ctx.sess.anew_writes.set(moved && bq.plan.writes());
-                    // (An INSERT locks nothing between its Bind and the calls of its functions: 18.6 finds them as they were. The others open
-                    // their relations first, and have heard of what others have done by then.)
-                    if stays && bq.plan.writes() && bq.perms.command != Some("INSERT") {
+                    // (An INSERT locks nothing between its Bind and the calls of its functions, wherever it stands: 18.6 finds them as they
+                    // were. The others open their relations first, and may have heard of what others have done by then.)
+                    if as_bound && bq.plan.changes_rows() {
                         ctx.txn.borrow_mut().hears();
                     }
-                    let started = bound_over.as_ref().filter(|_| ctx.sess.anew_writes.get()).and_then(|c| ctx.txn.borrow().heard_since(c.version).cloned());
+                    let stays = as_bound;
+                    ctx.sess.bodies_anew.set(bound.map(|c| c.version));
+                    ctx.sess.anew_writes.set(writes);
                     ctx.sess.started.replace(started);
                     // (Over this catalog now: its own, for the plan may be a prepared statement's too, which looks its names up again.)
                     kept_over = stays.then(|| {
@@ -3157,14 +3182,14 @@ impl Session {
                 Ok(Some(ctx.processed.get()))
             });
             self.state.bodies_anew.set(None);
-            self.state.started.replace(None);
+            self.state.started.take();
             if let Ok(None) = r {
                 // (Nothing ran: bound again over the catalog the locks found, then locked as
                 // that binding needs, as the loop above does.)
                 if streams {
                     self.row_sink = sink;
                 }
-                bq = self.planned_as_bound(p, own(p)?, given, &mut rounds, under.as_deref())?;
+                bq = self.planned_as_bound(p, own(p)?, given, &mut rounds, under.as_deref(), functions.as_ref())?;
                 lit_vals.clear();
                 fused = false;
                 continue;
