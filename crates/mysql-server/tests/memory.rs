@@ -280,11 +280,11 @@ fn long_data_counts_what_it_takes() {
         body.extend(std::iter::repeat_n(0, params.div_ceil(8) as usize));
         body.push(1);
         body.extend(std::iter::repeat_n([0xfc, 0], params as usize).flatten());
-        let began = Instant::now();
+        let (began, told) = (Instant::now(), mysql_server::told_so_far().no_memory);
         c.command(&body).await;
         let said = c.recv().await.unwrap();
         if mb == 1 {
-            assert_eq!(error(&said).0, 1041);
+            assert_eq!((error(&said).0, mysql_server::told_so_far().no_memory), (1041, told + 1), "whoever runs the node hears of it too");
             return;
         }
         assert_ne!(said[0], 0xff, "{:?}", error(&said));
