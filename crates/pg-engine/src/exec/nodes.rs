@@ -6729,10 +6729,13 @@ impl Node for DistinctNode {
                         .enumerate()
                         .map(|(i, t)| {
                             let n = self.nondet.get(i).and_then(|n| n.as_deref());
+                            // (One named that is deterministic: by the bytes, whatever the input's column says.)
+                            let bpchar = matches!(t, crate::types::DataType::Bpchar(_));
+                            let loose = |c: &Arc<crate::types::collation::Collation>| if bpchar { !c.exact() } else { !c.deterministic };
                             match t.own_order() {
-                                true if t.collatable() => super::agg::string_order(&cat, n, t),
+                                true if t.collatable() => super::agg::string_order(&cat, n, t).filter(|c| n.is_none() || loose(c)),
                                 true => crate::types::collation::for_type(&cat, t).filter(|c| !c.deterministic),
-                                false => n.and_then(|n| crate::types::collation::by_name(&cat, n)),
+                                false => n.and_then(|n| crate::types::collation::by_name(&cat, n)).filter(loose),
                             }
                         })
                         .collect()

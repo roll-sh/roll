@@ -28,6 +28,21 @@ pub(crate) fn plan_col_collation(p: &Plan, c: usize) -> Option<String> {
     column(p, c, Around::Planned).map(|f| f.0)
 }
 
+/// Whether `p`'s output column `c` has a collation `loose` says yes to, or, where the arms of a UNION ALL have different ones, one of them has.
+pub(crate) fn plan_col_any(p: &Plan, c: usize, loose: &dyn Fn(&str) -> bool) -> bool {
+    if let Some(n) = plan_col_collation(p, c) {
+        return loose(&n);
+    }
+    let below = |p: &Plan, c: usize| crate::stack::grow(|| plan_col_any(p, c, loose));
+    match p {
+        Plan::Append { inputs, inh: None, .. } => inputs.iter().any(|i| below(i, c)),
+        Plan::Project { input, exprs } => matches!(exprs.get(c), Some(Expr::Col(j, _)) if below(input, *j)),
+        Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Barrier { input, .. } | Plan::Distinct { input, .. } => below(input, c),
+        Plan::SetOp { left, right, .. } => below(left, c) || below(right, c),
+        _ => false,
+    }
+}
+
 /// `plan_col_collation` as `p` is run.
 pub(crate) fn run_col_collation(p: &Plan, c: usize, ctx: &ExecCtx) -> Option<String> {
     column(p, c, Around::Run(ctx)).map(|f| f.0)

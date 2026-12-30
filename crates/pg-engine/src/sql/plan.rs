@@ -2083,7 +2083,8 @@ pub enum Plan {
         /// list, its Agg grouping on the semi join's operands only).
         hashed: bool,
         /// Without `on`: per output column, the nondeterministic collation it compares under
-        /// (empty when none does), as `SetOp`'s: rows it finds equal are duplicates.
+        /// (empty when none does), as `SetOp`'s: rows it finds equal are duplicates. Another
+        /// where the input's column has a nondeterministic one it doesn't compare by.
         nondet: Vec<Option<String>>,
     },
     SetOp {
