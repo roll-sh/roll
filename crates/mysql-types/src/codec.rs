@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use crate::json::{Json, pack_datetime, put_len, take, take_len, unpack_datetime};
 use crate::temporal::{DateTime, MICROS, Time};
 use crate::types::{Kind, Type};
+use crate::held_text::Text;
 use crate::value::Value;
 use crate::work::Work;
 use bytes::Bytes;
@@ -78,7 +79,7 @@ pub fn encode_pieces(values: &[Value], types: &[Type], large: usize) -> Vec<Byte
     values.iter().enumerate().filter(|(_, v)| v.is_null()).for_each(|(i, _)| out[nulls + i / 8] |= 1 << (i % 8));
     for (v, t) in values.iter().zip(types) {
         let apart = match v {
-            Value::Bytes(b) if b.len() >= large => b.clone(),
+            Value::Bytes(b) if b.len() >= large => Bytes::clone(b),
             Value::Json(j) if j.heap_size() >= large => {
                 let mut b = Vec::new();
                 j.encode(&mut b);
@@ -206,7 +207,7 @@ fn read_value(row: &Bytes, b: &mut &[u8], t: &Type, want: bool) -> Option<Value>
         _ => {
             let n = take_len(b)?;
             let x = take(b, n)?;
-            if want { Value::Bytes(row.slice_ref(x)) } else { Value::Null }
+            if want { Value::Bytes(Text::read(row, row.slice_ref(x))) } else { Value::Null }
         }
     })
 }
@@ -392,7 +393,7 @@ pub fn decode_key(b: &mut &[u8], part: &KeyPart) -> Result<Option<Value>> {
             if !key_holds_value(part) {
                 return Ok(None);
             }
-            Value::Bytes(Bytes::from(s))
+            Value::bytes(s)
         }
     }))
 }

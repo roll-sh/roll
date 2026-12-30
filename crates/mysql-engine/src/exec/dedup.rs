@@ -2,7 +2,7 @@
 //! through piece by piece after the rest.
 
 use super::spill::{Parts, Run, RunReader};
-use super::work::{Budget, Charge, row_size};
+use super::work::{Budget, Charge, passing};
 use super::{BATCH, BATCH_BYTES};
 use mysql_types::{Result, Row, Value};
 use std::collections::HashSet;
@@ -64,7 +64,7 @@ impl Dedup {
             };
             let Value::Bytes(key) = row.remove(0) else { unreachable!("a waiting row begins with its key") };
             if let Some(row) = self.offer(key.to_vec(), row).await? {
-                bytes += row_size(&row);
+                bytes += passing(&row);
                 out.push(row);
             }
         }
