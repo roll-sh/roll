@@ -3852,7 +3852,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         let col = match e {
             Expr::Collate(_, c, IMPLICIT_COLLATE) if let Some((a, b)) = conflict_of(c) => return Ok(Coll::Conflict(a.to_string(), b.to_string())),
             Expr::Collate(_, c, IMPLICIT_COLLATE | OMITTED_COLLATE) => return Ok(Coll::Implicit(c.clone())),
-            Expr::Collate(_, c, l) => return Ok(Coll::Explicit(c.clone(), *l)),
+            Expr::Collate(_, c, l) => return Ok(Coll::Explicit(c.clone(), written_at(*l))),
             // (A cast goes under a COLLATE: coerce_type's CollateExpr.)
             Expr::CoerceToDomain(x, _) if let Some((c, l)) = collate_under_casts(x) => return Ok(Coll::Explicit(c.to_string(), l)),
             // (A mark on a value that has the call's: a PL/pgSQL parameter's.)
@@ -4653,9 +4653,46 @@ pub(crate) fn omitted(e: &Expr) -> bool {
     matches!(e, Expr::Collate(_, _, OMITTED_COLLATE))
 }
 
+/// In the location of a COLLATE: it is written further in, in an argument of a merged call or a branch of a CASE, and what was around it is
+/// gone (`from_within`). A cast to a domain goes under a COLLATE only where that is written; here it is over it, and gives the domain's.
+const WITHIN_COLLATE: i32 = 1 << 30;
+
+/// Where the COLLATE at location `l` is written.
+fn written_at(l: i32) -> i32 {
+    if l < 0 { l } else { l & !WITHIN_COLLATE }
+}
+
+/// `e` as it may come to stand for what it is written in, a call that is merged or a CASE that folds: the COLLATE it is, if any, isn't
+/// written there (`WITHIN_COLLATE`).
+pub(crate) fn from_within(e: Expr) -> Expr {
+    match e {
+        Expr::Collate(x, c, l) if l >= 0 => Expr::Collate(x, c, l | WITHIN_COLLATE),
+        Expr::Cast(x, from, to, explicit) if to.collatable() => Expr::Cast(Box::new(from_within(*x)), from, to, explicit),
+        Expr::Relabel(x, t) if t.collatable() => Expr::Relabel(Box::new(from_within(*x)), t),
+        // (Written under a cast to a domain, it is over that.)
+        Expr::CoerceToDomain(x, d) => match collate_under_casts(&x).map(|(c, l)| (c.to_string(), l)) {
+            Some((c, l)) if l >= 0 => Expr::Collate(Box::new(Expr::CoerceToDomain(Box::new(without_collate(*x)), d)), c, l | WITHIN_COLLATE),
+            _ => Expr::CoerceToDomain(x, d),
+        },
+        e => e,
+    }
+}
+
+/// `e` without the COLLATE `collate_under_casts` finds.
+fn without_collate(e: Expr) -> Expr {
+    match e {
+        Expr::Collate(x, ..) => *x,
+        Expr::Cast(x, from, to, explicit) => Expr::Cast(Box::new(without_collate(*x)), from, to, explicit),
+        Expr::Relabel(x, t) => Expr::Relabel(Box::new(without_collate(*x)), t),
+        Expr::CoerceToDomain(x, d) => Expr::CoerceToDomain(Box::new(without_collate(*x)), d),
+        e => e,
+    }
+}
+
 /// The COLLATE clause `e` is once the casts over it are put under it.
 pub(crate) fn collate_under_casts(e: &Expr) -> Option<(&str, i32)> {
     match e {
+        Expr::Collate(_, _, l) if *l >= WITHIN_COLLATE => None,
         Expr::Collate(_, c, l) if *l > IMPLICIT_COLLATE => Some((c, *l)),
         Expr::Cast(x, _, t, _) | Expr::Relabel(x, t) if t.collatable() => collate_under_casts(x),
         Expr::CoerceToDomain(x, _) => collate_under_casts(x),

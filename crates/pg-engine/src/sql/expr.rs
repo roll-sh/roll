@@ -1342,7 +1342,7 @@ fn same(a: &Expr, b: &Expr) -> bool {
         (Agg(i, _), Agg(j, _)) | (Window(i, _), Window(j, _)) | (Srf(i, _), Srf(j, _)) => i == j,
         (Grouping(x), Grouping(y)) => x == y,
         (Default(_), Default(_)) => true,
-        (CoerceToDomain(x, d), CoerceToDomain(y, e)) => d.oid == e.oid && d.array == e.array && same(x, y),
+        (CoerceToDomain(x, d), CoerceToDomain(y, e)) => d.oid == e.oid && d.array == e.array && under_collate(x, d) == under_collate(y, e) && same(x, y),
         (Collate(x, c, _), Collate(y, d, _)) => c == d && same(x, y),
         (Xml(x), Xml(y)) => {
             let XmlExpr { op, name, named_args, arg_names, args, document, indent, target } = &**x;
@@ -1399,6 +1399,12 @@ fn same_fn(f: &FuncDef, g: &FuncDef) -> bool {
 /// JSON_VALUE's RETURNING with its modifier).
 fn same_call(f: &FuncDef, t: &DataType, g: &FuncDef, u: &DataType) -> bool {
     same_fn(f, g) && f.spread == g.spread && same_type(t, u) && (f.oid != 0 || t.catalog_typmod() == u.catalog_typmod())
+}
+
+/// Whether `x` cast to `d` is of the COLLATE written there rather than of the domain's collation: `(c COLLATE "x")::d` isn't
+/// `(f(c COLLATE "x"))::d`, also once f is merged.
+fn under_collate(x: &Expr, d: &DomainCoerce) -> bool {
+    d.coll.is_some() && crate::sql::binder::collate_under_casts(x).is_some()
 }
 
 /// Equal values, of one variant and written alike (datumIsEqual: -0.0 isn't 0.0, 1.0 isn't 1.00).
@@ -1542,7 +1548,9 @@ impl fmt::Debug for Expr {
             Expr::Grouping(c) => write!(f, "GROUPING{c:?}"),
             Expr::Srf(i, _) => write!(f, "SRF#{i}"),
             Expr::Default(_) => write!(f, "DEFAULT"),
-            Expr::CoerceToDomain(e, d) => write!(f, "({e:?})::{}@{}{}", d.name, d.oid, if d.array { "[]" } else { "" }),
+            Expr::CoerceToDomain(e, d) => {
+                write!(f, "({e:?})::{}@{}{}{}", d.name, d.oid, if d.array { "[]" } else { "" }, if under_collate(e, d) { " COLLATE" } else { "" })
+            }
         }
     }
 }

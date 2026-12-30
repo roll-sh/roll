@@ -289,6 +289,7 @@ impl Binder<'_, '_> {
                         .collect::<Result<Vec<_>>>()
                 })?;
                 let (args, ty) = self.unify(args, "COALESCE").map_err(|e| self.unmatched_at(e, &c.args))?;
+                let args: Vec<Expr> = self.within(args);
                 if self.deparse || self.unplanned {
                     return Ok(Expr::Coalesce(args, ty));
                 }
@@ -382,7 +383,7 @@ impl Binder<'_, '_> {
                     .map(|(i, a)| (format!("f{}", i + 1), a.ty()))
                     .collect();
                 let ty = self.with_field_types(DataType::row(fields), &args);
-                Ok(Expr::Row(args, ty))
+                Ok(Expr::Row(self.within(args), ty))
             }
             NodeEnum::AIndirection(ind) => self.bind_indirection(ind, origin),
             NodeEnum::CollateClause(c) => {
@@ -4517,6 +4518,11 @@ impl Binder<'_, '_> {
         }
     }
 
+    /// The parts of an expression that may fold into one of them (`from_within`). (Printed, they are as written.)
+    fn within(&self, parts: Vec<Expr>) -> Vec<Expr> {
+        if self.deparse { parts } else { parts.into_iter().map(super::from_within).collect() }
+    }
+
     fn bind_case(&mut self, c: &pb::CaseExpr) -> Result<Expr> {
         let operand = match c.arg.as_deref() {
             Some(a) => Some(self.bind_expr(a)?),
@@ -4688,6 +4694,7 @@ impl Binder<'_, '_> {
         if has_else {
             results.rotate_left(1);
         }
+        let mut results: Vec<Expr> = self.within(results);
         // Without an ELSE the default is a NULL constant (transformCaseExpr), which has no
         // typmod: the results don't agree on one, so the CASE has none (select_common_typmod).
         // `CASE WHEN c THEN v END` over a varchar(10) is a plain varchar: a view's column of
@@ -9066,6 +9073,7 @@ impl Binder<'_, '_> {
         if !e.ty().collatable() {
             return Some(e);
         }
+        let e = super::from_within(e);
         let mut call = super::Coll::None;
         for a in args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)) {
             match self.collation_of(a).and_then(|c| call.clone().merge(c)) {
@@ -9092,7 +9100,7 @@ impl Binder<'_, '_> {
         }
         Some(match self.collation_of(&body) {
             Ok(c) if c == call => body,
-            _ => Expr::Collate(Box::new(body), name, at),
+            _ => super::from_within(Expr::Collate(Box::new(body), name, at)),
         })
     }
 
@@ -9112,8 +9120,13 @@ impl Binder<'_, '_> {
             },
             _ => None,
         };
+        // (What another merged body gives may be under a cast: one of a domain's value is relabelled.)
+        let mut under = param;
+        while let Some(Expr::Relabel(x, _) | Expr::Cast(x, ..)) = under {
+            under = Some(x);
+        }
         let coll = match param {
-            Some(Expr::Collate(_, c, super::IMPLICIT_COLLATE)) if let Some(own) = body_of(c) => return own.to_string(),
+            Some(_) if let Some(Expr::Collate(_, c, super::IMPLICIT_COLLATE)) = under && let Some(own) = body_of(c) => return own.to_string(),
             Some(a) => self.collation_of(a).ok(),
             None => cols.first().map(|c| self.out_col_collation(c, &c.ty)),
         };
