@@ -770,6 +770,8 @@ struct Search<'s, 'c, 'a> {
     /// The tree has joins planned before (a level planned by itself and read again, `planned_join`): its items are in that plan's
     /// order, not the one they are written in, so the first pair met is not PostgreSQL's.
     replanned: bool,
+    /// The clauses a LATERAL sub-select's own path checks, each with the selectivity it was costed with there (`lateral_checks`).
+    checked: Vec<(usize, f64)>,
     /// Building a LATERAL item as the inner side of the nested loop that passes it its
     /// values itself (else, inside a parameterized join, they come from an enclosing one).
     lateral_supplied: std::cell::Cell<bool>,
@@ -1348,6 +1350,12 @@ impl<'s, 'c, 'a> Search<'s, 'c, 'a> {
         };
         if !attached && crate::sql::binder::optimize::pseudo_gate(&c.expr) {
             return 1.0;
+        }
+        if semi_inner.is_none()
+            && !self.checked.is_empty()
+            && let Some(&(_, s)) = self.clause_at(c).and_then(|i| self.checked.iter().find(|x| x.0 == i))
+        {
+            return s;
         }
         let mut s = self.clause_sel_raw(c, semi_inner);
         // (consider_new_or_clause's adjustment of the cached selectivity.)
@@ -5199,24 +5207,61 @@ impl Search<'_, '_, '_> {
                 psel *= s;
             }
         }
-        joins::join_rows(jt, o.rows, i.rows, jsel * self.moved_sel(o.set, i.set), psel)
+        joins::join_rows(jt, o.rows, i.rows, jsel * self.moved_sel(o.set, i.set, semi), psel)
     }
 
     /// The selectivity of the join clauses LATERAL items' parameterized paths check
     /// (`Leaf::moved`) that a join of `a` and `b` brings together: in its restrictlist
     /// (build_joinrel_restrictlist), so in the join relation's size.
-    fn moved_sel(&self, a: u32, b: u32) -> f64 {
+    ///
+    /// `semi`: the join is a semi or anti join to this side, of so many rows: what is compared with it has a
+    /// selectivity of its own there (a RestrictInfo's outer_selec, beside its norm_selec).
+    fn moved_sel(&self, a: u32, b: u32, semi: Option<(u32, f64)>) -> f64 {
         let set = a | b;
         let mut sel = 1.0;
         for (l, leaf) in self.leaves.iter().enumerate() {
-            for (src, s, _) in &leaf.moved {
+            for (src, s, e) in &leaf.moved {
                 let span = src | (1u32 << l);
                 if span & !set == 0 && span & !a != 0 && span & !b != 0 {
-                    sel *= s;
+                    sel *= match semi {
+                        Some((inner, _)) if inner >> l & 1 == 1 => self.clause_sel(&self.moved_clause(e), semi),
+                        _ => *s,
+                    };
                 }
             }
         }
         sel
+    }
+
+    /// A clause moved into a LATERAL item (`Leaf::moved`), over the group's row, as a clause of the join.
+    fn moved_clause(&self, e: &Expr) -> Clause {
+        let leaves = self.leaves_of(e);
+        let eq = match e {
+            Expr::Call(d, args, _)
+                if d.name == "=" && args.len() == 2 && !crate::sql::explain::expr_volatile_deep(e) =>
+            {
+                let (al, bl) = (self.leaves_of(&args[0]), self.leaves_of(&args[1]));
+                (al != 0 && bl != 0 && al & bl == 0).then(|| (args[0].clone(), args[1].clone(), al, bl))
+            }
+            _ => None,
+        };
+        Clause {
+            expr: e.clone(),
+            leaves,
+            eq,
+            hashable: false,
+            mergeable: false,
+            ecable: false,
+            commutes: true,
+            cost: 0.0,
+            on: false,
+            derived: false,
+            sj: None,
+            req: leaves,
+            nullable: 0,
+            sel_div: Vec::new(),
+            name_text: false,
+        }
     }
 
     /// The join selectivity of the clauses moved into LATERAL items other than
@@ -5227,37 +5272,82 @@ impl Search<'_, '_, '_> {
                 if !self.leaves[l].moved[k].1.is_nan() {
                     continue;
                 }
-                let e = self.leaves[l].moved[k].2.clone();
-                let leaves = self.leaves_of(&e);
-                let eq = match &e {
-                    Expr::Call(d, args, _)
-                        if d.name == "=" && args.len() == 2 && !crate::sql::explain::expr_volatile_deep(&e) =>
-                    {
-                        let (al, bl) = (self.leaves_of(&args[0]), self.leaves_of(&args[1]));
-                        (al != 0 && bl != 0 && al & bl == 0).then(|| (args[0].clone(), args[1].clone(), al, bl))
-                    }
-                    _ => None,
-                };
-                let c = Clause {
-                    expr: e,
-                    leaves,
-                    eq,
-                    hashable: false,
-                    mergeable: false,
-                    ecable: false,
-                    commutes: true,
-                    cost: 0.0,
-                    on: false,
-                    derived: false,
-                    sj: None,
-                    req: leaves,
-                    nullable: 0,
-                    sel_div: Vec::new(),
-                    name_text: false,
-                };
-                let s = self.clause_sel(&c, None);
+                let s = self.clause_sel(&self.moved_clause(&self.leaves[l].moved[k].2), None);
                 self.leaves[l].moved[k].1 = s;
             }
+        }
+    }
+
+    /// The join clauses a LATERAL sub-select's path checks itself (get_baserel_parampathinfo's ppi_clauses), beside those moved
+    /// into it as it was bound (`Leaf::moved`): what reads nothing but it and the items it depends on, and of each class the clause
+    /// between the first member there and its own first. cost_subqueryscan takes their selectivity as a restriction's over two
+    /// relations' columns (DEFAULT_EQ_SEL for `=`), which stays the RestrictInfo's norm_selec: a join's size goes by it too.
+    fn lateral_checks(&mut self) {
+        let members = self.ec_members();
+        for l in 0..self.leaves.len() {
+            let leaf = &self.leaves[l];
+            let mut p = &leaf.plan;
+            let filtered = matches!(p, Plan::Filter { .. });
+            while let Plan::Filter { input, .. } = p {
+                p = input;
+            }
+            if leaf.lateral.is_none() || leaf.scan.is_some() || !matches!(p, Plan::Barrier { .. }) {
+                continue;
+            }
+            let (bit, req) = (1u32 << l, self.lateral_closure(l));
+            let mut own: Vec<usize> = (0..self.clauses.len())
+                .filter(|&i| {
+                    let c = &self.clauses[i];
+                    c.leaves & bit != 0
+                        && c.leaves != bit
+                        && c.leaves & !(bit | req) == 0
+                        && c.nullable == 0
+                        && c.sj.is_none_or(|t| self.sjs.get(t).is_some_and(|j| j.kind == JoinKind::Semi))
+                        && self.clause_ec(c).is_none()
+                        && !crate::sql::explain::expr_volatile_deep(&c.expr)
+                })
+                .collect();
+            let mut ecs: Vec<usize> = Vec::new();
+            for &g in members.iter().filter(|&&g| self.m_leaf(g) == l) {
+                let e = self.m_ec(g);
+                if ecs.contains(&e) {
+                    continue;
+                }
+                ecs.push(e);
+                if let (Some(x), Some(y)) = (self.first_member(&members, e, req), self.first_member(&members, e, bit))
+                    && let Some(i) = (0..self.clauses.len()).find(|&i| self.equates(&self.clauses[i], x, y))
+                {
+                    own.push(i);
+                }
+            }
+            if own.is_empty() {
+                continue;
+            }
+            let cat = self.pl.ctx.catalog();
+            let vars = |k: usize| leaf.cols.get(k).and_then(|c| c.1.clone());
+            let est = Est { cat: &cat, fmt: self.pl.ctx.fmt(), vars: &vars, exprs: &[], endpoint: None, distinct: None, user: None, same_rel: true };
+            let mut sel = 1.0;
+            let mut checked = Vec::new();
+            for &i in &own {
+                let e = self.clauses[i].expr.clone().transform(&mut |x| {
+                    Ok(match x {
+                        Expr::Col(g, t) if (leaf.off..leaf.off + leaf.ncols).contains(&g) => Expr::Col(g - leaf.off, t),
+                        Expr::Col(g, t) => Expr::Outer(1, g, t),
+                        x => x,
+                    })
+                });
+                let Ok(e) = e else { continue };
+                let s = est.clause(&costs::level_vars_hidden(&e, &|d| d == 1));
+                sel *= s;
+                checked.push((i, s));
+            }
+            // (The Subquery Scan's own work: a tuple and its clauses for each row, cost_subqueryscan.)
+            let tuple = if filtered { 0.0 } else { CPU_TUPLE_COST };
+            let work = (tuple + CPU_OPERATOR_COST * checked.len() as f64) * leaf.rel_rows;
+            let leaf = &mut self.leaves[l];
+            leaf.rows = costs::clamp_rows(leaf.rows * sel);
+            leaf.total += work;
+            self.checked.extend(checked);
         }
     }
 
@@ -5276,7 +5366,7 @@ impl Search<'_, '_, '_> {
                 && sj.syn_r == sj.min_r
                 && own.iter().all(|&c| self.clauses[c].nullable == 0)
                 // (One row: whatever its clauses, which may all be in the LATERAL item.)
-                && (!own.is_empty() && self.inner_unique(sj.min_r, &own) || one_row_any(&self.leaves[sj.min_r.trailing_zeros() as usize].plan));
+                && (!own.is_empty() && self.inner_unique(sj.min_r, &own) || self.unique_any(sj.min_r.trailing_zeros() as usize));
             if !reducible {
                 t += 1;
                 continue;
@@ -5295,6 +5385,48 @@ impl Search<'_, '_, '_> {
                 }
             }
         }
+    }
+
+    /// Whether an IN's sub-select that is LATERAL item `l` has at most one row for a row of the others: one row at all, or
+    /// distinct (rel_is_distinct_for) on what the equalities moved into it (`Leaf::moved`) compare.
+    fn unique_any(&self, l: usize) -> bool {
+        let leaf = &self.leaves[l];
+        if one_row_any(&leaf.plan) {
+            return true;
+        }
+        let mut p = &leaf.plan;
+        while let Plan::Filter { input, .. } = p {
+            p = input;
+        }
+        let Plan::Barrier { input, .. } = p else { return false };
+        // (The column as the sub-select made it distinct. A relabeling may hold values equal that weren't: text as bpchar.)
+        let column = |e: &Expr| match e {
+            Expr::Col(g, _) => Some(*g),
+            Expr::Relabel(x, DataType::Text) => match &**x {
+                Expr::Col(g, DataType::Varchar(_)) => Some(*g),
+                _ => None,
+            },
+            _ => None,
+        };
+        let own = |g: &usize| (leaf.off..leaf.off + leaf.ncols).contains(g);
+        let mut cols = Vec::new();
+        for (_, _, e) in &leaf.moved {
+            // (Equal under a nondeterministic collation, or by a user's `=`, isn't the grouping's equal.)
+            if let Expr::Call(d, args, _) = e
+                && let [a, b] = &args[..]
+                && d.coll.as_ref().is_none_or(|c| c.deterministic)
+                && crate::sql::func::planner_op("=", &a.ty(), &b.ty()).is_ok_and(|r| r.def.oid == d.oid)
+            {
+                for (x, y) in [(a, b), (b, a)] {
+                    if let Some(g) = column(x).filter(own)
+                        && !y.columns().iter().any(own)
+                    {
+                        cols.push(g - leaf.off);
+                    }
+                }
+            }
+        }
+        !cols.is_empty() && distinct_for(input, &cols)
     }
 
     fn inner_unique(&self, inner: u32, restrict: &[usize]) -> bool {
@@ -5319,6 +5451,10 @@ impl Search<'_, '_, '_> {
                 }
             }
         };
+        // (Or by what was moved into an IN's sub-select as it was bound.)
+        if leaf.scan.is_none() && !leaf.moved.is_empty() && self.unique_any(l) {
+            return true;
+        }
         let sub = match &leaf.plan {
             Plan::Barrier { input, .. } => Some(&**input),
             p @ Plan::SetOp { .. } => Some(p),
@@ -5468,6 +5604,15 @@ impl Search<'_, '_, '_> {
         for &c in &quals {
             jsel *= self.clause_sel(&self.clauses[c], semi);
             nsel *= self.clause_sel(&self.clauses[c], None);
+        }
+        // (And what was moved into an IN's sub-select: the join's clauses all the same.)
+        if let Some((set, _)) = semi {
+            for (_, leaf) in self.leaves.iter().enumerate().filter(|(l, _)| set >> l & 1 == 1) {
+                for (_, s, e) in &leaf.moved {
+                    jsel *= self.clause_sel(&self.moved_clause(e), semi);
+                    nsel *= s;
+                }
+            }
         }
         let avg = if jsel > 0.0 {
             (nsel * i.rows / jsel).max(1.0)
@@ -5621,6 +5766,16 @@ fn planned_join(p: &Plan) -> bool {
         Plan::Filter { input, .. } | Plan::Project { input, .. } => planned_join(input),
         _ => false,
     }
+}
+
+/// The sub-select of an `IN` or `= ANY` that reads this level's rows, planned as a query level of its own
+/// (convert_ANY_sublink_to_join's LATERAL subquery): an item of the join problem, as any other, so that its semi join can
+/// come before a join of the tables it reads nothing of.
+pub(super) fn any_subquery(mut p: &Plan) -> bool {
+    while let Plan::Filter { input, .. } = p {
+        p = input;
+    }
+    matches!(p, Plan::Barrier { alias, .. } if alias == "ANY_subquery")
 }
 
 /// Item `p` is an IN's correlated sub-select of an aggregate that became an InitPlan's MIN or MAX
@@ -6097,6 +6252,10 @@ impl Search<'_, '_, '_> {
         if !self.g.memoize || self.rels[outer].rows < 2.0 || ip.req == 0 {
             return None;
         }
+        // (A semi or anti join stops at the first match: what it has read of a value's rows isn't all of them.)
+        if !ex.inner_unique && matches!(ex.jt, Jt::Semi | Jt::Anti) {
+            return None;
+        }
         // A LATERAL item: cached by the values it reads, compared as bytes.
         if let JNode::Opaque { params, leaf, .. } = &ip.node
             && !params.is_empty()
@@ -6107,7 +6266,26 @@ impl Search<'_, '_, '_> {
             if lateral_join_leaf(&self.leaves[*leaf].plan) {
                 return None;
             }
-            let keys = super::lateral_memo_keys(&self.leaves[*leaf].plan, params);
+            // (As a scan below: a unique inner side only if it checks every join clause itself, those that read nothing but it
+            // and what it is parameterized by: get_baserel_parampathinfo's ppi_clauses, `build`'s `movable`.)
+            if ex.inner_unique && ex.restrict.iter().any(|&c| self.clauses[c].leaves & !(ip.set | ip.req) != 0) {
+                return None;
+            }
+            // (paraminfo_get_equal_hashops: what the clauses it checks compare comes before its lateral_vars.)
+            let checked: Vec<Expr> = self
+                .checked
+                .iter()
+                .filter_map(|&(i, _)| self.clauses[i].eq.as_ref())
+                .filter_map(|(a, b, al, bl)| match (*al == ip.set, *bl == ip.set) {
+                    (false, true) if al & !ip.req == 0 => Some(a.clone()),
+                    (true, false) if bl & !ip.req == 0 => Some(b.clone()),
+                    _ => None,
+                })
+                .collect();
+            if checked.iter().any(|e| !memo_hashable(&e.ty())) {
+                return None;
+            }
+            let keys = super::lateral_memo_keys(&self.leaves[*leaf].plan, params, &checked);
             let sub = ip.input();
             let calls = costs::clamp_rows(op.rows);
             let (ndistinct, key_width) = self.memo_groups(&keys, calls);
@@ -6135,9 +6313,6 @@ impl Search<'_, '_, '_> {
             return None;
         };
         if enforced.is_empty() {
-            return None;
-        }
-        if !ex.inner_unique && matches!(ex.jt, Jt::Semi | Jt::Anti) {
             return None;
         }
         // A unique inner side caches single rows: only if every join clause is a
@@ -8310,6 +8485,17 @@ impl Search<'_, '_, '_> {
                 // over it.
                 let mut lateral_params: Option<Vec<Expr>> = None;
                 let mut moved_clauses: Vec<usize> = Vec::new();
+                // (Below a Memoize only what its keys have: what the item gives must depend on nothing else.)
+                let (item, cached) = match &inner.node {
+                    JNode::Memoize { input, keys, .. } => (&input.node, Some(keys)),
+                    n => (n, None),
+                };
+                let keyed = |c: usize| {
+                    cached.is_none_or(|ks| {
+                        let own = |g: &usize| self.leaf_of.get(*g).is_some_and(|&l| inner.set >> l & 1 == 1);
+                        self.clauses[c].expr.columns().iter().all(|g| own(g) || ks.iter().any(|k| matches!(k, Expr::Col(h, _) if h == g)))
+                    })
+                };
                 if *method == JoinMethod::NestLoop
                     && !swapped
                     && passed.len() == own
@@ -8317,7 +8503,7 @@ impl Search<'_, '_, '_> {
                         leaf,
                         params: lparams,
                         ..
-                    } = &inner.node
+                    } = item
                     && !lparams.is_empty()
                 {
                     let lf = &self.leaves[*leaf];
@@ -8328,6 +8514,7 @@ impl Search<'_, '_, '_> {
                         .copied()
                         .filter(|&c| {
                             !post_join(c)
+                                && keyed(c)
                                 && self.clauses[c].leaves & inner.set != 0
                                 && self.clauses[c].leaves & !(inner.set | src) == 0
                                 && self.clauses[c].expr.columns().iter().all(|&g| {
@@ -10017,6 +10204,8 @@ impl Planner<'_, '_> {
             Some(g)
                 if !g.sjs.is_empty() && (!(g.sjs.len() == 1 && g.leaves.len() == 2) || !g.phvs.is_empty())
                     || g.sjs.is_empty() && !g.laterals.is_empty() && g.leaves.len() > 2
+                    // (Or an IN's sub-select reading the one item beside it.)
+                    || g.sjs.len() == 1 && g.sjs[0].kind == JoinKind::Semi && !g.laterals.is_empty()
                     // (Or a LATERAL subquery pulled up with PlaceHolderVars or LATERAL
                     // items of its own.)
                     || g.flat && (!g.phvs.is_empty() || !g.laterals.is_empty()) =>
@@ -10352,6 +10541,7 @@ impl Planner<'_, '_> {
             cur_sj: None,
             reduced_semi_classes: false,
             replanned: false,
+            checked: Vec::new(),
             memo: SearchMemo::default(),
             rel_map: Default::default(),
             in_geqo: false,
@@ -11288,6 +11478,7 @@ impl Planner<'_, '_> {
         if s.general {
             s.reduce_unique_semijoins();
         }
+        s.lateral_checks();
         if s.order.is_some() {
             // The width the sort sees: its projection's, else the whole row's.
             // (A column of a relation self-join elimination removed is the kept one's.)

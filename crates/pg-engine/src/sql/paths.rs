@@ -5754,7 +5754,7 @@ impl Planner<'_, '_> {
             return;
         }
         let r = crate::sql::explain::estimate(right, self.ctx);
-        let keys = lateral_memo_keys(right, params);
+        let keys = lateral_memo_keys(right, params, &[]);
         let mut cols: Vec<usize> = Vec::new();
         let mut width = 0.0;
         for k in &keys {
@@ -8468,6 +8468,8 @@ fn bound_join_tree(p: &Plan) -> Option<LevelTree> {
             Plan::Join { kind, left, right, params, meta, .. } if params.is_empty() && meta.from_call.is_none() => {
                 matches!(kind, JoinKind::Semi | JoinKind::Anti) || has_semi(left) || has_semi(right)
             }
+            // (An IN whose sub-select reads the left side: an item of the group as well.)
+            Plan::Join { kind: JoinKind::Semi, right, meta, .. } => meta.from_call.is_none() && joinpath::any_subquery(right),
             Plan::Filter { input, .. } => matches!(&**input, Plan::Join { .. }) && has_semi(input),
             _ => false,
         }
@@ -9018,7 +9020,8 @@ fn values_row(p: &Plan) -> Option<Vec<Expr>> {
 /// A LATERAL item's Memoize cache keys: the values it reads (`params`), those of the join
 /// clauses pushed into a subquery's scan first, then its own LATERAL references
 /// (paraminfo_get_equal_hashops), each once.
-pub(crate) fn lateral_memo_keys(right: &Plan, params: &[Expr]) -> Vec<Expr> {
+/// `checked`: what further join clauses its path checks compare with it.
+pub(crate) fn lateral_memo_keys(right: &Plan, params: &[Expr], checked: &[Expr]) -> Vec<Expr> {
     let mut first: Vec<usize> = Vec::new();
     // (A pulled-up scan's filter reading them: the join clauses its parameterized path
     // checks, ppi_clauses; a TABLESAMPLE's arguments are lateral_vars.)
@@ -9039,6 +9042,7 @@ pub(crate) fn lateral_memo_keys(right: &Plan, params: &[Expr]) -> Vec<Expr> {
     let ordered = first
         .iter()
         .filter_map(|&i| params.get(i))
+        .chain(checked)
         .chain(params.iter().enumerate().filter(|(i, _)| !first.contains(i)).map(|(_, e)| e));
     let mut keys: Vec<Expr> = Vec::new();
     for e in ordered {

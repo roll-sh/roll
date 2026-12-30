@@ -50816,3 +50816,26 @@ Where outer keys repeat, 18.6 goes back to its mark and scans the inner index ag
 
 `Subquery Scan on "ANY_subquery_1"` had `Filter: (b.x = "ANY_subquery".s)`: the clauses' names came from the plan's alias, the scan's from `refnames` (`named_subquery` now). Golden `a368_second_any_subquery`.
 **Open**: 18.6 numbers them in the order they are written in (the range table's), we in the plan's.
+
+## A LATERAL below an IN that became an inner join, over another one (agent 368, cand/a368-49b, 2026-12-30)
+
+`c a JOIN LATERAL (.. FROM d m WHERE m.id = a.x) l ON l.y = a.y WHERE l.id IN (SELECT DISTINCT .. correlated) AND EXISTS (SELECT 1 FROM t WHERE t.id = l.x)`: an IN or EXISTS over a unique column is an inner join (reduce_unique_semijoins), above the other's semi join. `lift_below_semis` met it first and lifted nothing below the semi join: with a368-49
+the two are one join group, and c and d had no hash or merge join: 169,718 for 18.6's 563, 125 ms for 15. It goes on through such an inner join now. Golden `a368_lateral_below_unique_in`.
+
+## The join of an IN's correlated sub-select is ordered with the others (agent 368, cand/a368-49b, 2026-12-30)
+
+`b.x IN (SELECT DISTINCT c.s FROM c WHERE c.x = b.id)` beside `a JOIN b ON a.x <> b.x` (or with GROUP BY, LIMIT, a set operation, windows: `any_join_lateral`'s LATERAL "ANY_subquery") was joined
+after a x b, once a joined row: 6 s where 18.6 takes 0.06 s (joins b with it first). Found by random queries, area classes. `sql/paths`:
+- `outerjoins::walk` takes such a semi join into its group (`any_subquery`; it was the one of a single row only), also beside one item alone.
+- The comparison is moved into the sub-select as it is bound: what it reads of the left side is added to the semi join's clauses, so min_lefthand is b, not all of the left side.
+- `unique_any`: distinct (rel_is_distinct_for) on what the moved equalities compare: an inner join. The built-in `=` of the two types on the bare column only: not a user's, nor under a nondeterministic
+  collation, nor of text relabeled bpchar.
+- No Memoize over a LATERAL item under a semi or anti join (get_memoize_path), as over a scan.
+- What was moved into the sub-select has a semi join's selectivity in that join's size and in its cost (`moved_sel`, `semi_factors`: outer_selec beside norm_selec), not an inner join's.
+**Left**, plans dearer than 18.6's: the same IN over the nullable side of a LEFT JOIN (18.6 makes it an inner join first: the comparison is strict); an EXISTS around it (18.6: a hash semi join with a SubPlan); a sub-select
+of one MIN or MAX that reads a value from further out stays a SubPlan; a join to a sub-select's output without statistics (`= ANY (SELECT count(*) ..)`) counts 200 values, 18.6 its rows if fewer: other estimates,
+so the same joins in another order (older, FROM sub-selects too). Golden a368_lateral_in_order.
+**Pulling up** what is below such an IN, whose join has params, is needed wherever a semi join's is, now that it is the group's: in a FROM sub-select's own tree (`lift`'s Semi / Anti arm; `bound_join_tree`'s `has_semi`, which keeps that tree), and below an IN of one row, an inner join with params (`lift_below_semis`). Without it `u.id = r.id` of a LATERAL stayed a filter for each row: 16 ms became 8.7 s.
+**Memoize**: none over a unique LATERAL item while a join clause isn't one it checks itself, reading nothing but the item and what it depends on (get_memoize_path's `inner_unique` and ppi_clauses), as for scans.
+**Sizes**: a Subquery Scan's own clauses (ppi_clauses) are costed as restrictions over two relations' columns, DEFAULT_EQ_SEL for `=`, and that stays the RestrictInfo's norm_selec, which the join relation's size takes. So it was for the clauses moved in as the query was bound; `lateral_checks` has it for the class's too (the pair of its first members): `a.s IN (SELECT DISTINCT .. x = b.id)` with `a.s = b.s` was 5 rows for 18.6's 1.
+It needs the merge join read as far as the outer side goes (cand/a368-60): 18.6's plans for these stop early, `keep/early.py` took 8.2 s without.

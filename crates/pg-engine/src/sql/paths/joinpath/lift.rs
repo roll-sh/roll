@@ -1558,10 +1558,18 @@ fn lift(
             params,
             meta,
             ..
-        } if cx.semi && params.is_empty() && meta.method.is_none() && meta.from_call.is_none() => {
+        } if cx.semi && (params.is_empty() || super::any_subquery(right)) && meta.method.is_none() && meta.from_call.is_none() => {
             let (l2, ml, nl) = lift(left, nulled, anulled, None, cx);
             cx.merged = false;
-            let (r2, mr, _) = lift(right, 0, 0, None, cx);
+            // (An IN's sub-select that reads the left side is an item as it is.)
+            let (r2, mr) = if params.is_empty() {
+                let (r2, mr, _) = lift(right, 0, 0, None, cx);
+                (r2, mr)
+            } else {
+                cx.nrel += 1;
+                let types = super::super::analyzejoins::col_types(right);
+                ((**right).clone(), types.into_iter().enumerate().map(|(i, t)| Expr::Col(i, t)).collect())
+            };
             cx.merged = false;
             (semi_over(p, l2, &ml, r2, &mr, cx), ml, nl)
         }
@@ -2623,7 +2631,7 @@ fn copy_moved_subselects(plan: &mut Plan, map: &mut [Expr], moved: &[usize]) {
     go(plan, &mut fix);
 }
 
-/// The semi or anti join `p` over the sides `l2` and `r2`, what its own sides became: `ml` and `mr`, per column of each, are the
+/// The semi or anti join (or the inner join above one, `lift_below_semis`) `p` over the sides `l2` and `r2`, what its own sides became: `ml` and `mr`, per column of each, are the
 /// expressions over the new side it is.
 fn semi_over(p: &Plan, l2: Plan, ml: &[Expr], r2: Plan, mr: &[Expr], cx: &mut Cx) -> Plan {
     let Plan::Join { kind, cond, hash, params, meta, .. } = p else { unreachable!("a semi join") };
@@ -2677,11 +2685,23 @@ fn semi_over(p: &Plan, l2: Plan, ml: &[Expr], r2: Plan, mr: &[Expr], cx: &mut Cx
 }
 
 /// `lift` of a join group whose topmost joins are semi or anti joins of the level's own: what is below them is pulled up as it
-/// would be without them (a LATERAL subquery's conditions become join clauses). Their right sides are items as they are.
+/// would be without them (a LATERAL subquery's conditions become join clauses). Their right sides are items as they are. An IN's
+/// or EXISTS's join that was made an inner one, its right side being unique, may stand above them.
 fn lift_below_semis(p: &Plan, cx: &mut Cx) -> (Plan, Vec<Expr>) {
-    let Plan::Join { kind: JoinKind::Semi | JoinKind::Anti, left, right, meta, .. } = p else {
-        let (plan, map, _) = lift(p, 0, 0, None, cx);
-        return (plan, map);
+    fn over_semis(p: &Plan) -> bool {
+        match p {
+            Plan::Join { kind: JoinKind::Semi | JoinKind::Anti, .. } => true,
+            Plan::Join { kind: JoinKind::Inner, left, right, params, .. } => (params.is_empty() || super::any_subquery(right)) && over_semis(left),
+            _ => false,
+        }
+    }
+    let (left, right, meta, inner) = match p {
+        Plan::Join { kind: JoinKind::Semi | JoinKind::Anti, left, right, meta, .. } => (left, right, meta, false),
+        Plan::Join { kind: JoinKind::Inner, left, right, meta, .. } if over_semis(p) => (left, right, meta, true),
+        _ => {
+            let (plan, map, _) = lift(p, 0, 0, None, cx);
+            return (plan, map);
+        }
     };
     let types = |p: &Plan| super::super::analyzejoins::col_types(p).into_iter().enumerate().map(|(i, t)| Expr::Col(i, t)).collect::<Vec<_>>();
     if meta.method.is_some() || meta.from_call.is_some() || !matches!(**left, Plan::Join { .. }) {
@@ -2689,12 +2709,25 @@ fn lift_below_semis(p: &Plan, cx: &mut Cx) -> (Plan, Vec<Expr>) {
     }
     let (l2, ml) = lift_below_semis(left, cx);
     cx.merged = false;
-    cx.nrel += 1;
+    // (An IN's sub-select that reads the left side is an item as it is.)
+    let (r2, mr) = if inner && !super::any_subquery(right) {
+        let (r2, mr, _) = lift(right, 0, 0, None, cx);
+        cx.merged = false;
+        (r2, mr)
+    } else {
+        cx.nrel += 1;
+        ((**right).clone(), types(right))
+    };
     if !cx.lifted || cx.bad {
         return (p.clone(), types(p));
     }
-    let plan = semi_over(p, l2, &ml, (**right).clone(), &types(right), cx);
-    (plan, ml)
+    let nleft = crate::sql::binder::plan_width(&l2);
+    let plan = semi_over(p, l2, &ml, r2, &mr, cx);
+    let mut map = ml;
+    if inner {
+        map.extend(mr.into_iter().map(|e| e.shift_cols(nleft as isize)));
+    }
+    (plan, map)
 }
 
 /// The join tree at `p` with its subqueries' liftable outputs taken out of their scans;

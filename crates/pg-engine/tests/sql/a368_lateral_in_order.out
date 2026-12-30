@@ -1,0 +1,484 @@
+> CREATE TABLE lio_o (id int PRIMARY KEY, s int)
+-- CREATE TABLE
+
+> INSERT INTO lio_o SELECT g, g % 5 FROM generate_series(1, 6) g
+-- INSERT 0 6
+
+> CREATE TABLE lio_a (id int, x int, s int)
+-- CREATE TABLE
+
+> INSERT INTO lio_a SELECT g, nullif(g % 7, 3), g % 5 FROM generate_series(1, 40) g
+-- INSERT 0 40
+
+> CREATE TABLE lio_b AS SELECT * FROM lio_a
+-- SELECT 40
+
+> CREATE TABLE lio_c (id int, x int, s int)
+-- CREATE TABLE
+
+> INSERT INTO lio_c SELECT g, g % 45, nullif(g % 5, 4) FROM generate_series(1, 200) g
+-- INSERT 0 200
+
+> ANALYZE lio_o, lio_a, lio_b, lio_c
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT a.id, b.id FROM lio_a a JOIN lio_b b ON a.x <> b.x WHERE b.x IN (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = b.id)
+QUERY PLAN:text
+Nested Loop
+  Join Filter: (a.x <> b.x)
+  ->  Nested Loop
+        ->  Seq Scan on lio_b b
+        ->  Subquery Scan on "ANY_subquery"
+              Filter: (b.x = "ANY_subquery".s)
+              ->  Unique
+                    ->  Sort
+                          Sort Key: c.s
+                          ->  Seq Scan on lio_c c
+                                Filter: (x = b.id)
+  ->  Seq Scan on lio_a a
+-- EXPLAIN
+
+> SELECT count(*), sum(a.id), sum(b.id) FROM lio_a a JOIN lio_b b ON a.x <> b.x WHERE b.x IN (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = b.id)
+count:int8 | sum:int8 | sum:int8
+141 | 2924 | 3143
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT a.id, b.id FROM lio_a a, lio_b b WHERE b.x IN (SELECT c.s FROM lio_c c WHERE c.x = b.id GROUP BY c.s)
+QUERY PLAN:text
+Nested Loop
+  ->  Nested Loop
+        ->  Seq Scan on lio_b b
+        ->  Subquery Scan on "ANY_subquery"
+              Filter: (b.x = "ANY_subquery".s)
+              ->  Group
+                    Group Key: c.s
+                    ->  Sort
+                          Sort Key: c.s
+                          ->  Seq Scan on lio_c c
+                                Filter: (x = b.id)
+  ->  Seq Scan on lio_a a
+-- EXPLAIN
+
+> SELECT count(*), sum(a.id), sum(b.id) FROM lio_a a, lio_b b WHERE b.x IN (SELECT c.s FROM lio_c c WHERE c.x = b.id GROUP BY c.s)
+count:int8 | sum:int8 | sum:int8
+200 | 4100 | 4440
+-- SELECT 1
+
+> SELECT count(*), sum(a.id), sum(b.id) FROM lio_a a JOIN lio_b b ON a.x <> b.x WHERE b.x = ANY (SELECT count(*) FROM lio_c c WHERE c.x = b.id GROUP BY c.s)
+count:int8 | sum:int8 | sum:int8
+168 | 3390 | 3696
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT a.id, b.id FROM lio_a a JOIN lio_b b ON a.x <> b.x WHERE b.x > ANY (SELECT c.s FROM lio_c c WHERE c.x = b.id ORDER BY c.id LIMIT 3)
+QUERY PLAN:text
+Nested Loop
+  Join Filter: (a.x <> b.x)
+  ->  Seq Scan on lio_a a
+  ->  Materialize
+        ->  Nested Loop Semi Join
+              ->  Seq Scan on lio_b b
+              ->  Subquery Scan on "ANY_subquery"
+                    Filter: (b.x > "ANY_subquery".s)
+                    ->  Limit
+                          ->  Sort
+                                Sort Key: c.id
+                                ->  Seq Scan on lio_c c
+                                      Filter: (x = b.id)
+-- EXPLAIN
+
+> SELECT count(*), sum(a.id), sum(b.id) FROM lio_a a JOIN lio_b b ON a.x <> b.x WHERE b.x > ANY (SELECT c.s FROM lio_c c WHERE c.x = b.id ORDER BY c.id LIMIT 3)
+count:int8 | sum:int8 | sum:int8
+452 | 9216 | 9278
+-- SELECT 1
+
+> SELECT count(*), sum(a.id), sum(b.id) FROM lio_a a JOIN lio_b b ON a.x <> b.x WHERE b.x <> ANY (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = b.id)
+count:int8 | sum:int8 | sum:int8
+623 | 12744 | 12386
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT o.id, (SELECT count(*) FROM lio_a a JOIN lio_b b ON a.x <> b.x WHERE b.x IN (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = b.id AND c.s >= o.s)) FROM lio_o o
+QUERY PLAN:text
+Seq Scan on lio_o o
+  SubPlan 1
+    ->  Aggregate
+          ->  Nested Loop
+                Join Filter: (a.x <> b.x)
+                ->  Nested Loop
+                      ->  Seq Scan on lio_b b
+                      ->  Subquery Scan on "ANY_subquery"
+                            Filter: (b.x = "ANY_subquery".s)
+                            ->  Unique
+                                  ->  Sort
+                                        Sort Key: c.s
+                                        ->  Seq Scan on lio_c c
+                                              Filter: ((s >= o.s) AND (x = b.id))
+                ->  Seq Scan on lio_a a
+-- EXPLAIN
+
+> SELECT o.id, (SELECT count(*) FROM lio_a a JOIN lio_b b ON a.x <> b.x WHERE b.x IN (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = b.id AND c.s >= o.s)) FROM lio_o o ORDER BY 1
+id:int4 | count:int8
+1 | 112
+2 | 56
+3 | 0
+4 | 0
+5 | 141
+6 | 112
+-- SELECT 6
+
+> SELECT count(*), sum(a.id), sum(b.id) FROM lio_a a JOIN lio_b b ON a.x <> b.x WHERE b.x IN (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = b.id AND c.s <> a.s)
+count:int8 | sum:int8 | sum:int8
+115 | 2429 | 2553
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT q.id, o.s FROM (SELECT a.id, l.id AS i FROM lio_a a JOIN LATERAL (SELECT b.id, b.s FROM lio_b b WHERE b.id = a.id) l ON true WHERE a.s IN (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = l.id) AND NOT EXISTS (SELECT 1 FROM lio_o z WHERE z.id = a.id AND z.s > l.s)) q JOIN lio_o o ON o.id = q.id
+QUERY PLAN:text
+Hash Anti Join
+  Hash Cond: (a.id = z.id)
+  Join Filter: (z.s > b.s)
+  ->  Nested Loop
+        ->  Hash Join
+              Hash Cond: (b.id = o.id)
+              ->  Seq Scan on lio_b b
+              ->  Hash
+                    ->  Seq Scan on lio_o o
+        ->  Hash Join
+              Hash Cond: (a.s = c.s)
+              Join Filter: (a.id = b.id)
+              ->  Seq Scan on lio_a a
+              ->  Hash
+                    ->  Unique
+                          ->  Sort
+                                Sort Key: c.s
+                                ->  Seq Scan on lio_c c
+                                      Filter: (x = b.id)
+  ->  Hash
+        ->  Seq Scan on lio_o z
+-- EXPLAIN
+
+> SELECT count(*), sum(q.id), sum(q.i), sum(o.s) FROM (SELECT a.id, l.id AS i FROM lio_a a JOIN LATERAL (SELECT b.id, b.s FROM lio_b b WHERE b.id = a.id) l ON true WHERE a.s IN (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = l.id) AND NOT EXISTS (SELECT 1 FROM lio_o z WHERE z.id = a.id AND z.s > l.s)) q JOIN lio_o o ON o.id = q.id
+count:int8 | sum:int8 | sum:int8 | sum:int8
+5 | 17 | 17 | 7
+-- SELECT 1
+
+> SELECT count(*), sum(q.id), sum(q.i), sum(o.s) FROM (SELECT a.id, l.id AS i FROM lio_a a JOIN LATERAL (SELECT b.id, b.s FROM lio_b b WHERE b.id = a.id) l ON true WHERE a.s IN (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = l.id) AND EXISTS (SELECT 1 FROM lio_c z WHERE z.x = a.id AND z.s = l.s)) q JOIN lio_o o ON o.id = q.id
+count:int8 | sum:int8 | sum:int8 | sum:int8
+5 | 17 | 17 | 7
+-- SELECT 1
+
+> SELECT o.id, q.i, q.v FROM lio_o o LEFT JOIN (SELECT a.id, l.id AS i, coalesce(l.s, 7) + 1 AS v FROM lio_a a JOIN LATERAL (SELECT b.id, b.s FROM lio_b b WHERE b.id = a.id) l ON true WHERE a.s IN (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = l.id) AND NOT EXISTS (SELECT 1 FROM lio_o z WHERE z.id = a.id AND z.s > l.s)) q ON o.id = q.id ORDER BY o.id
+id:int4 | i:int4 | v:int4
+1 | 1 | 2
+2 | 2 | 3
+3 | 3 | 4
+4 | NULL | NULL
+5 | 5 | 1
+6 | 6 | 2
+-- SELECT 6
+
+> SELECT o.id, q.i FROM lio_o o LEFT JOIN (SELECT a.id, l.id AS i FROM lio_a a LEFT JOIN LATERAL (SELECT b.id, b.s FROM lio_b b WHERE b.id = a.id) l ON true WHERE a.s IN (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = l.id) AND NOT EXISTS (SELECT 1 FROM lio_o z WHERE z.id = a.id AND z.s > l.s) AND l.s IS NOT NULL) q ON o.id = q.id ORDER BY o.id
+id:int4 | i:int4
+1 | 1
+2 | 2
+3 | 3
+4 | NULL
+5 | 5
+6 | 6
+-- SELECT 6
+
+> SELECT count(*) FROM (SELECT a.id FROM lio_a a JOIN LATERAL (SELECT b.id, b.s FROM lio_b b WHERE b.id = a.id) l ON true WHERE a.s IN (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = l.id) AND NOT EXISTS (SELECT 1 FROM lio_o z WHERE z.id = a.id AND z.s > l.s) AND l.id IS NULL) q JOIN lio_o o ON o.id = q.id
+count:int8
+0
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT q.id, o.s FROM (SELECT a.id, l.id AS i FROM lio_a a JOIN LATERAL (SELECT b.id, b.s FROM lio_b b WHERE b.id = a.id) l ON true WHERE a.s IN (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = l.id)) q JOIN lio_o o ON o.id = q.id
+QUERY PLAN:text
+Nested Loop
+  ->  Hash Join
+        Hash Cond: (b.id = o.id)
+        ->  Seq Scan on lio_b b
+        ->  Hash
+              ->  Seq Scan on lio_o o
+  ->  Hash Join
+        Hash Cond: (a.s = c.s)
+        Join Filter: (a.id = b.id)
+        ->  Seq Scan on lio_a a
+        ->  Hash
+              ->  Unique
+                    ->  Sort
+                          Sort Key: c.s
+                          ->  Seq Scan on lio_c c
+                                Filter: (x = b.id)
+-- EXPLAIN
+
+> SELECT count(*), sum(q.id), sum(q.i), sum(o.s) FROM (SELECT a.id, l.id AS i FROM lio_a a JOIN LATERAL (SELECT b.id, b.s FROM lio_b b WHERE b.id = a.id) l ON true WHERE a.s IN (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = l.id)) q JOIN lio_o o ON o.id = q.id
+count:int8 | sum:int8 | sum:int8 | sum:int8
+5 | 17 | 17 | 7
+-- SELECT 1
+
+> SELECT o.id, q.i, q.v FROM lio_o o LEFT JOIN (SELECT a.id, l.id AS i, coalesce(l.s, 7) + 1 AS v FROM lio_a a JOIN LATERAL (SELECT b.id, b.s FROM lio_b b WHERE b.id = a.id) l ON true WHERE a.s IN (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = l.id)) q ON o.id = q.id ORDER BY o.id
+id:int4 | i:int4 | v:int4
+1 | 1 | 2
+2 | 2 | 3
+3 | 3 | 4
+4 | NULL | NULL
+5 | 5 | 1
+6 | 6 | 2
+-- SELECT 6
+
+> EXPLAIN (COSTS OFF) SELECT max(a.s), count(*) FROM lio_a a JOIN LATERAL (SELECT b.id, b.s FROM lio_b b WHERE b.id = a.id) l ON l.s = a.s WHERE a.s IN (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = l.id) AND l.s IN (SELECT max(c.s) FROM lio_c c WHERE c.x = l.id AND c.id > a.s)
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        ->  Nested Loop
+              ->  Hash Join
+                    Hash Cond: ((a.id = b.id) AND (a.s = b.s))
+                    ->  Seq Scan on lio_a a
+                    ->  Hash
+                          ->  Seq Scan on lio_b b
+              ->  Subquery Scan on "ANY_subquery"
+                    Filter: (b.s = "ANY_subquery".s)
+                    ->  Unique
+                          ->  Sort
+                                Sort Key: c.s
+                                ->  Seq Scan on lio_c c
+                                      Filter: (x = b.id)
+        ->  Subquery Scan on "ANY_subquery_1"
+              Filter: (b.s = "ANY_subquery_1".max)
+              ->  Aggregate
+                    ->  Seq Scan on lio_c c_1
+                          Filter: ((id > a.s) AND (x = b.id))
+-- EXPLAIN
+
+> SELECT max(a.s), count(*), sum(l.id) FROM lio_a a JOIN LATERAL (SELECT b.id, b.s FROM lio_b b WHERE b.id = a.id) l ON l.s = a.s WHERE a.s IN (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = l.id) AND l.s IN (SELECT max(c.s) FROM lio_c c WHERE c.x = l.id AND c.id > a.s)
+max:int4 | count:int8 | sum:int8
+3 | 32 | 648
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM lio_o o JOIN lio_c b ON b.s = o.id WHERE o.id IN (SELECT DISTINCT z.id FROM lio_o z WHERE z.s = b.x)
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        ->  Nested Loop
+              ->  Seq Scan on lio_c b
+              ->  Memoize
+                    Cache Key: b.s, b.x
+                    Cache Mode: binary
+                    ->  Subquery Scan on "ANY_subquery"
+                          Filter: (b.s = "ANY_subquery".id)
+                          ->  Unique
+                                ->  Sort
+                                      Sort Key: z.id
+                                      ->  Seq Scan on lio_o z
+                                            Filter: (s = b.x)
+        ->  Index Only Scan using lio_o_pkey on lio_o o
+              Index Cond: (id = b.s)
+-- EXPLAIN
+
+> SELECT count(*), sum(o.id), sum(b.id) FROM lio_o o JOIN lio_c b ON b.s = o.id WHERE o.id IN (SELECT DISTINCT z.id FROM lio_o z WHERE z.s = b.x)
+count:int8 | sum:int8 | sum:int8
+15 | 30 | 1380
+-- SELECT 1
+
+> SELECT count(*), sum(o.id), sum(b.id) FROM lio_o o JOIN lio_c b ON b.s = o.id WHERE o.id IN (SELECT z.id FROM lio_o z WHERE z.s >= b.x GROUP BY z.id)
+count:int8 | sum:int8 | sum:int8
+15 | 30 | 1380
+-- SELECT 1
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT b.id FROM lio_b b WHERE b.x IN (SELECT max(c.id) FROM lio_c c WHERE c.x = b.s) AND b.s IN (SELECT max(c.s) FROM lio_c c WHERE c.x = b.id)
+QUERY PLAN:text
+Nested Loop
+  Output: b.id
+  Inner Unique: true
+  ->  Nested Loop
+        Output: b.id, b.s
+        Inner Unique: true
+        ->  Seq Scan on public.lio_b b
+              Output: b.id, b.x, b.s
+        ->  Memoize
+              Output: "ANY_subquery".max
+              Cache Key: b.x, b.s
+              Cache Mode: binary
+              ->  Subquery Scan on "ANY_subquery"
+                    Output: "ANY_subquery".max
+                    Filter: (b.x = "ANY_subquery".max)
+                    ->  Aggregate
+                          Output: max(c.id)
+                          ->  Seq Scan on public.lio_c c
+                                Output: c.id, c.x, c.s
+                                Filter: (c.x = b.s)
+  ->  Subquery Scan on "ANY_subquery_1"
+        Output: "ANY_subquery_1".max
+        Filter: (b.s = "ANY_subquery_1".max)
+        ->  Aggregate
+              Output: max(c_1.s)
+              ->  Seq Scan on public.lio_c c_1
+                    Output: c_1.id, c_1.x, c_1.s
+                    Filter: (c_1.x = b.id)
+-- EXPLAIN
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT b.id FROM lio_b b WHERE b.s IN (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = b.id)
+QUERY PLAN:text
+Nested Loop
+  Output: b.id
+  Inner Unique: true
+  ->  Seq Scan on public.lio_b b
+        Output: b.id, b.x, b.s
+  ->  Subquery Scan on "ANY_subquery"
+        Output: "ANY_subquery".s
+        Filter: (b.s = "ANY_subquery".s)
+        ->  Unique
+              Output: c.s
+              ->  Sort
+                    Output: c.s
+                    Sort Key: c.s
+                    ->  Seq Scan on public.lio_c c
+                          Output: c.s
+                          Filter: (c.x = b.id)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM lio_o o JOIN lio_c b ON b.s = o.id JOIN LATERAL (SELECT DISTINCT z.id FROM lio_o z WHERE z.s = b.x) l ON l.id = o.id
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        ->  Nested Loop
+              ->  Seq Scan on lio_c b
+              ->  Memoize
+                    Cache Key: b.s, b.x
+                    Cache Mode: binary
+                    ->  Subquery Scan on l
+                          Filter: (b.s = l.id)
+                          ->  Unique
+                                ->  Sort
+                                      Sort Key: z.id
+                                      ->  Seq Scan on lio_o z
+                                            Filter: (s = b.x)
+        ->  Index Only Scan using lio_o_pkey on lio_o o
+              Index Cond: (id = b.s)
+-- EXPLAIN
+
+> SELECT count(*), sum(b.id), sum(l.id) FROM lio_o o JOIN lio_c b ON b.s = o.id JOIN LATERAL (SELECT DISTINCT z.id FROM lio_o z WHERE z.s = b.x) l ON l.id = o.id
+count:int8 | sum:int8 | sum:int8
+15 | 1380 | 30
+-- SELECT 1
+
+> SELECT count(*), sum(b.id), sum(l.n) FROM lio_o o JOIN lio_c b ON b.s >= o.id JOIN LATERAL (SELECT z.id, count(*) AS n FROM lio_o z WHERE z.s <= b.x GROUP BY z.id) l ON l.id = o.id AND l.n < b.s
+count:int8 | sum:int8 | sum:numeric
+200 | 20020 | 200
+-- SELECT 1
+
+> CREATE TABLE lio_m AS SELECT g AS id, g % 3 AS x, 1 + g % 5 AS s FROM generate_series(1, 600) g
+-- SELECT 600
+
+> ANALYZE lio_m
+-- ANALYZE
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM lio_o o JOIN lio_m b ON b.s = o.id WHERE o.id IN (SELECT DISTINCT z.id FROM lio_o z WHERE z.s <= b.x)
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        ->  Nested Loop
+              ->  Seq Scan on lio_m b
+              ->  Memoize
+                    Cache Key: b.s, b.x
+                    Cache Mode: binary
+                    ->  Subquery Scan on "ANY_subquery"
+                          Filter: (b.s = "ANY_subquery".id)
+                          ->  Unique
+                                ->  Sort
+                                      Sort Key: z.id
+                                      ->  Seq Scan on lio_o z
+                                            Filter: (s <= b.x)
+        ->  Memoize
+              Cache Key: b.s
+              Cache Mode: logical
+              ->  Index Only Scan using lio_o_pkey on lio_o o
+                    Index Cond: (id = b.s)
+-- EXPLAIN
+
+> SELECT b.x, b.s, count(*) FROM lio_o o JOIN lio_m b ON b.s = o.id WHERE o.id IN (SELECT DISTINCT z.id FROM lio_o z WHERE z.s <= b.x) GROUP BY b.x, b.s ORDER BY 1, 2
+x:int4 | s:int4 | count:int8
+0 | 5 | 40
+1 | 1 | 40
+1 | 5 | 40
+2 | 1 | 40
+2 | 2 | 40
+2 | 5 | 40
+-- SELECT 6
+
+> SELECT b.x, b.s, count(*), sum(l.n) FROM lio_o o JOIN lio_m b ON b.s = o.id JOIN LATERAL (SELECT z.id, count(*) AS n FROM lio_o z WHERE z.s <= b.x GROUP BY z.id) l ON l.id = o.id GROUP BY b.x, b.s ORDER BY 1, 2
+x:int4 | s:int4 | count:int8 | sum:numeric
+0 | 5 | 40 | 40
+1 | 1 | 40 | 40
+1 | 5 | 40 | 40
+2 | 1 | 40 | 40
+2 | 2 | 40 | 40
+2 | 5 | 40 | 40
+-- SELECT 6
+
+> SELECT b.x, b.s, count(*) FROM lio_m b WHERE b.s IN (SELECT max(z.id) FROM lio_o z WHERE z.s <= b.x) GROUP BY b.x, b.s ORDER BY 1, 2
+x:int4 | s:int4 | count:int8
+0 | 5 | 40
+-- SELECT 1
+
+> DROP TABLE lio_m
+-- DROP TABLE
+
+> CREATE COLLATION lio_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE lio_t (id int, t text, c char(3), u text COLLATE lio_ci)
+-- CREATE TABLE
+
+> INSERT INTO lio_t VALUES (1, 'a', 'a', 'a'), (1, 'A', 'a ', 'A'), (1, 'a ', 'A', 'a '), (2, 'b', 'b', 'B')
+-- INSERT 0 4
+
+> SELECT x.id, count(*) FROM lio_t x JOIN lio_a a ON a.id <= 2 WHERE x.u = ANY (SELECT DISTINCT y.t FROM lio_t y WHERE y.id = x.id) GROUP BY 1 ORDER BY 1
+id:int4 | count:int8
+1 | 6
+2 | 2
+-- SELECT 2
+
+> SELECT x.id, count(*) FROM lio_t x JOIN lio_a a ON a.id <= 2 WHERE x.c = ANY (SELECT DISTINCT y.t::bpchar FROM lio_t y WHERE y.id = x.id) GROUP BY 1 ORDER BY 1
+id:int4 | count:int8
+1 | 6
+2 | 2
+-- SELECT 2
+
+> SELECT x.id, count(*) FROM lio_t x JOIN lio_a a ON a.id <= 2 WHERE x.t = ANY (SELECT DISTINCT y.c FROM lio_t y WHERE y.id = x.id) GROUP BY 1 ORDER BY 1
+id:int4 | count:int8
+1 | 4
+2 | 2
+-- SELECT 2
+
+> CREATE FUNCTION lio_parity(int, int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 % 2 OPERATOR(pg_catalog.=) $2 % 2'
+-- CREATE FUNCTION
+
+> CREATE SCHEMA lio_ops
+-- CREATE SCHEMA
+
+> CREATE OPERATOR lio_ops.= (LEFTARG = int, RIGHTARG = int, FUNCTION = lio_parity)
+-- CREATE OPERATOR
+
+> SELECT count(*) FROM lio_a a JOIN lio_b b ON a.x <> b.x WHERE b.x OPERATOR(lio_ops.=) ANY (SELECT DISTINCT c.s FROM lio_c c WHERE c.x = b.id)
+count:int8
+396
+-- SELECT 1
+
+> DROP OPERATOR lio_ops.= (int, int)
+-- DROP OPERATOR
+
+> DROP SCHEMA lio_ops
+-- DROP SCHEMA
+
+> DROP FUNCTION lio_parity(int, int)
+-- DROP FUNCTION
+
+> DROP TABLE lio_t, lio_o, lio_a, lio_b, lio_c
+-- DROP TABLE
+
+> DROP COLLATION lio_ci
+-- DROP COLLATION
+
