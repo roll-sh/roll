@@ -952,8 +952,9 @@ impl StorageNode {
             return roll_cluster::unavailable(retry);
         }
         // The tenure holds a guard of its own until its store has closed. This one would keep the
-        // lease, with nobody serving, for a request that runs on after that.
-        drop(guard);
+        // lease, with nobody serving, for a request that runs on after that. A node that stops stays
+        // in the cluster for the answer, though, until it's sent: another one may be passing it on.
+        let stay = guard.let_go();
         let router = match surface {
             Surface::S3 => Some(t.services.s3.clone()),
             Surface::Api => t.services.api.clone(),
@@ -978,7 +979,8 @@ impl StorageNode {
             info!("storage: a request the closing metadata turned away goes to its next owner");
             return roll_cluster::unavailable(retry);
         }
-        resp
+        // (None of storage's answers goes on for ever.)
+        stay.until_sent(resp)
     }
 }
 
