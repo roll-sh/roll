@@ -1,16 +1,16 @@
 //! Rows each once: DISTINCT, and UNION. What doesn't fit in memory is split by its hash and gone
 //! through piece by piece after the rest.
 
+use super::many::Many;
 use super::spill::{Parts, Run, RunReader};
 use super::work::{Budget, Charge, row_size};
 use super::{BATCH, BATCH_BYTES};
 use mysql_types::{Result, Row, Value};
-use std::collections::HashSet;
 use std::sync::Arc;
 
 pub struct Dedup {
     budget: Arc<Budget>,
-    seen: HashSet<Vec<u8>>,
+    seen: Many<()>,
     charge: Charge,
     level: u32,
     /// Keys that weren't seen go there from when memory is full: whether they are new is found later.
@@ -22,7 +22,7 @@ pub struct Dedup {
 
 impl Dedup {
     pub fn new(budget: &Arc<Budget>) -> Dedup {
-        Dedup { budget: budget.clone(), seen: HashSet::new(), charge: Charge::new(budget), level: 0, later: None, pieces: Vec::new(), piece: None }
+        Dedup { budget: budget.clone(), seen: Many::default(), charge: Charge::new(budget), level: 0, later: None, pieces: Vec::new(), piece: None }
     }
 
     /// The row back when it's a new one. `None`: it was there, or will come out of [`Dedup::rest`].
@@ -35,7 +35,7 @@ impl Dedup {
             return Ok(None);
         }
         self.charge.add(key.len() + 48)?;
-        self.seen.insert(key);
+        self.seen.insert(key, ());
         if self.charge.is_full() {
             self.later = Some(Parts::new(&self.budget, self.level));
         }

@@ -8,6 +8,7 @@ pub mod aggregate;
 mod dedup;
 pub mod eval;
 mod join;
+mod many;
 mod near;
 pub(crate) mod scan;
 mod sort;
@@ -28,6 +29,7 @@ use crate::session::Session;
 use crate::userlocks::{LockCall, UserLocks};
 use eval::{Answer, Scope, Set, Stop, Want};
 use join::{Hash, Loop};
+use many::Many;
 use sort::{Sorted, Sorter};
 use spill::{Kept, List};
 pub use spill::Reader;
@@ -39,7 +41,7 @@ use mysql_types::compare::As;
 use mysql_types::{Env, Error, Json, Result, Row, Type, Value, cast};
 use scan::ScanCursor;
 pub use scan::{Place, place};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -564,7 +566,7 @@ impl Cursor {
             }
             Op::Recursive { base, step, distinct, id } => {
                 let types: Vec<Type> = base.columns.iter().map(|c| c.ty.clone()).collect();
-                let mut seen = distinct.then(HashSet::new);
+                let mut seen = distinct.then(Many::default);
                 let mut charge = cx.charge();
                 let mut all = List::new(&cx.budget);
                 let mut round = cx.all(base).await?;
@@ -581,7 +583,7 @@ impl Cursor {
                                 continue;
                             }
                             charge.add(key.len() + 48)?;
-                            seen.insert(key);
+                            seen.insert(key, ());
                         }
                         all.push(r.clone()).await?;
                         fresh.push(r).await?;
@@ -742,7 +744,7 @@ async fn answer(cx: &mut Cx<'_>, q: &Query, shown: bool, want: Want) -> Result<A
         }
         Want::Set(by) => (by, q.columns[0].ty.clone()),
     };
-    let (mut keys, mut null, mut charge) = (HashSet::new(), false, cx.charge());
+    let (mut keys, mut null, mut charge) = (Many::default(), false, cx.charge());
     let mut run = Run::new(q);
     while let Some(rows) = run.next(cx).await? {
         for mut r in rows {
@@ -758,7 +760,7 @@ async fn answer(cx: &mut Cx<'_>, q: &Query, shown: bool, want: Want) -> Result<A
             }
             if !keys.contains(&key) {
                 charge.add(key.len() + 48)?;
-                keys.insert(key);
+                keys.insert(key, ());
             }
         }
     }
@@ -922,7 +924,7 @@ async fn combine(op: SetOp, all: bool, left: Arc<Kept>, right: &Query, types: &[
         return out.finish().await;
     }
     let mut charge = cx.charge();
-    let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut counts: Many<usize> = Many::default();
     while let Some(rows) = run.next(cx).await? {
         for mut r in rows {
             r.iter_mut().zip(types).for_each(|(v, t)| stored(v, t));
@@ -936,7 +938,7 @@ async fn combine(op: SetOp, all: bool, left: Arc<Kept>, right: &Query, types: &[
             }
         }
     }
-    let mut given = HashSet::new();
+    let mut given = Many::default();
     while let Some(r) = left.next().await? {
         let key = row_key(&r, types)?;
         let there = match counts.get_mut(&key) {
@@ -956,7 +958,7 @@ async fn combine(op: SetOp, all: bool, left: Arc<Kept>, right: &Query, types: &[
                 continue;
             }
             charge.add(key.len() + 48)?;
-            given.insert(key);
+            given.insert(key, ());
         }
         out.push(r).await?;
     }

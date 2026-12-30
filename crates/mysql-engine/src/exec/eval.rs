@@ -1,5 +1,6 @@
 //! The value of a bound expression for a row.
 
+use super::many::Many;
 use super::work::Charge;
 use super::{hashes, key_part};
 use crate::fulltext::{Found, Search};
@@ -9,7 +10,7 @@ use crate::userlocks::LockCall;
 use mysql_types::func::Volatility;
 use mysql_types::{Env, Error, Row, Type, Value, cast, value};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Why an expression has no value yet.
@@ -48,7 +49,7 @@ pub enum Answer {
 }
 
 pub struct Set {
-    pub keys: HashSet<Vec<u8>>,
+    pub keys: Many<()>,
     /// There was a NULL.
     pub null: bool,
     pub _charge: Charge,

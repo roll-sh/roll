@@ -1,11 +1,12 @@
 //! Joins: by looking up each left row's matches, and by a hash table of the right side.
 
+use super::many::Many;
 use super::spill::{Parts, Run, RunReader};
 use super::work::{Budget, Charge, row_size};
 use super::{BATCH, BATCH_BYTES, Block, Cursor, Cx, key_part};
 use crate::plan::{Expr, HashKey, Join, Node, Op};
 use mysql_types::{Result, Row, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -94,7 +95,7 @@ pub struct Hash {
     rows: VecDeque<(Vec<u8>, Row)>,
     /// The one that is being: how many right rows of its key it was put beside, and whether one matched.
     at: Option<(Vec<u8>, Row, usize, bool)>,
-    table: HashMap<Vec<u8>, Vec<Row>>,
+    table: Many<Vec<Row>>,
     charge: Charge,
     /// The slots the right side fills.
     slots: Vec<Range<usize>>,
@@ -109,7 +110,7 @@ const DEEPEST: u32 = 5;
 
 /// Right rows on their way into the table, or onto disk.
 struct Build {
-    table: HashMap<Vec<u8>, Vec<Row>>,
+    table: Many<Vec<Row>>,
     charge: Charge,
     parts: Option<Parts>,
     level: u32,
@@ -122,10 +123,10 @@ impl Build {
         }
         self.charge.keep(&mut row)?;
         self.charge.add(key.len() + 48)?;
-        self.table.entry(key).or_default().push(row);
+        self.table.or_default(key).push(row);
         if self.charge.is_full() && self.level < DEEPEST {
             let mut parts = Parts::new(&self.charge.budget, self.level);
-            for (key, rows) in std::mem::take(&mut self.table) {
+            for (key, rows) in self.table.take() {
                 let head = [Value::bytes(key.clone())];
                 for r in rows {
                     parts.push(&key, &[&head, &r]).await?;
@@ -149,7 +150,7 @@ impl Hash {
     pub(super) async fn new(left: Cursor, mut right: Cursor, keys: &[HashKey], cx: &mut Cx<'_>, block: &mut Block) -> Result<Hash> {
         let mut slots = Vec::new();
         filled(&right.node, &mut slots);
-        let mut b = Build { table: HashMap::new(), charge: cx.charge(), parts: None, level: 0 };
+        let mut b = Build { table: Many::default(), charge: cx.charge(), parts: None, level: 0 };
         while let Some(rows) = right.next(cx, block).await? {
             cx.killer.check()?;
             for r in rows {
@@ -159,7 +160,7 @@ impl Hash {
             }
         }
         let mut h = Hash {
-            budget: cx.budget.clone(), probe: Probe::Input(left), rows: VecDeque::new(), at: None, table: HashMap::new(), charge: cx.charge(),
+            budget: cx.budget.clone(), probe: Probe::Input(left), rows: VecDeque::new(), at: None, table: Many::default(), charge: cx.charge(),
             slots, level: 0, split: None, pieces: Vec::new(),
         };
         h.take(b).await?;
@@ -212,7 +213,7 @@ impl Hash {
                 self.table.clear();
                 self.charge.clear();
                 let Some((level, right, left)) = self.pieces.pop() else { return Ok(false) };
-                let mut b = Build { table: HashMap::new(), charge: Charge::new(&self.budget), parts: None, level };
+                let mut b = Build { table: Many::default(), charge: Charge::new(&self.budget), parts: None, level };
                 if let Some(right) = right {
                     let mut right = right.read();
                     while let Some(row) = right.next().await? {

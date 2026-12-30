@@ -4,6 +4,7 @@
 //! When memory is full, the groups there are go on; rows of others are split by the hash of their
 //! key onto disk, and grouped piece by piece after the rest.
 
+use super::many::Many;
 use super::spill::{Parts, Run};
 use super::work::{Budget, Charge, own_short};
 use super::{BATCH, one_key, row_key};
@@ -12,7 +13,6 @@ use mysql_types::agg::State;
 use mysql_types::compare::order;
 use mysql_types::{Env, Result, Row, Type, Value};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Groups being made, and then given out.
@@ -22,7 +22,7 @@ pub struct Grouping {
     /// WITH ROLLUP: a row counts for its group, for that of its first keys, and so on to that of all.
     /// Its groups are given in the keys' order, so they stay in memory.
     rollup: bool,
-    by_key: HashMap<Vec<u8>, usize>,
+    by_key: Many<usize>,
     /// In the order they were met: how many of the keys count, the keys, and the aggregates.
     groups: Vec<Group>,
     charge: Charge,
@@ -38,7 +38,7 @@ type Group = (usize, Row, Vec<Collected>);
 /// An aggregate's rows so far.
 pub struct Collected {
     /// DISTINCT: what came already.
-    seen: Option<HashSet<Vec<u8>>>,
+    seen: Option<Many<()>>,
     /// `None`: the group's first value, once there is one.
     state: Option<State>,
     first: Option<Value>,
@@ -49,7 +49,7 @@ pub struct Collected {
 impl Grouping {
     pub fn new(keys: &[Expr], aggregates: &[Aggregate], rollup: bool, budget: &Arc<Budget>) -> Grouping {
         let mut g = Grouping {
-            budget: budget.clone(), keys: keys.iter().map(|k| k.ty.clone()).collect(), rollup, by_key: HashMap::new(), groups: Vec::new(),
+            budget: budget.clone(), keys: keys.iter().map(|k| k.ty.clone()).collect(), rollup, by_key: Many::default(), groups: Vec::new(),
             charge: Charge::new(budget), level: 0, later: None, pieces: Vec::new(), out: None,
         };
         // Without GROUP BY there is one group, of no rows too.
@@ -74,7 +74,7 @@ impl Grouping {
             // A NULL that is a value isn't one that stands for all of them.
             bytes.push(self.keys.len() as u8);
         }
-        if let (Some(later), false) = (&mut self.later, self.by_key.contains_key(&bytes)) {
+        if let (Some(later), false) = (&mut self.later, self.by_key.contains(&bytes)) {
             let mut parts: Vec<&[Value]> = vec![&key];
             parts.extend(args.iter().map(|a| &a[..]));
             return later.push(&bytes, &parts).await;
@@ -170,7 +170,7 @@ const ROW: usize = 64;
 
 impl Collected {
     pub fn new(a: &Aggregate) -> Collected {
-        Collected { seen: a.distinct.then(HashSet::new), state: a.func.as_ref().map(|f| f.0.state()), first: None, waiting: vec![] }
+        Collected { seen: a.distinct.then(Many::default), state: a.func.as_ref().map(|f| f.0.state()), first: None, waiting: vec![] }
     }
 
     /// `row`: the arguments, then what the aggregate orders by.
@@ -196,7 +196,7 @@ impl Collected {
                 return Ok(());
             }
             charge.add(key.len() + 48)?;
-            seen.insert(key);
+            seen.insert(key, ());
         }
         if !a.order.is_empty() {
             charge.keep(&mut row)?;
