@@ -692,6 +692,9 @@ async fn github_mock() -> GitHub {
     GitHub { base, mock, gh }
 }
 
+/// Time enough for a delivery to be done before it's answered, on a slow machine too.
+const PATIENT: Duration = Duration::from_secs(30);
+
 /// One App key for every test in the file (generating an RSA-2048 key per test was slow).
 fn test_key() -> String {
     use rsa::pkcs1::EncodeRsaPrivateKey;
@@ -704,7 +707,7 @@ fn enable(a: &App, g: &GitHub, mirror: MirrorConfig) {
     config.api_base = format!("{}/api", g.base);
     config.web_base = format!("{}/git", g.base);
     let client = ClientOptions { max_retries: 1, timeout: Duration::from_secs(10), ..Default::default() };
-    github::enable(&a.code, config, Options { mirror, client, ..Default::default() }).unwrap();
+    github::enable(&a.code, config, Options { mirror, client, webhook_budget: PATIENT, ..Default::default() }).unwrap();
 }
 
 fn fast_mirror() -> MirrorConfig {
@@ -3497,7 +3500,7 @@ async fn people_connect_github_and_import_their_own_repos() {
     config.client_id = Some("Iv1.client".into());
     config.client_secret = Some("client-secret".into());
     let client = ClientOptions { max_retries: 1, timeout: Duration::from_secs(10), ..Default::default() };
-    github::enable(&a.code, config, Options { mirror: quiet_mirror(), client, ..Default::default() }).unwrap();
+    github::enable(&a.code, config, Options { mirror: quiet_mirror(), client, webhook_budget: PATIENT, ..Default::default() }).unwrap();
     assert_eq!(a.ok("GET", "/v1/code/github", None).await["user_auth"], true);
     for (owner, kind) in [("ada", "user"), ("acme", "org")] {
         let (s, v) = a.req("POST", "/v1/code/owners", Some(json!({ "name": owner, "kind": kind })), Some(ADMIN)).await;
@@ -3655,7 +3658,7 @@ async fn people_install_the_app_and_land_back_where_they_left() {
     config.client_id = Some("Iv1.client".into());
     config.client_secret = Some("client-secret".into());
     let client = ClientOptions { max_retries: 1, timeout: Duration::from_secs(10), ..Default::default() };
-    github::enable(&a.code, config, Options { mirror: quiet_mirror(), client, ..Default::default() }).unwrap();
+    github::enable(&a.code, config, Options { mirror: quiet_mirror(), client, webhook_budget: PATIENT, ..Default::default() }).unwrap();
     let (s, v) = a.req("POST", "/v1/code/owners", Some(json!({ "name": "ada", "kind": "user" })), Some(ADMIN)).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let ada = a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": "laptop" })), Some(ADMIN)).await.1["token"].as_str().unwrap().to_string();
@@ -3781,7 +3784,7 @@ async fn bench() -> Bench {
     config.client_id = Some("Iv1.client".into());
     config.client_secret = Some("client-secret".into());
     let client = ClientOptions { max_retries: 1, timeout: Duration::from_secs(10), ..Default::default() };
-    github::enable(&a.code, config, Options { mirror: quiet_mirror(), client, ..Default::default() }).unwrap();
+    github::enable(&a.code, config, Options { mirror: quiet_mirror(), client, webhook_budget: PATIENT, ..Default::default() }).unwrap();
     for (owner, kind) in [("ada", "user"), ("bo", "user"), ("cy", "user"), ("acme", "org"), ("beta", "org")] {
         let (s, v) = a.req("POST", "/v1/code/owners", Some(json!({ "name": owner, "kind": kind })), Some(BENCH_ADMIN)).await;
         assert_eq!(s, StatusCode::CREATED, "{v}");
