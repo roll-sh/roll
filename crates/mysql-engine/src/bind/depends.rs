@@ -391,7 +391,7 @@ impl Build<'_> {
     }
 }
 
-fn slots_of(i: &Item) -> Range<usize> {
+pub(crate) fn slots_of(i: &Item) -> Range<usize> {
     match i {
         Item::Table { table, first_slot, .. } => *first_slot..first_slot + table.columns.len(),
         Item::Derived { slots, .. } | Item::Working { slots, .. } | Item::Rows { slots, .. } => slots.clone(),
