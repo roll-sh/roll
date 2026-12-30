@@ -376,6 +376,8 @@ impl Front {
 
     /// `link`: to the client, if it is this node's.
     async fn serve(&self, mut io: Io, mut resume: Resume, link: Link, hops: u8) {
+        self.through.count.fetch_add(1, SeqCst);
+        let _count = Uncount(&self.through.count);
         let (mut ownerless, mut tries): (Option<Instant>, _) = (None, 0);
         while let End::Elsewhere { node, io: client, resume: rest } = self.node.serve(io, resume, link.clone()).await {
             let Some(m) = self.cluster.as_ref().filter(|_| hops < MAX_HOPS) else {
@@ -411,8 +413,6 @@ impl Front {
     /// is, or this one stops.
     async fn pass(&self, client: impl AsyncRead + AsyncWrite, link: &Link, owner: impl AsyncRead + AsyncWrite, url: &str, cluster: &Cluster) {
         let (cfg, t) = (&self.node.cfg, &self.through);
-        t.count.fetch_add(1, SeqCst);
-        let _count = Uncount(&t.count);
         let talk = Talk::new();
         tokio::select! {
             () = between(client, owner, &talk) => {}
@@ -429,7 +429,8 @@ impl Front {
         }
     }
 
-    /// Before the process ends. Connections that pass through it have as long as its own.
+    /// Before the process ends. Who waited for a database that has just left hears its next owner, by this node; and connections
+    /// that pass through it have as long as its own.
     pub async fn shutdown(&self) {
         let t = &self.through;
         t.leaving.cancel();
