@@ -268,11 +268,13 @@ struct Round {
     leaving: CancellationToken,
     /// And everybody else of this round too.
     over: CancellationToken,
+    /// Of every round.
+    all_over: CancellationToken,
 }
 
 impl Round {
-    fn new(number: u32) -> Arc<Round> {
-        Arc::new(Round { number, leaving: CancellationToken::new(), over: CancellationToken::new() })
+    fn new(number: u32, all_over: CancellationToken) -> Arc<Round> {
+        Arc::new(Round { number, leaving: CancellationToken::new(), over: all_over.child_token(), all_over })
     }
 }
 
@@ -302,7 +304,7 @@ impl<E: Engine> Slot<E> {
     async fn let_in(&self) -> Option<Weak<Round>> {
         let mut state = self.state.lock().await;
         let State::Open { round, .. } = &mut *state else { return None };
-        let next = Round::new(round.number + 1);
+        let next = Round::new(round.number + 1, round.all_over.clone());
         Some(Arc::downgrade(&std::mem::replace(round, next)))
     }
 }
@@ -436,7 +438,7 @@ impl<E: Engine> Node<E> {
             }
         };
         tracing::info!(db = slot.id, ms = began.elapsed().as_millis() as u64, "mysql: database loaded");
-        let (round, closed) = (Round::new(1), CancellationToken::new());
+        let (round, closed) = (Round::new(1, CancellationToken::new()), CancellationToken::new());
         let ending = tenure.as_ref().map(|t| t.ending());
         let lease = self.lease(slot, &db, &round, tenure.as_ref());
         let (node, watched, watching, done) = (self.clone(), slot.clone(), Arc::downgrade(&db), closed.clone());
@@ -584,7 +586,7 @@ impl<E: Engine> Node<E> {
     /// Whoever still uses a database is to end now, whatever they do.
     async fn end_all(&self, slot: &Slot<E>) {
         if let State::Open { round, .. } = &*slot.state.lock().await {
-            round.over.cancel();
+            round.all_over.cancel();
         }
         self.disconnect_awake(&slot.id, Why::Shutdown);
     }
