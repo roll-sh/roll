@@ -1451,6 +1451,33 @@ impl Apps {
         self.deps.cluster.owns(&lease_key(service))
     }
 
+    /// The service's stay on this node, taken as work of it starts: [`Apps::still_here`] tells
+    /// from it whether another node may have had the service since.
+    pub(crate) fn stay(&self, service: &str) -> Option<u64> {
+        self.deps.cluster.tenure(&lease_key(service))
+    }
+
+    /// Whether this node has had the service all along since `stay`. If not, whoever has it now
+    /// decides what becomes of the work begun then.
+    pub(crate) fn still_here(&self, service: &str, stay: Option<u64>) -> bool {
+        stay.is_some() && self.stay(service) == stay
+    }
+
+    /// How a job or a cron run that ran here since `stay` is stored as ended, asked once it's out
+    /// of `running_jobs`/`running_runs`. None: nothing is stored, as the service is another
+    /// node's now and what it found running is that node's to end ([`Apps::resume_service`]).
+    /// One that finished well did so whoever has the service. Stopped because the service left,
+    /// then back here before anybody else ended it: that failed, nobody canceled it.
+    pub(crate) fn end_of(&self, service: &str, stay: Option<u64>, status: crate::model::RunStatus) -> Option<crate::model::RunStatus> {
+        use crate::model::RunStatus;
+        match status {
+            RunStatus::Succeeded => Some(status),
+            _ if !self.owns(service) => None,
+            RunStatus::Canceled if !self.still_here(service, stay) => Some(RunStatus::Failed),
+            _ => Some(status),
+        }
+    }
+
     // ── services ──
 
     fn project_name(&self, project: &str) -> Result<String> {
