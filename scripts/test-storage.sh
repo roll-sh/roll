@@ -3,7 +3,7 @@
 # compatibility suite with real S3 tools in Docker (aws cli, rclone, mc, s3cmd).
 #
 # Only runs when something storage-related changed since the last green run. `--force` runs
-# regardless; `--unit` skips the Docker tools suite. `--only build|clippy|crates|server` is one part of
+# regardless; `--unit` skips the Docker tools suite. `--only build|clippy|crates|server|cli` is one part of
 # that: the workflow runs them side by side (.github/workflows/storage.yml), one after the other they
 # take a hosted runner over half an hour. Set ROLL_E2E_S3_BUCKET (+ ROLL_E2E_S3_ENDPOINT,
 # AWS_* credentials) to also run the store and server tests against S3 instead of a local directory.
@@ -28,7 +28,7 @@ while (( $# )); do
     --unit) unit_only=1 ;;
     --only)
       only=${2:-} unit_only=1
-      [[ $only =~ ^(build|clippy|crates|server)$ ]] || { echo "--only build|clippy|crates|server" >&2; exit 2; }
+      [[ $only =~ ^(build|clippy|crates|server|cli)$ ]] || { echo "--only build|clippy|crates|server|cli" >&2; exit 2; }
       shift ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
@@ -85,6 +85,8 @@ if wants crates; then
   cargo test -p s3-control
   # The developer API (Supabase-Storage-compatible): routes, rules, limits, resumable uploads.
   cargo test -p s3-api
+fi
+if wants cli; then
   # `roll storage …` end to end (and `roll storage accounts|iam …`).
   cargo test -p roll-cli --test storage --test iam
 fi

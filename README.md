@@ -882,7 +882,7 @@ How it works:
 
 It skips itself when nothing storage-related changed. `--force` runs anyway, and `--unit` skips
 Docker. CI is `.github/workflows/storage.yml`, which runs the parts of `--unit` side by side
-(`--only build|clippy|crates|server`), and also the store and server suites against S3 (SeaweedFS). To do that locally, set `ROLL_E2E_S3_BUCKET` and `ROLL_E2E_S3_ENDPOINT`.
+(`--only build|clippy|crates|server|cli`), and also the store and server suites against S3 (SeaweedFS). To do that locally, set `ROLL_E2E_S3_BUCKET` and `ROLL_E2E_S3_ENDPOINT`.
 
 ## License
 
