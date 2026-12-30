@@ -497,6 +497,13 @@ pub(crate) fn operator_of(name: &str) -> Option<&'static str> {
     MAP.get_or_init(all).get(name).copied()
 }
 
+/// Whether built-in function `name`, called by it, compares otherwise since index key format 7 or 8: an operator's (`operator_of`), or one that
+/// took no collation, or gave the other one of two equal strings.
+pub(crate) fn recollated_by_name(name: &str) -> bool {
+    operator_of(name).is_some()
+        || matches!(name, "text_larger" | "text_smaller" | "bpchar_larger" | "bpchar_smaller" | "array_larger" | "array_smaller" | "btarraycmp")
+}
+
 pub fn register(r: &mut Registry) {
     let all = OP_FUNCS.iter().map(|f| (f, false)).chain(OVERLOADS.iter().map(|f| (f, true)));
     for (&(name, op, left, right), overload) in all {

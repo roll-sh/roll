@@ -1450,6 +1450,48 @@ fn a_unique_index_by_a_made_class_takes_new_rows_beside_old_duplicates() {
     assert_eq!(s.query("INSERT INTO t VALUES (6, 'A')").unwrap_err().code, "23505");
 }
 
+/// An index by a made operator class over a built-in comparison (`bttextcmp`, or a LANGUAGE internal function of a user's) has the keys the
+/// type's own class has since format 8, and is built again, from format 7 too: before, its entries were the strings' bytes, and a unique one could hold two its
+/// collation finds equal. One over numbers isn't touched. (A unique one is left INVALID where it does hold two:
+/// `a_unique_index_by_a_made_class_takes_new_rows_beside_old_duplicates`.)
+#[test]
+fn an_index_by_a_class_over_a_built_in_is_built_again() {
+    // (From the format before, and from 7, whose rules grew after databases had been opened with it.)
+    for start in [6, 7] {
+        built_again_by_class(start);
+    }
+}
+
+fn built_again_by_class(start: u32) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let by = |name: &str, ty: &str, f: &str| format!("CREATE OPERATOR CLASS {name} FOR TYPE {ty} USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 {f}({ty}, {ty})");
+    s.query("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false); CREATE FUNCTION mine(text, text) RETURNS int LANGUAGE internal IMMUTABLE STRICT AS 'bttextcmp'").unwrap();
+    for (name, ty, f) in [("k_text", "text", "bttextcmp"), ("k_mine", "text", "mine"), ("k_int", "int", "btint4cmp")] {
+        s.query(&by(name, ty, f)).unwrap();
+    }
+    s.query("CREATE TABLE t (i int, a text COLLATE ci, b text COLLATE ci); CREATE UNIQUE INDEX t_a ON t (a k_text); CREATE UNIQUE INDEX t_b ON t (b k_mine); CREATE UNIQUE INDEX t_i ON t (i k_int); \
+             CREATE INDEX t_n ON t (a k_text); INSERT INTO t VALUES (1, 'a', 'x'), (2, 'b', 'y')").unwrap();
+    drop(s);
+    engine.set_index_key_format_for_test("postgres", start).unwrap();
+    let mut names = engine.reencoded_indexes_for_test("postgres", start).unwrap();
+    names.sort();
+    assert_eq!(names, ["public.t_a", "public.t_b", "public.t_n"], "from {start}");
+    assert_eq!(engine.reencoded_indexes_for_test("postgres", 8).unwrap(), [""; 0]);
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_index WHERE NOT indisvalid"), ["Int8(0)"], "from {start}");
+    for new in ["(3, 'A', 'z')", "(3, 'c', 'X')", "(1, 'd', 'w')"] {
+        assert_eq!(s.query(&format!("INSERT INTO t VALUES {new}")).unwrap_err().code, "23505", "{new}");
+    }
+    s.query("INSERT INTO t VALUES (3, 'c', 'z')").unwrap();
+    s.query("SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
+    assert_eq!(rows(&mut s, "SELECT i FROM t WHERE a = 'A'"), ["Int4(1)"]);
+}
+
 /// Format 7: a function's result has the collation of the domain it is declared to return. A build with format 6 and without that
 /// left out of a partial index what belongs in, and kept other values of an expression that compares inside; its database says 6
 /// already. Such an index is built again, and no other: not one whose expression calls no function of a user's, nor a plain one over
@@ -1487,6 +1529,8 @@ fn an_index_that_asks_for_a_functions_collation_is_built_again() {
         // (One in C with a DEFAULT, whose collation counted in the call's; and one without: a built-in's of a user's own didn't take the call's at all.)
         s.query("CREATE FUNCTION below(text, text DEFAULT ('b' COLLATE \"C\")) RETURNS boolean LANGUAGE internal IMMUTABLE AS 'text_lt'; CREATE FUNCTION under(text, text) RETURNS boolean LANGUAGE internal IMMUTABLE AS 'text_lt'; \
                  CREATE INDEX t_d ON t (below(n::text)); CREATE INDEX t_i ON t (under(n::text, 'b'))").unwrap();
+        // (By name, those that give the larger or the smaller of two and didn't take the call's either; bttextcmp always did.)
+        s.query("CREATE INDEX t_l ON t (bpchar_larger(n::text::bpchar, 'b'::bpchar)); CREATE INDEX t_c ON t (bttextcmp(n::text, 'b'))").unwrap();
         s.query(&less("")).unwrap();
         if !view.is_empty() {
             s.query(view).unwrap();
@@ -1504,7 +1548,7 @@ fn an_index_that_asks_for_a_functions_collation_is_built_again() {
     for db in ["unsaid", "viewed"] {
         let mut names = engine.reencoded_indexes_for_test(db, 6).unwrap();
         names.sort();
-        assert_eq!(names, ["public.t_d", "public.t_f", "public.t_i", "public.t_p"], "{db}");
+        assert_eq!(names, ["public.t_d", "public.t_f", "public.t_i", "public.t_l", "public.t_p"], "{db}");
         let mut s = engine.connect(2, db, "postgres", "t").unwrap();
         s.query("SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
         for q in ["less(n) AND i > 0", "less(n) = true"] {

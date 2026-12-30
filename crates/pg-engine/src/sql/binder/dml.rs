@@ -3961,7 +3961,8 @@ fn value_location(n: &Node) -> i32 {
 /// sort by bytes or is nondeterministic (`keys::KeyColl`): the index's COLLATE, else the
 /// column's, else the expression's (a COLLATE in it, else its columns' one collation), else
 /// the database default; a range's, its subtype collation. None: by bytes (btree and hash
-/// indexes, and GiST ones' nondeterministic columns; pattern and made operator classes compare bytes).
+/// indexes, and GiST ones' nondeterministic columns; pattern classes, and made ones by a function of a user's, compare bytes:
+/// `Catalog::class_keys`).
 pub(crate) fn key_colls(
     cat: &crate::catalog::Catalog,
     t: &Table,
@@ -3992,16 +3993,15 @@ pub(crate) fn key_colls(
         .iter()
         .zip(keys)
         .map(|(c, k)| {
-            if c.opclass == 4219 {
-                return trims.then(|| crate::storage::keys::KeyColl {
-                    coll: collation::by_name(cat, "C").expect("the C collation is built in"),
-                    bpchar: true,
-                });
-            }
-            if matches!(c.opclass, 4217 | 4218)
-                || (c.opclass != 0 && cat.opclasses.values().any(|o| o.oid == c.opclass && !o.default))
-            {
-                return None;
+            match cat.class_keys(c.opclass) {
+                crate::catalog::userobj::ClassKeys::Type => {}
+                crate::catalog::userobj::ClassKeys::Bytes => return None,
+                crate::catalog::userobj::ClassKeys::Trimmed => {
+                    return trims.then(|| crate::storage::keys::KeyColl {
+                        coll: collation::by_name(cat, "C").expect("the C collation is built in"),
+                        bpchar: true,
+                    });
+                }
             }
             let ty = k.ty();
             let bpchar = matches!(ty, DataType::Bpchar(_));
