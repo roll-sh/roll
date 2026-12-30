@@ -709,7 +709,7 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
         if let Ok(roll_cluster::Route::Forward(n)) = cluster.route_async(&key).await
             && n.id == from
         {
-            cluster.forget(&key);
+            cluster.forget_now(&key);
             return roll_cluster::unavailable(Duration::from_millis(50));
         }
     }
@@ -747,7 +747,7 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
         let wait = match unavailable_for(&resp) {
             Some(w) => w,
             None if resp.status() == StatusCode::LOOP_DETECTED => {
-                cluster.forget(&key);
+                cluster.forget_now(&key);
                 Duration::from_millis(50)
             }
             None => return resp,

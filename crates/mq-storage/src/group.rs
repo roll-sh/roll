@@ -14,13 +14,13 @@
 //! *link* in its own directory (`{index:020}`, put-if-absent like any batch), naming the
 //! stream, so whoever opens the log next knows where unmaterialized entries may be.
 //!
-//! Fencing works on the stream as a whole. A new owner that finds a link to a stream which
-//! may still hold entries *drains* it: it puts a fence object at the stream's next sequence
-//! number (the old writer's next write collides with it, so it can never confirm anything after
-//! that point), copies every record before the fence into its log's directory, and marks the
-//! stream drained. A writer whose stream was fenced moves to a new stream; each of its logs
-//! materializes what it staged and puts a fresh link before staging again, and that link
-//! collides with the new owner's fence marker if the log changed hands.
+//! Fencing works on the stream as a whole. A new owner that finds a link to a stream which may
+//! still hold entries of its log puts a fence object at the stream's next sequence number (the old
+//! writer's next write collides with it, so it can never confirm anything after that point), and
+//! copies what's before the fence and its own into the log's directory. The stream is *drained*, and
+//! marked so, once that's done for every log in it. A writer whose stream was fenced moves to a new
+//! stream; each of its logs materializes what it staged and puts a fresh link before staging again,
+//! and that link collides with the new owner's fence marker if the log changed hands.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use mq_core::log::crc32;

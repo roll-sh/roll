@@ -9,10 +9,11 @@ use crate::catalog::{Relation, Table};
 use crate::dml::{self, Changed, OnDuplicate};
 use crate::error::from_store;
 use crate::exec::eval::{Scope, Stop};
+use crate::exec::place::{WANTED, WANTED_BY_DDL};
 use crate::exec::{Cx, Run};
 use crate::family::{Family, Member, name_of, parent_of};
 use crate::kept::{ENTRY, Kept, LONG_WORK};
-use crate::names::{Mode, Name};
+use crate::names::{Held, Mode, Name};
 use crate::catalog::ProgramKind;
 use crate::programs::{self, Functions, conditions};
 use crate::plan::{ExprKind, Output, Query};
@@ -537,7 +538,7 @@ impl Session {
         }
         if mode == Mode::Write && !self.transaction.has(&everything(), Mode::Write) {
             let writes = self.lock_name(everything(), Mode::Write).await?;
-            self.transaction.names.push(writes);
+            self.transaction.names.push(writes.for_transaction());
         }
         // A transaction of a million statements on one table has one lock on it.
         let held = if self.transaction.has(n, mode) { None } else { Some(self.lock_name(n.clone(), mode).await?) };
@@ -545,7 +546,7 @@ impl Session {
         if found.is_none() && self.engine.catalog.schema(&n.schema).await?.is_none() {
             return Err(crate::session::unknown_database(&n.schema));
         }
-        self.transaction.names.extend(held);
+        self.transaction.names.extend(held.map(Held::for_transaction));
         Ok(found)
     }
 
@@ -823,6 +824,16 @@ impl Session {
         Ok(())
     }
 
+    /// Whether it has waited `long` enough for a place, as somebody waits for a lock that its transaction has now: a row's, or a table's
+    /// or another name. (What the session keeps beyond the transaction, LOCK TABLES' and GET_LOCK's, isn't let go by whoever is refused,
+    /// and may be wanted all the time.)
+    fn is_wanted(&self, long: std::time::Duration) -> bool {
+        let me = self.login.connection_id;
+        let has_locks = self.killer.place().has_locks();
+        long > if has_locks { WANTED } else { WANTED_BY_DDL }
+            && (self.engine.names.is_wanted(me) || self.transaction.tx.as_ref().is_some_and(|tx| tx.is_wanted()))
+    }
+
     /// A place for more than `wanted` beside what it holds: 1041 if there can't be one, or not in time.
     pub(crate) async fn larger_place(&self, wanted: usize, tries: u32) -> Result<()> {
         let place = self.killer.place();
@@ -862,8 +873,15 @@ impl Session {
             loop {
                 match tokio::time::timeout(budget::line::NEXT, &mut got).await {
                     Ok(got) => return got,
-                    Err(_) if waits.goes(&hold, statements(), std::time::Instant::now()) => return Err(budget::Full::Database),
-                    Err(_) => {}
+                    Err(_) => {
+                        if waits.goes(&hold, statements(), std::time::Instant::now()) {
+                            return Err(budget::Full::Database);
+                        }
+                        // Now or not at all: whose room is lacking is said there.
+                        if self.is_wanted(began.elapsed()) {
+                            return hold.wait_for_place(n, tokio::time::Instant::now()).await;
+                        }
+                    }
                 }
             }
         };
