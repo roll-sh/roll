@@ -1,0 +1,298 @@
+> CREATE DATABASE locale_ckc TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_ckc
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE FUNCTION c_sql(text, text) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS 'SELECT CASE WHEN $1 < $2 THEN -1 WHEN $1 = $2 THEN 0 ELSE 1 END'
+-- CREATE FUNCTION
+
+> CREATE OPERATOR CLASS k_sql FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 c_sql(text, text)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE v(d text COLLATE "C")
+-- CREATE TABLE
+
+> INSERT INTO v VALUES ('a'), ('A'), ('b'), ('B'), ('_x'), ('e'), ('E'), ('z'), ('Z'), ('m'), ('M'), ('5')
+-- INSERT 0 12
+
+> CREATE TABLE e(d text COLLATE "C") PARTITION BY RANGE (d COLLATE "en-US-x-icu" k_sql)
+-- CREATE TABLE
+
+> CREATE TABLE e1 PARTITION OF e FOR VALUES FROM (MINVALUE) TO ('b')
+-- CREATE TABLE
+
+> CREATE TABLE e2 PARTITION OF e FOR VALUES FROM ('b') TO ('m')
+-- CREATE TABLE
+
+> CREATE TABLE e3 PARTITION OF e FOR VALUES FROM ('m') TO (MAXVALUE)
+-- CREATE TABLE
+
+> INSERT INTO e SELECT d FROM v
+-- INSERT 0 12
+
+> ANALYZE e
+-- ANALYZE
+
+> SELECT tableoid::regclass::text COLLATE "C" r, string_agg(d, ' ' ORDER BY d) FROM e GROUP BY 1 ORDER BY 1
+r:text | string_agg:text
+e1 | 5 A _x a
+e2 | B E b e
+e3 | M Z m z
+-- SELECT 3
+
+> SELECT string_agg(d, ' ' ORDER BY d) FROM e WHERE d < 'b'
+string_agg:text
+5 A B E M Z _x a
+-- SELECT 1
+
+> SELECT string_agg(d, ' ' ORDER BY d) FROM e WHERE d >= 'b'
+string_agg:text
+b e m z
+-- SELECT 1
+
+> SELECT string_agg(d, ' ' ORDER BY d) FROM e WHERE d COLLATE "en-US-x-icu" < 'b'
+string_agg:text
+5 A _x a
+-- SELECT 1
+
+> SELECT string_agg(d, ' ' ORDER BY d) FROM e WHERE d COLLATE ci = 'B'
+string_agg:text
+B b
+-- SELECT 1
+
+> SELECT string_agg(d, ' ' ORDER BY d) FROM e WHERE d IN ('B', 'm')
+string_agg:text
+B m
+-- SELECT 1
+
+> SELECT count(*) FROM (VALUES ('b')) x(y) JOIN e ON e.d < x.y
+count:int8
+8
+-- SELECT 1
+
+> PREPARE q(text) AS SELECT string_agg(d, ' ' ORDER BY d) FROM e WHERE d < $1
+-- PREPARE
+
+> SET plan_cache_mode = force_generic_plan
+-- SET
+
+> EXECUTE q('b')
+string_agg:text
+5 A B E M Z _x a
+-- SELECT 1
+
+> RESET plan_cache_mode
+-- RESET
+
+> CREATE INDEX ON e (d)
+-- CREATE INDEX
+
+> CREATE INDEX ON e (d COLLATE "en-US-x-icu")
+-- CREATE INDEX
+
+> SET enable_sort = off
+-- SET
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM e ORDER BY d) s
+string_agg:text
+5 A B E M Z _x a b e m z
+-- SELECT 1
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM e ORDER BY d COLLATE "en-US-x-icu") s
+string_agg:text
+_x 5 a A b B e E m M z Z
+-- SELECT 1
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM e ORDER BY d DESC) s
+string_agg:text
+z m e b a _x Z M E B A 5
+-- SELECT 1
+
+> RESET enable_sort
+-- RESET
+
+> RESET enable_seqscan
+-- RESET
+
+> CREATE TABLE f(d text COLLATE "C") PARTITION BY RANGE (d k_sql)
+-- CREATE TABLE
+
+> CREATE TABLE f1 PARTITION OF f FOR VALUES FROM (MINVALUE) TO ('b')
+-- CREATE TABLE
+
+> CREATE TABLE f2 PARTITION OF f FOR VALUES FROM ('b') TO (MAXVALUE)
+-- CREATE TABLE
+
+> CREATE TABLE g(d text COLLATE "C") PARTITION BY RANGE (d k_sql)
+-- CREATE TABLE
+
+> CREATE TABLE g1 PARTITION OF g FOR VALUES FROM (MINVALUE) TO ('b')
+-- CREATE TABLE
+
+> CREATE TABLE g2 PARTITION OF g FOR VALUES FROM ('b') TO (MAXVALUE)
+-- CREATE TABLE
+
+> INSERT INTO f SELECT d FROM v
+-- INSERT 0 12
+
+> INSERT INTO g SELECT d FROM v
+-- INSERT 0 12
+
+> SET enable_partitionwise_join = on
+-- SET
+
+> SET enable_partitionwise_aggregate = on
+-- SET
+
+> SELECT count(*) FROM f JOIN g ON f.d COLLATE ci = g.d COLLATE ci
+count:int8
+22
+-- SELECT 1
+
+> SELECT count(*) FROM f JOIN g ON f.d = g.d
+count:int8
+12
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT count(*) FROM f GROUP BY d COLLATE ci) s
+count:int8
+7
+-- SELECT 1
+
+> SELECT string_agg(d, ' ' ORDER BY d) FROM f WHERE d < 'b'
+string_agg:text
+5 A B E M Z _x a
+-- SELECT 1
+
+> SELECT string_agg(d, ' ' ORDER BY d) FROM f WHERE d COLLATE "en-US-x-icu" < 'b'
+string_agg:text
+5 A _x a
+-- SELECT 1
+
+> RESET enable_partitionwise_join
+-- RESET
+
+> RESET enable_partitionwise_aggregate
+-- RESET
+
+> CREATE TABLE l(d text COLLATE "C") PARTITION BY LIST (d COLLATE ci k_sql)
+-- CREATE TABLE
+
+> CREATE TABLE l1 PARTITION OF l FOR VALUES IN ('a', 'B')
+-- CREATE TABLE
+
+> CREATE TABLE l2 PARTITION OF l DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO l SELECT d FROM v
+-- INSERT 0 12
+
+> SELECT string_agg(d, ' ' ORDER BY d) FROM l WHERE d = 'b'
+string_agg:text
+b
+-- SELECT 1
+
+> SELECT string_agg(d, ' ' ORDER BY d) FROM l WHERE d <> 'B' AND d < 'b'
+string_agg:text
+5 A E M Z _x a
+-- SELECT 1
+
+> SELECT string_agg(d, ' ' ORDER BY d) FROM l WHERE d COLLATE ci = 'b'
+string_agg:text
+B b
+-- SELECT 1
+
+> CREATE TABLE m(i int, d text COLLATE "C") PARTITION BY RANGE (i, d COLLATE "en-US-x-icu" k_sql)
+-- CREATE TABLE
+
+> CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (1, MINVALUE) TO (1, 'b')
+-- CREATE TABLE
+
+> CREATE TABLE m2 PARTITION OF m DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO m SELECT 1, d FROM v
+-- INSERT 0 12
+
+> SELECT string_agg(d, ' ' ORDER BY d) FROM m WHERE i = 1 AND d < 'b'
+string_agg:text
+5 A B E M Z _x a
+-- SELECT 1
+
+> SELECT string_agg(d, ' ' ORDER BY d) FROM m WHERE i = 1 AND d >= 'b'
+string_agg:text
+b e m z
+-- SELECT 1
+
+> CREATE TABLE s(i int, d text COLLATE "C") PARTITION BY LIST (i)
+-- CREATE TABLE
+
+> CREATE TABLE s1 PARTITION OF s FOR VALUES IN (1) PARTITION BY RANGE (d COLLATE "en-US-x-icu" k_sql)
+-- CREATE TABLE
+
+> CREATE TABLE s11 PARTITION OF s1 FOR VALUES FROM (MINVALUE) TO ('b')
+-- CREATE TABLE
+
+> CREATE TABLE s12 PARTITION OF s1 DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO s SELECT 1, d FROM v
+-- INSERT 0 12
+
+> SELECT string_agg(d, ' ' ORDER BY d) FROM s WHERE i = 1 AND d < 'b'
+string_agg:text
+5 A B E M Z _x a
+-- SELECT 1
+
+> CREATE TABLE x(d text COLLATE "C") PARTITION BY RANGE ((d || '') k_sql)
+-- CREATE TABLE
+
+> CREATE TABLE x1 PARTITION OF x FOR VALUES FROM (MINVALUE) TO ('b')
+-- CREATE TABLE
+
+> CREATE TABLE x2 PARTITION OF x DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO x SELECT d FROM v
+-- INSERT 0 12
+
+> SELECT string_agg(d, ' ' ORDER BY d) FROM x WHERE d || '' < 'b'
+string_agg:text
+5 A B E M Z _x a
+-- SELECT 1
+
+> UPDATE e SET d = d || '1' WHERE d < 'b' RETURNING d
+d:text
+51
+A1
+B1
+E1
+M1
+Z1
+_x1
+a1
+-- UPDATE 8
+
+> DELETE FROM e WHERE d < 'b' RETURNING d
+d:text
+51
+A1
+B1
+E1
+M1
+Z1
+_x1
+a1
+-- DELETE 8
+
+> SELECT string_agg(d, ' ' ORDER BY d) FROM e
+string_agg:text
+b e m z
+-- SELECT 1
+

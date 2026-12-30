@@ -378,12 +378,13 @@ fn comparable(v: &Value, key_ty: &DataType) -> bool {
     }
 }
 
-/// The key's collation is the clause's (PartCollMatchesExprColl), byte-order ones alike.
+/// The key's collation is the clause's (PartCollMatchesExprColl), byte-order ones alike. One a user's function orders the key under too:
+/// where that isn't by bytes nothing is pruned.
 fn coll_matches(clause: Option<&std::sync::Arc<crate::types::collation::Collation>>, key: Option<&std::sync::Arc<crate::types::collation::Collation>>) -> bool {
     let norm = |c: Option<&std::sync::Arc<crate::types::collation::Collation>>| {
         c.and_then(|c| c.order_oid())
     };
-    norm(clause) == norm(key)
+    norm(clause) == norm(key) && key.is_none_or(|k| k.under.is_none() || k.under_order == norm(clause))
 }
 
 impl Gen<'_> {

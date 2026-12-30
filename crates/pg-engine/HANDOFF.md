@@ -51371,3 +51371,10 @@ Open: 18.6 fails such a query while planning when both columns have common value
 
 Open, display only: `pg_index.indcollation` (and the index's `attcollation`) of a key that is an expression is the type's default (`catalog/system.rs`, `index_attr_collation`), 18.6's is the one the expression derives (`binder::expr_collation` knows it). The index itself compares by the right one: 480 unique indexes over SQL functions, none wrong.
 Another, too: `pg_partitioned_table.partclass` (and pg_opclass joined to it) doesn't show a user's operator class of a partition key; `pg_get_partkeydef` names it.
+
+### A partition key ordered by a user's function is pruned under its own collation only (a371-123)
+
+Such a key's collation is a stand-in (`partition::comparator`) that looks bytewise to `order_oid`, so a condition in the order of the bytes (a "C" column, or a database whose default is "C") pruned by it whatever the key's collation: `PARTITION BY RANGE (d COLLATE
+"en-US-x-icu" cls)` and `WHERE d < 'b'` lost rows, also in UPDATE and DELETE. New in a "C" database with a371-110, which calls the function under the key's collation; in an ICU one older. `coll_matches` asks `Collation::under_order` too. It prunes no more than before: under a
+collation that isn't bytewise nothing is pruned by such a key, where 18.6 does. To prune there, the upgrade has to look at every table with such a class first (`partition::reordered_by_class` leaves out keys under the default collation, whose function may order otherwise since
+a371-109), and needs a new index key format for it. Test locale a371_class_key_collation.
