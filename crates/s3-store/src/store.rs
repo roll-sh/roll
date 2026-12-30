@@ -1065,12 +1065,36 @@ impl Store {
     /// [`Self::open_blob`] with the request's SSE-C key: an SSE-C object can only be read with
     /// its own key (`InvalidArgument` otherwise).
     pub async fn open_blob_sse(&self, meta: &ObjectMeta, range: Option<std::ops::Range<u64>>, sse: Option<&crate::backend::BlobSse>) -> Result<(u64, ByteStream)> {
-        let key = crate::sse::key_for(self.blob_encryption(&meta.blob_id)?.as_ref(), sse, &meta.key)?;
-        match self.backend.get_blob(&ids::blob_key(&meta.blob_id), range, key.as_ref()).await? {
+        self.blob_reader(meta, self.blob_encryption(&meta.blob_id)?.as_ref(), sse)?.open(range).await
+    }
+
+    /// What an answer reads an object's bytes with, as often as it needs to. `enc`: how its blob is encrypted
+    /// ([`Self::get_version_encryption`]); `sse`: the request's SSE-C key, as [`Self::open_blob_sse`] takes it.
+    pub fn blob_reader(&self, meta: &ObjectMeta, enc: Option<&crate::sse::Encryption>, sse: Option<&crate::backend::BlobSse>) -> Result<BlobReader> {
+        let sse = crate::sse::key_for(enc, sse, &meta.key)?;
+        Ok(BlobReader { backend: self.backend.clone(), blob: meta.blob_id.clone(), key: meta.key.clone(), sse })
+    }
+}
+
+/// An object's bytes, read from object storage alone: everything the metadata says of them is in here. A blob never
+/// changes, and one that nothing references any more stays for [`StoreConfig::quarantine`].
+#[derive(Clone)]
+pub struct BlobReader {
+    backend: Arc<dyn Backend>,
+    blob: String,
+    /// The object's (for errors).
+    key: String,
+    sse: Option<crate::backend::BlobSse>,
+}
+
+impl BlobReader {
+    /// The bytes (or `range` of them, clamped to the blob's size), and how many there are.
+    pub async fn open(&self, range: Option<std::ops::Range<u64>>) -> Result<(u64, ByteStream)> {
+        match self.backend.get_blob(&ids::blob_key(&self.blob), range, self.sse.as_ref()).await? {
             Some(x) => Ok(x),
             None => {
-                tracing::error!(blob = meta.blob_id, key = meta.key, "blob missing from object storage");
-                Err(StoreError::internal(format!("the data of {} is missing from object storage", meta.key)))
+                tracing::error!(blob = self.blob, key = self.key, "blob missing from object storage");
+                Err(StoreError::internal(format!("the data of {} is missing from object storage", self.key)))
             }
         }
     }
