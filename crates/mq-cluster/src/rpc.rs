@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -248,6 +248,8 @@ pub struct Peer {
     pending: Mutex<HashMap<u64, oneshot::Sender<Frame>>>,
     subs: Mutex<HashMap<u64, Arc<dyn PushHandler>>>,
     closed: AtomicBool,
+    /// The task that writes. It has half of the connection, which is only closed without it.
+    writer: OnceLock<tokio::task::AbortHandle>,
     /// When a frame last came in (`mq_core::now_ms`).
     last_rx: AtomicU64,
 }
@@ -266,10 +268,11 @@ impl Peer {
             pending: Mutex::new(HashMap::new()),
             subs: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
+            writer: OnceLock::new(),
             last_rx: AtomicU64::new(mq_core::now_ms()),
         });
         // Writer: coalesce whatever is queued into one write.
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             let mut buf = BytesMut::with_capacity(64 << 10);
             while let Some(f) = rx.recv().await {
                 f.encode(&mut buf);
@@ -285,6 +288,7 @@ impl Peer {
                 buf.clear();
             }
         });
+        let _ = peer.writer.set(writer.abort_handle());
         let p = peer.clone();
         let reader = tokio::spawn(async move {
             let mut r = BufReader::with_capacity(256 << 10, r);
@@ -337,6 +341,9 @@ impl Peer {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        if let Some(w) = self.writer.get() {
+            w.abort();
+        }
         self.pending.lock().clear();
         let subs: Vec<_> = self.subs.lock().drain().map(|(_, h)| h).collect();
         for h in subs {
@@ -356,6 +363,11 @@ impl Peer {
             return rx;
         }
         self.pending.lock().insert(id, tx);
+        // Closed since: whoever closes it may have been through `pending` before.
+        if self.is_closed() {
+            self.pending.lock().remove(&id);
+            return rx;
+        }
         let head = serde_json::to_value(req).unwrap_or(Value::Null);
         if self.tx.send(Frame { kind: REQ, id, head, blobs }).await.is_err() {
             self.pending.lock().remove(&id);
@@ -395,6 +407,13 @@ impl Peer {
             return;
         }
         self.subs.lock().insert(sub, h);
+        // As in `start`. Told once: by whoever takes it out.
+        if self.is_closed() {
+            let h = self.subs.lock().remove(&sub);
+            if let Some(h) = h {
+                h.disconnected();
+            }
+        }
     }
 
     pub fn unsubscribe(&self, sub: u64) {

@@ -18,6 +18,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use mq_core::meta::{Change, MetaStore};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -328,6 +329,16 @@ impl MetaStore for PgMeta {
         let c = self.client().await?;
         let rows = self.answer(ANSWERS_WITHIN, c.query("SELECT value FROM mq.mq_meta_log WHERE kind = $1 AND key = $2 ORDER BY version", &[&kind, &key])).await?;
         Ok(rows.into_iter().map(|r| r.get(0)).collect())
+    }
+
+    async fn histories(&self, kind: &str, keys: &[String]) -> anyhow::Result<HashMap<String, Vec<Option<Value>>>> {
+        let c = self.client().await?;
+        let rows = self.answer(ANSWERS_WITHIN, c.query("SELECT key, value FROM mq.mq_meta_log WHERE kind = $1 AND key = ANY($2) ORDER BY version", &[&kind, &keys])).await?;
+        let mut all: HashMap<String, Vec<Option<Value>>> = HashMap::new();
+        for r in rows {
+            all.entry(r.get(0)).or_default().push(r.get(1));
+        }
+        Ok(all)
     }
 
     fn changed(&self) -> Option<watch::Receiver<u64>> {

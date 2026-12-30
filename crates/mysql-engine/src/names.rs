@@ -62,17 +62,18 @@ struct Wait {
 
 #[derive(Default)]
 struct Entry {
-    held: Vec<(u32, Mode)>,
+    /// By whom, how, and whether it is a transaction's ([`Held::for_transaction`]).
+    held: Vec<(u32, Mode, bool)>,
     queue: VecDeque<Wait>,
 }
 
 impl Entry {
     fn free_for(&self, owner: u32, mode: Mode) -> bool {
-        self.held.iter().all(|(o, m)| *o == owner || m.goes_with(mode))
+        self.held.iter().all(|(o, m, _)| *o == owner || m.goes_with(mode))
     }
 
-    fn release(&mut self, owner: u32, mode: Mode) {
-        if let Some(at) = self.held.iter().position(|h| *h == (owner, mode)) {
+    fn release(&mut self, held: (u32, Mode, bool)) {
+        if let Some(at) = self.held.iter().position(|h| *h == held) {
             self.held.swap_remove(at);
         }
     }
@@ -86,7 +87,7 @@ impl Entry {
             waiting.remove(&w.owner);
             // Its receiver lives as long as it is in the queue: [`Waiting`].
             if w.granted.send(true).is_ok() {
-                self.held.push((w.owner, w.mode));
+                self.held.push((w.owner, w.mode, false));
             }
         }
     }
@@ -133,8 +134,8 @@ impl All {
             let mut found = Vec::new();
             if !*holders {
                 // (One that holds it itself isn't in its own way, but may be in another's.)
-                *holders = !e.held.iter().any(|(h, _)| *h == o);
-                found.extend(e.held.iter().filter(|(h, m)| *h != o && !m.goes_with(*mode)).map(|(h, _)| *h));
+                *holders = !e.held.iter().any(|(h, ..)| *h == o);
+                found.extend(e.held.iter().filter(|(h, m, _)| *h != o && !m.goes_with(*mode)).map(|(h, ..)| *h));
             }
             let mine = e.queue.partition_point(|w| w.ticket < *ticket);
             if mine > *before {
@@ -194,9 +195,21 @@ pub struct Held {
     name: Name,
     owner: u32,
     mode: Mode,
+    transaction: bool,
 }
 
 impl Held {
+    /// It is let go when a transaction ends, and not only when the session says so, as LOCK TABLES' is: [`Names::is_wanted`].
+    pub fn for_transaction(mut self) -> Held {
+        let mut all = self.names.0.lock().unwrap();
+        if let Some(h) = all.names.get_mut(&self.name).and_then(|e| e.held.iter_mut().find(|h| **h == (self.owner, self.mode, self.transaction))) {
+            h.2 = true;
+        }
+        drop(all);
+        self.transaction = true;
+        self
+    }
+
     pub fn name(&self) -> &Name {
         &self.name
     }
@@ -210,7 +223,7 @@ impl Drop for Held {
     fn drop(&mut self) {
         let mut all = self.names.0.lock().unwrap();
         let Some(e) = all.names.get_mut(&self.name) else { return };
-        e.release(self.owner, self.mode);
+        e.release((self.owner, self.mode, self.transaction));
         all.go_on(&self.name);
     }
 }
@@ -232,7 +245,7 @@ impl Drop for Waiting<'_> {
         if self.granted.try_recv() == Ok(true)
             && let Some(e) = all.names.get_mut(self.name)
         {
-            e.release(self.owner, self.mode);
+            e.release((self.owner, self.mode, false));
         }
         all.go_on(self.name);
     }
@@ -243,18 +256,22 @@ impl Names {
         Names(Mutex::default(), state)
     }
 
-    /// Whether anybody waits for a name that `owner` has now.
+    /// Whether anybody waits for a name that `owner`'s transaction has, and would get nearer to it when that ends: not if the session
+    /// keeps the name all the same, nor if it is only in others' way.
     pub fn is_wanted(&self, owner: u32) -> bool {
         let all = self.0.lock().unwrap();
         // (Each name once, however many wait for it.)
-        !all.waiting.is_empty() && all.names.values().any(|e| !e.queue.is_empty() && e.held.iter().any(|(o, _)| *o == owner))
+        !all.waiting.is_empty() && all.names.values().filter(|e| !e.queue.is_empty()).any(|e| {
+            let mine = || e.held.iter().filter(|(o, ..)| *o == owner);
+            mine().any(|(_, m, _)| e.queue.iter().any(|w| !w.mode.goes_with(*m))) && mine().all(|(.., transaction)| *transaction)
+        })
     }
 
     /// Every lock held and waited for: whose, in which mode, and whether it is granted.
     pub fn all(&self) -> Vec<(Name, u32, Mode, bool)> {
         let all = self.0.lock().unwrap();
         let mut out: Vec<_> = all.names.iter().filter(|(n, _)| !n.is_definer()).flat_map(|(n, e)| {
-            let held = e.held.iter().map(|(o, m)| (n.clone(), *o, *m, true));
+            let held = e.held.iter().map(|(o, m, _)| (n.clone(), *o, *m, true));
             held.chain(e.queue.iter().map(|w| (n.clone(), w.owner, w.mode, false)))
         }).collect();
         out.sort();
@@ -263,7 +280,7 @@ impl Names {
 
     /// Who holds a name, if anybody does.
     pub fn holder(&self, name: &Name) -> Option<u32> {
-        self.0.lock().unwrap().names.get(name)?.held.first().map(|(o, _)| *o)
+        self.0.lock().unwrap().names.get(name)?.held.first().map(|(o, ..)| *o)
     }
 
     /// Lock `name` for the connection `owner`. It waits at most `timeout` (`lock_wait_timeout`:
@@ -274,10 +291,10 @@ impl Names {
             let mut all = self.0.lock().unwrap();
             let all = &mut *all;
             let e = all.names.entry(name.clone()).or_default();
-            let mine = e.held.iter().any(|(o, _)| *o == owner);
+            let mine = e.held.iter().any(|(o, ..)| *o == owner);
             // Who has the name already goes before those who wait: they wait for its owner.
             if e.free_for(owner, mode) && (mine || e.queue.iter().all(|w| w.mode.goes_with(mode))) {
-                e.held.push((owner, mode));
+                e.held.push((owner, mode, false));
                 None
             } else {
                 if e.queue.len() >= WAITING {
@@ -304,7 +321,7 @@ impl Names {
                 _ => return Err(Error::new(1205, "Lock wait timeout exceeded; try restarting transaction")),
             }
         }
-        Ok(Held { names: self.clone(), name, owner, mode })
+        Ok(Held { names: self.clone(), name, owner, mode, transaction: false })
     }
 }
 
@@ -322,6 +339,35 @@ mod tests {
 
     async fn lock(n: &Arc<Names>, owner: u32, on: &str, mode: Mode, ms: u64) -> Result<Held> {
         n.lock(owner, name(on), mode, Duration::from_millis(ms), &Killer::default()).await
+    }
+
+    /// Only what a transaction has is let go when it ends, and only who is in the way is wanted.
+    #[tokio::test(start_paused = true)]
+    async fn a_transaction_is_wanted_when_its_end_would_help() {
+        let n = Arc::new(Names::new(""));
+        let waits = |owner, mode| {
+            let n = n.clone();
+            tokio::spawn(async move { lock(&n, owner, "t", mode, 1000).await.map(drop) })
+        };
+        let reads = lock(&n, 1, "t", Mode::Use, 10).await.unwrap().for_transaction();
+        let locks = lock(&n, 2, "t", Mode::Read, 10).await.unwrap();
+        assert!(!n.is_wanted(1) && !n.is_wanted(2));
+        // Who writes waits for LOCK TABLES … READ, and not for who reads.
+        let writes = waits(3, Mode::Write);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!n.is_wanted(1) && !n.is_wanted(2) && !n.is_wanted(3));
+        // DDL waits for both, and a transaction's end helps it. LOCK TABLES' lock has its session's word.
+        let ddl = waits(4, Mode::Alone);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(n.is_wanted(1) && !n.is_wanted(2));
+        // A session that has both keeps the name whatever its transaction does.
+        let too = lock(&n, 1, "t", Mode::Use, 10).await.unwrap();
+        assert!(!n.is_wanted(1));
+        drop(too);
+        assert!(n.is_wanted(1));
+        drop((reads, locks));
+        assert!(writes.await.unwrap().is_ok() && ddl.await.unwrap().is_ok());
+        assert!(n.0.lock().unwrap().names.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

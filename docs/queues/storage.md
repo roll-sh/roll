@@ -7,7 +7,7 @@ a log (`mq_core::log::Log`), and `mq-storage` provides the production backends o
 | backend          | where the data lives                                         | use (`--queues-storage`)    |
 | ---------------- | ------------------------------------------------------------ | --------------------------- |
 | `S3ExpressStore` over S3 Standard | objects in a regular bucket, group-committed (3 AZs) | roll cloud: what a cluster uses by default (`s3:`, the node's bucket under `queues/logs`) |
-| `S3ExpressStore` | the same in an S3 Express One Zone directory bucket (1 AZ)   | lower latency where one zone is acceptable (`s3express:`) |
+| `S3ExpressStore` | the same in an S3 Express One Zone directory bucket (1 AZ)   | lower latency where one zone is acceptable (`s3express:`, once it's tried: see below) |
 | `QuorumStore`    | 3 self-hosted `roll-keeper`s (one per AZ, EBS) + optional S3 tier | self-hosted clusters (`quorum:`) |
 | `FileStore`      | local disk (`mq-core`)                                       | a node alone (`rolld`; the default) |
 
@@ -221,6 +221,22 @@ The object log (`S3ExpressStore`) works on any bucket with conditional writes: S
 roll cloud (`s3:<bucket>[/prefix]`), an S3 Express One Zone directory bucket
 (`s3express:<bucket>[/prefix]`), MinIO in tests.
 
+**S3 Express has to be tried first.** The logs replace their `epoch` object only if it's unchanged
+(`If-Match`). `storage-check` has that among its rules for S3 Standard; on a directory bucket nobody
+has tried it. If it's refused there, no queue opens; if it's ignored, an old start could replace a newer
+one. So `rolld` doesn't start with `s3express:` until `ROLL_QUEUES_S3EXPRESS_TRIED=true`
+(`--queues-s3express-tried`) says that it was tried. What has to be seen, with a directory bucket `$B`
+and two different small files `x` and `y`:
+
+```sh
+aws s3api put-object --bucket $B --key try --body x                      # says ETag 1
+aws s3api put-object --bucket $B --key try --body y                      # says ETag 2
+aws s3api put-object --bucket $B --key try --body x --if-match '<ETag 1>'  # has to fail: 412 PreconditionFailed
+aws s3api put-object --bucket $B --key try --body x --if-match '<ETag 2>'  # has to work
+```
+
+Then set it on a test node, publish to a durable queue, restart the node and see that the queue opens.
+
 ```rust
 let os = mq_storage::S3ExpressStore::directory_bucket("roll-logs--use1-az4--x-s3", "us-east-1")?;
 let logs = mq_storage::S3ExpressStore::new(mq_storage::ExpressConfig::new(os, "logs"));
@@ -251,18 +267,26 @@ of every log on a broker go to one shared *stream* first:
   MiB) per broker, or when the log closes. A clean close also writes a closing marker, so the
   next owner needn't look at the stream. Stream objects are deleted once every log that used
   them has flushed.
-- **Recovery.** A new owner that finds a link without a closing marker after it *drains* the
-  stream first: it fences the stream (writes its next object), copies every record into the
-  per-log objects of its logs (put-if-absent, so a racing flush by the old writer is harmless),
-  marks the stream `drained` and deletes it. Nothing confirmed is lost; the old writer's next
-  write to that stream fails, and it continues on a fresh stream for its other logs. A busy
-  stream holds one object per group commit since its logs last flushed (thousands after a few
-  minutes), and the new owner waits for the drain, so its reads, copies and deletes go 32 at a
-  time (1040 objects took 12.7 s one at a time on the fleet test's MinIO).
+- **Recovery.** A new owner that finds a link without a marker after it takes what the stream holds
+  for the log out of it first. It fences the stream (writes its next object) and copies the log's
+  records into the log's own objects, one by one and put-if-absent, so another node that does the
+  same, or a racing flush by the old writer, is harmless. Then it opens: its fence marker, behind the
+  link, tells later owners that nothing is left to copy. Nothing confirmed is lost; the old writer's
+  next write to that stream fails, and it continues on a fresh stream for its other logs. A dead
+  node's logs share one read of its stream (32 requests at a time), and none waits for the others.
+  Once no open has needed the stream for 2 min, the node copies what's left for logs nobody opened,
+  marks the stream `drained` and deletes it. Should it die before that, the hourly sweep of any other
+  node finishes it.
+- **What that takes in memory.** Of the entries read, at most half of `max_staged_bytes` is kept (128
+  MiB, for all such streams on the node), and 64 MiB of objects are read at a time. When there's more,
+  the logs with the most are read again later, two at a time and only what they haven't got.
+- **An object that can't be read** may hold entries of any log that was linked to the stream by then.
+  Those stay closed, with an error that names it, and are tried again; the others open.
 - **Fencing** is unchanged: per-log objects are still put-if-absent at an index, and the new
-  owner's fence marker sits after everything drained.
+  owner's fence marker sits after everything copied.
 - Truncation in grouped mode records the new start in memory and writes the `epoch` marker with
-  the next flush. A reopened log may then start inside a batch object; reads skip what was cut.
+  the next flush, then deletes what was cut. A reopened log may start inside a batch object; reads
+  skip what was cut.
 
 Requests then grow with brokers and traffic, not with the number of queues: 100 queues each
 appending 5 times cost 500 PUTs one by one, and 105 grouped: a link per queue, written once per
