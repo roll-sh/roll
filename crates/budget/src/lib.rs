@@ -470,7 +470,9 @@ impl Budget {
     fn bounds(&self, who: &Who) -> (usize, usize) {
         let part = |n: usize| (n as u128 * who.percent as u128 / 100) as usize;
         let database = part(self.share.database).max(self.least);
-        (database.saturating_add(who.beyond), part(self.share.owner).max(database.min(self.share.owner)).saturating_add(who.beyond))
+        // (But no more than the node has: they would wait for what never comes.)
+        let beyond = |n: usize| n.saturating_add(who.beyond).min(self.share.node).max(n);
+        (beyond(database), beyond(part(self.share.owner).max(database.min(self.share.owner))))
     }
 
     /// How far the node may be filled by an owner who holds so much then.
@@ -1052,6 +1054,21 @@ mod tests {
             let half = b.take(&who, most / 2).unwrap();
             assert!(!half.is_short() && b.take(&Who::new("o", "e").with_percent(percent), most).is_err());
         }
+    }
+
+    /// A little is kept for some of a database, beyond what it may have; never more than the node has.
+    #[test]
+    fn a_little_beyond_the_rest_is_only_for_who_may() {
+        let who = Who::new("o", "d");
+        let more = who.clone().with_beyond(8);
+        let b = Budget::new(Share { node: 1000, owner: 100, database: 100 });
+        let full = b.take(&who, 100).unwrap();
+        assert_eq!((b.left(&who), b.left(&more)), (0, 8));
+        let theirs = b.take(&more, 8).unwrap();
+        assert!(b.take(&more, 1).is_err() && theirs.of_database() == (108, 108));
+        drop((full, theirs));
+        assert!(nothing_is_left(&b));
+        assert_eq!(Budget::new(Share { node: 100, owner: 100, database: 100 }).left(&more), 100);
     }
 
     /// One owner can't have the whole queue.
