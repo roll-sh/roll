@@ -467,6 +467,28 @@ fn rows_that_compare_otherwise_since_are_looked_at() {
     }
 }
 
+/// A built-in function called by its name, a user's LANGUAGE internal one and a user's operator over one take the call's collation since a371-109. A database of
+/// index key format 6 has rows under CHECKs that they let by: such a child of an inheritance isn't left out of a query by its CHECK, which is NOT VALID now. One
+/// whose rows all fit is VALID as before. (By `Engine::asks_function` in `old_defs::Calls::theirs`, which the rebuild of the indexes asks too.)
+#[test]
+fn a_child_whose_check_calls_a_built_in_by_name_is_still_read() {
+    let dir = unpack("old_children");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let mut wrong = Vec::new();
+    for (table, call, valid, rows) in [("named", "text_lt(d, 'b')", "false", "1"), ("own", "mine(d, 'b')", "false", "1"), ("oper", "d ### 'b'", "false", "1"), ("fits", "text_lt(d, 'b')", "true", "0")] {
+        let of = format!("SELECT count(*) FROM {table} WHERE CASE WHEN {call} THEN 1 ELSE 2 END = 2");
+        let got = [ask(&mut s, &format!("SELECT convalidated FROM pg_constraint WHERE contype = 'c' AND conrelid = '{table}_1'::regclass")), ask(&mut s, &of)];
+        s.query("SET constraint_exclusion = off").unwrap();
+        let all = ask(&mut s, &of);
+        s.query("RESET constraint_exclusion").unwrap();
+        if got != [valid, rows] || all != rows {
+            wrong.push(format!("{table}: valid {}, {} rows found, {all} with every child read", got[0], got[1]));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Whatever compares otherwise since index key format 6: no constraint is VALID over a row that breaks it, no domain refuses a value
 /// that is stored under it, and a query by a partition key finds what a look at every partition finds. (By a built-in function that is
 /// called by its name, as a user's own, or by a user's operator. It holds while those compare as they did, too: what changes that has

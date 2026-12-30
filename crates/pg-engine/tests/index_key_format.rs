@@ -1492,6 +1492,44 @@ fn built_again_by_class(start: u32) {
     assert_eq!(rows(&mut s, "SELECT i FROM t WHERE a = 'A'"), ["Int4(1)"]);
 }
 
+/// A partitioned table whose operator class orders its key otherwise than builds before took it (a371-110) and whose rows lie by the order before stays on that,
+/// its new rows too: an UPDATE moves none to where its value belongs now. The upgrade's report says to load it through its root, not to UPDATE it, as it does
+/// where a key goes by what it compares now (one that calls a function). (`check_partition_order`: `reordered` has what `reordered_by_class` adds.)
+#[test]
+fn a_table_that_stays_on_its_classs_order_is_not_told_to_update_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let compare = |by: &str| format!("CREATE OR REPLACE FUNCTION cmp(text, text) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT CASE WHEN $1 < $2{by} THEN -1 WHEN $1 = $2{by} THEN 0 ELSE 1 END $$");
+    let key = |of: &str| format!("CREATE OR REPLACE FUNCTION key(text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT {of}($1) $$");
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(&compare(" COLLATE \"C\"")).unwrap();
+    s.query(&key("")).unwrap();
+    s.query("CREATE OPERATOR CLASS mine FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 cmp(text, text)").unwrap();
+    for (t, collate, by) in [("by_class", "COLLATE \"en-US-x-icu\"", "d mine"), ("by_call", "", "(key(d))")] {
+        s.query(&format!("CREATE TABLE {t}(d text {collate}) PARTITION BY RANGE ({by}); CREATE TABLE {t}_1 PARTITION OF {t} FOR VALUES FROM ('a') TO ('m'); CREATE TABLE {t}_d PARTITION OF {t} DEFAULT; INSERT INTO {t} VALUES ('b'), ('B')")).unwrap();
+    }
+    // (By the bytes, as the build before took both, 'B' isn't beside 'b'. By what they are now it is.)
+    s.query(&compare("")).unwrap();
+    s.query(&key("lower")).unwrap();
+    drop(s);
+    engine.set_index_key_format_for_test("postgres", 6).unwrap();
+    engine.shutdown();
+    drop(engine);
+    let log = logged();
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
+    for (t, update) in [("by_class", false), ("by_call", true)] {
+        let told: Vec<&str> = text.lines().filter(|l| l.contains(&format!("public.{t}"))).collect();
+        assert!(told.iter().any(|l| l.contains("--load-via-partition-root")), "{t}: {text}");
+        assert_eq!(told.iter().any(|l| l.contains(&format!("UPDATE public.{t} SET d = d"))), update, "{t}: {told:#?}");
+        // (And that is so.)
+        s.query(&format!("UPDATE {t} SET d = d")).unwrap();
+        let first = if update { r#"Text("B b")"# } else { r#"Text("b")"# };
+        assert_eq!(rows(&mut s, &format!("SELECT string_agg(d, ' ' ORDER BY d COLLATE \"C\") FROM {t}_1")), [first], "{t}");
+    }
+}
+
 /// Format 7: a function's result has the collation of the domain it is declared to return. A build with format 6 and without that
 /// left out of a partial index what belongs in, and kept other values of an expression that compares inside; its database says 6
 /// already. Such an index is built again, and no other: not one whose expression calls no function of a user's, nor a plain one over

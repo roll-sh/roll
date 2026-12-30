@@ -1762,14 +1762,14 @@ impl Upgrade<'_, '_> {
     fn computed(&mut self) {
         // (A body that is a string is read anew by each call, as it was: this changed nothing for it, but for what it calls.)
         let settled = settled(&self.cat, &self.otherwise.2);
-        let calls = Calls { cat: &self.cat, of: &settled, every: false };
+        let calls = Calls { cat: &self.cat, of: &settled, every: false, results: false };
         // (And what an operator class that isn't built in compares by.)
         let index = |ix: &super::Index| ix.columns.iter().any(|c| calls.compares(c.opclass)) || ix.predicate.iter().chain(ix.columns.iter().filter_map(|c| if let IndexKey::Expr(d) = &c.key { Some(d) } else { None })).any(|d| calls.theirs(d, |_| None));
         let look: Vec<u32> = self.cat.indexes.values().filter(|ix| index(ix)).map(|ix| ix.oid).collect();
         for oid in look {
             self.cat.recollated.entry(oid).or_insert(Doubt::Called);
         }
-        doubt_rows(&mut self.cat, &settled, false, &self.virtually);
+        doubt_rows(&mut self.cat, &settled, (false, false), &self.virtually);
     }
 }
 
@@ -1778,6 +1778,9 @@ struct Calls<'c> {
     cat: &'c Catalog,
     of: &'c HashSet<u32>,
     every: bool,
+    /// What the rebuild of the indexes asks too (`Engine::asks_function`): a built-in that didn't take the call's collation, called by its name, as a user's
+    /// LANGUAGE internal function or by a user's operator.
+    results: bool,
 }
 
 impl Calls<'_> {
@@ -1789,6 +1792,7 @@ impl Calls<'_> {
     fn theirs<'t>(&self, d: &Def, column: impl Fn(&str) -> Option<&'t DataType>) -> bool {
         // (An operator's or a cast's function as well.)
         self.every && !compares_no_string(d, column)
+            || self.results && crate::engine::Engine::asks_function(self.cat, d)
             || d.uses.users().any(|(_, oid)| self.does(oid))
             || d.uses.casts.iter().any(|(source, target, _)| self.cat.casts.values().any(|c| self.of.contains(&c.func) && (c.source, c.target) == (*source, *target)))
     }
@@ -1845,8 +1849,8 @@ fn plain(n: &Node, column: &dyn Fn(&str) -> bool) -> bool {
 /// The rows of what calls one of the functions `of` (`every`: of all that may compare strings) are to be looked at: CHECKs, of domains
 /// too, stored generated columns and partition keys (`Engine::validate_again`, `Engine::check_partition_order`). `virtually`: tables
 /// whose CHECKs are, whatever they call.
-fn doubt_rows(cat: &mut Catalog, of: &HashSet<u32>, every: bool, virtually: &HashSet<u32>) {
-    let calls = Calls { cat, of, every };
+fn doubt_rows(cat: &mut Catalog, of: &HashSet<u32>, (every, results): (bool, bool), virtually: &HashSet<u32>) {
+    let calls = Calls { cat, of, every, results };
     let (mut look, mut tables, mut anews, mut domains) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for d in cat.domains.values() {
         let mut n = None;
@@ -1904,7 +1908,7 @@ pub fn compared_before(cat: &mut Catalog, from: u32) {
         return;
     }
     let of = calling(cat, cat.functions.values().filter(|f| brings(cat, f)).map(|f| f.oid).collect(), Vec::new(), true);
-    doubt_rows(cat, &of, every, &HashSet::new());
+    doubt_rows(cat, &of, (every, results), &HashSet::new());
 }
 
 /// Whether function `f` compares something itself, or gives what a domain's collation compares by.
