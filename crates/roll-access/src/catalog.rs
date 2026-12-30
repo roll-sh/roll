@@ -360,7 +360,7 @@ pub struct Lent {
 /// Apps' `links: [{kind, ref}]`: each linked resource's credentials go to the service (reveal).
 /// An entry that isn't `{kind, ref}` names a kind roll doesn't know, so it's refused.
 fn apps_links(b: &Value) -> Vec<Lent> {
-    items(b, &LINKS).map(|l| Lent { kind: l["kind"].as_str().unwrap_or("").into(), r#ref: l["ref"].as_str().unwrap_or("").into(), action: Action::Reveal, folder: None, key: None }).collect()
+    items(b, &LINKS).take(PAST_NAMED).map(|l| Lent { kind: l["kind"].as_str().unwrap_or("").into(), r#ref: l["ref"].as_str().unwrap_or("").into(), action: Action::Reveal, folder: None, key: None }).collect()
 }
 
 /// The queues, topics, schedules and functions roll tasks keeps, by the name a request gives one.
@@ -451,6 +451,7 @@ fn apps_push(b: &Value) -> Vec<Lent> {
             let action = if r.get("dead_letter").is_some_and(|d| !d.is_null()) { Action::Write } else { Action::Read };
             Some(Lent { kind: "stream".into(), r#ref: s.into(), action, folder: None, key: None })
         })
+        .take(PAST_NAMED)
         .collect()
 }
 
@@ -488,7 +489,7 @@ fn apps_dns_token(b: &Value) -> Vec<Lent> {
 fn apps_repo(b: &Value) -> Vec<Lent> {
     let source = inside(b, &SOURCE);
     let from_source = source["repo"].as_str().filter(|_| source["kind"] == "repo");
-    let subs = inside(b, &BUILD).get("submodule_repos").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    let subs = inside(b, &BUILD).get("submodule_repos").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).take(PAST_NAMED);
     b.get("repo").and_then(Value::as_str).or(from_source).into_iter().chain(subs).map(|r| Lent { kind: "repo".into(), r#ref: r.into(), action: Action::Read, folder: None, key: None }).collect()
 }
 
@@ -707,6 +708,9 @@ fn word(v: &Value) -> Option<&str> {
 /// So many links, repos to build with or folders to import from a request names at most: more than any product takes at once
 /// (roll secrets 20 imports, roll apps 32 submodules).
 pub(crate) const MAX_NAMED: usize = 100;
+/// What is read of a longer list: enough to see that it's too long ([`Row::check_body`] refuses it). It counts what names something:
+/// a list is never cut before that, or what comes after it would be let through unseen.
+const PAST_NAMED: usize = MAX_NAMED + 1;
 
 impl Row {
     /// Whether the gate reads the request's body before it decides: for what the row is about and
@@ -1975,6 +1979,7 @@ fn secrets_import_sources(b: &Value) -> Sources {
     list.iter()
         .filter(|i| i.get("project").is_none_or(Value::is_null))
         .filter_map(|i| Some((i.get("environment")?.as_str()?.to_string(), i.get("path").and_then(Value::as_str).map(str::to_string))))
+        .take(PAST_NAMED)
         .collect()
 }
 
@@ -4777,6 +4782,17 @@ pub(crate) mod tests {
         assert_eq!(actions(git_push(&push(&[pkt(&format!("{z} {a} refs/land/main\0caps\n"))]), Some("main"))), [Action::Deploy]);
         assert_eq!(actions(git_push(&push(&[pkt(&format!("{z} {a} refs/land/feature\0caps\n"))]), None)), [Action::Deploy]);
         assert_eq!(git_push(b"00", Some("main")), Push::More);
+        // In pieces of one byte they end where they do in one.
+        let commands = [pkt(&format!("shallow {a}")), pkt(&format!("shallow {b}\n", b = a.replace('a', "b"))), pkt(&format!("{z} {a} refs/heads/x\0caps\n")), pkt(&format!("{a} {z} refs/tags/v1\n"))];
+        for sent in [push(&commands), (commands.join("") + "0009oops\n0000").into_bytes(), b"0000PACK".to_vec()] {
+            let (mut commands, mut pieces) = (Commands::default(), 0);
+            while pieces < sent.len() && commands.go_on(&sent[..pieces]) {
+                assert_eq!(git_push(&sent[..pieces], None), Push::More, "{pieces}");
+                pieces += 1;
+            }
+            assert_ne!(git_push(&sent[..pieces], None), Push::More, "{pieces}");
+            assert_eq!(git_push(&sent[..pieces], None), git_push(&sent, None));
+        }
         assert_eq!(git_push(b"0000", Some("main")), Push::Bad);
         assert_eq!(git_push(pkt(&format!("{z} {a}")).as_bytes(), Some("main")), Push::Bad);
         assert_eq!(action("POST", "/v1/previews/projects/{p}/bypass", "/v1/previews/projects/prj_a/bypass"), Some(Action::Reveal));
@@ -4988,6 +5004,37 @@ pub(crate) mod tests {
         let unsaid = |r: &&Row| !told.contains(&(r.method, r.route)) || r.raises.is_some() && !besides.contains(&(r.method, r.route));
         let missing: Vec<String> = ROWS.iter().filter(by_body).filter(unsaid).map(|r| format!("{} {}", r.method, r.route)).collect();
         assert!(missing.is_empty(), "list a body from the product's documentation in body-rows.txt that decides each, its fields where the product has them:\n{}", missing.join("\n"));
+    }
+
+    /// The gate looks up nothing that a refused request names beside its own resource. A person's list isn't refused, it's
+    /// narrowed: so none may name others.
+    #[test]
+    fn no_list_names_other_resources() {
+        let naming: Vec<_> = ROWS.iter().filter(|r| matches!(r.target, Tgt::List { .. }) && (r.lends.is_some() || r.copies_from.is_some())).map(|r| r.route).collect();
+        assert!(naming.is_empty(), "{naming:?}");
+    }
+
+    /// Whatever stands in a list beside what names something, no name is missed.
+    #[test]
+    fn a_body_names_so_many_and_no_more() {
+        let row = |method, path| by_path(method, path).unwrap().row;
+        let (service, imports) = (row("POST", "/v1/apps/services"), row("PUT", "/v1/secrets/projects/prj_1/environments/staging/imports"));
+        let links = |n: usize| serde_json::json!({ "links": vec![serde_json::json!({ "kind": "redis", "ref": "rds_1" }); n] });
+        let subs = |n: usize| {
+            let mut all = vec![serde_json::json!(1); 200];
+            all.extend(vec![serde_json::json!("acme/lib"); n]);
+            serde_json::json!({ "build": { "submodule_repos": all } })
+        };
+        let folders = |n: usize| {
+            let mut all = vec![serde_json::json!({ "project": "prj_2", "environment": "base" }); 200];
+            all.extend(vec![serde_json::json!({ "environment": "base" }); n]);
+            Value::Array(all)
+        };
+        for (row, body) in [(service, &links as &dyn Fn(usize) -> Value), (service, &subs), (imports, &folders)] {
+            assert_eq!(row.check_body(Some(&body(MAX_NAMED))), Ok(()));
+            assert!(row.check_body(Some(&body(MAX_NAMED + 1))).is_err(), "{}", row.route);
+            assert_eq!(row.names(&body(3)), 3);
+        }
     }
 
     /// A field's own fields are read through [`inside`] and [`items`] alone, and on a route that

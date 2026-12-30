@@ -49,6 +49,8 @@ struct Fleet {
     shared: Option<Arc<Fake>>,
     /// The data products every node reaches (one roll stream for push), else none.
     resources: Option<Arc<dyn Resources>>,
+    /// How long a handoff may take, unless as in every test.
+    handoff: Option<Duration>,
     /// Where every node reads repos, else nowhere.
     sources: Option<Arc<dyn apps_control::integrations::Sources>>,
     _dir: tempfile::TempDir,
@@ -67,7 +69,7 @@ async fn fleet_on(n: usize, shared: Option<Arc<Fake>>) -> Fleet {
     let project = ws.create("", "acme", "", None).unwrap().id;
     let db = code_sql::Db::open_sqlite(&dir.path().join("apps.db"), code_sql::SqliteOptions { readers: 2, cache_kib: 1024 }).unwrap();
     let members = roll_cluster::MemoryStore::new();
-    let mut f = Fleet { nodes: Vec::new(), project, ws, db, members, shared, resources: None, sources: None, _dir: dir };
+    let mut f = Fleet { nodes: Vec::new(), project, ws, db, members, shared, resources: None, handoff: None, sources: None, _dir: dir };
     for i in 0..n {
         f.join(&format!("n{i}")).await;
     }
@@ -81,7 +83,11 @@ impl Fleet {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let url = format!("http://{addr}");
-        let cluster = roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::new(members)), roll_cluster::ClusterConfig::for_tests(id, url, SECRET.to_vec())).unwrap();
+        let cluster = {
+            let mut c = roll_cluster::ClusterConfig::for_tests(id, url, SECRET.to_vec());
+            c.handoff_timeout = self.handoff.unwrap_or(c.handoff_timeout);
+            roll_cluster::Cluster::join(Box::new(roll_cluster::Memory::new(members)), c).unwrap()
+        };
         let home = tempfile::tempdir().unwrap();
         let mut cfg = AppsConfig::new(home.path().to_path_buf());
         cfg.live.worker_grace = Duration::from_millis(20);
@@ -718,6 +724,113 @@ async fn a_deploy_in_flight_isnt_set_back_by_a_node_that_lost_it_first() {
     let from = seen.iter().position(|s| s == "deploying").unwrap_or_else(|| panic!("{seen:?}"));
     assert_eq!(seen[from..], ["deploying", "active"], "{seen:?}");
     assert_eq!(Fake::count(&dead.fake.counts.builds), 0, "the node that lost it built nothing");
+}
+
+/// While a service has no owner (its node died, its lease hasn't run out), a visitor and a call to
+/// the API wait for the next owner, each at the first node they reached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_comes_while_a_service_has_no_owner_waits_for_the_next() {
+    let mut f = fleet(2).await;
+    let (id, name) = f.image_service(&f.nodes[0], "web").await;
+    let owner = f.nodes.iter().position(|n| n.apps.owns(&id)).unwrap();
+    let dead = f.nodes.remove(owner);
+    dead.server.abort();
+    dead.apps.deps.cluster.fault_kill();
+    let left = &f.nodes[0];
+    assert!(!left.apps.owns(&id));
+    let visit = |method: &'static str| {
+        let (public, h) = (left.public.clone(), name.clone());
+        async move { public.oneshot(Request::builder().method(method).uri("/").header("host", h.as_str()).body(Body::from(if method == "POST" { "hello" } else { "" })).unwrap()).await.unwrap().status() }
+    };
+    let path = format!("/v1/apps/services/{id}/environments/production");
+    let (get, post, api) = tokio::join!(visit("GET"), visit("POST"), call(&left.api, "GET", &path, None));
+    assert_eq!((get, post, api.0), (StatusCode::OK, StatusCode::OK, StatusCode::OK), "{}", api.1);
+    drop(dead);
+}
+
+/// What is under way to an app through another node when the service's owner stops: an answer that
+/// comes bit by bit, one that comes at the end, and an upload. Each goes on whole, and reaches the
+/// app once. Whoever comes meanwhile doesn't wait for them: the service has moved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_under_way_when_the_owner_stops_ends_whole() {
+    let shared = Fake::new();
+    let mut f = fleet_on(0, Some(shared.clone())).await;
+    f.handoff = Some(Duration::from_secs(20));
+    f.join("n0").await;
+    f.join("n1").await;
+    let (id, name) = f.image_service(&f.nodes[0], "web").await;
+    let (owner, other) = f.owner_and_other(&id);
+    let ask = |method: &'static str, path: &'static str, body: Body| {
+        let (public, h) = (other.public.clone(), name.clone());
+        async move {
+            let r = public.oneshot(Request::builder().method(method).uri(path).header("host", h.as_str()).body(body).unwrap()).await.unwrap();
+            let status = r.status().as_u16();
+            (status, r.into_body().collect().await.map(|b| String::from_utf8_lossy(&b.to_bytes()).into_owned()).map_err(|e| e.to_string()))
+        }
+    };
+    assert_eq!(ask("GET", "/", Body::empty()).await.0, 200);
+    let slowly = futures::stream::unfold(0u8, |n| async move {
+        if n == 20 {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        Some((Ok::<_, std::io::Error>(bytes::Bytes::from(format!("{n} "))), n + 1))
+    });
+    let all: String = (0..20).map(|n| format!("{n} ")).collect();
+    let dripped = tokio::spawn(ask("GET", "/drip/5000", Body::empty()));
+    let late = tokio::spawn(ask("POST", "/sleep/5000", Body::from("work")));
+    let upload = tokio::spawn(ask("POST", "/echo", Body::from_stream(slowly)));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let began = std::time::Instant::now();
+    let drain = tokio::spawn({
+        let (cluster, server) = (owner.apps.deps.cluster.clone(), owner.server.clone());
+        // Once it has left, its process ends: nothing answers there any more.
+        async move {
+            cluster.drain(Duration::from_secs(30)).await;
+            server.abort();
+        }
+    });
+    // The next visitor is served by the next owner, long before those have ended.
+    while !other.apps.owns(&id) {
+        assert!(began.elapsed() < Duration::from_secs(4), "the service moves at once");
+        assert_eq!(ask("GET", "/", Body::empty()).await.0, 200);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!dripped.is_finished() && !late.is_finished() && !upload.is_finished());
+    assert_eq!(dripped.await.unwrap(), (200, Ok(all.clone())));
+    let (status, said) = late.await.unwrap();
+    assert_eq!(status, 200, "{said:?}");
+    let (status, said) = upload.await.unwrap();
+    assert_eq!((status, serde_json::from_str::<Value>(&said.clone().unwrap()).unwrap()["body"].as_str()), (201, Some(all.as_str())), "{said:?}");
+    drain.await.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(12), "it leaves once they're sent: {:?}", began.elapsed());
+    for (path, all) in [("/drip/5000", "/count?of=/drip/5000"), ("/sleep/5000", "/count?of=/sleep/5000"), ("/echo", "/count?of=/echo")] {
+        assert_eq!(ask("GET", all, Body::empty()).await.1.as_deref(), Ok("1"), "{path} reached the app once");
+    }
+}
+
+/// An app's own answer is the answer, whatever it says: a 508, or a 503 that looks like a node's.
+/// The request ran, and isn't sent to it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_app_answers_is_never_asked_again() {
+    let f = fleet(2).await;
+    let (id, name) = f.image_service(&f.nodes[0], "web").await;
+    let ask = |n: &Node, method: &'static str, path: &'static str| {
+        let (public, h) = (n.public.clone(), name.clone());
+        async move {
+            let r = public.oneshot(Request::builder().method(method).uri(path).header("host", h.as_str()).body(Body::empty()).unwrap()).await.unwrap();
+            let (status, marked) = (r.status().as_u16(), r.headers().contains_key("x-roll-code-unavailable"));
+            (status, marked, String::from_utf8_lossy(&r.into_body().collect().await.unwrap().to_bytes()).into_owned())
+        }
+    };
+    let (owner, other) = f.owner_and_other(&id);
+    let count = async || ask(owner, "GET", "/count").await.2.parse::<u32>().unwrap();
+    assert_eq!(ask(other, "GET", "/").await.0, 200);
+    for (node, path, status) in [(other, "/says/508", 508), (owner, "/says/508", 508), (other, "/says/503", 503), (owner, "/says/503", 503)] {
+        let before = count().await;
+        assert_eq!(ask(node, "POST", path).await, (status, false, "the app's own".into()), "{path}");
+        assert_eq!(count().await, before + 1, "{path} ran once");
+    }
 }
 
 /// A cron run stopped because its node lost the service wasn't canceled by anybody: the node

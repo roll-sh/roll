@@ -462,7 +462,7 @@ pub(crate) async fn serve(apps: Arc<Apps>, req: Request) -> Response {
     let full = |what: String| (StatusCode::TOO_MANY_REQUESTS, axum::Json(json!({ "error": what }))).into_response();
     let (cluster, key, id, env) = (apps.deps.cluster.clone(), crate::lease_key(id), id.clone(), env.clone());
     cluster
-        .dispatch(&key, req, |req, _guard| async move {
+        .dispatch(&key, req, |req, guard| crate::public::answered(guard, async move {
             if !push && !apps.profile_allowed(&id, &env) {
                 return full(format!("{env} takes at most {PER_MINUTE} profiles a minute"));
             }
@@ -492,6 +492,6 @@ pub(crate) async fn serve(apps: Arc<Apps>, req: Request) -> Response {
                 Err(Error::Unavailable(e)) => full(e),
                 Err(e) => e.into_response(),
             }
-        })
+        }))
         .await
 }
