@@ -49,7 +49,10 @@ pub fn key_collations(cat: &super::Catalog, t: &super::Table) -> Vec<Option<Arc<
             // (A table of the order before goes on by it: the database's collation, whatever its key's.)
             let own = || k.collation.clone().or_else(|| k.col.and_then(|i| t.columns.get(i)).and_then(|c| c.collation.clone()));
             let under = k.ty.collatable().then(|| own().filter(|_| !old_order).unwrap_or_else(|| "default".into()));
-            return comparator(f, under.as_deref());
+            let order = under.as_deref().and_then(|u| crate::types::collation::by_name(cat, u)).and_then(|c| c.order_oid());
+            let mut c = (*comparator(f, under.as_deref())?).clone();
+            c.under_order = order;
+            return Some(Arc::new(c));
         }
         if !k.ty.collatable() {
             // (Enums, composites, arrays and ranges by their own.)

@@ -172,6 +172,8 @@ pub struct Collation {
     pub legacy_hash: bool,
     /// A `partition::comparator` stand-in's: the collation (its `identity`) the function is called under, its column's.
     pub under: Option<Arc<str>>,
+    /// A partition key's stand-in's: `order_oid` of `under`, which it doesn't say itself.
+    pub under_order: Option<u32>,
 }
 
 /// `builtin_validate_locale`'s canonical names.
@@ -243,6 +245,7 @@ impl Collation {
             trims: None,
             legacy_hash: false,
             under: None,
+            under_order: None,
         })
     }
 
@@ -276,6 +279,7 @@ impl Collation {
             trims: None,
             legacy_hash: false,
             under: None,
+            under_order: None,
         }))
     }
 
@@ -300,6 +304,7 @@ impl Collation {
             trims: None,
             legacy_hash: false,
             under: None,
+            under_order: None,
         }
     }
 
