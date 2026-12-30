@@ -406,7 +406,7 @@ async fn a_page_of_history_is_read_at_once() {
         let other_parents = if n == 30 { vec![commit(&store, REPO, Some(root), "side", vec![write("s", "s\n")]).await] } else { vec![] };
         let (name, edits) = (if n % 9 == 0 { "Ada" } else { "Bo" }, vec![write(&format!("f{n}"), "x\n")]);
         let author = code_store::Signature::new(name, "a@roll.sh", 1_760_000_000 + n, 0);
-        head = store.create_changeset(REPO, NewChangeset { base: Some(head), other_parents, author, committer: None, message: format!("c{n}").into(), edits }).await.unwrap();
+        head = store.create_changeset(REPO, NewChangeset { base: Some(head), other_parents, author, committer: None, message: format!("c{n}"), edits }).await.unwrap();
     }
     let page = |s: &code_store::Store, q: &code_store::LogQuery| {
         let p = s.log_page(REPO, &head, q).unwrap();
