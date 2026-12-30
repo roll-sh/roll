@@ -51322,3 +51322,8 @@ the class doesn't have prunes nothing now (`<` over text_pattern_ops either), as
 
 `declared_domain_at` stopped at an explicit COLLATE: `CREATE TABLE n AS SELECT x::dom COLLATE ci` (also a view, a materialized view, SELECT INTO) made a text column and lost the domain's CHECK. An SQL function merged into the query showed its body's domain where it returns text (it is under a Relabel
 now), and with a371-107 its call's explicit COLLATE hid the one it returns (rv-a371-5, typ107.py). A column CREATE TABLE AS makes of a domain has the collation its value derived: "default" is stored where the domain's is another. Test locale a371_domain_type.
+
+### DISTINCT over a UNION ALL compares by the whole's collation (a371-113)
+
+The same as a371-102 for DISTINCT: with a nondeterministic COLLATE inside a subquery of one arm and another written in the other, the sort below the Unique went by the plan's column (the first arm's) while the rows compared by bytes: repeats with hashing off. `Plan::Distinct::nondet` names the collation there,
+also a deterministic one, and `DistinctNode` compares by it. A set operation over a UNION ALL of two columns under different collations is named so too (`colls::plan_col_any`; rv-a371-5, left102.py). Test locale a371_distinct_union_all.

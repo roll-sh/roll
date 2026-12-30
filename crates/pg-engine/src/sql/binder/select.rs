@@ -1487,7 +1487,7 @@ impl Binder<'_, '_> {
                 .map(|(i, c)| match self.out_col_collation(c, &c.ty) {
                     super::Coll::Implicit(n) | super::Coll::Explicit(n, _)
                         if c.ty.collatable()
-                            && (loose(&n) || [&lp, &rp].into_iter().any(|p| crate::sql::paths::colls::plan_col_collation(p, i).is_some_and(|m| loose(&m)))) =>
+                            && (loose(&n) || [&lp, &rp].into_iter().any(|p| crate::sql::paths::colls::plan_col_any(p, i, &loose))) =>
                     {
                         Some(n)
                     }
@@ -3140,13 +3140,17 @@ impl Binder<'_, '_> {
             (None, None) => optimize::project(plan, proj.clone()),
         };
         // DISTINCT over columns under a nondeterministic collation, implicit or explicit:
-        // rows that collation finds equal are duplicates (`Plan::Distinct::nondet`).
+        // rows that collation finds equal are duplicates (`Plan::Distinct::nondet`). (Another is
+        // named too where the plan says a nondeterministic one, as a set operation names its:
+        // over a UNION ALL, an arm's.)
+        let loose = |n: &str| crate::types::collation::by_name(&self.cat, n).is_some_and(|k| !k.deterministic);
         let nondet: Vec<Option<String>> = if distinct_all && !self.deparse {
             proj.iter()
-                .map(|e| match self.collation_of(e) {
+                .enumerate()
+                .map(|(i, e)| match self.collation_of(e) {
                     Ok(super::Coll::Implicit(n) | super::Coll::Explicit(n, _))
                         if e.ty().collatable()
-                            && crate::types::collation::by_name(&self.cat, &n).is_some_and(|k| !k.deterministic) =>
+                            && (loose(&n) || crate::sql::paths::colls::plan_col_any(&plan, i, &loose)) =>
                     {
                         Some(n)
                     }
