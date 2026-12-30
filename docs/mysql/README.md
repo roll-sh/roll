@@ -962,11 +962,15 @@ table that has some keeps them, and what mysqldump writes of it loads, as a dump
 
 **A new table's columns from a query**, `CREATE TABLE … SELECT`, are those that MySQL makes, of sent values too, which make a column of the
 parameter's type (`tests/compat/sql/ddl/columns_of_a_query.sql`). These differ, and hold the same values: a subquery's or a window's INT is
-an INT (`(SELECT MAX(n) FROM t)`, BIGINT there), `COALESCE(NULL, ?)` with a text is a TEXT (BLOB there), `COALESCE(tinytext, 'a')` is a TEXT
-(LONGTEXT there), a user variable that has no value yet is a BLOB (TEXT there), `@x + 1` is a DOUBLE until `@x` has a value,
+an INT (`(SELECT MAX(n) FROM t)`, BIGINT there), `COALESCE(NULL, ?)` with a text is a TEXT (BLOB there), a user variable that has no value yet is a BLOB (TEXT there), `@x + 1` is a DOUBLE until `@x` has a value,
 `CAST(d AS CHAR)` of a DOUBLE column has 24 characters (22 there, where a number whose text is longer is refused), with several
 sent values the number types may be wider or narrower (MySQL prepares anew with all of them when one doesn't fit), and what a function
 makes of constants takes NULL where it could be NULL for others (`REPEAT('a', 5)`, `UUID()`, `CHAR(65)`; NOT NULL there).
+
+Some text columns are smaller here. The query's own values always fit, but a text of more than 65,535 bytes that is written later is refused with 1406
+(without strict mode it is cut and warned of), where MySQL's column takes it: `COALESCE(tinytext, 'a')` and `NULLIF(text, 'a')` are a TEXT here and a LONGTEXT there,
+`(SELECT text FROM …)` and `LAG(text) OVER ()` a TEXT here and a MEDIUMTEXT there. `ANY_VALUE(mediumtext)` is a MEDIUMTEXT here and a LONGTEXT there. To have
+the larger one, name the column's type: `CREATE TABLE c (x LONGTEXT) SELECT NULLIF(t, 'a') x FROM a`.
 
 **What is left of it**: these change rows here, by what the condition says of each, where MySQL answers 1292 or 1690 and
 changes none. All of them compare columns of different types with each other, or mix types in one list. A plain `column
