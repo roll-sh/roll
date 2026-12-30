@@ -23,7 +23,14 @@ fn a_start_waits_for_a_connection() {
     };
     code_sql::starting(true);
     assert_eq!(asks_beside().unwrap(), 1);
+    // What is done now and then begins once it's over.
+    let rounds = tokio::runtime::Runtime::new().unwrap();
+    let begun = rounds.spawn(code_sql::started());
+    std::thread::sleep(ms(200));
+    assert!(!begun.is_finished());
     code_sql::starting(false);
+    rounds.block_on(async { tokio::time::timeout(ms(5000), begun).await }).unwrap().unwrap();
+    rounds.block_on(async { tokio::time::timeout(ms(5000), code_sql::started()).await }).unwrap();
     assert!(matches!(asks_beside(), Err(Error::PoolTimeout(t)) if t == ms(300)));
     for (i, db) in [&a, &b].into_iter().enumerate() {
         db.write(|c| c.execute_batch(&format!("DROP SCHEMA {prefix}_{i} CASCADE"))).unwrap();

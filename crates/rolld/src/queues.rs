@@ -90,7 +90,8 @@ pub struct QueuesArgs {
     /// - `s3:<bucket>[/prefix]`: objects in S3 Standard (any bucket with conditional writes),
     ///   group-committed; what a cluster uses by default, in the node's bucket (`--s3-bucket`)
     ///   under `queues/logs`;
-    /// - `s3express:<directory-bucket>[/prefix]`: the same in S3 Express One Zone (one zone);
+    /// - `s3express:<directory-bucket>[/prefix]`: the same in S3 Express One Zone (one zone), once
+    ///   it has been tried (`--queues-s3express-tried`);
     /// - `quorum:<ip:port>@<az>,<ip:port>@<az>,<ip:port>@<az>`: self-hosted `roll-keeper`s, 2 of 3.
     #[arg(long = "queues-storage", env = "ROLL_QUEUES_STORAGE")]
     pub storage: Option<String>,
@@ -116,6 +117,11 @@ pub struct QueuesArgs {
     /// bytes are billed; turn it off only for keepers in the broker's own AZ.
     #[arg(long = "queues-keeper-compress", env = "ROLL_QUEUES_KEEPER_COMPRESS", value_parser = clap::builder::BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, default_missing_value = "true")]
     pub keeper_compress: bool,
+    /// `s3express:` storage has been tried on a real directory bucket. The logs replace an object
+    /// only if it's unchanged (`If-Match`). That's checked on S3 Standard, but not on S3 Express yet,
+    /// and where it's refused no queue opens. How to try it: docs/queues/storage.md.
+    #[arg(long = "queues-s3express-tried", env = "ROLL_QUEUES_S3EXPRESS_TRIED", value_parser = clap::builder::BoolishValueParser::new(), default_value_t = false, num_args = 0..=1, default_missing_value = "true")]
+    pub s3express_tried: bool,
     /// With `s3:` and `s3express:` storage, write the appends of every queue on this node into
     /// one shared stream (one PUT per batch window instead of one per queue append) and move them
     /// to each queue's own objects later in large batches.
@@ -330,6 +336,10 @@ fn hostname() -> String {
 /// the node's S3 bucket under `queues/logs`.
 fn storage_spec(args: &QueuesArgs, objects: &StorageConfig, clustered: bool) -> anyhow::Result<Option<String>> {
     if let Some(s) = &args.storage {
+        anyhow::ensure!(
+            args.s3express_tried || !s.starts_with("s3express:"),
+            "--queues-storage {s}: S3 Express has to be tried on a real directory bucket first (docs/queues/storage.md, \"Objects in S3\"); then set ROLL_QUEUES_S3EXPRESS_TRIED=true"
+        );
         return Ok(Some(s.clone()));
     }
     if !clustered {
@@ -436,5 +446,12 @@ mod tests {
         assert!(storage_spec(&args, &StorageConfig::Local("/x".into()), true).is_err(), "a node's disk isn't shared");
         let args = T::parse_from(["t", "--queues-storage", "file:/shared"]).q;
         assert_eq!(storage_spec(&args, &StorageConfig::Local("/x".into()), true).unwrap().as_deref(), Some("file:/shared"));
+    }
+
+    #[test]
+    fn s3_express_is_taken_only_once_it_was_tried() {
+        let spec = |more: &[&str]| storage_spec(&T::parse_from([&["t", "--queues-storage", "s3express:logs--use1-az4--x-s3"], more].concat()).q, &StorageConfig::Local("/x".into()), true);
+        assert!(spec(&[]).unwrap_err().to_string().contains("ROLL_QUEUES_S3EXPRESS_TRIED"));
+        assert!(spec(&["--queues-s3express-tried"]).unwrap().unwrap().starts_with("s3express:"));
     }
 }

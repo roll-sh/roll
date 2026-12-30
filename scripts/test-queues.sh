@@ -9,6 +9,8 @@
 # `--e2e-only` runs the external suites without repeating the separate CI unit job.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Pinned by digest, as in scripts/test-code.sh.
+POSTGRES_IMAGE=postgres:18-alpine@sha256:123b17998ccaf47e53b502e8c6a1e79afd8f579c6f3eec83c563da026f957395
 
 MQ=($(ls -d crates/mq-* 2>/dev/null))
 PATHS=("${MQ[@]}" crates/rolld crates/roll-cli tests/queues tests/support deploy/queues Cargo.toml Cargo.lock
@@ -55,8 +57,14 @@ if [[ $unit_only == 0 ]]; then
     echo "queues: Docker is not running; start it or pass --unit" >&2
     exit 1
   fi
+  # The metadata's tests skip themselves without a Postgres.
+  pg=roll-queues-test-pg-$$
+  trap 'docker rm -fv "$pg" >/dev/null 2>&1 || true' EXIT
+  docker run -d --rm --name "$pg" -p 127.0.0.1::5432 -e POSTGRES_USER=roll -e POSTGRES_PASSWORD=roll -e POSTGRES_DB=roll "$POSTGRES_IMAGE" -c fsync=off >/dev/null
+  for _ in $(seq 60); do docker exec "$pg" pg_isready -U roll -h 127.0.0.1 >/dev/null 2>&1 && break; sleep 1; done
+  pg_url="postgres://roll:roll@127.0.0.1:$(docker port "$pg" 5432/tcp | head -1 | sed 's/.*://')/roll?sslmode=disable"
   # Docker-backed tests skip themselves unless ROLL_E2E=1.
-  ROLL_E2E=1 cargo test "${MQ_CRATES[@]}" -- --test-threads="${ROLL_E2E_THREADS:-4}" ${args[@]+"${args[@]}"}
+  ROLL_CODE_TEST_DATABASE=$pg_url ROLL_E2E=1 cargo test "${MQ_CRATES[@]}" -- --test-threads="${ROLL_E2E_THREADS:-4}" ${args[@]+"${args[@]}"}
   ROLL_E2E=1 cargo test -p rolld --test queues_cluster_e2e -- --test-threads=1 ${args[@]+"${args[@]}"}
   if [[ -x scripts/test-queues-clients.sh ]]; then
     scripts/test-queues-clients.sh

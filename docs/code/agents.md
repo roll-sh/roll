@@ -300,7 +300,9 @@ daemon names it only when agents run as their own user ("Two users"), and a bot'
 checkout's own config out of the threads a bot starts (`thread.create`'s `guide`) and their forks:
 those, and words into them, go only to a daemon whose hello on that link names it
 (docs/code/bots.md §7.1). `bot.no_memory` is no field: a daemon that
-names it runs a bot's sessions without their provider's own memory (docs/code/bots.md §7.8). A new
+names it runs a bot's sessions without their provider's own memory (docs/code/bots.md §7.8).
+`bot.sealed` is `bot.start`'s `sealed` and `unattended`: a bot's commands on its own sandbox run
+without asking, sealed from the network (docs/code/bots.md §7.3, "Sealed commands"). A new
 such field adds its name there, in `feature::ALL`, and a check before the relay sends it (a bot's
 turn: docs/code/bots.md §5.14, "An older home", which moves the bot's own sandbox to the current
 image and tells a person's machine what to run). `version` is the release's
@@ -1817,7 +1819,7 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
   waiting on someone, or a terminal is open (that memory is someone's work), and it doesn't retry an
   image that failed to load. A gateway that never sleeps is updated by hand (docs/code/gateway.md,
   "Update the gateway"). A bot's own sandbox (docs/code/bots.md, "Its own sandbox") is moved the same
-  way, once: while its daemon's last hello doesn't name `bot.no_memory`.
+  way, once: while its daemon's last hello doesn't name `bot.no_memory` or `bot.sealed`.
 - **Copies.** A new sandbox can start as a copy of one the owner has (`copy_of`; **Make copies…** in
   its ⋯ menu makes up to twenty at once, `build-2`, `build-3`…), so ten of them start with the same
   checkouts, tools and finished builds. Only on roll's machines, once a server that's up can do it
@@ -1871,8 +1873,8 @@ from the first time its daemon connects: a sandbox that never reaches roll is ne
       proxy release and the provider CLIs); a merge that changed none of it reuses the image
       tagged `inputs-<hash>`. `roll` is built outside Docker with the fleet deploy's compiler
       cache. It's then started both ways roll's machines start it (`deploy/agent/smoke.sh`, under the
-      fleet's gVisor release: as root with three capabilities, where it must run as two users, and
-      as uid 1000 with none, as older sandboxes are), and one that doesn't stay up is never
+      fleet's gVisor release: as root with three capabilities, where it must run as two users and
+      the agent's commands must run sealed, and as uid 1000 with none, as older sandboxes are), and one that doesn't stay up is never
       published.
       Only after that does it publish the digest to the servers:
       `releases/agent-image.json` (`{"image": "<repo>@sha256:<digest>", "commit": …, "layout": "two-users"}`,
@@ -2206,8 +2208,9 @@ injected command therefore can't read or change what the daemon keeps:
   made again; a bot gets a fresh sandbox of its own when full access is turned on (#3086).
 - **The daemon's data** (`~roll/.local/share/roll/agent`: `agent.db` with the seal key, the
   endpoint keys sealed to it, settings and the lowered modes of bots' turns; `config.toml`; the
-  gateway's and the pool's sign-ins) is `roll`'s, 0700. `/home/roll` is 0711: an agent passes
-  through it to its own home but can't list it. The machine token is in neither (it's in the
+  gateway's and the pool's sign-ins) is `roll`'s, 0700. `/home/roll` is 0751 in the
+  agent's group: an agent passes through it to its own home and may list it (`bwrap` opens every
+  folder above what it binds), and what the daemon keeps there is in 0700 folders. The machine token is in neither (it's in the
   daemon's memory), and an agent can't read the daemon's `/proc/<pid>/environ` or memory.
 - **What agents work in** is `agent`'s, under its home: worktrees and the leads' folders
   (`<agent home>/.local/share/roll/agent`, `Config::work_dir`), roll code clones (`~/roll`), and
@@ -3005,6 +3008,19 @@ connect page in the main window.
 macOS, NSIS for Windows, and an AppImage and deb for Linux, with the CLI as an extra resource.
 `pnpm --filter @roll/desktop build` bundles main and preload with esbuild and renders the icons
 from `@roll/brand` (`horizonSvg`) to PNG, ICNS and ICO. `pnpm --filter @roll/desktop dist`
-packages for the host platform; it stages `ROLL_BIN` or `target/release/roll` and fails without
-one. Auto-update (electron-updater, generic feed) is off unless `autoUpdate.enabled` and
-`autoUpdate.url` are set. There is no update server yet.
+packages for the host platform. The CLI it brings is the released one `rollCli` names in
+`apps/desktop/package.json`, checked against its release's checksums (`scripts/stage-cli.ts`), or
+your own build in `ROLL_BIN`.
+
+**Releases.** To release, set `version` in `apps/desktop/package.json`, merge, and push the tag
+`desktop-v<version>`. `.github/workflows/release-desktop.yml` packages every system for x64 and
+arm64, signs and notarizes the Mac app (Mindroot Ltd's Developer ID; the credentials are secrets of
+the environment `desktop-release`) and publishes `desktop-v<version>`, whose files are never
+replaced. Last it points the rolling release `desktop-latest` at it: `latest*.yml`, which installed
+apps read to update themselves (electron-updater; `autoUpdate` in settings turns it off or names
+another feed), and `latest.json`, which https://roll.sh/download reads. The Windows installer isn't
+signed yet, so Windows warns about it the first time. A pull request that touches the app packages
+everything unsigned, as the run's artifacts. Either way each system's app is started before anything
+is published (`scripts/check-start.ts`): it has to open its window and look for updates. Everything
+the app needs is bundled into `dist/main.cjs`: electron-builder leaves out what a dependency needs
+when pnpm keeps it in its shared store.

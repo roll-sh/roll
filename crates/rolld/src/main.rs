@@ -997,6 +997,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         accounts.on_deleted(Box::new(move |user| ws.forget_person(user, None).map(|_| ()).map_err(|e| e.to_string())));
         let a = accounts.clone();
         tokio::spawn(async move {
+            code_sql::started().await;
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
             loop {
                 tick.tick().await;

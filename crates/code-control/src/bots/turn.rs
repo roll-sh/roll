@@ -1348,8 +1348,9 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
     // moves to the current image first; anywhere else it runs without, and says so.
     // `full_access` is decided below, once the turn's `untrusted` is written; an attended chat on
     // its own sandbox may get it, and that's enough to bring the sandbox up to date for.
-    let wants_full = t.attended && chat && super::own_sandbox(code, &bot.id, &m).map_err(retry)?;
-    let lacking = super::home_update::missing(&m, &super::home_update::needs(platform.is_some(), wants_full, code.full_access_enabled()));
+    let own_box = super::own_sandbox(code, &bot.id, &m).map_err(retry)?;
+    let wants_full = t.attended && chat && own_box;
+    let lacking = super::home_update::missing(&m, &super::home_update::needs(platform.is_some(), wants_full, code.full_access_enabled(), own_box && !t.attended));
     let mut outdated = None;
     if !lacking.is_empty() {
         let mut st = ctx.state().clone();
@@ -1547,6 +1548,10 @@ async fn prepare(code: &Arc<Code>, ctx: &mut StepContext) -> Step<StepOutcome> {
         runtime_mode: full_access.then_some(agent_proto::RuntimeMode::FullAccess),
         // The turn its threads are (`bot.lower` reaches them): sent only lowering turns.
         turn: code.full_access_enabled().then(|| t.id.clone()),
+        // On its own sandbox its commands never wait for a yes: whatever isn't full access (a
+        // routine's turn, one that read outside text) runs them sealed ("Sealed commands").
+        sealed: own_box,
+        unattended: !t.attended,
     };
     let grant = match crate::agents::grant_for(code, &caller, &m, &cmd).await {
         Ok(g) => g.filter(|(_, r)| checkout.is_some_and(|repo| r.id == repo.id)).map(|(grant, _)| grant),

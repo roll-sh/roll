@@ -20,6 +20,8 @@ name: roll-cloud-e2e
 
 x-node: &node
   image: ${ROLL_E2E_IMAGE:-roll-cloud-e2e:dev}
+  # The cloud's smallest machines have two: with this machine's many, rolld would start as many threads.
+  cpus: 2
   # ECS's stop timeout is 120 s: drain (ROLL_DRAIN_TIMEOUT) + the load balancer + margin.
   stop_grace_period: 60s
   depends_on:
@@ -27,6 +29,7 @@ x-node: &node
     setup: { condition: service_completed_successfully }
   volumes:
     - ${ROLL_E2E_CERTS:?set ROLL_E2E_CERTS to the directory gen-certs.sh wrote}/edge:/certs:ro
+    - swap:/swap
   healthcheck:
     test: ["CMD", "/usr/local/bin/roll-health"]
     interval: 2s
@@ -41,6 +44,14 @@ x-node: &node
     ROLL_CLUSTER_SECRET: roll-cloud-e2e-cluster-secret-0123456789
     ROLL_API: 0.0.0.0:7070
     ROLL_SYSTEM_DATABASE: postgres://roll:roll@postgres:5432/roll?sslmode=disable
+    # As the cloud's template sets it: one node's connections to it, all products together.
+    ROLL_SYSTEM_DB_CONNECTIONS: "7"
+    # rolld runs under `rolld supervise`, as in the cloud (where this is an S3 bucket): `setup` below
+    # writes the fleet's record there, which names the image's own build.
+    ROLL_SWAP_SOURCE: /swap
+    # Every port a client may reach: the supervisor listens there, for one build after the other.
+    ROLL_SWAP_SHARE: ROLL_API=0.0.0.0:7070,ROLL_EDGE_HTTPS=0.0.0.0:8443,ROLL_EDGE_REDIS=0.0.0.0:6379,ROLL_EDGE_KAFKA=0.0.0.0:${ROLL_E2E_KAFKA_PORT:-29092},ROLL_EDGE_NOSQL=0.0.0.0:9042,ROLL_EDGE_AMQPS=0.0.0.0:${ROLL_E2E_AMQPS_PORT:-25671}
+    ROLL_COMMIT: e2e
     ROLL_PRODUCTS: redis,streams,tasks,storage,nosql,queues,code,search,sqlite
     # Four nodes share one machine.
     ROLL_SQLITE_CACHE_MB: "256"
@@ -108,6 +119,7 @@ services:
     image: amazon/aws-cli:latest
     container_name: roll-cloud-e2e-setup
     depends_on: [dynamodb, minio]
+    volumes: ["swap:/swap"]
     environment:
       AWS_REGION: us-east-1
       AWS_ACCESS_KEY_ID: roll
@@ -115,6 +127,9 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
+        mkdir -p /swap/fleet /swap/releases
+        echo '{"image":"e2e","serve":"e2e","id":"e2e"}' > /swap/fleet/release.json
+        chmod -R a+rwX /swap
         for i in $$(seq 120); do
           aws s3api head-bucket --endpoint-url http://minio:9000 --bucket roll-cloud-e2e >/dev/null 2>&1 \
             || aws s3api create-bucket --endpoint-url http://minio:9000 --bucket roll-cloud-e2e >/dev/null 2>&1
@@ -186,6 +201,10 @@ services:
       - 127.0.0.1:${ROLL_E2E_NOSQL_PORT:-29042}:9042
       - 127.0.0.1:${ROLL_E2E_AMQPS_PORT:-25671}:${ROLL_E2E_AMQPS_PORT:-25671}
       - 127.0.0.1:${ROLL_E2E_LB_STATS_PORT:-28404}:8404
+
+volumes:
+  swap:
+    name: roll-cloud-e2e-swap
 
 networks:
   default:

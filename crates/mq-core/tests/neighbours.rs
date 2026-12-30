@@ -10,6 +10,11 @@ use mq_core::{Broker, BrokerConfig, FieldTable, FieldValue, Message, Properties}
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+/// rolld's. With glibc's a burst of dead letters can hold up a thread for a second, and that would be
+/// all this test sees.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// How long the busy vhost runs, and how many copies end the test at once.
 const RUNS: Duration = Duration::from_secs(3);
 const TOO_MANY: u64 = 60_000;

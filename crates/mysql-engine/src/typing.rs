@@ -748,13 +748,19 @@ impl Typing<'_> {
         if !column || !constant_of(low) || !constant_of(high) || low.ty.is_string() && high.ty.is_string() {
             return;
         }
+        // A text that says a day its month hasn't got is like the number that says it.
+        for e in [&mut *low, &mut *high] {
+            if let Some(d) = self.written(e).filter(|d| (1..=12).contains(&d.month) && d.day <= 31 && !d.is_real()) {
+                *e = constant(Value::Int(i64::from(d.year) * 10_000 + i64::from(d.month) * 100 + i64::from(d.day)), int_type(8));
+            }
+        }
         let number = |e: &Expr| {
             let ExprKind::Const(v) = &e.kind else { return 0.0 };
             let mut env = self.env.clone();
             env.writing = false;
             cast::to_f64(v, &e.ty, &mut env).unwrap_or(0.0)
         };
-        let zero = |e: &Expr| e.ty.is_numeric() && number(e) == 0.0;
+        let zero = |e: &Expr| if e.ty.is_numeric() { number(e) == 0.0 } else { self.written(e).is_some_and(|d| (d.year, d.month, d.day) == (0, 0, 0)) };
         let dated = |e: &Expr| zero(e) || self.date_of(e).is_some() || self.after(e, x).is_some();
         let dates = dated(low) && dated(high);
         for e in [low, high] {
@@ -770,6 +776,15 @@ impl Typing<'_> {
                 false => continue,
             };
         }
+    }
+
+    /// The date a constant text says, also one that there isn't.
+    fn written(self, e: &Expr) -> Option<DateTime> {
+        let ExprKind::Const(Value::Bytes(b)) = &e.kind else { return None };
+        if !e.ty.is_string() || e.ty.literal_bits || !e.ty.charset().is_ascii_based() || self.env.mode.allow_invalid_dates {
+            return None;
+        }
+        parse_datetime(b).filter(|p| !p.truncated && p.offset.is_none()).map(|p| p.value)
     }
 
     /// An integer like 20240230: a day that its month hasn't got.
