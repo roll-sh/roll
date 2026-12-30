@@ -2328,6 +2328,7 @@ dependencies = [
  "bytes",
  "flate2",
  "futures",
+ "libc",
  "memchr",
  "reqwest",
  "roll-crypto",
