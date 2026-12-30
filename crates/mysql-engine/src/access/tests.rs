@@ -494,3 +494,32 @@ async fn a_temporary_table_is_its_makers_and_opens_nothing_else() {
     assert_eq!(code(&mut user, "DROP TABLE app.t").await, 1142, "now it is the other one");
     assert_eq!(answer(&mut root, "SELECT a FROM app.t").await, ["| 1"]);
 }
+
+/// DROP PROCEDURE is killed when the routine is gone, and what was granted on it isn't yet: another change of users is under way. The
+/// grants go all the same, or who had them could call the next one of its name.
+#[tokio::test]
+async fn a_dropped_routines_grants_go_also_when_that_is_killed() {
+    let s = with_root(&Arc::default()).await;
+    let (mut root, mut other) = (log_in(&s.engine, "root", None).await.unwrap(), log_in(&s.engine, "root", None).await.unwrap());
+    for sql in ["CREATE DATABASE app", "CREATE PROCEDURE app.p() SELECT 1", "CREATE ROLE runs", "GRANT EXECUTE ON PROCEDURE app.p TO runs"] {
+        assert_eq!(answer(&mut root, sql).await, Vec::<String>::new(), "{sql}");
+    }
+    let killer = root.killer();
+    let turn = s.engine.accounts.change(&Default::default()).await.unwrap();
+    let drops = tokio::spawn(async move {
+        answer(&mut root, "DROP PROCEDURE app.p").await;
+    });
+    let gone = async {
+        while answer(&mut other, "SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema = 'app'").await != ["| 0"] {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), gone).await.expect("the routine goes first");
+    killer.kill_query();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    drop(turn);
+    drops.await.unwrap();
+    assert_eq!(answer(&mut other, "CREATE PROCEDURE app.p() SELECT 2").await, Vec::<String>::new());
+    let grants = answer(&mut other, "SHOW GRANTS FOR runs").await;
+    assert!(!grants.is_empty() && grants.iter().all(|g| !g.contains("PROCEDURE")), "{grants:?}");
+}

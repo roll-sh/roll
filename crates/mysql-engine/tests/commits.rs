@@ -143,7 +143,6 @@ async fn a_commit_that_is_killed_while_it_waits_leaves_nothing_and_says_so() {
     assert_eq!(run(&mut s, "INSERT INTO t VALUES (100, 'a'), (101, 'b'), (102, 'c'); SELECT COUNT(*) FROM t").await, "Int(7)\n");
 }
 
-/// Its rows are on their way to storage: KILL doesn't end that, or a client would write them again that are there.
 /// Dropping a user or a role is a commit too, and only one change of users is made at a time: KILL ends the one that waits for storage, and
 /// one that waits for that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -166,6 +165,7 @@ async fn a_change_of_users_that_waits_can_be_killed() {
     assert_eq!(run(&mut s, "SELECT COUNT(*) FROM mysql.user WHERE user = 'ann'; DROP ROLE ann; SELECT COUNT(*) FROM mysql.user WHERE user = 'ann'").await, "Int(1)\nInt(0)\n");
 }
 
+/// Its rows are on their way to storage: KILL doesn't end that, or a client would write them again that are there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_that_may_be_stored_already_never_says_that_it_was_rolled_back() {
     let n = Node::full().await;
