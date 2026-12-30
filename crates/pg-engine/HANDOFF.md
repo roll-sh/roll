@@ -51507,3 +51507,18 @@ made up for a foreign key's internal one (`ri_triggers`: the constraint's and a 
 A catalog's row (pg_rewrite, pg_views, pg_policy ..) warns of nothing any more (`system::view_shown`, `def_shown`): it is of everybody's objects. pg_get_viewdef and its kin still do. Golden `a367_75_ordinality`, `what_cannot_be_printed_is_closed_and_fails`.
 Open: a function read in FROM without an alias, renamed: the stored definition fails with XX000 (the alias is its name then, `decisions::Ask::Column`).
 Open, older: COLLATE in such a column list is ignored, and not printed. CREATE VIEW and CREATE RULE look into a SQL function's body and fail where it names a table that search_path doesn't have, as in the restore of a dump; 18.6 doesn't look.
+
+### A recheck's sub-plans run anew (a373-32c, 2026-12-30; wrong rows)
+
+`DELETE FROM t WHERE (SELECT count(*) FROM f() v WHERE v = t.id) = 1`, f volatile, waited for a row and then went by the rows f had given before the wait: a row 18.6 keeps was deleted. EvalPlanQualStart makes the sub-plans of a recheck anew, in one state for all
+rechecks of the statement: `ExecCtx::in_recheck`, `Run` in `ExecCtx::rechecks` (a data-modifying WITH has its own, `in_with`). What stays the statement's: an InitPlan's value, made before the first recheck (`epq::begin`), and a WITH's rows. What the reviewers' and
+our own generators taught, each in `exec/epq.rs`:
+- **What 18.6 joins is no sub-plan** (`made_join`). For an EXISTS that is decided from its own WHERE as written, before folding (`Written::where_reads`, `where_volatile`; `Joined::Apart`), never from the bound plan. In a MERGE's ON with an outer join, only what reads the nullable side
+  alone is joined (`in_recheck_apart`).
+- **The order counts**, as one run serves all rechecks: a table's own conditions, its joined sub-selects, then the other joins (`in_turn`). A MERGE's own copy of ON is asked as written, beside the source row it had.
+- A joined sub-select's volatile conditions are asked again of the row it had found (`asked_again`); its functions' rows are kept (`partner_stands`); a UNION ALL in it is read again whole.
+- **A WITH that reads the row** has the rows it was last read with. Where a side is read to its end (hashed, sorted, no unique match) that is what ours has (`reads_alike`); where a nested loop stops at a unique match it is the row as it was before the change (`read_for`).
+- New values that can be seen being asked for are computed before the lock (`asked_ahead`).
+- **A row security policy is always asked of the row as it is now**, and so is a WITH in it (`epq::secured`).
+A WITH over a volatile SQL function is never inlined (`paths::calls_volatile_sql`). Tests: ddl_scenarios `asked_again`; object_rights `a_row_that_left_its_policy_during_a_wait_stays_hidden`.
+OPEN: where the answer depends on 18.6's plan, which ours doesn't have: the join order of volatile sub-selects, the order rows are visited in, an EXISTS under OR that 18.6 hashes.
