@@ -303,8 +303,8 @@ async fn who_asks_while_a_node_goes_is_answered() {
         for row in n * 10_000.. {
             let asked = Instant::now();
             if let Err(e) = c.query_drop(format!("INSERT INTO t VALUES ({row})")).await {
-                // (A connection that had ended before says so at once.)
-                let lost = asked.elapsed() > MS * 10 && !e.to_string().contains("1053");
+                // (A connection that had ended before says so at once, which on a busy machine took up to 18 ms.)
+                let lost = asked.elapsed() > MS * 40 && !e.to_string().contains("1053");
                 return (stored, lost.then_some((Instant::now(), row, e.to_string())));
             }
             stored.push(row);

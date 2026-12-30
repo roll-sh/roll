@@ -77,7 +77,8 @@ What `mysql-control` decides:
     by then: their way goes through the old one.
   - Who waits for a database of a node that stops is answered by its next owner, through the old node. Its connection ends once its
     client has been silent for 3 seconds, or after 8 of the 10 seconds as soon as nobody waits for an answer. (Behind the edge, the
-    edge closes its own clients' connections when the databases have moved.)
+    edge closes its own clients' connections when the databases have moved.) A client that never pauses, such as an import, leaves no
+    such moment: it may lose the answer to one command when the node stops, and has to look whether that was stored.
   - **A deploy waits up to some 11 seconds for MySQL's clients.** Measured on 2026-12-27 with two nodes on one machine and MySQL's
     own client, busy, idle and in a transaction: the process that hands over ends after 9.4 to 11.5 s where it has the databases,
     after 7.1 to 7.5 s where connections only pass through it, and after 0.2 s with no client. Every answered commit was
