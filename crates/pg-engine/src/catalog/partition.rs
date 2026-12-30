@@ -43,12 +43,11 @@ pub fn hash_collation(cat: &super::Catalog, t: &super::Table, k: usize) -> Optio
 }
 
 /// The hash partitioned tables whose rows builds before index key format 9 placed by a made operator class's function under the database's
-/// default collation and not the key's own. (One a user made for bpchar, whatever its collation: hashbpchar ignored one its body writes.)
+/// default collation and not the key's own, or by one a user made, which may give other values now under a collation its body names
+/// (hashbpchar ignored it), whatever the key's type.
 pub fn rehashed_by_class(cat: &super::Catalog) -> Vec<u32> {
-    let other = |t: &super::Table, i: usize, k: &PartKeyCol| {
-        cat.hash_support_oid(t, i).is_some_and(|f| hash_collation(cat, t, i).is_some() || (f >= super::FIRST_USER_OID && matches!(k.ty, DataType::Bpchar(_))))
-    };
-    let asked = |t: &&super::Table| t.partkey.as_ref().is_some_and(|p| p.cols.iter().enumerate().any(|(i, k)| other(t, i, k)));
+    let other = |t: &super::Table, i: usize| cat.hash_support_oid(t, i).is_some_and(|f| f >= super::FIRST_USER_OID || hash_collation(cat, t, i).is_some());
+    let asked = |t: &&super::Table| t.partkey.as_ref().is_some_and(|p| (0..p.cols.len()).any(|i| other(t, i)));
     cat.tables.values().map(|t| &**t).filter(|t| !cat.partition_old_order.contains(&t.oid)).filter(asked).map(|t| t.oid).collect()
 }
 

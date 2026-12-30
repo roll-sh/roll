@@ -1564,12 +1564,15 @@ fn hash_partitions_by_a_made_class_are_looked_at() {
         let dir = tempfile::tempdir().unwrap();
         let engine = open(dir.path());
         let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
-        let hash = |inside: &str| format!("CREATE OR REPLACE FUNCTION h(text, bigint) RETURNS bigint LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT hashtextextended($1 {inside}, $2) $$");
+        let hash = |f: &str, inside: &str| format!("CREATE OR REPLACE FUNCTION {f}(text, bigint) RETURNS bigint LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT hashtextextended($1 {inside}, $2) $$");
         s.query("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").unwrap();
-        s.query(&hash("COLLATE \"C\"")).unwrap();
-        s.query("CREATE OPERATOR CLASS k_h FOR TYPE text USING hash AS OPERATOR 1 =, FUNCTION 2 h(text, bigint)").unwrap();
-        for (t, coll) in [("torn", "COLLATE ci"), ("empty", "COLLATE ci"), ("plain", "")] {
-            s.query(&format!("CREATE TABLE {t} (d text {coll}, n int) PARTITION BY HASH (d k_h)")).unwrap();
+        for f in ["h", "names"] {
+            s.query(&hash(f, "COLLATE \"C\"")).unwrap();
+            s.query(&format!("CREATE OPERATOR CLASS k_{f} FOR TYPE text USING hash AS OPERATOR 1 =, FUNCTION 2 {f}(text, bigint)")).unwrap();
+        }
+        // (`inside`: the key has no collation of its own, the function's body names one.)
+        for (t, coll, f) in [("torn", "COLLATE ci", "h"), ("empty", "COLLATE ci", "h"), ("plain", "", "h"), ("inside", "", "names")] {
+            s.query(&format!("CREATE TABLE {t} (d text {coll}, n int) PARTITION BY HASH (d k_{f})")).unwrap();
             for r in 0..4 {
                 s.query(&format!("CREATE TABLE {t}{r} PARTITION OF {t} FOR VALUES WITH (MODULUS 4, REMAINDER {r})")).unwrap();
             }
@@ -1577,7 +1580,8 @@ fn hash_partitions_by_a_made_class_are_looked_at() {
                 s.query(&format!("INSERT INTO {t} SELECT chr(97 + x % 26 - 32 * (x / 26)), x FROM generate_series(0, 51) x")).unwrap();
             }
         }
-        s.query(&hash("")).unwrap();
+        s.query(&hash("h", "")).unwrap();
+        s.query(&hash("names", "COLLATE ci")).unwrap();
         drop(s);
         engine.set_index_key_format_for_test("postgres", start).unwrap();
         engine.shutdown();
@@ -1586,14 +1590,14 @@ fn hash_partitions_by_a_made_class_are_looked_at() {
         let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
         s.query("INSERT INTO empty SELECT * FROM torn").unwrap();
         s.query("INSERT INTO torn VALUES ('Q', 99)").unwrap();
-        for (t, found) in [("torn", 2), ("empty", 2), ("plain", 1)] {
+        for (t, found) in [("torn", 2), ("empty", 2), ("plain", 1), ("inside", 1)] {
             for letter in ["a", "G", "k", "T", "z"] {
                 assert_eq!(rows(&mut s, &format!("SELECT count(*) FROM {t} WHERE d = '{letter}'")), [format!("Int8({found})")], "{t} {letter} from {start}");
             }
         }
         assert_eq!(rows(&mut s, "SELECT count(*) FROM torn WHERE d = 'q'"), ["Int8(3)"], "from {start}");
         let mut read = |t: &str| rows(&mut s, &format!("EXPLAIN (COSTS OFF) SELECT * FROM {t} WHERE d = 'a'")).iter().filter(|l| l.contains("Seq Scan")).count();
-        assert_eq!((read("torn"), read("empty"), read("plain")), (4, 1, 1), "from {start}");
+        assert_eq!((read("torn"), read("empty"), read("plain"), read("inside")), (4, 1, 1, 4), "from {start}");
     }
 }
 
