@@ -2641,14 +2641,9 @@ impl Ddl<'_, '_> {
                 if let Ok((DataType::Multirange(rt), None)) =
                     resolve_type_name(&self.cat, self.search_path(), &tn)
                 {
-                    return Err(Error::new(
-                        code::WRONG_OBJECT_TYPE,
-                        format!("cannot alter multirange type {}", rt.multi_name),
-                    )
-                    .hint(format!(
-                        "You can alter type {}, which will alter the multirange type as well.",
-                        rt.name
-                    )));
+                    let shown = |t: DataType| self.cat.format_type(&t, None, self.search_path());
+                    let e = Error::new(code::WRONG_OBJECT_TYPE, format!("cannot alter multirange type {}", shown(DataType::Multirange(rt.clone()))));
+                    return Err(e.hint(format!("You can alter type {}, which will alter the multirange type as well.", shown(DataType::Range(rt.clone())))));
                 }
                 let t = self.grant_type_target(&tn, false)?;
                 self.require_domain(kind, t.oid)?;
