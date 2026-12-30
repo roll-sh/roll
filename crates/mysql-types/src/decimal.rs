@@ -12,7 +12,9 @@ pub const MAX_SCALE: u8 = 30;
 type U256 = [u64; 4];
 type U512 = [u64; 8];
 
+/// 36 bytes, aligned to four of them: so a [`crate::Value`] has room for what a text needs beside it (there).
 #[derive(Clone, Copy)]
+#[repr(C, packed(4))]
 pub struct Decimal {
     mag: U256,
     neg: bool,
@@ -156,6 +158,12 @@ fn digits_of(a: &[u64]) -> u32 {
 impl Decimal {
     pub const ZERO: Decimal = Decimal { mag: [0; 4], neg: false, scale: 0 };
 
+    /// (A copy: it isn't aligned for a reference.)
+    #[inline]
+    fn mag(&self) -> U256 {
+        self.mag
+    }
+
     fn make(mag: U256, neg: bool, scale: u8) -> Decimal {
         Decimal { neg: neg && !is_zero(&mag), mag, scale }
     }
@@ -171,7 +179,7 @@ impl Decimal {
     }
 
     pub fn is_zero(&self) -> bool {
-        is_zero(&self.mag)
+        is_zero(&self.mag())
     }
 
     pub fn is_negative(&self) -> bool {
@@ -184,7 +192,7 @@ impl Decimal {
 
     /// Digits it has before the point (0 for 0.5).
     pub fn int_digits(&self) -> u32 {
-        digits_of(&self.mag).saturating_sub(self.scale as u32)
+        digits_of(&self.mag()).saturating_sub(self.scale as u32)
     }
 
     /// The largest value of `DECIMAL(precision, scale)`.
@@ -222,7 +230,7 @@ impl Decimal {
     }
 
     fn rescale(&self, scale: u8, round: bool) -> Result<Decimal, Overflow> {
-        let mut mag = self.mag;
+        let mut mag = self.mag();
         if scale >= self.scale {
             if !scale_up(&mut mag, (scale - self.scale) as u32) {
                 return Err(Overflow);
@@ -235,7 +243,7 @@ impl Decimal {
 
     /// Rounds to `10^n` (ROUND's negative argument): the result has no digits after the point.
     pub fn round_tens(&self, n: u32, round: bool) -> Result<Decimal, Overflow> {
-        let mut mag = self.mag;
+        let mut mag = self.mag();
         let down = self.scale as u32 + n;
         if down > 90 {
             return Ok(Decimal::ZERO);
@@ -260,7 +268,7 @@ impl Decimal {
         if !away || t.cmp(self) == Ordering::Equal {
             return t;
         }
-        let mut mag = t.mag;
+        let mut mag = t.mag();
         add_small(&mut mag, 1);
         Decimal::make(mag, self.neg, 0)
     }
@@ -268,11 +276,11 @@ impl Decimal {
     pub fn add(&self, o: &Decimal) -> Result<Decimal, Overflow> {
         let scale = self.scale.max(o.scale);
         let (a, b) = (self.rescale(scale, false)?, o.rescale(scale, false)?);
-        let mut mag = a.mag;
+        let mut mag = a.mag();
         
         let neg = if a.neg == b.neg {
             let mut carry = false;
-            for (l, r) in mag.iter_mut().zip(b.mag) {
+            for (l, r) in mag.iter_mut().zip(b.mag()) {
                 let (v, c1) = l.overflowing_add(r);
                 let (v, c2) = v.overflowing_add(carry as u64);
                 *l = v;
@@ -280,7 +288,7 @@ impl Decimal {
             }
             a.neg
         } else {
-            let (big, small, sign) = if cmp_mag(&a.mag, &b.mag) == Ordering::Less { (b.mag, a.mag, b.neg) } else { (a.mag, b.mag, a.neg) };
+            let (big, small, sign) = if cmp_mag(&a.mag(), &b.mag()) == Ordering::Less { (b.mag(), a.mag(), b.neg) } else { (a.mag(), b.mag(), a.neg) };
             mag = big;
             let mut borrow = false;
             for (l, r) in mag.iter_mut().zip(small) {
@@ -301,7 +309,7 @@ impl Decimal {
 
     /// The exact product, rounded to 30 digits after the point.
     pub fn mul(&self, o: &Decimal) -> Result<Decimal, Overflow> {
-        let mag = mul_wide(&self.mag, &o.mag);
+        let mag = mul_wide(&self.mag(), &o.mag());
         Decimal::narrow(mag, self.neg != o.neg, self.scale as u32 + o.scale as u32, MAX_SCALE as u32, true)
     }
 
@@ -311,8 +319,8 @@ impl Decimal {
             return None;
         }
         // self/10^s1 / (o/10^s2) at `scale`: self * 10^(scale + s2 - s1) / o
-        let mut n = widen(&self.mag);
-        let mut d = o.mag;
+        let mut n = widen(&self.mag());
+        let mut d = o.mag();
         let up = scale as i32 + o.scale as i32 - self.scale as i32;
         let ok = if up >= 0 { scale_up(&mut n, up as u32) } else { scale_up(&mut d, -up as u32) };
         if !ok {
@@ -332,7 +340,7 @@ impl Decimal {
             (Ok(a), Ok(b)) => (a, b),
             _ => return Some(Err(Overflow)),
         };
-        let (_, r) = div_wide(&widen(&a.mag), &b.mag);
+        let (_, r) = div_wide(&widen(&a.mag()), &b.mag());
         Some(Ok(Decimal::make(r, self.neg, scale)))
     }
 
@@ -350,10 +358,10 @@ impl Decimal {
     /// Rounded half away from zero.
     pub fn to_i128(&self) -> Option<i128> {
         let r = self.rescale(0, true).ok()?;
-        if r.mag[2] != 0 || r.mag[3] != 0 || r.mag[1] >> 63 != 0 {
+        if r.mag()[2] != 0 || r.mag()[3] != 0 || r.mag()[1] >> 63 != 0 {
             return None;
         }
-        let m = (r.mag[1] as i128) << 64 | r.mag[0] as i128;
+        let m = (r.mag()[1] as i128) << 64 | r.mag()[0] as i128;
         Some(if r.neg { -m } else { m })
     }
 
@@ -365,8 +373,8 @@ impl Decimal {
 
     pub fn to_f64(&self) -> f64 {
         // Both exact as doubles, so that one division rounds once.
-        if self.mag[1..] == [0; 3] && self.mag[0] < 1 << 53 && self.scale <= 22 {
-            let v = self.mag[0] as f64 / 10f64.powi(self.scale as i32);
+        if self.mag()[1..] == [0; 3] && self.mag()[0] < 1 << 53 && self.scale <= 22 {
+            let v = self.mag()[0] as f64 / 10f64.powi(self.scale as i32);
             return if self.neg { -v } else { v };
         }
         self.to_string().parse().unwrap_or(0.0)
@@ -482,7 +490,7 @@ impl Decimal {
     pub fn key(&self, precision: u32, out: &mut Vec<u8>) {
         let n = key_bytes(precision);
         let mut be = [0u8; 32];
-        for (i, l) in self.mag.iter().rev().enumerate() {
+        for (i, l) in self.mag().iter().rev().enumerate() {
             be[i * 8..i * 8 + 8].copy_from_slice(&l.to_be_bytes());
         }
         out.push(if self.neg { 0 } else { 1 });
@@ -519,10 +527,10 @@ impl Ord for Decimal {
             return if self.neg { Ordering::Less } else { Ordering::Greater };
         }
         let c = if self.scale == o.scale {
-            cmp_mag(&self.mag, &o.mag)
+            cmp_mag(&self.mag(), &o.mag())
         } else {
             let scale = self.scale.max(o.scale);
-            let (mut a, mut b) = (widen(&self.mag), widen(&o.mag));
+            let (mut a, mut b) = (widen(&self.mag()), widen(&o.mag()));
             scale_up(&mut a, (scale - self.scale) as u32);
             scale_up(&mut b, (scale - o.scale) as u32);
             cmp_mag(&a, &b)
@@ -534,7 +542,7 @@ impl Ord for Decimal {
 impl std::ops::Neg for Decimal {
     type Output = Decimal;
     fn neg(self) -> Decimal {
-        Decimal::make(self.mag, !self.neg, self.scale)
+        Decimal::make(self.mag(), !self.neg, self.scale)
     }
 }
 
@@ -569,7 +577,7 @@ impl fmt::Display for Decimal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut buf = [b'0'; 80];
         let mut at = buf.len();
-        let mut mag = self.mag;
+        let mut mag = self.mag();
         while !is_zero(&mag) {
             let mut chunk = div_small(&mut mag, pow10_u64(19));
             let last = is_zero(&mag);

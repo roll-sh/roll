@@ -8,7 +8,7 @@ use futures::future::BoxFuture;
 use mysql_engine::{Access, Asleep, Change, ClientOptions, Column, ColumnFlags, Directory, Done, Login, Options, Param, Process, Room, Sink, Sleepers, Status, Sure};
 use mysql_proto::response::{self, Column as WireColumn};
 use mysql_proto::{Value as Wire, cap, status, ty, value};
-use mysql_types::{Charset, Collation, DateTime, Decimal, Error, Kind, Time, Type, Value, Zone};
+use mysql_types::{Charset, Collation, DateTime, Decimal, Error, Kind, Text, Time, Type, Value, Zone};
 use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -320,8 +320,8 @@ fn param(p: Wire<'_>, client: Collation, sent: &Sent) -> Result<Param, SqlError>
             let ty = Type::decimal((d.int_digits() + d.scale() as u32).max(1), d.scale());
             (Value::Decimal(d), ty)
         }
-        Wire::Text(text) => (Value::Bytes(sent.part(text)), Type::varchar(client.charset().chars(text) as u32, client)),
-        Wire::Blob(bytes) => (Value::Bytes(sent.part(bytes)), Type::varchar(bytes.len() as u32, Collation::BINARY)),
+        Wire::Text(text) => (Value::Bytes(Text::whole(sent.part(text))), Type::varchar(client.charset().chars(text) as u32, client)),
+        Wire::Blob(bytes) => (Value::Bytes(Text::whole(sent.part(bytes))), Type::varchar(bytes.len() as u32, Collation::BINARY)),
         Wire::Date { year, month, day } => {
             if year > 9999 || month > 12 || day > 31 {
                 return Err(bad());
@@ -392,7 +392,7 @@ fn wire_column(c: &Column) -> WireColumn {
 /// One value of a text row.
 fn text(o: &mut Vec<u8>, v: &Value, ty: &Type, zone: &Zone) {
     match v {
-        Value::Bytes(b) => value::text(o, Some(b)),
+        Value::Bytes(b) => value::text(o, Some(&b[..])),
         Value::Int(n) => {
             let mut digits = [0; 20];
             let mut rest = &mut digits[..];
@@ -400,7 +400,7 @@ fn text(o: &mut Vec<u8>, v: &Value, ty: &Type, zone: &Zone) {
             let len = 20 - rest.len();
             value::text(o, Some(&digits[..len]));
         }
-        v => value::text(o, mysql_types::value::text(v, ty, zone).as_deref()),
+        v => value::text(o, mysql_types::value::text(v, ty, zone).as_ref().map(|t| &t[..])),
     }
 }
 

@@ -1,10 +1,10 @@
 //! A value, and its text.
 
 use crate::decimal::Decimal;
+use crate::held_text::Text;
 use crate::json::Doc;
 use crate::temporal::{DateTime, Time};
 use crate::types::{Kind, NOT_FIXED, Type};
-use bytes::Bytes;
 use std::sync::Arc;
 
 /// A value of some [`Type`], which decides the variant:
@@ -31,30 +31,33 @@ pub enum Value {
     DateTime(DateTime),
     Timestamp(i64),
     Time(Time),
-    Bytes(Bytes),
+    Bytes(Text),
     Json(Arc<Doc>),
 }
 
 pub type Row = Vec<Value>;
+
+/// Every row has as many of these as it has columns.
+const _: () = assert!(size_of::<Value>() == 40);
 
 impl Value {
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
     }
 
-    pub fn bytes(b: impl Into<Bytes>) -> Value {
+    pub fn bytes(b: impl Into<Text>) -> Value {
         Value::Bytes(b.into())
     }
 
     pub fn str(s: &str) -> Value {
-        Value::Bytes(Bytes::copy_from_slice(s.as_bytes()))
+        Value::Bytes(Text::copied(s.as_bytes()))
     }
 
     /// The same, in a buffer of its own size: what is a part of a buffer keeps all of it. For whatever
     /// is kept for longer than its statement: nothing of the statement's memory is held on to.
     pub fn own(self) -> Value {
         match self {
-            Value::Bytes(b) => Value::Bytes(Bytes::copy_from_slice(&b)),
+            Value::Bytes(b) => Value::Bytes(Text::copied(&b)),
             Value::Json(d) if d.is_held() => Value::Json(Arc::new(Doc::unheld(d))),
             v => v,
         }
@@ -80,14 +83,14 @@ impl Value {
         }
     }
 
-    pub fn as_bytes(&self) -> Option<&Bytes> {
+    pub fn as_bytes(&self) -> Option<&Text> {
         match self {
             Value::Bytes(b) => Some(b),
             _ => None,
         }
     }
 
-    /// The bytes of heap it holds, about: what a query's memory limit counts.
+    /// The bytes it has on the heap, about, of a value that is on its way: what it is a part of is somebody else's yet.
     pub fn heap_size(&self) -> usize {
         match self {
             Value::Bytes(b) => b.len(),
@@ -95,13 +98,28 @@ impl Value {
             _ => 0,
         }
     }
-}
 
-/// A part of `b`, copied if it is the smaller half: a part keeps all of the buffer, which
-/// [`Value::heap_size`] doesn't see.
-pub fn part(b: &Bytes, range: impl std::ops::RangeBounds<usize>) -> Bytes {
-    let p = b.slice(range);
-    if p.len() < b.len() / 2 { Bytes::copy_from_slice(&p) } else { p }
+    /// What stays for as long as it does. That is what whoever keeps it counts.
+    pub fn holds(&self) -> usize {
+        match self {
+            Value::Bytes(b) => b.holds(),
+            v => v.heap_size(),
+        }
+    }
+
+    /// [`Text::leave`].
+    pub fn leave(&mut self) {
+        if let Value::Bytes(b) = self {
+            b.leave();
+        }
+    }
+
+    /// Before it is kept for longer than its row: [`Text::keep`].
+    pub fn keep(&mut self) {
+        if let Value::Bytes(b) = self {
+            b.keep();
+        }
+    }
 }
 
 /// A DOUBLE as MySQL writes it: the shortest digits that read back, with an exponent below 1e-15
@@ -197,7 +215,7 @@ fn text_of(v: f64, sci: String) -> String {
 /// A value's text in the type's character set where it is a string, in ASCII where it isn't: what
 /// a client reads in the text protocol, and what a conversion to a string starts from. `None` for
 /// NULL. A TIMESTAMP is shown in `zone`.
-pub fn text(v: &Value, ty: &Type, zone: &crate::zone::Zone) -> Option<Bytes> {
+pub fn text(v: &Value, ty: &Type, zone: &crate::zone::Zone) -> Option<Text> {
     let s = match v {
         Value::Null => return None,
         Value::Bytes(b) => return Some(b.clone()),
@@ -224,7 +242,7 @@ pub fn text(v: &Value, ty: &Type, zone: &crate::zone::Zone) -> Option<Bytes> {
         Value::Time(t) => t.text(ty.scale),
         Value::Json(j) => j.to_string(),
     };
-    Some(Bytes::from(s))
+    Some(s.into())
 }
 
 /// A TIMESTAMP's date and time in a zone; 0 is the zero date.
@@ -233,21 +251,21 @@ pub fn timestamp_local(t: i64, zone: &crate::zone::Zone) -> DateTime {
 }
 
 /// A BIT's bytes, big-endian, as wide as the type.
-pub fn bit_bytes(n: u64, bits: u32) -> Bytes {
+pub fn bit_bytes(n: u64, bits: u32) -> Text {
     let w = bits.div_ceil(8).clamp(1, 8) as usize;
-    Bytes::copy_from_slice(&n.to_be_bytes()[8 - w..])
+    Text::copied(&n.to_be_bytes()[8 - w..])
 }
 
 /// An ENUM's text; the empty string for 0.
-pub fn member(ty: &Type, n: u64) -> Bytes {
+pub fn member(ty: &Type, n: u64) -> Text {
     let members = ty.members.as_deref().unwrap_or(&[]);
     match (n as usize).checked_sub(1).and_then(|i| members.get(i)) {
-        Some(m) => Bytes::copy_from_slice(m),
-        None => Bytes::new(),
+        Some(m) => Text::copied(m),
+        None => Text::default(),
     }
 }
 
-fn set_text(ty: &Type, bits: u64) -> Bytes {
+fn set_text(ty: &Type, bits: u64) -> Text {
     let mut out = Vec::new();
     for (i, m) in ty.members.as_deref().unwrap_or(&[]).iter().enumerate().take(64) {
         if bits >> i & 1 == 1 {
@@ -257,7 +275,7 @@ fn set_text(ty: &Type, bits: u64) -> Bytes {
             out.extend_from_slice(m);
         }
     }
-    Bytes::from(out)
+    out.into()
 }
 
 #[cfg(test)]
