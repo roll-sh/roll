@@ -16,7 +16,7 @@ use mq_core::log::{Log, LogStore};
 use mq_core::meta::{MemMeta, MetaStore};
 use mq_core::queue::{ConsumerSink, ConsumerSpec};
 use mq_core::{Broker, BrokerConfig};
-use roll_cluster::backend::{Confirmed, Holder, Member, Registration, Timing};
+use roll_cluster::backend::{Confirmed, Given, Holder, Member, Registration, Timing};
 use roll_cluster::{Backend, DynamoDb, DynamoDbConfig, Memory, MemoryStore};
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
@@ -91,10 +91,10 @@ impl Backend for FarStore {
         keys.iter().for_each(|_| (0..3).for_each(|_| self.request()));
         self.0.acquire(keys)
     }
-    fn release(&self, leases: &[(String, i64)]) -> roll_cluster::Result<()> {
+    fn release(&self, leases: &[(String, i64)]) -> roll_cluster::Result<Given> {
         self.0.release(leases)
     }
-    fn delete(&self, leases: &[(String, i64)]) -> roll_cluster::Result<()> {
+    fn delete(&self, leases: &[(String, i64)]) -> roll_cluster::Result<Given> {
         self.0.delete(leases)
     }
     fn sweep(&self, page: usize) -> roll_cluster::Result<(Vec<String>, bool)> {
