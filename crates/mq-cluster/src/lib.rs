@@ -175,8 +175,8 @@ pub struct Cluster {
     connecting: tokio::sync::Mutex<()>,
     conns: Mutex<Vec<Weak<ServerConn>>>,
     next_sub: AtomicU64,
-    /// Queues ask in turn which log they have; when one last got no answer.
-    pub(crate) asking: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    /// Queues ask together which log they have.
+    pub(crate) asking: naming::Asking,
     /// Turns to ask where a queue runs, and how many of them those may have that nobody uses.
     turns: tokio::sync::Semaphore,
     idle_turns: tokio::sync::Semaphore,
