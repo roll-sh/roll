@@ -171,6 +171,12 @@ fn others_have_the_thread_before_a_long_text() {
         mysql_types::cast::convert_lossy(&text("x".repeat(bytes)), &from, Collation::by_name("latin1_swedish_ci").unwrap(), &mut env).unwrap();
         assert_eq!(seen(), times, "CONVERT of {bytes}");
     }
+    // What the call before went aside for is over.
+    let host = Arc::new(Aside::default());
+    let mut env = Env { work: Work::on(host.clone()), max_allowed_packet: 1 << 30, ..Env::default() };
+    call("length", &[text("x".repeat(16 * MB))], &mut env).unwrap();
+    call("repeat", &[text("a"), Value::Int(4 * MB as i64)], &mut env).unwrap();
+    assert_eq!(host.0.each_ref().map(|n| n.load(Relaxed)), [1, 1], "LENGTH and REPEAT");
     // Once, also where the check comes before the text.
     let host = Arc::new(Aside::default());
     let mut env = Env { work: Work::on(host.clone()), max_allowed_packet: 1 << 30, ..Env::default() };

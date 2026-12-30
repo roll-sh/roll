@@ -360,6 +360,7 @@ impl State {
     fn document(&self, make: impl FnOnce() -> Json, env: &mut Env) -> Result<Value> {
         let size = self.heap_size();
         // (The members are copied and sorted in one piece.)
+        env.work.begins();
         env.work.makes(size)?;
         if size > env.max_allowed_packet {
             return Err(Error::new(1301, format!("Result of json_binary::serialize() was larger than max_allowed_packet ({}) - truncated", env.max_allowed_packet)));
