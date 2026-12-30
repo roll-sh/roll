@@ -5,7 +5,6 @@ use crate::error::{Error, Result};
 use crate::temporal::{DateTime, Time};
 use crate::value::real_text;
 use crate::work::{Held, Work};
-use bytes::Bytes;
 use std::cmp::Ordering;
 use std::fmt;
 use std::ops::Deref;
@@ -39,7 +38,8 @@ pub enum Json {
     Time(Time),
     DateTime(DateTime),
     /// Bytes, with the protocol's number of the type they had (252 for a BLOB, 16 for BIT).
-    Opaque(u8, Bytes),
+    /// (A document's bytes are its own.)
+    Opaque(u8, Box<[u8]>),
 }
 
 /// A document as a [`crate::Value`] has it: with what it takes of its statement's memory, which goes back
@@ -492,7 +492,7 @@ impl Json {
                 let t = take(b, 1)?[0];
                 let x = take_bytes(b)?;
                 to.room(1, x.len())?;
-                Json::Opaque(t, Bytes::copy_from_slice(x))
+                Json::Opaque(t, x.into())
             }
             _ => return None,
         })
