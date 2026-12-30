@@ -1185,7 +1185,9 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     dml.push(st.clone());
                     st
                 } else {
-                    let frames = if rechecks { ctx.frames_read() } else { ctx.outer.borrow().clone() };
+                    // (Not read before the wait at all: read for the row as it is now, and those rows stand from then on.)
+                    let read = rechecks && ctx.ctes.borrow().contains_key(id);
+                    let frames = if read { ctx.frames_read() } else { ctx.outer.borrow().clone() };
                     let mut node = if rechecks {
                         let now = ctx.outer.replace(frames.clone());
                         let node = ctx.as_statement(|| open(p, ctx));

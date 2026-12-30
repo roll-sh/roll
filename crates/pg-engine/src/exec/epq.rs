@@ -402,13 +402,36 @@ pub(super) fn asked_in_turn(q: &Expr) -> bool {
 
 /// Whether `s` is an EXISTS made a join over a volatile function's rows: `found_by` has nothing to find its row by, as the function would run again.
 fn kept_partner(s: &Subquery) -> bool {
-    s.kind == SubqueryKind::Exists && made_join(s) && !own(s)[2] && (!joins(s) || crate::sql::paths::calls_volatile_sql(&s.plan) && !equalities(s).is_empty())
+    s.kind == SubqueryKind::Exists
+        && made_join(s)
+        && !own(s)[2]
+        && (!joins(s) || (crate::sql::paths::calls_volatile_sql(&s.plan) || row_kept(s)) && !equalities(s).is_empty())
+}
+
+/// Whether the FROM of joined EXISTS `s` is a sub-select that isn't pulled up (is_simple_subquery: something volatile in its select list, a security
+/// barrier): the statement has a copy of its row, which a recheck compares again, and nothing in it runs once more.
+fn row_kept(s: &Subquery) -> bool {
+    let mut p = body(s);
+    while let Plan::Filter { input, .. } | Plan::Context { input, .. } = &**p {
+        p = input;
+    }
+    s.kind == SubqueryKind::Exists
+        && made_join(s)
+        && matches!(**p, Plan::Barrier { .. })
+        && crate::sql::paths::plan_volatile_deep(p)
+        // (`partner_stands` knows of equalities alone.)
+        && compared(s).1
 }
 
 /// What the equalities of `s`'s own query level compare its rows with, of the row outside.
 fn equalities(s: &Subquery) -> Vec<Expr> {
-    fn equal_to(p: &Plan, out: &mut Vec<Expr>) {
-        if !matches!(p, Plan::Project { .. } | Plan::Filter { .. } | Plan::Context { .. } | Plan::Join { .. } | Plan::Distinct { .. } | Plan::Sort { .. } | Plan::Limit { .. } | Plan::Scan(_)) {
+    compared(s).0
+}
+
+/// `equalities`, and whether nothing else there reads the row outside.
+fn compared(s: &Subquery) -> (Vec<Expr>, bool) {
+    fn equal_to(p: &Plan, out: &mut Vec<Expr>, alone: &mut bool) {
+        if !matches!(p, Plan::Project { .. } | Plan::Filter { .. } | Plan::Context { .. } | Plan::Barrier { .. } | Plan::Join { .. } | Plan::Distinct { .. } | Plan::Sort { .. } | Plan::Limit { .. } | Plan::Scan(_)) {
             return;
         }
         let pred = match p {
@@ -426,22 +449,27 @@ fn equalities(s: &Subquery) -> Vec<Expr> {
             let mut parts = Vec::new();
             crate::sql::binder::optimize::conjuncts(pred.clone(), &mut parts);
             for q in parts {
-                let Expr::Call(d, args, ..) = &q else { continue };
+                let had = out.len();
                 let around = |e: &Expr| e.has_outer_refs() && e.columns().is_empty() && !e.is_volatile();
-                if d.name == "=" && args.len() == 2 {
+                if let Expr::Call(d, args, ..) = &q
+                    && d.name == "="
+                    && args.len() == 2
+                {
                     match (around(&args[0]), around(&args[1])) {
                         (true, false) if !args[1].has_outer_refs() => out.push(args[0].clone()),
                         (false, true) if !args[0].has_outer_refs() => out.push(args[1].clone()),
                         _ => {}
                     }
                 }
+                *alone &= out.len() > had || !q.has_outer_refs();
             }
         }
-        crate::sql::explain::plan_inputs(p).iter().for_each(|c| equal_to(c, out));
+        crate::sql::explain::plan_inputs(p).iter().for_each(|c| equal_to(c, out, alone));
     }
-    let mut of = Vec::new();
-    equal_to(&s.plan, &mut of);
-    of
+    let (mut of, mut alone) = (Vec::new(), true);
+    equal_to(&s.plan, &mut of, &mut alone);
+    alone &= !of.is_empty();
+    (of, alone)
 }
 
 /// Whether the row that `kept_partner` sub-select `s` had for the version `read` can be one for `now`: what it was equal to hasn't changed. (Of a condition
@@ -624,7 +652,7 @@ fn copied(q: &Expr) -> bool {
 pub fn holds(q: &Expr, now: &Row, ctx: &ExecCtx) -> Result<bool> {
     match q {
         Expr::And(all) => all.iter().try_fold(true, |held, q| Ok(held && holds(q, now, ctx)?)),
-        q => Ok(copied(q) || asked_in_turn(q) || eval_bool(q, now, ctx)?),
+        q => Ok(copied(q) || asked_in_turn(q) || matches!(q, Expr::Subquery(s) if row_kept(s) && kept_partner(s)) || eval_bool(q, now, ctx)?),
     }
 }
 
@@ -721,13 +749,52 @@ pub fn found_again(q: &Expr, read: &Row, now: &Row, ctx: &ExecCtx) -> Result<boo
     Ok(framed(now, &mut || run(&pinned, marks.tests(&[], |col| Test::of(&found[col])), ctx, |r| holds(&left.1, r)))?.is_some())
 }
 
+/// What `Recheck::newer` asks of the rows that joined sub-selects had found, for a `plan` that has those sub-selects as conditions of its scans: of each
+/// row changed, the version read beside the newest one. (Not where row security has conditions there: those are asked of the row as it is now alone.)
+fn partners_stand(plan: &Plan, tests: &[Test], ctx: &ExecCtx) -> Result<bool> {
+    for (scans, test) in crate::sql::paths::level_scans(plan).iter().zip(tests) {
+        let Test::Row(key, Some(_)) = test else { continue };
+        for s in scans.iter().filter(|s| s.table.oid == key_table(key) && s.secured.is_none()) {
+            let Some(filter) = s.filter.as_ref().filter(|f| finds(f)) else { continue };
+            let mut bare = (*s).clone();
+            (bare.filter, bare.index, bare.access, bare.reverse) = (None, None, crate::sql::plan::Access::Seq, false);
+            let bare = Arc::new(Plan::Scan(Box::new(bare)));
+            let version = |t: Test| run(&bare, vec![t], ctx, |_| Ok(true));
+            let (Some(read), Some(now)) = (version(Test::Row(key.clone(), None))?, version(test.clone())?) else { continue };
+            let mut quals = Vec::new();
+            crate::sql::binder::optimize::conjuncts(filter.clone(), &mut quals);
+            for q in &quals {
+                // (A sub-plan has no partner, and of no `=` nothing says which one it was. A UNION ALL has been read again whole, and an EXISTS for a row that has what it had asked
+                // anew, just now.)
+                let Expr::Subquery(sub) = q else { continue };
+                if !made_join(sub) || sub.ops.iter().any(|o| o.name != "=") || read_whole(q) || !sub.params.is_empty() && q.columns().iter().all(|&c| read[c] == now[c]) {
+                    continue;
+                }
+                let held = match asked_in_turn(q) {
+                    true => asked_again(q, &read, &now, ctx)?,
+                    false => found_again(q, &read, &now, ctx)?,
+                };
+                if !held {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// EvalPlanQual for SELECT ... FOR UPDATE / SHARE: the level's plan run again with `tests`, one for each table with a row
 /// mark, beside the same rows of its other sources (`copies`, in `row`); its semi joins with the rows they had found.
 pub fn relocked(plan: &Arc<Plan>, copies: &crate::sql::paths::Copies, row: &Row, tests: Vec<Test>, ctx: &ExecCtx) -> Result<Option<Row>> {
     let found = crate::sql::paths::pulled_up(plan) && !crate::sql::paths::plan_volatile_deep(plan) && !crate::sql::paths::locks_rows(plan);
     let Some((joined, marks)) = found.then(|| crate::sql::paths::with_rows(plan)).flatten() else {
         begin(level_exprs(plan).iter(), row, ctx)?;
-        return ctx.in_recheck(reads_alike(plan) && !secured(plan), || run(&Arc::new(crate::sql::paths::pinned(plan, copies, row)), tests, ctx, |_| Ok(true)));
+        let changed = tests.clone();
+        let now = ctx.in_recheck(reads_alike(plan) && !secured(plan), || run(&Arc::new(crate::sql::paths::pinned(plan, copies, row)), tests, ctx, |_| Ok(true)))?;
+        return Ok(match now {
+            Some(r) if partners_stand(plan, &changed, ctx)? => Some(r),
+            _ => None,
+        });
     };
     let joined = Arc::new(joined);
     let col = |r: &Row, c: usize| marks.column(c).map_or(Value::Null, |k| r[k].clone());
