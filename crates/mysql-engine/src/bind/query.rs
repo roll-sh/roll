@@ -1187,6 +1187,10 @@ impl Query {
                 // (A number among texts is a text with all its digits.)
                 if b.ty.is_string() {
                     typing::with_its_digits(&mut e);
+                    // (And of a DOUBLE with as many as a calculated one has: [`mysql_types::cast::real_width`].)
+                    if e.ty.kind == Kind::Double {
+                        e.ty.length = 23;
+                    }
                 }
                 types.cast(e, b.ty.clone())
             })

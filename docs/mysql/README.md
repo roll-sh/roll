@@ -878,6 +878,10 @@ A query that joins on a quotient, `t JOIN r ON t.c = r.a / r.b`, depends on MySQ
 `SELECT id FROM m WHERE n / k IN (SELECT n / k FROM a)`, plain, with GROUP BY or out of a derived table: over tables of a few rows MySQL compares all
 digits, and here the digits that show are compared, as MySQL does it once the tables have more rows (51 queries found so far).
 
+**A DOUBLE or FLOAT that becomes a text** is written plainly while there is room and with an exponent else, as in MySQL: 24 characters for a DOUBLE column, 22 for
+a calculated one, 12 for a FLOAT (`tests/compat/sql/types/small_numbers_as_texts.sql`). `CONCAT(IFNULL(g, 1))` of a FLOAT has its six digits here, and there those of
+a DOUBLE, 19.989999771118164 for 19.99.
+
 **Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
 whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that. CAST of a
 FLOAT past BIGINT's ends to a whole number is -9223372036854775808 there, whatever its sign; here it is the end on its side. And a day before the
@@ -919,7 +923,7 @@ table that has some keeps them, and what mysqldump writes of it loads, as a dump
 parameter's type (`tests/compat/sql/ddl/columns_of_a_query.sql`). These differ, and hold the same values: a subquery's or a window's INT is
 an INT (`(SELECT MAX(n) FROM t)`, BIGINT there), `COALESCE(NULL, ?)` with a text is a TEXT (BLOB there), `COALESCE(tinytext, 'a')` is a TEXT
 (LONGTEXT there), a user variable that has no value yet is a BLOB (TEXT there), `@x + 1` is a DOUBLE until `@x` has a value,
-`CAST(d AS CHAR)` of a DOUBLE or FLOAT is wider, as a small number has all its zeros here (0.0000123457 for 1.23457e-5), with several
+`CAST(d AS CHAR)` of a DOUBLE column has 24 characters (22 there, where a number whose text is longer is refused), with several
 sent values the number types may be wider or narrower (MySQL prepares anew with all of them when one doesn't fit), and what a function
 makes of constants takes NULL where it could be NULL for others (`REPEAT('a', 5)`, `UUID()`, `CHAR(65)`; NOT NULL there).
 

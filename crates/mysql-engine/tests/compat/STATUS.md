@@ -24,12 +24,12 @@ In capitals: rows that are wrong.
 | 4 | 4 | 7 | column definitions: extra blob, extra no_default_value, length of blob, … | apps/drizzle: `select * from INFORMATION_SCHEMA.STATISTICS WHERE INFORMATION_SCHEMA.STATISTICS.TABLE_SCHEMA = 'drizzle' and I` |
 | 3 | 18 | 125 | column definitions: extra not_null | apps/hibernate: `select o1_0.customer_id,o1_0.id,o1_0.at,o1_0.changed,(select count(*) from order_lines l where l.order_id = o1` |
 | 3 | 14 | 103 | column definitions: extra binary, no num | apps/gorm: `SELECT age, count(*) as n, max(created_at) as m FROM `users` WHERE `users`.`deleted_at` IS NULL GROUP BY `age`` |
+| 3 | 6 | 11 | column definitions: type var_string is blob | apps/django: `SELECT table_name, table_type, table_comment FROM information_schema.tables WHERE table_schema = DATABASE()` |
 | 3 | 6 | 7 | column definitions: extra binary, length of var_string | apps/django: `SELECT ROW_NUMBER() OVER (PARTITION BY `shopapp_item`.`cat_id` ORDER BY `shopapp_item`.`price`) AS `r`, LOWER(` |
 | 3 | 5 | 8 | column definitions: length of var_string, no binary, no no_default_value, … | apps/sqlalchemy: `SHOW FULL TABLES FROM `sqlalchemy`` |
-| 3 | 5 | 8 | column definitions: type var_string is blob | apps/django: `SELECT table_name, table_type, table_comment FROM information_schema.tables WHERE table_schema = DATABASE()` |
 | 3 | 3 | 5 | column definitions: length of blob, length of var_string | apps/hibernate: `SELECT TABLE_SCHEMA AS TABLE_CAT, NULL AS TABLE_SCHEM, TABLE_NAME, CASE WHEN TABLE_TYPE = 'BASE TABLE' THEN CA` |
 | 3 | 3 | 3 | column definitions: extra binary, no auto_increment, no part_key, … | apps/drizzle: `with `sq` as (select `id` from `users`) select `id` from `sq`` |
-| 2 | 17 | 658 | column definitions: type long_blob is blob | apps/hibernate: `select case when c1_0.city='Oslo' then 1 else 2 end,count(distinct c1_0.name),group_concat(c1_0.name order by ` |
+| 2 | 18 | 660 | column definitions: type long_blob is blob | apps/hibernate: `select case when c1_0.city='Oslo' then 1 else 2 end,count(distinct c1_0.name),group_concat(c1_0.name order by ` |
 | 2 | 7 | 13 | column definitions: length of var_string, no no_default_value, table | apps/pma: `SHOW SESSION VARIABLES LIKE 'character_set_server'` |
 | 2 | 7 | 13 | column definitions: no num | apps/django: `SELECT DISTINCT CAST(DATE_FORMAT(`shopapp_item`.`at`, '%Y-%m-01') AS DATE) AS `datefield` FROM `shopapp_item` ` |
 | 2 | 5 | 7 | column definitions: extra binary, length of var_string, no no_default_value, … | apps/hibernate: `select c1_0.id,c1_0.active,c1_0.city,c1_0.zip,c1_0.born,c1_0.changed,c1_0.email,c1_0.extra,c1_0.made,c1_0.name` |
@@ -46,9 +46,9 @@ In capitals: rows that are wrong.
 | 1 | 18 | 506 | answer: a warning's text or how many | apps/hibernate: `update orders o1_0 set total=(o1_0.total*1.1),kind='PAID' where o1_0.total>1` |
 | 1 | 15 | 59 | column definitions: type long is longlong | apps/pma: `SHOW WARNINGS` |
 | 1 | 10 | 90 | column definitions: length of longlong | apps/wordpress: `SELECT t.*, tt.* FROM wp_terms AS t INNER JOIN wp_term_taxonomy AS tt ON t.term_id = tt.term_id WHERE t.term_i` |
+| 1 | 5 | 22 | column definitions: length of newdecimal | apps/wordpress: `SELECT SUM(data_length) AS data_length, SUM(index_length) AS index_length FROM information_schema.TABLES where` |
 | 1 | 5 | 7 | column definitions: extra zerofill | apps/hibernate: `select year(o1_0.at),month(o1_0.at),cast(o1_0.at as date),hour(o1_0.at),timestampadd(day,1,o1_0.at),coalesce(o` |
 | 1 | 5 | 6 | column definitions: extra no_default_value, length of blob, length of longlong | apps/drizzle: `select * from information_schema.columns where table_schema = 'drizzle' and table_name != '__drizzle_migration` |
-| 1 | 4 | 21 | column definitions: length of newdecimal | apps/wordpress: `SELECT SUM(data_length) AS data_length, SUM(index_length) AS index_length FROM information_schema.TABLES where` |
 | 1 | 4 | 11 | column definitions: extra binary, type long is longlong | apps/metabase: `-- Metabase:: userID: 1 queryType: MBQL queryHash: bec01d898788574c57c7b37aa8638927e445bf123c98db3a445abfd2ad0` |
 | 1 | 4 | 7 | column definitions: length of blob, length of var_string, no blob, … | apps/tools: `SHOW FUNCTION STATUS WHERE Db = 'tools'` |
 | 1 | 2 | 5 | column definitions: extra blob, length of blob | apps/prisma: `SELECT TABLE_NAME AS view_name, VIEW_DEFINITION AS view_sql FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_SCHEMA =` |
@@ -105,10 +105,10 @@ In capitals: rows that are wrong.
 | 0 | 8 | 44 | 1292 22007 Incorrect datetime value: '' | query/date_ranges_sent: `UPDATE k SET i = i + 10 WHERE d BETWEEN ? AND ?` |
 | 0 | 7 | 23 | column definitions: extra binary, extra part_key, extra pri_key | query/calculated_digits: `SELECT s.id, SUM(s.x) OVER (ORDER BY s.id) FROM vt s ORDER BY s.id` |
 | 0 | 6 | 86 | column definitions: extra part_key, extra pri_key | ddl/routines: `SELECT id, f(id) AS d FROM t WHERE f(id) > 2 ORDER BY f(id) DESC` |
-| 0 | 6 | 61 | column definitions: length of double | query/sent_quotients: `SELECT * FROM x1` |
 | 0 | 5 | 54 | column definitions: extra binary, no no_default_value, no part_key, … | query/calculated_digits: `SELECT s.id, s.x * 3 FROM (SELECT id, g, i / 3 x FROM k) s ORDER BY s.id` |
 | 0 | 5 | 53 | 1292 22007 Incorrect time value: '…' for column '…' at row 1 | session/changes_refused: `UPDATE t SET k=k WHERE ti <> @x` |
 | 0 | 5 | 29 | answer: extra warning 1292 | query/lists_and_loops: `SELECT id FROM n WHERE i IN (1, NULL, 'x') ORDER BY id` |
+| 0 | 5 | 13 | column definitions: length of double | query/stops_early: `SELECT NULL + (SELECT a FROM two)` |
 | 0 | 4 | 90 | column definitions: extra binary, no no_default_value, table | query/calculated_digits: `SELECT /*+ NO_MERGE(s) */ s.id, s.x * 3 FROM (SELECT id, g, i / 3 x FROM k) s ORDER BY s.id` |
 | 0 | 4 | 12 | 1292 22007 Incorrect date value: '…' for column '…' at row 1 | query/lists_and_loops: `UPDATE n SET s = 'z' WHERE d IN (20240101, 'x')` |
 | 0 | 4 | 4 | answer: no warning 1287 | basic/prepared: `SELECT 1 \|\| 0, 'a' \|\| 'b'` |
@@ -131,6 +131,7 @@ In capitals: rows that are wrong.
 | 0 | 2 | 3 | 1292 22007 Incorrect date value: '' for column '…' at row 1 | session/changes_refused: `UPDATE m SET k = k WHERE d BETWEEN 5 AND ''` |
 | 0 | 2 | 3 | 1292 22007 Truncated incorrect DECIMAL value: '…' | session/unreached: `UPDATE a SET z = z WHERE id = 1 OR id = 99 AND n = CONCAT('x')` |
 | 0 | 2 | 3 | 1582 42000 Incorrect parameter count in the call to native function '…' | session/user_locks: `SELECT GET_LOCK('a')` |
+| 0 | 2 | 3 | column definitions: charset, extra blob, length of json, … | types/json: `SELECT d->'$.a.b[2].c', d->>'$.a.b[2].c', d->'$.nope', d->'$."é"' FROM j WHERE id = 1` |
 | 0 | 2 | 3 | column definitions: extra binary, length of var_string, type longlong is long | types/json: `SELECT * FROM JSON_TABLE('[{"a":1,"b":[1,2]},{"a":"x"},{"b":[]}]', '$[*]' COLUMNS (i FOR ORDINALITY, a VARCHAR` |
 | 0 | 2 | 3 | column definitions: extra no_default_value, length of blob, length of long, … | ddl/partitions: `SELECT partition_name, partition_ordinal_position, partition_method, partition_expression, partition_descripti` |
 | 0 | 2 | 3 | column definitions: length of var_string, table | query/decided_by_keys: `SELECT c.id, x.name FROM cust c, LATERAL (SELECT y.name FROM city y WHERE y.id = c.city) x GROUP BY c.id ORDER` |
@@ -170,7 +171,6 @@ In capitals: rows that are wrong.
 | 0 | 1 | 2 | 3140 22032 Invalid JSON text: "Missing a name for object member." at position 1 in value for column '…'. | types/strict: `INSERT INTO s (j) VALUES ('{bad')` |
 | 0 | 1 | 2 | answer: no warning 3719 | session/old_in_programs: `CALL j()` |
 | 0 | 1 | 2 | answer: no warning 4119 | session/function_names: `CREATE FUNCTION full(x INT) RETURNS INT NO SQL RETURN x + 5` |
-| 0 | 1 | 2 | column definitions: charset, extra blob, length of json, … | types/json: `SELECT d->'$.a.b[2].c', d->>'$.a.b[2].c', d->'$.nope', d->'$."é"' FROM j WHERE id = 1` |
 | 0 | 1 | 2 | column definitions: charset, length of var_string | session/client_collations: `SELECT CONCAT(@@sql_mode, 'x') = 'y', COLLATION(@@sql_mode), COLLATION('a'), COLLATION(CONCAT(1, 'a'))` |
 | 0 | 1 | 2 | column definitions: extra part_key, extra pri_key, type longlong is long | session/prepared_forms: `SELECT id, NTH_VALUE(n, ?) OVER (ORDER BY id) l FROM t ORDER BY id` |
 | 0 | 1 | 2 | no error where MySQL has 1210 | session/parameters: `SELECT id FROM t ORDER BY id LIMIT ?` |
@@ -220,11 +220,10 @@ In capitals: rows that are wrong.
 | 0 | 1 | 1 | column definitions: extra part_key, extra pri_key, table | query/decided_by_keys: `SELECT * FROM sums ORDER BY id` |
 | 0 | 1 | 1 | column definitions: extra part_key, extra unique_key, no num | query/decided_by_keys: `SELECT y.code, y.name FROM city y JOIN ord o ON o.id = y.code GROUP BY y.code ORDER BY 1` |
 | 0 | 1 | 1 | column definitions: length of blob, no blob | query/all_and_any_quotients: `EXECUTE p USING @tx` |
-| 0 | 1 | 1 | column definitions: length of double, length of newdecimal | types/compare: `SELECT 1.0, 1.10, .5, 1e3, 1.5e-3, 1e100, 123456789012345678901234567890, -0, -0.0, 0x10 + 0` |
-| 0 | 1 | 1 | column definitions: length of double, type long_blob is blob | ddl/programs_more: `SELECT @a, @s, @d, @f, @unset` |
 | 0 | 1 | 1 | column definitions: length of longlong, no binary | types/json_table: `SELECT JSON_VALUE('{"a": "7"}', '$.a'), JSON_VALUE('{"a": "7"}', '$.a' RETURNING UNSIGNED), JSON_VALUE('{"a": ` |
 | 0 | 1 | 1 | column definitions: length of var_string, no binary, table | query/rollup: `SELECT y, c, SUM(n), COUNT(*), SUM(d) FROM s GROUP BY y, c WITH ROLLUP` |
 | 0 | 1 | 1 | column definitions: length of var_string, no no_default_value, type long is longlong | meta/show: `SHOW CHARACTER SET LIKE 'utf8%'` |
+| 0 | 1 | 1 | column definitions: length of var_string, type var_string is blob | types/small_numbers_as_texts: `SELECT CAST(g AS CHAR), CONCAT(g, ''), CAST(g + 0 AS CHAR), CONCAT(CAST(g AS DOUBLE)), CONCAT(CAST(f / 1e300 A` |
 | 0 | 1 | 1 | column definitions: no binary | types/json_table: `SELECT JSON_VALUE('{"a": 7}', '$.b' ERROR ON EMPTY)` |
 | 0 | 1 | 1 | column definitions: type double is longlong | types/extremes_of_texts: `SELECT i, GREATEST(h, @x) + 0, GREATEST(h, IFNULL(@x, s)) + 0 FROM t ORDER BY i` |
 | 0 | 1 | 1 | column definitions: type long is longlong, type long_blob is blob | ddl/handlers: `CALL diag()` |
@@ -245,7 +244,7 @@ In capitals: rows that are wrong.
 
 ## Scripts
 
-Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 39279 of 42674 answers right (2716 of them with other column definitions).
+Applications: 3237 of 3309 answers right (399 of them with other column definitions). Areas: 39313 of 42708 answers right (2674 of them with other column definitions).
 
 ## Before it is switched on
 
@@ -520,7 +519,7 @@ Known, and left as they are (whoever finds them again needn't report them):
 | query/orphans | 154 | 154 | 0 |
 | query/orphans_loose | 150 | 155 | 0 |
 | query/rollup | 13 | 14 | 7 |
-| query/sent_quotients | 2413 | 2463 | 12 |
+| query/sent_quotients | 2413 | 2463 | 11 |
 | query/stops_early | 135 | 140 | 4 |
 | query/subqueries | 40 | 40 | 8 |
 | query/texts_as_keys | 720 | 735 | 119 |
@@ -586,11 +585,12 @@ Known, and left as they are (whoever finds them again needn't report them):
 | types/least_of_no_dates | 25 | 157 | 0 |
 | types/null_beside_unfit | 41 | 55 | 0 |
 | types/numbers_beside_dates | 137 | 151 | 0 |
-| types/numbers_into_tables | 857 | 857 | 124 |
+| types/numbers_into_tables | 857 | 857 | 77 |
 | types/quotients_into_columns | 1170 | 1221 | 1 |
 | types/refused_changes | 29 | 68 | 0 |
 | types/sent_and_stored | 89 | 97 | 3 |
 | types/sent_bounds | 759 | 998 | 0 |
+| types/small_numbers_as_texts | 34 | 34 | 6 |
 | types/stored_and_looked_up | 942 | 1054 | 0 |
 | types/stored_as_numbers | 853 | 861 | 18 |
 | types/stored_casts | 100 | 100 | 6 |

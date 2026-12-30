@@ -10,7 +10,7 @@ use crate::error::{Error, Level, Result};
 use crate::json::{Doc, Json};
 use crate::temporal::{self, DateTime, MAX_TIME, MICROS, Time, days_in_month};
 use crate::types::{Kind, NOT_FIXED, Type};
-use crate::value::{Value, part, text, timestamp_local};
+use crate::value::{Value, float_text, part, real_text, real_text_within, text, timestamp_local};
 use bytes::Bytes;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -266,10 +266,25 @@ pub fn to_bool(v: &Value, t: &Type, env: &mut Env) -> Result<Option<bool>> {
     }))
 }
 
+/// How long the text of a number with an exponent may be before it's written with one: a column's, or a calculated one's.
+pub fn real_width(t: &Type) -> usize {
+    match t.length {
+        _ if t.kind == Kind::Float => 12,
+        22 => 24,
+        _ => 22,
+    }
+}
+
 /// A value's text in its own character set (`collation_connection`'s for what isn't a string).
 /// NULL is empty.
 pub fn to_text(v: &Value, t: &Type, env: &Env) -> Bytes {
-    let b = text(v, t, &env.zone).unwrap_or_default();
+    let b = match v {
+        Value::Real(r) if t.is_real() && t.scale == NOT_FIXED => {
+            let shown = if t.kind == Kind::Float { float_text(*r as f32).parse().unwrap_or(*r) } else { *r };
+            Bytes::from(real_text_within(shown, real_width(t)))
+        }
+        _ => text(v, t, &env.zone).unwrap_or_default(),
+    };
     let ascii = !(t.is_string() || matches!(t.kind, Kind::Enum | Kind::Set | Kind::Geometry | Kind::Bit));
     let cs = env.collation.charset();
     if !ascii {
@@ -756,7 +771,9 @@ pub fn cast_as(v: &Value, from: &Type, to: &Type, what: &str, env: &mut Env) -> 
         Kind::Enum | Kind::Set => store(v, from, to, "", env)?,
         _ => {
             let b = convert_lossy(v, from, to.collation, env)?;
-            let limit = if to.is_blob() { b.len() } else { to.charset().offset(&b, to.length as usize) };
+            // (A number that becomes a text of its own width, in CASE or CONVERT, isn't cut: a DOUBLE column's may be longer than that says.)
+            let whole = to.is_blob() || from.is_real() && from.scale == NOT_FIXED && to.length == text_width(from);
+            let limit = if whole { b.len() } else { to.charset().offset(&b, to.length as usize) };
             let mut out = b;
             if limit < out.len() {
                 let what = if to.is_binary() { format!("BINARY({})", to.length) } else { format!("CHAR({})", to.length) };
@@ -1389,7 +1406,11 @@ fn set_bits(b: &[u8], t: &Type, members: &[Arc<[u8]>], all: u64) -> (u64, bool) 
 }
 
 fn store_string(v: &Value, from: &Type, to: &Type, name: &str, env: &mut Env) -> Result<Bytes> {
-    let b = text_of(v, from, env)?;
+    let b = match v {
+        // (All of its digits and zeros, a FLOAT's as a DOUBLE.)
+        Value::Real(r) if from.is_real() && from.scale == NOT_FIXED => Bytes::from(real_text(*r)),
+        _ => text_of(v, from, env)?,
+    };
     let (cs, target) = (text_collation(from, env).charset(), to.charset());
     let mut out = b.clone();
     if cs != target && target != crate::charset::Charset::Binary && cs != crate::charset::Charset::Binary {

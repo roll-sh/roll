@@ -941,7 +941,6 @@ warning	concat_ws('-', round(greatest('abc', 7e0), 3), 'é')	theirs  ours Warnin
 warning	concat_ws('-', trim(null), ('abc' = nullif(true, '2024-02-29')))	theirs Warning 1292 Truncated incorrect DOUBLE value: 'abc'; Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29' ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'; Warning 1292 Truncated incorrect DOUBLE value: 'abc'
 warning	concat_ws('-', truncate(concat_ws('-', 'é', true), 1), (lpad(7e0, 9, '*') and lpad('é', 11, '*')))	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9-1'; Warning 1292 Truncated incorrect DOUBLE value: '********7' ours Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9-1'
 warning	concat_ws('-', truncate(greatest(true, '2024-02-29'), 4), substring(cast(2.50 as decimal(12,3)), 0))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '2024-02-29'
-value	crc32((case when 'é' then date'2024-01-31' else 10 end / (date'2024-02-29' + interval 21 day)))	theirs '1789671056' ours '285971549'
 warning	crc32(substring(('é' or true), 5))	theirs Warning 1292 Truncated incorrect DOUBLE value: '\xc3\xa9' ours 
 value	floor(if(upper(2.50), (date'2024-02-29' + interval 28 day), if(1.25, '2024-02-29', 10)))	theirs '20240328' ours '2024'
 warning	floor(if(upper(2.50), (date'2024-02-29' + interval 28 day), if(1.25, '2024-02-29', 10)))	theirs  ours Warning 1292 Truncated incorrect DOUBLE value: '2024-03-28'

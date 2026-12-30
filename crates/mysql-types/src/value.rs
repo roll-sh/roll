@@ -110,6 +110,28 @@ pub fn real_text(v: f64) -> String {
     text_of(v, format!("{v:e}"))
 }
 
+/// The same where it becomes a text that has room for so many characters: with an exponent if it's too long without, and then with as
+/// many digits as there is room for.
+pub fn real_text_within(v: f64, width: usize) -> String {
+    let plain = real_text(v);
+    if plain.len() <= width {
+        return plain;
+    }
+    let short = |sci: String| {
+        let (m, e) = sci.split_once('e').unwrap_or((&sci, "0"));
+        let m = if m.contains('.') { m.trim_end_matches('0').trim_end_matches('.') } else { m };
+        format!("{m}e{e}")
+    };
+    let all = short(format!("{v:e}"));
+    match all.len().saturating_sub(width) {
+        0 => all,
+        over => {
+            let digits = all.split('e').next().unwrap_or("").chars().filter(char::is_ascii_digit).count();
+            short(format!("{v:.*e}", digits.saturating_sub(over + 1)))
+        }
+    }
+}
+
 /// A FLOAT: six significant digits.
 pub fn float_text(v: f32) -> String {
     text_of(v as f64, format!("{v:.5e}"))
@@ -140,7 +162,8 @@ fn text_of(v: f64, sci: String) -> String {
     let digits: String = mantissa.chars().filter(|c| c.is_ascii_digit()).collect();
     let digits = digits.trim_end_matches('0');
     let mut s = String::from(if neg { "-" } else { "" });
-    if (-15..15).contains(&exp) {
+    // (One of 1e15 and more only if it has a fraction.)
+    if (-15..15).contains(&exp) || exp == 15 && digits.len() > 16 {
         if exp < 0 {
             s.push_str("0.");
             s.push_str(&"0".repeat(-exp as usize - 1));
@@ -243,5 +266,13 @@ mod tests {
         assert_eq!(float_text(0.1), "0.1");
         assert_eq!(float_text(1234567.0), "1234570");
         assert_eq!(float_text(2.7654321), "2.76543");
+        assert_eq!(real_text(1.2345678901234567e15), "1234567890123456.8");
+        for (v, width, s) in [
+            (-1.2345678901234567e-10, 24, "-1.2345678901234568e-10"), (-1.2345678901234567e-10, 22, "-1.234567890123457e-10"), (1.5e-10, 22, "0.00000000015"),
+            (0.0000000000000012345678, 24, "0.0000000000000012345678"), (0.00000000000000123456789, 24, "1.23456789e-15"), (-0.00012345678901234567, 22, "-1.2345678901234567e-4"),
+            (-1.7976931348623157e308, 22, "-1.797693134862316e308"), (-1.7976931348623157e308, 24, "-1.7976931348623157e308"), (1e15, 22, "1e15"),
+        ] {
+            assert_eq!(real_text_within(v, width), s);
+        }
     }
 }

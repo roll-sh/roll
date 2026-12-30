@@ -72,6 +72,7 @@ impl Binder<'_> {
                 match ty.kind {
                     Kind::BigInt => ty.length = 21,
                     Kind::Decimal => ty = Type::decimal(65, 30),
+                    Kind::Double => ty.length = 23,
                     Kind::LongText => ty.length = 50_331_645,
                     _ => {}
                 }
@@ -294,9 +295,8 @@ impl Binder<'_> {
                 // (A new table's column is as wide as what is cast, if no length is said.)
                 if self.makes_columns && ty.length == u32::MAX && !a.ty.is_blob() && a.ty.kind != Kind::Json {
                     let bytes = if ty.is_binary() && (a.ty.is_string() || matches!(a.ty.kind, Kind::Enum | Kind::Set)) { a.ty.charset().max_len() } else { 1 };
-                    // (MySQL writes a small number with an exponent where it isn't short enough otherwise. Here it has all its zeros:
-                    // -0.0000000000000012345678901234568.)
-                    let width = if a.ty.is_real() { 34 } else { cast::text_width(&a.ty) };
+                    // (A DOUBLE column's text has up to 24 characters, for which MySQL's new column of 22 is too short.)
+                    let width = if a.ty.is_real() { cast::real_width(&a.ty) as u32 } else { cast::text_width(&a.ty) };
                     ty = Type::varchar(width.saturating_mul(bytes), ty.collation);
                 }
                 // (Also to the type it has: a quotient has no more digits than that says then.)
@@ -579,7 +579,7 @@ impl Binder<'_> {
             }
             Literal::Float(s) => {
                 let v = s.parse().map_err(|_| Error::new(1367, format!("Illegal double '{s}' value found during parsing")))?;
-                typing::constant(Value::Real(v), Type::double())
+                typing::constant(Value::Real(v), Type { length: s.len() as u32, ..Type::double() })
             }
             Literal::String { value, charset: None } => {
                 // The statement is UTF-8, its strings are in the connection's character set. Bytes that

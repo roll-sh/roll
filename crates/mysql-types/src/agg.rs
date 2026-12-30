@@ -124,7 +124,9 @@ impl Aggregate {
             }
             Kinds::JsonArray | Kinds::JsonObject => Type { collation: Collation::UTF8MB4_BIN, ..Type::new(Kind::Json) },
         };
-        Ok(Aggregate { kind, ty, nullable, coercibility, args: types, separator: sep })
+        // (There a calculated DOUBLE has as much room as a column's.)
+        let args = types.into_iter().map(|t| if kind == Kinds::GroupConcat && t.kind == Kind::Double { Type { length: 22, ..t } } else { t }).collect();
+        Ok(Aggregate { kind, ty, nullable, coercibility, args, separator: sep })
     }
 
     pub fn state(&self) -> State {
