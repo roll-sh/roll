@@ -2266,7 +2266,7 @@ impl Engine {
         }
         let cat = db.catalog();
         let from = cat.index_key_format;
-        match !Self::reencoded_indexes(&cat, from).is_empty() || (from < 5 && !Self::reordered_partitions(&cat).is_empty()) {
+        match !Self::reencoded_indexes(&cat, from).is_empty() || (from < 5 && !Self::reordered_partitions(&cat).is_empty()) || (from < 7 && !crate::catalog::partition::reordered_by_class(&cat).is_empty()) {
             true => all,
             false => db.twophase().gids(db.oid, true),
         }
@@ -2505,6 +2505,9 @@ impl Engine {
         let mut stay = Vec::new();
         let recollated = |oid: &u32| cat.recollated.contains_key(oid) && !cat.partition_old_order.contains(oid);
         let mut look = if from < 5 { Self::reordered_partitions(&cat) } else { Vec::new() };
+        if from < 7 {
+            look.extend(partition::reordered_by_class(&cat).into_iter().filter(|o| !look.contains(o)).collect::<Vec<_>>());
+        }
         // (What fails tells nothing of such a one: `Doubt::Called`.)
         let only_called = |oid: &u32| from >= 5 && cat.recollated.get(oid) == Some(&Doubt::Called);
         look.extend(cat.recollated.keys().filter(|o| recollated(o) && !look.contains(o)).copied().collect::<Vec<_>>());

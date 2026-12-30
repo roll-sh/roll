@@ -7547,9 +7547,10 @@ impl Binder<'_, '_> {
     fn user_ordering_op(
         &mut self,
         parts: &[String],
-        ty: &DataType,
+        expr: &Expr,
         loc: i32,
     ) -> Result<Option<(bool, Option<Arc<FuncDef>>)>> {
+        let ty = &expr.ty();
         let Some(op) = parts.last() else {
             return Ok(None);
         };
@@ -7599,10 +7600,11 @@ impl Binder<'_, '_> {
         let cmp = self.cat.opmembers_all(true).into_iter().find(|f| {
             f.family == m.family && f.number == 1 && f.left == m.left && f.right == m.right
         });
+        let under = self.derived_name(std::slice::from_ref(expr));
         let using = cmp
             // (Printed: any, to show the operator.)
             .filter(|f| self.deparse || self.cat.functions.contains_key(&f.object))
-            .and_then(|f| crate::catalog::partition::comparator_for_op(f.object, op, o.oid))
+            .and_then(|f| crate::catalog::partition::comparator_for_op(f.object, op, o.oid, under.as_deref()))
             .and_then(|coll| {
                 let lt = func::family_op("<", ty)
                     .or_else(|_| func::planner_op("<", &DataType::Int4, &DataType::Int4))
@@ -7627,7 +7629,7 @@ impl Binder<'_, '_> {
             pb::SortByDir::SortbyUsing => {
                 let op = names(&sb.use_op).last().cloned().unwrap_or_default();
                 let schema = self.op_schema(&sb.use_op, sb.location)?;
-                if let Some(k) = self.user_ordering_op(&names(&sb.use_op), &ty, sb.location)? {
+                if let Some(k) = self.user_ordering_op(&names(&sb.use_op), &expr, sb.location)? {
                     return Ok(SortKey {
                         expr,
                         desc: k.0,

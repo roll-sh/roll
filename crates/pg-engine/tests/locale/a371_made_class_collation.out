@@ -1,0 +1,980 @@
+> CREATE DATABASE locale_mcc TEMPLATE template0 LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_mcc
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE t(id int, d text)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT x, (ARRAY['a','A','b','B','_x','e','ä','z'])[1+x%8] || x/8 FROM generate_series(1,60) x
+-- INSERT 0 60
+
+> CREATE FUNCTION f_sql(text, text) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS $$SELECT CASE WHEN $1 < $2 THEN -1 WHEN $1 = $2 THEN 0 ELSE 1 END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f_pl(text, text) RETURNS int LANGUAGE plpgsql IMMUTABLE STRICT AS $$BEGIN RETURN CASE WHEN $1 < $2 THEN -1 WHEN $1 = $2 THEN 0 ELSE 1 END; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f_rev(text, text) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS $$SELECT CASE WHEN $1 < $2 THEN 1 WHEN $1 = $2 THEN 0 ELSE -1 END$$
+-- CREATE FUNCTION
+
+> CREATE OPERATOR CLASS m_s FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 f_sql(text, text)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE p_s(d text COLLATE "en-x-icu") PARTITION BY RANGE (d m_s)
+-- CREATE TABLE
+
+> CREATE TABLE p_s1 PARTITION OF p_s FOR VALUES FROM ('a') TO ('m')
+-- CREATE TABLE
+
+> CREATE TABLE p_sd PARTITION OF p_s DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO p_s SELECT d FROM t
+-- INSERT 0 60
+
+> SELECT tableoid::regclass::text COLLATE "C" r, string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p_s GROUP BY 1 ORDER BY 1
+r:text | string_agg:text
+p_s1 | A0 A1 A2 A3 A4 A5 A6 A7 B0 B1 B2 B3 B4 B5 B6 B7 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 e0 e1 e2 e3 e4 e5 e6 ä0 ä1 ä2 ä3 ä4 ä5 ä6
+p_sd | _x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 z0 z1 z2 z3 z4 z5 z6
+-- SELECT 2
+
+> SELECT count(*) FROM p_s WHERE d < 'b'
+count:int8
+30
+-- SELECT 1
+
+> CREATE TABLE lp_s(d text COLLATE ci) PARTITION BY LIST (d m_s)
+-- CREATE TABLE
+
+> CREATE TABLE lp_s1 PARTITION OF lp_s FOR VALUES IN ('a0')
+-- CREATE TABLE
+
+> CREATE TABLE lp_sd PARTITION OF lp_s DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO lp_s SELECT d FROM t
+-- INSERT 0 60
+
+> SELECT tableoid::regclass::text COLLATE "C" r, count(*) FROM lp_s GROUP BY 1 ORDER BY 1
+r:text | count:int8
+lp_s1 | 1
+lp_sd | 59
+-- SELECT 2
+
+> CREATE TABLE o_s(d text COLLATE "en-x-icu")
+-- CREATE TABLE
+
+> INSERT INTO o_s SELECT d FROM t
+-- INSERT 0 60
+
+> CREATE INDEX ON o_s(d m_s)
+-- CREATE INDEX
+
+> ANALYZE o_s
+-- ANALYZE
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_sort = off
+-- SET
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM o_s ORDER BY d LIMIT 20) q
+string_agg:text
+_x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 A0 ä0 a1 A1 ä1 a2 A2 ä2 a3 A3 ä3 a4
+-- SELECT 1
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM o_s ORDER BY d DESC LIMIT 20) q
+string_agg:text
+z6 z5 z4 z3 z2 z1 z0 e6 e5 e4 e3 e2 e1 e0 B7 b7 B6 b6 B5 b5
+-- SELECT 1
+
+> SELECT count(*) FROM o_s WHERE d < 'b'
+count:int8
+30
+-- SELECT 1
+
+> SELECT count(*) FROM o_s WHERE d < 'b' COLLATE "C"
+count:int8
+31
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> CREATE TABLE u_s(d text COLLATE ci)
+-- CREATE TABLE
+
+> INSERT INTO u_s VALUES ('a')
+-- INSERT 0 1
+
+> CREATE UNIQUE INDEX u_si ON u_s(d m_s)
+-- CREATE INDEX
+
+> INSERT INTO u_s VALUES ('A')
+ERROR 23505: duplicate key value violates unique constraint "u_si"
+DETAIL: Key (d)=(A) already exists.
+OBJECTS: schema=public table=u_s constraint=u_si
+
+> INSERT INTO u_s VALUES ('A') ON CONFLICT DO NOTHING
+-- INSERT 0 0
+
+> SELECT count(*) FROM u_s
+count:int8
+1
+-- SELECT 1
+
+> CREATE OPERATOR CLASS m_l FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 f_pl(text, text)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE p_l(d text COLLATE "en-x-icu") PARTITION BY RANGE (d m_l)
+-- CREATE TABLE
+
+> CREATE TABLE p_l1 PARTITION OF p_l FOR VALUES FROM ('a') TO ('m')
+-- CREATE TABLE
+
+> CREATE TABLE p_ld PARTITION OF p_l DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO p_l SELECT d FROM t
+-- INSERT 0 60
+
+> SELECT tableoid::regclass::text COLLATE "C" r, string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p_l GROUP BY 1 ORDER BY 1
+r:text | string_agg:text
+p_l1 | A0 A1 A2 A3 A4 A5 A6 A7 B0 B1 B2 B3 B4 B5 B6 B7 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 e0 e1 e2 e3 e4 e5 e6 ä0 ä1 ä2 ä3 ä4 ä5 ä6
+p_ld | _x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 z0 z1 z2 z3 z4 z5 z6
+-- SELECT 2
+
+> SELECT count(*) FROM p_l WHERE d < 'b'
+count:int8
+30
+-- SELECT 1
+
+> CREATE TABLE lp_l(d text COLLATE ci) PARTITION BY LIST (d m_l)
+-- CREATE TABLE
+
+> CREATE TABLE lp_l1 PARTITION OF lp_l FOR VALUES IN ('a0')
+-- CREATE TABLE
+
+> CREATE TABLE lp_ld PARTITION OF lp_l DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO lp_l SELECT d FROM t
+-- INSERT 0 60
+
+> SELECT tableoid::regclass::text COLLATE "C" r, count(*) FROM lp_l GROUP BY 1 ORDER BY 1
+r:text | count:int8
+lp_l1 | 1
+lp_ld | 59
+-- SELECT 2
+
+> CREATE TABLE o_l(d text COLLATE "en-x-icu")
+-- CREATE TABLE
+
+> INSERT INTO o_l SELECT d FROM t
+-- INSERT 0 60
+
+> CREATE INDEX ON o_l(d m_l)
+-- CREATE INDEX
+
+> ANALYZE o_l
+-- ANALYZE
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_sort = off
+-- SET
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM o_l ORDER BY d LIMIT 20) q
+string_agg:text
+_x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 A0 ä0 a1 A1 ä1 a2 A2 ä2 a3 A3 ä3 a4
+-- SELECT 1
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM o_l ORDER BY d DESC LIMIT 20) q
+string_agg:text
+z6 z5 z4 z3 z2 z1 z0 e6 e5 e4 e3 e2 e1 e0 B7 b7 B6 b6 B5 b5
+-- SELECT 1
+
+> SELECT count(*) FROM o_l WHERE d < 'b'
+count:int8
+30
+-- SELECT 1
+
+> SELECT count(*) FROM o_l WHERE d < 'b' COLLATE "C"
+count:int8
+31
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> CREATE TABLE u_l(d text COLLATE ci)
+-- CREATE TABLE
+
+> INSERT INTO u_l VALUES ('a')
+-- INSERT 0 1
+
+> CREATE UNIQUE INDEX u_li ON u_l(d m_l)
+-- CREATE INDEX
+
+> INSERT INTO u_l VALUES ('A')
+ERROR 23505: duplicate key value violates unique constraint "u_li"
+DETAIL: Key (d)=(A) already exists.
+OBJECTS: schema=public table=u_l constraint=u_li
+
+> INSERT INTO u_l VALUES ('A') ON CONFLICT DO NOTHING
+-- INSERT 0 0
+
+> SELECT count(*) FROM u_l
+count:int8
+1
+-- SELECT 1
+
+> CREATE OPERATOR CLASS m_r FOR TYPE text USING btree AS OPERATOR 1 >, OPERATOR 2 >=, OPERATOR 3 =, OPERATOR 4 <=, OPERATOR 5 <, FUNCTION 1 f_rev(text, text)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE p_r(d text COLLATE "en-x-icu") PARTITION BY RANGE (d m_r)
+-- CREATE TABLE
+
+> CREATE TABLE p_r1 PARTITION OF p_r FOR VALUES FROM ('m') TO ('a')
+-- CREATE TABLE
+
+> CREATE TABLE p_rd PARTITION OF p_r DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO p_r SELECT d FROM t
+-- INSERT 0 60
+
+> SELECT tableoid::regclass::text COLLATE "C" r, string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p_r GROUP BY 1 ORDER BY 1
+r:text | string_agg:text
+p_r1 | A0 A1 A2 A3 A4 A5 A6 A7 B0 B1 B2 B3 B4 B5 B6 B7 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 e0 e1 e2 e3 e4 e5 e6 ä0 ä1 ä2 ä3 ä4 ä5 ä6
+p_rd | _x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 z0 z1 z2 z3 z4 z5 z6
+-- SELECT 2
+
+> SELECT count(*) FROM p_r WHERE d < 'b'
+count:int8
+30
+-- SELECT 1
+
+> CREATE TABLE lp_r(d text COLLATE ci) PARTITION BY LIST (d m_r)
+-- CREATE TABLE
+
+> CREATE TABLE lp_r1 PARTITION OF lp_r FOR VALUES IN ('a0')
+-- CREATE TABLE
+
+> CREATE TABLE lp_rd PARTITION OF lp_r DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO lp_r SELECT d FROM t
+-- INSERT 0 60
+
+> SELECT tableoid::regclass::text COLLATE "C" r, count(*) FROM lp_r GROUP BY 1 ORDER BY 1
+r:text | count:int8
+lp_r1 | 1
+lp_rd | 59
+-- SELECT 2
+
+> CREATE TABLE o_r(d text COLLATE "en-x-icu")
+-- CREATE TABLE
+
+> INSERT INTO o_r SELECT d FROM t
+-- INSERT 0 60
+
+> CREATE INDEX ON o_r(d m_r)
+-- CREATE INDEX
+
+> ANALYZE o_r
+-- ANALYZE
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_sort = off
+-- SET
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM o_r ORDER BY d LIMIT 20) q
+string_agg:text
+_x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 A0 ä0 a1 A1 ä1 a2 A2 ä2 a3 A3 ä3 a4
+-- SELECT 1
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM o_r ORDER BY d DESC LIMIT 20) q
+string_agg:text
+z6 z5 z4 z3 z2 z1 z0 e6 e5 e4 e3 e2 e1 e0 B7 b7 B6 b6 B5 b5
+-- SELECT 1
+
+> SELECT count(*) FROM o_r WHERE d < 'b'
+count:int8
+30
+-- SELECT 1
+
+> SELECT count(*) FROM o_r WHERE d < 'b' COLLATE "C"
+count:int8
+31
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> CREATE TABLE u_r(d text COLLATE ci)
+-- CREATE TABLE
+
+> INSERT INTO u_r VALUES ('a')
+-- INSERT 0 1
+
+> CREATE UNIQUE INDEX u_ri ON u_r(d m_r)
+-- CREATE INDEX
+
+> INSERT INTO u_r VALUES ('A')
+ERROR 23505: duplicate key value violates unique constraint "u_ri"
+DETAIL: Key (d)=(A) already exists.
+OBJECTS: schema=public table=u_r constraint=u_ri
+
+> INSERT INTO u_r VALUES ('A') ON CONFLICT DO NOTHING
+-- INSERT 0 0
+
+> SELECT count(*) FROM u_r
+count:int8
+1
+-- SELECT 1
+
+> CREATE FUNCTION o_lt(text, text) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS $$SELECT $1 < $2$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION o_le(text, text) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS $$SELECT $1 <= $2$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION o_eq(text, text) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS $$SELECT $1 = $2$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION o_ge(text, text) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS $$SELECT $1 >= $2$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION o_gt(text, text) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS $$SELECT $1 > $2$$
+-- CREATE FUNCTION
+
+> CREATE OPERATOR <<<  (LEFTARG = text, RIGHTARG = text, FUNCTION = o_lt)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR <<<= (LEFTARG = text, RIGHTARG = text, FUNCTION = o_le)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR === (LEFTARG = text, RIGHTARG = text, FUNCTION = o_eq)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR >>>= (LEFTARG = text, RIGHTARG = text, FUNCTION = o_ge)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR >>> (LEFTARG = text, RIGHTARG = text, FUNCTION = o_gt)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR CLASS mo FOR TYPE text USING btree AS OPERATOR 1 <<<, OPERATOR 2 <<<=, OPERATOR 3 ===, OPERATOR 4 >>>=, OPERATOR 5 >>>, FUNCTION 1 f_sql(text, text)
+-- CREATE OPERATOR CLASS
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM t ORDER BY d COLLATE "en-x-icu" USING <<<) q
+string_agg:text
+_x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 A0 ä0 a1 A1 ä1 a2 A2 ä2 a3 A3 ä3 a4 A4 ä4 a5 A5 ä5 a6 A6 ä6 a7 A7 b0 B0 b1 B1 b2 B2 b3 B3 b4 B4 b5 B5 b6 B6 b7 B7 e0 e1 e2 e3 e4 e5 e6 z0 z1 z2 z3 z4 z5 z6
+-- SELECT 1
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM t ORDER BY d COLLATE "C" USING >>>) q
+string_agg:text
+ä6 ä5 ä4 ä3 ä2 ä1 ä0 z6 z5 z4 z3 z2 z1 z0 e6 e5 e4 e3 e2 e1 e0 b7 b6 b5 b4 b3 b2 b1 b0 a7 a6 a5 a4 a3 a2 a1 _x7 _x6 _x5 _x4 _x3 _x2 _x1 _x0 B7 B6 B5 B4 B3 B2 B1 B0 A7 A6 A5 A4 A3 A2 A1 A0
+-- SELECT 1
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM t ORDER BY d USING <<<) q
+string_agg:text
+A0 A1 A2 A3 A4 A5 A6 A7 B0 B1 B2 B3 B4 B5 B6 B7 _x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 e0 e1 e2 e3 e4 e5 e6 z0 z1 z2 z3 z4 z5 z6 ä0 ä1 ä2 ä3 ä4 ä5 ä6
+-- SELECT 1
+
+> CREATE TABLE w(d text COLLATE "en-x-icu", c text COLLATE "C")
+-- CREATE TABLE
+
+> INSERT INTO w SELECT d, d FROM t
+-- INSERT 0 60
+
+> CREATE INDEX ON w(d mo)
+-- CREATE INDEX
+
+> CREATE INDEX ON w(c mo)
+-- CREATE INDEX
+
+> ANALYZE w
+-- ANALYZE
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_sort = off
+-- SET
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM w ORDER BY d USING <<<) q
+string_agg:text
+_x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 A0 ä0 a1 A1 ä1 a2 A2 ä2 a3 A3 ä3 a4 A4 ä4 a5 A5 ä5 a6 A6 ä6 a7 A7 b0 B0 b1 B1 b2 B2 b3 B3 b4 B4 b5 B5 b6 B6 b7 B7 e0 e1 e2 e3 e4 e5 e6 z0 z1 z2 z3 z4 z5 z6
+-- SELECT 1
+
+> SELECT string_agg(c, ' ') FROM (SELECT c FROM w ORDER BY c USING >>>) q
+string_agg:text
+ä6 ä5 ä4 ä3 ä2 ä1 ä0 z6 z5 z4 z3 z2 z1 z0 e6 e5 e4 e3 e2 e1 e0 b7 b6 b5 b4 b3 b2 b1 b0 a7 a6 a5 a4 a3 a2 a1 _x7 _x6 _x5 _x4 _x3 _x2 _x1 _x0 B7 B6 B5 B4 B3 B2 B1 B0 A7 A6 A5 A4 A3 A2 A1 A0
+-- SELECT 1
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM w ORDER BY d COLLATE "C" USING <<<) q
+string_agg:text
+A0 A1 A2 A3 A4 A5 A6 A7 B0 B1 B2 B3 B4 B5 B6 B7 _x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 e0 e1 e2 e3 e4 e5 e6 z0 z1 z2 z3 z4 z5 z6 ä0 ä1 ä2 ä3 ä4 ä5 ä6
+-- SELECT 1
+
+> SELECT string_agg(c, ' ') FROM (SELECT c FROM w ORDER BY c COLLATE "en-x-icu" USING <<<) q
+string_agg:text
+_x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 A0 ä0 a1 A1 ä1 a2 A2 ä2 a3 A3 ä3 a4 A4 ä4 a5 A5 ä5 a6 A6 ä6 a7 A7 b0 B0 b1 B1 b2 B2 b3 B3 b4 B4 b5 B5 b6 B6 b7 B7 e0 e1 e2 e3 e4 e5 e6 z0 z1 z2 z3 z4 z5 z6
+-- SELECT 1
+
+> SELECT count(*) FROM w WHERE d <<< 'b'
+count:int8
+30
+-- SELECT 1
+
+> SELECT count(*) FROM w WHERE c <<< 'b'
+count:int8
+31
+-- SELECT 1
+
+> SELECT count(*) FROM w WHERE c <<< 'b' COLLATE "en-x-icu"
+count:int8
+30
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT d FROM w ORDER BY d USING <<<
+QUERY PLAN:text
+Index Only Scan using w_d_idx on w
+-- EXPLAIN
+
+> SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM (SELECT DISTINCT d FROM (SELECT d FROM w ORDER BY d USING <<< LIMIT 12) x) q
+string_agg:text
+A0 A1 _x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 a1 ä0
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> CREATE TABLE dq(d text COLLATE ci)
+-- CREATE TABLE
+
+> INSERT INTO dq VALUES ('a'), ('A')
+-- INSERT 0 2
+
+> CREATE UNIQUE INDEX ON dq(d m_s)
+ERROR 23505: could not create unique index "dq_d_idx"
+DETAIL: Key (d)=(a) is duplicated.
+OBJECTS: schema=public table=dq constraint=dq_d_idx
+
+> CREATE UNIQUE INDEX ON dq((d || '') m_l)
+ERROR 23505: could not create unique index "dq_expr_idx"
+DETAIL: Key ((d || ''::text))=(a) is duplicated.
+OBJECTS: schema=public table=dq constraint=dq_expr_idx
+
+> CREATE UNIQUE INDEX ON dq((d COLLATE "C") m_l)
+-- CREATE INDEX
+
+> INSERT INTO dq VALUES ('a')
+ERROR 23505: duplicate key value violates unique constraint "dq_d_idx"
+DETAIL: Key (d)=(a) already exists.
+OBJECTS: schema=public table=dq constraint=dq_d_idx
+
+> SELECT count(*) FROM dq
+count:int8
+2
+-- SELECT 1
+
+> CREATE DATABASE locale_mci TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_mci
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE t(id int, d text)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT x, (ARRAY['a','A','b','B','_x','e','ä','z'])[1+x%8] || x/8 FROM generate_series(1,60) x
+-- INSERT 0 60
+
+> CREATE FUNCTION f_sql(text, text) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS $$SELECT CASE WHEN $1 < $2 THEN -1 WHEN $1 = $2 THEN 0 ELSE 1 END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f_pl(text, text) RETURNS int LANGUAGE plpgsql IMMUTABLE STRICT AS $$BEGIN RETURN CASE WHEN $1 < $2 THEN -1 WHEN $1 = $2 THEN 0 ELSE 1 END; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f_rev(text, text) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS $$SELECT CASE WHEN $1 < $2 THEN 1 WHEN $1 = $2 THEN 0 ELSE -1 END$$
+-- CREATE FUNCTION
+
+> CREATE OPERATOR CLASS m_s FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 f_sql(text, text)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE p_s(d text COLLATE "en-x-icu") PARTITION BY RANGE (d m_s)
+-- CREATE TABLE
+
+> CREATE TABLE p_s1 PARTITION OF p_s FOR VALUES FROM ('a') TO ('m')
+-- CREATE TABLE
+
+> CREATE TABLE p_sd PARTITION OF p_s DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO p_s SELECT d FROM t
+-- INSERT 0 60
+
+> SELECT tableoid::regclass::text COLLATE "C" r, string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p_s GROUP BY 1 ORDER BY 1
+r:text | string_agg:text
+p_s1 | A0 A1 A2 A3 A4 A5 A6 A7 B0 B1 B2 B3 B4 B5 B6 B7 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 e0 e1 e2 e3 e4 e5 e6 ä0 ä1 ä2 ä3 ä4 ä5 ä6
+p_sd | _x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 z0 z1 z2 z3 z4 z5 z6
+-- SELECT 2
+
+> SELECT count(*) FROM p_s WHERE d < 'b'
+count:int8
+30
+-- SELECT 1
+
+> CREATE TABLE lp_s(d text COLLATE ci) PARTITION BY LIST (d m_s)
+-- CREATE TABLE
+
+> CREATE TABLE lp_s1 PARTITION OF lp_s FOR VALUES IN ('a0')
+-- CREATE TABLE
+
+> CREATE TABLE lp_sd PARTITION OF lp_s DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO lp_s SELECT d FROM t
+-- INSERT 0 60
+
+> SELECT tableoid::regclass::text COLLATE "C" r, count(*) FROM lp_s GROUP BY 1 ORDER BY 1
+r:text | count:int8
+lp_s1 | 1
+lp_sd | 59
+-- SELECT 2
+
+> CREATE TABLE o_s(d text COLLATE "en-x-icu")
+-- CREATE TABLE
+
+> INSERT INTO o_s SELECT d FROM t
+-- INSERT 0 60
+
+> CREATE INDEX ON o_s(d m_s)
+-- CREATE INDEX
+
+> ANALYZE o_s
+-- ANALYZE
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_sort = off
+-- SET
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM o_s ORDER BY d LIMIT 20) q
+string_agg:text
+_x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 A0 ä0 a1 A1 ä1 a2 A2 ä2 a3 A3 ä3 a4
+-- SELECT 1
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM o_s ORDER BY d DESC LIMIT 20) q
+string_agg:text
+z6 z5 z4 z3 z2 z1 z0 e6 e5 e4 e3 e2 e1 e0 B7 b7 B6 b6 B5 b5
+-- SELECT 1
+
+> SELECT count(*) FROM o_s WHERE d < 'b'
+count:int8
+30
+-- SELECT 1
+
+> SELECT count(*) FROM o_s WHERE d < 'b' COLLATE "C"
+count:int8
+31
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> CREATE TABLE u_s(d text COLLATE ci)
+-- CREATE TABLE
+
+> INSERT INTO u_s VALUES ('a')
+-- INSERT 0 1
+
+> CREATE UNIQUE INDEX u_si ON u_s(d m_s)
+-- CREATE INDEX
+
+> INSERT INTO u_s VALUES ('A')
+ERROR 23505: duplicate key value violates unique constraint "u_si"
+DETAIL: Key (d)=(A) already exists.
+OBJECTS: schema=public table=u_s constraint=u_si
+
+> INSERT INTO u_s VALUES ('A') ON CONFLICT DO NOTHING
+-- INSERT 0 0
+
+> SELECT count(*) FROM u_s
+count:int8
+1
+-- SELECT 1
+
+> CREATE OPERATOR CLASS m_l FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 f_pl(text, text)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE p_l(d text COLLATE "en-x-icu") PARTITION BY RANGE (d m_l)
+-- CREATE TABLE
+
+> CREATE TABLE p_l1 PARTITION OF p_l FOR VALUES FROM ('a') TO ('m')
+-- CREATE TABLE
+
+> CREATE TABLE p_ld PARTITION OF p_l DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO p_l SELECT d FROM t
+-- INSERT 0 60
+
+> SELECT tableoid::regclass::text COLLATE "C" r, string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p_l GROUP BY 1 ORDER BY 1
+r:text | string_agg:text
+p_l1 | A0 A1 A2 A3 A4 A5 A6 A7 B0 B1 B2 B3 B4 B5 B6 B7 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 e0 e1 e2 e3 e4 e5 e6 ä0 ä1 ä2 ä3 ä4 ä5 ä6
+p_ld | _x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 z0 z1 z2 z3 z4 z5 z6
+-- SELECT 2
+
+> SELECT count(*) FROM p_l WHERE d < 'b'
+count:int8
+30
+-- SELECT 1
+
+> CREATE TABLE lp_l(d text COLLATE ci) PARTITION BY LIST (d m_l)
+-- CREATE TABLE
+
+> CREATE TABLE lp_l1 PARTITION OF lp_l FOR VALUES IN ('a0')
+-- CREATE TABLE
+
+> CREATE TABLE lp_ld PARTITION OF lp_l DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO lp_l SELECT d FROM t
+-- INSERT 0 60
+
+> SELECT tableoid::regclass::text COLLATE "C" r, count(*) FROM lp_l GROUP BY 1 ORDER BY 1
+r:text | count:int8
+lp_l1 | 1
+lp_ld | 59
+-- SELECT 2
+
+> CREATE TABLE o_l(d text COLLATE "en-x-icu")
+-- CREATE TABLE
+
+> INSERT INTO o_l SELECT d FROM t
+-- INSERT 0 60
+
+> CREATE INDEX ON o_l(d m_l)
+-- CREATE INDEX
+
+> ANALYZE o_l
+-- ANALYZE
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_sort = off
+-- SET
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM o_l ORDER BY d LIMIT 20) q
+string_agg:text
+_x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 A0 ä0 a1 A1 ä1 a2 A2 ä2 a3 A3 ä3 a4
+-- SELECT 1
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM o_l ORDER BY d DESC LIMIT 20) q
+string_agg:text
+z6 z5 z4 z3 z2 z1 z0 e6 e5 e4 e3 e2 e1 e0 B7 b7 B6 b6 B5 b5
+-- SELECT 1
+
+> SELECT count(*) FROM o_l WHERE d < 'b'
+count:int8
+30
+-- SELECT 1
+
+> SELECT count(*) FROM o_l WHERE d < 'b' COLLATE "C"
+count:int8
+31
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> CREATE TABLE u_l(d text COLLATE ci)
+-- CREATE TABLE
+
+> INSERT INTO u_l VALUES ('a')
+-- INSERT 0 1
+
+> CREATE UNIQUE INDEX u_li ON u_l(d m_l)
+-- CREATE INDEX
+
+> INSERT INTO u_l VALUES ('A')
+ERROR 23505: duplicate key value violates unique constraint "u_li"
+DETAIL: Key (d)=(A) already exists.
+OBJECTS: schema=public table=u_l constraint=u_li
+
+> INSERT INTO u_l VALUES ('A') ON CONFLICT DO NOTHING
+-- INSERT 0 0
+
+> SELECT count(*) FROM u_l
+count:int8
+1
+-- SELECT 1
+
+> CREATE OPERATOR CLASS m_r FOR TYPE text USING btree AS OPERATOR 1 >, OPERATOR 2 >=, OPERATOR 3 =, OPERATOR 4 <=, OPERATOR 5 <, FUNCTION 1 f_rev(text, text)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE p_r(d text COLLATE "en-x-icu") PARTITION BY RANGE (d m_r)
+-- CREATE TABLE
+
+> CREATE TABLE p_r1 PARTITION OF p_r FOR VALUES FROM ('m') TO ('a')
+-- CREATE TABLE
+
+> CREATE TABLE p_rd PARTITION OF p_r DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO p_r SELECT d FROM t
+-- INSERT 0 60
+
+> SELECT tableoid::regclass::text COLLATE "C" r, string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p_r GROUP BY 1 ORDER BY 1
+r:text | string_agg:text
+p_r1 | A0 A1 A2 A3 A4 A5 A6 A7 B0 B1 B2 B3 B4 B5 B6 B7 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 e0 e1 e2 e3 e4 e5 e6 ä0 ä1 ä2 ä3 ä4 ä5 ä6
+p_rd | _x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 z0 z1 z2 z3 z4 z5 z6
+-- SELECT 2
+
+> SELECT count(*) FROM p_r WHERE d < 'b'
+count:int8
+30
+-- SELECT 1
+
+> CREATE TABLE lp_r(d text COLLATE ci) PARTITION BY LIST (d m_r)
+-- CREATE TABLE
+
+> CREATE TABLE lp_r1 PARTITION OF lp_r FOR VALUES IN ('a0')
+-- CREATE TABLE
+
+> CREATE TABLE lp_rd PARTITION OF lp_r DEFAULT
+-- CREATE TABLE
+
+> INSERT INTO lp_r SELECT d FROM t
+-- INSERT 0 60
+
+> SELECT tableoid::regclass::text COLLATE "C" r, count(*) FROM lp_r GROUP BY 1 ORDER BY 1
+r:text | count:int8
+lp_r1 | 1
+lp_rd | 59
+-- SELECT 2
+
+> CREATE TABLE o_r(d text COLLATE "en-x-icu")
+-- CREATE TABLE
+
+> INSERT INTO o_r SELECT d FROM t
+-- INSERT 0 60
+
+> CREATE INDEX ON o_r(d m_r)
+-- CREATE INDEX
+
+> ANALYZE o_r
+-- ANALYZE
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_sort = off
+-- SET
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM o_r ORDER BY d LIMIT 20) q
+string_agg:text
+_x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 A0 ä0 a1 A1 ä1 a2 A2 ä2 a3 A3 ä3 a4
+-- SELECT 1
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM o_r ORDER BY d DESC LIMIT 20) q
+string_agg:text
+z6 z5 z4 z3 z2 z1 z0 e6 e5 e4 e3 e2 e1 e0 B7 b7 B6 b6 B5 b5
+-- SELECT 1
+
+> SELECT count(*) FROM o_r WHERE d < 'b'
+count:int8
+30
+-- SELECT 1
+
+> SELECT count(*) FROM o_r WHERE d < 'b' COLLATE "C"
+count:int8
+31
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> CREATE TABLE u_r(d text COLLATE ci)
+-- CREATE TABLE
+
+> INSERT INTO u_r VALUES ('a')
+-- INSERT 0 1
+
+> CREATE UNIQUE INDEX u_ri ON u_r(d m_r)
+-- CREATE INDEX
+
+> INSERT INTO u_r VALUES ('A')
+ERROR 23505: duplicate key value violates unique constraint "u_ri"
+DETAIL: Key (d)=(A) already exists.
+OBJECTS: schema=public table=u_r constraint=u_ri
+
+> INSERT INTO u_r VALUES ('A') ON CONFLICT DO NOTHING
+-- INSERT 0 0
+
+> SELECT count(*) FROM u_r
+count:int8
+1
+-- SELECT 1
+
+> CREATE FUNCTION o_lt(text, text) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS $$SELECT $1 < $2$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION o_le(text, text) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS $$SELECT $1 <= $2$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION o_eq(text, text) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS $$SELECT $1 = $2$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION o_ge(text, text) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS $$SELECT $1 >= $2$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION o_gt(text, text) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS $$SELECT $1 > $2$$
+-- CREATE FUNCTION
+
+> CREATE OPERATOR <<<  (LEFTARG = text, RIGHTARG = text, FUNCTION = o_lt)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR <<<= (LEFTARG = text, RIGHTARG = text, FUNCTION = o_le)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR === (LEFTARG = text, RIGHTARG = text, FUNCTION = o_eq)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR >>>= (LEFTARG = text, RIGHTARG = text, FUNCTION = o_ge)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR >>> (LEFTARG = text, RIGHTARG = text, FUNCTION = o_gt)
+-- CREATE OPERATOR
+
+> CREATE OPERATOR CLASS mo FOR TYPE text USING btree AS OPERATOR 1 <<<, OPERATOR 2 <<<=, OPERATOR 3 ===, OPERATOR 4 >>>=, OPERATOR 5 >>>, FUNCTION 1 f_sql(text, text)
+-- CREATE OPERATOR CLASS
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM t ORDER BY d COLLATE "en-x-icu" USING <<<) q
+string_agg:text
+_x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 A0 ä0 a1 A1 ä1 a2 A2 ä2 a3 A3 ä3 a4 A4 ä4 a5 A5 ä5 a6 A6 ä6 a7 A7 b0 B0 b1 B1 b2 B2 b3 B3 b4 B4 b5 B5 b6 B6 b7 B7 e0 e1 e2 e3 e4 e5 e6 z0 z1 z2 z3 z4 z5 z6
+-- SELECT 1
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM t ORDER BY d COLLATE "C" USING >>>) q
+string_agg:text
+ä6 ä5 ä4 ä3 ä2 ä1 ä0 z6 z5 z4 z3 z2 z1 z0 e6 e5 e4 e3 e2 e1 e0 b7 b6 b5 b4 b3 b2 b1 b0 a7 a6 a5 a4 a3 a2 a1 _x7 _x6 _x5 _x4 _x3 _x2 _x1 _x0 B7 B6 B5 B4 B3 B2 B1 B0 A7 A6 A5 A4 A3 A2 A1 A0
+-- SELECT 1
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM t ORDER BY d USING <<<) q
+string_agg:text
+_x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 A0 ä0 a1 A1 ä1 a2 A2 ä2 a3 A3 ä3 a4 A4 ä4 a5 A5 ä5 a6 A6 ä6 a7 A7 b0 B0 b1 B1 b2 B2 b3 B3 b4 B4 b5 B5 b6 B6 b7 B7 e0 e1 e2 e3 e4 e5 e6 z0 z1 z2 z3 z4 z5 z6
+-- SELECT 1
+
+> CREATE TABLE w(d text COLLATE "en-x-icu", c text COLLATE "C")
+-- CREATE TABLE
+
+> INSERT INTO w SELECT d, d FROM t
+-- INSERT 0 60
+
+> CREATE INDEX ON w(d mo)
+-- CREATE INDEX
+
+> CREATE INDEX ON w(c mo)
+-- CREATE INDEX
+
+> ANALYZE w
+-- ANALYZE
+
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_sort = off
+-- SET
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM w ORDER BY d USING <<<) q
+string_agg:text
+_x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 A0 ä0 a1 A1 ä1 a2 A2 ä2 a3 A3 ä3 a4 A4 ä4 a5 A5 ä5 a6 A6 ä6 a7 A7 b0 B0 b1 B1 b2 B2 b3 B3 b4 B4 b5 B5 b6 B6 b7 B7 e0 e1 e2 e3 e4 e5 e6 z0 z1 z2 z3 z4 z5 z6
+-- SELECT 1
+
+> SELECT string_agg(c, ' ') FROM (SELECT c FROM w ORDER BY c USING >>>) q
+string_agg:text
+ä6 ä5 ä4 ä3 ä2 ä1 ä0 z6 z5 z4 z3 z2 z1 z0 e6 e5 e4 e3 e2 e1 e0 b7 b6 b5 b4 b3 b2 b1 b0 a7 a6 a5 a4 a3 a2 a1 _x7 _x6 _x5 _x4 _x3 _x2 _x1 _x0 B7 B6 B5 B4 B3 B2 B1 B0 A7 A6 A5 A4 A3 A2 A1 A0
+-- SELECT 1
+
+> SELECT string_agg(d, ' ') FROM (SELECT d FROM w ORDER BY d COLLATE "C" USING <<<) q
+string_agg:text
+A0 A1 A2 A3 A4 A5 A6 A7 B0 B1 B2 B3 B4 B5 B6 B7 _x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 e0 e1 e2 e3 e4 e5 e6 z0 z1 z2 z3 z4 z5 z6 ä0 ä1 ä2 ä3 ä4 ä5 ä6
+-- SELECT 1
+
+> SELECT string_agg(c, ' ') FROM (SELECT c FROM w ORDER BY c COLLATE "en-x-icu" USING <<<) q
+string_agg:text
+_x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 A0 ä0 a1 A1 ä1 a2 A2 ä2 a3 A3 ä3 a4 A4 ä4 a5 A5 ä5 a6 A6 ä6 a7 A7 b0 B0 b1 B1 b2 B2 b3 B3 b4 B4 b5 B5 b6 B6 b7 B7 e0 e1 e2 e3 e4 e5 e6 z0 z1 z2 z3 z4 z5 z6
+-- SELECT 1
+
+> SELECT count(*) FROM w WHERE d <<< 'b'
+count:int8
+30
+-- SELECT 1
+
+> SELECT count(*) FROM w WHERE c <<< 'b'
+count:int8
+31
+-- SELECT 1
+
+> SELECT count(*) FROM w WHERE c <<< 'b' COLLATE "en-x-icu"
+count:int8
+30
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT d FROM w ORDER BY d USING <<<
+QUERY PLAN:text
+Index Only Scan using w_d_idx on w
+-- EXPLAIN
+
+> SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM (SELECT DISTINCT d FROM (SELECT d FROM w ORDER BY d USING <<< LIMIT 12) x) q
+string_agg:text
+A0 A1 _x0 _x1 _x2 _x3 _x4 _x5 _x6 _x7 a1 ä0
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> CREATE TABLE dq(d text COLLATE ci)
+-- CREATE TABLE
+
+> INSERT INTO dq VALUES ('a'), ('A')
+-- INSERT 0 2
+
+> CREATE UNIQUE INDEX ON dq(d m_s)
+ERROR 23505: could not create unique index "dq_d_idx"
+DETAIL: Key (d)=(a) is duplicated.
+OBJECTS: schema=public table=dq constraint=dq_d_idx
+
+> CREATE UNIQUE INDEX ON dq((d || '') m_l)
+ERROR 23505: could not create unique index "dq_expr_idx"
+DETAIL: Key ((d || ''::text))=(a) is duplicated.
+OBJECTS: schema=public table=dq constraint=dq_expr_idx
+
+> CREATE UNIQUE INDEX ON dq((d COLLATE "C") m_l)
+-- CREATE INDEX
+
+> INSERT INTO dq VALUES ('a')
+ERROR 23505: duplicate key value violates unique constraint "dq_d_idx"
+DETAIL: Key (d)=(a) already exists.
+OBJECTS: schema=public table=dq constraint=dq_d_idx
+
+> SELECT count(*) FROM dq
+count:int8
+2
+-- SELECT 1
+

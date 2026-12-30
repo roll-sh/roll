@@ -1419,6 +1419,37 @@ fn an_exclusion_constraint_over_conflicting_rows_checks_the_new_ones() {
     }
 }
 
+/// A unique index by a made operator class that holds rows its function finds equal now (as one under a nondeterministic collation could, which the function
+/// wasn't told before a371-110): INVALID after the upgrade, it refuses a further duplicate and takes every other row, until its owner mends it.
+#[test]
+fn a_unique_index_by_a_made_class_takes_new_rows_beside_old_duplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let compare = |of: &str| format!("CREATE OR REPLACE FUNCTION cmp(text, text) RETURNS int LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT CASE WHEN {of}($1) < {of}($2) THEN -1 WHEN {of}($1) = {of}($2) THEN 0 ELSE 1 END $$");
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").unwrap();
+    s.query(&compare("")).unwrap();
+    s.query("CREATE OPERATOR CLASS mine FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 cmp(text, text)").unwrap();
+    s.query("CREATE TABLE t (i int, z text); CREATE UNIQUE INDEX t_x ON t ((z || '') mine); INSERT INTO t VALUES (1, 'a'), (2, 'A'), (3, 'b')").unwrap();
+    s.query(&compare("lower")).unwrap();
+    drop(s);
+    engine.set_index_key_format_for_test("postgres", 5).unwrap();
+    engine.shutdown();
+    drop(engine);
+    let engine = open(dir.path());
+    let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+    let valid = "SELECT indisvalid FROM pg_index WHERE indexrelid = 't_x'::regclass";
+    assert_eq!(rows(&mut s, valid), ["Bool(false)"]);
+    s.query("INSERT INTO t VALUES (4, 'c')").unwrap();
+    for z in ["A", "B", "C"] {
+        assert_eq!(s.query(&format!("INSERT INTO t VALUES (5, '{z}')")).unwrap_err().code, "23505", "{z}");
+    }
+    assert_eq!(s.query("REINDEX INDEX t_x").unwrap_err().code, "23505");
+    s.query("DELETE FROM t WHERE i = 2; REINDEX INDEX t_x").unwrap();
+    assert_eq!(rows(&mut s, valid), ["Bool(true)"]);
+    assert_eq!(s.query("INSERT INTO t VALUES (6, 'A')").unwrap_err().code, "23505");
+}
+
 /// Format 7: a function's result has the collation of the domain it is declared to return. A build with format 6 and without that
 /// left out of a partial index what belongs in, and kept other values of an expression that compares inside; its database says 6
 /// already. Such an index is built again, and no other: not one whose expression calls no function of a user's, nor a plain one over
