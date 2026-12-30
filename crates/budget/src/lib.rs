@@ -30,15 +30,22 @@ pub struct Who {
     /// How much of what one owner may have is theirs, in percent: their plan's. It is never less than
     /// one database may have: what fits a database fits for everybody.
     pub percent: u8,
+    /// So much more than what its database and its owner may have is for them: whatever others of the database hold, there
+    /// is a little for who must get in. (They wait in line like everybody.)
+    pub beyond: usize,
 }
 
 impl Who {
     pub fn new(owner: &str, database: &str) -> Self {
-        Who { owner: owner.into(), database: database.into(), percent: 100 }
+        Who { owner: owner.into(), database: database.into(), percent: 100, beyond: 0 }
     }
 
     pub fn with_percent(self, percent: u8) -> Self {
         Who { percent: percent.min(100), ..self }
+    }
+
+    pub fn with_beyond(self, beyond: usize) -> Self {
+        Who { beyond, ..self }
     }
 }
 
@@ -463,7 +470,9 @@ impl Budget {
     fn bounds(&self, who: &Who) -> (usize, usize) {
         let part = |n: usize| (n as u128 * who.percent as u128 / 100) as usize;
         let database = part(self.share.database).max(self.least);
-        (database, part(self.share.owner).max(database.min(self.share.owner)))
+        // (But no more than an owner who holds much may fill of the node: they would wait for what never comes.)
+        let beyond = |n: usize| n.saturating_add(who.beyond).min(self.part(usize::MAX)).max(n);
+        (beyond(database), beyond(part(self.share.owner).max(database.min(self.share.owner))))
     }
 
     /// How far the node may be filled by an owner who holds so much then.
@@ -1044,6 +1053,25 @@ mod tests {
             assert!(b.take(&who, most).is_ok() && b.take(&who, most + 1).is_err());
             let half = b.take(&who, most / 2).unwrap();
             assert!(!half.is_short() && b.take(&Who::new("o", "e").with_percent(percent), most).is_err());
+        }
+    }
+
+    /// A little is kept for some of a database, beyond what it may have; never more than the node has.
+    #[test]
+    fn a_little_beyond_the_rest_is_only_for_who_may() {
+        let who = Who::new("o", "d");
+        let more = who.clone().with_beyond(8);
+        let b = Budget::new(Share { node: 1000, owner: 100, database: 100 });
+        let full = b.take(&who, 100).unwrap();
+        assert_eq!((b.left(&who), b.left(&more)), (0, 8));
+        let theirs = b.take(&more, 8).unwrap();
+        assert!(b.take(&more, 1).is_err() && theirs.of_database() == (108, 108));
+        drop((full, theirs));
+        assert!(nothing_is_left(&b));
+        // (Alone on the node they get no more than what is promised.)
+        for (node, owner, most) in [(100, 100, 100), (24, 12, 12), (30, 12, 15)] {
+            let hold = Budget::new(Share { node, owner, database: owner }).nothing(&more);
+            assert_eq!(hold.of_database().0, most, "{node} {owner}");
         }
     }
 

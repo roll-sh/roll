@@ -997,6 +997,10 @@ body {
 :root {
   --logo-claude: #d97757;
   --logo-windows: #0078d4;
+  --logo-arch: #1793d1;
+  --logo-ubuntu: #e95420;
+  --logo-debian: #d70a53;
+  --logo-fedora: #51a2da;
   --logo-chatgpt: #10a37f; /* the marketing hero's */
   --logo-gemini: #3186ff;
   --logo-meta: #0082fb;

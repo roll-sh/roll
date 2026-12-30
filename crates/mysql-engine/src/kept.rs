@@ -17,6 +17,12 @@ pub trait Room: Send + Sync {
     /// Nothing yet, to be grown.
     fn hold(&self) -> Hold;
     fn who(&self) -> Who;
+
+    /// The same with a little more, which only the users of the API find: whoever else fills the database, they get in and can
+    /// look who it is.
+    fn beyond(&self) -> Option<Arc<dyn Room>> {
+        None
+    }
 }
 
 /// What an entry of a map or a list takes beside its text, about.
@@ -49,7 +55,7 @@ impl Kept {
     /// Of the statement that the killer ends: a place that is kept for that is kept for this too, and others know that
     /// it goes when the statement does.
     pub(crate) fn of(engine: &crate::engine::Engine, killer: &Killer) -> Kept {
-        Kept::in_place(engine.room.clone(), killer, engine.held.clone())
+        Kept::in_place(killer.room(engine), killer, engine.held.clone())
     }
 
     pub(crate) fn in_place(room: Option<Arc<dyn Room>>, killer: &Killer, all: All) -> Kept {

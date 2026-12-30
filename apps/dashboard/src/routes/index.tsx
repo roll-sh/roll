@@ -13,10 +13,10 @@ import { SandboxPrice } from "@/components/marketing/sandbox-price";
 import { StageHero } from "@/components/marketing/stage-hero";
 import { useMarkStateValue } from "@/components/mark-state";
 import { pageHead } from "@/lib/head";
-import { homeOrApp, signedInHint } from "@/lib/public-pages";
+import { homeOrApp, signedInHint, typedAddress } from "@/lib/public-pages";
 
 export const Route = createFileRoute("/")({
-  beforeLoad: () => homeOrApp(signedInHint()),
+  beforeLoad: () => homeOrApp(signedInHint(), typedAddress()),
   head: () =>
     pageHead({
       description:

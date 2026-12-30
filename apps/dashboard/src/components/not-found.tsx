@@ -4,6 +4,7 @@ import { InFrame } from "@/components/error-page";
 import { Link } from "@/components/link";
 import { PublicShell } from "@/components/repo/public-header";
 import { appHref } from "@/lib/app-path";
+import { useSignedInHere } from "@/lib/signed-in-here";
 import { useReadAgainAsViewer } from "@/lib/viewer";
 
 /**
@@ -19,6 +20,7 @@ export function NotFound() {
 
 function PublicNotFound() {
   const checking = useReadAgainAsViewer();
+  const inside = useSignedInHere();
   return (
     <PublicShell>
       <main className="mx-auto flex w-full max-w-xl flex-col items-center px-4 py-28 text-center">
@@ -36,8 +38,8 @@ function PublicNotFound() {
               renamed); a shared conversation&apos;s link stops working once it&apos;s revoked.
             </p>
             <div className="mt-8 flex gap-2">
-              <Link href="/" className="rounded-lg bg-fg px-3 py-1.5 text-[13px] font-medium text-bg transition hover:opacity-85">
-                roll home
+              <Link href={inside ? appHref() : "/"} className="rounded-lg bg-fg px-3 py-1.5 text-[13px] font-medium text-bg transition hover:opacity-85">
+                {inside ? "Dashboard" : "roll home"}
               </Link>
               <Link
                 href={appHref("/code")}

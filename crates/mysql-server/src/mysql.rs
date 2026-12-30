@@ -94,6 +94,26 @@ impl Room for Others {
     fn who(&self) -> budget::Who {
         self.0.who()
     }
+
+    fn beyond(&self) -> Option<Arc<dyn Room>> {
+        Some(Arc::new(Owners(self.0.clone())))
+    }
+}
+
+/// The memory of a session of one of the API's users.
+struct Owners(Arc<Connections>);
+
+/// So much of it nobody else gets: some thirty small statements.
+const FOR_OWNERS: usize = 8 << 20;
+
+impl Room for Owners {
+    fn hold(&self) -> budget::Hold {
+        self.0.hold_of(&self.who())
+    }
+
+    fn who(&self) -> budget::Who {
+        self.0.who().with_beyond(FOR_OWNERS)
+    }
 }
 
 /// A session's state: what the process list shows of it, with its length in front, and the rest, which
@@ -113,7 +133,7 @@ fn parts(state: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 fn access(start: &Start<'_>) -> Access {
-    Access::Account { host: start.host.into(), id: start.account }
+    Access::Account { host: start.host.into(), id: start.account, owners: start.owners }
 }
 
 impl Database for Served {

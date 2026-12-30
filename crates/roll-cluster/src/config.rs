@@ -48,7 +48,7 @@ pub struct ClusterConfig {
     /// once (4 MiB). Larger or unsized bodies stream, with a single attempt.
     pub forward_buffer: usize,
     /// How many bytes of such bodies, and of those that wait for a key's next owner, this node keeps at
-    /// once (48 MiB). A request that finds no room is sent once: also when its connection closes before
+    /// once (48 MiB). A request that finds no room, or whose body takes long to arrive, is sent once: also when its connection closes before
     /// an answer, which another would be sent again for. Storage has a room of its own beside this one
     /// (`s3_server`'s `NodeConfig::keep`), so a node may hold both amounts.
     pub keep: usize,

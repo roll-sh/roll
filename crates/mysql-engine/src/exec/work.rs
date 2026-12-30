@@ -102,13 +102,13 @@ impl Budget {
 
     /// A part of what the killer's statement may take.
     pub fn of(engine: &crate::engine::Engine, killer: &Killer) -> Arc<Budget> {
-        Budget::with(engine.work.clone(), engine.room.clone(), killer.clone(), Some((engine.held.clone(), engine.turns.clone())))
+        Budget::with(engine.work.clone(), killer.room(engine), killer.clone(), Some((engine.held.clone(), engine.turns.clone())))
     }
 
     /// The store asks the running statement for the room of large values before it reads them.
     pub fn reads(engine: &crate::engine::Engine, killer: &Killer) -> kv_store::Reads {
         // (Not the engine itself: its database has the transaction.)
-        let (work, room, killer) = (engine.work.clone(), engine.room.clone(), killer.clone());
+        let (work, room, killer) = (engine.work.clone(), killer.room(engine), killer.clone());
         let database = (engine.held.clone(), engine.turns.clone());
         kv_store::Reads(Arc::new(move |bytes| {
             let mut c = Charge::new(&Budget::with(work.clone(), room.clone(), killer.clone(), Some(database.clone())));
