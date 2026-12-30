@@ -27,6 +27,8 @@ pub const AMQP_HEADER: [u8; 8] = *b"AMQP\x00\x01\x00\x00";
 pub const SASL_HEADER: [u8; 8] = *b"AMQP\x03\x01\x00\x00";
 /// The smallest max-frame-size a peer may ask for (spec 2.7.1).
 const MIN_MAX_FRAME: u32 = 512;
+/// The largest frame accepted from somebody who hasn't signed in yet.
+const MAX_FRAME_BEFORE_SIGN_IN: u32 = 8192;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// AMQP 1.0 server settings.
@@ -242,7 +244,8 @@ pub async fn serve_connection<S: Stream>(
     config: Config,
 ) -> anyhow::Result<()> {
     let (rd, mut wr) = tokio::io::split(stream);
-    let mut reader = FrameReader { rd, buf: BytesMut::with_capacity(64 * 1024), max: config.max_frame_size.max(MIN_MAX_FRAME) };
+    let max_frame_size = config.max_frame_size.max(MIN_MAX_FRAME);
+    let mut reader = FrameReader { rd, buf: BytesMut::with_capacity(64 * 1024), max: max_frame_size.min(MAX_FRAME_BEFORE_SIGN_IN) };
     if broker.draining.load(Ordering::Relaxed) {
         wr.shutdown().await.ok();
         bail!("draining");
@@ -314,6 +317,7 @@ pub async fn serve_connection<S: Stream>(
             bail!("unsupported AMQP 1.0 protocol header {header:?}");
         }
     };
+    reader.max = max_frame_size;
     send(&mut wr, &AMQP_HEADER).await?;
 
     // ── open ──

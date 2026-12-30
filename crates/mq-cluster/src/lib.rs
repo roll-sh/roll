@@ -725,7 +725,7 @@ impl Cluster {
                 });
             }
             Req::Consume { sub, channel, conn: cid, tag, no_ack, exclusive, priority, credit, .. } => {
-                let args = blobs.into_iter().next().and_then(|mut b| FieldTable::decode(&mut b).ok()).unwrap_or_default();
+                let args = blobs.into_iter().next().and_then(|mut b| FieldTable::decode_stored(&mut b).ok()).unwrap_or_default();
                 let sink = Arc::new(RemoteSink { sub, tx: conn.tx.clone(), credit: AtomicU32::new(credit), paused: owned.paused.clone(), sent: Default::default() });
                 let spec = ConsumerSpec { tag: Arc::from(tag.as_str()), channel, conn: cid, no_ack, exclusive, priority, args, sink: sink.clone() };
                 conn.channels.lock().insert((key.clone(), channel));
@@ -791,7 +791,7 @@ impl Cluster {
                 conn.reply(rpc::ok_frame(id, Value::Null, vec![]));
             }
             Req::Modify { channel, seqs, failed, undeliverable, .. } => {
-                let annotations = blobs.into_iter().next().and_then(|mut b| FieldTable::decode(&mut b).ok()).unwrap_or_default();
+                let annotations = blobs.into_iter().next().and_then(|mut b| FieldTable::decode_stored(&mut b).ok()).unwrap_or_default();
                 let modification = mq_core::queue::Modification { annotations, delivery_failed: failed, undeliverable_here: undeliverable };
                 let _ = q.send(QueueCmd::Modify { channel, seqs, modification: Box::new(modification) }).await;
                 conn.reply(rpc::ok_frame(id, Value::Null, vec![]));
@@ -891,7 +891,7 @@ impl Cluster {
             }
             Req::StreamSubscribe { sub, conn: cid, tag, offset, filtered, match_unfiltered, credit, max_bytes, .. } => {
                 let mut blobs = blobs.into_iter();
-                let properties = blobs.next().and_then(|mut b| FieldTable::decode(&mut b).ok()).unwrap_or_default();
+                let properties = blobs.next().and_then(|mut b| FieldTable::decode_stored(&mut b).ok()).unwrap_or_default();
                 let filters = filtered.then(|| blobs.collect());
                 let Some(broker) = self.broker() else { return };
                 let reg = broker.next_id();

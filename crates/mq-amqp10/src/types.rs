@@ -389,31 +389,57 @@ fn utf8(b: Bytes) -> CodecResult<String> {
     String::from_utf8(b.to_vec()).map_err(|_| CodecError("invalid UTF-8 in string".into()))
 }
 
-impl Value {
-    /// Decode one value from the front of `buf`.
-    pub fn decode(buf: &mut Bytes) -> CodecResult<Value> {
-        decode_value(buf, 0)
+/// How many values may still be made while something is read.
+pub struct Budget(usize);
+
+impl Budget {
+    pub fn of(bytes: usize) -> Budget {
+        Budget(bytes + 64)
+    }
+
+    fn spend(&mut self, n: usize) -> CodecResult<()> {
+        match self.0.checked_sub(n) {
+            Some(left) => {
+                self.0 = left;
+                Ok(())
+            }
+            None => err("AMQP value too large"),
+        }
     }
 }
 
-fn decode_value(buf: &mut Bytes, depth: usize) -> CodecResult<Value> {
+impl Value {
+    /// Decode one value from the front of `buf`.
+    pub fn decode(buf: &mut Bytes) -> CodecResult<Value> {
+        Self::decode_within(buf, &mut Budget::of(buf.len()))
+    }
+
+    /// One of several that share a budget.
+    pub fn decode_within(buf: &mut Bytes, budget: &mut Budget) -> CodecResult<Value> {
+        decode_value(buf, 0, budget)
+    }
+}
+
+fn decode_value(buf: &mut Bytes, depth: usize, budget: &mut Budget) -> CodecResult<Value> {
     need(buf, 1)?;
     let code = buf.get_u8();
     if code == 0x00 {
         if depth > MAX_DEPTH {
             return err("AMQP value nested too deeply");
         }
-        let d = decode_value(buf, depth + 1)?;
-        let v = decode_value(buf, depth + 1)?;
+        budget.spend(1)?;
+        let d = decode_value(buf, depth + 1, budget)?;
+        let v = decode_value(buf, depth + 1, budget)?;
         return Ok(Value::Described(Box::new(d), Box::new(v)));
     }
-    decode_with(code, buf, depth)
+    decode_with(code, buf, depth, budget)
 }
 
-fn decode_with(code: u8, buf: &mut Bytes, depth: usize) -> CodecResult<Value> {
+fn decode_with(code: u8, buf: &mut Bytes, depth: usize, budget: &mut Budget) -> CodecResult<Value> {
     if depth > MAX_DEPTH {
         return err("AMQP value nested too deeply");
     }
+    budget.spend(1)?;
     macro_rules! fixed {
         ($n:expr, $e:expr) => {{
             need(buf, $n)?;
@@ -503,9 +529,9 @@ fn decode_with(code: u8, buf: &mut Bytes, depth: usize) -> CodecResult<Value> {
             if count > body.len() {
                 return err("compound count exceeds its size");
             }
-            let mut items = Vec::with_capacity(count);
+            let mut items = Vec::with_capacity(count.min(64));
             for _ in 0..count {
-                items.push(decode_value(&mut body, depth + 1)?);
+                items.push(decode_value(&mut body, depth + 1, budget)?);
             }
             if code & 0x01 == 0 {
                 Value::List(items)
@@ -534,19 +560,22 @@ fn decode_with(code: u8, buf: &mut Bytes, depth: usize) -> CodecResult<Value> {
             let mut body = take(buf, size)?;
             need(&body, 1)?;
             let mut ctor = body.get_u8();
-            let mut descriptor = None;
+            let (mut descriptor, mut each) = (None, 0);
             if ctor == 0x00 {
-                descriptor = Some(decode_value(&mut body, depth + 1)?);
+                let (before, left) = (body.len(), budget.0);
+                descriptor = Some(decode_value(&mut body, depth + 1, budget)?);
+                each = 1 + (before - body.len()).max(left - budget.0);
                 need(&body, 1)?;
                 ctor = body.get_u8();
             }
             let zero_width = matches!(ctor, 0x40..=0x45);
-            if (zero_width && count > 1 << 20) || (!zero_width && count > body.len()) {
+            if !zero_width && count > body.len() {
                 return err("array count exceeds its size");
             }
-            let mut items = Vec::with_capacity(count.min(4096));
+            let mut items = Vec::with_capacity(count.min(64));
             for _ in 0..count {
-                let v = decode_with(ctor, &mut body, depth + 1)?;
+                budget.spend(each)?;
+                let v = decode_with(ctor, &mut body, depth + 1, budget)?;
                 items.push(match &descriptor {
                     Some(d) => Value::Described(Box::new(d.clone()), Box::new(v)),
                     None => v,
