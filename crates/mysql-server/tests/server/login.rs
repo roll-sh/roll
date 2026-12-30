@@ -70,7 +70,7 @@ async fn a_schema_that_isnt_there_and_a_broken_database_end_the_login() {
     let mut c = Client::with(connect().await, CAPS, "app.my-1", Some("shop")).await.unwrap();
     assert_eq!(c.query("get").await.unwrap()[1], "shop");
     let e = Client::with(connect().await, CAPS, "app.my-broken", None).await.err().unwrap();
-    assert_eq!(error(&e), (1105, "#HY000The database couldn't be opened just now: try again".into()));
+    assert_eq!(error(&e), (1105, "#08S01The database couldn't be opened just now: try again".into()));
     until("nothing is left of the broken one", || !s.node.is_loaded("my-broken")).await;
 }
 

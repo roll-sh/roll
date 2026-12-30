@@ -285,8 +285,9 @@ of every log on a broker go to one shared *stream* first:
 - **Fencing** is unchanged: per-log objects are still put-if-absent at an index, and the new
   owner's fence marker sits after everything copied.
 - Truncation in grouped mode records the new start in memory and writes the `epoch` marker with
-  the next flush, then deletes what was cut. A reopened log may start inside a batch object; reads
-  skip what was cut.
+  the next flush. What was cut is deleted only after that: a log that's opened before starts earlier,
+  and has to find a settled message together with its settle. A reopened log may start inside a batch
+  object; reads skip what was cut.
 
 Requests then grow with brokers and traffic, not with the number of queues: 100 queues each
 appending 5 times cost 500 PUTs one by one, and 105 grouped: a link per queue, written once per

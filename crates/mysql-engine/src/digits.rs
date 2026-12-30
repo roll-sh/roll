@@ -133,15 +133,12 @@ pub fn are_stored(n: &Node) -> bool {
     }
 }
 
-/// What a subquery finds that is asked anew for each row has all its digits: nothing is written down for a DISTINCT or a UNION, each
-/// row is compared by itself, and nothing is grouped. (That a value comes twice makes no difference to IN.) `further`: what is compared
-/// with it goes into a derived table there too, unless that is apart for a reason of its own.
-pub fn with_all(query: &mut Query, further: bool) {
-    if let Op::Distinct { input, .. } = &query.root.op {
-        query.root = Node::clone(input);
+fn write_nothing(n: &mut Node) {
+    if let Op::Distinct { input, .. } = &n.op {
+        *n = Node::clone(input);
     }
     // (Nor for groups without an aggregate, whose rows are their keys.)
-    if let Op::Project { input, .. } = &mut query.root.op {
+    if let Op::Project { input, .. } = &mut n.op {
         let input = if let Op::Filter { input, .. } = &mut Arc::make_mut(input).op { input } else { input };
         if let Op::Aggregate { input: rows, keys, aggregates, rollup: false, .. } = &input.op && aggregates.is_empty() {
             *input = Arc::new(planner::project(Node::clone(rows), keys.clone()));
@@ -150,6 +147,13 @@ pub fn with_all(query: &mut Query, further: bool) {
             *shown = false;
         }
     }
+}
+
+/// What a subquery finds that is asked anew for each row has all its digits: nothing is written down for a DISTINCT or a UNION, each
+/// row is compared by itself, and nothing is grouped. (That a value comes twice makes no difference to IN.) `further`: what is compared
+/// with it goes into a derived table there too, unless that is apart for a reason of its own.
+pub fn with_all(query: &mut Query, further: bool) {
+    write_nothing(&mut query.root);
     if further && let Op::Project { input, exprs } = &mut query.root.op && matches!(exprs[0].kind, ExprKind::Slot(_)) {
         let input = if let Op::Filter { input, .. } = &mut Arc::make_mut(input).op { input } else { input };
         if let Op::Derived { query, shown, .. } = &mut Arc::make_mut(input).op && (!query.apart || takes_conditions(query)) {
@@ -167,6 +171,7 @@ pub fn with_all(query: &mut Query, further: bool) {
         crate::walk::deeper(|| with_all(arm, further));
         // An arm that is made to fit the others.
         if let Op::Project { input, exprs } = &mut arm.root.op && matches!(input.op, Op::Project { .. } | Op::Distinct { .. }) {
+            write_nothing(Arc::make_mut(input));
             for e in exprs.iter_mut().filter(|e| e.ty.kind == Kind::Decimal) {
                 if let ExprKind::Cast(its) = &e.kind && its.ty.kind == Kind::Decimal && matches!(its.kind, ExprKind::Slot(_)) {
                     *e = Expr::clone(its);
