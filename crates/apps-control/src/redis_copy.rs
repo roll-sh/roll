@@ -387,7 +387,7 @@ impl Apps {
         log.stream(Stream::System).line(format!("{} ({}; key by key with DUMP and RESTORE, each with what's left of its time to live)", job.command, IMAGE.split('@').next().unwrap_or(IMAGE)));
         let cancel = CancellationToken::new();
         self.cancels.lock().insert(job.id.clone(), cancel.clone());
-        let (this, live, id, sid) = (self.clone(), live.clone(), job.id.clone(), service.to_string());
+        let (this, live, id, sid, since) = (self.clone(), live.clone(), job.id.clone(), service.to_string(), self.stay(service));
         tokio::spawn(async move {
             let began = std::time::Instant::now();
             let sys = log.stream(Stream::System);
@@ -433,7 +433,9 @@ impl Apps {
             this.running_jobs.lock().remove(&id);
             this.copies.lock().remove(&id);
             let id2 = id.clone();
-            let _ = this.db(move |s| s.finish_job(&id2, status, code)).await;
+            if let Some(end) = this.end_of(&sid, since, status) {
+                let _ = this.db(move |s| s.finish_job(&id2, end, code)).await;
+            }
             this.changed(&sid);
             this.logs.flush().await;
             this.logs.retire(&log_key);
