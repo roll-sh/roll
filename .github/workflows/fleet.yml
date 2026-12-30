@@ -1,115 +1,30 @@
 name: fleet
 
-# roll cloud end to end (scripts/test-fleet.sh): every product through a local fleet of rolld
-# containers behind HAProxy, under load, through a SIGKILL, a rolling restart and a scale-out.
-# Slow (about half an hour with the image's build); run on demand.
+# (A branch for trying only, never to be merged.)
 on:
   workflow_dispatch:
-    inputs:
-      only:
-        description: One part instead of everything. `worker` is roll sqlite's confinement, without the fleet.
-        type: choice
-        options: [everything, worker, fleet]
-        default: everything
 
 concurrency:
   group: fleet-${{ github.ref }}
   cancel-in-progress: true
 
 env:
-  CARGO_PROFILE_DEV_DEBUG: '0'
-  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
   CARGO_INCREMENTAL: '0'
 
 jobs:
-  e2e:
-    # arm64, like the fleet (Graviton).
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
-    env:
-      # The compiler on several threads for roll's own crates, stable Rust still (ci.yml).
-      RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/ci-rustc.sh
-      # The system's linker takes three quarters of an hour for an unoptimised rolld here, and all of
-      # the memory. (mold, the deploy's, ends itself on one: "thunk->size() < max_thunk_size".)
-      RUSTFLAGS: -C link-arg=-fuse-ld=lld
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-      - name: Swap
-        run: scripts/ci-swap.sh
-      - name: Build tools
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libclang-dev lld libcurl4-openssl-dev
-      # Outside Docker, as the deploy builds it (deploy/cloud/Dockerfile, ROLLD_STAGE): its crates
-      # serve the suite's own build below. `scripts/test-fleet.sh` alone builds all of it in Docker.
-      - name: Build rolld
-        run: |
-          # What memory and swap do meanwhile, a line a minute.
-          vmstat -t -S M 60 &
-          cargo build --locked -p rolld --bin rolld -p roll-fetch --bin roll-fetch
-          kill %1
-          mkdir -p deploy/cloud/.prebuilt
-          for b in rolld roll-fetch; do strip --strip-debug -o "deploy/cloud/.prebuilt/$b" "target/debug/$b"; done
-      # The images deploy/cloud/Dockerfile builds from come first, by whichever name they are given.
-      - name: Build the image
-        run: |
-          mapfile -t bases < <(sed -n 's/^ARG \([A-Z]*_IMAGE=.*\)/\1/p' deploy/cloud/Dockerfile)
-          args=()
-          for base in "${bases[@]}"; do
-            image=$(scripts/ci-pull.sh "${base#*=}")
-            args+=(--build-arg "${base%%=*}=$image")
-          done
-          docker build "${args[@]}" --build-arg ROLLD_STAGE=rolld-prebuilt -f deploy/cloud/Dockerfile -t roll-cloud-e2e:dev .
-      # What runs a tenant's SQL, as the kernel sees it in this image: before the suite, so that it answers first.
-      - name: Check roll sqlite's worker
-        run: python3 scripts/check-sqlite-worker.py roll-cloud-e2e:dev
-      - if: ${{ !cancelled() && inputs.only != 'worker' }}
-        run: scripts/test-fleet.sh --no-build
-        env:
-          ROLL_E2E_WORK: ${{ runner.temp }}/fleet
-      - if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fleet-logs
-          path: ${{ runner.temp }}/fleet/fleet.log
-          if-no-files-found: ignore
-  databases:
-    # What keeps a tenant's SQL in its process is written for each processor (sqlite-worker's
-    # confine.rs), and everything before this ran on x86-64: the fleet is arm64.
-    if: inputs.only != 'fleet'
-    runs-on: ubuntu-24.04-arm
+  try:
+    strategy:
+      fail-fast: false
+      matrix:
+        what:
+          - clippy --locked -p agent-proto --all-targets -- -D warnings
+          - test --locked -p agent-proto
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-      - run: cargo test --no-fail-fast -p sqlite-worker -p sqlite-server -p sqlite-control
-      # The confinement again in a container as the fleet's: its user, Docker's seccomp profile, no capability added.
-      # And what the kernel says of a worker fifty times: it was red once, by looking before the worker was up.
-      - name: The confinement, in a container
-        if: ${{ !cancelled() }}
-        run: |
-          confined=$(cargo test --no-run -p sqlite-worker -p sqlite-server -p sqlite-control --message-format=json |
-            jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "confined") | .executable')
-          image=$(sed -n 's/^ARG DEBIAN_IMAGE=//p' deploy/cloud/Dockerfile)
-          image=$(scripts/ci-pull.sh "$image")
-          uname -a && docker info -f '{{.SecurityOptions}}'
-          in_one() { docker run --rm --user 10001:10001 -v "$confined:/confined:ro" "$image" "$@"; }
-          in_one /confined --nocapture --test-threads=2
-          # shellcheck disable=SC2016 # the shell in the container expands them
-          in_one bash -c '
-            for i in $(seq 50); do /confined --exact a_worker_as_the_kernel_sees_it --nocapture >/tmp/said 2>&1 || { cat /tmp/said; echo "red in run $i"; exit 1; }; done; echo "50 of 50"'
-      # roll mysql runs SQL in rolld itself. What bounds it is what it counts, and how deep a statement
-      # may go on its stack, whose frames are of another size here.
-      - if: ${{ !cancelled() }}
-        run: cargo test --no-fail-fast -p mysql-server --test memory
-      - if: ${{ !cancelled() }}
-        run: cargo test --no-fail-fast -p mysql-engine --test deep --test limits
-      - if: ${{ !cancelled() }}
-        run: cargo test --no-fail-fast -p mysql-engine --test deep
-        env:
-          ROLL_STACK: tight
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.99.1", components: clippy }
+      - run: ulimit -n 65535; cargo ${{ matrix.what }}
