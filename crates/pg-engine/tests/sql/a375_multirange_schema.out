@@ -1,0 +1,160 @@
+> create schema a375mr1
+-- CREATE SCHEMA
+
+> create schema a375mr2
+-- CREATE SCHEMA
+
+> create type a375mr1.r as range (subtype = int, multirange_type_name = a375mr2.rm)
+-- CREATE TYPE
+
+> create table a375mr_t (a int, m a375mr2.rm default '{[1,2)}', r a375mr1.r, ms a375mr2.rm[])
+-- CREATE TABLE
+
+> insert into a375mr_t values (1, '{[1,5)}', '[1,3)', '{"{[1,2)}"}')
+-- INSERT 0 1
+
+> create view a375mr_v as select '{[1,9)}'::a375mr2.rm as m, '{}'::a375mr2.rm as e
+-- CREATE VIEW
+
+> create function a375mr_f(a375mr2.rm) returns text language sql as 'select $1::text'
+-- CREATE FUNCTION
+
+> drop type a375mr2.rm
+ERROR 2BP01: cannot drop type a375mr2.rm because type a375mr1.r requires it
+HINT: You can drop type a375mr1.r instead.
+
+> alter type a375mr2.rm set schema a375mr1
+-- ALTER TYPE
+
+> select typname, typnamespace::regnamespace from pg_type where typname in ('r', 'rm', '_r', '_rm') and typnamespace::regnamespace::text like 'a375mr%' order by 1
+typname:name | typnamespace:4089
+_r | a375mr1
+_rm | a375mr1
+r | a375mr1
+rm | a375mr1
+-- SELECT 4
+
+> drop schema a375mr2 cascade
+-- DROP SCHEMA
+
+> select * from a375mr_t
+a:int4 | m:user | r:user | ms:user
+1 | {[1,5)} | [1,3) | {"{[1,2)}"}
+-- SELECT 1
+
+> select * from a375mr_v
+m:user | e:user
+{[1,9)} | {}
+-- SELECT 1
+
+> select a375mr_f('{[3,4)}')
+a375mr_f:text
+{[3,4)}
+-- SELECT 1
+
+> select attname, atttypid::regtype from pg_attribute where attrelid = 'a375mr_t'::regclass and attnum > 0 order by attnum
+attname:name | atttypid:regtype
+a | integer
+m | a375mr1.rm
+r | a375mr1.r
+ms | a375mr1.rm[]
+-- SELECT 4
+
+> select pg_get_viewdef('a375mr_v'::regclass)
+pg_get_viewdef:text
+ SELECT '{[1,9)}'::a375mr1.rm AS m,
+    '{}'::a375mr1.rm AS e;
+-- SELECT 1
+
+> select 'a375mr_f'::regproc::regprocedure
+regprocedure:2202
+a375mr_f(a375mr1.rm)
+-- SELECT 1
+
+> alter type a375mr1.rm rename to rn
+-- ALTER TYPE
+
+> select attname, atttypid::regtype from pg_attribute where attrelid = 'a375mr_t'::regclass and attnum > 0 order by attnum
+attname:name | atttypid:regtype
+a | integer
+m | a375mr1.rn
+r | a375mr1.r
+ms | a375mr1.rn[]
+-- SELECT 4
+
+> select pg_get_viewdef('a375mr_v'::regclass)
+pg_get_viewdef:text
+ SELECT '{[1,9)}'::a375mr1.rn AS m,
+    '{}'::a375mr1.rn AS e;
+-- SELECT 1
+
+> insert into a375mr_t (a, m) values (2, '{[7,8)}'::a375mr1.rn) returning *
+a:int4 | m:user | r:user | ms:user
+2 | {[7,8)} | NULL | NULL
+-- INSERT 0 1
+
+> select '{[1,2)}'::a375mr1.rm
+ERROR 42704: type "a375mr1.rm" does not exist (at 19)
+
+> create schema a375mr3
+-- CREATE SCHEMA
+
+> alter type a375mr1.r set schema a375mr3
+-- ALTER TYPE
+
+> select typname, typnamespace::regnamespace from pg_type where typname in ('r', 'rn', '_r', '_rn') and typnamespace::regnamespace::text like 'a375mr%' order by 1
+typname:name | typnamespace:4089
+_r | a375mr3
+_rn | a375mr1
+r | a375mr3
+rn | a375mr1
+-- SELECT 4
+
+> alter type a375mr1.rn set schema a375mr3
+-- ALTER TYPE
+
+> alter type a375mr3.rn set schema a375mr3
+-- ALTER TYPE
+
+> select '{[1,4)}'::a375mr3.rn, * from a375mr_t
+rn:user | a:int4 | m:user | r:user | ms:user
+{[1,4)} | 1 | {[1,5)} | [1,3) | {"{[1,2)}"}
+{[1,4)} | 2 | {[7,8)} | NULL | NULL
+-- SELECT 2
+
+> create type a375mr3.taken as enum ('x')
+-- CREATE TYPE
+
+> create schema a375mr4
+-- CREATE SCHEMA
+
+> create type a375mr4.rn as enum ('y')
+-- CREATE TYPE
+
+> alter type a375mr3.rn rename to taken
+ERROR 42710: type "taken" already exists
+
+> alter type a375mr3.rn set schema a375mr4
+ERROR 42710: type "rn" already exists in schema "a375mr4"
+
+> alter type a375mr3.rn owner to current_user
+ERROR 42809: cannot alter multirange type a375mr3.rn
+HINT: You can alter type a375mr3.r, which will alter the multirange type as well.
+
+> set client_min_messages = error
+-- SET
+
+> drop type a375mr3.r cascade
+-- DROP TYPE
+
+> select attname from pg_attribute where attrelid = 'a375mr_t'::regclass and attnum > 0 and not attisdropped
+attname:name
+a
+-- SELECT 1
+
+> drop table a375mr_t
+-- DROP TABLE
+
+> drop schema a375mr1, a375mr3, a375mr4 cascade
+-- DROP SCHEMA
+
