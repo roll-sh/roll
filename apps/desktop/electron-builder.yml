@@ -58,7 +58,7 @@ nsis:
   buildUniversalInstaller: false
 linux:
   icon: resources/icons/icon.png
-  target: [AppImage, deb]
+  target: [AppImage, deb, rpm, pacman]
   category: Development
   synopsis: roll agents on this machine
   description: The roll agents canvas, with this machine's agent daemon.
@@ -69,6 +69,13 @@ linux:
       StartupWMClass: roll
 deb:
   packageName: roll-desktop
+rpm:
+  packageName: roll-desktop
+pacman:
+  packageName: roll-desktop
+  # electron-builder's own list names packages Arch has dropped (http-parser, libappindicator-gtk3),
+  # so pacman would refuse the app. These are what Electron links to and what the app opens.
+  depends: [alsa-lib, at-spi2-core, gtk3, libcups, libnotify, libsecret, libxss, libxtst, mesa, nss, xdg-utils]
 # Where installed apps look for a newer version (scripts/feed.ts; src/main/updater.ts has the same
 # address). Nothing is published from here: the release workflow does that.
 publish:
