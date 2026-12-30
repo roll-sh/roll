@@ -45,7 +45,9 @@ async fn plain(url: &str) -> Conn {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h1_a_client_hangs_up() {
-    let server = ours::Server::start().await;
+    // (With a place on the disk for large changes, as in rolld: without one an ALTER of a large table is refused with 1197.)
+    let disk = tempfile::tempdir().unwrap();
+    let server = ours::Server::on([("root", "root", false)], kv_store::StoreOptions { spill_dir: Some(disk.path().into()), ..Default::default() }).await;
     let address = server.url.rsplit('@').next().unwrap().to_string();
     let mut c = plain(&server.url).await;
     for q in ["SET cte_max_recursion_depth = 1000000", "CREATE TABLE t (id INT PRIMARY KEY, n INT, s VARCHAR(100))", "INSERT INTO t WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 7500) SELECT n, n % 1000, CONCAT('some text of row ', n) FROM q",
