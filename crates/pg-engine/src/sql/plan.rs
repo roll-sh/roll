@@ -1895,6 +1895,26 @@ pub struct SqlFnCustom {
     pub arg_types: Vec<DataType>,
     /// The call's input collation, its parameters' collation.
     pub coll: Option<String>,
+    /// What the names in the statement were bound as: the session keeps them once it runs (`kept_names`).
+    pub(crate) names: Option<Arc<crate::session::kept_names::Analysis>>,
+    /// Which session, over which catalog, was seen to have these.
+    pub seen: Seen,
+}
+
+#[derive(Default)]
+pub struct Seen(pub std::sync::atomic::AtomicU64);
+
+/// (Plans are compared by their Debug text: `litplan::same_plan`.)
+impl std::fmt::Debug for Seen {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Seen")
+    }
+}
+
+impl Clone for Seen {
+    fn clone(&self) -> Seen {
+        Seen::default()
+    }
 }
 
 /// Which binder wrapping a SQL function's body takes (`Binder::sql_fn_body`).

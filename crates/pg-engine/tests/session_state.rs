@@ -885,6 +885,68 @@ fn a_constraint_with_an_index_isnt_added_under_a_writer() {
     });
 }
 
+/// Sessions of one thread, which take each other's plans: one that ran them before another table and another function took the names goes on
+/// with the first ones, reading and writing, one that begins after that has the others, whoever runs them first.
+#[test]
+fn sessions_of_one_thread_keep_their_own_tables() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        let session = |pid| {
+            let mut s = e.connect(pid, "postgres", "postgres", "t").unwrap();
+            s.query("SET search_path = s1, s2").unwrap();
+            s
+        };
+        let mut old = e.connect(1, "postgres", "postgres", "t").unwrap();
+        old.query("CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE TABLE s2.k (i int); INSERT INTO s2.k VALUES (1); SET search_path = s1, s2").unwrap();
+        old.query("CREATE FUNCTION s2.h(bigint) RETURNS text LANGUAGE sql VOLATILE AS $$ SELECT 'first' $$").unwrap();
+        old.query("CREATE FUNCTION s2.one() RETURNS text LANGUAGE sql STABLE AS $$ SELECT max(i)::text FROM k $$").unwrap();
+        old.query("CREATE FUNCTION s2.arg(int) RETURNS text LANGUAGE sql STABLE AS $$ SELECT max(i)::text FROM k WHERE i >= $1 $$").unwrap();
+        old.query("CREATE FUNCTION s2.rows() RETURNS SETOF k LANGUAGE sql STABLE AS $$ SELECT i FROM k $$").unwrap();
+        old.query("CREATE FUNCTION s2.two() RETURNS text LANGUAGE sql VOLATILE AS $$ SELECT 1; SELECT max(i) || h(1) FROM k $$").unwrap();
+        old.query("CREATE FUNCTION s2.pl() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN (SELECT max(i) FROM k) || h(1); END $$").unwrap();
+        old.query("CREATE FUNCTION s2.ins() RETURNS void LANGUAGE plpgsql AS $$ BEGIN INSERT INTO k VALUES (0); END $$").unwrap();
+        old.query("CREATE PROCEDURE s2.pr() LANGUAGE sql AS $$ INSERT INTO k VALUES (0) $$").unwrap();
+        // (`rows` is merged into its query, which is analyzed each time it is sent: the table that is meant now, but in a prepared one.)
+        let asked = ["one()", "arg(0)", "two()", "pl()", "one()"];
+        let answers = |s: &mut Session| asked.map(|f| run(s, &format!("SELECT {f}")).lines().nth(2).unwrap_or_default().to_string());
+        let writes = |s: &mut Session| {
+            let counts = |s: &mut Session| ["s1.k", "s2.k"].map(|t| run(s, &format!("SELECT count(*) FROM {t}")).lines().nth(2).and_then(|n| n.trim().parse::<i32>().ok()).unwrap_or(0));
+            let before = counts(s);
+            s.query("SELECT ins()").unwrap();
+            s.query("CALL pr()").unwrap();
+            let after = counts(s);
+            [after[0] - before[0], after[1] - before[1]]
+        };
+        let first = ["1", "1", "1first", "1first", "1"].map(String::from);
+        let other = ["7", "7", "7other", "7other", "7"].map(String::from);
+        old.query("PREPARE p AS SELECT i FROM rows() WHERE i > 0; PREPARE never AS SELECT i FROM rows() WHERE i > 0").unwrap();
+        assert!(run(&mut old, "EXECUTE p").contains("\n1\n"));
+        assert_eq!((answers(&mut old), writes(&mut old)), (first.clone(), [0, 2]));
+        // (By the plans that the first one made.)
+        let mut beside = session(4);
+        assert_eq!((answers(&mut beside), writes(&mut beside)), (first.clone(), [0, 2]));
+        old.query("CREATE TABLE s1.k (i int); INSERT INTO s1.k VALUES (7); CREATE FUNCTION s1.h(int) RETURNS text LANGUAGE sql VOLATILE AS $$ SELECT 'other' $$").unwrap();
+        // (The new one first, then in turns.)
+        let mut new = session(2);
+        for round in 0..3 {
+            assert_eq!((answers(&mut new), writes(&mut new)), (other.clone(), [2, 0]), "a session that begins now, {round}");
+            assert_eq!((answers(&mut old), writes(&mut old)), (first.clone(), [0, 2]), "one that ran them before, {round}");
+            assert_eq!((answers(&mut beside), writes(&mut beside)), (first.clone(), [0, 2]), "another that ran them before, {round}");
+            assert!(run(&mut old, "EXECUTE p").contains("\n1\n"), "planned before, {round}");
+            assert!(run(&mut old, "EXECUTE never").contains("\n7\n"), "planned now, {round}");
+        }
+        old.query("CREATE TABLE unrelated (i int)").unwrap();
+        let mut third = session(3);
+        assert_eq!((answers(&mut old), answers(&mut third), answers(&mut new)), (first.clone(), other.clone(), other.clone()));
+        // (All of its statements are analyzed anew.)
+        old.query("DISCARD PLANS").unwrap();
+        assert_eq!((answers(&mut old), answers(&mut beside)), (other, first));
+        drop((old, new, third, beside));
+        e.shutdown();
+    });
+}
+
 /// Two sessions of one thread, whose PL/pgSQL plans are the thread's: the one that ran the function before a type took a name goes on with
 /// what the name meant, a new one has the new type, whoever runs it first after that.
 #[test]

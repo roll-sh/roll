@@ -1020,11 +1020,12 @@ impl Session {
         c: &pb::CallStmt,
         params: &[Value],
         types: &[DataType],
+        names: Option<&Arc<super::kept_names::KeptNames>>,
     ) -> Result<QueryResult> {
         let atomic = self.atomic();
         self.with_ctx(params, |ctx| {
             let (f, args) = if types.len() == params.len() {
-                bind_call_typed(ctx, c, types)?
+                bind_call_typed(ctx, c, types, names.map(|n| (n, 0)))?
             } else {
                 bind_call(ctx, c, params)?
             };
@@ -1267,6 +1268,7 @@ impl Session {
                     }
                 }
                 self.state.pl_names.borrow().values().for_each(|n| n.1.discard());
+                self.state.names_of.set(super::kept_names::next_of());
                 Ok(QueryResult::command("DISCARD PLANS"))
             }
             M::DiscardSequences => {
@@ -1463,14 +1465,16 @@ pub(crate) fn bind_call(
             .iter()
             .map(crate::types::cast::value_type)
             .collect::<Vec<_>>(),
+        None,
     )
 }
 
-/// `bind_call` with parameters of the given types.
+/// `bind_call` with parameters of the given types; `names`: those of a CALL that is kept, and its place there.
 pub(crate) fn bind_call_typed(
     ctx: &crate::exec::ExecCtx,
     c: &pb::CallStmt,
     params: &[DataType],
+    names: Option<(&Arc<super::kept_names::KeptNames>, usize)>,
 ) -> Result<(Arc<crate::catalog::Function>, Vec<crate::sql::expr::Expr>)> {
     let fc = c
         .funccall
@@ -1491,12 +1495,17 @@ pub(crate) fn bind_call_typed(
         }
     };
     let bind = |ctx: &crate::exec::ExecCtx| {
+        let binding = names.map(|(n, at)| n.begin(at, &ctx.catalog(), &ctx.search_path));
+        let _names = super::kept_names::keep(binding.clone());
         let mut b = Binder::new(ctx, params.to_vec());
         // The arguments are evaluated when it runs (an output argument's never is).
         b.unplanned = true;
         let r = b
             .resolve_routine(schema, name, &fc.args, fc.func_variadic, fc.location, true)?
             .expect("CALL resolves or fails");
+        if let Some(n) = binding {
+            n.done(&ctx.catalog(), Some(&b.perms));
+        }
         Ok((r, b.perms))
     };
     let (r, perms) = crate::sql::binder::perms::locked(ctx, bind(ctx)?, |m| &m.1, bind)?;

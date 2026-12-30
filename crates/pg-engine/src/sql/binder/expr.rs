@@ -6236,7 +6236,7 @@ impl Binder<'_, '_> {
             return match d.answer(&ask)? {
                 Answer::Yes => {
                     let target = self.named_type(&tn)?;
-                    self.cast_call(name, e, target, true)
+                    self.cast_call(None, name, e, target, true)
                 }
                 _ => Ok(None),
             };
@@ -6252,8 +6252,8 @@ impl Binder<'_, '_> {
             return Ok(None);
         };
         let e = self.bind_expr(arg)?;
-        let ask = Ask::CastCall { schema, name: name.to_string(), from: self.ask_input(&e) };
-        let r = self.cast_call(name, e, target, false)?;
+        let ask = Ask::CastCall { schema: schema.clone(), name: name.to_string(), from: self.ask_input(&e) };
+        let r = self.cast_call(schema.as_deref(), name, e, target, false)?;
         if r.is_some() && matches!(self.mode, Mode::Record(_)) {
             self.named_type(&tn)?;
         }
@@ -6262,18 +6262,19 @@ impl Binder<'_, '_> {
     }
 
     /// `func_style_coercion`'s cast of `e` to `target` (`decided`: it was one when the definition was made).
-    fn cast_call(&mut self, name: &str, e: Expr, (target, domain): (DataType, Option<u32>), decided: bool) -> Result<Option<Expr>> {
+    fn cast_call(&mut self, schema: Option<&str>, name: &str, e: Expr, (target, domain): (DataType, Option<u32>), decided: bool) -> Result<Option<Expr>> {
         let from = e.ty();
+        // (In a statement that is kept: those that were there.)
+        let kept = if matches!(self.mode, super::decisions::Mode::Free) { crate::session::kept_names::kept_routines(self.names_path(), schema, name) } else { None };
         let exact = |t: &DataType| t.oid() == from.oid() && (t.oid() != 0 || *t == from);
         if !decided && (func::registry()
             .funcs
             .get(name)
             .is_some_and(|c| c.iter().any(|d| d.args.len() == 1 && exact(&d.args[0])))
-            || self
-                .cat
-                .functions
-                .values()
-                .any(|u| u.name == name && u.args.len() == 1 && exact(&u.args[0].1)))
+            || match &kept {
+                Some(r) => r.users.iter().any(|u| u.args.len() == 1 && exact(&u.args[0].1)),
+                None => self.cat.functions.values().any(|u| u.name == name && u.args.len() == 1 && exact(&u.args[0].1)),
+            })
         {
             return Ok(None);
         }
@@ -6332,7 +6333,7 @@ impl Binder<'_, '_> {
             let r = self.cat.ranges.values().find(|r| r.oid == *oid).ok_or_else(|| gone("type", *oid))?;
             return Ok(Some(self.constructors_of(r, name)));
         }
-        let found = self.search_constructor(schema, name)?;
+        let found = self.routines_called(schema, name)?.range.and_then(|oid| self.cat.ranges.values().find(|r| r.oid == oid).cloned());
         if matches!(self.mode, Mode::Record(_)) {
             self.write_down(ask(), found.as_ref().map_or(Answer::Nothing, |r| Answer::User(r.oid)))?;
         }
@@ -6349,16 +6350,13 @@ impl Binder<'_, '_> {
         func::range::user_constructors(&r.range_type(), (&names.0, &names.1), &r.fn_oids, name)
     }
 
-    fn search_constructor(&self, schema: Option<&str>, name: &str) -> Result<Option<Arc<crate::catalog::RangeDef>>> {
-        if self.cat.ranges.is_empty() {
-            return Ok(None);
+    /// What a call of `name` may mean, besides the built-ins. (In a statement that is kept: what it might have when it was first analyzed.)
+    pub(crate) fn routines_called(&self, schema: Option<&str>, name: &str) -> Result<Arc<crate::session::kept_names::Routines>> {
+        let find = || routines_on(&self.cat, self.names_path(), schema, name);
+        match &self.mode {
+            super::decisions::Mode::Free => crate::session::kept_names::routines(self.names_path(), schema, name, find),
+            _ => find().map(Arc::new),
         }
-        let schemas = self.names_path().routine_schemas(&self.cat, schema)?;
-        let called = |r: &crate::catalog::RangeDef| {
-            let (c, m) = Self::constructor_names(r);
-            c == name || m == name
-        };
-        Ok(schemas.iter().find_map(|s| self.cat.ranges.values().find(|r| r.schema == *s && called(r)).cloned()))
     }
 
     /// `resolve_call` among `cands` instead of the built-ins.
@@ -6623,13 +6621,7 @@ impl Binder<'_, '_> {
         schema: Option<&str>,
         name: &str,
     ) -> Result<Vec<Arc<crate::catalog::Function>>> {
-        let schemas = self.names_path().routine_schemas(&self.cat, schema)?;
-        Ok(self
-            .cat
-            .functions_named(name)
-            .filter(|f| f.agg.is_some() && schemas.contains(&f.schema))
-            .cloned()
-            .collect())
+        Ok(self.routines_called(schema, name)?.users.iter().filter(|f| f.agg.is_some()).cloned().collect())
     }
 
     fn bind_agg_call(
@@ -7893,7 +7885,8 @@ impl Binder<'_, '_> {
         if let Mode::Stored(d) = &self.mode {
             return Ok(*d.answer(&ask())? == Answer::Yes);
         }
-        let found = self.cat.functions_named(name).any(|u| u.language == "internal" && u.body.starts_with("window_"));
+        let window = |u: &crate::catalog::Function| u.language == "internal" && u.body.starts_with("window_");
+        let found = self.cat.functions_named(name).any(|u| window(u)) && self.routines_called(schema, name)?.users.iter().any(|u| window(u));
         if matches!(self.mode, Mode::Record(_)) {
             self.write_down(ask(), if found { Answer::Yes } else { Answer::Nothing })?;
         }
@@ -8564,7 +8557,8 @@ impl Binder<'_, '_> {
         let mut cands: Vec<Arc<crate::catalog::Function>> = if stored {
             Vec::new()
         } else {
-            self.cat.functions_named(name).filter(|fx| fx.agg.is_none() && schemas.contains(&fx.schema)).cloned().collect()
+            let called = self.routines_called(schema, name).map_err(|e| with_pos(e, loc))?;
+            called.users.iter().filter(|f| f.agg.is_none()).cloned().collect()
         };
         let named = super::decisions::Ask::Users { schema: schema.map(str::to_string), name: name.to_string() };
         let any = match &self.mode {
@@ -9179,8 +9173,10 @@ impl Binder<'_, '_> {
             crate::catalog::planepoch::note_sql_body();
         }
         let by_statement = std::mem::take(&mut self.sql_fn_statement);
-        // (A body that is merged into the query is read as that is planned.)
-        let _names = (!by_statement).then(|| crate::session::kept_names::keep(None));
+        let own = self.body_names.take();
+        let merged = own.is_none() && !by_statement;
+        let _own = own.is_some().then(|| crate::session::kept_names::keep(own));
+        let _merged = merged.then(|| crate::session::kept_names::merged(fdef.oid));
         let inline = std::mem::take(&mut self.inline_body);
         let row = std::mem::take(&mut self.call_row);
         if std::mem::take(&mut self.body_here) {
@@ -10465,8 +10461,16 @@ impl Binder<'_, '_> {
                 // (What fails to fold in it is the call's to raise, not this statement's.)
                 // (Not where planning evaluates the call: then it is.)
                 let folds = self.fold_err.as_mut().filter(|_| !c.fold).map(std::mem::take);
+                let names = crate::plpgsql::sql_fn_names(self.ctx, f).map(|n| {
+                    use crate::session::kept_names::Bodies;
+                    // (With arguments, it isn't known here whether its generic plan has been made.)
+                    n.begin_plan(0, &self.cat, self.names_path(), if f.args.is_empty() { Bodies::Kept } else { Bodies::First })
+                });
+                self.body_names = names.clone();
                 let r = self.ctx.sess.framed(sql_fn_frame(f, c.analyze), |_| run(self));
+                self.body_names = None;
                 self.fn_perms = Some(std::mem::replace(&mut self.perms, outer));
+                self.fn_names = names.and_then(|n| n.not_run(&self.cat, self.fn_perms.as_ref()?));
                 if let Some(folds) = folds {
                     self.fn_folds = self.fold_err.replace(folds);
                 }
@@ -10492,6 +10496,7 @@ impl Binder<'_, '_> {
         place: Option<(crate::sql::plan::SqlFnPlace, &[Expr])>,
     ) -> Plan {
         let mut perms = self.fn_perms.take();
+        let names = self.fn_names.take();
         let folds = self.fn_folds.take().filter(|l| !l.is_empty()).map(|l| Arc::new(crate::sql::plan::Folds::new(l)));
         // (Kept by the calling statement, whose plan it is a part of.)
         let inner = perms.as_mut().map(|p| std::mem::take(&mut p.folds)).unwrap_or_default();
@@ -10526,6 +10531,8 @@ impl Binder<'_, '_> {
                             place,
                             arg_types: args.iter().map(Expr::ty).collect(),
                             coll: self.passed_collation(f, args),
+                            names,
+                            seen: Default::default(),
                         })
                     });
                 Plan::Context {
@@ -10556,8 +10563,10 @@ impl Binder<'_, '_> {
         use crate::sql::plan::SqlFnPlace;
         let f = &*c.func;
         let consts = argument_values(&ctx.catalog(), f, args, &c.arg_types, c.coll.as_deref());
+        let names = crate::plpgsql::sql_fn_names(ctx, f).map(|n| n.begin(0, &ctx.catalog(), &ctx.search_path));
         let mut b = Binder::new(ctx, Vec::new());
         b.sql_fn_statement = true;
+        b.body_names = names.clone();
         b.known_folds = known;
         let prev = b.fold_err.replace(Vec::new());
         b.fold_args = true;
@@ -10571,6 +10580,9 @@ impl Binder<'_, '_> {
         };
         let pending = std::mem::replace(&mut b.fold_err, prev).unwrap_or_default();
         let (plan, _) = r?;
+        if let Some(n) = names {
+            n.done(&b.cat, Some(&b.perms));
+        }
         if !pending.is_empty()
             && let Some(e) = super::fold::first_error(&super::settled(&plan), &pending, ctx)
         {
@@ -12003,4 +12015,16 @@ fn pushed_to(e: &Expr, x: u32) -> bool {
         i @ Expr::Array(..) => pushed_to(i, x),
         _ => false,
     }))
+}
+
+/// The users' routines named `name` in `schema`, or in those that `path` searches for one, and the range type with a constructor so named.
+pub(crate) fn routines_on(cat: &crate::catalog::Catalog, path: &crate::catalog::names::SearchPath, schema: Option<&str>, name: &str) -> Result<crate::session::kept_names::Routines> {
+    let schemas = path.routine_schemas(cat, schema)?;
+    let users = cat.functions_named(name).filter(|f| schemas.contains(&f.schema)).cloned().collect();
+    let called = |r: &crate::catalog::RangeDef| {
+        let (c, m) = Binder::constructor_names(r);
+        c == name || m == name
+    };
+    let range = schemas.iter().filter(|_| !cat.ranges.is_empty()).find_map(|s| cat.ranges.values().find(|r| r.schema == *s && called(r)));
+    Ok(crate::session::kept_names::Routines { users, range: range.map(|r| r.oid) })
 }

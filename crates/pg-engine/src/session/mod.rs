@@ -135,6 +135,12 @@ enum Counted {
     First,
 }
 
+impl PlanUses {
+    fn bodies(&self) -> kept_names::Bodies {
+        if self.generic > 0 { kept_names::Bodies::Kept } else { kept_names::Bodies::First }
+    }
+}
+
 /// How often a prepared statement ran a generic plan and a custom one (bound with its
 /// parameters' values as constants), and the result types of the last custom one.
 #[derive(Default)]
@@ -173,7 +179,7 @@ struct PlanUses {
     /// it, and their plan is the generic one whichever it chooses.
     uncosted: Vec<(Arc<BoundQuery>, Vec<Value>)>,
     unnamed: bool,
-    /// Of a statement that is kept (PREPARE, a Parse message): what its types' names meant when it was analyzed.
+    /// Of a statement that is kept (PREPARE, a Parse message): what its names meant when it was analyzed.
     names: Option<Arc<kept_names::KeptNames>>,
     /// Whether a custom plan folds parameter values into constants that may fail
     /// (`fold::param_folds` of the generic binding), found at the first Bind with values.
@@ -2127,7 +2133,10 @@ impl Session {
                 })?;
                 done(QueryResult::command("DO"))
             }
-            NodeEnum::CallStmt(c) => done(self.call_stmt(c, params, &p.param_types)?),
+            NodeEnum::CallStmt(c) => {
+                let names = p.plans.lock().names.clone();
+                done(self.call_stmt(c, params, &p.param_types, names.as_ref())?)
+            }
             NodeEnum::AlterSystemStmt(s) => {
                 if self.in_block() {
                     return Err(Error::new(
@@ -2256,8 +2265,9 @@ impl Session {
         let keep_unplanned = self.infer_params && !cursor;
         let defer_procs = self.defer_procs;
         let names = p.plans.lock().names.clone();
+        let bodies = p.plans.lock().bodies();
         let (bound, named) = crate::catalog::planepoch::naming(|| self.with_ctx_path(params, Some(path.clone()), |ctx| {
-            let binding = names.map(|n| n.begin(0, &ctx.catalog(), &ctx.search_path));
+            let binding = names.map(|n| n.begin_plan(0, &ctx.catalog(), &ctx.search_path, bodies));
             let _names = kept_names::keep(binding.clone());
             let mut b = Binder::new(ctx, types);
             b.no_params = no_params;
@@ -2372,10 +2382,11 @@ impl Session {
         let version = self.txn.as_ref().unwrap().borrow().catalog_version();
         let notices = self.notices.len();
         let names = p.plans.lock().names.clone();
+        let bodies = p.plans.lock().bodies();
         let own = crate::exec::collected_notices(|| {
             crate::sql::literals::uncounted(|| {
                 self.with_ctx_path(params, Some(path), |ctx| {
-                    let _names = kept_names::keep(names.map(|n| n.begin(0, &ctx.catalog(), &ctx.search_path)));
+                    let _names = kept_names::keep(names.map(|n| n.begin_plan(0, &ctx.catalog(), &ctx.search_path, bodies)));
                     let mut b = Binder::new(ctx, types);
                     (b.no_params, b.param_domains) = (no_params, domains);
                     b.bind_statement(stmt)
@@ -3336,7 +3347,10 @@ impl Session {
                 p.param_types.push(DataType::Unknown);
             }
             let types = p.param_types.clone();
+            let names = p.plans.lock().names.clone();
             let inferred = self.with_ctx(&[], |ctx| {
+                let binding = names.map(|n| n.begin(0, &ctx.catalog(), &ctx.search_path));
+                let _names = kept_names::keep(binding.clone());
                 let mut b = crate::sql::binder::Binder::new(ctx, types);
                 let fc = c
                     .funccall
@@ -3348,6 +3362,9 @@ impl Session {
                     _ => (None, fname.last().map(String::as_str).unwrap_or("")),
                 };
                 b.resolve_routine(schema, name, &fc.args, fc.func_variadic, fc.location, true)?;
+                if let Some(n) = binding {
+                    n.done(&ctx.catalog(), Some(&b.perms));
+                }
                 Ok(b.params)
             })?;
             p.param_types = inferred
@@ -3505,9 +3522,10 @@ impl Session {
                 Some(NodeEnum::CallStmt(c)) => {
                     // A procedure with output parameters returns them as one row.
                     let nulls: Vec<Value> = vec![Value::Null; p.param_types.len()];
+                    let names = p.plans.lock().names.clone();
                     let f = self
                         .with_ctx(&nulls, |ctx| {
-                            utility::bind_call_typed(ctx, c, &p.param_types)
+                            utility::bind_call_typed(ctx, c, &p.param_types, names.as_ref().map(|n| (n, 0)))
                         })?
                         .0;
                     Ok((!f.out_cols.is_empty()).then(|| {

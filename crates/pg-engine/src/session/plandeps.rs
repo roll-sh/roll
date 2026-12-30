@@ -8,7 +8,7 @@
 //! (`Binder::proc_memo`), so the calls (their NOTICEs) don't run again.
 
 use crate::catalog::{Catalog, ColStats, Function, Index, Operator, Policy, RelStats, Schema, Sequence, Table, Trigger, ViewDef};
-use crate::catalog::acl::ObjAcl;
+use crate::catalog::acl::{Acl, ObjAcl, ObjKind};
 use crate::catalog::planepoch::Named;
 use crate::sql::binder::BoundQuery;
 use crate::sql::binder::perms::Perms;
@@ -16,7 +16,8 @@ use crate::txn::locks::LockMode;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// The state of one relation the plan reads, as its relcache entry would see it.
+/// The state of one relation the plan reads, as its relcache entry would see it. (Not its columns' statistics: ANALYZE resets the entry
+/// where it changes the pg_class row.)
 struct Rel {
     table: Option<Arc<Table>>,
     view: Option<Arc<ViewDef>>,
@@ -24,7 +25,6 @@ struct Rel {
     seq: Option<Arc<Sequence>>,
     stats: Option<RelStats>,
     filenode: Option<u32>,
-    cols: Option<std::sync::Arc<Vec<ColStats>>>,
     acl: Vec<ObjAcl>,
     policies: Vec<Arc<Policy>>,
     triggers: Vec<Arc<Trigger>>,
@@ -51,7 +51,6 @@ impl Rel {
             seq: cat.sequences.get(&oid).cloned(),
             stats: cat.relstats.get(&oid).copied(),
             filenode: cat.filenodes.get(&oid).copied(),
-            cols: cat.colstats.get(&oid).cloned(),
             acl: cat.acls.iter().filter(|a| a.oid == oid).cloned().collect(),
             policies: cat.policies.values().filter(|p| p.table == oid).cloned().collect(),
             triggers: cat.triggers.values().filter(|t| t.table == oid).cloned().collect(),
@@ -65,7 +64,6 @@ impl Rel {
             && same(&self.seq, &o.seq)
             && self.stats == o.stats
             && self.filenode == o.filenode
-            && self.cols == o.cols
             && self.acl == o.acl
             && same_all(&self.policies, &o.policies)
             && same_all(&self.triggers, &o.triggers)
@@ -75,7 +73,7 @@ impl Rel {
 /// A plan's invalidation items at one catalog version.
 pub(crate) struct Deps {
     rels: Vec<(u32, Rel)>,
-    funcs: Vec<(u32, Option<Arc<Function>>)>,
+    funcs: Vec<(u32, Option<Arc<Function>>, Option<Acl>)>,
     every: Arc<Every>,
 }
 
@@ -109,7 +107,12 @@ impl Deps {
 
     /// `of` a plan with `perms`; `ran`: the functions planning ran.
     pub(super) fn of_perms(cat: &Catalog, perms: &Perms, ran: impl IntoIterator<Item = u32>) -> Deps {
-        let mut rels: Vec<u32> = perms.locks.iter().map(|(o, _)| *o).chain(perms.rels.iter().map(|r| r.oid)).collect();
+        Deps::of_perms_and(cat, perms, ran, [])
+    }
+
+    /// `of_perms`, and of relations `named` besides.
+    pub(super) fn of_perms_and(cat: &Catalog, perms: &Perms, ran: impl IntoIterator<Item = u32>, named: impl IntoIterator<Item = u32>) -> Deps {
+        let mut rels: Vec<u32> = perms.locks.iter().map(|(o, _)| *o).chain(perms.rels.iter().map(|r| r.oid)).chain(named).collect();
         rels.sort_unstable();
         rels.dedup();
         let mut funcs: Vec<u32> = perms.funcs.clone();
@@ -118,7 +121,7 @@ impl Deps {
         funcs.dedup();
         Deps {
             rels: rels.into_iter().map(|o| (o, Rel::of(cat, o))).collect(),
-            funcs: funcs.into_iter().map(|f| (f, cat.functions.get(&f).cloned())).collect(),
+            funcs: funcs.into_iter().map(|f| (f, cat.functions.get(&f).cloned(), cat.acl(ObjKind::Function, f, 0).cloned())).collect(),
             every: Every::of(cat),
         }
     }
@@ -126,7 +129,7 @@ impl Deps {
     /// Whether a plan with these items is still valid in catalog `cat`.
     pub(super) fn hold(&self, cat: &Catalog) -> bool {
         self.every.same(cat)
-            && self.funcs.iter().all(|(f, d)| same(d, &cat.functions.get(f).cloned()))
+            && self.funcs.iter().all(|(f, d, acl)| same(d, &cat.functions.get(f).cloned()) && acl.as_ref() == cat.acl(ObjKind::Function, *f, 0))
             && self.rels.iter().all(|(o, r)| r.same(&Rel::of(cat, *o)))
     }
 }
