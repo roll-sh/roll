@@ -354,6 +354,11 @@ DELETE /v1/orgs/{org}/groups/{group}                                           a
 PUT /v1/orgs/{org}/billing/cap                                                 a person's call: an org's spend cap is money it may be charged (docs/billing.md)
 POST /v1/orgs/{org}/billing/checkout                                           a person's call: Checkout answers a Stripe link that subscribes the org to a plan, with their signed-in session (docs/billing.md)
 POST /v1/orgs/{org}/billing/portal                                             a person's call: the portal answers a Stripe link to the org's payment methods and invoices, with their signed-in session (docs/billing.md)
+PUT /v1/orgs/{org}/notifications/email                                         a person's call: their own email, with their signed-in session (docs/notifications.md)
+POST /v1/orgs/{org}/notifications/places                                       a person's call: where an org's alerts go, and it takes the place's secret address (docs/notifications.md)
+PATCH /v1/orgs/{org}/notifications/places/{place}                              a person's call: where an org's alerts go (docs/notifications.md)
+DELETE /v1/orgs/{org}/notifications/places/{place}                             a person's call: where an org's alerts go (docs/notifications.md)
+POST /v1/orgs/{org}/notifications/places/{place}/test                          a person's call: it sends a message outside roll (docs/notifications.md)
 POST /v1/apps/services/{id}/environments/{env}/data/copy                       a person's call: moving a database's data in (which source, into which database and when is theirs)
 GET /v1/apps/services/{id}/environments/{env}/data/copy/{copy}                 goes with the copy, which has no tool: a person follows the copy they started
 DELETE /v1/apps/services/{id}/environments/{env}/data/copy/{copy}              a person's call: stopping a copy that follows its source (the copy has no tool)

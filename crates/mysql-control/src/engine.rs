@@ -415,16 +415,13 @@ impl crate::Engine for Engine {
             let who = self.pays.get().map(|f| f(&d.id)).map_or_else(|| Who::new(&d.id, &d.id), |p| Who::new(&p.account, &d.id).with_percent(p.percent));
             let runs = self.node.cfg.cores.runs(&who);
             runs.tell(&db.works);
-            // Its lease moves: what runs has as long as clients' statements do.
-            let (db, grace) = (Arc::new(db), self.node.cfg.grace);
-            let leaving = {
+            // Should its database move, it has as long as clients' statements do.
+            let db = Arc::new(db);
+            let over = {
                 let db = db.clone();
-                async move {
-                    db.leaving().await;
-                    tokio::time::sleep(grace).await;
-                }
+                async move { db.over().await }
             };
-            console::run(db.served.0.clone(), runs, q, (db, place), leaving).await
+            console::run(db.served.0.clone(), runs, q, (db, place), over).await
         })
     }
 

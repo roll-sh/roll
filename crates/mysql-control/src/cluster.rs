@@ -352,7 +352,8 @@ impl Front {
                     let (from, resume) = m.seal.receive(&m.cluster.config().advertise_url, &hop.tenant, &mut io).await?;
                     // What this node remembers of the owner is older than what brought it here.
                     m.cluster.forget_now(&key(&hop.tenant));
-                    let mine = matches!(m.cluster.route_async(&key(&hop.tenant)).await, Ok(Route::Local(_)));
+                    // (While it's on its way to another node, this one gives out no more guards.)
+                    let mine = matches!(m.cluster.route_async(&key(&hop.tenant)).await, Ok(Route::Local(_))) || me.node.goes_on(&hop.tenant).await;
                     Ok::<_, std::io::Error>(take(&mut io, mine).await?.then_some((from, resume)))
                 };
                 match tokio::time::timeout(Duration::from_secs(10), arriving).await {

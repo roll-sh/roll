@@ -5,6 +5,7 @@ import { answerHref } from "@/lib/access-approvals";
 import { KIND_PRODUCT } from "@/lib/workspace-resources";
 import { useWorkspace, workspaceState } from "@/lib/workspace-store";
 import type { WorkspaceProject } from "@/lib/workspace-api";
+import { useProblemNotices } from "@/lib/problems";
 import { useDismiss } from "../menu-keys";
 import { Link } from "../link";
 import { onDemand } from "../on-demand";
@@ -60,6 +61,7 @@ const SHOWN = 6;
 export function WaitingApprovals() {
   const all = useWaiting();
   useNotices(all);
+  useProblemNotices();
   // The access pages show the same number on their tab, and the list on two of them.
   const path = usePagePath();
   const shownThere = /^\/dashboard\/access(\/|$)/.test(path);

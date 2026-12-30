@@ -46,6 +46,8 @@ struct World {
     shared: Shared,
     leases: MemoryStore,
     bucket: Arc<Bucket>,
+    /// How long a lease that is handed over waits for its database.
+    waits: Duration,
 }
 
 struct Machine {
@@ -58,7 +60,12 @@ struct Machine {
 
 impl World {
     fn new(name: &str, seed: u64, faults: Faults) -> Arc<World> {
-        Arc::new(World { shared: Shared::new(name), leases: MemoryStore::new(), bucket: Bucket::new(seed, faults) })
+        Arc::new(World { shared: Shared::new(name), leases: MemoryStore::new(), bucket: Bucket::new(seed, faults), waits: MS * 1500 })
+    }
+
+    /// As with real nodes, where a lease waits for longer than statements and transactions may go on.
+    fn patient(name: &str, seed: u64, faults: Faults) -> Arc<World> {
+        Arc::new(World { waits: MS * 10_000, ..Arc::into_inner(World::new(name, seed, faults)).unwrap() })
     }
 
     async fn start(self: &Arc<Self>, name: &str) -> Machine {
@@ -68,7 +75,8 @@ impl World {
         let started = runtime.spawn(async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
-            let (backend, cfg) = (Box::new(Memory::new(w.leases.clone())), ClusterConfig::for_tests(node_name.clone(), url, SECRET.as_bytes().to_vec()));
+            let (backend, mut cfg) = (Box::new(Memory::new(w.leases.clone())), ClusterConfig::for_tests(node_name.clone(), url, SECRET.as_bytes().to_vec()));
+            cfg.handoff_timeout = w.waits;
             let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg)).await.unwrap().unwrap();
             // Written out often, so that takeovers meet flushes and merges.
             let options = StoreOptions { memtable_bytes: 32 << 10, ..Default::default() };
@@ -193,7 +201,14 @@ async fn set_up(m: &Machine, url: &str, all: &[&str]) {
 }
 
 async fn pair(name: &str) -> (Arc<World>, Vec<Machine>, String, String) {
-    let w = World::new(name, 1, Faults { latency: MS * 5, ..Default::default() });
+    pair_in(World::new(name, 1, Faults { latency: MS * 5, ..Default::default() })).await
+}
+
+async fn patient_pair(name: &str) -> (Arc<World>, Vec<Machine>, String, String) {
+    pair_in(World::patient(name, 1, Faults { latency: MS * 5, ..Default::default() })).await
+}
+
+async fn pair_in(w: Arc<World>) -> (Arc<World>, Vec<Machine>, String, String) {
     let all = vec![w.start("node-a").await, w.start("node-b").await];
     // (One that knows of no other takes every database for its own, and hands half of them over when it does.)
     let meet = async {
@@ -213,7 +228,7 @@ async fn rows(c: &mut Conn) -> Vec<i64> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transaction_that_is_open_when_its_database_moves() {
-    let (_w, all, id, url) = pair("mysql_open_tx").await;
+    let (_w, all, id, url) = patient_pair("mysql_open_tx").await;
     // One that ends in time is stored, and found at the next owner.
     let at = owner(&all, &id).await;
     let mut c = all[at].node.connect(&url).await.unwrap();
@@ -224,7 +239,7 @@ async fn a_transaction_that_is_open_when_its_database_moves() {
     for m in &all {
         assert_eq!(rows(&mut m.node.connect(&url).await.unwrap()).await, [1]);
     }
-    // One that doesn't is undone, its client told, and nobody waits for its locks.
+    // One that doesn't is undone, its client told, and who waits for its locks gets them.
     let at = owner(&all, &id).await;
     let mut c = all[at].node.connect(&url).await.unwrap();
     c.query_drop("BEGIN").await.unwrap();
@@ -233,6 +248,23 @@ async fn a_transaction_that_is_open_when_its_database_moves() {
     let mut other = all[1 - at].node.connect(&url).await.unwrap();
     timeout(MS * 8000, other.query_drop("INSERT INTO t VALUES (2)")).await.expect("its lock is gone").unwrap();
     assert!(c.query_drop("COMMIT").await.is_err());
+    assert_eq!(rows(&mut other).await, [1, 2]);
+}
+
+/// A database is to move, and a transaction holds that up: until it does, whoever logs in by another node is served
+/// where it still is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_comes_by_another_node_while_a_move_waits_is_served() {
+    let (_w, all, id, url) = patient_pair("mysql_move_waits").await;
+    let at = owner(&all, &id).await;
+    let mut c = all[at].node.connect(&url).await.unwrap();
+    c.query_drop("BEGIN").await.unwrap();
+    c.query_drop("INSERT INTO t VALUES (1)").await.unwrap();
+    assert!(all[at].cluster.handoff(&lease(&id)));
+    let mut other = all[1 - at].node.connect(&url).await.unwrap();
+    other.query_drop("INSERT INTO t VALUES (2)").await.unwrap();
+    // The database hasn't moved: this is still open.
+    c.query_drop("COMMIT").await.unwrap();
     assert_eq!(rows(&mut other).await, [1, 2]);
 }
 
@@ -997,9 +1029,10 @@ fn check(txns: &[Txn], reads: &[Read], done: &BTreeSet<u64>, last: &[(u32, u64, 
 /// `first`: what happens to nodes, in any order, before it goes on with any of these.
 /// `readers`: those that stay connected only read, and a node that freezes does so as a whole, as when its machine is
 /// suspended: what ends its leases stands still too.
-async fn storm(seed: u64, length: Duration, first: &[usize], readers: bool) -> Vec<String> {
+async fn storm(seed: u64, length: Duration, first: &[usize], readers: bool, patient: bool) -> Vec<String> {
     let flaky = if seed.is_multiple_of(2) { 0.0 } else { 0.003 };
-    let w = World::new(&format!("mysql_nodes_{seed}"), seed, Faults { latency: MS * 12, jitter: MS * 9, slow: 0.02, refused: flaky, unanswered: flaky, ..Default::default() });
+    let world = if patient { World::patient } else { World::new };
+    let w = world(&format!("mysql_nodes_{seed}"), seed, Faults { latency: MS * 12, jitter: MS * 9, slow: 0.02, refused: flaky, unanswered: flaky, ..Default::default() });
     let mut rng = StdRng::seed_from_u64(seed);
     let mut all = Vec::new();
     for n in 0..3 {
@@ -1112,11 +1145,11 @@ async fn storm(seed: u64, length: Duration, first: &[usize], readers: bool) -> V
 
 /// `ROLL_NODES_SEEDS=from-to` runs others, `ROLL_NODES_SECONDS` longer. (Real time and real sockets: a
 /// seed says what happens, not exactly when.)
-async fn storms(from: u64, to: u64, first: &'static [usize], readers: bool) {
+async fn storms(from: u64, to: u64, first: &'static [usize], readers: bool, patient: bool) {
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
     let (from, to) = std::env::var("ROLL_NODES_SEEDS").ok().and_then(|s| s.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((from, to));
     let seconds = std::env::var("ROLL_NODES_SECONDS").map_or(12, |s| s.parse().unwrap());
-    let seeds: Vec<_> = (from..to).map(|s| tokio::spawn(storm(s, Duration::from_secs(seconds), first, readers))).collect();
+    let seeds: Vec<_> = (from..to).map(|s| tokio::spawn(storm(s, Duration::from_secs(seconds), first, readers, patient))).collect();
     let mut wrong = Vec::new();
     for s in seeds {
         wrong.extend(s.await.unwrap());
@@ -1127,14 +1160,20 @@ async fn storms(from: u64, to: u64, first: &'static [usize], readers: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nobody_is_told_what_isnt_so_whatever_happens_to_nodes() {
-    storms(0, 2, &[0, 1, 2, 2, 3, 4], false).await
+    storms(0, 2, &[0, 1, 2, 2, 3, 4], false, false).await
+}
+
+/// Databases that are handed over again and again while transactions are open, and whose other clients go on until then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nobody_is_told_what_isnt_so_by_databases_that_move() {
+    storms(20, 22, &[4, 4, 4], false, true).await
 }
 
 /// Nodes that lose what they serve, again and again, and don't notice for a while. Whoever stays connected to them only
 /// reads: nothing but the lease tells them that another node has newer commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nobody_is_told_what_isnt_so_by_a_node_that_freezes() {
-    storms(10, 11, &[2, 2, 2], true).await
+    storms(10, 11, &[2, 2, 2], true, false).await
 }
 
 // -- the query route: "try again" is only said of what isn't stored
@@ -1151,7 +1190,8 @@ async fn query_that_hangs(name: &str, moves: bool) -> (axum::http::StatusCode, s
     if moves {
         assert!(all[at].cluster.handoff(&lease(&id)));
     }
-    let (status, said) = timeout(MS * 45_000, asks).await.expect("an answer").unwrap();
+    // (By itself it gives up after 40 s. Once the lease has gone it only has 10 s left, for a commit on its way.)
+    let (status, said) = timeout(MS * if moves { 25_000 } else { 45_000 }, asks).await.expect("an answer").unwrap();
     all[at].bucket.hold(None);
     sleep(MS * 1000).await;
     let there = async {

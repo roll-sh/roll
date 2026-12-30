@@ -928,6 +928,8 @@ export interface GatewayAccount {
   state: AccountState;
   error?: string;
   cooling_until?: Millis;
+  /** The provider has turned down every request since then, though it's still signed in. */
+  refused_since?: Millis;
   created_at: Millis;
   /** Who connected it (a roll user id): theirs to pause and remove. */
   added_by?: string;
@@ -2894,6 +2896,7 @@ const gatewayAccountD = obj<GatewayAccount>({
   state: accountStateD,
   error: optional(str),
   cooling_until: optional(int),
+  refused_since: optional(int),
   created_at: int,
   added_by: optional(str),
 });
