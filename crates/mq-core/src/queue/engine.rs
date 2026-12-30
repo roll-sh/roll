@@ -1722,11 +1722,12 @@ impl Engine {
     fn publish_stats(&self) {
         let s = &self.shared;
         s.ready.store(self.ready.len() as u64, Ordering::Relaxed);
-        s.unacked.store(self.unacked.len() as u64, Ordering::Relaxed);
         s.ready_bytes.store(self.ready_bytes, Ordering::Relaxed);
         s.unacked_bytes.store(self.unacked_bytes, Ordering::Relaxed);
         s.leaving.store(self.leaving(), Ordering::Relaxed);
         s.stuck.store(self.letters.as_ref().map_or(0, |l| l.stuck()), Ordering::Relaxed);
+        // After those: a message that's refused is always in one of them.
+        s.unacked.store(self.unacked.len() as u64, Ordering::Release);
         s.leaving_bytes.store(self.letters.as_ref().map_or(0, |l| l.bytes()), Ordering::Relaxed);
         s.waits.store(self.waits(), Ordering::Relaxed);
         s.consumers.store(self.consumers.len() as u64, Ordering::Relaxed);
