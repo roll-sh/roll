@@ -60,7 +60,7 @@ struct Machine {
 
 impl World {
     fn new(name: &str, seed: u64, faults: Faults) -> Arc<World> {
-        Arc::new(World { shared: Shared::new(name), leases: MemoryStore::new(), bucket: Bucket::new(seed, faults), waits: MS * 1500 })
+        Arc::new(World { shared: Shared::new(name), leases: MemoryStore::new(), bucket: Bucket::new(seed, faults), waits: MS * std::env::var("ROLL_NODES_WAITS").map_or(1500, |s| s.parse().unwrap()) })
     }
 
     async fn start(self: &Arc<Self>, name: &str) -> Machine {
@@ -1157,6 +1157,21 @@ async fn storms(from: u64, to: u64, first: &'static [usize], readers: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nobody_is_told_what_isnt_so_whatever_happens_to_nodes() {
     storms(0, 2, &[0, 1, 2, 2, 3, 4], false).await
+}
+
+/// rv-wire: databases that are handed over again and again while transactions are open, by nodes that wait for as long as real ones do
+/// (`ROLL_NODES_WAITS`: the lease waits for longer than `GRACE`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run with ROLL_NODES_WAITS=10000"]
+async fn nobody_is_told_what_isnt_so_by_databases_that_move() {
+    storms(20, 22, &[4, 4, 4], false).await
+}
+
+/// rv-wire: the same with nodes that leave, die and freeze between that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run with ROLL_NODES_WAITS=10000"]
+async fn nobody_is_told_what_isnt_so_whatever_happens_while_they_move() {
+    storms(30, 32, &[4, 4, 0, 1, 4, 2], false).await
 }
 
 /// Nodes that lose what they serve, again and again, and don't notice for a while. Whoever stays connected to them only
