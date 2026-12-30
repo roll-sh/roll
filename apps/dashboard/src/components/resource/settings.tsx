@@ -68,6 +68,32 @@ export function useKept() {
   return { kept, keep, save, done: () => set(null) };
 }
 
+/** What became of the last change, with its way back, at the foot of the page it was made on. */
+export function KeptNote({ kept }: { kept: ReturnType<typeof useKept> }) {
+  if (!kept.kept) return null;
+  return (
+    <div className="ls-kept" role={kept.kept.failed ? "alert" : "status"} data-failed={kept.kept.failed || undefined} key={kept.kept.n}>
+      {kept.kept.failed ? <CircleAlert /> : kept.kept.from === undefined && <Check />}
+      <span>{kept.kept.from === undefined ? kept.kept.say : <Still says="Saving" from={kept.kept.from} />}</span>
+      {kept.kept.undo && (
+        <button type="button"
+          onClick={() => {
+            kept.kept!.undo!();
+            kept.done();
+          }}
+        >
+          {kept.kept.failed ? nextOf(kept.kept) : "Undo"}
+        </button>
+      )}
+      {kept.kept.failed && (
+        <button type="button" aria-label="Close" onClick={kept.done}>
+          <X />
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function SettingsPage({ sections, kept }: { sections: Section[]; kept: ReturnType<typeof useKept> }) {
   const scroller = useRef<HTMLDivElement>(null);
   const nav = useRef<HTMLElement>(null);
@@ -265,27 +291,7 @@ export function SettingsPage({ sections, kept }: { sections: Section[]; kept: Re
         ))}
       </div>
     </div>
-      {kept.kept && (
-        <div className="ls-kept" role={kept.kept.failed ? "alert" : "status"} data-failed={kept.kept.failed || undefined} key={kept.kept.n}>
-          {kept.kept.failed ? <CircleAlert /> : kept.kept.from === undefined && <Check />}
-          <span>{kept.kept.from === undefined ? kept.kept.say : <Still says="Saving" from={kept.kept.from} />}</span>
-          {kept.kept.undo && (
-            <button type="button"
-              onClick={() => {
-                kept.kept!.undo!();
-                kept.done();
-              }}
-            >
-              {kept.kept.failed ? nextOf(kept.kept) : "Undo"}
-            </button>
-          )}
-          {kept.kept.failed && (
-            <button type="button" aria-label="Close" onClick={kept.done}>
-              <X />
-            </button>
-          )}
-        </div>
-      )}
+      <KeptNote kept={kept} />
     </div>
   );
 }

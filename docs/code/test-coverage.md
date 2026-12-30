@@ -3697,6 +3697,20 @@ Every provider URL goes to one mock; no test reaches a real provider.
 | a refusal offers the elevation the policy allows (`request` on the 403: to the session, never to a token it wouldn't reach); a token of the person asks for them, named on the ask, and it stays unconfirmed (invisible to approvers, not approvable) until the person confirms it in their session; the same ask from the session is its own request | `roll-access/tests/access.rs::an_elevation_is_rules_on_the_session_for_a_while` |
 | the dashboard reads a 403's offer and opens the request sheet filled in; the CLI prints the `roll access request` for it | `apps/dashboard/src/lib/workspace-elevation.test.ts`, `roll-cli/src/main.rs::a_refusal_names_the_elevation_to_ask_for` |
 
+## Notifications (`roll-notify/tests/notify.rs`, docs/notifications.md)
+
+| behaviour | test |
+| --- | --- |
+| a problem is mailed once to whoever it's about, saying it again tells nobody, and its end is told to who heard of it | `roll-notify/tests/notify.rs::a_problem_is_mailed_once_and_so_is_its_end` |
+| one that's over before its wait is nobody's | `roll-notify/tests/notify.rs::a_short_problem_is_nobodys` |
+| each place hears the topics picked for it, a webhook signed | `roll-notify/tests/notify.rs::places_hear_what_was_picked_for_them` |
+| a place that fails is tried again and says why | `roll-notify/tests/notify.rs::a_place_that_fails_is_tried_again` |
+| an email's one-click link stops that person's own email only | `roll-notify/tests/notify.rs::one_click_stops_ones_own_email` |
+| an org's members read its notifications, its admins run them, strangers get a 404 | `rolld/tests/auth.rs::an_orgs_notifications_are_read_by_its_members_and_run_by_its_admins` |
+| which gateway accounts are somebody's problem, each told once | `code-control/src/agents/gateway_alerts.rs::only_what_needs_somebody_is_wrong` |
+| a provider refuses an account only after several refusals over minutes | `model-gateway/src/subscription/mod.rs::a_provider_refuses_an_account_only_after_a_while` |
+| the page: what's wrong with the way to it for who can act, a place added by its address, a test and why it failed | `apps/dashboard/src/components/notifications/notifications-page.test.tsx` |
+
 ## Measurements
 
 | What | Test | Result |

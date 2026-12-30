@@ -822,7 +822,7 @@ impl Conn {
             let _ = out.send(if ok { Out::Confirm { publisher, ids } } else { Out::Error { publisher, ids, code: STREAM_NOT_AVAILABLE } });
         });
         // A failed send drops the ticket, which reports the error.
-        let _ = queue.stream_publish(NativePublish { writer: reference, entries, confirm }).await;
+        let _ = queue.stream_publish(NativePublish { writer: reference, entries, confirm, passed: None }).await;
         Ok(())
     }
 

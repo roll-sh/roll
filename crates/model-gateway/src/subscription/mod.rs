@@ -55,6 +55,10 @@ pub const COOL_DEFAULT: Duration = Duration::from_secs(60);
 pub const COOL_MAX: Duration = Duration::from_secs(6 * 3600);
 pub const FAIL_AFTER: u32 = 3;
 pub const FAIL_FOR: Duration = Duration::from_secs(60);
+/// This many 401s and 403s in a row, over at least this long, with nothing served in between: the
+/// provider refuses the account itself (its plan ended), not one request or a token just renewed.
+const REFUSED_AFTER: u32 = 3;
+const REFUSED_FOR: Duration = Duration::from_secs(5 * 60);
 /// Accounts of one provider asked for their models at once, and how long each may take.
 const LISTED_ACCOUNTS: usize = 8;
 const LIST_ACCOUNT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -95,6 +99,9 @@ struct Health {
     refreshing: bool,
     /// A 401/403: renew before the next use.
     stale: bool,
+    /// 401s and 403s in a row, and since when: nothing served in between.
+    refused: u32,
+    refused_since: Option<u64>,
     /// Paused by whoever connected it (or someone who manages the gateway): never picked.
     paused: bool,
 }
@@ -104,6 +111,16 @@ impl Health {
     fn resting(&self, model: Option<&str>, now: u64) -> Option<u64> {
         let limited = model.and_then(|m| self.models.get(m).copied());
         [self.cooling_until, self.failed_until, limited].into_iter().flatten().filter(|t| now < *t).max()
+    }
+
+    fn refuse(&mut self, now: u64) {
+        self.refused = self.refused.saturating_add(1);
+        self.refused_since.get_or_insert(now);
+    }
+
+    /// Since when the provider refuses the account, once that's sure.
+    fn refused_for_good(&self, now: u64) -> Option<u64> {
+        self.refused_since.filter(|t| self.signed_out.is_none() && self.refused >= REFUSED_AFTER && now.saturating_sub(*t) >= ms(REFUSED_FOR))
     }
 }
 
@@ -159,6 +176,7 @@ impl Account {
             state,
             error,
             cooling_until: cooling,
+            refused_since: h.refused_for_good(now),
             created_at: self.created_at,
             added_by: self.added_by.clone(),
         }
@@ -453,8 +471,10 @@ impl Accounts {
 
     pub fn ok(&self, a: &Account) {
         let mut h = a.health.lock().unwrap();
-        let changed = h.failures > 0 || h.failed_until.is_some() || h.last_error.is_some();
+        let changed = h.failures > 0 || h.failed_until.is_some() || h.last_error.is_some() || h.refused > 0;
         h.failures = 0;
+        h.refused = 0;
+        h.refused_since = None;
         h.failed_until = None;
         h.last_error = None;
         drop(h);
@@ -482,9 +502,10 @@ impl Accounts {
     }
 
     /// A 401/403: renewed before its next use, and the request moves on.
-    pub fn unauthorized(&self, a: &Account, why: &str) {
+    pub fn unauthorized(&self, a: &Account, why: &str, now: u64) {
         let mut h = a.health.lock().unwrap();
         h.stale = true;
+        h.refuse(now);
         h.last_error = Some(oauth::clip(why, 300));
         drop(h);
         self.bump();
@@ -598,4 +619,21 @@ pub(crate) fn spawn_sweep(inner: std::sync::Weak<crate::Inner>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A burst of 401s (a token just expired) isn't a plan that ended; the same for minutes is.
+    #[test]
+    fn a_provider_refuses_an_account_only_after_a_while() {
+        let mut h = Health::default();
+        (0..5).for_each(|_| h.refuse(1_000));
+        assert_eq!(h.refused_for_good(2_000), None);
+        assert_eq!(h.refused_for_good(1_000 + ms(REFUSED_FOR)), Some(1_000));
+        let mut once = Health::default();
+        once.refuse(1_000);
+        assert_eq!(once.refused_for_good(1_000 + ms(REFUSED_FOR)), None, "one refusal, however long ago");
+    }
 }

@@ -944,7 +944,9 @@ against it, then removes everything it created (all named `roll-cloud-e2e-*`).
   pull and ack), queues (lapin over AMQPS with the URL the API gave a vhost, publisher confirms to
   a quorum queue, a consumer with manual acks), search (the Elasticsearch REST API on the
   cluster's own hostname with its password: documents `PUT` by id, realtime `GET`s, and an
-  `_mget` of every acknowledged document at the end).
+  `_mget` of every acknowledged document at the end), roll mysql (a MySQL driver's pool over TLS on
+  port 3306: transactions over two tables, some held open; it is on in this stack only, and takes some
+  20 s of the run, until its databases sleep).
 - **The disruptions**: SIGKILL of the node holding the most leases (started again afterwards); a
   rolling restart, each node stopped with SIGTERM (it must exit 0 holding no lease) and healthy
   again before the next; a fourth node joining and leaving. After each, every tenant lease must be
@@ -956,6 +958,10 @@ against it, then removes everything it created (all named `roll-cloud-e2e-*`).
   product's docs allow (`Product::allows` lists them, with the docs they come from); no operation
   fails after the client retry policy. It prints writes, acknowledgements, verified writes,
   errors by kind and the longest stall, per product and per disruption.
+- **roll mysql's own run**, `ROLL_E2E_MYSQL=1`, instead of all that: 200 sleeping databases that wake at
+  once, a node that goes silent without a connection breaking (cut off with `iptables`
+  from the image `ROLL_E2E_NET_IMAGE`, `nicolaka/netshoot` by itself), and a swap of every node to another build, with mysql2 and HikariCP
+  as clients beside (their containers fetch the drivers from npm and Maven).
 
 ## Where everything lives
 

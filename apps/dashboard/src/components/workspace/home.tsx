@@ -15,6 +15,7 @@ import { useOrgs } from "@/lib/org-scope";
 import { productName } from "@/lib/access-approvals";
 import { KIND_PRODUCT } from "@/lib/workspace-resources";
 import { useContextBilling } from "@/lib/billing-summary";
+import { problemPills, useProblems } from "@/lib/problems";
 import { useWaiting } from "../access/use-waiting";
 import { askHref } from "../access/waiting";
 import { AppShell } from "../app-shell";
@@ -118,6 +119,7 @@ function Overview() {
   const needs = useNeedsYou();
   const told = useNeedsSaid();
   const reviews = useReviews();
+  const problems = useProblems();
   const { invites, said: invitesSaid } = useInviteAsks();
   // The same ones the top bar's button counts, but those about a project that's only on another desk (its mark has a dot).
   const { requests, said: asksSaid } = useWaiting();
@@ -140,6 +142,7 @@ function Overview() {
       : [
           ...(waiting ? [{ key: AGENTS, tone: "accent" as const, text: `${waiting} ${waiting === 1 ? "agent is" : "agents are"} waiting for you`, href: "/dashboard/agents", n: waiting }] : []),
           ...projects.flatMap((p) => fixPills(p, fixes(p.id)).map((w) => ({ ...w, watched: p.role === "viewer" }))),
+          ...problemPills(problems.value ?? [], (a) => (a.startsWith("org_") ? (desk.all as string[]).includes(a) : personal), desk.all.length === 1),
           ...leakedPills(secrets),
           ...changePills(projects, inventory),
           ...approvalPills(asks.map((a) => ({ id: a.id, text: line?.(a, ws) ?? `${a.grant_name} needs your approval`, href: askHref(a) }))),
@@ -156,7 +159,7 @@ function Overview() {
   // With nothing else on the page yet, each step says what it is, where the projects go.
   const whole = fresh && !numbers.value?.days.some((d) => d.runs > 0);
   /** All the headline counts: it says how things are once each was heard, and what it couldn't hear. Where nothing was made yet there's nothing to check. */
-  const reads: [string, Answer][] = whole ? [] : [["Secrets", answerOf(found)], ["Alerts", told.Alerts], ["Previews", told.Previews], ["Requests", told.Requests], ["Requests", asksSaid], ["Reviews", answerOf(reviews)], ["Invites", invitesSaid], ["Agents", agentsSaid]];
+  const reads: [string, Answer][] = whole ? [] : [["Secrets", answerOf(found)], ["Alerts", told.Alerts], ["Previews", told.Previews], ["Requests", told.Requests], ["Requests", asksSaid], ["Reviews", answerOf(reviews)], ...(viewer.status === "signed_in" ? [["Problems", answerOf(problems)] as [string, Answer]] : []), ["Invites", invitesSaid], ["Agents", agentsSaid]];
   const unread = [...new Set(reads.flatMap(([name, said]) => (said === "lost" ? [name] : [])))];
   // Said once, it isn't taken back while something is heard anew.
   const [sure, setSure] = useState<string>();

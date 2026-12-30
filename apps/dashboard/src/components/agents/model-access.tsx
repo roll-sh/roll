@@ -25,6 +25,7 @@ import { GATEWAY_PORT, reachable, type GatewayAccount, type GatewaySignin, type 
 import { accessChanged } from "@/lib/agents-access";
 import { gatewayOn, joinProviders, joinUrl, KIND_PRESETS, reachLine } from "@/lib/agents-gateway";
 import {
+  accountTrouble,
   accountsNeeded,
   gatewayName,
   gatewayProviders,
@@ -307,7 +308,7 @@ export function MachineModelAccess({ machine, uses }: { machine: Machine; uses: 
 
 // ── your accounts ──
 
-export const ACCOUNT_STATE: Record<GatewayAccount["state"], string> = { ready: "ready", refreshing: "refreshing", cooling: "cooling down", failed: "failed", signed_out: "signed out", paused: "paused" };
+const ACCOUNT_STATE: Record<GatewayAccount["state"], string> = { ready: "ready", refreshing: "refreshing", cooling: "cooling down", failed: "failed", signed_out: "signed out", paused: "paused" };
 
 /** A provider's state in a few words: "2 accounts", "API key", "Not connected". */
 export function accountsWords(p: ProviderAccounts): string {
@@ -316,15 +317,18 @@ export function accountsWords(p: ProviderAccounts): string {
   return parts.length ? parts.join(" · ") : "Not connected";
 }
 
-/** Every account it has is failed or signed out, and nothing else serves it. */
-const failing = (p: ProviderAccounts) => p.accounts.length > 0 && p.accounts.every((a) => a.state === "failed" || a.state === "signed_out") && !p.key && !p.others.length;
+/** None of its accounts works, and nothing else serves it. */
+const failing = (p: ProviderAccounts) => p.accounts.length > 0 && p.accounts.every((a) => accountTrouble(a)) && !p.key && !p.others.length;
+/** What `failing` is called: a refused one is still signed in. */
+const down = (p: ProviderAccounts) => (p.accounts.some((a) => accountTrouble(a)?.word === "refused") ? "not working" : "signed out");
+const cap = (s: string) => s[0].toUpperCase() + s.slice(1);
 
 /** Connected ones first, each group in `MODEL_PROVIDERS`' order. */
 const connectedFirst = (rows: ProviderAccounts[]) => [...rows.filter(served), ...rows.filter((p) => !served(p))];
 
 /** What a provider's tile says under its name: its accounts and their state, or how it connects. */
 function tileLine(p: ProviderAccounts, host: Machine): { text: string; dot?: string } {
-  if (failing(p)) return { text: p.accounts.length === 1 ? "Signed out" : `${p.accounts.length} accounts, signed out`, dot: "bg-danger" };
+  if (failing(p)) return { text: p.accounts.length === 1 ? cap(down(p)) : `${p.accounts.length} accounts, ${down(p)}`, dot: "bg-danger" };
   if (served(p)) {
     // Short enough for a tile: the accounts and how many rest, or what else serves it (its chooser has the rest).
     const n = p.accounts.length;
@@ -449,7 +453,7 @@ function CardAccounts({ host, rows, editable }: { host: Machine; rows: ProviderA
               <AccountLogo provider={p.provider.id} className="size-3.5" />
               <span className="min-w-0 flex-1 truncate">
                 <span className="text-fg">{p.provider.name}</span>
-                <span className={failing(p) ? "text-danger" : "text-subtle"}> · {failing(p) ? "signed out" : accountsWords(p)}</span>
+                <span className={failing(p) ? "text-danger" : "text-subtle"}> · {failing(p) ? down(p) : accountsWords(p)}</span>
               </span>
               {editable && (
                 <ConnectProvider
@@ -693,11 +697,11 @@ export function Accounts({ host, accounts }: { host: Machine; accounts: readonly
           <li key={a.id} className="flex items-center gap-2 px-2.5 py-1.5 text-[12.5px]">
             <span className="relative shrink-0" aria-hidden>
               <AccountLogo provider={a.provider} className="size-3.5 text-fg" />
-              <span className={cn("absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full ring-2 ring-(--popover)", a.state === "ready" ? "bg-ok" : a.state === "failed" || a.state === "signed_out" ? "bg-danger" : "bg-subtle")} />
+              <span className={cn("absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full ring-2 ring-(--popover)", accountTrouble(a) ? "bg-danger" : a.state === "ready" ? "bg-ok" : "bg-subtle")} />
             </span>
             <span className="min-w-0 flex-1 truncate">{a.label ?? a.email ?? signinName(a.provider)}</span>
-            <span className={cn("shrink-0 text-[11.5px]", a.state === "failed" ? "text-danger" : "text-subtle")} title={a.error}>
-              {ACCOUNT_STATE[a.state]}
+            <span className={cn("shrink-0 text-[11.5px]", accountTrouble(a) ? "text-danger" : "text-subtle")} title={accountTrouble(a)?.says}>
+              {accountTrouble(a)?.word ?? ACCOUNT_STATE[a.state]}
             </span>
             <button
               type="button"

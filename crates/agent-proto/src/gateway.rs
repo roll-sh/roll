@@ -368,6 +368,10 @@ pub struct GatewayAccount {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooling_until: Option<Millis>,
+    /// The provider has turned down every request since then, though its sign-in still renews (its
+    /// plan ended, say). Unset: it hasn't, or not for long enough to mean it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_since: Option<Millis>,
     pub created_at: Millis,
     /// Who connected it (a roll user id): only they, or someone who manages the gateway, pause or
     /// remove it. Unset: connected before roll kept it, or on a standalone gateway.

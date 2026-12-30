@@ -87,6 +87,7 @@ roll-dns-update.workspace = true
 instant-acme.workspace = true
 roll-workspace.workspace = true
 roll-billing.workspace = true
+roll-notify.workspace = true
 roll-secrets.workspace = true
 roll-region.workspace = true
 # Its `fips` feature: no X25519 sealed box anywhere in a FIPS build (roll-secrets, agent-proto).
