@@ -1979,7 +1979,13 @@ impl Binder<'_, '_> {
             .into_iter()
             .map(|(name, sql, over)| {
                 let place = super::place::Place::Domain(&d.base, over);
-                let Some(late) = &mut late else { return Ok((name, self.bind_def_at(place, &sql)?)) };
+                let Some(late) = &mut late else {
+                    // (A cast's or a literal's: what a call in it computes is as much the value's to meet.)
+                    let outer = std::mem::replace(&mut self.in_check, true);
+                    let e = self.bind_def_at(place, &sql);
+                    self.in_check = outer;
+                    return Ok((name, e?));
+                };
                 let e = self.bind_late(|b| b.bind_def_at(place, &sql))?.unwrap_or_else(|e| {
                     let raising = crate::sql::expr::raising_within(e.clone(), e.code, DataType::Bool, self.for_a_row && e.stacked);
                     late.get_or_insert(e);
@@ -9071,6 +9077,31 @@ impl Binder<'_, '_> {
         self.bind_body(fdef, None, args)
     }
 
+    /// Whether inline_function finds nothing against it in what the body of `fdef` calls (contain_nonstrict_functions,
+    /// contain_mutable_functions, contain_volatile_functions): it looks at the body as it was written, a call in it by what that
+    /// function is declared, whatever is left of it once it is inlined itself.
+    fn lets_inline(&mut self, fdef: &crate::catalog::Function, args: &[Expr]) -> bool {
+        if !fdef.strict && fdef.volatility == 'v' || self.unplanned || self.nothing_runs || self.deparse {
+            return true;
+        }
+        let perms = std::mem::take(&mut self.perms);
+        let was = (self.deparse, self.skip_procs, self.nothing_runs, self.mutable_default);
+        (self.deparse, self.skip_procs, self.nothing_runs) = (true, true, true);
+        self.inline_body = true;
+        let bound = self.bind_own_body(fdef, args);
+        (self.deparse, self.skip_procs, self.nothing_runs, self.mutable_default) = was;
+        self.perms = perms;
+        // (One that can't be bound says so where it is.)
+        let Ok((plan, _)) = bound else { return true };
+        let Plan::Project { input, exprs } = &plan else { return false };
+        let frozen = |e: &Expr| match fdef.volatility {
+            'i' => e.is_immutable(),
+            's' => !e.is_volatile(),
+            _ => true,
+        };
+        matches!(&**input, Plan::One) && exprs.iter().all(|e| (!fdef.strict || e.calls_only_strict()) && frozen(e))
+    }
+
     /// `f` as a statement: what a function's body returns becomes its declared type by the casts there are when it is
     /// called (check_sql_fn_retval). The definition that calls it has no part in that: the function may have another body by now.
     pub(crate) fn beside_the_caller<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -9162,7 +9193,10 @@ impl Binder<'_, '_> {
                 self.text_at = fdef.body_at as i32;
                 let parsed = crate::sql::parse::parse_body(fdef);
                 for w in crate::sql::scs::take_warnings() {
-                    self.ctx.notice(w);
+                    // (One that is only looked at says nothing.)
+                    if !self.deparse {
+                        self.ctx.notice(w);
+                    }
                 }
                 parsed?.into_iter().next().and_then(|s| s.stmt).map(|b| std::borrow::Cow::Owned(*b))
             }
@@ -9755,11 +9789,20 @@ impl Binder<'_, '_> {
             }
             return Ok(Expr::Const(Value::Null, ret));
         }
-        let at = self.sql_fn_at(&fdef, &coerced, FnPlace::Scalar);
+        let mut at = self.sql_fn_at(&fdef, &coerced, FnPlace::Scalar);
+        let a_call = |c: SqlFnCall| SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..c };
+        // (In a CHECK: a constant of the body that raises is the row's to meet, if the call is reached and runs.)
+        if self.in_check
+            && let Some(c) = at.filter(|c| matches!(c.at, SqlFnAt::Inlining))
+            && !self.lets_inline(&fdef, &coerced)
+        {
+            at = Some(a_call(c));
+        }
         let hidden_rtes = self.hidden_rtes;
         // (A body the planner runs (evaluate_function) is planned when it runs: the
         // PL/pgSQL calls in it run then, not as it is bound here.)
-        let evaluated = at.is_some_and(|c| c.fold && matches!(c.at, SqlFnAt::Statement(_)));
+        // (So is that of a call a CHECK keeps.)
+        let evaluated = at.is_some_and(|c| (c.fold || self.in_check) && matches!(c.at, SqlFnAt::Statement(_)));
         let skip = self.skip_procs;
         self.skip_procs |= evaluated;
         let outside = std::mem::take(&mut self.mutable_default);
@@ -9783,7 +9826,7 @@ impl Binder<'_, '_> {
         // found once it is inlined.)
         let truthful = fdef.volatility != 'i' || mutable_default || crate::sql::expr::body_immutable(&plan) != Some(false);
         let at = match at {
-            Some(c) if !truthful && matches!(c.at, SqlFnAt::Inlining) => Some(SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..c }),
+            Some(c) if !truthful && matches!(c.at, SqlFnAt::Inlining) => Some(a_call(c)),
             at => at,
         };
         // inline_function: the body's expression in place of the call, the arguments in
@@ -10418,6 +10461,9 @@ impl Binder<'_, '_> {
         self.perms.folds.extend(inner.into_iter().chain(folds.clone()));
         // (Nor is that made again from a template.)
         self.procs.folded |= folds.is_some();
+        // (A CHECK's call doesn't raise for its generic plan what no row has come to: how often it was called says when that is
+        // made, and a value is checked more than once here.)
+        let folds = if self.in_check { Some(Arc::new(crate::sql::plan::Folds::when_reached())) } else { folds };
         if let Some(p) = &mut perms {
             p.add_plan_locks(&plan, &self.cat, self.expanded);
         }

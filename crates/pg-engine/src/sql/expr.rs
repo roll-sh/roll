@@ -1049,6 +1049,31 @@ impl Expr {
         ok
     }
 
+    /// contain_nonstrict_functions finds none: of an expression as it was written (`Binder::deparse`), whose calls are calls.
+    pub fn calls_only_strict(&self) -> bool {
+        let mut ok = true;
+        self.walk(&mut |e| {
+            ok &= match e {
+                Expr::Call(d, ..) => d.strict,
+                Expr::ArrayOp { op, .. } => op.strict,
+                Expr::Const(..)
+                | Expr::Col(..)
+                | Expr::Outer(..)
+                | Expr::Param(..)
+                | Expr::Cast(..)
+                | Expr::Not(_)
+                | Expr::Subscript(..)
+                | Expr::Field(..)
+                | Expr::CoerceToDomain(..)
+                | Expr::Relabel(..)
+                | Expr::SqlSyntax(_)
+                | Expr::Collate(..) => true,
+                _ => false,
+            }
+        });
+        ok
+    }
+
     /// `is_immutable` for this node alone.
     fn is_immutable_self(&self) -> bool {
         match self {

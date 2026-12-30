@@ -394,6 +394,7 @@ impl Binder<'_, '_> {
         let depth = self.levels.len();
         let folds = self.fold_err.take();
         let defer = std::mem::replace(&mut self.defer_fold, false);
+        let outer = std::mem::replace(&mut self.in_check, true);
         let sess = self.ctx.sess;
         // (While a row is checked, that context is there: a notice has it now or never.)
         let frames = (!self.for_a_row).then(|| std::mem::take(&mut *sess.frames.borrow_mut()));
@@ -401,7 +402,7 @@ impl Binder<'_, '_> {
         if let Some(frames) = frames {
             *sess.frames.borrow_mut() = frames;
         }
-        (self.fold_err, self.defer_fold) = (folds, defer);
+        (self.fold_err, self.defer_fold, self.in_check) = (folds, defer, outer);
         match r {
             Err(e) if of_the_definition(&e) => {
                 self.levels.truncate(depth);

@@ -1839,6 +1839,11 @@ impl Folds {
         Folds { failed, seen: Self::NEW.into() }
     }
 
+    /// Of a statement whose constants fail when a row comes to them, not as its generic plan is made.
+    pub fn when_reached() -> Folds {
+        Folds { failed: Vec::new(), seen: Self::PLANNED.into() }
+    }
+
     /// The failures a custom plan of a call has seen already.
     pub fn for_custom(&self) -> Vec<(Expr, crate::error::Error)> {
         use std::sync::atomic::Ordering::Relaxed;
