@@ -65,6 +65,11 @@ pub fn as_shown_beside(e: &mut Expr, other: &Type) {
 /// each row: where IN or NOT IN is made a join, and where all columns are known before that the left side reads. (There the subquery's have all of theirs
 /// too.) `reads_only`: over a column with an index it's the plan's choice then, and all digits here.
 pub fn keep_constants(from: &mut From, having: &mut [Expr], subqueries: &mut [Subquery], reads_only: bool) {
+    // (Most statements have none, and pay nothing for this.)
+    let is_in = |e: &Expr| matches!(&e.kind, ExprKind::Quantified { op: Compare::Eq, all: false, .. });
+    if !from.conditions().into_iter().chain(&*having).any(|e| e.any(&mut |e| is_in(e))) {
+        return;
+    }
     let fixed = fixed(from, subqueries);
     let mut whole = vec![];
     let mut keep = |e: &mut Expr, by_plan: bool| e.change(&mut |e| if let ExprKind::Quantified { op: Compare::Eq, all: false, left, query, .. } = &mut e.kind {
@@ -131,45 +136,72 @@ fn unless_joined(e: &mut Expr, taken: Taken, about: (&[Subquery], &BTreeSet<usiz
 /// The slots whose values are known before a row is read: those that are equal to a constant or to another one of these, and all of a table once they have a
 /// whole unique key of it, or if it has one row.
 fn fixed(f: &From, subqueries: &[Subquery]) -> BTreeSet<usize> {
-    // Of a side that may be missing its own condition only fixes its own. (None is missing where WHERE asks for one of its values.)
-    fn given<'f>(f: &'f From, t: &'f Tree, out: &mut Vec<(&'f Expr, Option<Vec<usize>>)>) -> Vec<usize> {
+    // The tables' slots. Of a side that may be missing its own condition only fixes its own. (None is missing where WHERE asks for one of its values.)
+    type Its = Vec<Range<usize>>;
+    let is_of = |its: &Its, slot: usize| its.iter().any(|r| r.contains(&slot));
+    fn given<'f>(f: &'f From, t: &'f Tree, asked: &BTreeSet<usize>, out: &mut Vec<(&'f Expr, Option<Its>)>) -> Its {
         match t {
-            Tree::Item(i) => f.items.get(*i).map_or_else(Vec::new, |i| slots_of(i).collect()),
+            Tree::Item(i) => f.items.get(*i).map(slots_of).into_iter().collect(),
             Tree::Join { left, right, kind, on } => crate::walk::deeper(|| {
-                let (mut all, its) = (given(f, left, out), given(f, right, out));
-                let asked = f.filter.iter().flat_map(equal_to).any(|(n, _)| its.contains(&n));
-                let only = (*kind == Join::Left && !asked).then(|| its.clone());
-                out.extend(on.iter().map(|e| (e, only.clone())));
+                let (mut all, its) = (given(f, left, asked, out), given(f, right, asked, out));
+                let only = *kind == Join::Left && !its.iter().any(|r| asked.range(r.clone()).next().is_some());
+                out.extend(on.iter().map(|e| (e, only.then(|| its.clone()))));
                 all.extend(its);
                 all
             }),
         }
     }
-    let mut conditions: Vec<(&Expr, Option<Vec<usize>>)> = f.filter.iter().map(|e| (e, None)).collect();
-    f.tree.iter().for_each(|t| drop(given(f, t, &mut conditions)));
-    let mut fixed = BTreeSet::new();
-    loop {
-        let before = fixed.len();
-        for (e, only) in &conditions {
-            let new = equal_to(e).into_iter().filter(|(slot, to)| only.as_ref().is_none_or(|o| o.contains(slot)) && is_known(to, &fixed, subqueries)).map(|(slot, _)| slot);
-            let new: Vec<usize> = new.collect();
-            fixed.extend(new);
-        }
-        // (`id BETWEEN 4 AND 4` is `id >= 4 AND id <= 4` here.)
-        let least = |e: &Expr| if let ExprKind::Compare(Compare::Ge, a, b, _) = &e.kind && let ExprKind::Slot(n) = a.kind { Some((n, (**b).clone())) } else { None };
-        let most = |e: &Expr, of: &(usize, Expr)| matches!(&e.kind, ExprKind::Compare(Compare::Le, a, b, _) if a.kind == ExprKind::Slot(of.0) && **b == of.1);
-        fixed.extend(f.filter.iter().filter_map(least).filter(|l| matches!(l.1.kind, ExprKind::Const(_)) && f.filter.iter().any(|e| most(e, l))).map(|l| l.0));
-        for i in joined(f) {
-            let Item::Table { table, first_slot, .. } = i else { continue };
-            let has = |id: u32| table.columns.iter().position(|c| c.id == id).is_some_and(|at| fixed.contains(&(first_slot + at)));
-            if table.stats.as_ref().is_some_and(|s| s.rows == 1) || table.indexes.iter().any(|i| i.is_key() && table.parts(i).iter().all(|p| p.prefix.is_none() && has(p.column))) {
-                fixed.extend(*first_slot..first_slot + table.columns.len());
+    let asked: BTreeSet<usize> = f.filter.iter().flat_map(equal_to).map(|(n, _)| n).collect();
+    let mut conditions: Vec<(&Expr, Option<Its>)> = f.filter.iter().map(|e| (e, None)).collect();
+    f.tree.iter().for_each(|t| drop(given(f, t, &asked, &mut conditions)));
+    // Each equality is looked at once: a constant is a beginning, and another slot leads on from there.
+    let (mut new, mut leads): (Vec<usize>, BTreeMap<usize, Vec<usize>>) = Default::default();
+    for (e, only) in &conditions {
+        for (slot, to) in equal_to(e) {
+            match to.kind {
+                _ if only.as_ref().is_some_and(|o| !is_of(o, slot)) => {}
+                ExprKind::Slot(n) => leads.entry(n).or_default().push(slot),
+                _ if is_known_before(to, subqueries) => new.push(slot),
+                _ => {}
             }
         }
-        if fixed.len() == before {
-            return fixed;
+    }
+    // (`id BETWEEN 4 AND 4` is `id >= 4 AND id <= 4` here.)
+    let mut least = BTreeMap::new();
+    for e in &f.filter {
+        let ExprKind::Compare(op, a, b, _) = &e.kind else { continue };
+        let (ExprKind::Slot(n), ExprKind::Const(v)) = (&a.kind, &b.kind) else { continue };
+        if *op == Compare::Ge {
+            least.entry(*n).or_insert(v);
+        } else if *op == Compare::Le && least.get(n) == Some(&v) {
+            new.push(*n);
         }
     }
+    // A table with one row, and one of which a whole unique key is known.
+    let mut keys: Vec<(Range<usize>, Vec<usize>)> = vec![];
+    for i in joined(f) {
+        let Item::Table { table, first_slot, .. } = i else { continue };
+        if table.stats.as_ref().is_some_and(|s| s.rows == 1) {
+            new.extend(slots_of(i));
+        }
+        let slot = |id: u32| table.columns.iter().position(|c| c.id == id).map(|at| first_slot + at);
+        for k in table.indexes.iter().filter(|k| k.is_key() && table.parts(k).iter().all(|p| p.prefix.is_none())) {
+            keys.push((slots_of(i), table.parts(k).iter().filter_map(|p| slot(p.column)).collect()));
+        }
+    }
+    let mut fixed = BTreeSet::new();
+    while let Some(n) = new.pop() {
+        if !fixed.insert(n) {
+            continue;
+        }
+        new.extend(leads.remove(&n).unwrap_or_default());
+        let is_whole = |key: &[usize]| key.contains(&n) && key.iter().all(|s| fixed.contains(s));
+        if let Some(its) = keys.iter().find(|(_, key)| is_whole(key)).map(|(its, _)| its.clone()) {
+            keys.retain(|(of, _)| *of != its);
+            new.extend(its);
+        }
+    }
+    fixed
 }
 
 /// A slot and what it is equal to where the condition holds.
@@ -192,10 +224,11 @@ fn equal_to(e: &Expr) -> Vec<(usize, &Expr)> {
     }
 }
 
-fn is_known(e: &Expr, fixed: &BTreeSet<usize>, subqueries: &[Subquery]) -> bool {
-    e.slots().iter().all(|s| fixed.contains(s)) && !e.any(&mut |e| match &e.kind {
+/// The same for every row, and known before the first.
+fn is_known_before(e: &Expr, subqueries: &[Subquery]) -> bool {
+    !e.any(&mut |e| match &e.kind {
         ExprKind::Scalar(n) => !(subqueries[*n].free && !subqueries[*n].query.gathers && subqueries[*n].query.root.rows <= 1.0),
-        ExprKind::Outer(..) | ExprKind::Exists(_) | ExprKind::Quantified { .. } | ExprKind::Stored(..) | ExprKind::AssignUserVar(..) => true,
+        ExprKind::Slot(_) | ExprKind::Outer(..) | ExprKind::Exists(_) | ExprKind::Quantified { .. } | ExprKind::Stored(..) | ExprKind::AssignUserVar(..) => true,
         _ => false,
     })
 }
