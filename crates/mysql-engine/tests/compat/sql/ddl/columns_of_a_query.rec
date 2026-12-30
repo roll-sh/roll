@@ -1,0 +1,276 @@
+>>> bb809a00 s1 CREATE TABLE r (id INT PRIMARY KEY, n INT, nn INT NOT NULL, u INT UNSIGNED, b BIGINT, ub BIGINT UNSI
+  ok 0
+>>> fa5e631e s1 INSERT INTO r (id, n, nn, u, v, m) VALUES (1, 1, 1, 1, 'a', 1.25), (2, NULL, 2, NULL, NULL, NULL)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 5f458baa s1 CREATE TABLE c1 SELECT 1 a, 12345678 b, 123456789 c, -123456789 d, TRUE e, 1 + 1 f, n g, -n h, n + 1
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 35cd7281 s1 SHOW CREATE TABLE c1
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  c1 | CREATE TABLE `c1` (\n  `a` int NOT NULL DEFAULT '0',\n  `b` int NOT NULL DEFAULT '0',\n  `c` bigint NOT NULL DEFAULT '0',\n  `d` int NOT NULL DEFAULT '0',\n  `e` int NOT NULL DEFAULT '0',\n  `f` int NOT NULL DEFAULT '0',\n  `g` int DEFAULT NULL,\n  `h` int DEFAULT NULL,\n  `i` bigint DEFAULT NULL,\n  `j` int DEFAULT NULL,\n  `k` int DEFAULT NULL,\n  `l` int unsigned DEFAULT NULL,\n  `m` int DEFAULT NULL,\n  `o` int DEFAULT NULL,\n  `p` bigint DEFAULT NULL,\n  `q` bigint DEFAULT NULL,\n  `s` bigint unsigned DEFAULT NULL,\n  `t` bigint DEFAULT NULL,\n  `x` int unsigned DEFAULT NULL,\n  `z` int unsigned DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 5c2087d0 s1 CREATE TABLE c2 SELECT LENGTH(v) a, CHAR_LENGTH(tx) b, LOCATE('a', v) c, ASCII(v) d, ORD(v) e, CRC32
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 59192640 s1 SHOW CREATE TABLE c2
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  c2 | CREATE TABLE `c2` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  `c` int DEFAULT NULL,\n  `d` int DEFAULT NULL,\n  `e` bigint DEFAULT NULL,\n  `f` int unsigned DEFAULT NULL,\n  `g` int NOT NULL DEFAULT '0',\n  `h` int DEFAULT NULL,\n  `i` year DEFAULT NULL,\n  `j` int DEFAULT NULL,\n  `k` int DEFAULT NULL,\n  `m` int DEFAULT NULL,\n  `o` bigint DEFAULT NULL,\n  `p` bigint DEFAULT NULL,\n  `q` bigint DEFAULT NULL,\n  `s` int DEFAULT NULL,\n  `t` int NOT NULL DEFAULT '0',\n  `x` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> cd365063 s1 CREATE TABLE c3 SELECT COALESCE(n, 5) a, IFNULL(n, 5) b, COALESCE(LENGTH(v), 0) c, IFNULL(LENGTH(v),
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 589ed88b s1 SHOW CREATE TABLE c3
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  c3 | CREATE TABLE `c3` (\n  `a` int NOT NULL DEFAULT '0',\n  `b` bigint NOT NULL DEFAULT '0',\n  `c` int NOT NULL DEFAULT '0',\n  `d` bigint NOT NULL DEFAULT '0',\n  `e` bigint DEFAULT NULL,\n  `f` int DEFAULT NULL,\n  `g` int DEFAULT NULL,\n  `h` int DEFAULT NULL,\n  `i` decimal(10,0) NOT NULL DEFAULT '0',\n  `j` decimal(20,0) NOT NULL DEFAULT '0',\n  `k` decimal(10,0) NOT NULL DEFAULT '0',\n  `m` int DEFAULT NULL,\n  `o` int DEFAULT NULL,\n  `p` int DEFAULT NULL,\n  `q` int DEFAULT NULL,\n  `s` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 116938c4 s1 CREATE TABLE c4 SELECT COUNT(*) a, MAX(n) b, MAX(LENGTH(v)) c, MIN(1) d, MIN(si) e, LENGTH(MAX(v)) f
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> f2818c62 s1 SHOW CREATE TABLE c4
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  c4 | CREATE TABLE `c4` (\n  `a` bigint NOT NULL DEFAULT '0',\n  `b` int DEFAULT NULL,\n  `c` bigint DEFAULT NULL,\n  `d` bigint DEFAULT NULL,\n  `e` smallint DEFAULT NULL,\n  `f` int DEFAULT NULL,\n  `g` bigint NOT NULL DEFAULT '0',\n  `h` decimal(32,0) DEFAULT NULL,\n  `i` decimal(33,0) DEFAULT NULL,\n  `j` decimal(43,0) DEFAULT NULL,\n  `k` decimal(43,0) DEFAULT NULL,\n  `m` decimal(42,0) DEFAULT NULL,\n  `o` decimal(25,4) DEFAULT NULL,\n  `p` decimal(23,4) DEFAULT NULL,\n  `q` bigint unsigned NOT NULL DEFAULT '0'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 2ecec621 s1 CREATE TABLE c5 SELECT CONCAT(w, '') a, CONCAT(w3, '') b, COALESCE(w3, 'a') c, UPPER(tx) d, UPPER(tt
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 7168a46d s1 SHOW CREATE TABLE c5
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  c5 | CREATE TABLE `c5` (\n  `a` varchar(512) DEFAULT NULL,\n  `b` text,\n  `c` text NOT NULL,\n  `d` longtext,\n  `e` varchar(255) DEFAULT NULL,\n  `f` varchar(256) DEFAULT NULL,\n  `g` varchar(512) DEFAULT NULL,\n  `h` text,\n  `i` text,\n  `j` varchar(32) DEFAULT NULL,\n  `k` varchar(64) DEFAULT NULL,\n  `m` text CHARACTER SET latin1,\n  `o` blob,\n  `p` varbinary(512) DEFAULT NULL,\n  `q` varchar(480) DEFAULT NULL,\n  `s` text,\n  `t` text,\n  `x` varchar(11) DEFAULT NULL,\n  `z` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> f3552755 s1 CREATE TABLE c6 SELECT CAST(v AS CHAR) a, CAST(tx AS CHAR) b, CAST(n AS CHAR) c, CAST(v AS CHAR(600)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 94b4582c s1 SHOW CREATE TABLE c6
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  c6 | CREATE TABLE `c6` (\n  `a` varchar(40) DEFAULT NULL,\n  `b` longtext,\n  `c` varchar(11) DEFAULT NULL,\n  `d` text,\n  `e` varbinary(160) DEFAULT NULL,\n  `f` blob,\n  `g` varbinary(11) DEFAULT NULL,\n  `h` varchar(10) NOT NULL DEFAULT '',\n  `i` varchar(11) DEFAULT NULL,\n  `j` text,\n  `k` text,\n  `m` varchar(3) CHARACTER SET latin1 NOT NULL DEFAULT '',\n  `o` varbinary(1) NOT NULL DEFAULT '',\n  `p` varbinary(1) NOT NULL DEFAULT '',\n  `q` varchar(1) NOT NULL DEFAULT '',\n  `s` varchar(0) NOT NULL DEFAULT '',\n  `t` varbinary(0) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> c53097de s1 CREATE TABLE c7 SELECT MAX(w3) a, MAX(CONCAT(w3, '')) b, GROUP_CONCAT(v) c, GROUP_CONCAT(vb) d, GROU
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 143940f7 s1 SHOW CREATE TABLE c7
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  c7 | CREATE TABLE `c7` (\n  `a` varchar(513) DEFAULT NULL,\n  `b` text,\n  `c` text,\n  `d` blob,\n  `e` text CHARACTER SET latin1,\n  `f` text,\n  `g` text\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 90da9816 s1 SET group_concat_max_len = 512
+  ok 0
+>>> 7aaa23c8 s1 CREATE TABLE c8 SELECT GROUP_CONCAT(v) a, GROUP_CONCAT(vb) b FROM r
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 2e1cbe4e s1 SHOW CREATE TABLE c8
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  c8 | CREATE TABLE `c8` (\n  `a` varchar(512) DEFAULT NULL,\n  `b` varbinary(512) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> a64a714d s1 SET group_concat_max_len = 1000000
+  ok 0
+>>> 1f5c65cb s1 CREATE TABLE c9 SELECT GROUP_CONCAT(v) a, GROUP_CONCAT(vb) b FROM r
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 8da174b9 s1 SHOW CREATE TABLE c9
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  c9 | CREATE TABLE `c9` (\n  `a` mediumtext,\n  `b` mediumblob\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 3a7c0dcb s1 SET group_concat_max_len = DEFAULT
+  ok 0
+>>> 0e98da6b s1 CREATE TABLE d1 SELECT n x FROM r UNION SELECT 5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> e0cfa356 s1 SHOW CREATE TABLE d1
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  d1 | CREATE TABLE `d1` (\n  `x` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 5e1bb677 s1 CREATE TABLE d2 SELECT 1 x UNION SELECT NULL
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 81e8bdab s1 SHOW CREATE TABLE d2
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  d2 | CREATE TABLE `d2` (\n  `x` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 0c7a1e01 s1 CREATE TABLE d3 SELECT w x FROM r UNION SELECT w3 FROM r
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 03a10960 s1 SHOW CREATE TABLE d3
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  d3 | CREATE TABLE `d3` (\n  `x` text\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> de5a5399 s1 CREATE TABLE d4 SELECT x, y, z, x + 0 s FROM (SELECT LENGTH(v) x, 1 y, CONCAT(w3, '') z FROM r) q
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 9befbe0d s1 SHOW CREATE TABLE d4
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  d4 | CREATE TABLE `d4` (\n  `x` bigint DEFAULT NULL,\n  `y` int NOT NULL DEFAULT '0',\n  `z` text,\n  `s` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> abc5d33c s1 CREATE TABLE d5 SELECT NOW() a, CURDATE() b, CURTIME() c, CURTIME(3) d
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 9d096f82 s1 SHOW CREATE TABLE d5
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  d5 | CREATE TABLE `d5` (\n  `a` datetime NOT NULL,\n  `b` date NOT NULL,\n  `c` time NOT NULL DEFAULT '00:00:00',\n  `d` time(3) NOT NULL DEFAULT '00:00:00.000'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 65ad0171 s1 SET sql_mode = ''
+  ok 0
+>>> ea53220a s1 CREATE TABLE d6 SELECT NOW() a, CURDATE() b, CURTIME() c, NOW(3) d
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> bd83ef97 s1 SHOW CREATE TABLE d6
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  d6 | CREATE TABLE `d6` (\n  `a` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',\n  `b` date NOT NULL DEFAULT '0000-00-00',\n  `c` time NOT NULL DEFAULT '00:00:00',\n  `d` datetime(3) NOT NULL DEFAULT '0000-00-00 00:00:00.000'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> c11bc68c s1 SET sql_mode = DEFAULT
+  ok 0
+>>> 5a528978 s1 SET @t = 'none', @n = NULL, @i = 5, @u = 18446744073709551615, @d = 1.5, @f = 1.5e0
+  ok 0
+>>> 82ce55f8 s1 PREPARE p FROM 'CREATE TABLE u SELECT ? a, COALESCE(v, ?) b, CONCAT(v, ?) c, UPPER(?) d, LEFT(?, 2) 
+  ok 0 Statement prepared
+>>> 8c54a4a5 s1 EXECUTE p USING @t, @t, @t, @t, @t, @t
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 440bc230 s1 SHOW CREATE TABLE u
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  u | CREATE TABLE `u` (\n  `a` text,\n  `b` text,\n  `c` longtext,\n  `d` text,\n  `e` varchar(2) DEFAULT NULL,\n  `f` text\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 0ef8749e s1 DROP TABLE u
+  ok 0
+>>> e93a8af2 s1 PREPARE p FROM 'CREATE TABLE u SELECT ? a, COALESCE(v, ?) b, COALESCE(n, ?) c, COALESCE(m, ?) d, COA
+  ok 0 Statement prepared
+>>> ad8f7947 s1 EXECUTE p USING @n, @n, @n, @n, @n, @n, @n
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 450bc3c3 s1 SHOW CREATE TABLE u
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  u | CREATE TABLE `u` (\n  `a` text,\n  `b` text,\n  `c` bigint DEFAULT NULL,\n  `d` decimal(65,30) DEFAULT NULL,\n  `e` date DEFAULT NULL,\n  `f` bigint DEFAULT NULL,\n  `g` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 0ff87631 s1 DROP TABLE u
+  ok 0
+>>> 0cc16592 s1 PREPARE p FROM 'CREATE TABLE u SELECT ? a, ? + 1 b, n + ? c, COALESCE(n, ?) d, COALESCE(u, ?) e, COA
+  ok 0 Statement prepared
+>>> fdaee4fd s1 EXECUTE p USING @i, @i, @i, @i, @i, @i, @i, @i, @i, @i
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 460bc556 s1 SHOW CREATE TABLE u
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  u | CREATE TABLE `u` (\n  `a` bigint DEFAULT NULL,\n  `b` bigint DEFAULT NULL,\n  `c` bigint DEFAULT NULL,\n  `d` bigint DEFAULT NULL,\n  `e` bigint DEFAULT NULL,\n  `f` bigint NOT NULL DEFAULT '0',\n  `g` bigint NOT NULL DEFAULT '0',\n  `h` bigint DEFAULT NULL,\n  `i` decimal(22,2) DEFAULT NULL,\n  `j` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 0cf87178 s1 DROP TABLE u
+  ok 0
+>>> 3b00c87c s1 PREPARE p FROM 'CREATE TABLE u SELECT ? a, COALESCE(n, ?) b, COALESCE(ub, ?) c FROM r'
+  ok 0 Statement prepared
+>>> 8a2e1862 s1 EXECUTE p USING @u, @u, @u
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 470bc6e9 s1 SHOW CREATE TABLE u
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  u | CREATE TABLE `u` (\n  `a` bigint unsigned DEFAULT NULL,\n  `b` decimal(21,0) DEFAULT NULL,\n  `c` bigint unsigned DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 0df8730b s1 DROP TABLE u
+  ok 0
+>>> 1ac663bc s1 PREPARE p FROM 'CREATE TABLE u SELECT ? a, COALESCE(m, ?) b, COALESCE(f, ?) c, -? d, ROUND(?, 1) e F
+  ok 0 Statement prepared
+>>> e5a8c435 s1 EXECUTE p USING @d, @d, @d, @d, @d
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 480bc87c s1 SHOW CREATE TABLE u
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  u | CREATE TABLE `u` (\n  `a` decimal(65,30) DEFAULT NULL,\n  `b` decimal(65,30) DEFAULT NULL,\n  `c` double DEFAULT NULL,\n  `d` decimal(65,30) DEFAULT NULL,\n  `e` decimal(37,1) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 12f87aea s1 DROP TABLE u
+  ok 0
+>>> 627e25b7 s1 PREPARE p FROM 'CREATE TABLE u SELECT ? a, COALESCE(m, ?) b, n + ? c FROM r'
+  ok 0 Statement prepared
+>>> c7a3fcaf s1 EXECUTE p USING @f, @f, @f
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 490bca0f s1 SHOW CREATE TABLE u
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  u | CREATE TABLE `u` (\n  `a` double DEFAULT NULL,\n  `b` double DEFAULT NULL,\n  `c` double DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 13f87c7d s1 DROP TABLE u
+  ok 0
+>>> e178475f s1 PREPARE p FROM 'CREATE TABLE u SELECT SUM(?) a, SUM(n + ?) b, COUNT(?) c, GROUP_CONCAT(?) d, MAX(?) 
+  ok 0 Statement prepared
+>>> 786d8076 s1 EXECUTE p USING @i, @i, @i, @i, @i
+  ok 1 Records: 1  Duplicates: 0  Warnings: 0
+>>> 4a0bcba2 s1 SHOW CREATE TABLE u
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  u | CREATE TABLE `u` (\n  `a` decimal(42,0) DEFAULT NULL,\n  `b` decimal(43,0) DEFAULT NULL,\n  `c` bigint NOT NULL DEFAULT '0',\n  `d` text,\n  `e` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 10f877c4 s1 DROP TABLE u
+  ok 0
+>>> 138fa20e s1 PREPARE p FROM 'CREATE TABLE u SELECT n x FROM r UNION SELECT ?'
+  ok 0 Statement prepared
+>>> c1b694c5 s1 EXECUTE p USING @t
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 4b0bcd35 s1 SHOW CREATE TABLE u
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  u | CREATE TABLE `u` (\n  `x` text\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 11f87957 s1 DROP TABLE u
+  ok 0
+>>> a11fb6ba s1 PREPARE p FROM 'CREATE TABLE u SELECT n / 3 x FROM r UNION SELECT ?'
+  ok 0 Statement prepared
+>>> 62334446 s1 EXECUTE p USING @i
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 4c0bcec8 s1 SHOW CREATE TABLE u
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  u | CREATE TABLE `u` (\n  `x` decimal(24,4) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 06f86806 s1 DROP TABLE u
+  ok 0
+>>> d0ba4f06 s1 PREPARE p FROM 'CREATE TABLE u SELECT v x FROM r UNION SELECT ?'
+  ok 0 Statement prepared
+>>> be48f647 s1 EXECUTE p USING @n
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 4d0bd05b s1 SHOW CREATE TABLE u
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  u | CREATE TABLE `u` (\n  `x` text\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 07f86999 s1 DROP TABLE u
+  ok 0
+>>> 071472f1 s1 CREATE TABLE u SELECT ? a FROM r
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> a4857789 s1 SHOW CREATE TABLE u
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  u | CREATE TABLE `u` (\n  `a` text\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 2521c393 s1 DROP TABLE u
+  ok 0
+>>> ef12a1e2 s1 CREATE TABLE u SELECT ? a FROM r
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> a38575f6 s1 SHOW CREATE TABLE u
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  u | CREATE TABLE `u` (\n  `a` bigint DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 2421c200 s1 DROP TABLE u
+  ok 0
