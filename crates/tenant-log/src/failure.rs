@@ -1,5 +1,32 @@
 //! What a failure of object storage was, for whoever logs it.
 
+/// Something that is stored, or that another node sent, has a version that this release doesn't know: a newer one wrote it, on
+/// a node that is still there or before a deploy was taken back. It isn't damaged, and here nothing can be done about it: it is
+/// neither guessed at nor written over (docs/databases/README.md, "What a release may write").
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{what} was written by a newer release: its version is {version}, and this one knows {knows}")]
+pub struct Newer {
+    pub what: String,
+    pub version: u32,
+    /// The last one that is known here.
+    pub knows: u32,
+}
+
+impl Newer {
+    /// `version` is `what`'s. (None in what is stored: it is from before there was one, and that is the first.)
+    pub fn check(what: impl Into<String>, version: Option<u32>, knows: u32) -> Result<(), Newer> {
+        match version.unwrap_or(1) {
+            version if version > knows => Err(Newer { what: what.into(), version, knows }),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Whether that is why.
+pub fn is_newer(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<Newer>() || matches!(c.downcast_ref::<crate::Error>(), Some(crate::Error::Storage(e)) if is_newer(e)))
+}
+
 /// Why storage failed, without anything of a row or a key, and without a credential.
 pub fn for_the_log(e: &anyhow::Error) -> String {
     let mut out = String::new();
@@ -25,7 +52,7 @@ pub fn for_the_log(e: &anyhow::Error) -> String {
 }
 
 /// Whether what is stored isn't what it was (an object is missing, a manifest can't be read, the log has a gap), and not only that
-/// storage didn't answer, or that others were quicker each time. Then trying again doesn't help, and somebody has to look.
+/// storage didn't answer, that others were quicker each time, or that a newer release wrote it ([`Newer`]). Then trying again doesn't help, and somebody has to look.
 pub fn is_damage(e: &anyhow::Error) -> bool {
     !e.chain().any(passes)
 }
@@ -37,6 +64,7 @@ fn passes(cause: &(dyn std::error::Error + 'static)) -> bool {
         // (What is in it isn't among an error's causes itself.)
         (Some(L::Storage(e)), _) => !is_damage(e),
         (Some(L::Fenced(_) | L::Unknown(_)), _) => true,
+        _ if cause.is::<Newer>() => true,
         (_, Some(e)) => !matches!(e, E::NotFound { .. } | E::AlreadyExists { .. } | E::Precondition { .. } | E::NotModified { .. }),
         _ => cause.is::<pg_storage::Passing>(),
     }
@@ -78,5 +106,17 @@ mod tests {
         assert!(is_damage(&anyhow::anyhow!("dblog/t/sqlite/a/o/layer-1 is missing")));
         assert!(is_damage(&object_store::Error::NotFound { path: "a".into(), source: "404".into() }.into()));
         assert!(is_damage(&serde_json::from_str::<u8>("{").unwrap_err().into()));
+    }
+
+    #[test]
+    fn what_a_newer_release_wrote_isnt_damage() {
+        let newer = || anyhow::Error::from(Newer::check("the manifest of mysql/a", Some(3), 2).unwrap_err());
+        for e in [newer(), newer().context("opening it"), anyhow::Error::from(crate::Error::Storage(newer())).context("as the log says it")] {
+            assert!(is_newer(&e) && !is_damage(&e), "{e:#}");
+            assert!(for_the_log(&e).contains("the manifest of mysql/a was written by a newer release: its version is 3, and this one knows 2"), "{}", for_the_log(&e));
+        }
+        assert!([None, Some(1), Some(2)].into_iter().all(|v| Newer::check("it", v, 2).is_ok()));
+        assert!(!is_newer(&anyhow::anyhow!("dblog/t/sqlite/a/o/layer-1 is missing")));
+        assert!(!is_newer(&object_store::Error::Generic { store: "S3", source: "503 Slow Down".into() }.into()));
     }
 }

@@ -30,6 +30,7 @@ pub type Run = Arc<Vec<Arc<Table>>>;
 
 /// A dropped range: rows in it older than `version` are gone for those who see that commit.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Dropped {
     #[serde(with = "crate::codec::b64")]
     pub from: Bytes,
