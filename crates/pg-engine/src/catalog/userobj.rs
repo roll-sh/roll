@@ -882,6 +882,25 @@ impl Catalog {
         self.functions.contains_key(&m.object).then_some(m.object)
     }
 
+    /// The type's own operators that the operator class of range or list partition key column `k` has, by name, each with its
+    /// strategy there: in a class in reversed order `>` is the first. None: the type's default class, where a name says it. (A made
+    /// operator isn't among them.)
+    pub fn partition_class_operators(&self, t: &super::Table, k: usize) -> Option<Vec<(String, i16)>> {
+        let key = t.partkey.as_ref().filter(|p| p.strategy != super::PartStrategy::Hash)?;
+        let name = key.cols.get(k)?.opclass.as_ref()?;
+        if let Some(c) = self.opclasses.values().find(|c| c.method == 403 && &c.name == name) {
+            let of = |m: &MemberInfo| m.family == c.family && m.left == c.intype && m.right == c.intype && m.purpose == 's';
+            let shown = |m: &MemberInfo| Some((crate::session::ddl::operator::builtin_operator_name(m.object)?, m.number));
+            return Some(self.opmembers_all(false).into_iter().filter(of).filter_map(|m| shown(&m)).collect());
+        }
+        match name.as_str() {
+            // (Equality is the type's own; the rest are `~<~` and its kin.)
+            n if n.ends_with("_pattern_ops") => Some(vec![("=".into(), 3)]),
+            "record_image_ops" => Some(Vec::new()),
+            _ => None,
+        }
+    }
+
     /// The comparison function (FUNCTION 1 for its input type) of made btree operator class `class`, when it is
     /// a made one in a language of users: values it finds equal needn't have the same index key. (An extension's in C
     /// is its type's order, or has keys of its own; one that names an internal function, as isn's do, is Postgres's.)

@@ -614,6 +614,32 @@ impl Gen<'_> {
         key_coll.as_deref().unwrap_or("default") == name
     }
 
+    /// What `strat`, the place of the operator `def` in the type's own order, is in the order of key column `k`'s operator class.
+    /// None: it isn't an operator of that class, and prunes nothing.
+    fn class_strat(&self, k: usize, def: &crate::sql::func::FuncDef, strat: Strat, key_ty: &DataType, other_ty: &DataType) -> Option<Strat> {
+        let Some(Some(ops)) = self.l.ops.get(k) else { return Some(strat) };
+        if def.oid >= crate::catalog::FIRST_USER_OID || (*other_ty != DataType::Unknown && other_ty.without_typmod() != key_ty.without_typmod()) {
+            return None;
+        }
+        let name = match strat {
+            Strat::Lt => "<",
+            Strat::Le => "<=",
+            Strat::Ge => ">=",
+            Strat::Gt => ">",
+            // (`<>` is matched by its negator.)
+            _ => "=",
+        };
+        match (ops.iter().find(|(o, _)| o == name)?.1, strat) {
+            (3, Strat::Invalid) => Some(Strat::Invalid),
+            (1, _) => Some(Strat::Lt),
+            (2, _) => Some(Strat::Le),
+            (3, _) => Some(Strat::Eq),
+            (4, _) => Some(Strat::Ge),
+            (5, _) => Some(Strat::Gt),
+            _ => None,
+        }
+    }
+
     /// match_clause_to_partition_key.
     fn match_clause(&mut self, clause: &Expr, k: usize) -> Match {
         if self.l.old_order {
@@ -670,6 +696,9 @@ impl Gen<'_> {
                 {
                     return Match::Unmatched;
                 }
+                let Some(strat) = self.class_strat(k, def, strat, &key_ty, &val.ty()) else {
+                    return Match::Unmatched;
+                };
                 // `<>` only for list partitioning (its negator is the equality).
                 let is_ne = strat == Strat::Invalid;
                 if is_ne && self.l.strategy != PartStrategy::List {
