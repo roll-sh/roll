@@ -1,280 +1,541 @@
-> create schema a375tn
+> create schema a375tn1
 -- CREATE SCHEMA
 
-> set search_path = a375tn
+> create schema a375tn2
+-- CREATE SCHEMA
+
+> create type a375tn1.x
+-- CREATE TYPE
+
+> create type a375tn2._x as enum ('v')
+-- CREATE TYPE
+
+> set search_path = a375tn1, a375tn2
 -- SET
 
-> create type en as enum ('a', 'b')
--- CREATE TYPE
-
-> create domain dm as int check (value > 0)
--- CREATE DOMAIN
-
-> create type co as (a int)
--- CREATE TYPE
-
-> create type ra as range (subtype = int4)
--- CREATE TYPE
-
-> create table keep (id int, e en, d dm, c co, r ra, es en[])
+> create table made (c _x)
 -- CREATE TABLE
 
-> insert into keep values (1, 'a', 1, row(1), '[1,2)', '{a,b}')
+> insert into made values ('v') returning c, pg_typeof(c)
+c:user | pg_typeof:regtype
+v | _x
 -- INSERT 0 1
 
-> create type lone as enum ('x')
--- CREATE TYPE
-
-> create view vw as select 1 as a
--- CREATE VIEW
-
-> drop type en[] cascade
-ERROR 2BP01: cannot drop type en[] because type en requires it
-HINT: You can drop type en instead.
-
-> drop type if exists en[] cascade
-ERROR 2BP01: cannot drop type en[] because type en requires it
-HINT: You can drop type en instead.
-
-> drop type _en cascade
-ERROR 2BP01: cannot drop type en[] because type en requires it
-HINT: You can drop type en instead.
-
-> drop type en[][]
-ERROR 2BP01: cannot drop type en[] because type en requires it
-HINT: You can drop type en instead.
-
-> drop type dm[] cascade
-ERROR 2BP01: cannot drop type dm[] because type dm requires it
-HINT: You can drop type dm instead.
-
-> drop domain dm[] cascade
-ERROR 42809: "dm[]" is not a domain
-
-> drop domain if exists dm[] cascade
-ERROR 42809: "dm[]" is not a domain
-
-> drop type co[] cascade
-ERROR 2BP01: cannot drop type co[] because type co requires it
-HINT: You can drop type co instead.
-
-> drop type ra[] cascade
-ERROR 2BP01: cannot drop type ra[] because type ra requires it
-HINT: You can drop type ra instead.
-
-> drop type ra_multirange cascade
-ERROR 2BP01: cannot drop type ra_multirange because type ra requires it
-HINT: You can drop type ra instead.
-
-> drop type ra_multirange[] cascade
-ERROR 2BP01: cannot drop type ra_multirange[] because type ra_multirange requires it
-HINT: You can drop type ra_multirange instead.
-
-> drop type lone[]
-ERROR 2BP01: cannot drop type lone[] because type lone requires it
-HINT: You can drop type lone instead.
-
-> drop type a375tn.lone[] restrict
-ERROR 2BP01: cannot drop type lone[] because type lone requires it
-HINT: You can drop type lone instead.
-
-> drop type lone, en[] cascade
-ERROR 2BP01: cannot drop type en[] because type en requires it
-HINT: You can drop type en instead.
-
-> select * from keep
-id:int4 | e:user | d:int4 | c:user | r:user | es:user
-1 | a | 1 | (1) | [1,2) | {a,b}
+> select 'v'::_x, to_regtype('_x'), to_regtype('x'), to_regtype('x[]')
+_x:user | to_regtype:regtype | to_regtype:regtype | to_regtype:regtype
+v | _x | NULL | NULL
 -- SELECT 1
 
-> drop type keep
-ERROR 2BP01: cannot drop type keep because table keep requires it
-HINT: You can drop table keep instead.
+> create table made2 (c x[])
+ERROR 42704: type "x[]" does not exist (at 23)
 
-> drop type keep cascade
-ERROR 2BP01: cannot drop type keep because table keep requires it
-HINT: You can drop table keep instead.
+> select 'x[]'::regtype
+ERROR 42704: type "x[]" does not exist (at 8)
 
-> drop type if exists keep
-ERROR 2BP01: cannot drop type keep because table keep requires it
-HINT: You can drop table keep instead.
+> select null::x[]
+ERROR 42704: type "x[]" does not exist (at 14)
 
-> drop type keep[]
-ERROR 2BP01: cannot drop type keep[] because type keep requires it
-HINT: You can drop type keep instead.
+> select 'x'::regtype
+ERROR 42704: type "x" is only a shell (at 8)
 
-> drop type vw
-ERROR 2BP01: cannot drop type vw because view vw requires it
-HINT: You can drop view vw instead.
+> alter type x rename to xx
+ERROR 42704: type "x" is only a shell
 
-> drop domain keep
-ERROR 42809: "keep" is not a domain
+> alter type x set schema a375tn2
+ERROR 42704: type "x" is only a shell
 
-> begin
--- BEGIN
+> drop type x[]
+ERROR 42704: type "x[]" does not exist
 
-> drop type lone[], lone
+> drop type _x cascade
+NOTICE 00000: drop cascades to column c of table made
 -- DROP TYPE
 
-> drop type ra_multirange, ra, ra[] cascade
-NOTICE 00000: drop cascades to column r of table keep
--- DROP TYPE
-
-> select typname from pg_type where typnamespace = 'a375tn'::regnamespace and typname ~ 'lone|ra' order by 1
-typname:name
--- SELECT 0
-
-> rollback
--- ROLLBACK
-
-> drop type int4
-ERROR 2BP01: cannot drop type integer because it is required by the database system
-
-> drop type if exists int4[]
-ERROR 2BP01: cannot drop type integer[] because it is required by the database system
-
-> drop type pg_class
-ERROR 2BP01: cannot drop type pg_class because it is required by the database system
-
-> drop type "any"
-ERROR 2BP01: cannot drop type "any" because it is required by the database system
-
-> drop type information_schema.tables cascade
-ERROR 2BP01: cannot drop type information_schema.tables because view information_schema.tables requires it
-HINT: You can drop view information_schema.tables instead.
-
-> drop domain int4
-ERROR 42809: "int4" is not a domain
-
-> drop type nosuch[]
-ERROR 42704: type "nosuch[]" does not exist
-
-> drop type if exists nosuch[], nosuch
-NOTICE 00000: type "nosuch[]" does not exist, skipping
-NOTICE 00000: type "nosuch" does not exist, skipping
--- DROP TYPE
-
-> drop type if exists nosuch.t[]
-NOTICE 00000: schema "nosuch" does not exist, skipping
--- DROP TYPE
-
-> drop domain if exists nosuch[]
-NOTICE 00000: type "nosuch[]" does not exist, skipping
--- DROP DOMAIN
-
-> select * from keep
-id:int4 | e:user | d:int4 | c:user | r:user | es:user
-1 | a | 1 | (1) | [1,2) | {a,b}
+> select count(*) from pg_attribute where attrelid = 'made'::regclass and attnum > 0 and not attisdropped
+count:int8
+0
 -- SELECT 1
 
-> create role a375_tn_owner
--- CREATE ROLE
+> drop table made
+-- DROP TABLE
 
-> create role a375_tn_other
--- CREATE ROLE
+> drop type x
+-- DROP TYPE
 
-> grant usage, create on schema a375tn to a375_tn_owner, a375_tn_other
--- GRANT
-
-> set role a375_tn_owner
--- SET
-
-> create type mine as enum ('m')
+> create type a375tn1.y as enum ('q')
 -- CREATE TYPE
 
-> create function mine_int(mine[]) returns int language sql as 'select 1'
+> create table a375tn2._y (z int, w text)
+-- CREATE TABLE
+
+> create table made (c _y)
+-- CREATE TABLE
+
+> insert into made values ('{q}') returning c, pg_typeof(c)
+c:user | pg_typeof:regtype
+{q} | y[]
+-- INSERT 0 1
+
+> create function f(_y) returns text language sql as 'select $1::text'
 -- CREATE FUNCTION
 
-> set role a375_tn_other
+> select f('{q}'), pg_get_function_identity_arguments('f'::regproc)
+f:text | pg_get_function_identity_arguments:text
+{q} | y[]
+-- SELECT 1
+
+> create domain dy as _y
+-- CREATE DOMAIN
+
+> select '{q}'::dy, null::_y is null
+dy:user | ?column?:bool
+{q} | t
+-- SELECT 1
+
+> drop type _y
+ERROR 2BP01: cannot drop type y[] because type y requires it
+HINT: You can drop type y instead.
+
+> alter type _y rename to yy
+ERROR 42809: cannot alter array type y[]
+HINT: You can alter type y, which will alter the array type as well.
+
+> select '_y'::regclass, (null::a375tn2._y) is null
+regclass:regclass | ?column?:bool
+_y | t
+-- SELECT 1
+
+> drop function f
+-- DROP FUNCTION
+
+> drop domain dy
+-- DROP DOMAIN
+
+> drop table made, a375tn2._y
+-- DROP TABLE
+
+> drop type y
+-- DROP TYPE
+
+> create type a375tn1.w as enum ('w1')
+-- CREATE TYPE
+
+> create type a375tn1._w as enum ('w2')
+-- CREATE TYPE
+
+> create type a375tn2.__w as enum ('further')
+-- CREATE TYPE
+
+> select '{w1}'::__w, 'w2'::_w, '{w2}'::_w[]
+__w:user | _w:user | _w:user
+{w1} | w2 | {w2}
+-- SELECT 1
+
+> select typname, typelem::regtype from pg_type where typnamespace = 'a375tn1'::regnamespace and typelem <> 0 order by 1
+typname:name | typelem:regtype
+__w | w
+__w_1 | _w
+-- SELECT 2
+
+> drop type _w
+-- DROP TYPE
+
+> drop type a375tn2.__w
+-- DROP TYPE
+
+> select '{w1}'::w[], to_regtype('_w')
+w:user | to_regtype:regtype
+{w1} | NULL
+-- SELECT 1
+
+> create type a375tn2._w as enum ('two')
+-- CREATE TYPE
+
+> select 'two'::_w
+_w:user
+two
+-- SELECT 1
+
+> drop type a375tn2._w
+-- DROP TYPE
+
+> drop type w
+-- DROP TYPE
+
+> create type a375tn1.y as enum ('q')
+-- CREATE TYPE
+
+> create table made (c _y[])
+ERROR 42704: type "_y[]" does not exist (at 22)
+
+> select null::_y[]
+ERROR 42704: type "_y[]" does not exist (at 14)
+
+> select '_y[]'::regtype
+ERROR 42704: type "_y[]" does not exist (at 8)
+
+> select '{1}'::_int4, null::_int4[]
+ERROR 42704: type "_int4[]" does not exist (at 28)
+
+> select '_int4[]'::regtype
+ERROR 42704: type "_int4[]" does not exist (at 8)
+
+> select '{q}'::y[][], '{{q}}'::y[]
+y:user | y:user
+{q} | {{q}}
+-- SELECT 1
+
+> create domain dn as int
+-- CREATE DOMAIN
+
+> select null::_dn[]
+ERROR 42704: type "_dn[]" does not exist (at 14)
+
+> select '{1}'::_dn, pg_typeof('{1}'::_dn)
+_dn:user | pg_typeof:regtype
+{1} | dn[]
+-- SELECT 1
+
+> drop type y
+-- DROP TYPE
+
+> drop domain dn
+-- DROP DOMAIN
+
+> create type a375tn2._tag as enum ('u')
+-- CREATE TYPE
+
+> create type a375tn1.tag as enum ('q')
+-- CREATE TYPE
+
+> create type a375tn2.box as enum ('b')
+-- CREATE TYPE
+
+> create type a375tn2.seq as enum ('s')
+-- CREATE TYPE
+
+> create sequence a375tn1.seq
+-- CREATE SEQUENCE
+
+> create table a375tn1.rowt (i int)
+-- CREATE TABLE
+
+> create type a375tn2.rowt as enum ('r')
+-- CREATE TYPE
+
+> create domain a375tn2.dd as int
+-- CREATE DOMAIN
+
+> create view a375tn1.dd as select 1 as z
+-- CREATE VIEW
+
+> create table made (a a375tn2._tag, b a375tn2.box, c tag[], d a375tn2.seq, e a375tn2.rowt, f a375tn2._tag[], g a375tn2.dd, h rowt)
+-- CREATE TABLE
+
+> select attname, format_type(atttypid, atttypmod), to_regtype(format_type(atttypid, atttypmod)) = atttypid as same from pg_attribute where attrelid = 'made'::regclass and attnum > 0 order by attnum
+attname:name | format_type:text | same:bool
+a | a375tn2._tag | t
+b | a375tn2.box | t
+c | tag[] | t
+d | seq | t
+e | a375tn2.rowt | t
+f | a375tn2._tag[] | t
+g | a375tn2.dd | t
+h | rowt | t
+-- SELECT 8
+
+> create view mv as select 'u'::a375tn2._tag as a, 'b'::a375tn2.box as b, '{q}'::tag[] as c, 1::a375tn2.dd as g
+-- CREATE VIEW
+
+> select pg_get_viewdef('mv'::regclass)
+pg_get_viewdef:text
+ SELECT 'u'::a375tn2._tag AS a,
+    'b'::a375tn2.box AS b,
+    '{q}'::tag[] AS c,
+    (1)::a375tn2.dd AS g;
+-- SELECT 1
+
+> create function g(x a375tn2._tag default 'u'::a375tn2._tag, y a375tn2._tag default 'u', z a375tn2.box default 'b', w a375tn2.dd default 1) returns text language sql as 'select concat(x, y, z, w)'
+-- CREATE FUNCTION
+
+> select g(), 'g'::regproc::regprocedure
+g:text | regprocedure:2202
+uub1 | g(a375tn2._tag,a375tn2._tag,a375tn2.box,a375tn2.dd)
+-- SELECT 1
+
+> select pg_get_function_arguments('g'::regproc)
+pg_get_function_arguments:text
+x a375tn2._tag DEFAULT 'u'::a375tn2._tag, y a375tn2._tag DEFAULT 'u'::a375tn2._tag, z a375tn2.box DEFAULT 'b'::a375tn2.box, w a375tn2.dd DEFAULT 1
+-- SELECT 1
+
+> drop view mv
+-- DROP VIEW
+
+> drop table made
+-- DROP TABLE
+
+> drop function g
+-- DROP FUNCTION
+
+> drop view a375tn1.dd
+-- DROP VIEW
+
+> drop domain a375tn2.dd
+-- DROP DOMAIN
+
+> drop table rowt
+-- DROP TABLE
+
+> drop sequence seq
+-- DROP SEQUENCE
+
+> drop type a375tn2._tag, tag, a375tn2.box, a375tn2.seq, a375tn2.rowt
+-- DROP TYPE
+
+> create type a375tn2.money as (amount numeric, currency text)
+-- CREATE TYPE
+
+> create type a375tn2.k as enum ('k')
+-- CREATE TYPE
+
+> create type a375tn1._k as (b int)
+-- CREATE TYPE
+
+> comment on column money.amount is 'units'
+-- COMMENT
+
+> comment on column _k.b is 'of _k'
+-- COMMENT
+
+> select 'money'::regclass, '_k'::regclass, col_description('a375tn2.money'::regclass, 1), col_description('_k'::regclass, 1)
+regclass:regclass | regclass:regclass | col_description:text | col_description:text
+money | _k | units | of _k
+-- SELECT 1
+
+> alter type money add attribute note text
+-- ALTER TYPE
+
+> create table a375tn2.t1 (a int)
+-- CREATE TABLE
+
+> create type a375tn1.t1 as (a int)
+-- CREATE TYPE
+
+> comment on column t1.a is 'the type''s'
+-- COMMENT
+
+> select col_description('a375tn1.t1'::regclass, 1), col_description('a375tn2.t1'::regclass, 1), 't1'::regclass = 'a375tn1.t1'::regclass
+col_description:text | col_description:text | ?column?:bool
+the type's | NULL | t
+-- SELECT 1
+
+> drop type t1
+-- DROP TYPE
+
+> comment on column t1.a is 'the table''s'
+-- COMMENT
+
+> select col_description('t1'::regclass, 1)
+col_description:text
+the table's
+-- SELECT 1
+
+> drop table t1
+-- DROP TABLE
+
+> drop type a375tn2.money, a375tn2.k, _k
+-- DROP TYPE
+
+> create type a375tn2.point as enum ('mine')
+-- CREATE TYPE
+
+> create type a375tn2.int4range as (z int)
+-- CREATE TYPE
+
+> select 'mine'::point
+ERROR 22P02: invalid input syntax for type point: "mine" (at 8)
+
+> set search_path = a375tn1, a375tn2, pg_catalog
 -- SET
 
-> drop type mine[]
-ERROR 42501: must be owner of type mine
+> select 'mine'::point, null::int4range is null, '{mine}'::point[], 'mine'::a375tn2.point, '(1,2)'::pg_catalog.point, 1::int4
+point:user | ?column?:bool | point:user | point:user | point:600 | int4:int4
+mine | t | {mine} | mine | (1,2) | 1
+-- SELECT 1
 
-> drop type mine
-ERROR 42501: must be owner of type mine
+> create table made (p point, r int4range)
+-- CREATE TABLE
 
-> drop type keep
-ERROR 42501: must be owner of type keep
+> select attname, atttypid::regtype from pg_attribute where attrelid = 'made'::regclass and attnum > 0 order by attnum
+attname:name | atttypid:regtype
+p | point
+r | int4range
+-- SELECT 2
 
-> create cast (mine[] as int) with function mine_int(mine[])
-ERROR 42501: must be owner of type mine[] or type integer
-
-> create cast (mine[] as bigint) with inout
-ERROR 42501: must be owner of type mine[] or type bigint
-
-> set role a375_tn_owner
+> set search_path = a375tn1, a375tn2
 -- SET
 
-> create cast (mine[] as int) with function mine_int(mine[])
--- CREATE CAST
+> select attname, atttypid::regtype from pg_attribute where attrelid = 'made'::regclass and attnum > 0 order by attnum
+attname:name | atttypid:regtype
+p | a375tn2.point
+r | a375tn2.int4range
+-- SELECT 2
 
-> create cast (mine[] as text) without function
-ERROR 42501: must be superuser to create a cast WITHOUT FUNCTION
+> drop table made
+-- DROP TABLE
 
-> create cast (bigint as mine[]) with inout
--- CREATE CAST
+> drop type a375tn2.point, a375tn2.int4range
+-- DROP TYPE
 
-> select '{m}'::mine[]::int
-int4:int4
+> create type a375tn2."float" as enum ('f')
+-- CREATE TYPE
+
+> create type a375tn2."numeric" as enum ('n')
+-- CREATE TYPE
+
+> create type a375tn2.circle as enum ('c')
+-- CREATE TYPE
+
+> select 'float'::regtype, '"float"'::regtype, 'numeric'::regtype, '"numeric"'::regtype, 'circle'::regtype, 'circle[]'::regtype, 'pg_catalog.circle'::regtype, 'numeric(3,1)'::regtype
+regtype:regtype | regtype:regtype | regtype:regtype | regtype:regtype | regtype:regtype | regtype:regtype | regtype:regtype | regtype:regtype
+double precision | "float" | numeric | numeric | circle | circle[] | circle | numeric
+-- SELECT 1
+
+> set search_path = a375tn1, a375tn2, pg_catalog
+-- SET
+
+> select 'float'::regtype, '"float"'::regtype, 'numeric'::regtype, '"numeric"'::regtype, 'circle'::regtype, 'circle[]'::regtype, 'pg_catalog.circle'::regtype, 'numeric(3,1)'::regtype, 1.5::numeric, 'n'::"numeric", 'c'::circle
+regtype:regtype | regtype:regtype | regtype:regtype | regtype:regtype | regtype:regtype | regtype:regtype | regtype:regtype | regtype:regtype | numeric:numeric | numeric:user | circle:user
+double precision | "float" | numeric | "numeric" | circle | circle[] | pg_catalog.circle | numeric | 1.5 | n | c
+-- SELECT 1
+
+> create table made (a pg_catalog.circle, b circle, c pg_catalog.circle[], d numeric, e "numeric", f pg_catalog.box)
+-- CREATE TABLE
+
+> select attname, format_type(atttypid, atttypmod), to_regtype(format_type(atttypid, atttypmod)) = atttypid as same from pg_attribute where attrelid = 'made'::regclass and attnum > 0 order by attnum
+attname:name | format_type:text | same:bool
+a | pg_catalog.circle | t
+b | circle | t
+c | pg_catalog.circle[] | t
+d | numeric | t
+e | "numeric" | t
+f | box | t
+-- SELECT 6
+
+> create view mv as select null::pg_catalog.circle as a, null::circle as b
+-- CREATE VIEW
+
+> select pg_get_viewdef('mv'::regclass)
+pg_get_viewdef:text
+ SELECT NULL::pg_catalog.circle AS a,
+    NULL::circle AS b;
+-- SELECT 1
+
+> drop view mv
+-- DROP VIEW
+
+> drop table made
+-- DROP TABLE
+
+> set search_path = a375tn1, a375tn2
+-- SET
+
+> drop type a375tn2."numeric", a375tn2.circle
+-- DROP TYPE
+
+> select 'f'::"float", '1.5'::float, 'f'::a375tn2."float", to_regtype('"float"')::oid = 'a375tn2."float"'::regtype::oid as mine
+float:user | float8:float8 | float:user | mine:bool
+f | 1.5 | f | t
+-- SELECT 1
+
+> drop type "float"
+-- DROP TYPE
+
+> create type a375tn2.status as enum ('open', 'done')
+-- CREATE TYPE
+
+> create function g1(x status default 'open') returns text language sql as 'select x::text'
+-- CREATE FUNCTION
+
+> create function g2(x _status default '{open}') returns text language sql as 'select x::text'
+-- CREATE FUNCTION
+
+> create table a375tn2.jobs (id int, tags _status default '{}'::_status, check (tags is distinct from '{done}'::_status))
+-- CREATE TABLE
+
+> create view a375tn2.jv as select '{open}'::_status as s, null::status as t
+-- CREATE VIEW
+
+> create table a375tn1.status (id int)
+-- CREATE TABLE
+
+> select g1(), g2(), g1('done')
+g1:text | g2:text | g1:text
+open | {open} | done
+-- SELECT 1
+
+> insert into jobs (id) values (1) returning *
+id:int4 | tags:user
+1 | {}
+-- INSERT 0 1
+
+> insert into jobs values (2, '{open}')
+-- INSERT 0 1
+
+> insert into jobs values (3, '{done}')
+ERROR 23514: new row for relation "jobs" violates check constraint "jobs_tags_check"
+DETAIL: Failing row contains (3, {done}).
+OBJECTS: schema=a375tn2 table=jobs constraint=jobs_tags_check
+
+> select *, pg_typeof(s), pg_typeof(t) from jv
+s:user | t:user | pg_typeof:regtype | pg_typeof:regtype
+{open} | NULL | a375tn2.status[] | a375tn2.status
+-- SELECT 1
+
+> select null::status is null, pg_typeof(null::status), pg_typeof(null::_status)
+?column?:bool | pg_typeof:regtype | pg_typeof:regtype
+t | status | status[]
+-- SELECT 1
+
+> drop type status
+ERROR 2BP01: cannot drop type status because table status requires it
+HINT: You can drop table status instead.
+
+> alter type status rename to st
+ERROR 42809: status is a table's row type
+HINT: Use ALTER TABLE instead.
+
+> alter type a375tn1.status set schema public
+ERROR 42809: status is a table's row type
+HINT: Use ALTER TABLE instead.
+
+> drop table a375tn1.status
+-- DROP TABLE
+
+> create type a375tn2._aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffffgg as enum ('long')
+-- CREATE TYPE
+
+> create table a375tn1.aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffffggh (i int)
+-- CREATE TABLE
+
+> create table a375tn2.lg (c a375tn2._aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffffgg)
+-- CREATE TABLE
+
+> drop type _aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffffgg cascade
+ERROR 2BP01: cannot drop type aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffffggh[] because type aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffffggh requires it
+HINT: You can drop type aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffffggh instead.
+
+> select count(*) from pg_attribute where attrelid = 'a375tn2.lg'::regclass and attnum > 0 and not attisdropped
+count:int8
 1
 -- SELECT 1
 
-> drop type mine[]
-ERROR 2BP01: cannot drop type mine[] because type mine requires it
-HINT: You can drop type mine instead.
-
-> drop cast (mine[] as int)
--- DROP CAST
-
-> drop cast (bigint as mine[])
--- DROP CAST
-
-> drop function mine_int(mine[])
--- DROP FUNCTION
-
-> drop type mine
--- DROP TYPE
-
-> reset role
+> reset search_path
 -- RESET
 
-> create schema a375tn2 authorization a375_tn_other
--- CREATE SCHEMA
-
-> create type a375tn2.theirs as enum ('t')
--- CREATE TYPE
-
-> create type a375tn2.shell
--- CREATE TYPE
-
-> set role a375_tn_other
+> set client_min_messages = warning
 -- SET
 
-> drop type a375tn2.theirs[]
-ERROR 2BP01: cannot drop type a375tn2.theirs[] because type a375tn2.theirs requires it
-HINT: You can drop type a375tn2.theirs instead.
-
-> drop type a375tn2.shell[]
-ERROR 42704: type "a375tn2.shell[]" does not exist
-
-> drop type a375tn2.shell, a375tn2.theirs
--- DROP TYPE
-
-> reset role
--- RESET
-
-> drop schema a375tn, a375tn2 cascade
-NOTICE 00000: drop cascades to 7 other objects
-DETAIL: drop cascades to type en
-DETAIL: drop cascades to type dm
-DETAIL: drop cascades to type co
-DETAIL: drop cascades to type ra
-DETAIL: drop cascades to table keep
-DETAIL: drop cascades to type lone
-DETAIL: drop cascades to view vw
+> drop schema a375tn1, a375tn2 cascade
 -- DROP SCHEMA
-
-> drop role a375_tn_owner, a375_tn_other
--- DROP ROLE
 
