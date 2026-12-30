@@ -14,9 +14,9 @@ use std::time::Instant;
 
 type Piece<V> = HashMap<Vec<u8>, V, RandomState>;
 
-/// From so many keys on there are pieces.
-const SPLIT: usize = 8 << 10;
-const PIECES: usize = 256;
+/// From so many keys on there are pieces. (Below that one table grows and goes in some milliseconds, and finds a key sooner.)
+const SPLIT: usize = 32 << 10;
+const PIECES: usize = 64;
 
 pub enum Many<V: Send + 'static> {
     One(Piece<V>),
@@ -251,7 +251,7 @@ mod tests {
             m.insert(key(n), n);
             assert_eq!(matches!(m, Many::Pieces(_)), n >= SPLIT);
         }
-        assert!(m.pieces().iter().all(|p| p.len() < 1_000));
+        assert!(m.pieces().iter().all(|p| p.len() < 3_000));
         assert_eq!(m.len(), 100_000);
         *m.or_default(key(77_777)) += 1;
         assert!((0..100_000).all(|n| m.get(&key(n)) == Some(&(n + (n == 77_777) as usize))));
@@ -282,7 +282,7 @@ mod tests {
         assert!(work.used().0 >= 10_000_000);
         let (mut parts, charge) = budget.killer.next_left().unwrap();
         parts.next();
-        assert!((99_000..100_000).contains(&Arc::strong_count(&there)) && charge.bytes() == 10_000_000);
+        assert!((97_000..100_000).contains(&Arc::strong_count(&there)) && charge.bytes() == 10_000_000);
         budget.killer.left().0.lock().unwrap().push((parts, charge));
         budget.killer.clone().lets_go().await;
         assert_eq!(Arc::strong_count(&there), 1);
