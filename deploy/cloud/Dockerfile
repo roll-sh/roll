@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # The roll cloud fleet image: `rolld` with every product, and the dashboard's production server.
 # Every fleet node runs it twice, as the two containers of one ECS task (deploy/cloud/README.md):
 #
@@ -13,6 +12,10 @@
 #   docker build -f deploy/cloud/Dockerfile -t roll-cloud .
 # For the fleet (Graviton), on an arm64 host or with buildx:
 #   docker buildx build --platform linux/arm64 -f deploy/cloud/Dockerfile -t roll-cloud .
+#
+# No syntax directive: BuildKit has a Dockerfile frontend of its own, which knows all that's used here,
+# and is pinned by digest with it (deploy.yml). The directive would take one from Docker Hub instead, by
+# a tag and on every build, and when that refuses (below) there's no build.
 #
 # Layers are ordered for the cache: Rust dependencies (cargo-chef) and node_modules are only
 # rebuilt when Cargo.lock or pnpm-lock.yaml changes.
