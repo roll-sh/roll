@@ -2065,7 +2065,7 @@ mod tests {
         let (mut waits, mut has) = (VecDeque::new(), Vec::<(usize, Place)>::new());
         for _ in 0..3_000 {
             let k = any(whos.len());
-            match any(6) {
+            match any(7) {
                 0 | 1 => match cores.enter(&whos[k], Some(Instant::now()), || Waker::noop().clone()) {
                     Ok(place) => has.push((k, place)),
                     Err(ask) => waits.push_back((k, ask)),
@@ -2075,6 +2075,12 @@ mod tests {
                 3 if !waits.is_empty() => {
                     let (k, ask) = waits.remove(any(waits.len())).unwrap();
                     cores.forget(&whos[k], &ask);
+                }
+                // What is done with a place is told by itself from here on, as roll sqlite's workers do.
+                5 if !has.is_empty() => {
+                    let n = any(has.len());
+                    let (k, place) = &mut has[n];
+                    cores.state.lock().counted(&whos[*k], place.counted.take(), None);
                 }
                 // Another plan.
                 4 => drop(cores.runs(&whos[k].clone().with_percent([100, 50, 10][any(3)]))),
