@@ -314,3 +314,87 @@
   1e15
   99999997952
   rows 23
+>>> e1198198 s1 PREPARE p FROM 'SELECT CONCAT(?), CAST(? AS CHAR), CONCAT(? + 0), IF(1, ?, ''x''), COALESCE(?, ''x''
+  ok 0 Statement prepared
+>>> 12dd91df s1 EXECUTE p USING @f, @f, @f, @f, @f
+# CONCAT(?) var_string(88,31) charset 255
+# CAST(? AS CHAR) var_string(88,31) charset 255
+# CONCAT(? + 0) var_string(88,31) charset 255
+# IF(1, ?, 'x') var_string(88,31) charset 255
+# COALESCE(?, 'x') var_string(88,31) charset 255 not_null
+  = CONCAT(?) | CAST(? AS CHAR) | CONCAT(? + 0) | IF(1, ?, 'x') | COALESCE(?, 'x')
+  -1.234567890123457e-10 | -1.234567890123457e-10 | -1.234567890123457e-10 | -1.234567890123457e-10 | -1.234567890123457e-10
+  rows 1
+>>> 36013d16 s1 SELECT CONCAT(?), UPPER(?)
+# CONCAT(?) var_string(88,31) charset 255
+# UPPER(?) var_string(88,31) charset 255
+  = CONCAT(?) | UPPER(?)
+  -1.234567890123457e-10 | -1.234567890123457E-10
+  rows 1
+>>> 26511fde s1 INSERT INTO y VALUES (CONCAT(?))
+  ok 1
+>>> 85ce9e47 s1 INSERT INTO y VALUES (?)
+  ok 1
+>>> 56373194 s1 SELECT v FROM y WHERE v LIKE '-1.23%' OR v LIKE '-0.000000000%' ORDER BY v
+# v var_string(240) charset 255 from test.y
+  = v
+  -0.00000000012345599542662455
+  -0.00000000012345678901234568
+  -0.00000000012345678901234568
+  -0.00000000012345678901234568
+  -1.234567890123457e-10
+  -1.23456e-10
+  -1.23457e-5
+  rows 7
+>>> ee3914db s1 CREATE PROCEDURE q() BEGIN DECLARE d DOUBLE DEFAULT -1.2345678901234567e-10; DECLARE h FLOAT DEFAULT
+  ok 0
+>>> e319faa1 s1 CREATE FUNCTION w(d DOUBLE) RETURNS VARCHAR(60) DETERMINISTIC RETURN CONCAT(d)
+  ok 0
+>>> d4759454 s1 CREATE FUNCTION x(d DOUBLE) RETURNS DOUBLE DETERMINISTIC RETURN d
+  ok 0
+>>> df623eac s1 CALL q()
+# CONCAT(d) var_string(88,31) charset 255
+# CAST(d AS CHAR) var_string(88,31) charset 255
+# CONCAT(d + 0) var_string(88,31) charset 255
+# CONCAT(h) var_string(48,31) charset 255
+# d double(22,31) charset 63
+# h float(12,31) charset 63
+# t var_string(240) charset 255
+# t var_string(240) charset 255
+  = CONCAT(d) | CAST(d AS CHAR) | CONCAT(d + 0) | CONCAT(h) | d | h
+  -1.2345678901234568e-10 | -1.2345678901234568e-10 | -1.234567890123457e-10 | -1.23456e-10 | -0.00000000012345678901234568 | -0.000000000123456
+  rows 1
+  = t
+  -0.00000000012345678901234568
+  rows 1
+  = t
+  -1.2345678901234568e-10
+  rows 1
+  ok 0
+>>> 6288eeb0 s1 SELECT w(-1.2345678901234567e-10), CONCAT(x(-1.2345678901234567e-10)), w(f), CONCAT(x(f)) FROM z WHE
+# w(-1.2345678901234567e-10) var_string(240) charset 255
+# CONCAT(x(-1.2345678901234567e-10)) var_string(88,31) charset 255
+# w(f) var_string(240) charset 255
+# CONCAT(x(f)) var_string(88,31) charset 255
+  = w(-1.2345678901234567e-10) | CONCAT(x(-1.2345678901234567e-10)) | w(f) | CONCAT(x(f))
+  -1.2345678901234568e-10 | -1.2345678901234568e-10 | -1.2345678901234568e-10 | -1.2345678901234568e-10
+  rows 1
+>>> 66904073 s1 CREATE TABLE ge (id INT, f DOUBLE, c VARCHAR(60) AS (CONCAT(f)) STORED, d VARCHAR(60) AS (CONCAT(f))
+  ok 0
+>>> 0ddfdcfe s1 INSERT INTO ge (id, f) SELECT id, f FROM z WHERE id < 4
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> e61df3b4 s1 SELECT * FROM ge ORDER BY id
+# id long(11) charset 63 from test.ge
+# f double(22,31) charset 63 from test.ge
+# c var_string(240) charset 255 from test.ge
+# d var_string(240) charset 255 from test.ge
+  = id | f | c | d
+  1 | -0.00000000012345678901234568 | -1.2345678901234568e-10 | -1.2345678901234568e-10
+  2 | 1234567890123456.8 | 1234567890123456.8 | 1234567890123456.8
+  3 | -0.00012345678901234567 | -0.00012345678901234567 | -0.00012345678901234567
+  rows 3
+>>> d5d5ba0e s1 SELECT id FROM ge WHERE CAST(f AS CHAR(40)) = '-1.2345678901234568e-10'
+# id long(11) charset 63 from test.ge
+  = id
+  1
+  rows 1

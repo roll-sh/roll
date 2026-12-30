@@ -879,7 +879,8 @@ A query that joins on a quotient, `t JOIN r ON t.c = r.a / r.b`, depends on MySQ
 digits, and here the digits that show are compared, as MySQL does it once the tables have more rows (51 queries found so far).
 
 **A DOUBLE or FLOAT that becomes a text** is written plainly while there is room and with an exponent else, as in MySQL: 24 characters for a DOUBLE column, 22 for
-a calculated one, 12 for a FLOAT (`tests/compat/sql/types/small_numbers_as_texts.sql`). `CONCAT(IFNULL(g, 1))` of a FLOAT has its six digits here, and there those of
+a calculated or sent one, 12 for a FLOAT (`tests/compat/sql/types/small_numbers_as_texts.sql`). `CAST(d AS CHAR(22))` of a DOUBLE column has all 24
+characters it needs, where MySQL cuts the exponent's last digit off and warns. `CONCAT(IFNULL(g, 1))` of a FLOAT has its six digits here, and there those of
 a DOUBLE, 19.989999771118164 for 19.99.
 
 **Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
