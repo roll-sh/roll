@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
+/// A move that holds clients up for longer is in the node's log.
+const A_PAUSE: Duration = Duration::from_millis(100);
+
 pub struct Config {
     /// What clients are told; many decide by it what they may ask.
     pub version: String,
@@ -485,20 +488,28 @@ impl<E: Engine> Node<E> {
             };
             let moves = async {
                 ending.await;
-                node.clear(&watched, tenure).await
+                let connections = node.connections(&watched.id);
+                (node.clear(&watched, tenure).await, connections)
             };
-            let lost = tokio::select! {
+            let went = tokio::select! {
                 // In this order: an unload looks to `lost` like a takeover, from when it begins.
                 biased;
                 _ = done.cancelled() => return,
-                _ = moves => None,
-                _ = db.lost() => Some("it can't go on here: another node took it over, or storage didn't confirm a commit"),
-                _ = looks => Some("its data is elsewhere now"),
+                moved = moves => Ok(moved),
+                _ = db.lost() => Err("it can't go on here: another node took it over, or storage didn't confirm a commit"),
+                _ = looks => Err("its data is elsewhere now"),
             };
             drop(db);
-            match lost {
-                None => _ = node.close(&watched, Close::Now).await,
-                Some(why) => node.let_go(&watched, why).await,
+            match went {
+                Ok((held, connections)) => {
+                    let began = Instant::now();
+                    node.close(&watched, Close::Now).await;
+                    let held = held + began.elapsed();
+                    if held > A_PAUSE && connections > 0 {
+                        tracing::info!(db = watched.id, connections, ms = held.as_millis() as u64, "mysql: a move held a database's clients up");
+                    }
+                }
+                Err(why) => node.let_go(&watched, why).await,
             }
         });
         Ok(Some(lease))
@@ -557,7 +568,9 @@ impl<E: Engine> Node<E> {
     /// moment.
     ///
     /// Nobody has any time if it is another node's already.
-    async fn clear(&self, slot: &Arc<Slot<E>>, tenure: Option<Weak<dyn Tenure>>) {
+    ///
+    /// Answers for how long in all nobody could begin anything.
+    async fn clear(&self, slot: &Arc<Slot<E>>, tenure: Option<Weak<dyn Tenure>>) -> Duration {
         let (began, grace) = (Instant::now(), self.cfg.grace);
         let goes_on = || slot.uses.load(Ordering::SeqCst) > 0 && tenure.as_ref().is_none_or(|t| t.upgrade().is_some_and(|t| t.holds()));
         let a_moment = async || {
@@ -567,22 +580,25 @@ impl<E: Engine> Node<E> {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         let (mut tries, last) = ([grace / 10, grace / 40].into_iter(), grace * 4 / 5);
-        let mut earlier = Vec::new();
-        loop {
+        let (mut earlier, mut held) = (Vec::new(), Duration::ZERO);
+        let away = loop {
+            let away = Instant::now();
             slot.turn_away().await;
             let until = tries.next().map(|long| began.elapsed() + long).filter(|until| *until < last).unwrap_or(grace);
             while goes_on() && began.elapsed() < until {
                 a_moment().await;
             }
             if !goes_on() || until == grace {
-                break;
+                break away;
             }
-            let Some(in_the_way) = slot.let_in().await else { return };
+            let let_in = slot.let_in().await;
+            held += away.elapsed();
+            let Some(in_the_way) = let_in else { return held };
             while goes_on() && began.elapsed() < last && (tries.len() == 0 || in_the_way.strong_count() > 0) {
                 a_moment().await;
             }
             earlier.push(in_the_way);
-        }
+        };
         if goes_on() && !earlier.is_empty() {
             for round in earlier.iter().filter_map(Weak::upgrade) {
                 round.over.cancel();
@@ -599,6 +615,7 @@ impl<E: Engine> Node<E> {
             self.end_all(slot).await;
             unused(slot, Duration::from_secs(5)).await;
         }
+        held + away.elapsed()
     }
 
     /// Whoever still uses a database is to end now, whatever they do.
