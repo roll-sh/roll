@@ -50761,6 +50761,10 @@ Goldens `a367_76_unread_bodies`, `a367_76_call_names`, `a367_76_in_from`.
 Nor is it read when a CHECK (of a table or a domain), an argument's or a view's default, a trigger's WHEN or statistics over it are made (cand/a367-80): a CHECK stands in its CREATE TABLE, and a dump's restore went without the table. Looking at the rows does read it (ADD CONSTRAINT, VALIDATE). `(f()).q` of a function with several OUT parameters is taken there too. Golden `a367_80_made_unread`.
 Open: `FROM treat(x AS int)` names its column `?column?` (18.6: int4); stored definitions say so, the name can't change without them. `FROM CAST(f(1) AS int)` over a set-returning f is refused. A rule's `FROM f(new.a)` prints without LATERAL.
 
+### Literals of composite types (agent 367, cand/a367-85, 2026-12-30)
+
+A literal of a composite type is checked against its fields' domains as it is read (`with_field_domains`), as record_in does, also where nothing is planned: since cand/a367-80 a CHECK or an argument's default took `'(-1,q)'::pr` and failed whoever used it, and a view, a rule and a column's default did before. So it is for domains whose CHECKs are plain comparisons and the like (`plain_domains`); others are checked where they are evaluated, as before. Golden `a367_85_composite_literals`.
+
 ### Conversions of constants in what must be immutable (agent 367, cand/a367-84, 2026-12-30)
 
 A stable cast of a constant (`('2024-01-06'::date)::text`, by DateStyle) was computed as it was bound, so the check for IMMUTABLE never saw it: an index, its predicate, a stored generated column and a partition key took it, and an index made under one setting found nothing under another. It stays a cast there now (`Clause::IndexExpr` and its kin) and is refused, as in 18.6. An index that a build before made with one no longer matches a query's folded constant: it isn't used for it. Golden `a367_84_constant_conversions`. No restore makes a table of a build before with such a generated column or partition key: `COPY table TO` refuses it (`old_defs::by_a_setting`), and the upgrade's report names it, and such indexes.

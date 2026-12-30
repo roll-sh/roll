@@ -2088,8 +2088,29 @@ impl Binder<'_, '_> {
                 self.check_literal(&c, &v).map_err(|e| with_pos(e, literal.unwrap_or(-1)))?;
                 Expr::Const(v, t)
             }
+            // (Read as it is written, though it isn't planned: a view's, a CHECK's, a default's.)
+            Expr::Const(v, t) if literal.is_some() && self.bodies.is_empty() && self.plain_domains(&c) => {
+                self.check_literal(&c, &v).map_err(|e| with_pos(e, literal.unwrap_or(-1)))?;
+                Expr::CoerceToDomain(Box::new(Expr::Const(v, t)), c)
+            }
             e => Expr::CoerceToDomain(Box::new(e), c),
         })
+    }
+
+    /// Whether the CHECKs of the domains in `c`, those they are over and in their fields too, are made of what the engine brings
+    /// alone: constants compared, a length.
+    fn plain_domains(&self, c: &crate::sql::expr::DomainCoerce) -> bool {
+        let plain = |d: &crate::catalog::Def| {
+            let u = &d.uses;
+            u.is_made() && !u.is_broken() && u.casts.is_empty() && u.objects().next().is_none() && u.users().next().is_none()
+        };
+        let own = match self.cat.domain_type(c.oid) {
+            Some((d, _)) => self.cat.domain_constraints(d).1.iter().all(|x| plain(&x.1)),
+            None => !c.fields.is_empty(),
+        };
+        own && c.checks.iter().all(|x| x.1.is_immutable())
+            && c.base.as_ref().is_none_or(|b| self.plain_domains(b))
+            && c.fields.iter().all(|f| self.plain_domains(&f.1))
     }
 
     /// `e` marked as being of the domain (or array-of-domain) type it's declared as, when

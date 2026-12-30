@@ -1,0 +1,287 @@
+> create domain pos as int check (value > 0)
+-- CREATE DOMAIN
+
+> create domain nn as int not null
+-- CREATE DOMAIN
+
+> create type pr as (a pos, b text)
+-- CREATE TYPE
+
+> create type pn as (a nn, b text)
+-- CREATE TYPE
+
+> create type deep as (p pr, c int)
+-- CREATE TYPE
+
+> create table base(x int, y pr)
+-- CREATE TABLE
+
+> insert into base values (1, '(1,q)')
+-- INSERT 0 1
+
+> create function f0(pr) returns int immutable language sql as 'select 1'
+-- CREATE FUNCTION
+
+> create table c1(x int check (('(-1,q)'::pr).b = 'q'))
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 31)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create table c2(x int, check (('(-1,q)'::pr).b = 'q'))
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 32)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create function g1(x int, y pr default '(-1,q)') returns int language sql as 'select 1'
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 40)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create function g2(x int, y pr default '(-1,q)'::pr) returns int language plpgsql as 'begin return 1; end'
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 40)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create table c5(x int, y pr default '(-1,q)')
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 37)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create table c6(x int, y pr default '(-1,q)'::pr)
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 37)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create view v7 as select '(-1,q)'::pr as p
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 26)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create view v8 as select x from base where y = '(-1,q)'
+ERROR 0A000: input of anonymous composite types is not implemented (at 48)
+
+> create table c9(x int check (f0('(-1,q)') = 1))
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 33)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create domain d10 as int check (f0('(-1,q)') = value)
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> alter table base add check (y <> '(-1,q)')
+ERROR 0A000: input of anonymous composite types is not implemented
+
+> alter table base alter y set default '(-1,q)'
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create policy p13 on base using (y <> '(-1,q)')
+ERROR 0A000: input of anonymous composite types is not implemented
+
+> create rule r14 as on insert to base do also select '(-1,q)'::pr
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 53)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create function tf() returns trigger language plpgsql as 'begin return new; end'
+-- CREATE FUNCTION
+
+> create trigger t15 before insert on base for each row when (new.y <> '(-1,q)') execute function tf()
+ERROR 0A000: input of anonymous composite types is not implemented (at 70)
+
+> create trigger t15b before insert on base for each row when (('(-1,q)'::pr).b <> new.y::text) execute function tf()
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 63)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> alter table base add constraint later check (('(-1,q)'::pr).b = 'q') not valid
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> alter table base add constraint never check (('(-1,q)'::pr).b = 'q') not enforced
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create statistics s16 on (f0('(-1,q)') + x), x from base
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 30)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create table c17(x int check ('{"(-1,q)"}'::pr[] is not null))
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 31)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create table c17b(x int check (('("(-1,q)",1)'::deep).c = 1))
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 33)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create table c17c(x int check (('(,q)'::pn).b = 'q'))
+ERROR 23502: domain nn does not allow null values (at 33)
+OBJECTS: schema=public datatype=nn
+
+> create table c18(x int check ('-1'::pos < x))
+-- CREATE TABLE
+
+> create table c18b(x int check (row(-1, 'q')::pr is not null))
+-- CREATE TABLE
+
+> create domain d18 as pr default '(-1,q)'
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 33)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create function g18(pos default '-1') returns int language sql as 'select 1'
+-- CREATE FUNCTION
+
+> create view v19 as select 1 as a
+-- CREATE VIEW
+
+> alter view v19 alter a set default f0('(-1,q)')
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create table c20(x int, g int generated always as (f0('(-1,q)')) stored)
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 55)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create index on base (f0('(-1,q)'))
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 26)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create table c20p(x int) partition by range (f0('(-1,q)'))
+ERROR 23514: value for domain pos violates check constraint "pos_check"
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create table c21(x int check (('(zz,q)'::pr).b = 'q'))
+ERROR 22P02: invalid input syntax for type integer: "zz" (at 32)
+
+> create table c21b(x int check (('(1,q,2)'::pr).b = 'q'))
+ERROR 22P02: malformed record literal: "(1,q,2)" (at 33)
+DETAIL: Too many columns.
+
+> prepare q21 as select '(-1,q)'::pr
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 23)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create table c22(x int check (('(1,q)'::pr).b = 'q'))
+-- CREATE TABLE
+
+> create function g22(y pr default '(2,q)') returns int language sql as 'select 1'
+-- CREATE FUNCTION
+
+> create table c22b(y pr default '(3,q)')
+-- CREATE TABLE
+
+> insert into c22 values (1)
+-- INSERT 0 1
+
+> insert into c22b default values
+-- INSERT 0 1
+
+> select g22(), * from c22b
+g22:int4 | y:user
+1 | (3,q)
+-- SELECT 1
+
+> create table c23(k int, constraint c check (k > 0 and '(-1,x)'::pr is not null))
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 55)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create table c23b(k int, constraint c check (k > 0 and '{"(-1,x)"}'::pr[] is not null))
+ERROR 23514: value for domain pos violates check constraint "pos_check" (at 56)
+OBJECTS: schema=public datatype=pos constraint=pos_check
+
+> create domain dz as int check (value > 1/0)
+-- CREATE DOMAIN
+
+> create type cz as (f dz, g text)
+-- CREATE TYPE
+
+> create table c24(k int, constraint c check (k > 0 and '(1,x)'::cz is not null))
+ERROR 22012: division by zero (at 55)
+
+> create view v24 as select '(1,x)'::cz as r
+ERROR 22012: division by zero (at 27)
+
+> create function g24(cz default '(1,x)') returns int language sql as 'select 1'
+ERROR 22012: division by zero (at 32)
+
+> create domain later as int check (value > 0)
+-- CREATE DOMAIN
+
+> create type lt as (f later, g text)
+-- CREATE TYPE
+
+> create table base2(id int)
+-- CREATE TABLE
+
+> create view v25 as select id, '(1,x)'::lt as r from base2
+-- CREATE VIEW
+
+> create table d25(id int, r lt default '(1,x)')
+-- CREATE TABLE
+
+> create table k25(id int, check (id > 0 and '(1,x)'::lt is not null))
+-- CREATE TABLE
+
+> create function f25(c lt default '(1,x)') returns int language sql as 'select 1'
+-- CREATE FUNCTION
+
+> create policy p25 on base2 using (id > 0 and '(1,x)'::lt is not null)
+-- CREATE POLICY
+
+> alter domain later add constraint more check (value > 5) not valid
+-- ALTER DOMAIN
+
+> select pg_get_viewdef('v25'), pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'd25'::regclass
+pg_get_viewdef:text | pg_get_expr:text
+ SELECT id,
+    '(1,x)'::lt AS r
+   FROM base2; | '(1,x)'::lt
+-- SELECT 1
+
+> insert into d25 values (1, null)
+-- INSERT 0 1
+
+> alter table d25 add column z int
+-- ALTER TABLE
+
+> alter table d25 rename column id to id2
+-- ALTER TABLE
+
+> alter table d25 alter id2 type bigint
+-- ALTER TABLE
+
+> alter table k25 add column z int
+-- ALTER TABLE
+
+> alter table k25 rename column id to id2
+-- ALTER TABLE
+
+> create table l25 (like d25 including all)
+-- CREATE TABLE
+
+> alter table base2 rename column id to id2
+-- ALTER TABLE
+
+> alter type lt rename attribute g to h
+-- ALTER TYPE
+
+> alter function f25(lt) rename to g25
+-- ALTER FUNCTION
+
+> select pg_get_constraintdef(oid) from pg_constraint where conrelid = 'k25'::regclass
+pg_get_constraintdef:text
+CHECK (((id2 > 0) AND ('(1,x)'::lt IS NOT NULL)))
+-- SELECT 1
+
+> select pg_get_expr(polqual, polrelid) from pg_policy where polname = 'p25'
+pg_get_expr:text
+((id2 > 0) AND ('(1,x)'::lt IS NOT NULL))
+-- SELECT 1
+
+> create or replace view v25 as select id2 as id, '(9,x)'::lt as r from base2
+-- CREATE VIEW
+
+> create or replace view v25 as select id2 as id, '(1,x)'::lt as r from base2
+ERROR 23514: value for domain later violates check constraint "more" (at 49)
+OBJECTS: schema=public datatype=later constraint=more
+
+> drop view v25
+-- DROP VIEW
+
+> drop function g25
+-- DROP FUNCTION
+
+> drop table d25, k25, l25
+-- DROP TABLE
+
