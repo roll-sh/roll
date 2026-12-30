@@ -480,6 +480,7 @@ impl Session {
                     break;
                 }
                 for (key, stored) in batch.iter() {
+                    cx.step().await?;
                     to.decode(stored, &all, &mut row)?;
                     row[*at] = expressions.value(&mut cx, place, &row).await?;
                     let key = to.key_again(&row, key)?;
@@ -558,6 +559,7 @@ impl Session {
                     break;
                 }
                 for (key, stored) in batch.iter() {
+                    cx.step().await?;
                     // The partition's column is the last.
                     let mut row = vec![Value::Null; b.table.columns.len()];
                     a.decode(stored, &all, &mut row)?;
