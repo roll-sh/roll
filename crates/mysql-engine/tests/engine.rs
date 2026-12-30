@@ -337,6 +337,28 @@ async fn a_statement_that_needs_too_much_fails_alone() {
     assert_eq!(c.run(&format!("{rows} SELECT COUNT(*) FROM r")).await, "3000");
 }
 
+/// What a statement needs no more is let go of in parts, and all of it by its end, however it ends: its connection may say nothing for hours.
+#[tokio::test]
+async fn nothing_stays_of_a_statement_that_has_ended() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    let rows = "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 10000)";
+    c.run(&format!("SET cte_max_recursion_depth = 10000; CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(40)); INSERT INTO t {rows} SELECT n, CONCAT('text ', n) FROM r")).await;
+    for (sql, says) in [
+        ("SELECT COUNT(DISTINCT s) FROM t", "10000"),
+        ("SELECT DISTINCT LEFT(s, 4) FROM (SELECT DISTINCT s FROM t) x LIMIT 1", "text"),
+        ("SELECT (SELECT DISTINCT s FROM t)", "1242 "),
+        ("CREATE TABLE a SELECT DISTINCT s FROM t", "ok 10000"),
+        ("CREATE TABLE b SELECT x.id FROM t x JOIN t y ON x.s = y.s LIMIT 5", "ok 5"),
+        ("CREATE TABLE c (n INT NOT NULL) SELECT NULLIF(COUNT(*), 1) AS n FROM t GROUP BY s", "1048 "),
+        ("DELETE FROM a WHERE s IN (SELECT s FROM t)", "ok 10000"),
+    ] {
+        let said = c.run(sql).await;
+        assert!(said.starts_with(says), "{sql}: {said}");
+        assert_eq!(s.work.used(), (0, 0), "{sql}");
+    }
+}
+
 /// Ends a statement when it is dropped. A test that fails while a long call goes on would wait for it: the
 /// runtime doesn't stop before its threads do.
 struct Ends(mysql_engine::Killer);

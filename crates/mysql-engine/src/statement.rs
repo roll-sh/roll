@@ -63,6 +63,8 @@ impl Session {
                 Ok(()) => deep(self.dispatch(s, &text, params, more, sink)).await,
                 Err(e) => Err(e),
             };
+            // Whatever it was and however it ended: nothing of it stays with a connection that says nothing more.
+            self.killer.lets_go().await;
             self.grown.back(grown);
             self.text = Default::default();
             self.transaction.in_use = None;
