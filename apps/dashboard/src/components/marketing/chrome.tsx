@@ -13,6 +13,7 @@ import { EYEBROW, WRAP } from "./layout";
 import { FOOTER, LEGAL_LINKS, PINNED, revisitSection } from "./nav";
 import { DevelopersPanel, FOCUS, MobileSheet, ProductsPanel } from "./nav-panels";
 import { SourceLinks, useOwnStars } from "./source-links";
+import { OwnSystemMark } from "./system-marks";
 
 export { InstallCommand };
 
@@ -213,6 +214,7 @@ export function MarketingHeader() {
               onPointerEnter={leave}
               className={`${NAV_ITEM} desktop:hidden ${pathname === "/download" ? "text-fg" : "text-muted hover:text-fg"}`}
             >
+              <OwnSystemMark className="mr-0.5 size-3.5" />
               Download
             </Link>
           </nav>

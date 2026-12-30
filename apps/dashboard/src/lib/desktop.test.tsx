@@ -1,7 +1,7 @@
 import { renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { emptyData, type AgentsData } from "./agents-store";
-import { DESKTOP_MARK, sidebarHidden, toggleSidebar } from "./desktop-frame";
+import { DESKTOP_MARK, OS_MARK, sidebarHidden, toggleSidebar } from "./desktop-frame";
 import { useDesktop, type DeepLink, type RollDesktop } from "./desktop";
 import { approval, machine, M1, thread } from "@/test/agents";
 
@@ -22,6 +22,22 @@ describe("the desktop app's frame", () => {
     delete window.rollDesktop;
     for (const k of ["desktop", "window", "sidebar"]) delete html.dataset[k];
     localStorage.clear();
+  });
+
+  it("marks the visitor's computer for the download buttons, none on a phone or in the app itself", () => {
+    const on = (userAgent: string) => {
+      delete html.dataset.os;
+      vi.stubGlobal("navigator", { userAgent, maxTouchPoints: 0 });
+      new Function(OS_MARK)();
+      vi.unstubAllGlobals();
+      return html.dataset.os;
+    };
+    const mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)";
+    expect(on(mac)).toBe("mac");
+    expect(on("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")).toBe("win");
+    expect(on("Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X)")).toBeUndefined();
+    window.rollDesktop = {} as RollDesktop;
+    expect(on(mac)).toBeUndefined();
   });
 
   it("marks the document before the first paint, never in a browser, and a hidden sidebar stays hidden", () => {

@@ -5,6 +5,7 @@ import { BotAvatar } from "@/components/bots/bot-avatar";
 import type { DesktopChip, DesktopDownload, DesktopOs, LinuxKind } from "@/lib/desktop-release";
 import { BOTS, type Bot } from "../bots";
 import { InstallCommand } from "../install";
+import { SystemMark } from "../system-marks";
 import { CHIPS, commandOf, FOCUS, LINUXES, megabytes, SYSTEMS, wordsOf } from "./versions";
 import "./installer.css";
 
@@ -130,7 +131,8 @@ export function Installer({ version, downloads, file, pick }: { version: string;
     <div className="flex w-full flex-col items-center">
       <div role="group" aria-label="Your system" className="flex w-fit gap-0.5 rounded-full border border-line bg-panel p-1">
         {SYSTEMS.map((s) => (
-          <button key={s.os} type="button" aria-pressed={s.os === os} onClick={() => pick.set({ os: s.os })} className={`rounded-full px-4 py-1.5 text-[14px] transition-colors duration-200 ${FOCUS} ${s.os === os ? "bg-fg/10 text-fg" : "text-muted hover:text-fg"}`}>
+          <button key={s.os} type="button" aria-pressed={s.os === os} onClick={() => pick.set({ os: s.os })} className={`flex items-center gap-2 rounded-full px-4 py-1.5 text-[14px] transition-colors duration-200 ${FOCUS} ${s.os === os ? "bg-fg/10 text-fg" : "text-muted hover:text-fg"}`}>
+            <SystemMark os={s.os} className="size-4" />
             {s.name}
           </button>
         ))}

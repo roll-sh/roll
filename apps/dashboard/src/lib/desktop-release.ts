@@ -42,7 +42,7 @@ export function pickDownload(all: DesktopDownload[], os: DesktopOs, chip: Deskto
   return from.find((d) => d.chip === chip) ?? from[0];
 }
 
-/** The computer a browser runs on; null on a phone or a tablet, which the app isn't for. */
+/** The computer a browser runs on; null on a phone or a tablet, which the app isn't for. Uses nothing outside itself: the page's head runs its text (`OS_MARK`). */
 export function desktopOs(userAgent: string, touchPoints = 0): DesktopOs | null {
   if (/iPhone|iPad|Android/.test(userAgent)) return null;
   // An iPad says it's a Mac; no Mac has a touch screen.
