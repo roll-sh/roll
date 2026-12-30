@@ -830,7 +830,7 @@ in both.
   and beside a list of constants for the row, `t.id IN (4, 5) AND IF(t.g > 3, 1 / 3, t.q4) NOT IN (SELECT ROUND(c / d, 4) …)`. The answers differ only if the quotient has more digits
   than it shows, as 1 / 3 has. To avoid it, round both sides, `ROUND(IF(…), 4) NOT IN (SELECT ROUND(c / d, 4) …)`, or compare the columns.
 - **A quotient in a pair that isn't the same for every row**, `(g, IF(id > 0, 1 / 3, 5.5)) IN (SELECT g, n / 3 FROM r)`: here the digits that both sides show are compared, and
-  MySQL's plan may count all of them. (With a constant, `(g, 1 / 3) IN (…)`, all digits count in both.) To avoid it, `(g, ROUND(IF(…), 4)) IN (SELECT g, ROUND(n / 3, 4) …)`.
+  MySQL's plan may count all of them. (With a constant, `(g, 1 / 3) IN (…)`, all digits count in both; only inside an IF of the select list MySQL finds none.) To avoid it, `(g, ROUND(IF(…), 4)) IN (SELECT g, ROUND(n / 3, 4) …)`.
 - **Two collations inside a UNION or EXCEPT that IN looks into**, `b IN (SELECT s FROM r EXCEPT SELECT 'b')` with `b` compared by bytes and `s` without case: MySQL looks for `b` in each
   branch by its own collation, here the set is made first by that of its column, and of 'a' and 'A' one is left. DISTINCT in the subquery itself makes no such difference.
 - **A UNION that reads the row around it, with a text sent for a branch**, `0.3333 IN (SELECT a / b FROM r WHERE r.g = t.g UNION SELECT ?)`: MySQL compares the digits
