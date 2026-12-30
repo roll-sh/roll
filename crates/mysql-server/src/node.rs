@@ -369,12 +369,11 @@ impl<E: Engine> Node<E> {
     /// Hold the database `id` open, loading it if it isn't.
     pub async fn open(self: &Arc<Self>, id: &str) -> Result<Lease<E>, OpenError> {
         loop {
-            if self.stopping.is_cancelled() {
-                return Err(OpenError::Moving);
-            }
+            let stopping = self.stopping.is_cancelled();
             let slot = self.loaded.lock().entry(id.to_string()).or_insert_with(|| Arc::new(Slot { id: id.to_string(), state: tokio::sync::Mutex::new(State::New), uses: AtomicUsize::new(0), released: Mutex::new(Instant::now()) })).clone();
             let state = slot.state.lock().await;
             match &*state {
+                State::Open { round, .. } if stopping && !round.leaving.is_cancelled() => return Err(OpenError::Moving),
                 State::Open { db, round, tenure, .. } if !round.leaving.is_cancelled() => {
                     let lease = self.lease(&slot, db, round, tenure.as_ref());
                     drop(state);
@@ -396,6 +395,11 @@ impl<E: Engine> Node<E> {
                     drop(state);
                     self.forget(&slot);
                 }
+                State::New if stopping => {
+                    drop(state);
+                    self.forget(&slot);
+                    return Err(self.next_owner(id).await);
+                }
                 State::New => {
                     // On a task of its own: a caller that gives up leaves nothing half loaded.
                     let (node, slot) = (self.clone(), slot.clone());
@@ -409,6 +413,15 @@ impl<E: Engine> Node<E> {
                     }
                 }
             }
+        }
+    }
+
+    /// This node stops and loads nothing any more, but whoever waited for a database that has left it is told where it is now.
+    async fn next_owner(&self, id: &str) -> OpenError {
+        let Some(owner) = self.owner.get() else { return OpenError::Moving };
+        match owner.claim(id).await {
+            Err(Refused::Elsewhere(node)) => OpenError::Elsewhere(node),
+            Ok(_) | Err(Refused::Moving) => OpenError::Moving,
         }
     }
 
