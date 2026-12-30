@@ -426,5 +426,20 @@
   rows 2
 >>> 7eff1a49 s1 CREATE TABLE z3 SELECT zd FROM z
   error 1292 22007 Incorrect date value: '0000-00-00' for column 'zd' at row 1
+>>> 88d6dc00 s1 SELECT id, IF(n IS NULL, ?, n) x FROM k ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.k
+# x newdecimal(67,30) charset 63 binary
+  = id | x
+  1 | 1.00
+  2 | 7.50
+  3 | n/a
+  rows 3
+>>> 9b6db3d4 s1 SELECT IF(n IS NULL, ?, n) INTO @o FROM k WHERE id = 3
+  ok 1
+>>> bbee96c0 s1 SELECT @o + 0
+# @o + 0 newdecimal(68,30) charset 63 binary
+  = @o + 0
+  0.000000000000000000000000000000
+  rows 1
 >>> bb499be5 s1 DROP TABLE k, w, z, z2
   ok 0
