@@ -12,6 +12,7 @@
 #[cfg(test)]
 use super::privilege::DYNAMIC;
 use super::privilege::Privileges as P;
+use crate::api::Killer;
 use crate::catalog::keys::{ACCOUNT, ACCOUNT_SETTINGS};
 use crate::error::from_store;
 use async_trait::async_trait;
@@ -21,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Accounts of one database, and what one of them takes as it is stored.
@@ -622,11 +623,12 @@ impl Accounts {
         }
     }
 
-    /// Begin a change. Nobody else's goes on until it is dropped or stored.
-    pub async fn change(&self) -> Result<Draft<'_>> {
-        let turn = self.turn.clone().lock_owned().await;
+    /// Begin a change. Nobody else's goes on until it is dropped or stored. `killer`: of the statement whose it is, which may wait
+    /// for others here and for storage at its end.
+    pub async fn change(&self, killer: &Killer) -> Result<Draft<'_>> {
+        let turn = killer.wait("Waiting for another change of users", std::pin::pin!(self.turn.clone().lock_owned())).await?;
         let known = self.load().await?;
-        Ok(Draft { accounts: self, turn, new: (*known).clone(), old: known, put: Vec::new() })
+        Ok(Draft { accounts: self, turn, new: (*known).clone(), old: known, put: Vec::new(), killer: killer.clone() })
     }
 }
 
@@ -646,6 +648,7 @@ pub struct Draft<'a> {
     pub new: Known,
     /// For the control plane.
     put: Vec<LoginRecord>,
+    killer: Killer,
 }
 
 impl Draft<'_> {
@@ -692,7 +695,19 @@ impl Draft<'_> {
             hold.must_grow(n);
             Ok(())
         }));
-        let tx = self.accounts.db.begin(TxOptions { grow: Some(grow), ..TxOptions::default() }).map_err(from_store)?;
+        // KILL ends it while it waits for room. Not once the control plane has been told of a password: then it goes to its end.
+        let (killer, told) = (self.killer.clone(), Arc::new(AtomicBool::new(false)));
+        let is_told = told.clone();
+        let ends = kv_store::Ends(Arc::new(move || {
+            let (killer, is_told) = (killer.clone(), is_told.clone());
+            Box::pin(async move {
+                if is_told.load(Ordering::Acquire) {
+                    std::future::pending::<()>().await;
+                }
+                killer.ended().await.into()
+            })
+        }));
+        let tx = self.accounts.db.begin(TxOptions { grow: Some(grow), ends: Some(ends), ..TxOptions::default() }).map_err(from_store)?;
         for who in self.old.accounts.keys().filter(|w| !self.new.accounts.contains_key(w)) {
             tx.load(key(who).into(), None).await.map_err(from_store)?;
         }
@@ -711,6 +726,10 @@ impl Draft<'_> {
             tx.load(vec![ACCOUNT_SETTINGS].into(), Some(bytes.into())).await.map_err(from_store)?;
         }
         if let Some(d) = &self.accounts.directory {
+            if !self.put.is_empty() {
+                self.killer.check()?;
+                told.store(true, Ordering::Release);
+            }
             for l in self.put.drain(..) {
                 d.put(l).await?;
             }

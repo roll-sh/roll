@@ -117,6 +117,8 @@ impl Cluster {
         let logs = self.broker_logs();
         let row = meta::key(&[&start.meta.vhost, &start.meta.name]);
         let mut generations = match self.asking.ask(self.meta.as_ref(), &row).await {
+            // Its owner has let go of it, and this node is about to hear of that.
+            Ok(h) if h.last().is_some_and(Option::is_none) => anyhow::bail!("the queue is deleted"),
             Ok(h) => meta::generations(&h),
             // A failover needn't wait for the metadata if the log this node knows is in use.
             Err(e) if logs.last_use(&start.log_key).await?.is_some() => {

@@ -616,18 +616,19 @@ fn those_who_take_turns_leave_a_connection_for_others() {
     let db = Db::connect(&url, &schema, code_sql::PgOptions { max_connections: 2, ..Default::default() }).unwrap();
     let turns = code_sql::Turns::default();
     let one = |db: &Db, secs: f64| db.query_row(&format!("SELECT 1 FROM pg_sleep({secs})"), (), |r| r.get::<_, i64>(0)).unwrap();
-    one(&db, 0.0);
+    // (Both connections are open before: opening one takes a while on a slow machine.)
+    std::thread::scope(|s| (0..2).for_each(|_| { s.spawn(|| one(&db, 0.5)); }));
     let began = std::time::Instant::now();
     std::thread::scope(|s| {
-        let asking: Vec<_> = (0..6).map(|_| s.spawn(|| tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(code_sql::in_turn(&turns, async { one(&db, 0.3) })))).collect();
+        let asking: Vec<_> = (0..6).map(|_| s.spawn(|| tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(code_sql::in_turn(&turns, async { one(&db, 0.6) })))).collect();
         std::thread::sleep(std::time::Duration::from_millis(100));
         while !asking.iter().all(|a| a.is_finished()) {
             let began = std::time::Instant::now();
             one(&db, 0.0);
-            assert!(began.elapsed() < std::time::Duration::from_millis(200), "{:?}", began.elapsed());
+            assert!(began.elapsed() < std::time::Duration::from_millis(500), "{:?}", began.elapsed());
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     });
-    assert!(began.elapsed() >= std::time::Duration::from_millis(1800), "{:?}", began.elapsed());
+    assert!(began.elapsed() >= std::time::Duration::from_millis(3600), "{:?}", began.elapsed());
     db.write(|c| c.execute_batch(&format!("DROP SCHEMA {schema} CASCADE"))).unwrap();
 }

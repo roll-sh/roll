@@ -88,6 +88,7 @@ impl Fleet {
         cfg.live.probe_every = Duration::from_millis(2);
         cfg.live.drain = Duration::from_millis(50);
         cfg.allow_private = true;
+        cfg.epochs_kept = true;
         let fake = self.shared.clone().unwrap_or_default();
         let deps = Deps {
             runtime: fake.clone(),
@@ -464,6 +465,125 @@ async fn a_deploy_in_flight_that_the_node_before_moved_on_is_run_by_its_owner() 
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(d["status"], "active", "{d}");
+}
+
+/// A switch that the owner sent before its lease ran out, and that lands once the next owner has
+/// the service: refused, so what the store says is live is what serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_switch_that_lands_after_a_takeover_is_refused() {
+    let mut f = fleet(2).await;
+    let (id, name) = f.image_service(&f.nodes[0], "web").await;
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    call(&f.nodes[0].api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"FAKE_BOOT_MS": "2500"}}))).await;
+    let was = call(&f.nodes[0].api, "GET", &base, None).await.1["active"]["id"].as_str().unwrap().to_string();
+    let dep = call(&f.nodes[0].api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await.1["id"].as_str().unwrap().to_string();
+    let key = apps_control::lease_key(&id);
+    let owner = f.nodes.iter().position(|n| n.apps.owns(&id)).unwrap();
+    let epoch = f.nodes[owner].apps.deps.cluster.epoch(&key).unwrap();
+    let dead = f.nodes.remove(owner);
+    dead.server.abort();
+    dead.apps.deps.cluster.fault_kill();
+    let left = &f.nodes[0];
+    // The next owner is at it: its own instance of the deployment boots.
+    for _ in 0..600 {
+        if left.fake.instances(&id).iter().any(|(_, d, _)| *d == dep) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (sid, to) = (id.clone(), dep.clone());
+    let late = dead.apps.db(move |s| s.switch_active(&apps_control::store::Switch { service: &sid, env: "production", from: Some(&was), to: &to, ready_ms: None, epoch: Some(epoch), vars_hash: None, snapshot: None, seed: None })).await;
+    assert!(!late.unwrap(), "the earlier owner's switch is refused");
+    let mut d = Value::Null;
+    for _ in 0..600 {
+        d = call(&left.api, "GET", &format!("{base}/deploys/{dep}"), None).await.1;
+        if d["status"] == "active" || d["status"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(d["status"], "active", "{d}");
+    let req = Request::builder().uri("/").header("host", name.as_str()).body(Body::empty()).unwrap();
+    let body = left.public.clone().oneshot(req).await.unwrap().into_body().collect().await.unwrap().to_bytes();
+    let said: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(said["deployment"], dep.as_str(), "what's live serves: {said}");
+    drop(dead);
+}
+
+/// The cluster's table was made anew: every lease's epoch is lower than the fences that the store
+/// kept. A takeover loads and serves what's live all the same, with the instances that run;
+/// only deploys wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fence_that_cant_be_raised_stops_deploys_and_nothing_else() {
+    let shared = Fake::new();
+    let mut f = fleet_on(2, Some(shared.clone())).await;
+    let (id, name) = f.image_service(&f.nodes[0], "web").await;
+    let visit = |n: &Node| {
+        let (public, h) = (n.public.clone(), name.clone());
+        async move {
+            let resp = public.oneshot(Request::builder().uri("/").header("host", h.as_str()).body(Body::empty()).unwrap()).await.unwrap();
+            (resp.status(), serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let (st, before) = visit(&f.nodes[0]).await;
+    assert_eq!(st, StatusCode::OK, "{before}");
+    let sid = id.clone();
+    assert!(f.nodes[0].apps.db(move |s| s.raise_fence(&sid, 1_000_000)).await.unwrap());
+    let owner = f.nodes.iter().position(|n| n.apps.owns(&id)).unwrap();
+    let dead = f.nodes.remove(owner);
+    dead.server.abort();
+    dead.apps.deps.cluster.fault_kill();
+    dead.apps.shutdown().await;
+    let running = || shared.instances(&id).into_iter().filter(|(_, _, s)| *s == apps_control::runtime::fake::FakeState::Running).map(|(n, _, _)| n).collect::<Vec<_>>();
+    let (creates, was) = (Fake::count(&shared.counts.creates), running());
+    let left = &f.nodes[0];
+    let mut after = Value::Null;
+    for _ in 0..300 {
+        let (st, body) = visit(left).await;
+        if st == StatusCode::OK && left.apps.owns(&id) {
+            after = body;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(after["instance"], before["instance"], "the same instance answers: {after}");
+    // A deploy waits, and what's live goes on.
+    let base = format!("/v1/apps/services/{id}/environments/production");
+    let (st, d) = call(&left.api, "POST", &format!("{base}/redeploy"), Some(json!({}))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let d = call(&left.api, "GET", &format!("{base}/deploys/{}", d["id"].as_str().unwrap()), None).await.1;
+    assert_eq!(d["status"], "queued", "{d}");
+    assert_eq!(visit(left).await.1["instance"], before["instance"]);
+    assert_eq!((Fake::count(&shared.counts.creates), running()), (creates, was), "nothing made, nothing removed");
+    drop(dead);
+}
+
+/// Uploads left by ended deploys go though a hundred of other nodes' services come before them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spent_uploads_go_though_others_come_first() {
+    let f = fleet(1).await;
+    let (id, dep) = f.upload(&f.nodes[0], &[("index.html", "one"), ("SLOW_BUILD", "60000")]).await;
+    let path = format!("/v1/apps/services/{id}/environments/production/deploys/{dep}");
+    let spent = |id: String, service: String, key: String| {
+        f.db.execute(
+            "INSERT INTO deployments (id, service, env, status, cause, message, run, vars_hash, upload, created_at) VALUES (?, ?, 'production', 'failed', 'upload', '', '{}', '', ?, 0)",
+            code_sql::params![id, service, key],
+        )
+        .unwrap();
+    };
+    for i in 0..150 {
+        spent(format!("dep_0{i:03}"), "svc_elsewhere".into(), format!("apps/uploads/elsewhere{i}.tgz"));
+    }
+    // (After them by its id, and of this node's service.)
+    spent("dep_zzz".into(), id.clone(), "apps/uploads/ours.tgz".into());
+    let app = &f.nodes[0].apps;
+    app.sweep_uploads().await;
+    let left = |d: String| app.db(move |s| s.deployment_upload(&d));
+    assert_eq!(left("dep_zzz".into()).await.unwrap(), None, "the node's own is gone");
+    assert!(left("dep_0149".into()).await.unwrap().is_some(), "another node's isn't touched");
+    assert!(left(dep.clone()).await.unwrap().is_some(), "nor one that still builds");
+    call(&f.nodes[0].api, "POST", &format!("{path}/cancel"), None).await;
 }
 
 /// A deploy whose image is built when its owner dies goes on with that image at the next owner, as

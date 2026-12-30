@@ -74,6 +74,13 @@ bounded() {
   return "$rc"
 }
 
+# The same, once more when it fails.
+again() {
+  bounded "$@" && return 0
+  log "$2: once more"
+  bounded "$@"
+}
+
 # An export of the fleet image's files takes under a minute; now and then BuildKit never answers
 # (2 of 10 deploys, 2026-12-21), and the same command right after does. The files are what Dockerfile $4 names.
 export_image() {
@@ -114,7 +121,16 @@ image_of() {
 }
 default_tag() { git rev-parse HEAD 2>/dev/null || die "no tag given and not in a git checkout"; }
 image_exists() { aws ecr describe-images --repository-name "${REPO#*/}" --image-ids "imageTag=$1" >/dev/null 2>&1; }
-ecr_login() { aws ecr get-login-password | docker login --username AWS --password-stdin "${REPO%%/*}" >/dev/null; }
+ecr_login() {
+  local n
+  for n in 1 2 3; do
+    aws ecr get-login-password | bounded 60 "signing in to ECR" docker login --username AWS --password-stdin "${REPO%%/*}" >/dev/null && return 0
+    (( n == 3 )) || sleep $(( n * 5 ))
+  done
+  return 1
+}
+# shellcheck source=deploy/cloud/bases.sh
+source "$(dirname "${BASH_SOURCE[0]}")/bases.sh"
 # The buildx builder: `push` sets one with registry caches; elsewhere the default one does.
 BUILDER=()
 
@@ -162,9 +178,9 @@ upload_assets() {
     n=$(find "$tmp/own" -type f | wc -l)
   fi
   (( n > 0 )) || die "$REPO:$tag carries no dashboard assets"
-  aws s3 cp --recursive --only-show-errors "$tmp/own" "s3://$BUCKET/$ASSETS_PREFIX"
+  again 300 "uploading $tag's dashboard assets" aws s3 cp --recursive --only-show-errors "$tmp/own" "s3://$BUCKET/$ASSETS_PREFIX" || return 1
   (cd "$tmp/own" && ls) >"$tmp/list"
-  aws s3 cp --only-show-errors "$tmp/list" "s3://$BUCKET/$BUILDS_PREFIX$tag"
+  again 60 "listing $tag's dashboard assets" aws s3 cp --only-show-errors "$tmp/list" "s3://$BUCKET/$BUILDS_PREFIX$tag" || return 1
   rm -rf "$tmp"
   log "uploaded $n dashboard assets of $tag to s3://$BUCKET/$ASSETS_PREFIX"
 }
@@ -973,7 +989,8 @@ cmd_push() {
     log "no dashboard-assets image yet: this build carries its own assets only"
   fi
   log "building $REPO:$tag (linux/arm64)"
-  docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${history[@]}" "${stage[@]}" --platform linux/arm64 \
+  # About a minute with the binaries there; without them it compiles rolld, for as long as that takes.
+  BUILD_SECONDS=${stage:+600} build_image "${BUILDER[@]}" "${jobs[@]}" "${history[@]}" "${stage[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" \
     --build-arg "ROLL_COMMIT=$tag" --build-arg "ROLL_COMMITTED_AT=$made" \
     --label "org.opencontainers.image.revision=$tag" \
@@ -990,7 +1007,7 @@ cmd_push() {
   # roll-fetch, beside customer code in isolated tasks (the runner templates use fetch-<tag>);
   # its layers come from the build above.
   if ! image_exists "fetch-$tag"; then
-    docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${stage[@]}" --platform linux/arm64 \
+    BUILD_SECONDS=150 build_image "${BUILDER[@]}" "${jobs[@]}" "${stage[@]}" --platform linux/arm64 \
       -f "$root/deploy/cloud/Dockerfile" --target fetch \
       --label "org.opencontainers.image.revision=$tag" \
       -t "$REPO:fetch-$tag" -t "$REPO:fetch-$key" --push "$root" || image_exists "fetch-$tag" || rc=1
@@ -1004,11 +1021,12 @@ cmd_push() {
     tag_image "fetch-$tag" "fetch-rust-$FLEET_KEY" || log "couldn't cache roll-fetch"
   fi
   # The assets this image carries, for the next build to carry forward. Only after the image is
-  # pushed: a build that failed never drops the last builds' assets.
-  docker buildx build "${BUILDER[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
+  # pushed: a build that failed never drops the last builds' assets. Without it the next images would
+  # lack this build's, so a push that fails for good fails the deploy.
+  BUILD_SECONDS=150 build_image "${BUILDER[@]}" "${jobs[@]}" "${history[@]}" --platform linux/arm64 \
     -f "$root/deploy/cloud/Dockerfile" --target dashboard-assets \
     --build-arg "ROLL_COMMIT=$tag" \
-    -t "$CACHE:dashboard-assets" --push "$root"
+    -t "$CACHE:dashboard-assets" --push "$root" || die "the push of the dashboard's assets failed"
   log "pushed $CACHE:dashboard-assets"
 }
 

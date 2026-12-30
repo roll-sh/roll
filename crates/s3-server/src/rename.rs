@@ -102,7 +102,7 @@ pub(crate) async fn rename(ctx: &mut Ctx, bucket: &Bucket) -> Reply {
     ctx.meter(&bucket.id, Class::A);
     let now = ctx.store().now();
     if let Some(t) = &token {
-        match ctx.server.renames.seen(&bucket.name, t, &src, &dst, now) {
+        match ctx.server.renames.seen(&bucket.id, t, &src, &dst, now) {
             Some(true) => return Ok(response::empty(StatusCode::OK)),
             Some(false) => return Err(S3Error::new(Code::IdempotencyParameterMismatch)),
             None => {}
@@ -110,7 +110,7 @@ pub(crate) async fn rename(ctx: &mut Ctx, bucket: &Bucket) -> Reply {
     }
     ctx.store().rename_object(&bucket.name, &src, &dst, &src_cond, &dst_cond).await.s3()?;
     if let Some(t) = &token {
-        ctx.server.renames.remember(&bucket.name, t, &src, &dst, now);
+        ctx.server.renames.remember(&bucket.id, t, &src, &dst, now);
     }
     Ok(response::empty(StatusCode::OK))
 }

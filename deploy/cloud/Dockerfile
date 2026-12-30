@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # The roll cloud fleet image: `rolld` with every product, and the dashboard's production server.
 # Every fleet node runs it twice, as the two containers of one ECS task (deploy/cloud/README.md):
 #
@@ -14,11 +13,16 @@
 # For the fleet (Graviton), on an arm64 host or with buildx:
 #   docker buildx build --platform linux/arm64 -f deploy/cloud/Dockerfile -t roll-cloud .
 #
+# No syntax directive: BuildKit has a Dockerfile frontend of its own, which knows all that's used here,
+# and is pinned by digest with it (deploy.yml). The directive would take one from Docker Hub instead, by
+# a tag and on every build, and when that refuses (below) there's no build.
+#
 # Layers are ordered for the cache: Rust dependencies (cargo-chef) and node_modules are only
 # rebuilt when Cargo.lock or pnpm-lock.yaml changes.
 # Docker Hub's official images through AWS's mirror (ECR Public), pinned: Docker Hub refuses the
 # shared GitHub runners' addresses at times ("429 Too Many Requests: too many failed login
-# attempts for username or IP address", 2026-12-16), and no deploy may depend on it.
+# attempts for username or IP address", 2026-12-16), and no deploy may depend on it. Nor on AWS's
+# alone, which has refused too: deploy.sh takes the same digests from the other one then (bases.sh).
 ARG RUST_IMAGE=public.ecr.aws/docker/library/rust:1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2
 ARG NODE_IMAGE=public.ecr.aws/docker/library/node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7
 ARG DEBIAN_IMAGE=public.ecr.aws/docker/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0

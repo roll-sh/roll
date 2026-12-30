@@ -1181,13 +1181,18 @@ Resources:
             Resource: [!Sub "${DataBucket.Arn}/releases/*", !Sub "${DataBucket.Arn}/fleet/release.json"]
 
   ClusterTable:
-    # Membership and leases only: rebuilt by the nodes.
-    DeletionPolicy: Delete
-    UpdateReplacePolicy: Delete
+    # Membership and leases. The nodes write all of it again, but not the leases' epochs: in a table
+    # made anew they begin at 1, and what products keep elsewhere to refuse an earlier owner is
+    # higher. Until an epoch has caught up, roll queues' logs don't open (mq-storage: "fenced") and
+    # roll apps' deploys wait (the store's `fences`; what's live goes on serving). So it's kept,
+    # and restored from a point in time rather than made anew.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Type: AWS::DynamoDB::Table
     Properties:
       TableName: roll-cluster
       BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
       AttributeDefinitions:
         - { AttributeName: pk, AttributeType: S }
         - { AttributeName: sk, AttributeType: S }

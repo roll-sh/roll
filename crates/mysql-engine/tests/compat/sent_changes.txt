@@ -1,4 +1,4 @@
-# Changes, what 8.4.13 answered, and how their constants were given: written, or each sent over the protocol, numbers as numbers or as texts
+# Changes and queries, what 8.4.13 answered, and how their constants were given: written, or each sent over the protocol, numbers as numbers or as texts
 # (a number with a fraction always as a text). Tables: sent_changes.sql, with statistics. `record` keeps only what is written, so these are here.
 # "cut": MySQL makes a whole number of the sent quotient beside a whole-number column, 0 here. That isn't copied (docs/mysql, "What a parameter is").
 written | ok 0 | DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r)
@@ -136,3 +136,21 @@ texts | ok 0 | DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT r.n / r.k
 texts | ok 0 | DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT r.n / r.k FROM r)
 texts, cut | ok 100 Rows matched: 100 Changed: 100 | UPDATE t SET z = IF(1 = 1, 1 / 3, t.n) IN (SELECT r.n / r.k FROM r)
 texts, cut | ok 0 Rows matched: 100 Changed: 0 | UPDATE t SET z = IF(1 = 1, 1 / 3, t.n) NOT IN (SELECT r.n / r.k FROM r)
+numbers | ok 100 Rows matched: 100 Changed: 100 | UPDATE t SET z = 1 WHERE '14285723.857142857' IN (SELECT r.id * 100000067 / 7 FROM r UNION SELECT 'none')
+texts | ok 100 Rows matched: 100 Changed: 100 | UPDATE t SET z = 1 WHERE '14285723.857142857' IN (SELECT r.id * 100000067 / 7 FROM r UNION SELECT 'none')
+numbers | ok 83 Rows matched: 83 Changed: 83 | UPDATE t SET z = 1 WHERE '14285723.857142857' NOT IN (SELECT r.id * 100000067 / 7 FROM r WHERE r.g = t.g UNION SELECT 'none')
+texts | ok 83 Rows matched: 83 Changed: 83 | UPDATE t SET z = 1 WHERE '14285723.857142857' NOT IN (SELECT r.id * 100000067 / 7 FROM r WHERE r.g = t.g UNION SELECT 'none')
+numbers | ok 201 Records: 201 Duplicates: 0 | INSERT INTO took (id) SELECT CHAR_LENGTH(x) FROM (SELECT r.id * 100000067 / 7 x FROM r UNION ALL SELECT 'none') y
+texts | ok 201 Records: 201 Duplicates: 0 | INSERT INTO took (id) SELECT CHAR_LENGTH(x) FROM (SELECT r.id * 100000067 / 7 x FROM r UNION ALL SELECT 'none') y
+numbers | ok 100 | DELETE FROM t WHERE '14285723.857142857' IN (SELECT r.id * 100000067 / 7 FROM r UNION SELECT 'none')
+texts | ok 100 | DELETE FROM t WHERE '14285723.857142857' IN (SELECT r.id * 100000067 / 7 FROM r UNION SELECT 'none')
+numbers | 1, 0.3333; 2, n/a; 3, 0.1429 | SELECT id, IF(id = 2, 'n/a', c4) x FROM r WHERE id < 4 ORDER BY id
+numbers | 1, 0.3333; 3, 0.1429; 2, n/a | SELECT id, CASE id WHEN 2 THEN 'n/a' ELSE c4 END x FROM r WHERE id < 4 ORDER BY x DESC
+numbers | 2 |; 3, 0.1429; 1, 0.3333 | SELECT id, IF(id = 2, IF(g > 0, '', c4), c4) x FROM r WHERE id < 4 ORDER BY 2
+numbers | 1, 1.333300000000000000000000000000; 2, 2.500000000000000000000000000000; 3, 1.142900000000000000000000000000 | SELECT id, IF(id = 2, '1.5', c4) + 1 x FROM r WHERE id < 4 ORDER BY id
+numbers | 0.476200000000000000000000000000 | SELECT SUM(IF(id = 2, '0', c4)) x FROM r WHERE id < 4
+texts | 1, 0.3333; 2, n/a; 3, 0.1429 | SELECT id, IF(id = 2, 'n/a', c4) x FROM r WHERE id < 4 ORDER BY id
+texts | 1, 0.3333; 3, 0.1429; 2, n/a | SELECT id, CASE id WHEN 2 THEN 'n/a' ELSE c4 END x FROM r WHERE id < 4 ORDER BY x DESC
+texts | 2 |; 3, 0.1429; 1, 0.3333 | SELECT id, IF(id = 2, IF(g > 0, '', c4), c4) x FROM r WHERE id < 4 ORDER BY 2
+texts | 1, 1.333300000000000000000000000000; 2, 2.500000000000000000000000000000; 3, 1.142900000000000000000000000000 | SELECT id, IF(id = 2, '1.5', c4) + 1 x FROM r WHERE id < 4 ORDER BY id
+texts | 0.476200000000000000000000000000 | SELECT SUM(IF(id = 2, '0', c4)) x FROM r WHERE id < 4

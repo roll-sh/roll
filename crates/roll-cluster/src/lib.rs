@@ -155,7 +155,7 @@ pub mod placement;
 pub mod sign;
 
 pub use backend::{Backend, DynamoDb, DynamoDbConfig, Memory, MemoryStore, Postgres};
-pub use cluster::{Cluster, Guard, Node, Ownership, Route, Stats};
+pub use cluster::{Cluster, Guard, Node, Ownership, Route, Stats, Stay};
 pub use config::ClusterConfig;
 pub use forward::{Acting, ClientAddr, Decided, FORWARD_FAILED, Forwarded, Indexing, MAX_HOPS, Mark, Pin, accept_forwarded, carry, client_addr, hops, is_upgrade, require_signed, unavailable};
 pub use hop::{Attached, while_client_is_there};

@@ -23,9 +23,17 @@ env:
   SEAWEEDFS_IMAGE: chrislusf/seaweedfs:4.50@sha256:c2658820e763294a9e9de7b36c81e59b879e3459148351aee4e31a126ca64860
 
 jobs:
+  # The parts of `scripts/test-storage.sh --unit`, side by side: together they are what it runs.
   unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [build, clippy, crates, server, cli]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # Nothing the build makes is run, so it does without what only a backtrace needs.
+      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.part == 'build' && '0' || 'line-tables-only' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -33,8 +41,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.part }}
           cache-on-failure: true
-      - run: scripts/test-storage.sh --force --unit
+      - run: scripts/test-storage.sh --force --only ${{ matrix.part }}
 
   tools:
     runs-on: ubuntu-latest

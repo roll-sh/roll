@@ -40,6 +40,7 @@ impl Binder<'_> {
             Some((s, _)) if s.options.calc_found_rows => Some(s.span),
             _ => None,
         };
+        self.hands_out = self.settings.said && q.into.is_none() && matches!(&q.body, QueryBody::Select(s) if !s.options.distinct);
         let out = match counting {
             None => self.nested(q).map(|(q, _)| q),
             // All its rows are asked for.
@@ -84,9 +85,9 @@ impl Binder<'_> {
 
     fn with(&mut self, q: &ast::Query) -> Bound<(Query, BTreeSet<usize>)> {
         if let Some(w) = &q.with {
-            let (into, which) = (std::mem::take(&mut self.goes_into), std::mem::take(&mut self.which));
+            let (into, which, hands_out) = (std::mem::take(&mut self.goes_into), std::mem::take(&mut self.which), std::mem::take(&mut self.hands_out));
             self.common(w, Some(q))?;
-            (self.goes_into, self.which) = (into, which);
+            (self.goes_into, self.which, self.hands_out) = (into, which, hands_out);
         }
         self.body(&q.body, &q.order_by, q.limit.as_ref(), &q.locking)
     }
@@ -286,6 +287,7 @@ impl Binder<'_> {
         if let Some((code, message)) = crate::old::in_select(s) {
             self.note(s.span, code, message);
         }
+        let hands_out = std::mem::take(&mut self.hands_out);
         let mut from = From::default();
         let star = self.tables_of(&s.from, &mut from)?;
         from.filter.append(&mut self.block().filter);
@@ -360,9 +362,14 @@ impl Binder<'_> {
         }
         let phase = if groups { Phase::Group } else { Phase::Input };
 
+        // Rows that MySQL keeps before it sends them, for a window or for the order of a join, have the DECIMAL in them.
+        let is_kept = groups || s.options.buffer_result || items.iter().map(|i| &*i.ast).chain(order.iter().map(|o| &o.expr)).any(|e| walk::any(e, &mut |e| over(e)))
+            || !order.is_empty() && !matches!(from.items[..], [] | [Item::Table { .. }]);
+        let hands_out = hands_out && !is_kept;
         let mut exprs = Vec::with_capacity(items.len());
         for (n, i) in items.iter().enumerate() {
             let into = goes_into.types.get(n);
+            self.hands_out = hands_out;
             let e = self.during("field list", phase, |b| b.keeping(into.is_some() && goes_into.at_once || goes_into.types.is_empty() && b.through, |b| match into {
                 Some(ty) if !matches!(i.ast.kind, ast::ExprKind::Param(_)) => b.expr_as(&i.ast, ty),
                 _ => b.expr(&i.ast),
@@ -372,6 +379,7 @@ impl Binder<'_> {
             }
             exprs.push(e);
         }
+        self.hands_out = false;
         let mut columns = Vec::with_capacity(items.len());
         for (i, e) in items.iter().zip(&exprs) {
             let mut o = Output { origin: origin(&i.ast), ..Output::plain(i.name.clone(), e) };
@@ -413,9 +421,11 @@ impl Binder<'_> {
                 _ => None,
             };
             let at = match position(&o.expr, width, "order clause")?.or(window) {
-                Some(at) => at,
-                None => {
-                    let e = match self.during("order clause", phase, |b| b.expr(&o.expr)) {
+                Some(at) if !(hands_out && expr::is_choice(&items[at].ast)) => at,
+                // (A text that is handed on is sorted as the DECIMAL, by whichever name.)
+                item => {
+                    let sorted = item.map_or(&o.expr, |at| &*items[at].ast);
+                    let e = match self.during("order clause", phase, |b| b.expr(sorted)) {
                         // The one row of aggregates without GROUP BY is in order whatever is asked.
                         Err(Fail::Error(e)) if e.code == 1140 && s.group_by.is_empty() => continue,
                         e => e.map_err(|e| nth(e, n + 1, "ORDER BY"))?,
@@ -1178,6 +1188,9 @@ impl Output {
     }
 }
 
+/// The characters of the longest DECIMAL: 65 digits, a sign, a point and a zero before it.
+const DIGITS: u32 = 68;
+
 impl Query {
     /// The same rows with other types: another projection on top.
     fn cast_to(mut self, columns: &[Output], types: Typing) -> Result<Query, Error> {
@@ -1187,9 +1200,14 @@ impl Query {
         let exprs = self.columns.iter().zip(columns).enumerate()
             .map(|(n, (a, b))| {
                 let mut e = slot(n, a);
-                // (A number among texts is a text with all its digits.)
+                // (A number among texts is a text with all its digits. Those that the column has no room for are cut off, and nothing is said.)
                 if b.ty.is_string() {
                     typing::with_its_digits(&mut e);
+                }
+                if e.ty.kind == Kind::Decimal && e.ty.scale == mysql_types::types::NOT_FIXED && b.ty.length < DIGITS {
+                    let all = types.cast(e, Type { length: DIGITS, ..b.ty.clone() })?;
+                    let room = typing::constant(Value::Int(b.ty.length as i64), Type::int(Kind::BigInt, false));
+                    return Ok(Expr { ty: b.ty.clone(), ..types.call("left", vec![all, room])? });
                 }
                 types.cast(e, b.ty.clone())
             })
