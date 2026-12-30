@@ -40,6 +40,7 @@ impl Binder<'_> {
             Some((s, _)) if s.options.calc_found_rows => Some(s.span),
             _ => None,
         };
+        self.hands_out = self.settings.said && matches!(&q.body, QueryBody::Select(s) if !s.options.distinct);
         let out = match counting {
             None => self.nested(q).map(|(q, _)| q),
             // All its rows are asked for.
@@ -84,9 +85,9 @@ impl Binder<'_> {
 
     fn with(&mut self, q: &ast::Query) -> Bound<(Query, BTreeSet<usize>)> {
         if let Some(w) = &q.with {
-            let (into, which) = (std::mem::take(&mut self.goes_into), std::mem::take(&mut self.which));
+            let (into, which, hands_out) = (std::mem::take(&mut self.goes_into), std::mem::take(&mut self.which), std::mem::take(&mut self.hands_out));
             self.common(w, Some(q))?;
-            (self.goes_into, self.which) = (into, which);
+            (self.goes_into, self.which, self.hands_out) = (into, which, hands_out);
         }
         self.body(&q.body, &q.order_by, q.limit.as_ref(), &q.locking)
     }
@@ -286,6 +287,7 @@ impl Binder<'_> {
         if let Some((code, message)) = crate::old::in_select(s) {
             self.note(s.span, code, message);
         }
+        let hands_out = std::mem::take(&mut self.hands_out);
         let mut from = From::default();
         let star = self.tables_of(&s.from, &mut from)?;
         from.filter.append(&mut self.block().filter);
@@ -363,6 +365,12 @@ impl Binder<'_> {
         let mut exprs = Vec::with_capacity(items.len());
         for (n, i) in items.iter().enumerate() {
             let into = goes_into.types.get(n);
+            // (What ORDER BY names is sorted as what it is.)
+            let named = |o: &ast::OrderItem| match &o.expr.kind {
+                ast::ExprKind::Column(c) => c.table.is_none() && c.name.name.eq_ignore_ascii_case(&i.name),
+                _ => matches!(position(&o.expr, items.len(), "order clause"), Ok(Some(at)) if at == n),
+            };
+            self.hands_out = hands_out && !groups && !order.iter().any(named);
             let e = self.during("field list", phase, |b| b.keeping(into.is_some() && goes_into.at_once || goes_into.types.is_empty() && b.through, |b| match into {
                 Some(ty) if !matches!(i.ast.kind, ast::ExprKind::Param(_)) => b.expr_as(&i.ast, ty),
                 _ => b.expr(&i.ast),
@@ -372,6 +380,7 @@ impl Binder<'_> {
             }
             exprs.push(e);
         }
+        self.hands_out = false;
         let mut columns = Vec::with_capacity(items.len());
         for (i, e) in items.iter().zip(&exprs) {
             let mut o = Output::plain(i.name.clone(), e);

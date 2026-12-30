@@ -29,7 +29,7 @@ pub(super) enum By {
     First,
     /// The type they have together.
     Together,
-    /// The same, but beside a DECIMAL a text that was sent stays one: IF and CASE hand it on as it is.
+    /// The same, but beside a DECIMAL a text that was sent stays one where nothing is made of it: IF and CASE hand it on as it is to the client.
     Choice,
 }
 
@@ -407,7 +407,7 @@ impl Binder<'_> {
         out.into_iter().zip(list).map(|(x, e)| match x {
             Some(x) => Ok(x),
             None => {
-                let handed_on = if by == By::Choice && ty.kind == Kind::Decimal { self.sent_as(e, false).filter(Type::is_string) } else { None };
+                let handed_on = if by == By::Choice && self.hands_out && ty.kind == Kind::Decimal { self.sent_as(e, false).filter(Type::is_string) } else { None };
                 self.settle(e, handed_on.unwrap_or_else(|| ty.clone()), sits)
             }
         }).collect()
@@ -468,6 +468,7 @@ impl Binder<'_> {
                 if let Some(beside_text) = self.looks_up.take() {
                     looked_up(two.iter_mut(), beside_text, self.types.env.collation);
                 }
+                self.hands_out = false;
                 two.insert(0, self.keeping(false, |s| s.truth(c))?);
                 Ok(two)
             }

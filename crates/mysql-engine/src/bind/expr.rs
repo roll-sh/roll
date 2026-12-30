@@ -39,12 +39,13 @@ impl Binder<'_> {
         }
         self.work.step(EXPRESSION)?;
         // What goes on with a text, a truth or a query of its own doesn't hand digits on.
-        let (kept, valued, looks_up) = (self.types.kept, self.valued, self.looks_up);
+        let (kept, valued, looks_up, hands_out) = (self.types.kept, self.valued, self.looks_up, self.hands_out);
         self.types.kept = kept && params::hands_on(e);
         self.valued = valued || !is_condition(e);
         self.looks_up = looks_up.filter(|_| is_choice(e));
+        self.hands_out = hands_out && is_choice(e);
         let bound = walk::deeper(|| self.expr_here(e));
-        (self.types.kept, self.valued, self.looks_up) = (kept, valued, looks_up);
+        (self.types.kept, self.valued, self.looks_up, self.hands_out) = (kept, valued, looks_up, hands_out);
         bound
     }
 
@@ -489,6 +490,7 @@ impl Binder<'_> {
         if let Some(beside_text) = self.looks_up.take() {
             params::looked_up(answers.iter_mut(), beside_text, self.types.env.collation);
         }
+        self.hands_out = false;
         let last = if otherwise.is_some() { answers.pop() } else { None };
         let (of, asked) = match operand {
             None => (None, whens.iter().map(|(a, _)| self.keeping(false, |s| s.truth(a))).collect::<Bound<Vec<_>>>()?),
