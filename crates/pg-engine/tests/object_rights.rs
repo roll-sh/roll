@@ -345,3 +345,60 @@ fn a_barrier_condition_without_columns_hides_every_row() {
         assert!(run(w).is_err_and(|e| e.contains("a row seen")), "shown rows weren't read by {w}: it says nothing of hidden ones");
     }
 }
+
+/// DETACH of a partition that a row refers to is refused whoever asks, and the row's key is shown only to who may read it. (Not a golden:
+/// 18.6 says 42501 without SELECT, and detaches where row security hides the row, which then refers to nothing.)
+#[test]
+fn the_key_of_a_row_that_keeps_a_partition_is_shown_to_who_may_read_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = pg_engine::engine::Engine::open(pg_engine::engine::EngineOptions {
+        data_dir: dir.path().to_path_buf(),
+        cache_bytes: 4 << 20,
+        memtable_bytes: 1 << 20,
+        sync: false,
+        idle_close: std::time::Duration::from_secs(60),
+        superuser: "postgres".into(),
+        password: None,
+        server_files: None,
+        server_programs: false,
+        shared_preload_libraries: Vec::new(),
+        locale: Default::default(),
+        outbound: Vec::new(),
+        max_prepared_transactions: 2,
+        auth_files: Default::default(),
+        settings: Vec::new(),
+    })
+    .unwrap();
+    let mut s = e.connect(1, "postgres", "postgres", "t").unwrap();
+    s.query(
+        "CREATE EXTENSION btree_gist; CREATE ROLE o; CREATE TABLE p (a int, b int, PRIMARY KEY (a, b)) PARTITION BY LIST (a); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (77); CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2);
+         CREATE TABLE f (a int, b int, c int, FOREIGN KEY (a, b) REFERENCES p); INSERT INTO p VALUES (77, 88), (2, 2); INSERT INTO f VALUES (77, 88, 1);
+         CREATE TABLE q (a int, d daterange, PRIMARY KEY (a, d WITHOUT OVERLAPS)) PARTITION BY LIST (a); CREATE TABLE q1 PARTITION OF q FOR VALUES IN (77); CREATE TABLE g (a int, d daterange, FOREIGN KEY (a, PERIOD d) REFERENCES q (a, PERIOD d));
+         INSERT INTO q VALUES (77, '[2026-01-01,2026-02-01)'); INSERT INTO g VALUES (77, '[2026-01-05,2026-01-08)');
+         ALTER TABLE p OWNER TO o; ALTER TABLE p1 OWNER TO o; ALTER TABLE p2 OWNER TO o; ALTER TABLE q OWNER TO o; ALTER TABLE q1 OWNER TO o",
+    )
+    .unwrap();
+    let rls = "GRANT SELECT ON f, g TO o; ALTER TABLE f ENABLE ROW LEVEL SECURITY; CREATE POLICY z ON f USING (false); ALTER TABLE g ENABLE ROW LEVEL SECURITY; CREATE POLICY z ON g USING (false)";
+    for (rights, shown) in [
+        ("SELECT 1", false),
+        ("GRANT SELECT (a) ON f, g TO o; GRANT SELECT (c) ON f TO o; GRANT INSERT, UPDATE, DELETE, REFERENCES ON f, g TO o", false),
+        ("GRANT SELECT (b) ON f TO o; GRANT SELECT (d) ON g TO o", true),
+        (rls, false),
+        ("DROP POLICY z ON f; DROP POLICY z ON g; CREATE POLICY z ON f USING (c = 1); CREATE POLICY z ON g USING (a = 77)", true),
+        ("CREATE POLICY y ON f AS RESTRICTIVE USING (c = 2); CREATE POLICY y ON g AS RESTRICTIVE USING (a / 0 = 1)", false),
+        ("DROP POLICY y ON f; DROP POLICY y ON g; REVOKE SELECT ON f, g FROM o; REVOKE SELECT (b) ON f FROM o; REVOKE SELECT (d) ON g FROM o", false),
+    ] {
+        s.query(&format!("RESET ROLE; {rights}; SET ROLE o")).unwrap();
+        for how in ["", " CONCURRENTLY"] {
+            for (table, key, from) in [("p", "Key (a, b)=(77, 88)", "f"), ("q", "Key (a, d)=(77, [2026-01-05,2026-01-08))", "g")] {
+                let err = s.query(&format!("ALTER TABLE {table} DETACH PARTITION {table}1{how}")).unwrap_err();
+                let want = format!("{} is still referenced from table \"{from}\".", if shown { key } else { "Key" });
+                assert_eq!((err.code, err.detail.as_deref()), ("23503", Some(want.as_str())), "{rights}{how}");
+            }
+        }
+        // (No row stands against this one: it is let go, whatever may be read.)
+        s.query("BEGIN; ALTER TABLE p DETACH PARTITION p2; ROLLBACK").unwrap();
+    }
+    drop(s);
+    e.shutdown();
+}
