@@ -136,6 +136,7 @@ fn resolve_inner(
             (DataType::array_of(ty), array_domain(cat, domain))
         });
     }
+    let named = base.is_none();
     let (mut ty, domain) = match base {
         Some(b) => b,
         None => type_from_names(cat, search_path, &parts, tn.location)?,
@@ -195,10 +196,14 @@ fn resolve_inner(
     // Multi-dimensional declarations are the same array type.
     if !tn.array_bounds.is_empty() {
         // Types without an array type (pseudo-types, pg_node_tree, the BRIN summaries...).
-        if domain.is_none()
-            && ty.array_oid() == 0
-            && ty.oid() < crate::catalog::FIRST_USER_OID
-            && !ty.is_array()
+        // Nor has an array type one that is called by its name (`_int4[]`), nor a shell.
+        let array = match domain {
+            Some(d) => cat.domain_type(d).is_some_and(|d| d.1),
+            None => matches!(ty, DataType::Array(_)),
+        };
+        if named && array
+            || matches!(&ty, DataType::Base(b) if domain.is_none() && b.is_shell())
+            || domain.is_none() && ty.array_oid() == 0 && ty.oid() < crate::catalog::FIRST_USER_OID && !ty.is_array()
         {
             return Err(super::ast::with_pos(
                 Error::new(
@@ -304,7 +309,8 @@ pub fn type_from_names(
         Some(s) => Some(search_path.namespace(cat, s).map_err(|e| super::ast::with_pos(e, loc))?),
         None => None,
     };
-    let builtin_ok = matches!(schema, None | Some("pg_catalog"));
+    let hidden = schema.is_none() && cat.builtin_type_hidden(name, search_path);
+    let builtin_ok = matches!(schema, None | Some("pg_catalog")) && !hidden;
     if builtin_ok && let Some(t) = builtin(name) {
         return Ok((t, None));
     }
@@ -318,64 +324,37 @@ pub fn type_from_names(
         (Some(s), Some(None)) => return Err(crate::catalog::no_such_schema(s)),
         (_, o) => o.flatten(),
     };
-    // An array type by the name it was given (it dodged another type's).
-    if let Some(elem) = cat.array_by_given_name(schema_oid, name, search_path)
-        && let Some(t) = cat.user_data_type(elem)
-    {
-        return Ok((DataType::array_of(t), None));
-    }
-    // Array types written as `_name` (unless a type is called that).
-    let exact = cat.type_by_name(schema_oid, name, search_path).is_some()
-        || matches!(
-            cat.lookup(schema, name, search_path),
-            Ok(Some(crate::catalog::Relation::Table(_) | crate::catalog::Relation::View(_)))
-        );
-    let (base_name, array) = match name.strip_prefix('_') {
-        _ if exact => (name, false),
-        Some(b) if cat.type_by_name(schema_oid, b, search_path).is_some() => (b, true),
-        Some(b)
-            if crate::catalog::system::SysTable::lookup(schema, b, search_path)
-                .and_then(|t| t.row_type())
-                .is_some() =>
-        {
-            (b, true)
-        }
-        Some(b)
-            if matches!(
-                cat.lookup(schema, b, search_path),
-                Ok(Some(crate::catalog::Relation::Table(_) | crate::catalog::Relation::View(_)))
-            ) =>
-        {
-            (b, true)
-        }
-        _ => (name, false),
+    // One schema has the type that is meant, of whatever kind it is there (TypenameGetTypidExtended).
+    let schema_oid = match schema {
+        Some(_) => schema_oid,
+        None => cat.schema_of_type_named(name, search_path),
     };
-    if let Some(oid) = cat.type_by_name(schema_oid, base_name, search_path) {
-        let (t, d) = if let Some(t) = cat.user_data_type(oid) {
-            (t, None)
-        } else if let Some(d) = cat.domains.get(&oid) {
-            (d.base.clone(), Some(d.oid))
-        } else {
-            return Err(not_found(name));
+    if let Some(s) = schema_oid {
+        let user = |oid: u32| match (cat.user_data_type(oid), cat.domains.get(&oid)) {
+            (Some(t), _) => Some((t, None)),
+            (None, Some(d)) => Some((d.base.clone(), Some(d.oid))),
+            _ => None,
         };
-        return Ok(if array {
-            (DataType::array_of(t), array_domain(cat, d))
-        } else {
-            (t, d)
-        });
-    }
-    // System relations' row types (`pg_statistic`), found before user tables as pg_catalog is.
-    if let Some(t) = crate::catalog::system::SysTable::lookup(schema, base_name, search_path)
-        .and_then(|t| t.row_type())
-    {
-        return Ok((if array { DataType::array_of(t) } else { t }, None));
-    }
-    // Composite types of tables (`CREATE TABLE t ...; SELECT row(...)::t`).
-    if let Ok(Some(r @ (crate::catalog::Relation::Table(_) | crate::catalog::Relation::View(_)))) =
-        cat.lookup(schema, base_name, search_path)
-        && let Some(t) = cat.row_type_of(r.oid())
-    {
-        return Ok((if array { DataType::array_of(t) } else { t }, None));
+        if let Some(oid) = cat.type_in(s, name) {
+            return user(oid).ok_or_else(|| not_found(name));
+        }
+        // System relations' row types (`pg_statistic`), and those of tables and views (`SELECT row(...)::t`).
+        let row = |name: &str| {
+            let system = crate::catalog::system::SysTable::lookup(Some(cat.schema_name(s)), name, &[]);
+            system.and_then(|t| t.row_type()).or_else(|| match cat.relation_in(s, name)? {
+                r @ (crate::catalog::Relation::Table(_) | crate::catalog::Relation::View(_)) => cat.row_type_of(r.oid()),
+                _ => None,
+            })
+        };
+        if let Some(t) = row(name) {
+            return Ok((t, None));
+        }
+        if let Some((t, d)) = cat.array_in(s, name).and_then(user) {
+            return Ok((DataType::array_of(t), array_domain(cat, d)));
+        }
+        if let Some(t) = name.strip_prefix('_').and_then(row) {
+            return Ok((DataType::array_of(t), None));
+        }
     }
     if matches!(
         name,

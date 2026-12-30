@@ -4167,10 +4167,10 @@ impl Catalog {
         let oid = domain.unwrap_or_else(|| system::type_oid(self, t));
         match self.user_type_name(oid) {
             Some((schema, name, array)) => {
-                let n = self.qualified_name(schema, name, search_path);
+                let n = self.qualified_type_name(schema, name, search_path);
                 if array { format!("{n}[]") } else { n }
             }
-            None => t.display(),
+            None => self.qualified_builtin_type(t.display(), search_path),
         }
     }
 
@@ -5163,75 +5163,132 @@ impl Catalog {
         search_path: &[String],
     ) -> Option<u32> {
         seal::by_name("type", name);
-        let schemas = match schema {
-            Some(s) => vec![s],
-            None => self.effective_path(search_path),
-        };
-        for s in schemas {
-            if let Some(e) = self
-                .enums
-                .values()
-                .find(|e| e.schema == s && e.name == name)
-            {
-                return Some(e.oid);
+        if let Some(s) = schema {
+            return self.type_in(s, name);
+        }
+        for s in self.effective_path(search_path) {
+            if let Some(o) = self.type_in(s, name) {
+                return Some(o);
             }
-            if let Some(d) = self
-                .domains
-                .values()
-                .find(|d| d.schema == s && d.name == name)
-            {
-                return Some(d.oid);
-            }
-            if let Some(c) = self
-                .composites
-                .values()
-                .find(|c| c.schema == s && c.name == name)
-            {
-                return Some(c.oid);
-            }
-            if let Some(r) = self.ranges.values().find(|r| {
-                r.schema == s && r.name == name
-                    || self.multirange_schema(r) == s && r.multi_name == name
-            }) {
-                return Some(if r.name == name && r.schema == s {
-                    r.oid
-                } else {
-                    r.multi_oid
-                });
-            }
-            if let Some(b) = self
-                .base_types
-                .values()
-                .find(|b| b.ty.schema == s && &*b.ty.name == name)
-            {
-                return Some(b.oid());
-            }
-            if schema.is_none() && self.names_other_type(s, name) {
+            if self.names_other_type(s, name) {
                 return None;
             }
         }
         None
     }
 
-    /// Whether `name` is a type in `schema` that `type_by_name` doesn't know: a table's or view's row type, a built-in one,
-    /// an array type.
-    fn names_other_type(&self, schema: u32, name: &str) -> bool {
+    /// The first schema of the search path with a type of this name (TYPENAMENSP), of whatever kind: the one that is meant.
+    pub fn schema_of_type_named(&self, name: &str, search_path: &[String]) -> Option<u32> {
+        seal::by_name("type", name);
+        self.effective_path(search_path).into_iter().find(|s| self.type_in(*s, name).is_some() || self.names_other_type(*s, name))
+    }
+
+    /// The user type `name` of `schema`, not an array or row type.
+    pub fn type_in(&self, schema: u32, name: &str) -> Option<u32> {
+        let range = || {
+            let r = self.ranges.values().find(|r| r.schema == schema && r.name == name || self.multirange_schema(r) == schema && r.multi_name == name)?;
+            Some(if r.name == name && r.schema == schema { r.oid } else { r.multi_oid })
+        };
+        (self.enums.values().find(|e| e.schema == schema && e.name == name).map(|e| e.oid))
+            .or_else(|| self.domains.values().find(|d| d.schema == schema && d.name == name).map(|d| d.oid))
+            .or_else(|| self.composites.values().find(|c| c.schema == schema && c.name == name).map(|c| c.oid))
+            .or_else(range)
+            .or_else(|| self.base_types.values().find(|b| b.ty.schema == schema && &*b.ty.name == name).map(|b| b.oid()))
+    }
+
+    /// The element type of the array type `name` of `schema`: called `_` and the element's name, unless it was given another. A
+    /// shell type has none.
+    pub fn array_in(&self, schema: u32, name: &str) -> Option<u32> {
+        if let Some(elem) = self.array_by_given_name(Some(schema), name, &[]) {
+            return Some(elem);
+        }
+        let elem = name.strip_prefix('_')?;
+        // (Cut to fit, it may be of a longer name.)
+        if name.len() >= 60 {
+            let mut found = None;
+            self.for_each_user_type(&mut |o, a, s, n| {
+                if found.is_none() && s == schema && a != 0 && self.array_typname(a, n) == name {
+                    found = Some(o);
+                }
+            });
+            return found;
+        }
+        let (oid, array) = match self.type_in(schema, elem) {
+            Some(o) => (o, self.array_oid(o)),
+            None => match self.relation_in(schema, elem)? {
+                Relation::Table(t) => (t.rowtype, t.array_type()),
+                Relation::View(v) => (v.rowtype, v.array_type()),
+                _ => return None,
+            },
+        };
+        (array != 0 && !self.array_names.contains_key(&array)).then_some(oid)
+    }
+
+    /// The array type of a user type that isn't a row type (0: a shell).
+    fn array_oid(&self, oid: u32) -> u32 {
+        let range = || self.ranges.values().find(|r| r.oid == oid || r.multi_oid == oid).map(|r| if r.oid == oid { r.array_oid } else { r.multi_array_oid });
+        (self.enums.get(&oid).map(|e| e.array_oid))
+            .or_else(|| self.domains.get(&oid).map(|d| d.array_oid))
+            .or_else(|| self.composites.get(&oid).map(|c| c.array_oid))
+            .or_else(|| self.base_types.get(&oid).map(|b| b.ty.array_oid))
+            .or_else(range)
+            .unwrap_or(0)
+    }
+
+    /// Whether `name` means a user's type though there is a built-in one that we call so: the path has pg_catalog further on, or
+    /// it isn't PostgreSQL's name for that one (`float`, which the grammar makes pg_catalog.float8).
+    pub fn builtin_type_hidden(&self, name: &str, search_path: &[String]) -> bool {
+        // (No path: a stored definition's own names, which aren't looked for.)
+        !search_path.is_empty()
+            && (search_path.iter().any(|s| s == "pg_catalog") || !Self::builtin_type_in(PG_CATALOG_OID, name))
+            && self.schema_of_type_named(name, search_path).is_some_and(|s| s != PG_CATALOG_OID)
+    }
+
+    /// `shown`, a built-in type as it is shown, with its schema where the name alone means a user's type. (Not one that the grammar
+    /// knows, which format_type shows by its word.)
+    pub fn qualified_builtin_type(&self, shown: String, search_path: &[String]) -> String {
+        let _open = seal::seal(false);
+        let name = shown.strip_suffix("[]").unwrap_or(&shown);
+        let word = matches!(name, "bit" | "interval" | "json" | "numeric");
+        match search_path.iter().any(|s| s == "pg_catalog") && !word && Self::builtin_type_in(PG_CATALOG_OID, name) && self.builtin_type_hidden(name, search_path) {
+            true => format!("pg_catalog.{shown}"),
+            false => shown,
+        }
+    }
+
+    /// Whether PostgreSQL has a type `name` in `schema`.
+    pub fn builtin_type_in(schema: u32, name: &str) -> bool {
         static BUILTIN: std::sync::OnceLock<std::collections::HashSet<(u32, String)>> = std::sync::OnceLock::new();
-        let builtin = || {
-            BUILTIN.get_or_init(|| {
+        schema < FIRST_USER_OID
+            && (BUILTIN.get_or_init(|| {
                 use static_rows::{oid_at, rows, text_at};
                 rows(system::SysTable::PgType).iter().map(|r| (oid_at(r, 2), text_at(r, 1).to_string())).collect()
-            })
-        };
-        let row_type = |name: &str| matches!(self.relation_in(schema, name), Some(Relation::Table(_) | Relation::View(_)));
-        row_type(name)
-            || schema < FIRST_USER_OID && (builtin().contains(&(schema, name.to_string())) || Self::system_relation_in(schema, name))
-            || match name.strip_prefix('_') {
-                // (An array type that dodged another's name, or one cut short: found among all the types.)
-                _ if !self.array_names.is_empty() || name.len() >= 63 => self.type_by_typname(schema, name).is_some(),
-                Some(elem) => row_type(elem) || self.type_by_name(Some(schema), elem, &[]).is_some(),
-                None => false,
+            }))
+            .contains(&(schema, name.to_string()))
+    }
+
+    /// Whether `name` is a type in `schema` that `type_in` doesn't know: a table's or view's row type, a built-in one,
+    /// an array type.
+    fn names_other_type(&self, schema: u32, name: &str) -> bool {
+        matches!(self.relation_in(schema, name), Some(Relation::Table(_) | Relation::View(_)))
+            || Self::builtin_type_in(schema, name)
+            || Self::system_relation_in(schema, name)
+            || self.array_in(schema, name).is_some()
+    }
+
+    /// The composite type (CREATE TYPE .. AS) that `name` is as a relation (RELNAMENSP): in `schema`, or where the search path finds
+    /// a relation of the name first.
+    pub fn composite_by_name(&self, schema: Option<u32>, name: &str, search_path: &[String]) -> Option<Arc<CompositeType>> {
+        seal::by_name("relation", name);
+        for s in schema.map_or_else(|| self.effective_path(search_path), |s| vec![s]) {
+            if let Some(c) = self.composites.values().find(|c| c.schema == s && c.name == name) {
+                return Some(c.clone());
             }
+            if self.names.contains_key(&(s, name.to_string())) || Self::system_relation_in(s, name) {
+                return None;
+            }
+        }
+        None
     }
 
     pub fn role_by_name(&self, name: &str) -> Option<&Role> {
@@ -5263,6 +5320,15 @@ impl Catalog {
             let schema = self.schema_name(f.schema);
             let schema = if schema.starts_with("pg_temp_") { "pg_temp" } else { schema };
             format!("{}.{}", quote_ident(schema), quote_ident(&f.name))
+        }
+    }
+
+    /// The type `name` of `schema` as format_type_be shows it: without its schema if the name alone means it (TypeIsVisible).
+    pub fn qualified_type_name(&self, schema: u32, name: &str, search_path: &[String]) -> String {
+        let _open = seal::seal(false);
+        match self.schema_of_type_named(name, search_path) == Some(schema) {
+            true => quote_ident(name),
+            false => format!("{}.{}", quote_ident(self.schema_name(schema)), quote_ident(name)),
         }
     }
 

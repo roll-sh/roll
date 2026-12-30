@@ -22,24 +22,12 @@ pub(super) type Layout = Vec<Option<usize>>;
 impl Ddl<'_, '_> {
     /// The composite type an ALTER TYPE names.
     fn composite(&self, rv: &pb::RangeVar) -> Result<Arc<CompositeType>> {
-        let schemas: Vec<u32> = if rv.schemaname.is_empty() {
-            self.cat.effective_path(self.search_path())
-        } else {
-            vec![self.schema_to_look_in(&rv.schemaname)?]
+        let schema = match rv.schemaname.is_empty() {
+            true => None,
+            false => Some(self.schema_to_look_in(&rv.schemaname)?),
         };
-        for s in schemas {
-            if let Some(c) = self
-                .cat
-                .composites
-                .values()
-                .find(|c| c.schema == s && c.name == rv.relname)
-            {
-                return Ok(c.clone());
-            }
-            // (Found by its relation: any other of that name comes first.)
-            if self.cat.relation_in(s, &rv.relname).is_some() || crate::catalog::Catalog::system_relation_in(s, &rv.relname) {
-                break;
-            }
+        if let Some(c) = self.cat.composite_by_name(schema, &rv.relname, self.search_path()) {
+            return Ok(c);
         }
         match self.lookup(rv)? {
             Some(_) => Err(Error::new(
