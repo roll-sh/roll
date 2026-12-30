@@ -215,6 +215,41 @@ async fn what_comes_during_a_flush_is_written_out_too() {
     assert!(left < KB, "{left} are still in memory");
 }
 
+/// The same with one so large that it is made as tables, which takes along what is in memory: a flush that is about to end has
+/// written out what it had, and doesn't see that.
+#[tokio::test(start_paused = true)]
+async fn what_a_commit_of_tables_takes_along_is_written_out_too() {
+    let (bucket, dir) = (Bucket::new(1, Faults::default()), tempfile::tempdir().unwrap());
+    let options = StoreOptions { memtable_bytes: MB / 2, tx_memory: MB, spill_dir: Some(dir.path().into()), ..options() };
+    let (_, store) = node(&bucket, options).await;
+    let db = open(&store, "mysql/a", "a").await;
+    let tx = begin(&db);
+    for n in 200..204 {
+        tx.insert(&index(), key(1000 + n), value(n, 700 * KB), ROW).await.unwrap();
+    }
+    assert!(store.stats().spilled_bytes > 0);
+    // It stores a manifest first. The flush after the next commit waits behind that with its own.
+    bucket.hold(Some("mysql/a/manifest"));
+    let mut commits = vec![tokio::spawn(tx.commit())];
+    // (The second is too little to be written out for itself. They may be stored with a manifest too.)
+    for (n, size) in [(100, 700 * KB), (101, 100 * KB)] {
+        sleep(SECOND).await;
+        let db = db.clone();
+        commits.push(tokio::spawn(async move { commit(&db, n, size).await }));
+    }
+    sleep(SECOND).await;
+    let left = store.stats().unflushed_bytes;
+    assert!((100 * KB..110 * KB).contains(&left) && !commits[0].is_finished(), "{left}");
+    bucket.faults.lock().latency = MS * 100;
+    bucket.hold(None);
+    for c in commits {
+        c.await.unwrap().unwrap();
+    }
+    sleep(SECOND * 5).await;
+    let left = store.stats().unflushed_bytes;
+    assert!(left < KB, "{left} are still in memory");
+}
+
 /// A commit that finds no room waits for it as long as nobody waits for its locks. Otherwise it goes soon.
 #[tokio::test(start_paused = true)]
 async fn whose_locks_are_wanted_waits_no_longer_than_two_seconds() {
