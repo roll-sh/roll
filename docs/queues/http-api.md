@@ -106,8 +106,9 @@ would show it.
 | 410    | `receipt_expired`                    | the visibility timeout passed; the message went back to the queue |
 | 410    | `session_closed`                     | the SSE stream that delivered the message has ended       |
 | 413    | `content_too_large`                  | a message body is over the broker's maximum (16 MiB by default) |
+| 413    | `too_large`                          | one request with too many messages at once: send them in several requests |
 | 422    | `idempotency_key_reused`             | the `Idempotency-Key` was used with a different body      |
-| 503    | `unavailable`                        | the broker is draining, or publishing is blocked by an alarm |
+| 503    | `unavailable`                        | the broker is draining, publishing is blocked by an alarm, or too much is being published at once |
 
 ## Queues
 
@@ -539,6 +540,8 @@ Client to server:
 - Publishes from one socket reach the broker in the order they were sent.
 - The server pings every 15 seconds.
 - When the socket closes, every message it hasn't acknowledged goes back to the queue.
+- The server closes it with 1013 when too much is being published at once, and with 1009 when a frame is too large. What was sent after
+  the last `confirm` is to be sent again then, with the same `id`: some of it may have arrived.
 
 ```js
 const ws = new WebSocket(`${ROLL.replace('http', 'ws')}/v1/vhosts/%2F/queues/orders/ws?ack=manual&access_token=${token}`)
@@ -801,6 +804,9 @@ Clients should reconnect, and the load balancer will pick another broker.
 | ------------------------------------- | ---------------------------------- |
 | messages per publish batch            | 500                                |
 | message body                          | the broker's maximum (16 MiB)      |
+| a request that publishes, a WebSocket frame | twice that, 32 MiB at least  |
+| what declares a queue, an exchange or a binding | 64 KiB                   |
+| any other request                     | 1 MiB                              |
 | `receive` `max`                       | 100                                |
 | long-poll `wait_ms`                   | 20000                              |
 | `visibility_ms`, `delay_ms`           | 12 hours                           |
