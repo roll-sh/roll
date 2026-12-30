@@ -50789,3 +50789,9 @@ Also: a scroll cursor that takes a scan's conditions off to ask them above it ch
 - around function calls and a policy's sub-selects, which stay with their table (`takes_apart`).
 A FROM sub-select that reads nothing of the queries around joins as it is, whatever is in it (`own_level`): set operations, and for IN too. What reads the outer row inside the sub-select itself is no join, as in 18.6.
 Golden `a368_exists_grouped`. **Open**, same rows, slower than 18.6: a UNION ALL one arm of which is another set operation; a materialized WITH query inside the EXISTS (18.6 hashes it); a key that is an expression (`upper(w)`).
+
+## A nested loop reads its inner side as far as it needs it (agent 368, cand/a368-60, 2026-12-30)
+
+An inner side without parameters was collected whole for the first outer row (`collect_held`): a semi join that finds its match in the first inner row took 171 ms for 18.6's 1 at 160,000 rows, 2.3 s with a function in it, which was called for rows 18.6 never asks it of, and could fail there. `NestLoopNode::lazy` is 18.6's Materialize: the rows read so far, then the next one from below; past work_mem they are in a tuplestore, which is read on as it is filled.
+Where the join may stop early (`lazy_side`): semi and anti joins, inner and left ones nobody said are read whole (`Node::read_whole`). Once all of it was read, in memory, its rows are `right` as before. A join run again, a sub-select's for its next row, starts its node over. The step is out of the join's loop (`Lazy::at`): in it, joins read whole took 10 % longer.
+EXPLAIN ANALYZE still collects, and says what a Materialize would have held; its `rows` for such an inner side are too few (0.00 for 18.6's 1.50). Golden `a368_join_inner_as_asked`. **Open**: a merge join has its inner side read whole still: it runs as a hash join, `HashJoinNode`.

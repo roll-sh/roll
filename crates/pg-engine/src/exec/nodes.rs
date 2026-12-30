@@ -8196,6 +8196,10 @@ struct NestLoopNode {
     /// (`streams`), once opened; an unparameterized one's Material node past work_mem
     /// (`held_right`).
     inner: Option<BoxNode>,
+    /// An unparameterized one read as far as it is asked for (`lazy_side`).
+    lazy: Option<Box<Lazy>>,
+    /// Whoever reads the join said it reads it to its end (`Node::read_whole`).
+    told_whole: bool,
     unmatched_right: Option<usize>,
     memo: Option<Memoize>,
     /// A RIGHT / FULL join whose right side reads only an enclosing query's values: run
@@ -8388,6 +8392,90 @@ enum AheadStep {
 enum InnerRows {
     Rows(Rc<Vec<Row>>, usize),
     Stream(Rc<Row>),
+    /// Those of `NestLoopNode::lazy` from the one numbered so.
+    Lazy(usize),
+}
+
+/// A nested loop's unparameterized inner side read as far as the join asks and kept, as PostgreSQL's Materialize over it is
+/// (ExecMaterial: a tuple from the tuplestore, or at its end the next one from below): a semi or anti join stops at a match, a
+/// join under a LIMIT when it has enough. What no outer row comes to isn't computed.
+struct Lazy {
+    /// The rows read, up to work_mem.
+    rows: Vec<Row>,
+    /// Past it: the store they are in, its reader, and the row it is at.
+    store: Option<(super::tuplestore::Tuplestore, usize)>,
+    now: Option<Row>,
+    /// What the rest comes from, and whether that is all read.
+    node: BoxNode,
+    done: bool,
+    types: Vec<crate::types::DataType>,
+    need: Option<Vec<bool>>,
+    /// The rows' size as the store counts it (`NestLoopNode::collect_held`), and work_mem.
+    est: i64,
+    allowed: i64,
+}
+
+impl Lazy {
+    /// Read again from the first row.
+    fn start(&mut self) {
+        if let Some((store, slot)) = &mut self.store {
+            store.close_reader(*slot);
+            *slot = store.reader();
+        }
+    }
+
+    /// Row `i` (the one after the last asked for), read now if none came so far before. (Out of the join's loop, which goes over
+    /// rows it has a few times faster than a call.)
+    #[inline(never)]
+    fn at(&mut self, i: usize, ctx: &ExecCtx) -> Result<Option<&Row>> {
+        if !self.has(i, ctx)? {
+            return Ok(None);
+        }
+        Ok(Some(match &self.store {
+            Some(_) => self.now.as_ref().expect("a row read"),
+            None => &self.rows[i],
+        }))
+    }
+
+    fn has(&mut self, i: usize, ctx: &ExecCtx) -> Result<bool> {
+        if let Some((store, slot)) = &mut self.store {
+            self.now = store.read(*slot, ctx)?;
+            if self.now.is_some() {
+                return Ok(true);
+            }
+        } else if i < self.rows.len() {
+            return Ok(true);
+        }
+        if self.done {
+            return Ok(false);
+        }
+        let Some(r) = self.node.next(ctx)? else {
+            self.done = true;
+            return Ok(false);
+        };
+        if let Some((store, slot)) = &mut self.store {
+            store.put(r.clone(), Some(*slot), ctx)?;
+            self.now = Some(r);
+            return Ok(true);
+        }
+        self.rows.push(r);
+        // (One row's tuple in every `SAMPLE`, times `SAMPLE`; near work_mem the store counts each.)
+        const SAMPLE: usize = 256;
+        if self.rows.len().is_multiple_of(SAMPLE) {
+            let t = super::workmem::minimal_tuple_len_cols(&self.rows[i], &self.types, self.need.as_deref(), ctx);
+            self.est += SAMPLE as i64 * (super::workmem::maxalign(t) + 16);
+            if self.est > self.allowed {
+                let mut store = super::tuplestore::Tuplestore::new(self.types.clone(), false, ctx).with_cols(self.need.clone());
+                let slot = store.reader();
+                self.now = self.rows.last().cloned();
+                for r in std::mem::take(&mut self.rows) {
+                    store.put(r, Some(slot), ctx)?;
+                }
+                self.store = Some((store, slot));
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// An unparameterized inner side's rows: in memory, or in a Material node past work_mem.
@@ -8630,6 +8718,8 @@ impl NestLoopNode {
             right_matched: Vec::new(),
             cur: None,
             inner: None,
+            lazy: None,
+            told_whole: false,
             unmatched_right: None,
             memo: None,
             fixed,
@@ -8832,13 +8922,77 @@ impl NestLoopNode {
             return Ok(InnerRows::Rows(rows, 0));
         }
         if self.right.is_none() {
-            if let Some(material) = self.held_right(ctx)? {
+            if self.lazy_side(ctx)? {
+                return Ok(InnerRows::Lazy(0));
+            }
+            if self.right.is_none()
+                && let Some(material) = self.held_right(ctx)?
+            {
                 return Ok(material);
             }
         } else if let Some(instr) = ctx.instr.borrow().as_ref() {
             instr.repeat_rescan(&self.right_stats);
         }
         Ok(InnerRows::Rows(self.right.clone().unwrap(), 0))
+    }
+
+    /// `lazy` ends; its node stays for a rescan of the join.
+    fn keep_lazy(&mut self) {
+        if let Some(z) = self.lazy.take()
+            && z.node.can_rescan()
+        {
+            self.right_node = Some(z.node);
+        }
+    }
+
+    /// Whether an unparameterized inner side is read as far as the join asks (`Lazy`), from its first row now. Where the join may
+    /// stop before its end: a semi or anti join, one nobody said is read whole. Once all was read, and is in memory, its rows are
+    /// `right`. Not under EXPLAIN ANALYZE, which counts what a Materialize there would have held.
+    fn lazy_side(&mut self, ctx: &ExecCtx) -> Result<bool> {
+        if let Some(z) = &mut self.lazy {
+            if !z.done || z.store.is_some() {
+                z.start();
+                return Ok(true);
+            }
+            let rows = std::mem::take(&mut z.rows);
+            self.keep_lazy();
+            self.right = Some(Rc::new(rows));
+            return Ok(false);
+        }
+        let stops = match self.kind {
+            JoinKind::Semi | JoinKind::Anti => true,
+            JoinKind::Inner | JoinKind::Left => !self.told_whole,
+            _ => false,
+        };
+        // (Read among the outer rows, inside a statement that runs: as `streams`.)
+        if !stops || self.inner.is_some() || ctx.instrumented() || ctx.snapshot().is_none() || !ctx.temp_cleanup.active() {
+            return Ok(false);
+        }
+        let need: Option<Vec<bool>> =
+            self.keep.as_ref().map(|k| (self.nleft..self.nleft + self.nright).map(|i| k.get(i).copied().unwrap_or(false)).collect());
+        // (A join run again, a sub-select's for its next row: the node it had starts over, as `collect_right`'s.)
+        let mut kept = self.right_node.take().filter(|_| self.rescans > 0);
+        if let Some(n) = &mut kept
+            && !n.rescan(ctx)?
+        {
+            kept = None;
+        }
+        let node = match kept {
+            Some(n) => n,
+            None => open_need(&self.right_plan, need.clone(), ctx)?,
+        };
+        self.lazy = Some(Box::new(Lazy {
+            rows: Vec::new(),
+            store: None,
+            now: None,
+            node,
+            done: false,
+            types: crate::sql::paths::analyzejoins::col_types(&self.right_plan),
+            need,
+            est: 0,
+            allowed: super::workmem::work_mem(ctx),
+        }));
+        Ok(true)
     }
 
     /// An unparameterized inner side's rows: collected for the first outer row (`right`),
@@ -9196,6 +9350,12 @@ impl NestLoopNode {
                         *i += 1;
                         (*i - 1, r)
                     }
+                    InnerRows::Lazy(i) => {
+                        let z = self.lazy.as_mut().expect("an inner side open");
+                        let Some(r) = z.at(*i, ctx)? else { break };
+                        *i += 1;
+                        (usize::MAX, r)
+                    }
                     InnerRows::Stream(p) => {
                         let n = self.inner.as_mut().expect("an inner side open");
                         match ctx.with_outer_again(p.clone(), self.passed.as_ref(), || n.next(ctx))? {
@@ -9293,6 +9453,7 @@ impl Node for NestLoopNode {
         if self.params.is_empty() {
             self.right = None;
             self.inner = None;
+            self.keep_lazy();
         }
         // (A batch read ahead is the run before's: its rest goes unread, as its outer rows'.)
         match self.ahead.as_mut() {
@@ -9359,6 +9520,7 @@ impl Node for NestLoopNode {
     /// inner and left joins they consume every outer row.
     fn read_whole_for(&mut self, agg: Option<&super::agg::AggNode>, ctx: &ExecCtx) {
         let first = matches!(self.kind, JoinKind::Semi | JoinKind::Anti);
+        self.told_whole = true;
         if (matches!(self.kind, JoinKind::Inner | JoinKind::Left) || (first && agg.is_some()))
             && self.cur.is_none() && self.unmatched_right.is_none()
         {

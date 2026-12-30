@@ -1,0 +1,435 @@
+> CREATE TABLE a368j_u AS SELECT i AS id, 1 + i % 2 AS k FROM generate_series(1, 6) i
+-- SELECT 6
+
+> CREATE TABLE a368j_c AS SELECT i AS id, 1 + i % 2 AS k, 'row ' || i AS s FROM generate_series(1, 2000) i
+-- SELECT 2000
+
+> ANALYZE a368j_u, a368j_c
+-- ANALYZE
+
+> CREATE FUNCTION a368j_told(int) RETURNS bool LANGUAGE plpgsql STABLE AS 'BEGIN RAISE NOTICE ''asked %'', $1; RETURN true; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION a368j_fails(int) RETURNS bool LANGUAGE plpgsql STABLE AS 'BEGIN IF $1 > 20 THEN RAISE EXCEPTION ''row %'', $1; END IF; RETURN true; END'
+-- CREATE FUNCTION
+
+> SET enable_hashjoin = off
+-- SET
+
+> SET enable_mergejoin = off
+-- SET
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT id FROM a368j_u u WHERE EXISTS (SELECT 1 FROM a368j_c c WHERE c.id < 9 AND a368j_told(c.id) AND c.k >= u.k)
+QUERY PLAN:text
+Nested Loop Semi Join
+  Join Filter: (c.k >= u.k)
+  ->  Seq Scan on a368j_u u
+  ->  Materialize
+        ->  Seq Scan on a368j_c c
+              Filter: ((id < 9) AND a368j_told(id))
+-- EXPLAIN
+
+> SELECT id FROM a368j_u u WHERE EXISTS (SELECT 1 FROM a368j_c c WHERE c.id < 9 AND a368j_told(c.id) AND c.k >= u.k)
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+id:int4
+1
+2
+3
+4
+5
+6
+-- SELECT 6
+
+> SELECT id FROM a368j_u u WHERE NOT EXISTS (SELECT 1 FROM a368j_c c WHERE c.id < 9 AND a368j_told(c.id) AND c.k + 1 = u.id)
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 4
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 5
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 6
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 7
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 8
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+id:int4
+1
+4
+5
+6
+-- SELECT 4
+
+> SELECT id FROM a368j_u u WHERE EXISTS (SELECT 1 FROM a368j_c c WHERE a368j_fails(c.id) AND c.id >= u.id * 3)
+id:int4
+1
+2
+3
+4
+5
+6
+-- SELECT 6
+
+> SELECT id FROM a368j_u u WHERE EXISTS (SELECT 1 FROM a368j_c c WHERE a368j_fails(c.id) AND c.id = u.id * 5)
+ERROR P0001: row 21
+CONTEXT: PL/pgSQL function a368j_fails(integer) line 1 at RAISE
+
+> SELECT u.id, c.id FROM a368j_u u JOIN a368j_c c ON c.id < 5 AND a368j_told(c.id) AND c.id <> u.id LIMIT 2
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+id:int4 | id:int4
+2 | 1
+3 | 1
+-- SELECT 2
+
+> SELECT u.id, c.id FROM a368j_u u JOIN a368j_c c ON c.id < 5 AND a368j_told(c.id) AND c.id <> u.id LIMIT 5
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+id:int4 | id:int4
+2 | 1
+3 | 1
+4 | 1
+5 | 1
+6 | 1
+-- SELECT 5
+
+> SELECT u.id, c.id FROM a368j_u u LEFT JOIN a368j_c c ON c.id < 4 AND a368j_told(c.id) AND c.id = u.id + 2 LIMIT 3
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+id:int4 | id:int4
+1 | 3
+2 | NULL
+3 | NULL
+-- SELECT 3
+
+> SELECT u.id, c.id FROM a368j_u u JOIN a368j_c c ON a368j_fails(c.id) AND c.id >= u.id LIMIT 7
+id:int4 | id:int4
+1 | 1
+1 | 2
+1 | 3
+1 | 4
+2 | 2
+2 | 3
+3 | 3
+-- SELECT 7
+
+> SELECT u.id, c.id FROM a368j_u u JOIN a368j_c c ON a368j_fails(c.id) AND c.id >= u.id LIMIT 30
+id:int4 | id:int4
+1 | 1
+1 | 2
+1 | 3
+1 | 4
+1 | 5
+1 | 6
+1 | 7
+1 | 8
+2 | 2
+2 | 3
+2 | 4
+2 | 5
+2 | 6
+2 | 7
+2 | 8
+3 | 3
+3 | 4
+3 | 5
+3 | 6
+3 | 7
+3 | 8
+4 | 4
+4 | 5
+4 | 6
+4 | 7
+5 | 5
+5 | 6
+5 | 7
+6 | 6
+6 | 7
+-- SELECT 30
+
+> SELECT u.id, c.id FROM a368j_u u LEFT JOIN a368j_c c ON c.id < 9 AND a368j_told(c.id) AND c.id <> u.id LIMIT 2
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+id:int4 | id:int4
+1 | 2
+1 | 3
+-- SELECT 2
+
+> SELECT u.id, c.id FROM a368j_u u LEFT JOIN a368j_c c ON c.id < 9 AND a368j_told(c.id) AND c.id <> u.id LIMIT 10
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 4
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 5
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 6
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 7
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 8
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+id:int4 | id:int4
+1 | 2
+1 | 3
+1 | 4
+1 | 5
+1 | 6
+1 | 7
+1 | 8
+2 | 1
+2 | 3
+2 | 4
+-- SELECT 10
+
+> SELECT u.id, c.id FROM a368j_u u LEFT JOIN a368j_c c ON a368j_fails(c.id) AND c.id > u.id * 3 LIMIT 5
+id:int4 | id:int4
+1 | 4
+1 | 5
+1 | 6
+1 | 7
+1 | 8
+-- SELECT 5
+
+> SET work_mem = '64kB'
+-- SET
+
+> SELECT count(*) FROM a368j_u u WHERE EXISTS (SELECT 1 FROM a368j_c c WHERE c.id = u.id * 300 AND c.s <> '')
+count:int8
+6
+-- SELECT 1
+
+> SELECT count(*) FROM a368j_u u WHERE NOT EXISTS (SELECT 1 FROM a368j_c c WHERE c.id = u.id * 500 AND c.s <> '')
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*), sum(c), min(s), max(s) FROM (SELECT c.id AS c, c.s FROM a368j_u u JOIN a368j_c c ON c.id % 7 = u.id AND c.s <> '' LIMIT 1500) q
+count:int8 | sum:int8 | min:text | max:text
+1500 | 1312500 | row 1 | row 999
+-- SELECT 1
+
+> CREATE TABLE a368j_d AS SELECT id FROM a368j_u ORDER BY id DESC
+-- SELECT 6
+
+> ANALYZE a368j_d
+-- ANALYZE
+
+> EXPLAIN (COSTS OFF) SELECT d.id, c.id AS c, c.s FROM a368j_d d LEFT JOIN a368j_c c ON c.id % 7 = d.id AND c.s <> '' LIMIT 1500
+QUERY PLAN:text
+Limit
+  ->  Nested Loop Left Join
+        Join Filter: ((c.id % 7) = d.id)
+        ->  Seq Scan on a368j_d d
+        ->  Materialize
+              ->  Seq Scan on a368j_c c
+                    Filter: (s <> ''::text)
+-- EXPLAIN
+
+> SELECT count(*), sum(id), sum(c), min(s), max(s) FROM (SELECT d.id, c.id AS c, c.s FROM a368j_d d LEFT JOIN a368j_c c ON c.id % 7 = d.id AND c.s <> '' LIMIT 1500) q
+count:int8 | sum:int8 | sum:int8 | min:text | max:text
+1500 | 5785 | 1447610 | row 1 | row 999
+-- SELECT 1
+
+> SELECT id FROM a368j_d d WHERE EXISTS (SELECT 1 FROM a368j_c c WHERE c.id = d.id * 300 AND c.s <> '')
+id:int4
+1
+2
+3
+4
+5
+6
+-- SELECT 6
+
+> RESET work_mem
+-- RESET
+
+> SELECT o.id, (SELECT count(*) FROM a368j_u u WHERE u.id < 4 AND EXISTS (SELECT 1 FROM a368j_c c WHERE c.id > o.id AND c.id < o.id + 4 AND a368j_told(c.id) AND c.k >= u.k)) FROM a368j_u o WHERE o.id < 4
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 4
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 5
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+id:int4 | count:int8
+1 | 3
+2 | 3
+3 | 3
+-- SELECT 3
+
+> SELECT o.id, ARRAY(SELECT c.id FROM a368j_u u JOIN a368j_c c ON c.id > o.id AND c.id < 9 AND c.id <> u.id LIMIT 3) FROM a368j_u o WHERE o.id < 4
+id:int4 | array:int4[]
+1 | {2,2,2}
+2 | {3,3,3}
+3 | {4,4,4}
+-- SELECT 3
+
+> SELECT o.id, l.* FROM a368j_u o, LATERAL (SELECT u.id AS u, c.id AS c FROM a368j_u u JOIN a368j_c c ON c.id = o.id * u.id LIMIT 2) l WHERE o.id < 4
+id:int4 | u:int4 | c:int4
+1 | 1 | 1
+1 | 2 | 2
+2 | 1 | 2
+2 | 2 | 4
+3 | 1 | 3
+3 | 2 | 6
+-- SELECT 6
+
+> BEGIN
+-- BEGIN
+
+> DECLARE a368j_cur CURSOR FOR SELECT u.id, c.id FROM a368j_u u JOIN a368j_c c ON c.id < 4 AND a368j_told(c.id) AND c.id <> u.id
+-- DECLARE CURSOR
+
+> FETCH 2 FROM a368j_cur
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+id:int4 | id:int4
+2 | 1
+3 | 1
+-- FETCH 2
+
+> UPDATE a368j_c SET k = 9 WHERE id = 3
+-- UPDATE 1
+
+> DELETE FROM a368j_c WHERE id = 2
+-- DELETE 1
+
+> FETCH ALL FROM a368j_cur
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+id:int4 | id:int4
+1 | 2
+1 | 3
+2 | 3
+3 | 2
+4 | 1
+4 | 2
+4 | 3
+5 | 1
+5 | 2
+5 | 3
+6 | 1
+6 | 2
+6 | 3
+-- FETCH 13
+
+> ROLLBACK
+-- ROLLBACK
+
+> BEGIN
+-- BEGIN
+
+> DELETE FROM a368j_c d WHERE d.id < 6 AND EXISTS (SELECT 1 FROM a368j_c c WHERE c.id < 9 AND a368j_told(c.id) AND c.id > d.id) RETURNING d.id
+NOTICE 00000: asked 1
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 2
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 3
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 4
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 5
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+NOTICE 00000: asked 6
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+id:int4
+1
+2
+3
+4
+5
+-- DELETE 5
+
+> INSERT INTO a368j_c SELECT u.id, 7, 'new' FROM a368j_u u WHERE EXISTS (SELECT 1 FROM a368j_c c WHERE c.id >= 6 AND c.id < 9 AND a368j_told(c.id) AND c.id >= u.id) RETURNING id
+NOTICE 00000: asked 6
+CONTEXT: PL/pgSQL function a368j_told(integer) line 1 at RAISE
+id:int4
+1
+2
+3
+4
+5
+6
+-- INSERT 0 6
+
+> ROLLBACK
+-- ROLLBACK
+
+> CREATE FUNCTION a368j_adds(int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN INSERT INTO a368j_c VALUES ($1 + 3000, 1, ''added''); RETURN true; END'
+-- CREATE FUNCTION
+
+> BEGIN
+-- BEGIN
+
+> SELECT u.id, c.id FROM a368j_u u JOIN a368j_c c ON c.id > 1998 AND c.id <> u.id WHERE a368j_adds(u.id) AND u.id < 4 LIMIT 5
+id:int4 | id:int4
+1 | 1999
+1 | 2000
+2 | 1999
+2 | 2000
+3 | 1999
+-- SELECT 5
+
+> SELECT count(*) FROM a368j_c
+count:int8
+2003
+-- SELECT 1
+
+> ROLLBACK
+-- ROLLBACK
+
+> SELECT count(*) FROM a368j_u u JOIN a368j_c c ON a368j_told(c.id) AND c.id > u.id WHERE u.id > 99
+count:int8
+0
+-- SELECT 1
+
+> SELECT id FROM a368j_u u WHERE NOT EXISTS (SELECT 1 FROM a368j_c c WHERE c.id < 0 AND c.k >= u.k) ORDER BY id
+id:int4
+1
+2
+3
+4
+5
+6
+-- SELECT 6
+
+> DROP TABLE a368j_u, a368j_c, a368j_d
+-- DROP TABLE
+
+> DROP FUNCTION a368j_told, a368j_fails, a368j_adds
+-- DROP FUNCTION
+
+> RESET enable_hashjoin
+-- RESET
+
+> RESET enable_mergejoin
+-- RESET
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
