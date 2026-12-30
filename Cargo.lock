@@ -6203,6 +6203,7 @@ name = "mq-stream"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "budget",
  "bytes",
  "crc32fast",
  "flate2",
