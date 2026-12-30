@@ -1175,6 +1175,9 @@ impl Output {
     }
 }
 
+/// The characters of the longest DECIMAL: 65 digits, a sign, a point and a zero before it.
+const DIGITS: u32 = 68;
+
 impl Query {
     /// The same rows with other types: another projection on top.
     fn cast_to(mut self, columns: &[Output], types: Typing) -> Result<Query, Error> {
@@ -1184,9 +1187,14 @@ impl Query {
         let exprs = self.columns.iter().zip(columns).enumerate()
             .map(|(n, (a, b))| {
                 let mut e = slot(n, a);
-                // (A number among texts is a text with all its digits.)
+                // (A number among texts is a text with all its digits. Those that the column has no room for are cut off, and nothing is said.)
                 if b.ty.is_string() {
                     typing::with_its_digits(&mut e);
+                }
+                if e.ty.kind == Kind::Decimal && e.ty.scale == mysql_types::types::NOT_FIXED && b.ty.length < DIGITS {
+                    let all = types.cast(e, Type { length: DIGITS, ..b.ty.clone() })?;
+                    let room = typing::constant(Value::Int(b.ty.length as i64), Type::int(Kind::BigInt, false));
+                    return Ok(Expr { ty: b.ty.clone(), ..types.call("left", vec![all, room])? });
                 }
                 types.cast(e, b.ty.clone())
             })

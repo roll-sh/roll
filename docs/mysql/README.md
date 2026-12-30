@@ -763,9 +763,6 @@ in both.
   - `IF(t.id > 3, 1 / 3, 5.5) IN (SELECT MAX(a / b) … GROUP BY id)`, and over `GROUP BY id HAVING …`: MySQL finds the rows with 1/3, here none.
 - **A UNION that reads the row around it, with a text sent for a branch**, `0.3333 IN (SELECT a / b FROM r WHERE r.g = t.g UNION SELECT ?)`: MySQL compares the digits
   that `a / b` shows, and here all of them count. (With DISTINCT or GROUP BY in that branch all of them count there too.)
-- **A large quotient beside a text in a UNION**, `INSERT INTO s (v) SELECT a / b FROM r UNION SELECT 'none'` with 100000067 / 7, whose digits are more than the 16
-  characters the column has for it: MySQL cuts it to 14285723.8571428 and says nothing. Here a change is refused with 1292, and a SELECT shows the
-  same with a warning. Where the text is sent, MySQL's column has room for all of 14285723.857142857; here it's as with a written one. Still to be repaired.
 - **What the last comparison before the switch didn't cover** (`tests/compat/last_round.py`: 5,292 changes with quotients, written and with their
   constants sent as whole numbers, texts and doubles; a LIMIT
   not as a double, which MySQL refuses). A decimal that a driver sends as a DECIMAL was only asked with `EXECUTE … USING`: beside a text
