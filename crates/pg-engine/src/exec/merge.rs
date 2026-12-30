@@ -11,7 +11,7 @@ use super::trigger::{self, AfterRow};
 use super::{BoxNode, ExecCtx, Node, Row, eval_all};
 use crate::catalog::trigger_type as tt;
 use crate::error::{Error, Result, code};
-use crate::sql::expr::{eval, eval_bool};
+use crate::sql::expr::{Expr, eval, eval_bool};
 use crate::sql::plan::{MergeCmd, MergePlan, MergeWhen, RlsCheck, RowMark, Wait};
 use crate::types::Value;
 use std::collections::HashSet;
@@ -60,6 +60,22 @@ pub struct MergeNode {
     /// A joined row whose target a concurrent update made no longer match, waiting for its
     /// WHEN NOT MATCHED [BY TARGET] action after the target's NOT MATCHED BY SOURCE one.
     pending: Option<Row>,
+    /// With WHEN NOT MATCHED BY SOURCE its own copy of the join's condition, where its asking can be seen (ri_MergeJoinCondition): asked when a joined
+    /// row comes, before any wait, and again after one, with the rows its sub-plans have.
+    own_cond: Option<Expr>,
+}
+
+/// `e` with sub-plans of its own: what they keep is kept apart from what the join's condition, which it is a copy of, does.
+fn own_copy(e: &Expr) -> Result<Expr> {
+    e.clone().transform(&mut |x| {
+        Ok(match x {
+            Expr::Subquery(mut s) => {
+                crate::sql::paths::make_subquery_copy(&mut s);
+                Expr::Subquery(s)
+            }
+            x => x,
+        })
+    })
 }
 
 impl MergeNode {
@@ -128,6 +144,7 @@ impl MergeNode {
             update_cols,
             assigned,
             done: false,
+            own_cond: None,
             pending: None,
         })
     }
@@ -150,7 +167,10 @@ impl MergeNode {
             && p.actions.iter().any(|a| a.when == MergeWhen::NotMatchedBySource && !matches!(a.cmd, MergeCmd::Nothing))
             && let Some(c) = p.join_cond.as_ref().filter(|c| asks_anew(c))
         {
-            has_source = eval_bool(c, &row, ctx)?;
+            if self.own_cond.is_none() {
+                self.own_cond = Some(own_copy(c)?);
+            }
+            has_source = self.own_cond.as_ref().map_or(Ok(true), |c| eval_bool(c, &row, ctx))?;
         }
         let mut locked = false;
         // A row of an inheritance child: (member, its full row).
@@ -337,11 +357,10 @@ impl MergeNode {
                         let own = [apart, pulled].concat();
                         let apart = |c: &crate::sql::expr::Expr| by_source || by_target && !c.columns().iter().all(|&i| i >= off);
                         let in_turn = super::epq::in_turn(&p.source, &own, true, &apart);
-                        // (With WHEN NOT MATCHED BY SOURCE the condition has InitPlans twice, the join's and the MERGE's own, which has its value when it is
-                        // asked: ours is that one.)
-                        match by_source {
-                            true => ctx.begin_recheck(),
-                            false => super::epq::begin(p.visible.iter().chain(&p.join_cond), &row, ctx)?,
+                        // (A row that wasn't matched has no recheck of the join.)
+                        match has_source {
+                            true => super::epq::begin(p.visible.iter().chain(&p.join_cond), &row, ctx)?,
+                            false => ctx.begin_recheck(),
                         }
                         let by_row = own.iter().any(super::epq::with_by_row).then(|| std::rc::Rc::new(row.clone()));
                         let read = (!found.is_empty() || own.iter().any(super::epq::asked_in_turn)).then(|| row.clone());
@@ -377,7 +396,11 @@ impl MergeNode {
                         let returned = by_source && !(by_target && full_join_over(&p.source, kpos) == Some(false));
                         let mut joined = seen
                             && (again || returned)
-                            && (!by_source || own.iter().try_fold(true, |all, c| Ok::<_, Error>(all && eval_bool(c, &row, ctx)?))?);
+                            && (!by_source
+                                || match &self.own_cond {
+                                    Some(c) => eval_bool(c, &row, ctx)?,
+                                    None => own.iter().try_fold(true, |all, c| Ok::<_, Error>(all && eval_bool(c, &row, ctx)?))?,
+                                });
                         if joined {
                             joined = ctx.in_recheck(false, || found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::holds(c, &row, ctx)?)))?;
                         }
