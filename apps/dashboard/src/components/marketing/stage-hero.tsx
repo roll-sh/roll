@@ -21,6 +21,9 @@ import { OwnSystemMark, OwnSystemName } from "./system-marks";
 const IDLE = SCENES.length - 1;
 const LIVE = IDLE - 1;
 
+/** The lower two logos stay outside the row of buttons, however narrow the page (`--low`, in `Sky`, is their height). */
+const BESIDE = "min(20%, calc(50% - 23.5rem))";
+
 /**
  * Subscriptions the model gateway signs in to (docs/code/gateway.md, "Subscriptions"), and where
  * each floats around the words on a wide screen: from the left or right edge, from the top, its
@@ -29,8 +32,8 @@ const LIVE = IDLE - 1;
 const PLANS: { name: string; Icon: Glyph; ink: string; side: "left" | "right"; x: string; y: string; size: number; tilt: number }[] = [
   { name: "Meta", Icon: MuseLogo, ink: "text-(--logo-meta)", side: "left", x: "1%", y: "-14%", size: 3.5, tilt: 7 },
   { name: "Claude", Icon: ClaudeLogo, ink: "text-(--logo-claude)", side: "left", x: "6.5%", y: "46%", size: 5.25, tilt: -8 },
-  { name: "Gemini", Icon: GeminiLogo, ink: "text-(--logo-google) [&_path]:fill-current", side: "left", x: "20%", y: "80%", size: 4, tilt: 6 },
-  { name: "GitHub Copilot", Icon: GitHubMark, ink: "text-fg", side: "right", x: "20%", y: "80%", size: 4, tilt: -6 },
+  { name: "Gemini", Icon: GeminiLogo, ink: "text-(--logo-google) [&_path]:fill-current", side: "left", x: BESIDE, y: "var(--low)", size: 4, tilt: 6 },
+  { name: "GitHub Copilot", Icon: GitHubMark, ink: "text-fg", side: "right", x: BESIDE, y: "var(--low)", size: 4, tilt: -6 },
   { name: "ChatGPT", Icon: OpenAILogo, ink: "text-(--logo-chatgpt)", side: "right", x: "6.5%", y: "46%", size: 5.25, tilt: 8 },
   { name: "Grok", Icon: GrokLogo, ink: "text-fg", side: "right", x: "1%", y: "-14%", size: 3.5, tilt: -7 },
 ];
@@ -38,7 +41,7 @@ const PLANS: { name: string; Icon: Glyph; ink: string; side: "left" | "right"; x
 /** The logos in the sky, each drifting on its own time. They pause with the demo. */
 function Sky() {
   return (
-    <ul aria-label="Subscriptions you can bring" className="mb-8 flex items-center justify-center gap-[2.4vw] sm:gap-5 lg:pointer-events-none lg:absolute lg:inset-0 lg:mb-0 lg:block">
+    <ul aria-label="Subscriptions you can bring" className="mb-8 flex items-center justify-center gap-[2.4vw] sm:gap-5 lg:pointer-events-none lg:absolute lg:inset-0 lg:mb-0 lg:block lg:[--low:94%] xl:[--low:80%]">
       {PLANS.map(({ name, Icon, ink, side, x, y, size, tilt }, i) => (
         <li
           key={name}
