@@ -51217,3 +51217,11 @@ waits, a statement whose snapshot sees its mark reads a copy of the catalog with
 those of one catalog were kept: with DDL beside it sessions threw out each other's, and `catalog().version` was another at every call. Whatever looks again until the version stands
 still never ended: `Ddl::drop_objects_as` called itself until the stack was full, CREATE VIEW and CREATE TABLE AS went round. The same catalog without the same partitions has the same version
 now (`Lookups::views`), and those loops look for a cancel. Tests: ddl_merge `ddl_beside_a_pending_detach_ends`, `a_catalog_without_the_same_partitions_has_the_same_version`.
+
+### A recheck's sub-plans run anew (a373-32, 2026-12-30; wrong rows)
+
+`DELETE FROM t WHERE x > (SELECT count(*) FROM g() ..)`, g a volatile SQL function, waited for a row and then went by the rows g had given before the wait. Since a373-15a such a call is kept like any other volatile one, and other forms (a volatile PL/pgSQL
+function in a sub-plan, an UPDATE's new values, a MERGE's ON) went by them before it too. EvalPlanQualStart makes the sub-plans of a recheck anew, in one state for all rechecks of the statement (`ExecCtx::in_recheck`, `Run` in `ExecCtx::rechecks`; a data-modifying WITH
+has its own, `in_with`). What stays the statement's: an InitPlan's value and a WITH's rows (`as_statement`). **What 18.6 joins is no sub-plan** (`epq::made_join`: EXISTS, IN, NOT EXISTS): there `found_again` and `holds` decide as before.
+MERGE with WHEN NOT MATCHED BY SOURCE asks ON itself, a copy with sub-plans of its own. A WITH over a volatile SQL function is never inlined (`paths::calls_volatile_sql`). Tests: ddl_scenarios `asked_again` (613 two-session statements with 18.6's answers).
+OPEN, as before this: a volatile sub-select 18.6 joins whose found row isn't the one asked again, and a sub-plan nested in a joined sub-select (18.6's order of the joins decides which row is asked first); a volatile condition of an inner ON is asked at the last join.

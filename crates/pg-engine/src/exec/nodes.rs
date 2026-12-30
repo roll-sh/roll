@@ -1198,6 +1198,11 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                 if !p.modifies() && ctx.cte_kept(p) && ctx.ctes.borrow().contains_key(id) {
                     continue;
                 }
+                // (Nor at a recheck, not even one that reads the row: it has the rows it was last read with, `epq::with_by_row`.)
+                let rechecks = ctx.rechecks_now() && !p.modifies();
+                if rechecks && ctx.ctes.borrow().contains_key(id) {
+                    continue;
+                }
                 ctx.cte_plans.borrow_mut().insert(*id, Rc::new(crate::sql::explain::CtePlan::of(p)));
                 let state = if p.modifies() {
                     let st = Rc::new(RefCell::new(CteState {
@@ -1209,7 +1214,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                     dml.push(st.clone());
                     st
                 } else {
-                    let mut node = open(p, ctx)?;
+                    let mut node = if rechecks { ctx.as_statement(|| open(p, ctx))? } else { open(p, ctx)? };
                     let frames = ctx.outer.borrow().clone();
                     if !frames.is_empty() && super::reads_enclosing(p, 0) {
                         node = Box::new(Framed { input: node, frames });
@@ -11917,6 +11922,10 @@ impl CteState {
         if let Some(e) = &self.failed {
             return Err(e.clone());
         }
+        // (Read on by a recheck, it is the statement's all the same.)
+        if ctx.rechecks_now() {
+            return ctx.as_statement(|| self.next(ctx));
+        }
         let r = self.start(ctx).and_then(|()| self.node.as_mut().map_or(Ok(None), |n| n.next(ctx)));
         match &r {
             Ok(Some(_)) => {}
@@ -11938,7 +11947,7 @@ impl CteState {
             let node = open(&p, ctx);
             ctx.defer_after.set(deferred);
             ctx.capture.set(capture);
-            self.node = Some(Box::new(Uncounted { input: node? }));
+            self.node = Some(Box::new(Uncounted { input: node?, rechecks: None }));
         }
         Ok(())
     }
@@ -11963,12 +11972,15 @@ impl Node for Framed {
 /// A data-modifying CTE's statement: its rows don't count toward the statement's tag.
 struct Uncounted {
     input: BoxNode,
+    /// What its rechecks keep (`ExecCtx::in_with`).
+    rechecks: Option<Box<super::Run>>,
 }
 
 impl Node for Uncounted {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         let processed = ctx.processed.get();
-        let r = self.input.next(ctx);
+        let Uncounted { input, rechecks } = self;
+        let r = ctx.in_with(rechecks, || input.next(ctx));
         ctx.processed.set(processed);
         r
     }

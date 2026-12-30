@@ -514,6 +514,7 @@ impl Binder<'_, '_> {
                 && (once || !self_ref(&plan))
                 && wanted
                 && !crate::sql::paths::plan_volatile_deep(&plan)
+                && !crate::sql::paths::calls_volatile_sql(&plan)
                 && !crate::exec::reads_enclosing(&plan, 0))
             .then(|| Arc::new(plan.clone()));
             // (Inlined, it is a FROM subquery: one Postgres doesn't pull up keeps its level.)
