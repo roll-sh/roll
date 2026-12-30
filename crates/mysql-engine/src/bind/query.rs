@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::planner::{self, From, Item, Tree};
-use crate::plan::{Join, Plain, Limit, Lock, Node, Op, Order, Output, SetOp, Wait};
+use crate::plan::{Join, Plain, Limit, Lock, Node, Op, Order, Origin, Output, SetOp, Wait};
 use super::parts::{put_part, put_parts};
 use super::depends::Rules;
 use crate::{digits, plan, typing, walk};
@@ -374,7 +374,7 @@ impl Binder<'_> {
         }
         let mut columns = Vec::with_capacity(items.len());
         for (i, e) in items.iter().zip(&exprs) {
-            let mut o = Output::plain(i.name.clone(), e);
+            let mut o = Output { origin: origin(&i.ast), ..Output::plain(i.name.clone(), e) };
             let local = matches!(&i.ast.kind, ast::ExprKind::Column(c) if self.is_local(c));
             if local || matches!(e.kind, ExprKind::Stored(..)) {
                 o = Output { source: Some(Source::nobodys(&o)), nullable: true, ..o };
@@ -1171,7 +1171,7 @@ impl Column {
 
 impl Output {
     pub(crate) fn plain(name: String, e: &Expr) -> Output {
-        Output { name, ty: e.ty.clone(), strength: e.strength, nullable: e.nullable, source: None }
+        Output { name, ty: e.ty.clone(), strength: e.strength, nullable: e.nullable, source: None, origin: Origin::Computed }
     }
 }
 
@@ -1200,6 +1200,20 @@ impl Query {
     }
 }
 
+fn origin(e: &ast::Expr) -> Origin {
+    use ast::AggregateFunc as F;
+    match &e.kind {
+        ast::ExprKind::Literal(_) | ast::ExprKind::Column(_) | ast::ExprKind::Window(_) => Origin::Named,
+        ast::ExprKind::Aggregate(a) if matches!(a.func, F::Min | F::Max) => match a.args[..] {
+            [ast::Expr { kind: ast::ExprKind::Column(_), .. }] => Origin::Found,
+            _ => Origin::Alike,
+        },
+        ast::ExprKind::Aggregate(a) if a.func == F::GroupConcat => Origin::Joined,
+        ast::ExprKind::Func { name, .. } if name.schema.is_none() && name.name.name == "ifnull" => Origin::Alike,
+        _ => Origin::Computed,
+    }
+}
+
 fn slot(n: usize, o: &Output) -> Expr {
     Expr { strength: o.strength, ..typing::column(n, o.ty.clone(), o.nullable) }
 }
@@ -1222,7 +1236,7 @@ fn one_shape(arms: &mut Vec<Query>, types: Typing) -> Result<Vec<Output>, Error>
             return Err(Error::new(1271, "Illegal mix of collations for operation 'UNION'"));
         }
         c.nullable = arms.iter().any(|a| a.columns[n].nullable);
-        c.source = None;
+        (c.source, c.origin) = (None, Origin::Alike);
     }
     *arms = std::mem::take(arms).into_iter().map(|a| a.cast_to(&columns, types)).collect::<Result<_, _>>()?;
     Ok(columns)

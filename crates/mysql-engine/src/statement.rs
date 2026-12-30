@@ -16,7 +16,7 @@ use crate::kept::{ENTRY, Kept, LONG_WORK};
 use crate::names::{Held, Mode, Name};
 use crate::catalog::ProgramKind;
 use crate::programs::{self, Functions, conditions};
-use crate::plan::{ExprKind, Output, Query};
+use crate::plan::{ExprKind, Origin, Output, Query};
 use crate::session::{Session, unknown_statement};
 use crate::table_locks::{TableLocks, definitions, everything};
 use futures::future::BoxFuture;
@@ -1625,6 +1625,7 @@ impl<'a> What<'a> {
             What::Alone(e) => Meant::Alone(b.alone(e)?),
             What::View(q, naming) => {
                 b.shared = naming == Naming::Free;
+                b.makes_columns = naming == Naming::Read;
                 b.naming = naming;
                 b.resolved = Some(Resolved::default());
                 let columns = b.query(q)?.columns;
@@ -1752,16 +1753,16 @@ fn width(t: &Type, results: Charset) -> u32 {
 /// A column of a SHOW: text of so many characters.
 pub(crate) fn text_column(name: &str, characters: u32) -> Column {
     let ty = Type::varchar(characters, Collation::DEFAULT);
-    column(&Output { name: name.into(), strength: crate::typing::strength(&ty), ty, nullable: false, source: None }, Some(Collation::DEFAULT))
+    column(&Output { name: name.into(), strength: crate::typing::strength(&ty), ty, nullable: false, source: None, origin: Origin::Computed }, Some(Collation::DEFAULT))
 }
 
 /// A time as SHOW CREATE TRIGGER has one.
 pub(crate) fn time_column(name: &str) -> Column {
-    let c = column(&Output { name: name.into(), strength: mysql_types::Coercibility::Numeric, ty: Type { scale: 2, ..Type::new(Kind::Timestamp) }, nullable: false, source: None }, None);
+    let c = column(&Output { name: name.into(), strength: mysql_types::Coercibility::Numeric, ty: Type { scale: 2, ..Type::new(Kind::Timestamp) }, nullable: false, source: None, origin: Origin::Computed }, None);
     // It says it has none, and shows its hundredths.
     Column { length: 0, decimals: 0, ..c }
 }
 
 pub(crate) fn int_column(name: &str) -> Column {
-    column(&Output { name: name.into(), strength: mysql_types::Coercibility::Numeric, ty: Type::int(Kind::BigInt, true), nullable: true, source: None }, None)
+    column(&Output { name: name.into(), strength: mysql_types::Coercibility::Numeric, ty: Type::int(Kind::BigInt, true), nullable: true, source: None, origin: Origin::Computed }, None)
 }
