@@ -3072,10 +3072,14 @@ impl Ddl<'_, '_> {
             subdiff_fn,
             canonical: None,
             collation,
-            coll_def: crate::types::collation::static_by_oid(collation)
-                .is_none()
-                .then(|| crate::types::collation::def_by_oid(&self.cat, collation))
-                .flatten(),
+            // (A class in the order of the bytes: the bounds compare as under "C", whatever the collation is.)
+            coll_def: match self.cat.class_is_bytewise(subtype_opc) {
+                true => crate::types::collation::def_by_name(&self.cat, "C"),
+                false => crate::types::collation::static_by_oid(collation)
+                    .is_none()
+                    .then(|| crate::types::collation::def_by_oid(&self.cat, collation))
+                    .flatten(),
+            },
             ctors,
             fn_oids,
             subtype_domain,

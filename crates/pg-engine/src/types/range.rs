@@ -28,7 +28,7 @@ pub struct RangeType {
     /// Collation oid of the subtype (0: none).
     #[serde(default)]
     pub collation: u32,
-    /// That collation's definition, when it isn't a built-in one (to open it with).
+    /// The definition of the one the bounds compare under, when that isn't the built-in `collation` names (to open it with).
     #[serde(default)]
     pub coll_def: Option<crate::types::collation::CollationDef>,
     /// The domain the subtype is declared as (its bounds are checked against it).
