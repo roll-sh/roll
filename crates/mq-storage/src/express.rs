@@ -107,6 +107,8 @@ struct Ctx {
     copies: tokio::sync::Semaphore,
     /// Turns to read heads: a restart opens hundreds of logs at once, and none waits for copies.
     looks: tokio::sync::Semaphore,
+    /// Room for what logs are reading ahead, in quarters of a megabyte.
+    ahead: tokio::sync::Semaphore,
     sweeps: std::sync::Once,
 }
 
@@ -124,7 +126,7 @@ impl S3ExpressStore {
         let streams = streams_root(&cfg.prefix);
         let requests = Arc::new(Requests::default());
         let group = cfg.group.clone().map(|g| Group::new(g, cfg.store.clone(), streams.clone(), requests.clone()));
-        let ctx = Arc::new(Ctx { cfg, cache, metrics: Metrics::default(), requests, group, streams, drains: Mutex::default(), held: Arc::default(), again: tokio::sync::Semaphore::new(AGAIN_PARALLEL), copies: tokio::sync::Semaphore::new(COPIES), looks: tokio::sync::Semaphore::new(HEADS), sweeps: std::sync::Once::new() });
+        let ctx = Arc::new(Ctx { cfg, cache, metrics: Metrics::default(), requests, group, streams, drains: Mutex::default(), held: Arc::default(), again: tokio::sync::Semaphore::new(AGAIN_PARALLEL), copies: tokio::sync::Semaphore::new(COPIES), looks: tokio::sync::Semaphore::new(HEADS), ahead: tokio::sync::Semaphore::new(AHEAD_ROOM), sweeps: std::sync::Once::new() });
         Arc::new(S3ExpressStore { ctx, open: Mutex::new(HashMap::new()), shared: Mutex::new(HashMap::new()) })
     }
 
@@ -983,6 +985,11 @@ fn owned(mut rec: Record) -> Record {
 
 /// Megabytes of stream objects being read at a time.
 const READING_MB: usize = 64;
+/// How many objects of its own a log reads at a time, and how many bytes of them.
+const AHEAD: usize = 32;
+const AHEAD_BYTES: u64 = 8 << 20;
+/// What all logs may be reading ahead: 64 MB, or 256 small objects.
+const AHEAD_ROOM: usize = 256;
 /// What an entry takes in memory besides its bytes, about.
 const ENTRY: usize = 64;
 /// How many logs that had too much to keep are read again at a time.
@@ -1706,6 +1713,7 @@ impl Shared {
         let mut out = Vec::new();
         let mut bytes = 0usize;
         let mut at = from;
+        let mut ahead = HashMap::new();
         while out.len() < max && (out.is_empty() || bytes < max_bytes) {
             let obj = {
                 let st = self.st.lock();
@@ -1738,7 +1746,16 @@ impl Shared {
                     },
                 }
             };
-            let seg = self.fetch(obj.0, &obj.1).await?;
+            let seg = match ahead.remove(&obj.1.path).or_else(|| self.ctx.cache.get(obj.1.path.as_ref())) {
+                Some(seg) => seg,
+                None => {
+                    ahead = self.fetch_ahead(obj.0, max - out.len(), max_bytes.saturating_sub(bytes)).await;
+                    match ahead.remove(&obj.1.path) {
+                        Some(seg) => seg,
+                        None => self.fetch(obj.0, &obj.1).await?,
+                    }
+                }
+            };
             let next_at = seg.read_into(at, max, max_bytes, &mut out, &mut bytes);
             // Up to where the next one starts. What this one has beyond that may be another owner's
             // place: older builds could claim a log in the middle of what was never confirmed.
@@ -1752,6 +1769,34 @@ impl Shared {
             at = end;
         }
         Ok(out)
+    }
+
+    /// The object at `index`, and with it those behind it that a reader of so much needs next: a log whose
+    /// appends were never merged has one for each group of them. They come along if there's room just now,
+    /// nobody waits for that: requests that hang hold up no other log. What can't be read isn't here, the
+    /// reader comes to it in its turn and finds out why.
+    async fn fetch_ahead(&self, index: u64, max: usize, max_bytes: usize) -> HashMap<Path, Arc<SegmentData>> {
+        let mut next: Vec<(u64, Obj, Option<tokio::sync::SemaphorePermit>)> = Vec::new();
+        let (mut entries, mut bytes) = (0, 0);
+        for (i, o) in self.st.lock().objs.range(index..).filter(|(_, o)| o.kind != Kind::Marker).take(AHEAD) {
+            let mut room = None;
+            if !next.is_empty() {
+                if entries >= max as u64 || bytes + o.size > AHEAD_BYTES.min(max_bytes as u64) {
+                    break;
+                }
+                let Ok(r) = self.ctx.ahead.try_acquire_many((o.size >> 18) as u32 + 1) else { break };
+                room = Some(r);
+            }
+            entries += o.end - i;
+            bytes += o.size;
+            next.push((*i, o.clone(), room));
+        }
+        let gets = next.into_iter().map(|(i, o, room)| async move {
+            let seg = self.fetch(i, &o).await;
+            drop(room);
+            Some((o.path, seg.ok()?))
+        });
+        futures_util::future::join_all(gets).await.into_iter().flatten().collect()
     }
 
     async fn fetch(&self, index: u64, o: &Obj) -> anyhow::Result<Arc<SegmentData>> {
