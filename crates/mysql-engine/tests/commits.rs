@@ -208,6 +208,29 @@ async fn ddl_waits_for_a_commit_that_nobody_waits_for() {
     assert!(committed > 0);
 }
 
+/// A right is taken away, and whoever did it is gone before that is stored. Another one is given meanwhile: the first doesn't come back
+/// with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_right_that_was_taken_away_isnt_given_back_with_another() {
+    let n = Node::start(StoreOptions::default()).await;
+    let mut s = n.session().await;
+    assert_eq!(run(&mut s, "CREATE DATABASE test; CREATE ROLE r; GRANT SELECT ON test.* TO r").await, "");
+    assert!(run(&mut s, "SHOW GRANTS FOR r").await.contains("GRANT SELECT"));
+    n.bucket.hold(Some("dblog/"));
+    let mut c = n.session().await;
+    let revoked = tokio::time::timeout(Duration::from_millis(700), run(&mut c, "REVOKE SELECT ON test.* FROM r")).await;
+    assert!(revoked.is_err(), "it was stored: {revoked:?}");
+    let gives = tokio::spawn(async move {
+        let said = run(&mut s, "GRANT INSERT ON test.* TO r").await;
+        (s, said)
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    n.bucket.hold(None);
+    let (mut s, said) = gives.await.unwrap();
+    assert_eq!(said, "");
+    assert_eq!(run(&mut s, "SHOW GRANTS FOR r").await, "GRANT USAGE ON *.* TO `r`@`%`\nGRANT INSERT ON `test`.* TO `r`@`%`\n");
+}
+
 /// Whoever changes a definition, or takes a right away, may be gone while that is being stored. This node goes by what is stored then,
 /// as whoever opens the database next.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -245,9 +268,10 @@ async fn what_is_known_is_what_is_stored_also_when_nobody_waited() {
             looks.push(named(look));
         }
     }
+    // (Commits are stored in their order, and this one is the last.)
+    assert_eq!(run(&mut s, "CREATE TABLE last (id INT)").await, "");
     drop(s);
-    // What is on its way is stored by then.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     n.bucket.faults.lock().latency = Duration::ZERO;
     let mut said = Vec::new();
     for _ in 0..2 {

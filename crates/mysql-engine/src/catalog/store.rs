@@ -19,7 +19,7 @@ use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long a count of a table's rows is good for.
@@ -473,7 +473,8 @@ impl Change<'_> {
 
 /// What a change was about, read before it. The commit has this, and lets go of it as soon as others see it: also if nobody waits
 /// for that any more. After an error too: whether it was stored isn't sure, so the next reader looks. (Whoever goes on with what was
-/// there before writes rows that nobody finds.)
+/// there before writes rows that nobody finds. The names of the statement go with its caller all the same, so somebody may still begin
+/// with it until then: a statement is to be ended, and not dropped.)
 struct Forgets {
     read: Arc<Read>,
     kept: Arc<Shelf>,
@@ -487,13 +488,14 @@ struct Forgets {
 impl Drop for Forgets {
     fn drop(&mut self) {
         self.read.changes.fetch_add(1, Ordering::AcqRel);
-        let mut schemas = self.read.schemas.lock().unwrap();
+        // (While a commit unwinds a second panic would end the process.)
+        let mut schemas = self.read.schemas.lock().unwrap_or_else(PoisonError::into_inner);
         self.schemas.iter().for_each(|s| drop(schemas.remove(s)));
         drop(schemas);
-        let mut children = self.read.children.lock().unwrap();
+        let mut children = self.read.children.lock().unwrap_or_else(PoisonError::into_inner);
         self.parents.iter().for_each(|p| drop(children.remove(p)));
         drop(children);
-        let mut moved = self.read.moved.lock().unwrap();
+        let mut moved = self.read.moved.lock().unwrap_or_else(PoisonError::into_inner);
         moved.extend(self.moved.drain(..).map(|n| (n, Instant::now())));
         drop(moved);
         self.kept.forget_routines(&self.routines);
