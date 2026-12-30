@@ -1,0 +1,3870 @@
+>>> d12a9a58 s1 CREATE TABLE p (id INT, n DECIMAL(10,2), k INT, s VARCHAR(10), g INT NOT NULL, h INT, KEY (g))
+  ok 0
+>>> af8b7534 s1 INSERT INTO p VALUES (1, 1.00, 3, '', 1, NULL), (2, 3.25, 4, 'B ', 3, 1), (3, 2.00, 2, NULL, 1, 2), 
+  ok 24 Records: 24  Duplicates: 0  Warnings: 0
+>>> 94fef297 s1 CREATE TABLE c (a INT NOT NULL, b INT NOT NULL, u INT, w INT NOT NULL, s VARCHAR(20) NOT NULL, x DEC
+  ok 0
+>>> 85a554e4 s1 INSERT INTO c VALUES (1, 1, 1, 1, 'aaa1', 1.00), (1, 2, NULL, 2, 'AAA2', 1.00), (2, 1, NULL, 3, 'aaa
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> 3e386865 s1 CREATE TABLE ck (s VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, x DECIMAL(10,2))
+  ok 0
+>>> a092358f s1 INSERT INTO ck VALUES ('a', 1), ('b', 1), ('é', 2), ('z', NULL)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 8acf647f s1 CREATE VIEW vd AS SELECT DISTINCT g, n / k x, s FROM p
+  ok 0
+>>> c1a6d646 s1 CREATE VIEW vg AS SELECT g, SUM(n) / COUNT(*) x, MAX(s) s FROM p GROUP BY g
+  ok 0
+>>> d950ce16 s1 CREATE VIEW vu AS SELECT g, n / k x, s FROM p WHERE id < 12 UNION SELECT g, n, s FROM p
+  ok 0
+>>> 6f3dee84 s1 CREATE ALGORITHM=TEMPTABLE VIEW vt AS SELECT g, n / k x, s FROM p WHERE n > 0
+  ok 0
+>>> 3931f402 s1 INSERT INTO p SELECT * FROM p WHERE id < 5
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 6da3378c s1 ANALYZE TABLE p
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.p | analyze | status | OK
+  rows 1
+>>> 0b38dfae s1 SELECT DISTINCT a FROM c ORDER BY 1
+# a long(11) charset 63 not_null no_default_value from test.c
+  = a
+  1
+  2
+  3
+  rows 3
+>>> 6d506687 s1 SELECT COUNT(*) FROM (SELECT DISTINCT a FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> 122e9855 s1 SELECT DISTINCT a FROM c WHERE a < 3 ORDER BY 1
+# a long(11) charset 63 not_null no_default_value from test.c
+  = a
+  1
+  2
+  rows 2
+>>> 1b3cfc93 s1 SELECT DISTINCT a FROM c ORDER BY 1 LIMIT 2
+# a long(11) charset 63 not_null no_default_value from test.c
+  = a
+  1
+  2
+  rows 2
+>>> c6079a8f s1 SELECT DISTINCT a FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1
+# a long(11) charset 63 not_null no_default_value from test.c
+  = a
+  1
+  2
+  3
+  rows 3
+>>> e9737fcb s1 SELECT DISTINCT a FROM (SELECT * FROM c) t ORDER BY 1
+# a long(11) charset 63 not_null no_default_value
+  = a
+  1
+  2
+  3
+  rows 3
+>>> 73331278 s1 SELECT DISTINCT a FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1
+# a long(11) charset 63 not_null
+  = a
+  1
+  2
+  3
+  rows 3
+>>> 3bbfdf73 s1 SELECT DISTINCT a FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1
+# a long(11) charset 63 not_null no_default_value from test.c
+  = a
+  1
+  2
+  3
+  rows 3
+>>> fc2b4166 s1 SELECT DISTINCT a FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1
+# a long(11) charset 63 no_default_value from test.c
+  = a
+  \N
+  1
+  rows 2
+>>> 4aeafc73 s1 SELECT DISTINCT a FROM c GROUP BY a, b ORDER BY 1
+# a long(11) charset 63 not_null no_default_value from test.c
+  = a
+  1
+  2
+  3
+  rows 3
+>>> 0c38e141 s1 SELECT DISTINCT a FROM c ORDER BY 1
+# a long(11) charset 63 not_null no_default_value from test.c
+  = a
+  1
+  2
+  3
+  rows 3
+>>> 9c1ad275 s1 SELECT DISTINCT a FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1
+# a long(11) charset 63 not_null no_default_value from test.c
+  = a
+  1
+  2
+  3
+  rows 3
+>>> 82fe58dd s1 SELECT DISTINCT a FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1
+# a long(11) charset 63 not_null no_default_value from test.c
+  = a
+  1
+  2
+  3
+  rows 3
+>>> 05d4b3ba s1 SELECT DISTINCT a FROM c UNION ALL SELECT DISTINCT a FROM c ORDER BY 1
+# a long(11) charset 63 not_null
+  = a
+  1
+  1
+  2
+  2
+  3
+  3
+  rows 6
+>>> d5dfd56f s1 SELECT DISTINCT b FROM c ORDER BY 1
+# b long(11) charset 63 not_null no_default_value from test.c
+  = b
+  1
+  2
+  rows 2
+>>> c3c2cd2a s1 SELECT COUNT(*) FROM (SELECT DISTINCT b FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  2
+  rows 1
+>>> c3df9078 s1 SELECT DISTINCT b FROM c WHERE a < 3 ORDER BY 1
+# b long(11) charset 63 not_null no_default_value from test.c
+  = b
+  1
+  2
+  rows 2
+>>> 9436ed4a s1 SELECT DISTINCT b FROM c ORDER BY 1 LIMIT 2
+# b long(11) charset 63 not_null no_default_value from test.c
+  = b
+  1
+  2
+  rows 2
+>>> 0248a098 s1 SELECT DISTINCT b FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1
+# b long(11) charset 63 not_null no_default_value from test.c
+  = b
+  1
+  2
+  rows 2
+>>> 0db53e42 s1 SELECT DISTINCT b FROM (SELECT * FROM c) t ORDER BY 1
+# b long(11) charset 63 not_null no_default_value
+  = b
+  1
+  2
+  rows 2
+>>> d33a9d51 s1 SELECT DISTINCT b FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1
+# b long(11) charset 63 not_null
+  = b
+  1
+  2
+  rows 2
+>>> 1a1eca24 s1 SELECT DISTINCT b FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1
+# b long(11) charset 63 not_null no_default_value from test.c
+  = b
+  1
+  2
+  rows 2
+>>> f55a46c9 s1 SELECT DISTINCT b FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1
+# b long(11) charset 63 no_default_value from test.c
+  = b
+  \N
+  1
+  2
+  rows 3
+>>> 25e211a2 s1 SELECT DISTINCT b FROM c GROUP BY a, b ORDER BY 1
+# b long(11) charset 63 not_null no_default_value from test.c
+  = b
+  1
+  2
+  rows 2
+>>> d4dfd3dc s1 SELECT DISTINCT b FROM c ORDER BY 1
+# b long(11) charset 63 not_null no_default_value from test.c
+  = b
+  1
+  2
+  rows 2
+>>> 772835da s1 SELECT DISTINCT b FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1
+# b long(11) charset 63 not_null no_default_value from test.c
+  = b
+  1
+  2
+  rows 2
+>>> 8e7c607e s1 SELECT DISTINCT b FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1
+# b long(11) charset 63 not_null no_default_value from test.c
+  = b
+  1
+  2
+  rows 2
+>>> 1dbfccb8 s1 SELECT DISTINCT b FROM c UNION ALL SELECT DISTINCT b FROM c ORDER BY 1
+# b long(11) charset 63 not_null
+  = b
+  1
+  1
+  2
+  2
+  rows 4
+>>> 453f274c s1 SELECT DISTINCT a, b FROM c ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> 241e4223 s1 SELECT COUNT(*) FROM (SELECT DISTINCT a, b FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> 2d376085 s1 SELECT DISTINCT a, b FROM c WHERE a < 3 ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  rows 4
+>>> 9871e5ad s1 SELECT DISTINCT a, b FROM c ORDER BY 1, 2 LIMIT 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a | b
+  1 | 1
+  1 | 2
+  rows 2
+>>> 8875a40f s1 SELECT DISTINCT a, b FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> 29862dd3 s1 SELECT DISTINCT a, b FROM (SELECT * FROM c) t ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value
+# b long(11) charset 63 not_null no_default_value
+  = a | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> 53fd2e86 s1 SELECT DISTINCT a, b FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1, 2
+# a long(11) charset 63 not_null
+# b long(11) charset 63 not_null
+  = a | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> bd44c34b s1 SELECT DISTINCT a, b FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> fe85e82c s1 SELECT DISTINCT a, b FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1, 2
+# a long(11) charset 63 no_default_value from test.c
+# b long(11) charset 63 no_default_value from test.c
+  = a | b
+  \N | \N
+  1 | 1
+  1 | 2
+  rows 3
+>>> 76a2cb4b s1 SELECT DISTINCT a, b FROM c GROUP BY a, b ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> 463f28df s1 SELECT DISTINCT a, b FROM c ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> 7173b8bd s1 SELECT DISTINCT a, b FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> 41ed184d s1 SELECT DISTINCT a, b FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> 0f623af4 s1 SELECT DISTINCT a, b FROM c UNION ALL SELECT DISTINCT a, b FROM c ORDER BY 1, 2
+# a long(11) charset 63 not_null
+# b long(11) charset 63 not_null
+  = a | b
+  1 | 1
+  1 | 1
+  1 | 2
+  1 | 2
+  2 | 1
+  2 | 1
+  2 | 2
+  2 | 2
+  3 | 1
+  3 | 1
+  3 | 2
+  3 | 2
+  rows 12
+>>> bc1a493e s1 SELECT DISTINCT b, a FROM c ORDER BY 1, 2
+# b long(11) charset 63 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+  = b | a
+  1 | 1
+  1 | 2
+  1 | 3
+  2 | 1
+  2 | 2
+  2 | 3
+  rows 6
+>>> 76fe0bd5 s1 SELECT COUNT(*) FROM (SELECT DISTINCT b, a FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> e464cf4b s1 SELECT DISTINCT b, a FROM c WHERE a < 3 ORDER BY 1, 2
+# b long(11) charset 63 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+  = b | a
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  rows 4
+>>> c95f63e3 s1 SELECT DISTINCT b, a FROM c ORDER BY 1, 2 LIMIT 2
+# b long(11) charset 63 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+  = b | a
+  1 | 1
+  1 | 2
+  rows 2
+>>> 1ffca65d s1 SELECT DISTINCT b, a FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1, 2
+# b long(11) charset 63 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+  = b | a
+  1 | 1
+  1 | 2
+  1 | 3
+  2 | 1
+  2 | 2
+  2 | 3
+  rows 6
+>>> 692f9d2d s1 SELECT DISTINCT b, a FROM (SELECT * FROM c) t ORDER BY 1, 2
+# b long(11) charset 63 not_null no_default_value
+# a long(11) charset 63 not_null no_default_value
+  = b | a
+  1 | 1
+  1 | 2
+  1 | 3
+  2 | 1
+  2 | 2
+  2 | 3
+  rows 6
+>>> d6f2aba8 s1 SELECT DISTINCT b, a FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1, 2
+# b long(11) charset 63 not_null
+# a long(11) charset 63 not_null
+  = b | a
+  1 | 1
+  1 | 2
+  1 | 3
+  2 | 1
+  2 | 2
+  2 | 3
+  rows 6
+>>> 59de54d9 s1 SELECT DISTINCT b, a FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1, 2
+# b long(11) charset 63 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+  = b | a
+  1 | 1
+  1 | 2
+  1 | 3
+  2 | 1
+  2 | 2
+  2 | 3
+  rows 6
+>>> db4dfa56 s1 SELECT DISTINCT b, a FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1, 2
+# b long(11) charset 63 no_default_value from test.c
+# a long(11) charset 63 no_default_value from test.c
+  = b | a
+  \N | \N
+  1 | 1
+  2 | 1
+  rows 3
+>>> bfdd36c1 s1 SELECT DISTINCT b, a FROM c GROUP BY a, b ORDER BY 1, 2
+# b long(11) charset 63 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+  = b | a
+  1 | 1
+  1 | 2
+  1 | 3
+  2 | 1
+  2 | 2
+  2 | 3
+  rows 6
+>>> bd1a4ad1 s1 SELECT DISTINCT b, a FROM c ORDER BY 1, 2
+# b long(11) charset 63 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+  = b | a
+  1 | 1
+  1 | 2
+  1 | 3
+  2 | 1
+  2 | 2
+  2 | 3
+  rows 6
+>>> a656e147 s1 SELECT DISTINCT b, a FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1, 2
+# b long(11) charset 63 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+  = b | a
+  1 | 1
+  1 | 2
+  1 | 3
+  2 | 1
+  2 | 2
+  2 | 3
+  rows 6
+>>> 7aca1a8f s1 SELECT DISTINCT b, a FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1, 2
+# b long(11) charset 63 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+  = b | a
+  1 | 1
+  1 | 2
+  1 | 3
+  2 | 1
+  2 | 2
+  2 | 3
+  rows 6
+>>> 64cc282c s1 SELECT DISTINCT b, a FROM c UNION ALL SELECT DISTINCT b, a FROM c ORDER BY 1, 2
+# b long(11) charset 63 not_null
+# a long(11) charset 63 not_null
+  = b | a
+  1 | 1
+  1 | 1
+  1 | 2
+  1 | 2
+  1 | 3
+  1 | 3
+  2 | 1
+  2 | 1
+  2 | 2
+  2 | 2
+  2 | 3
+  2 | 3
+  rows 12
+>>> a7f58e7a s1 SELECT DISTINCT a, x FROM c ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# x newdecimal(12,2) charset 63 num from test.c
+  = a | x
+  1 | 1.00
+  2 | \N
+  2 | 1.00
+  3 | 0.50
+  rows 4
+>>> 74807eb1 s1 SELECT COUNT(*) FROM (SELECT DISTINCT a, x FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+>>> 8d2be187 s1 SELECT DISTINCT a, x FROM c WHERE a < 3 ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# x newdecimal(12,2) charset 63 num from test.c
+  = a | x
+  1 | 1.00
+  2 | \N
+  2 | 1.00
+  rows 3
+>>> 44337ff7 s1 SELECT DISTINCT a, x FROM c ORDER BY 1, 2 LIMIT 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# x newdecimal(12,2) charset 63 num from test.c
+  = a | x
+  1 | 1.00
+  2 | \N
+  rows 2
+>>> 26d5f611 s1 SELECT DISTINCT a, x FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# x newdecimal(12,2) charset 63 from test.c
+  = a | x
+  1 | 1.00
+  2 | \N
+  2 | 1.00
+  3 | 0.50
+  rows 4
+>>> 52943049 s1 SELECT DISTINCT a, x FROM (SELECT * FROM c) t ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value
+# x newdecimal(12,2) charset 63 num
+  = a | x
+  1 | 1.00
+  2 | \N
+  2 | 1.00
+  3 | 0.50
+  rows 4
+>>> 93652b7c s1 SELECT DISTINCT a, x FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1, 2
+# a long(11) charset 63 not_null
+# x newdecimal(12,2) charset 63 num
+  = a | x
+  1 | 1.00
+  2 | \N
+  2 | 1.00
+  3 | 0.50
+  rows 4
+>>> f9409705 s1 SELECT DISTINCT a, x FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# x newdecimal(12,2) charset 63 from test.c
+  = a | x
+  1 | 1.00
+  2 | \N
+  2 | 1.00
+  3 | 0.50
+  rows 4
+>>> c380c9ea s1 SELECT DISTINCT a, x FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1, 2
+# a long(11) charset 63 no_default_value from test.c
+# x newdecimal(12,2) charset 63 from test.c
+  = a | x
+  \N | \N
+  1 | 1.00
+  rows 2
+>>> 63059a6d s1 SELECT DISTINCT a, x FROM c GROUP BY a, b ORDER BY 1, 2
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.x' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> a8f5900d s1 SELECT DISTINCT a, x FROM c ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# x newdecimal(12,2) charset 63 num from test.c
+  = a | x
+  1 | 1.00
+  2 | \N
+  2 | 1.00
+  3 | 0.50
+  rows 4
+>>> 7ac6f3bb s1 SELECT DISTINCT a, x FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# x newdecimal(12,2) charset 63 num from test.c
+  = a | x
+  1 | 1.00
+  2 | \N
+  2 | 1.00
+  3 | 0.50
+  rows 4
+>>> 544ace5b s1 SELECT DISTINCT a, x FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# x newdecimal(12,2) charset 63 from test.c
+  = a | x
+  1 | 1.00
+  2 | \N
+  2 | 1.00
+  3 | 0.50
+  rows 4
+>>> a29cf710 s1 SELECT DISTINCT a, x FROM c UNION ALL SELECT DISTINCT a, x FROM c ORDER BY 1, 2
+# a long(11) charset 63 not_null
+# x newdecimal(12,2) charset 63
+  = a | x
+  1 | 1.00
+  1 | 1.00
+  2 | \N
+  2 | \N
+  2 | 1.00
+  2 | 1.00
+  3 | 0.50
+  3 | 0.50
+  rows 8
+>>> 2547951d s1 SELECT DISTINCT a + 0, b FROM c ORDER BY 1, 2
+# a + 0 longlong(12) charset 63 not_null
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a + 0 | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> 1847af74 s1 SELECT COUNT(*) FROM (SELECT DISTINCT a + 0, b FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> 0c205810 s1 SELECT DISTINCT a + 0, b FROM c WHERE a < 3 ORDER BY 1, 2
+# a + 0 longlong(12) charset 63 not_null
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a + 0 | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  rows 4
+>>> 5c2d8614 s1 SELECT DISTINCT a + 0, b FROM c ORDER BY 1, 2 LIMIT 2
+# a + 0 longlong(12) charset 63 not_null
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a + 0 | b
+  1 | 1
+  1 | 2
+  rows 2
+>>> 6f167ac0 s1 SELECT DISTINCT a + 0, b FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1, 2
+# a + 0 longlong(12) charset 63 not_null
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a + 0 | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> 04d31a0e s1 SELECT DISTINCT a + 0, b FROM (SELECT * FROM c) t ORDER BY 1, 2
+# a + 0 longlong(12) charset 63 not_null
+# b long(11) charset 63 not_null no_default_value
+  = a + 0 | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> 94ae1407 s1 SELECT DISTINCT a + 0, b FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1, 2
+# a + 0 longlong(12) charset 63 not_null
+# b long(11) charset 63 not_null
+  = a + 0 | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> 848b2c9c s1 SELECT DISTINCT a + 0, b FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1, 2
+# a + 0 longlong(12) charset 63 not_null
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a + 0 | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> 0fc3e97f s1 SELECT DISTINCT a + 0, b FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1, 2
+# a + 0 longlong(12) charset 63
+# b long(11) charset 63 no_default_value from test.c
+  = a + 0 | b
+  \N | \N
+  1 | 1
+  1 | 2
+  rows 3
+>>> a7d3030a s1 SELECT DISTINCT a + 0, b FROM c GROUP BY a, b ORDER BY 1, 2
+# a + 0 longlong(12) charset 63 not_null
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a + 0 | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> 2447938a s1 SELECT DISTINCT a + 0, b FROM c ORDER BY 1, 2
+# a + 0 longlong(12) charset 63 not_null
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a + 0 | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> ef7d153e s1 SELECT DISTINCT a + 0, b FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1, 2
+# a + 0 longlong(12) charset 63 not_null
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a + 0 | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> c261c372 s1 SELECT DISTINCT a + 0, b FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1, 2
+# a + 0 longlong(12) charset 63 not_null
+# b long(11) charset 63 not_null no_default_value from test.c
+  = a + 0 | b
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  3 | 1
+  3 | 2
+  rows 6
+>>> 4a22d170 s1 SELECT DISTINCT a + 0, b FROM c UNION ALL SELECT DISTINCT a + 0, b FROM c ORDER BY 1, 2
+# a + 0 longlong(12) charset 63 not_null
+# b long(11) charset 63 not_null
+  = a + 0 | b
+  1 | 1
+  1 | 1
+  1 | 2
+  1 | 2
+  2 | 1
+  2 | 1
+  2 | 2
+  2 | 2
+  3 | 1
+  3 | 1
+  3 | 2
+  3 | 2
+  rows 12
+>>> c8a10252 s1 SELECT DISTINCT u FROM c ORDER BY 1
+# u long(11) charset 63 num from test.c
+  = u
+  \N
+  1
+  4
+  6
+  rows 4
+>>> 52cbabe3 s1 SELECT COUNT(*) FROM (SELECT DISTINCT u FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+>>> 8b51bf59 s1 SELECT DISTINCT u FROM c WHERE a < 3 ORDER BY 1
+# u long(11) charset 63 num from test.c
+  = u
+  \N
+  1
+  4
+  rows 3
+>>> 9ae0962f s1 SELECT DISTINCT u FROM c ORDER BY 1 LIMIT 2
+# u long(11) charset 63 num from test.c
+  = u
+  \N
+  1
+  rows 2
+>>> b1c9683b s1 SELECT DISTINCT u FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1
+# u long(11) charset 63 from test.c
+  = u
+  \N
+  1
+  4
+  6
+  rows 4
+>>> 48f38faf s1 SELECT DISTINCT u FROM (SELECT * FROM c) t ORDER BY 1
+# u long(11) charset 63 num
+  = u
+  \N
+  1
+  4
+  6
+  rows 4
+>>> 389c4f24 s1 SELECT DISTINCT u FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1
+# u long(11) charset 63 num
+  = u
+  \N
+  1
+  4
+  6
+  rows 4
+>>> 9be4dcc7 s1 SELECT DISTINCT u FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1
+# u long(11) charset 63 from test.c
+  = u
+  \N
+  1
+  4
+  6
+  rows 4
+>>> 215c2d32 s1 SELECT DISTINCT u FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1
+# u long(11) charset 63 from test.c
+  = u
+  \N
+  1
+  rows 2
+>>> 67cb3757 s1 SELECT DISTINCT u FROM c GROUP BY a, b ORDER BY 1
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.u' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> c9a103e5 s1 SELECT DISTINCT u FROM c ORDER BY 1
+# u long(11) charset 63 num from test.c
+  = u
+  \N
+  1
+  4
+  6
+  rows 4
+>>> 7f123961 s1 SELECT DISTINCT u FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1
+# u long(11) charset 63 num from test.c
+  = u
+  \N
+  1
+  4
+  6
+  rows 4
+>>> dfb2f541 s1 SELECT DISTINCT u FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1
+# u long(11) charset 63 from test.c
+  = u
+  \N
+  1
+  4
+  6
+  rows 4
+>>> 30ad1662 s1 SELECT DISTINCT u FROM c UNION ALL SELECT DISTINCT u FROM c ORDER BY 1
+# u long(11) charset 63
+  = u
+  \N
+  \N
+  1
+  1
+  4
+  4
+  6
+  6
+  rows 8
+>>> 1cde1bf9 s1 SELECT DISTINCT u, w FROM c ORDER BY 1, 2
+# u long(11) charset 63 num from test.c
+# w long(11) charset 63 not_null no_default_value from test.c
+  = u | w
+  \N | 2
+  \N | 3
+  \N | 5
+  1 | 1
+  4 | 4
+  6 | 6
+  rows 6
+>>> 73d27810 s1 SELECT COUNT(*) FROM (SELECT DISTINCT u, w FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> 943ef2ec s1 SELECT DISTINCT u, w FROM c WHERE a < 3 ORDER BY 1, 2
+# u long(11) charset 63 num from test.c
+# w long(11) charset 63 not_null no_default_value from test.c
+  = u | w
+  \N | 2
+  \N | 3
+  1 | 1
+  4 | 4
+  rows 4
+>>> 77a08838 s1 SELECT DISTINCT u, w FROM c ORDER BY 1, 2 LIMIT 2
+# u long(11) charset 63 num from test.c
+# w long(11) charset 63 not_null no_default_value from test.c
+  = u | w
+  \N | 2
+  \N | 3
+  rows 2
+>>> ce424a34 s1 SELECT DISTINCT u, w FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1, 2
+# u long(11) charset 63 from test.c
+# w long(11) charset 63 not_null no_default_value from test.c
+  = u | w
+  \N | 2
+  \N | 3
+  \N | 5
+  1 | 1
+  4 | 4
+  6 | 6
+  rows 6
+>>> d99fcc8a s1 SELECT DISTINCT u, w FROM (SELECT * FROM c) t ORDER BY 1, 2
+# u long(11) charset 63 num
+# w long(11) charset 63 not_null no_default_value
+  = u | w
+  \N | 2
+  \N | 3
+  \N | 5
+  1 | 1
+  4 | 4
+  6 | 6
+  rows 6
+>>> dcc1195b s1 SELECT DISTINCT u, w FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1, 2
+# u long(11) charset 63 num
+# w long(11) charset 63 not_null
+  = u | w
+  \N | 2
+  \N | 3
+  \N | 5
+  1 | 1
+  4 | 4
+  6 | 6
+  rows 6
+>>> 8887f868 s1 SELECT DISTINCT u, w FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1, 2
+# u long(11) charset 63 from test.c
+# w long(11) charset 63 not_null no_default_value from test.c
+  = u | w
+  \N | 2
+  \N | 3
+  \N | 5
+  1 | 1
+  4 | 4
+  6 | 6
+  rows 6
+>>> bf795583 s1 SELECT DISTINCT u, w FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1, 2
+# u long(11) charset 63 from test.c
+# w long(11) charset 63 no_default_value from test.c
+  = u | w
+  \N | \N
+  \N | 2
+  1 | 1
+  rows 3
+>>> 8405e5f6 s1 SELECT DISTINCT u, w FROM c GROUP BY a, b ORDER BY 1, 2
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.u' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 1bde1a66 s1 SELECT DISTINCT u, w FROM c ORDER BY 1, 2
+# u long(11) charset 63 num from test.c
+# w long(11) charset 63 not_null no_default_value from test.c
+  = u | w
+  \N | 2
+  \N | 3
+  \N | 5
+  1 | 1
+  4 | 4
+  6 | 6
+  rows 6
+>>> fa54c672 s1 SELECT DISTINCT u, w FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1, 2
+# u long(11) charset 63 num from test.c
+# w long(11) charset 63 not_null no_default_value from test.c
+  = u | w
+  \N | 2
+  \N | 3
+  \N | 5
+  1 | 1
+  4 | 4
+  6 | 6
+  rows 6
+>>> 9ac786be s1 SELECT DISTINCT u, w FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1, 2
+# u long(11) charset 63 from test.c
+# w long(11) charset 63 not_null no_default_value from test.c
+  = u | w
+  \N | 2
+  \N | 3
+  \N | 5
+  1 | 1
+  4 | 4
+  6 | 6
+  rows 6
+>>> 7229dfd8 s1 SELECT DISTINCT u, w FROM c UNION ALL SELECT DISTINCT u, w FROM c ORDER BY 1, 2
+# u long(11) charset 63
+# w long(11) charset 63 not_null
+  = u | w
+  \N | 2
+  \N | 2
+  \N | 3
+  \N | 3
+  \N | 5
+  \N | 5
+  1 | 1
+  1 | 1
+  4 | 4
+  4 | 4
+  6 | 6
+  6 | 6
+  rows 12
+>>> 07f79d40 s1 SELECT DISTINCT w FROM c ORDER BY 1
+# w long(11) charset 63 not_null no_default_value from test.c
+  = w
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+>>> dfa897f9 s1 SELECT COUNT(*) FROM (SELECT DISTINCT w FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> e899462b s1 SELECT DISTINCT w FROM c WHERE a < 3 ORDER BY 1
+# w long(11) charset 63 not_null no_default_value from test.c
+  = w
+  1
+  2
+  3
+  4
+  rows 4
+>>> a3ff2959 s1 SELECT DISTINCT w FROM c ORDER BY 1 LIMIT 2
+# w long(11) charset 63 not_null no_default_value from test.c
+  = w
+  1
+  2
+  rows 2
+>>> 2867d86d s1 SELECT DISTINCT w FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1
+# w long(11) charset 63 not_null no_default_value from test.c
+  = w
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+>>> bf9fd385 s1 SELECT DISTINCT w FROM (SELECT * FROM c) t ORDER BY 1
+# w long(11) charset 63 not_null no_default_value
+  = w
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+>>> 55102b5a s1 SELECT DISTINCT w FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1
+# w long(11) charset 63 not_null
+  = w
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+>>> 125c2ab1 s1 SELECT DISTINCT w FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1
+# w long(11) charset 63 not_null no_default_value from test.c
+  = w
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+>>> bcb37870 s1 SELECT DISTINCT w FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1
+# w long(11) charset 63 no_default_value from test.c
+  = w
+  \N
+  1
+  2
+  rows 3
+>>> 9e3a5d79 s1 SELECT DISTINCT w FROM c GROUP BY a, b ORDER BY 1
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.w' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 08f79ed3 s1 SELECT DISTINCT w FROM c ORDER BY 1
+# w long(11) charset 63 not_null no_default_value from test.c
+  = w
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+>>> 320b89cf s1 SELECT DISTINCT w FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1
+# w long(11) charset 63 not_null no_default_value from test.c
+  = w
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+>>> 4ba1212f s1 SELECT DISTINCT w FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1
+# w long(11) charset 63 not_null no_default_value from test.c
+  = w
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+>>> 85352b5e s1 SELECT DISTINCT w FROM c UNION ALL SELECT DISTINCT w FROM c ORDER BY 1
+# w long(11) charset 63 not_null
+  = w
+  1
+  1
+  2
+  2
+  3
+  3
+  4
+  4
+  5
+  5
+  6
+  6
+  rows 12
+>>> 41d88350 s1 SELECT DISTINCT w, x FROM c ORDER BY 1, 2
+# w long(11) charset 63 not_null no_default_value from test.c
+# x newdecimal(12,2) charset 63 num from test.c
+  = w | x
+  1 | 1.00
+  2 | 1.00
+  3 | 1.00
+  4 | \N
+  5 | 0.50
+  6 | 0.50
+  rows 6
+>>> 0e4eeedf s1 SELECT COUNT(*) FROM (SELECT DISTINCT w, x FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> ab5c79a9 s1 SELECT DISTINCT w, x FROM c WHERE a < 3 ORDER BY 1, 2
+# w long(11) charset 63 not_null no_default_value from test.c
+# x newdecimal(12,2) charset 63 num from test.c
+  = w | x
+  1 | 1.00
+  2 | 1.00
+  3 | 1.00
+  4 | \N
+  rows 4
+>>> 25c66729 s1 SELECT DISTINCT w, x FROM c ORDER BY 1, 2 LIMIT 2
+# w long(11) charset 63 not_null no_default_value from test.c
+# x newdecimal(12,2) charset 63 num from test.c
+  = w | x
+  1 | 1.00
+  2 | 1.00
+  rows 2
+>>> a1d2bdeb s1 SELECT DISTINCT w, x FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1, 2
+# w long(11) charset 63 not_null no_default_value from test.c
+# x newdecimal(12,2) charset 63 from test.c
+  = w | x
+  1 | 1.00
+  2 | 1.00
+  3 | 1.00
+  4 | \N
+  5 | 0.50
+  6 | 0.50
+  rows 6
+>>> 099a7af7 s1 SELECT DISTINCT w, x FROM (SELECT * FROM c) t ORDER BY 1, 2
+# w long(11) charset 63 not_null no_default_value
+# x newdecimal(12,2) charset 63 num
+  = w | x
+  1 | 1.00
+  2 | 1.00
+  3 | 1.00
+  4 | \N
+  5 | 0.50
+  6 | 0.50
+  rows 6
+>>> 0d3b3542 s1 SELECT DISTINCT w, x FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1, 2
+# w long(11) charset 63 not_null
+# x newdecimal(12,2) charset 63 num
+  = w | x
+  1 | 1.00
+  2 | 1.00
+  3 | 1.00
+  4 | \N
+  5 | 0.50
+  6 | 0.50
+  rows 6
+>>> a3fce09f s1 SELECT DISTINCT w, x FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1, 2
+# w long(11) charset 63 not_null no_default_value from test.c
+# x newdecimal(12,2) charset 63 from test.c
+  = w | x
+  1 | 1.00
+  2 | 1.00
+  3 | 1.00
+  4 | \N
+  5 | 0.50
+  6 | 0.50
+  rows 6
+>>> 9850b608 s1 SELECT DISTINCT w, x FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1, 2
+# w long(11) charset 63 no_default_value from test.c
+# x newdecimal(12,2) charset 63 from test.c
+  = w | x
+  \N | \N
+  1 | 1.00
+  2 | 1.00
+  rows 3
+>>> e8b3609f s1 SELECT DISTINCT w, x FROM c GROUP BY a, b ORDER BY 1, 2
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.w' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 42d884e3 s1 SELECT DISTINCT w, x FROM c ORDER BY 1, 2
+# w long(11) charset 63 not_null no_default_value from test.c
+# x newdecimal(12,2) charset 63 num from test.c
+  = w | x
+  1 | 1.00
+  2 | 1.00
+  3 | 1.00
+  4 | \N
+  5 | 0.50
+  6 | 0.50
+  rows 6
+>>> 627b1249 s1 SELECT DISTINCT w, x FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1, 2
+# w long(11) charset 63 not_null no_default_value from test.c
+# x newdecimal(12,2) charset 63 num from test.c
+  = w | x
+  1 | 1.00
+  2 | 1.00
+  3 | 1.00
+  4 | \N
+  5 | 0.50
+  6 | 0.50
+  rows 6
+>>> f2191471 s1 SELECT DISTINCT w, x FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1, 2
+# w long(11) charset 63 not_null no_default_value from test.c
+# x newdecimal(12,2) charset 63 from test.c
+  = w | x
+  1 | 1.00
+  2 | 1.00
+  3 | 1.00
+  4 | \N
+  5 | 0.50
+  6 | 0.50
+  rows 6
+>>> 362e50d4 s1 SELECT DISTINCT w, x FROM c UNION ALL SELECT DISTINCT w, x FROM c ORDER BY 1, 2
+# w long(11) charset 63 not_null
+# x newdecimal(12,2) charset 63
+  = w | x
+  1 | 1.00
+  1 | 1.00
+  2 | 1.00
+  2 | 1.00
+  3 | 1.00
+  3 | 1.00
+  4 | \N
+  4 | \N
+  5 | 0.50
+  5 | 0.50
+  6 | 0.50
+  6 | 0.50
+  rows 12
+>>> 4fe176d5 s1 SELECT DISTINCT w + 0 FROM c ORDER BY 1
+# w + 0 longlong(12) charset 63 not_null
+  = w + 0
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+>>> a7a01e78 s1 SELECT COUNT(*) FROM (SELECT DISTINCT w + 0 FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> eb5359ea s1 SELECT DISTINCT w + 0 FROM c WHERE a < 3 ORDER BY 1
+# w + 0 longlong(12) charset 63 not_null
+  = w + 0
+  1
+  2
+  3
+  4
+  rows 4
+>>> f4d2630c s1 SELECT DISTINCT w + 0 FROM c ORDER BY 1 LIMIT 2
+# w + 0 longlong(12) charset 63 not_null
+  = w + 0
+  1
+  2
+  rows 2
+>>> ce9faed2 s1 SELECT DISTINCT w + 0 FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1
+# w + 0 longlong(12) charset 63 not_null
+  = w + 0
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+>>> 4ec348f0 s1 SELECT DISTINCT w + 0 FROM (SELECT * FROM c) t ORDER BY 1
+# w + 0 longlong(12) charset 63 not_null
+  = w + 0
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+>>> 7f5a8d6f s1 SELECT DISTINCT w + 0 FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1
+# w + 0 longlong(12) charset 63 not_null
+  = w + 0
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+>>> 052af236 s1 SELECT DISTINCT w + 0 FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1
+# w + 0 longlong(12) charset 63 not_null
+  = w + 0
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+>>> bed1e777 s1 SELECT DISTINCT w + 0 FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1
+# w + 0 longlong(12) charset 63
+  = w + 0
+  \N
+  1
+  2
+  rows 3
+>>> b6d1a6ac s1 SELECT DISTINCT w + 0 FROM c GROUP BY a, b ORDER BY 1
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.w' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 4ee17542 s1 SELECT DISTINCT w + 0 FROM c ORDER BY 1
+# w + 0 longlong(12) charset 63 not_null
+  = w + 0
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+>>> 987cdf38 s1 SELECT DISTINCT w + 0 FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1
+# w + 0 longlong(12) charset 63 not_null
+  = w + 0
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+>>> 65f41f34 s1 SELECT DISTINCT w + 0 FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1
+# w + 0 longlong(12) charset 63 not_null
+  = w + 0
+  1
+  2
+  3
+  4
+  5
+  6
+  rows 6
+>>> 01c77910 s1 SELECT DISTINCT w + 0 FROM c UNION ALL SELECT DISTINCT w + 0 FROM c ORDER BY 1
+# w + 0 longlong(12) charset 63 not_null
+  = w + 0
+  1
+  1
+  2
+  2
+  3
+  3
+  4
+  4
+  5
+  5
+  6
+  6
+  rows 12
+>>> 67fe75bc s1 SELECT DISTINCT s FROM c ORDER BY 1
+# s var_string(80) charset 255 not_null no_default_value from test.c
+  = s
+  aaa1
+  AAA2
+  aaa3
+  b
+  c
+  rows 5
+>>> 6275418d s1 SELECT COUNT(*) FROM (SELECT DISTINCT s FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  5
+  rows 1
+>>> 81e9a2a7 s1 SELECT DISTINCT s FROM c WHERE a < 3 ORDER BY 1
+# s var_string(80) charset 255 not_null no_default_value from test.c
+  = s
+  aaa1
+  AAA2
+  aaa3
+  b
+  rows 4
+>>> e707735d s1 SELECT DISTINCT s FROM c ORDER BY 1 LIMIT 2
+# s var_string(80) charset 255 not_null no_default_value from test.c
+  = s
+  aaa1
+  AAA2
+  rows 2
+>>> 4ece0011 s1 SELECT DISTINCT s FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1
+# s var_string(80) charset 255 not_null no_default_value from test.c
+  = s
+  aaa1
+  AAA2
+  aaa3
+  b
+  c
+  rows 5
+>>> e876f641 s1 SELECT DISTINCT s FROM (SELECT * FROM c) t ORDER BY 1
+# s var_string(80) charset 255 not_null no_default_value
+  = s
+  aaa1
+  AAA2
+  aaa3
+  b
+  c
+  rows 5
+>>> 1dcdd2de s1 SELECT DISTINCT s FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1
+# s var_string(80) charset 255 not_null
+  = s
+  aaa1
+  AAA2
+  aaa3
+  b
+  c
+  rows 5
+>>> 9d80119d s1 SELECT DISTINCT s FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1
+# s var_string(80) charset 255 not_null no_default_value from test.c
+  = s
+  aaa1
+  AAA2
+  aaa3
+  b
+  c
+  rows 5
+>>> f3854e34 s1 SELECT DISTINCT s FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1
+# s var_string(80) charset 255 no_default_value from test.c
+  = s
+  \N
+  aaa1
+  AAA2
+  rows 3
+>>> 7c1b6bd5 s1 SELECT DISTINCT s FROM c GROUP BY a, b ORDER BY 1
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.s' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 68fe774f s1 SELECT DISTINCT s FROM c ORDER BY 1
+# s var_string(80) charset 255 not_null no_default_value from test.c
+  = s
+  aaa1
+  AAA2
+  aaa3
+  b
+  c
+  rows 5
+>>> 8fc9fdc3 s1 SELECT DISTINCT s FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1
+# s var_string(80) charset 255 not_null no_default_value from test.c
+  = s
+  aaa1
+  AAA2
+  aaa3
+  b
+  c
+  rows 5
+>>> 8a9aaa5b s1 SELECT DISTINCT s FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1
+# s var_string(80) charset 255 not_null no_default_value from test.c
+  = s
+  aaa1
+  AAA2
+  aaa3
+  b
+  c
+  rows 5
+>>> 4e4722de s1 SELECT DISTINCT s FROM c UNION ALL SELECT DISTINCT s FROM c ORDER BY 1
+# s var_string(80) charset 255 not_null
+  = s
+  aaa1
+  aaa1
+  AAA2
+  AAA2
+  aaa3
+  aaa3
+  b
+  b
+  c
+  c
+  rows 10
+>>> 874792a5 s1 SELECT DISTINCT LEFT(s, 3) FROM c ORDER BY 1
+# LEFT(s, 3) var_string(12) charset 255 num
+  = LEFT(s, 3)
+  aaa
+  b
+  c
+  rows 3
+>>> 6f46f6a0 s1 SELECT COUNT(*) FROM (SELECT DISTINCT LEFT(s, 3) FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> d41cbf7a s1 SELECT DISTINCT LEFT(s, 3) FROM c WHERE a < 3 ORDER BY 1
+# LEFT(s, 3) var_string(12) charset 255 num
+  = LEFT(s, 3)
+  aaa
+  b
+  rows 2
+>>> 107636dc s1 SELECT DISTINCT LEFT(s, 3) FROM c ORDER BY 1 LIMIT 2
+# LEFT(s, 3) var_string(12) charset 255 num
+  = LEFT(s, 3)
+  aaa
+  b
+  rows 2
+>>> 51054a82 s1 SELECT DISTINCT LEFT(s, 3) FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1
+# LEFT(s, 3) var_string(12) charset 255
+  = LEFT(s, 3)
+  aaa
+  b
+  c
+  rows 3
+>>> ff0ff800 s1 SELECT DISTINCT LEFT(s, 3) FROM (SELECT * FROM c) t ORDER BY 1
+# LEFT(s, 3) var_string(12) charset 255 num
+  = LEFT(s, 3)
+  aaa
+  b
+  c
+  rows 3
+>>> 486ad87f s1 SELECT DISTINCT LEFT(s, 3) FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1
+# LEFT(s, 3) var_string(12) charset 255 num
+  = LEFT(s, 3)
+  aaa
+  b
+  c
+  rows 3
+>>> 5242e886 s1 SELECT DISTINCT LEFT(s, 3) FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1
+# LEFT(s, 3) var_string(12) charset 255
+  = LEFT(s, 3)
+  aaa
+  b
+  c
+  rows 3
+>>> 38257947 s1 SELECT DISTINCT LEFT(s, 3) FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1
+# LEFT(s, 3) var_string(12) charset 255
+  = LEFT(s, 3)
+  \N
+  AAA
+  rows 2
+>>> 161730fc s1 SELECT DISTINCT LEFT(s, 3) FROM c GROUP BY a, b ORDER BY 1
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.s' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 86479112 s1 SELECT DISTINCT LEFT(s, 3) FROM c ORDER BY 1
+# LEFT(s, 3) var_string(12) charset 255 num
+  = LEFT(s, 3)
+  aaa
+  b
+  c
+  rows 3
+>>> 3a56c768 s1 SELECT DISTINCT LEFT(s, 3) FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1
+# LEFT(s, 3) var_string(12) charset 255 num
+  = LEFT(s, 3)
+  aaa
+  b
+  c
+  rows 3
+>>> 1a4af0a4 s1 SELECT DISTINCT LEFT(s, 3) FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1
+# LEFT(s, 3) var_string(12) charset 255
+  = LEFT(s, 3)
+  aaa
+  b
+  c
+  rows 3
+>>> 663eb3de s1 SELECT DISTINCT LEFT(s, 3) FROM c UNION ALL SELECT DISTINCT LEFT(s, 3) FROM c ORDER BY 1
+# LEFT(s, 3) var_string(12) charset 255
+  = LEFT(s, 3)
+  aaa
+  aaa
+  b
+  b
+  c
+  c
+  rows 6
+>>> cd735669 s1 SELECT DISTINCT s, a FROM c ORDER BY 1, 2
+# s var_string(80) charset 255 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+  = s | a
+  aaa1 | 1
+  AAA2 | 1
+  aaa3 | 2
+  b | 2
+  B | 3
+  c | 3
+  rows 6
+>>> 793b98f0 s1 SELECT COUNT(*) FROM (SELECT DISTINCT s, a FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> da7e789c s1 SELECT DISTINCT s, a FROM c WHERE a < 3 ORDER BY 1, 2
+# s var_string(80) charset 255 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+  = s | a
+  aaa1 | 1
+  AAA2 | 1
+  aaa3 | 2
+  b | 2
+  rows 4
+>>> ba400aa8 s1 SELECT DISTINCT s, a FROM c ORDER BY 1, 2 LIMIT 2
+# s var_string(80) charset 255 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+  = s | a
+  aaa1 | 1
+  AAA2 | 1
+  rows 2
+>>> 8ea48184 s1 SELECT DISTINCT s, a FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1, 2
+# s var_string(80) charset 255 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+  = s | a
+  aaa1 | 1
+  AAA2 | 1
+  aaa3 | 2
+  b | 2
+  B | 3
+  c | 3
+  rows 6
+>>> 442c5f3a s1 SELECT DISTINCT s, a FROM (SELECT * FROM c) t ORDER BY 1, 2
+# s var_string(80) charset 255 not_null no_default_value
+# a long(11) charset 63 not_null no_default_value
+  = s | a
+  aaa1 | 1
+  AAA2 | 1
+  aaa3 | 2
+  b | 2
+  B | 3
+  c | 3
+  rows 6
+>>> d879a28b s1 SELECT DISTINCT s, a FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1, 2
+# s var_string(80) charset 255 not_null
+# a long(11) charset 63 not_null
+  = s | a
+  aaa1 | 1
+  AAA2 | 1
+  aaa3 | 2
+  b | 2
+  B | 3
+  c | 3
+  rows 6
+>>> 8bb25318 s1 SELECT DISTINCT s, a FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1, 2
+# s var_string(80) charset 255 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+  = s | a
+  aaa1 | 1
+  AAA2 | 1
+  aaa3 | 2
+  b | 2
+  B | 3
+  c | 3
+  rows 6
+>>> e74abb73 s1 SELECT DISTINCT s, a FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1, 2
+# s var_string(80) charset 255 no_default_value from test.c
+# a long(11) charset 63 no_default_value from test.c
+  = s | a
+  \N | \N
+  aaa1 | 1
+  AAA2 | 1
+  rows 3
+>>> f9edfce6 s1 SELECT DISTINCT s, a FROM c GROUP BY a, b ORDER BY 1, 2
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.s' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> cc7354d6 s1 SELECT DISTINCT s, a FROM c ORDER BY 1, 2
+# s var_string(80) charset 255 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+  = s | a
+  aaa1 | 1
+  AAA2 | 1
+  aaa3 | 2
+  b | 2
+  B | 3
+  c | 3
+  rows 6
+>>> b3e763c2 s1 SELECT DISTINCT s, a FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1, 2
+# s var_string(80) charset 255 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+  = s | a
+  aaa1 | 1
+  AAA2 | 1
+  aaa3 | 2
+  b | 2
+  B | 3
+  c | 3
+  rows 6
+>>> bdfeed8e s1 SELECT DISTINCT s, a FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1, 2
+# s var_string(80) charset 255 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+  = s | a
+  aaa1 | 1
+  AAA2 | 1
+  aaa3 | 2
+  b | 2
+  B | 3
+  c | 3
+  rows 6
+>>> 534c5374 s1 SELECT DISTINCT s, a FROM c UNION ALL SELECT DISTINCT s, a FROM c ORDER BY 1, 2
+# s var_string(80) charset 255 not_null
+# a long(11) charset 63 not_null
+  = s | a
+  aaa1 | 1
+  aaa1 | 1
+  AAA2 | 1
+  AAA2 | 1
+  aaa3 | 2
+  aaa3 | 2
+  b | 2
+  b | 2
+  B | 3
+  B | 3
+  c | 3
+  c | 3
+  rows 12
+>>> 68aded64 s1 SELECT DISTINCT s, a, b FROM c ORDER BY 1, 2, 3
+# s var_string(80) charset 255 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+  = s | a | b
+  aaa1 | 1 | 1
+  AAA2 | 1 | 2
+  aaa3 | 2 | 1
+  b | 2 | 2
+  B | 3 | 1
+  c | 3 | 2
+  rows 6
+>>> 41f606b2 s1 SELECT COUNT(*) FROM (SELECT DISTINCT s, a, b FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> 35fb16d7 s1 SELECT DISTINCT s, a, b FROM c WHERE a < 3 ORDER BY 1, 2, 3
+# s var_string(80) charset 255 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+  = s | a | b
+  aaa1 | 1 | 1
+  AAA2 | 1 | 2
+  aaa3 | 2 | 1
+  b | 2 | 2
+  rows 4
+>>> 73f78705 s1 SELECT DISTINCT s, a, b FROM c ORDER BY 1, 2, 3 LIMIT 2
+# s var_string(80) charset 255 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+  = s | a | b
+  aaa1 | 1 | 1
+  AAA2 | 1 | 2
+  rows 2
+>>> 961accd7 s1 SELECT DISTINCT s, a, b FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1, 2, 3
+# s var_string(80) charset 255 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+  = s | a | b
+  aaa1 | 1 | 1
+  AAA2 | 1 | 2
+  aaa3 | 2 | 1
+  b | 2 | 2
+  B | 3 | 1
+  c | 3 | 2
+  rows 6
+>>> f90ca391 s1 SELECT DISTINCT s, a, b FROM (SELECT * FROM c) t ORDER BY 1, 2, 3
+# s var_string(80) charset 255 not_null no_default_value
+# a long(11) charset 63 not_null no_default_value
+# b long(11) charset 63 not_null no_default_value
+  = s | a | b
+  aaa1 | 1 | 1
+  AAA2 | 1 | 2
+  aaa3 | 2 | 1
+  b | 2 | 2
+  B | 3 | 1
+  c | 3 | 2
+  rows 6
+>>> 80c048f6 s1 SELECT DISTINCT s, a, b FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1, 2, 3
+# s var_string(80) charset 255 not_null
+# a long(11) charset 63 not_null
+# b long(11) charset 63 not_null
+  = s | a | b
+  aaa1 | 1 | 1
+  AAA2 | 1 | 2
+  aaa3 | 2 | 1
+  b | 2 | 2
+  B | 3 | 1
+  c | 3 | 2
+  rows 6
+>>> 1a41b843 s1 SELECT DISTINCT s, a, b FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1, 2, 3
+# s var_string(80) charset 255 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+  = s | a | b
+  aaa1 | 1 | 1
+  AAA2 | 1 | 2
+  aaa3 | 2 | 1
+  b | 2 | 2
+  B | 3 | 1
+  c | 3 | 2
+  rows 6
+>>> 06d208ce s1 SELECT DISTINCT s, a, b FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1, 2, 3
+# s var_string(80) charset 255 no_default_value from test.c
+# a long(11) charset 63 no_default_value from test.c
+# b long(11) charset 63 no_default_value from test.c
+  = s | a | b
+  \N | \N | \N
+  aaa1 | 1 | 1
+  AAA2 | 1 | 2
+  rows 3
+>>> 782650a1 s1 SELECT DISTINCT s, a, b FROM c GROUP BY a, b ORDER BY 1, 2, 3
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.s' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 69adeef7 s1 SELECT DISTINCT s, a, b FROM c ORDER BY 1, 2, 3
+# s var_string(80) charset 255 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+  = s | a | b
+  aaa1 | 1 | 1
+  AAA2 | 1 | 2
+  aaa3 | 2 | 1
+  b | 2 | 2
+  B | 3 | 1
+  c | 3 | 2
+  rows 6
+>>> f8ad5139 s1 SELECT DISTINCT s, a, b FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1, 2, 3
+# s var_string(80) charset 255 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+  = s | a | b
+  aaa1 | 1 | 1
+  AAA2 | 1 | 2
+  aaa3 | 2 | 1
+  b | 2 | 2
+  B | 3 | 1
+  c | 3 | 2
+  rows 6
+>>> d17dbe6d s1 SELECT DISTINCT s, a, b FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1, 2, 3
+# s var_string(80) charset 255 not_null no_default_value from test.c
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+  = s | a | b
+  aaa1 | 1 | 1
+  AAA2 | 1 | 2
+  aaa3 | 2 | 1
+  b | 2 | 2
+  B | 3 | 1
+  c | 3 | 2
+  rows 6
+>>> 4af0c823 s1 SELECT DISTINCT s, a, b FROM c UNION ALL SELECT DISTINCT s, a, b FROM c ORDER BY 1, 2, 3
+# s var_string(80) charset 255 not_null
+# a long(11) charset 63 not_null
+# b long(11) charset 63 not_null
+  = s | a | b
+  aaa1 | 1 | 1
+  aaa1 | 1 | 1
+  AAA2 | 1 | 2
+  AAA2 | 1 | 2
+  aaa3 | 2 | 1
+  aaa3 | 2 | 1
+  b | 2 | 2
+  b | 2 | 2
+  B | 3 | 1
+  B | 3 | 1
+  c | 3 | 2
+  c | 3 | 2
+  rows 12
+>>> 18210c82 s1 SELECT DISTINCT LOWER(s) FROM c ORDER BY 1
+# LOWER(s) var_string(80) charset 255 num
+  = LOWER(s)
+  aaa1
+  aaa2
+  aaa3
+  b
+  c
+  rows 5
+>>> 82f21eb3 s1 SELECT COUNT(*) FROM (SELECT DISTINCT LOWER(s) FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  5
+  rows 1
+>>> b17326c9 s1 SELECT DISTINCT LOWER(s) FROM c WHERE a < 3 ORDER BY 1
+# LOWER(s) var_string(80) charset 255 num
+  = LOWER(s)
+  aaa1
+  aaa2
+  aaa3
+  b
+  rows 4
+>>> bed20e9f s1 SELECT DISTINCT LOWER(s) FROM c ORDER BY 1 LIMIT 2
+# LOWER(s) var_string(80) charset 255 num
+  = LOWER(s)
+  aaa1
+  aaa2
+  rows 2
+>>> ed6dc64b s1 SELECT DISTINCT LOWER(s) FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1
+# LOWER(s) var_string(80) charset 255
+  = LOWER(s)
+  aaa1
+  aaa2
+  aaa3
+  b
+  c
+  rows 5
+>>> 6047e7df s1 SELECT DISTINCT LOWER(s) FROM (SELECT * FROM c) t ORDER BY 1
+# LOWER(s) var_string(80) charset 255 num
+  = LOWER(s)
+  aaa1
+  aaa2
+  aaa3
+  b
+  c
+  rows 5
+>>> 0c16a654 s1 SELECT DISTINCT LOWER(s) FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1
+# LOWER(s) var_string(80) charset 255 num
+  = LOWER(s)
+  aaa1
+  aaa2
+  aaa3
+  b
+  c
+  rows 5
+>>> 9d1b7d77 s1 SELECT DISTINCT LOWER(s) FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1
+# LOWER(s) var_string(80) charset 255
+  = LOWER(s)
+  aaa1
+  aaa2
+  aaa3
+  b
+  c
+  rows 5
+>>> ac5f3ae2 s1 SELECT DISTINCT LOWER(s) FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1
+# LOWER(s) var_string(80) charset 255
+  = LOWER(s)
+  \N
+  aaa1
+  aaa2
+  rows 3
+>>> 1d51df87 s1 SELECT DISTINCT LOWER(s) FROM c GROUP BY a, b ORDER BY 1
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.s' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 19210e15 s1 SELECT DISTINCT LOWER(s) FROM c ORDER BY 1
+# LOWER(s) var_string(80) charset 255 num
+  = LOWER(s)
+  aaa1
+  aaa2
+  aaa3
+  b
+  c
+  rows 5
+>>> ffe87671 s1 SELECT DISTINCT LOWER(s) FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1
+# LOWER(s) var_string(80) charset 255 num
+  = LOWER(s)
+  aaa1
+  aaa2
+  aaa3
+  b
+  c
+  rows 5
+>>> 48de4191 s1 SELECT DISTINCT LOWER(s) FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1
+# LOWER(s) var_string(80) charset 255
+  = LOWER(s)
+  aaa1
+  aaa2
+  aaa3
+  b
+  c
+  rows 5
+>>> 85562362 s1 SELECT DISTINCT LOWER(s) FROM c UNION ALL SELECT DISTINCT LOWER(s) FROM c ORDER BY 1
+# LOWER(s) var_string(80) charset 255
+  = LOWER(s)
+  aaa1
+  aaa1
+  aaa2
+  aaa2
+  aaa3
+  aaa3
+  b
+  b
+  c
+  c
+  rows 10
+>>> 8ef0d856 s1 SELECT DISTINCT s COLLATE utf8mb4_0900_as_cs FROM c ORDER BY 1
+# s COLLATE utf8mb4_0900_as_cs var_string(80) charset 255 num
+  = s COLLATE utf8mb4_0900_as_cs
+  aaa1
+  AAA2
+  aaa3
+  b
+  B
+  c
+  rows 6
+>>> 4ecd9a9f s1 SELECT COUNT(*) FROM (SELECT DISTINCT s COLLATE utf8mb4_0900_as_cs FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> 1b562bbd s1 SELECT DISTINCT s COLLATE utf8mb4_0900_as_cs FROM c WHERE a < 3 ORDER BY 1
+# s COLLATE utf8mb4_0900_as_cs var_string(80) charset 255 num
+  = s COLLATE utf8mb4_0900_as_cs
+  aaa1
+  AAA2
+  aaa3
+  b
+  rows 4
+>>> eeaf6f1b s1 SELECT DISTINCT s COLLATE utf8mb4_0900_as_cs FROM c ORDER BY 1 LIMIT 2
+# s COLLATE utf8mb4_0900_as_cs var_string(80) charset 255 num
+  = s COLLATE utf8mb4_0900_as_cs
+  aaa1
+  AAA2
+  rows 2
+>>> 4c1f4e17 s1 SELECT DISTINCT s COLLATE utf8mb4_0900_as_cs FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 
+# s COLLATE utf8mb4_0900_as_cs var_string(80) charset 255
+  = s COLLATE utf8mb4_0900_as_cs
+  aaa1
+  AAA2
+  aaa3
+  b
+  B
+  c
+  rows 6
+>>> 9cca7a93 s1 SELECT DISTINCT s COLLATE utf8mb4_0900_as_cs FROM (SELECT * FROM c) t ORDER BY 1
+# s COLLATE utf8mb4_0900_as_cs var_string(80) charset 255 num
+  = s COLLATE utf8mb4_0900_as_cs
+  aaa1
+  AAA2
+  aaa3
+  b
+  B
+  c
+  rows 6
+>>> c13ec460 s1 SELECT DISTINCT s COLLATE utf8mb4_0900_as_cs FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDE
+# s COLLATE utf8mb4_0900_as_cs var_string(80) charset 255 num
+  = s COLLATE utf8mb4_0900_as_cs
+  aaa1
+  AAA2
+  aaa3
+  b
+  B
+  c
+  rows 6
+>>> 9cdf49bb s1 SELECT DISTINCT s COLLATE utf8mb4_0900_as_cs FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a
+# s COLLATE utf8mb4_0900_as_cs var_string(80) charset 255
+  = s COLLATE utf8mb4_0900_as_cs
+  aaa1
+  AAA2
+  aaa3
+  b
+  B
+  c
+  rows 6
+>>> a03d858e s1 SELECT DISTINCT s COLLATE utf8mb4_0900_as_cs FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q
+# s COLLATE utf8mb4_0900_as_cs var_string(80) charset 255
+  = s COLLATE utf8mb4_0900_as_cs
+  \N
+  aaa1
+  AAA2
+  rows 3
+>>> d8dbcacb s1 SELECT DISTINCT s COLLATE utf8mb4_0900_as_cs FROM c GROUP BY a, b ORDER BY 1
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.s' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 8ff0d9e9 s1 SELECT DISTINCT s COLLATE utf8mb4_0900_as_cs FROM c ORDER BY 1
+# s COLLATE utf8mb4_0900_as_cs var_string(80) charset 255 num
+  = s COLLATE utf8mb4_0900_as_cs
+  aaa1
+  AAA2
+  aaa3
+  b
+  B
+  c
+  rows 6
+>>> 071c53cd s1 SELECT DISTINCT s COLLATE utf8mb4_0900_as_cs FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1
+# s COLLATE utf8mb4_0900_as_cs var_string(80) charset 255 num
+  = s COLLATE utf8mb4_0900_as_cs
+  aaa1
+  AAA2
+  aaa3
+  b
+  B
+  c
+  rows 6
+>>> 5bda0265 s1 SELECT DISTINCT s COLLATE utf8mb4_0900_as_cs FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER
+# s COLLATE utf8mb4_0900_as_cs var_string(80) charset 255
+  = s COLLATE utf8mb4_0900_as_cs
+  aaa1
+  AAA2
+  aaa3
+  b
+  B
+  c
+  rows 6
+>>> c2555bba s1 SELECT DISTINCT s COLLATE utf8mb4_0900_as_cs FROM c UNION ALL SELECT DISTINCT s COLLATE utf8mb4_0900
+# s COLLATE utf8mb4_0900_as_cs var_string(80) charset 255
+  = s COLLATE utf8mb4_0900_as_cs
+  aaa1
+  aaa1
+  AAA2
+  AAA2
+  aaa3
+  aaa3
+  b
+  b
+  B
+  B
+  c
+  c
+  rows 12
+>>> c7ccb529 s1 SELECT DISTINCT x FROM c ORDER BY 1
+# x newdecimal(12,2) charset 63 num from test.c
+  = x
+  \N
+  0.50
+  1.00
+  rows 3
+>>> 6ffc59b4 s1 SELECT COUNT(*) FROM (SELECT DISTINCT x FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> ceb6adbe s1 SELECT DISTINCT x FROM c WHERE a < 3 ORDER BY 1
+# x newdecimal(12,2) charset 63 num from test.c
+  = x
+  \N
+  1.00
+  rows 2
+>>> 7997dee8 s1 SELECT DISTINCT x FROM c ORDER BY 1 LIMIT 2
+# x newdecimal(12,2) charset 63 num from test.c
+  = x
+  \N
+  0.50
+  rows 2
+>>> 2cc29f8e s1 SELECT DISTINCT x FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1
+# x newdecimal(12,2) charset 63 from test.c
+  = x
+  \N
+  0.50
+  1.00
+  rows 3
+>>> 63e27d84 s1 SELECT DISTINCT x FROM (SELECT * FROM c) t ORDER BY 1
+# x newdecimal(12,2) charset 63 num
+  = x
+  \N
+  0.50
+  1.00
+  rows 3
+>>> c9833fab s1 SELECT DISTINCT x FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1
+# x newdecimal(12,2) charset 63 num
+  = x
+  \N
+  0.50
+  1.00
+  rows 3
+>>> 612fbbba s1 SELECT DISTINCT x FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1
+# x newdecimal(12,2) charset 63 from test.c
+  = x
+  \N
+  0.50
+  1.00
+  rows 3
+>>> 42ed9023 s1 SELECT DISTINCT x FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1
+# x newdecimal(12,2) charset 63 from test.c
+  = x
+  \N
+  1.00
+  rows 2
+>>> 105d4290 s1 SELECT DISTINCT x FROM c GROUP BY a, b ORDER BY 1
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.x' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> c6ccb396 s1 SELECT DISTINCT x FROM c ORDER BY 1
+# x newdecimal(12,2) charset 63 num from test.c
+  = x
+  \N
+  0.50
+  1.00
+  rows 3
+>>> 31ffaa54 s1 SELECT DISTINCT x FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1
+# x newdecimal(12,2) charset 63 num from test.c
+  = x
+  \N
+  0.50
+  1.00
+  rows 3
+>>> 99ff03d8 s1 SELECT DISTINCT x FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1
+# x newdecimal(12,2) charset 63 from test.c
+  = x
+  \N
+  0.50
+  1.00
+  rows 3
+>>> 8615f9c8 s1 SELECT DISTINCT x FROM c UNION ALL SELECT DISTINCT x FROM c ORDER BY 1
+# x newdecimal(12,2) charset 63
+  = x
+  \N
+  \N
+  0.50
+  0.50
+  1.00
+  1.00
+  rows 6
+>>> 619c4957 s1 SELECT DISTINCT a, b, x / 3 FROM c ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63 num
+  = a | b | x / 3
+  1 | 1 | 0.333333
+  1 | 2 | 0.333333
+  2 | 1 | 0.333333
+  2 | 2 | \N
+  3 | 1 | 0.166667
+  3 | 2 | 0.166667
+  rows 6
+>>> 0f6b1a89 s1 SELECT COUNT(*) FROM (SELECT DISTINCT a, b, x / 3 FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> 668de278 s1 SELECT DISTINCT a, b, x / 3 FROM c WHERE a < 3 ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63 num
+  = a | b | x / 3
+  1 | 1 | 0.333333
+  1 | 2 | 0.333333
+  2 | 1 | 0.333333
+  2 | 2 | \N
+  rows 4
+>>> 69ed94b2 s1 SELECT DISTINCT a, b, x / 3 FROM c ORDER BY 1, 2, 3 LIMIT 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63 num
+  = a | b | x / 3
+  1 | 1 | 0.333333
+  1 | 2 | 0.333333
+  rows 2
+>>> 613df3ea s1 SELECT DISTINCT a, b, x / 3 FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63
+  = a | b | x / 3
+  1 | 1 | 0.333333
+  1 | 2 | 0.333333
+  2 | 1 | 0.333333
+  2 | 2 | \N
+  3 | 1 | 0.166667
+  3 | 2 | 0.166667
+  rows 6
+>>> e9d0f162 s1 SELECT DISTINCT a, b, x / 3 FROM (SELECT * FROM c) t ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null no_default_value
+# b long(11) charset 63 not_null no_default_value
+# x / 3 newdecimal(16,6) charset 63 num
+  = a | b | x / 3
+  1 | 1 | 0.333333
+  1 | 2 | 0.333333
+  2 | 1 | 0.333333
+  2 | 2 | \N
+  3 | 1 | 0.166667
+  3 | 2 | 0.166667
+  rows 6
+>>> 3dd579e1 s1 SELECT DISTINCT a, b, x / 3 FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null
+# b long(11) charset 63 not_null
+# x / 3 newdecimal(16,6) charset 63 num
+  = a | b | x / 3
+  1 | 1 | 0.333333
+  1 | 2 | 0.333333
+  2 | 1 | 0.333333
+  2 | 2 | \N
+  3 | 1 | 0.166667
+  3 | 2 | 0.166667
+  rows 6
+>>> 3d2fdd0e s1 SELECT DISTINCT a, b, x / 3 FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1, 
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63
+  = a | b | x / 3
+  1 | 1 | 0.333333
+  1 | 2 | 0.333333
+  2 | 1 | 0.333333
+  2 | 2 | \N
+  3 | 1 | 0.166667
+  3 | 2 | 0.166667
+  rows 6
+>>> 1a414587 s1 SELECT DISTINCT a, b, x / 3 FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1, 2, 3
+# a long(11) charset 63 no_default_value from test.c
+# b long(11) charset 63 no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63
+  = a | b | x / 3
+  \N | \N | \N
+  1 | 1 | 0.333333
+  1 | 2 | 0.333333
+  rows 3
+>>> ff6c8f16 s1 SELECT DISTINCT a, b, x / 3 FROM c GROUP BY a, b ORDER BY 1, 2, 3
+  error 1055 42000 Expression #3 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.x' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 609c47c4 s1 SELECT DISTINCT a, b, x / 3 FROM c ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63 num
+  = a | b | x / 3
+  1 | 1 | 0.333333
+  1 | 2 | 0.333333
+  2 | 1 | 0.333333
+  2 | 2 | \N
+  3 | 1 | 0.166667
+  3 | 2 | 0.166667
+  rows 6
+>>> eae312bc s1 SELECT DISTINCT a, b, x / 3 FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63 num
+  = a | b | x / 3
+  1 | 1 | 0.333333
+  1 | 2 | 0.333333
+  2 | 1 | 0.333333
+  2 | 2 | \N
+  3 | 1 | 0.166667
+  3 | 2 | 0.166667
+  rows 6
+>>> b288a5dc s1 SELECT DISTINCT a, b, x / 3 FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63
+  = a | b | x / 3
+  1 | 1 | 0.333333
+  1 | 2 | 0.333333
+  2 | 1 | 0.333333
+  2 | 2 | \N
+  3 | 1 | 0.166667
+  3 | 2 | 0.166667
+  rows 6
+>>> a11ce845 s1 SELECT DISTINCT a, b, x / 3 FROM c UNION ALL SELECT DISTINCT a, b, x / 3 FROM c ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null
+# b long(11) charset 63 not_null
+# x / 3 newdecimal(16,6) charset 63
+  = a | b | x / 3
+  1 | 1 | 0.333333
+  1 | 1 | 0.333333
+  1 | 2 | 0.333333
+  1 | 2 | 0.333333
+  2 | 1 | 0.333333
+  2 | 1 | 0.333333
+  2 | 2 | \N
+  2 | 2 | \N
+  3 | 1 | 0.166667
+  3 | 1 | 0.166667
+  3 | 2 | 0.166667
+  3 | 2 | 0.166667
+  rows 12
+>>> cfc71464 s1 SELECT DISTINCT w, x / 3 FROM c ORDER BY 1, 2
+# w long(11) charset 63 not_null no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63 num
+  = w | x / 3
+  1 | 0.333333
+  2 | 0.333333
+  3 | 0.333333
+  4 | \N
+  5 | 0.166667
+  6 | 0.166667
+  rows 6
+>>> fecb81bb s1 SELECT COUNT(*) FROM (SELECT DISTINCT w, x / 3 FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> b51dd63d s1 SELECT DISTINCT w, x / 3 FROM c WHERE a < 3 ORDER BY 1, 2
+# w long(11) charset 63 not_null no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63 num
+  = w | x / 3
+  1 | 0.333333
+  2 | 0.333333
+  3 | 0.333333
+  4 | \N
+  rows 4
+>>> daae8e05 s1 SELECT DISTINCT w, x / 3 FROM c ORDER BY 1, 2 LIMIT 2
+# w long(11) charset 63 not_null no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63 num
+  = w | x / 3
+  1 | 0.333333
+  2 | 0.333333
+  rows 2
+>>> 4ccb0cc7 s1 SELECT DISTINCT w, x / 3 FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1, 2
+# w long(11) charset 63 not_null no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63
+  = w | x / 3
+  1 | 0.333333
+  2 | 0.333333
+  3 | 0.333333
+  4 | \N
+  5 | 0.166667
+  6 | 0.166667
+  rows 6
+>>> 028a202b s1 SELECT DISTINCT w, x / 3 FROM (SELECT * FROM c) t ORDER BY 1, 2
+# w long(11) charset 63 not_null no_default_value
+# x / 3 newdecimal(16,6) charset 63 num
+  = w | x / 3
+  1 | 0.333333
+  2 | 0.333333
+  3 | 0.333333
+  4 | \N
+  5 | 0.166667
+  6 | 0.166667
+  rows 6
+>>> a9bad01e s1 SELECT DISTINCT w, x / 3 FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1, 2
+# w long(11) charset 63 not_null
+# x / 3 newdecimal(16,6) charset 63 num
+  = w | x / 3
+  1 | 0.333333
+  2 | 0.333333
+  3 | 0.333333
+  4 | \N
+  5 | 0.166667
+  6 | 0.166667
+  rows 6
+>>> baff5e63 s1 SELECT DISTINCT w, x / 3 FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1, 2
+# w long(11) charset 63 not_null no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63
+  = w | x / 3
+  1 | 0.333333
+  2 | 0.333333
+  3 | 0.333333
+  4 | \N
+  5 | 0.166667
+  6 | 0.166667
+  rows 6
+>>> aed23004 s1 SELECT DISTINCT w, x / 3 FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1, 2
+# w long(11) charset 63 no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63
+  = w | x / 3
+  \N | \N
+  1 | 0.333333
+  2 | 0.333333
+  rows 3
+>>> bcd608f3 s1 SELECT DISTINCT w, x / 3 FROM c GROUP BY a, b ORDER BY 1, 2
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.w' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> d0c715f7 s1 SELECT DISTINCT w, x / 3 FROM c ORDER BY 1, 2
+# w long(11) charset 63 not_null no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63 num
+  = w | x / 3
+  1 | 0.333333
+  2 | 0.333333
+  3 | 0.333333
+  4 | \N
+  5 | 0.166667
+  6 | 0.166667
+  rows 6
+>>> b24abc25 s1 SELECT DISTINCT w, x / 3 FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1, 2
+# w long(11) charset 63 not_null no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63 num
+  = w | x / 3
+  1 | 0.333333
+  2 | 0.333333
+  3 | 0.333333
+  4 | \N
+  5 | 0.166667
+  6 | 0.166667
+  rows 6
+>>> 51201b85 s1 SELECT DISTINCT w, x / 3 FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1, 2
+# w long(11) charset 63 not_null no_default_value from test.c
+# x / 3 newdecimal(16,6) charset 63
+  = w | x / 3
+  1 | 0.333333
+  2 | 0.333333
+  3 | 0.333333
+  4 | \N
+  5 | 0.166667
+  6 | 0.166667
+  rows 6
+>>> 0e4d3b34 s1 SELECT DISTINCT w, x / 3 FROM c UNION ALL SELECT DISTINCT w, x / 3 FROM c ORDER BY 1, 2
+# w long(11) charset 63 not_null
+# x / 3 newdecimal(16,6) charset 63
+  = w | x / 3
+  1 | 0.333333
+  1 | 0.333333
+  2 | 0.333333
+  2 | 0.333333
+  3 | 0.333333
+  3 | 0.333333
+  4 | \N
+  4 | \N
+  5 | 0.166667
+  5 | 0.166667
+  6 | 0.166667
+  6 | 0.166667
+  rows 12
+>>> 10974d1d s1 SELECT DISTINCT x / 3 FROM c ORDER BY 1
+# x / 3 newdecimal(16,6) charset 63 num
+  = x / 3
+  \N
+  0.166667
+  0.333333
+  rows 3
+>>> 8f23ed60 s1 SELECT COUNT(*) FROM (SELECT DISTINCT x / 3 FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> 82071872 s1 SELECT DISTINCT x / 3 FROM c WHERE a < 3 ORDER BY 1
+# x / 3 newdecimal(16,6) charset 63 num
+  = x / 3
+  \N
+  0.333333
+  rows 2
+>>> febc3e14 s1 SELECT DISTINCT x / 3 FROM c ORDER BY 1 LIMIT 2
+# x / 3 newdecimal(16,6) charset 63 num
+  = x / 3
+  \N
+  0.166667
+  rows 2
+>>> 7870841a s1 SELECT DISTINCT x / 3 FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1
+# x / 3 newdecimal(16,6) charset 63
+  = x / 3
+  \N
+  0.166667
+  0.333333
+  rows 3
+>>> 7a053bb8 s1 SELECT DISTINCT x / 3 FROM (SELECT * FROM c) t ORDER BY 1
+# x / 3 newdecimal(16,6) charset 63 num
+  = x / 3
+  \N
+  0.166667
+  0.333333
+  rows 3
+>>> fbc31a37 s1 SELECT DISTINCT x / 3 FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1
+# x / 3 newdecimal(16,6) charset 63 num
+  = x / 3
+  \N
+  0.166667
+  0.333333
+  rows 3
+>>> 81cccd1e s1 SELECT DISTINCT x / 3 FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1
+# x / 3 newdecimal(16,6) charset 63
+  = x / 3
+  \N
+  0.166667
+  0.333333
+  rows 3
+>>> 9f45203f s1 SELECT DISTINCT x / 3 FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1
+# x / 3 newdecimal(16,6) charset 63
+  = x / 3
+  \N
+  0.333333
+  rows 2
+>>> f2c7c7e4 s1 SELECT DISTINCT x / 3 FROM c GROUP BY a, b ORDER BY 1
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.x' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 0f974b8a s1 SELECT DISTINCT x / 3 FROM c ORDER BY 1
+# x / 3 newdecimal(16,6) charset 63 num
+  = x / 3
+  \N
+  0.166667
+  0.333333
+  rows 3
+>>> 25a2a650 s1 SELECT DISTINCT x / 3 FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1
+# x / 3 newdecimal(16,6) charset 63 num
+  = x / 3
+  \N
+  0.166667
+  0.333333
+  rows 3
+>>> d35adefc s1 SELECT DISTINCT x / 3 FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1
+# x / 3 newdecimal(16,6) charset 63
+  = x / 3
+  \N
+  0.166667
+  0.333333
+  rows 3
+>>> b9c08570 s1 SELECT DISTINCT x / 3 FROM c UNION ALL SELECT DISTINCT x / 3 FROM c ORDER BY 1
+# x / 3 newdecimal(16,6) charset 63
+  = x / 3
+  \N
+  \N
+  0.166667
+  0.166667
+  0.333333
+  0.333333
+  rows 6
+>>> dbe409be s1 SELECT DISTINCT 1 FROM c ORDER BY 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> 77bec9f7 s1 SELECT COUNT(*) FROM (SELECT DISTINCT 1 FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1
+>>> 9abb3565 s1 SELECT DISTINCT 1 FROM c WHERE a < 3 ORDER BY 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> 3150b463 s1 SELECT DISTINCT 1 FROM c ORDER BY 1 LIMIT 2
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> 09302d7f s1 SELECT DISTINCT 1 FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> 2ccf129b s1 SELECT DISTINCT 1 FROM (SELECT * FROM c) t ORDER BY 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> 0364e588 s1 SELECT DISTINCT 1 FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> aa8abac3 s1 SELECT DISTINCT 1 FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> fcca0b36 s1 SELECT DISTINCT 1 FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> 2aecfbc3 s1 SELECT DISTINCT 1 FROM c GROUP BY a, b ORDER BY 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> dce40b51 s1 SELECT DISTINCT 1 FROM c ORDER BY 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> f23de6e5 s1 SELECT DISTINCT 1 FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> 6fac2dcd s1 SELECT DISTINCT 1 FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> 1b655d9a s1 SELECT DISTINCT 1 FROM c UNION ALL SELECT DISTINCT 1 FROM c ORDER BY 1
+# 1 longlong(2) charset 63 not_null
+  = 1
+  1
+  1
+  rows 2
+>>> 49d7bf24 s1 SELECT DISTINCT a, b, 1 FROM c ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+# 1 longlong(2) charset 63 not_null binary
+  = a | b | 1
+  1 | 1 | 1
+  1 | 2 | 1
+  2 | 1 | 1
+  2 | 2 | 1
+  3 | 1 | 1
+  3 | 2 | 1
+  rows 6
+>>> 2fb7a0b2 s1 SELECT COUNT(*) FROM (SELECT DISTINCT a, b, 1 FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> 526cad97 s1 SELECT DISTINCT a, b, 1 FROM c WHERE a < 3 ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+# 1 longlong(2) charset 63 not_null binary
+  = a | b | 1
+  1 | 1 | 1
+  1 | 2 | 1
+  2 | 1 | 1
+  2 | 2 | 1
+  rows 4
+>>> 98974a45 s1 SELECT DISTINCT a, b, 1 FROM c ORDER BY 1, 2, 3 LIMIT 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+# 1 longlong(2) charset 63 not_null binary
+  = a | b | 1
+  1 | 1 | 1
+  1 | 2 | 1
+  rows 2
+>>> 59131717 s1 SELECT DISTINCT a, b, 1 FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+# 1 longlong(2) charset 63 not_null binary
+  = a | b | 1
+  1 | 1 | 1
+  1 | 2 | 1
+  2 | 1 | 1
+  2 | 2 | 1
+  3 | 1 | 1
+  3 | 2 | 1
+  rows 6
+>>> 721169d1 s1 SELECT DISTINCT a, b, 1 FROM (SELECT * FROM c) t ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null no_default_value
+# b long(11) charset 63 not_null no_default_value
+# 1 longlong(2) charset 63 not_null binary
+  = a | b | 1
+  1 | 1 | 1
+  1 | 2 | 1
+  2 | 1 | 1
+  2 | 2 | 1
+  3 | 1 | 1
+  3 | 2 | 1
+  rows 6
+>>> a6b0abb6 s1 SELECT DISTINCT a, b, 1 FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null
+# b long(11) charset 63 not_null
+# 1 longlong(2) charset 63 not_null binary
+  = a | b | 1
+  1 | 1 | 1
+  1 | 2 | 1
+  2 | 1 | 1
+  2 | 2 | 1
+  3 | 1 | 1
+  3 | 2 | 1
+  rows 6
+>>> 310b3283 s1 SELECT DISTINCT a, b, 1 FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+# 1 longlong(2) charset 63 not_null binary
+  = a | b | 1
+  1 | 1 | 1
+  1 | 2 | 1
+  2 | 1 | 1
+  2 | 2 | 1
+  3 | 1 | 1
+  3 | 2 | 1
+  rows 6
+>>> 93616a8e s1 SELECT DISTINCT a, b, 1 FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1, 2, 3
+# a long(11) charset 63 no_default_value from test.c
+# b long(11) charset 63 no_default_value from test.c
+# 1 longlong(2) charset 63 not_null binary
+  = a | b | 1
+  \N | \N | 1
+  1 | 1 | 1
+  1 | 2 | 1
+  rows 3
+>>> e0c5c2e1 s1 SELECT DISTINCT a, b, 1 FROM c GROUP BY a, b ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+# 1 longlong(2) charset 63 not_null binary
+  = a | b | 1
+  1 | 1 | 1
+  1 | 2 | 1
+  2 | 1 | 1
+  2 | 2 | 1
+  3 | 1 | 1
+  3 | 2 | 1
+  rows 6
+>>> 4ad7c0b7 s1 SELECT DISTINCT a, b, 1 FROM c ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+# 1 longlong(2) charset 63 not_null binary
+  = a | b | 1
+  1 | 1 | 1
+  1 | 2 | 1
+  2 | 1 | 1
+  2 | 2 | 1
+  3 | 1 | 1
+  3 | 2 | 1
+  rows 6
+>>> 03e26879 s1 SELECT DISTINCT a, b, 1 FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+# 1 longlong(2) charset 63 not_null binary
+  = a | b | 1
+  1 | 1 | 1
+  1 | 2 | 1
+  2 | 1 | 1
+  2 | 2 | 1
+  3 | 1 | 1
+  3 | 2 | 1
+  rows 6
+>>> 257a232d s1 SELECT DISTINCT a, b, 1 FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null no_default_value from test.c
+# b long(11) charset 63 not_null no_default_value from test.c
+# 1 longlong(2) charset 63 not_null binary
+  = a | b | 1
+  1 | 1 | 1
+  1 | 2 | 1
+  2 | 1 | 1
+  2 | 2 | 1
+  3 | 1 | 1
+  3 | 2 | 1
+  rows 6
+>>> 917c57c3 s1 SELECT DISTINCT a, b, 1 FROM c UNION ALL SELECT DISTINCT a, b, 1 FROM c ORDER BY 1, 2, 3
+# a long(11) charset 63 not_null
+# b long(11) charset 63 not_null
+# 1 longlong(2) charset 63 not_null
+  = a | b | 1
+  1 | 1 | 1
+  1 | 1 | 1
+  1 | 2 | 1
+  1 | 2 | 1
+  2 | 1 | 1
+  2 | 1 | 1
+  2 | 2 | 1
+  2 | 2 | 1
+  3 | 1 | 1
+  3 | 1 | 1
+  3 | 2 | 1
+  3 | 2 | 1
+  rows 12
+>>> 9c78a087 s1 SELECT DISTINCT a, NULL FROM c ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# NULL null(0) binary
+  = a | NULL
+  1 | \N
+  2 | \N
+  3 | \N
+  rows 3
+>>> bf9f9cc7 s1 SELECT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> 1c66096e s1 SELECT DISTINCT a, NULL FROM c WHERE a < 3 ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# NULL null(0) binary
+  = a | NULL
+  1 | \N
+  2 | \N
+  rows 2
+>>> 29124462 s1 SELECT DISTINCT a, NULL FROM c ORDER BY 1, 2 LIMIT 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# NULL null(0) binary
+  = a | NULL
+  1 | \N
+  2 | \N
+  rows 2
+>>> 4562e646 s1 SELECT DISTINCT a, NULL FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# NULL null(0) binary
+  = a | NULL
+  1 | \N
+  2 | \N
+  3 | \N
+  rows 3
+>>> 4aa39190 s1 SELECT DISTINCT a, NULL FROM (SELECT * FROM c) t ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value
+# NULL null(0) binary
+  = a | NULL
+  1 | \N
+  2 | \N
+  3 | \N
+  rows 3
+>>> 431b84e9 s1 SELECT DISTINCT a, NULL FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1, 2
+# a long(11) charset 63 not_null
+# NULL null(0) binary
+  = a | NULL
+  1 | \N
+  2 | \N
+  3 | \N
+  rows 3
+>>> b8d5796a s1 SELECT DISTINCT a, NULL FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# NULL null(0) binary
+  = a | NULL
+  1 | \N
+  2 | \N
+  3 | \N
+  rows 3
+>>> 38833881 s1 SELECT DISTINCT a, NULL FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1, 2
+# a long(11) charset 63 no_default_value from test.c
+# NULL null(0) binary
+  = a | NULL
+  \N | \N
+  1 | \N
+  rows 2
+>>> 3a782ed0 s1 SELECT DISTINCT a, NULL FROM c GROUP BY a, b ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# NULL null(0) binary
+  = a | NULL
+  1 | \N
+  2 | \N
+  3 | \N
+  rows 3
+>>> 9b789ef4 s1 SELECT DISTINCT a, NULL FROM c ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# NULL null(0) binary
+  = a | NULL
+  1 | \N
+  2 | \N
+  3 | \N
+  rows 3
+>>> 4da3ff10 s1 SELECT DISTINCT a, NULL FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# NULL null(0) binary
+  = a | NULL
+  1 | \N
+  2 | \N
+  3 | \N
+  rows 3
+>>> e333abcc s1 SELECT DISTINCT a, NULL FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1, 2
+# a long(11) charset 63 not_null no_default_value from test.c
+# NULL null(0) binary
+  = a | NULL
+  1 | \N
+  2 | \N
+  3 | \N
+  rows 3
+>>> cf430a76 s1 SELECT DISTINCT a, NULL FROM c UNION ALL SELECT DISTINCT a, NULL FROM c ORDER BY 1, 2
+# a long(11) charset 63 not_null
+# NULL var_string(0) charset 63 binary
+  = a | NULL
+  1 | \N
+  1 | \N
+  2 | \N
+  2 | \N
+  3 | \N
+  3 | \N
+  rows 6
+>>> d72cbabc s1 SELECT DISTINCT b, w FROM c ORDER BY 1, 2
+# b long(11) charset 63 not_null no_default_value from test.c
+# w long(11) charset 63 not_null no_default_value from test.c
+  = b | w
+  1 | 1
+  1 | 3
+  1 | 5
+  2 | 2
+  2 | 4
+  2 | 6
+  rows 6
+>>> e14adf9b s1 SELECT COUNT(*) FROM (SELECT DISTINCT b, w FROM c) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> 63ed92f5 s1 SELECT DISTINCT b, w FROM c WHERE a < 3 ORDER BY 1, 2
+# b long(11) charset 63 not_null no_default_value from test.c
+# w long(11) charset 63 not_null no_default_value from test.c
+  = b | w
+  1 | 1
+  1 | 3
+  2 | 2
+  2 | 4
+  rows 4
+>>> 8c99585d s1 SELECT DISTINCT b, w FROM c ORDER BY 1, 2 LIMIT 2
+# b long(11) charset 63 not_null no_default_value from test.c
+# w long(11) charset 63 not_null no_default_value from test.c
+  = b | w
+  1 | 1
+  1 | 3
+  rows 2
+>>> 7e9de3df s1 SELECT DISTINCT b, w FROM c JOIN (SELECT 1 q UNION ALL SELECT 2) j ORDER BY 1, 2
+# b long(11) charset 63 not_null no_default_value from test.c
+# w long(11) charset 63 not_null no_default_value from test.c
+  = b | w
+  1 | 1
+  1 | 3
+  1 | 5
+  2 | 2
+  2 | 4
+  2 | 6
+  rows 6
+>>> 3bcf4643 s1 SELECT DISTINCT b, w FROM (SELECT * FROM c) t ORDER BY 1, 2
+# b long(11) charset 63 not_null no_default_value
+# w long(11) charset 63 not_null no_default_value
+  = b | w
+  1 | 1
+  1 | 3
+  1 | 5
+  2 | 2
+  2 | 4
+  2 | 6
+  rows 6
+>>> b5b69af6 s1 SELECT DISTINCT b, w FROM (SELECT * FROM c UNION ALL SELECT * FROM c) t ORDER BY 1, 2
+# b long(11) charset 63 not_null
+# w long(11) charset 63 not_null
+  = b | w
+  1 | 1
+  1 | 3
+  1 | 5
+  2 | 2
+  2 | 4
+  2 | 6
+  rows 6
+>>> a8b828bb s1 SELECT DISTINCT b, w FROM c LEFT JOIN (SELECT 1 q UNION ALL SELECT 1) j ON a = q ORDER BY 1, 2
+# b long(11) charset 63 not_null no_default_value from test.c
+# w long(11) charset 63 not_null no_default_value from test.c
+  = b | w
+  1 | 1
+  1 | 3
+  1 | 5
+  2 | 2
+  2 | 4
+  2 | 6
+  rows 6
+>>> b27a1e5c s1 SELECT DISTINCT b, w FROM (SELECT 1 q UNION SELECT 7) j LEFT JOIN c ON a = q ORDER BY 1, 2
+# b long(11) charset 63 no_default_value from test.c
+# w long(11) charset 63 no_default_value from test.c
+  = b | w
+  \N | \N
+  1 | 1
+  2 | 2
+  rows 3
+>>> 64b1aa7b s1 SELECT DISTINCT b, w FROM c GROUP BY a, b ORDER BY 1, 2
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.w' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> d82cbc4f s1 SELECT DISTINCT b, w FROM c ORDER BY 1, 2
+# b long(11) charset 63 not_null no_default_value from test.c
+# w long(11) charset 63 not_null no_default_value from test.c
+  = b | w
+  1 | 1
+  1 | 3
+  1 | 5
+  2 | 2
+  2 | 4
+  2 | 6
+  rows 6
+>>> 8680234d s1 SELECT DISTINCT b, w FROM c WHERE a IN (SELECT g FROM p) ORDER BY 1, 2
+# b long(11) charset 63 not_null no_default_value from test.c
+# w long(11) charset 63 not_null no_default_value from test.c
+  = b | w
+  1 | 1
+  1 | 3
+  1 | 5
+  2 | 2
+  2 | 4
+  2 | 6
+  rows 6
+>>> 36b5b31d s1 SELECT DISTINCT b, w FROM c, LATERAL (SELECT a z UNION ALL SELECT b) j ORDER BY 1, 2
+# b long(11) charset 63 not_null no_default_value from test.c
+# w long(11) charset 63 not_null no_default_value from test.c
+  = b | w
+  1 | 1
+  1 | 3
+  1 | 5
+  2 | 2
+  2 | 4
+  2 | 6
+  rows 6
+>>> e30000d4 s1 SELECT DISTINCT b, w FROM c UNION ALL SELECT DISTINCT b, w FROM c ORDER BY 1, 2
+# b long(11) charset 63 not_null
+# w long(11) charset 63 not_null
+  = b | w
+  1 | 1
+  1 | 1
+  1 | 3
+  1 | 3
+  1 | 5
+  1 | 5
+  2 | 2
+  2 | 2
+  2 | 4
+  2 | 4
+  2 | 6
+  2 | 6
+  rows 12
+>>> 67aea7d6 s1 SELECT DISTINCT g FROM p GROUP BY g ORDER BY 1
+# g long(11) charset 63 not_null multiple_key no_default_value part_key from test.p
+  = g
+  1
+  2
+  3
+  rows 3
+>>> af3888df s1 SELECT COUNT(*) FROM (SELECT DISTINCT g FROM p GROUP BY g) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> 58896820 s1 SELECT DISTINCT g FROM p GROUP BY g HAVING COUNT(*) > 1 ORDER BY 1
+# g long(11) charset 63 not_null multiple_key no_default_value part_key from test.p
+  = g
+  1
+  2
+  3
+  rows 3
+>>> 816ae0ef s1 SELECT DISTINCT g FROM p WHERE id > 5 GROUP BY g ORDER BY 1 LIMIT 3
+# g long(11) charset 63 not_null multiple_key no_default_value part_key from test.p
+  = g
+  1
+  2
+  3
+  rows 3
+>>> 7d463942 s1 SELECT DISTINCT g FROM p GROUP BY g, h ORDER BY 1
+# g long(11) charset 63 not_null no_default_value from test.p
+  = g
+  1
+  2
+  3
+  rows 3
+>>> 8f4e250b s1 SELECT COUNT(*) FROM (SELECT DISTINCT g FROM p GROUP BY g, h) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> 1194f8fc s1 SELECT DISTINCT g FROM p GROUP BY g, h HAVING COUNT(*) > 1 ORDER BY 1
+# g long(11) charset 63 not_null no_default_value from test.p
+  = g
+  1
+  3
+  rows 2
+>>> 451d7edd s1 SELECT DISTINCT g FROM p WHERE id > 5 GROUP BY g, h ORDER BY 1 LIMIT 3
+# g long(11) charset 63 not_null no_default_value from test.p
+  = g
+  1
+  2
+  3
+  rows 3
+>>> ed7b383f s1 SELECT DISTINCT h FROM p GROUP BY g, h ORDER BY 1
+# h long(11) charset 63 num from test.p
+  = h
+  \N
+  1
+  2
+  rows 3
+>>> 603b9492 s1 SELECT COUNT(*) FROM (SELECT DISTINCT h FROM p GROUP BY g, h) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> c1e2b451 s1 SELECT DISTINCT h FROM p GROUP BY g, h HAVING COUNT(*) > 1 ORDER BY 1
+# h long(11) charset 63 num from test.p
+  = h
+  \N
+  1
+  2
+  rows 3
+>>> 50122dfa s1 SELECT DISTINCT h FROM p WHERE id > 5 GROUP BY g, h ORDER BY 1 LIMIT 3
+# h long(11) charset 63 num from test.p
+  = h
+  \N
+  1
+  2
+  rows 3
+>>> 297bd020 s1 SELECT DISTINCT h, g FROM p GROUP BY g, h ORDER BY 1, 2
+# h long(11) charset 63 num from test.p
+# g long(11) charset 63 not_null no_default_value from test.p
+  = h | g
+  \N | 1
+  \N | 3
+  1 | 1
+  1 | 2
+  1 | 3
+  2 | 1
+  2 | 2
+  2 | 3
+  rows 8
+>>> 551e2997 s1 SELECT COUNT(*) FROM (SELECT DISTINCT h, g FROM p GROUP BY g, h) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  8
+  rows 1
+>>> e6c8b662 s1 SELECT DISTINCT h, g FROM p GROUP BY g, h HAVING COUNT(*) > 1 ORDER BY 1, 2
+# h long(11) charset 63 num from test.p
+# g long(11) charset 63 not_null no_default_value from test.p
+  = h | g
+  \N | 1
+  \N | 3
+  1 | 1
+  1 | 3
+  2 | 1
+  rows 5
+>>> 7828634d s1 SELECT DISTINCT h, g FROM p WHERE id > 5 GROUP BY g, h ORDER BY 1, 2 LIMIT 3
+# h long(11) charset 63 num from test.p
+# g long(11) charset 63 not_null no_default_value from test.p
+  = h | g
+  \N | 1
+  \N | 3
+  1 | 1
+  rows 3
+>>> 1ea391e9 s1 SELECT DISTINCT COUNT(*) FROM p GROUP BY g ORDER BY 1
+# COUNT(*) longlong(21) charset 63 not_null
+  = COUNT(*)
+  2
+  6
+  20
+  rows 3
+>>> fdb2ef04 s1 SELECT COUNT(*) FROM (SELECT DISTINCT COUNT(*) FROM p GROUP BY g) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> c269bb1b s1 SELECT DISTINCT COUNT(*) FROM p GROUP BY g HAVING COUNT(*) > 1 ORDER BY 1
+# COUNT(*) longlong(21) charset 63 not_null
+  = COUNT(*)
+  2
+  6
+  20
+  rows 3
+>>> 52895d9e s1 SELECT DISTINCT COUNT(*) FROM p WHERE id > 5 GROUP BY g ORDER BY 1 LIMIT 3
+# COUNT(*) longlong(21) charset 63 not_null
+  = COUNT(*)
+  2
+  4
+  13
+  rows 3
+>>> fdc5eefe s1 SELECT DISTINCT g, COUNT(*) FROM p GROUP BY g ORDER BY 1
+# g long(11) charset 63 not_null multiple_key no_default_value part_key from test.p
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = g | COUNT(*)
+  1 | 20
+  2 | 2
+  3 | 6
+  rows 3
+>>> cea79ccf s1 SELECT COUNT(*) FROM (SELECT DISTINCT g, COUNT(*) FROM p GROUP BY g) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> 40ef7d98 s1 SELECT DISTINCT g, COUNT(*) FROM p GROUP BY g HAVING COUNT(*) > 1 ORDER BY 1
+# g long(11) charset 63 not_null multiple_key no_default_value part_key from test.p
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = g | COUNT(*)
+  1 | 20
+  2 | 2
+  3 | 6
+  rows 3
+>>> 70f572b7 s1 SELECT DISTINCT g, COUNT(*) FROM p WHERE id > 5 GROUP BY g ORDER BY 1 LIMIT 3
+# g long(11) charset 63 not_null multiple_key no_default_value part_key from test.p
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = g | COUNT(*)
+  1 | 13
+  2 | 2
+  3 | 4
+  rows 3
+>>> cbd59829 s1 SELECT DISTINCT g + 0 FROM p GROUP BY g ORDER BY 1
+# g + 0 longlong(12) charset 63 not_null
+  = g + 0
+  1
+  2
+  3
+  rows 3
+>>> 0db93f74 s1 SELECT COUNT(*) FROM (SELECT DISTINCT g + 0 FROM p GROUP BY g) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> c20a18db s1 SELECT DISTINCT g + 0 FROM p GROUP BY g HAVING COUNT(*) > 1 ORDER BY 1
+# g + 0 longlong(12) charset 63 not_null
+  = g + 0
+  1
+  2
+  3
+  rows 3
+>>> 5fdb9d5e s1 SELECT DISTINCT g + 0 FROM p WHERE id > 5 GROUP BY g ORDER BY 1 LIMIT 3
+# g + 0 longlong(12) charset 63 not_null
+  = g + 0
+  1
+  2
+  3
+  rows 3
+>>> 10ac3b16 s1 SELECT DISTINCT s FROM p GROUP BY s ORDER BY 1
+# s var_string(40) charset 255 num from test.p
+  = s
+  \N
+  
+  A
+  b
+  B 
+  c
+  rows 6
+>>> b1a07b1f s1 SELECT COUNT(*) FROM (SELECT DISTINCT s FROM p GROUP BY s) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> 79f61fe0 s1 SELECT DISTINCT s FROM p GROUP BY s HAVING COUNT(*) > 1 ORDER BY 1
+# s var_string(40) charset 255 num from test.p
+  = s
+  \N
+  
+  A
+  b
+  B 
+  c
+  rows 6
+>>> d66f918f s1 SELECT DISTINCT s FROM p WHERE id > 5 GROUP BY s ORDER BY 1 LIMIT 3
+# s var_string(40) charset 255 num from test.p
+  = s
+  \N
+  
+  A
+  rows 3
+>>> 37066fc8 s1 SELECT DISTINCT LOWER(s) FROM p GROUP BY s ORDER BY 1
+# LOWER(s) var_string(40) charset 255
+  = LOWER(s)
+  \N
+  
+  a
+  b
+  b 
+  c
+  rows 6
+>>> 98299261 s1 SELECT COUNT(*) FROM (SELECT DISTINCT LOWER(s) FROM p GROUP BY s) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> a458dd42 s1 SELECT DISTINCT LOWER(s) FROM p GROUP BY s HAVING COUNT(*) > 1 ORDER BY 1
+# LOWER(s) var_string(40) charset 255
+  = LOWER(s)
+  \N
+  
+  a
+  b
+  b 
+  c
+  rows 6
+>>> 6a80428d s1 SELECT DISTINCT LOWER(s) FROM p WHERE id > 5 GROUP BY s ORDER BY 1 LIMIT 3
+# LOWER(s) var_string(40) charset 255
+  = LOWER(s)
+  \N
+  
+  a
+  rows 3
+>>> b43be4e2 s1 SELECT DISTINCT n / k FROM p GROUP BY n / k ORDER BY 1
+# n / k newdecimal(16,6) charset 63 num
+  = n / k
+  \N
+  -1.000000
+  -0.500000
+  0.000000
+  0.333333
+  0.500000
+  0.666667
+  0.812500
+  1.000000
+  1.083333
+  1.625000
+  2.000000
+  rows 12
+>>> 12bdf9ab s1 SELECT COUNT(*) FROM (SELECT DISTINCT n / k FROM p GROUP BY n / k) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  12
+  rows 1
+>>> 09c63e5c s1 SELECT DISTINCT n / k FROM p GROUP BY n / k HAVING COUNT(*) > 1 ORDER BY 1
+# n / k newdecimal(16,6) charset 63 num
+  = n / k
+  \N
+  -1.000000
+  0.000000
+  0.333333
+  0.500000
+  0.666667
+  0.812500
+  1.000000
+  2.000000
+  rows 9
+>>> ab9b3d99 s1 SELECT DISTINCT n / k FROM p WHERE id > 5 GROUP BY n / k ORDER BY 1 LIMIT 3
+# n / k newdecimal(16,6) charset 63 num
+  = n / k
+  \N
+  -0.500000
+  0.000000
+  rows 3
+>>> 3f610b78 s1 SELECT DISTINCT ROUND(n / k, 1) FROM p GROUP BY n / k ORDER BY 1
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.p.n' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 5f5f8eb1 s1 SELECT COUNT(*) FROM (SELECT DISTINCT ROUND(n / k, 1) FROM p GROUP BY n / k) t
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.p.n' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 887cda12 s1 SELECT DISTINCT ROUND(n / k, 1) FROM p GROUP BY n / k HAVING COUNT(*) > 1 ORDER BY 1
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.p.n' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 4d46fd83 s1 SELECT DISTINCT ROUND(n / k, 1) FROM p WHERE id > 5 GROUP BY n / k ORDER BY 1 LIMIT 3
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.p.n' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 4c76caca s1 SELECT DISTINCT n / k, g FROM p GROUP BY n / k, g ORDER BY 1, 2
+# n / k newdecimal(16,6) charset 63 num
+# g long(11) charset 63 not_null no_default_value from test.p
+  = n / k | g
+  \N | 1
+  \N | 2
+  -1.000000 | 1
+  -0.500000 | 2
+  0.000000 | 1
+  0.333333 | 1
+  0.333333 | 3
+  0.500000 | 1
+  0.500000 | 3
+  0.666667 | 1
+  0.666667 | 3
+  0.812500 | 3
+  1.000000 | 1
+  1.083333 | 1
+  1.625000 | 1
+  2.000000 | 1
+  rows 16
+>>> 1cce25c1 s1 SELECT COUNT(*) FROM (SELECT DISTINCT n / k, g FROM p GROUP BY n / k, g) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  16
+  rows 1
+>>> d1b3d0dc s1 SELECT DISTINCT n / k, g FROM p GROUP BY n / k, g HAVING COUNT(*) > 1 ORDER BY 1, 2
+# n / k newdecimal(16,6) charset 63 num
+# g long(11) charset 63 not_null no_default_value from test.p
+  = n / k | g
+  \N | 1
+  -1.000000 | 1
+  0.000000 | 1
+  0.333333 | 1
+  0.333333 | 3
+  0.812500 | 3
+  1.000000 | 1
+  2.000000 | 1
+  rows 8
+>>> bfe008b7 s1 SELECT DISTINCT n / k, g FROM p WHERE id > 5 GROUP BY n / k, g ORDER BY 1, 2 LIMIT 3
+# n / k newdecimal(16,6) charset 63 num
+# g long(11) charset 63 not_null no_default_value from test.p
+  = n / k | g
+  \N | 1
+  \N | 2
+  -0.500000 | 2
+  rows 3
+>>> 07cea659 s1 SELECT DISTINCT SUM(n) FROM p GROUP BY g ORDER BY 1
+# SUM(n) newdecimal(34,2) charset 63
+  = SUM(n)
+  -1.00
+  11.50
+  20.50
+  rows 3
+>>> 6b02c30c s1 SELECT COUNT(*) FROM (SELECT DISTINCT SUM(n) FROM p GROUP BY g) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> 1c7d4b2b s1 SELECT DISTINCT SUM(n) FROM p GROUP BY g HAVING COUNT(*) > 1 ORDER BY 1
+# SUM(n) newdecimal(34,2) charset 63
+  = SUM(n)
+  -1.00
+  11.50
+  20.50
+  rows 3
+>>> 96c2edee s1 SELECT DISTINCT SUM(n) FROM p WHERE id > 5 GROUP BY g ORDER BY 1 LIMIT 3
+# SUM(n) newdecimal(34,2) charset 63
+  = SUM(n)
+  -1.00
+  5.00
+  16.50
+  rows 3
+>>> 0fc71cbb s1 SELECT DISTINCT MAX(n), g FROM p GROUP BY g, h ORDER BY 1
+# MAX(n) newdecimal(12,2) charset 63
+# g long(11) charset 63 not_null no_default_value from test.p
+  = MAX(n) | g
+  \N | 2
+  -1.00 | 2
+  1.00 | 3
+  2.00 | 1
+  2.00 | 3
+  3.25 | 1
+  3.25 | 3
+  rows 7
+>>> 0d85b30e s1 SELECT COUNT(*) FROM (SELECT DISTINCT MAX(n), g FROM p GROUP BY g, h) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  7
+  rows 1
+>>> bfaada7d s1 SELECT DISTINCT MAX(n), g FROM p GROUP BY g, h HAVING COUNT(*) > 1 ORDER BY 1
+# MAX(n) newdecimal(12,2) charset 63
+# g long(11) charset 63 not_null no_default_value from test.p
+  = MAX(n) | g
+  1.00 | 3
+  2.00 | 1
+  3.25 | 1
+  3.25 | 3
+  rows 4
+>>> 6f927886 s1 SELECT DISTINCT MAX(n), g FROM p WHERE id > 5 GROUP BY g, h ORDER BY 1 LIMIT 3
+# MAX(n) newdecimal(12,2) charset 63
+# g long(11) charset 63 not_null no_default_value from test.p
+  = MAX(n) | g
+  \N | 2
+  -1.00 | 2
+  1.00 | 3
+  rows 3
+>>> bd835148 s1 SELECT DISTINCT g FROM p GROUP BY g WITH ROLLUP ORDER BY 1
+# g longlong(11) charset 63
+  = g
+  \N
+  1
+  2
+  3
+  rows 4
+>>> a2eae609 s1 SELECT COUNT(*) FROM (SELECT DISTINCT g FROM p GROUP BY g WITH ROLLUP) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+>>> 82b3b6c2 s1 SELECT DISTINCT g FROM p GROUP BY g WITH ROLLUP HAVING COUNT(*) > 1 ORDER BY 1
+# g longlong(11) charset 63
+  = g
+  \N
+  1
+  2
+  3
+  rows 4
+>>> 4020aa05 s1 SELECT DISTINCT g FROM p WHERE id > 5 GROUP BY g WITH ROLLUP ORDER BY 1 LIMIT 3
+# g longlong(11) charset 63
+  = g
+  \N
+  1
+  2
+  rows 3
+>>> fdeeaf10 s1 SELECT DISTINCT g, h FROM p GROUP BY g, h WITH ROLLUP ORDER BY 1, 2
+# g longlong(11) charset 63
+# h longlong(11) charset 63
+  = g | h
+  \N | \N
+  1 | \N
+  1 | 1
+  1 | 2
+  2 | \N
+  2 | 1
+  2 | 2
+  3 | \N
+  3 | 1
+  3 | 2
+  rows 10
+>>> 2c260e97 s1 SELECT COUNT(*) FROM (SELECT DISTINCT g, h FROM p GROUP BY g, h WITH ROLLUP) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  10
+  rows 1
+>>> 38801f32 s1 SELECT DISTINCT g, h FROM p GROUP BY g, h WITH ROLLUP HAVING COUNT(*) > 1 ORDER BY 1, 2
+# g longlong(11) charset 63
+# h longlong(11) charset 63
+  = g | h
+  \N | \N
+  1 | \N
+  1 | 1
+  1 | 2
+  2 | \N
+  3 | \N
+  3 | 1
+  rows 7
+>>> 5e0f9799 s1 SELECT DISTINCT g, h FROM p WHERE id > 5 GROUP BY g, h WITH ROLLUP ORDER BY 1, 2 LIMIT 3
+# g longlong(11) charset 63
+# h longlong(11) charset 63
+  = g | h
+  \N | \N
+  1 | \N
+  1 | 1
+  rows 3
+>>> 9e79094b s1 SELECT DISTINCT g, GROUPING(g) FROM p GROUP BY g WITH ROLLUP ORDER BY 1
+# g longlong(11) charset 63
+# GROUPING(g) longlong(21) charset 63
+  = g | GROUPING(g)
+  \N | 1
+  1 | 0
+  2 | 0
+  3 | 0
+  rows 4
+>>> be9f9b34 s1 SELECT 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> a2dfc0ad s1 SELECT DISTINCT g, GROUPING(g) FROM p GROUP BY g WITH ROLLUP HAVING COUNT(*) > 1 ORDER BY 1
+# g longlong(11) charset 63
+# GROUPING(g) longlong(21) charset 63
+  = g | GROUPING(g)
+  \N | 1
+  1 | 0
+  2 | 0
+  3 | 0
+  rows 4
+>>> 36cbf6b8 s1 SELECT DISTINCT g, GROUPING(g) FROM p WHERE id > 5 GROUP BY g WITH ROLLUP ORDER BY 1 LIMIT 3
+# g longlong(11) charset 63
+# GROUPING(g) longlong(21) charset 63
+  = g | GROUPING(g)
+  \N | 1
+  1 | 0
+  2 | 0
+  rows 3
+>>> 84ffada0 s1 SELECT DISTINCT 1 FROM p GROUP BY g ORDER BY 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> cd4d1eb9 s1 SELECT COUNT(*) FROM (SELECT DISTINCT 1 FROM p GROUP BY g) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  1
+  rows 1
+>>> 8a26254a s1 SELECT DISTINCT 1 FROM p GROUP BY g HAVING COUNT(*) > 1 ORDER BY 1
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> 85d5bd5d s1 SELECT DISTINCT 1 FROM p WHERE id > 5 GROUP BY g ORDER BY 1 LIMIT 3
+# 1 longlong(2) charset 63 not_null binary
+  = 1
+  1
+  rows 1
+>>> fcd890aa s1 SELECT DISTINCT AVG(n) FROM p GROUP BY g ORDER BY 1
+# AVG(n) newdecimal(16,6) charset 63 binary
+  = AVG(n)
+  -1.000000
+  1.205882
+  1.916667
+  rows 3
+>>> 902c8edb s1 SELECT COUNT(*) FROM (SELECT DISTINCT AVG(n) FROM p GROUP BY g) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> 29a4d574 s1 SELECT DISTINCT AVG(n) FROM p GROUP BY g HAVING COUNT(*) > 1 ORDER BY 1
+# AVG(n) newdecimal(16,6) charset 63 binary
+  = AVG(n)
+  -1.000000
+  1.205882
+  1.916667
+  rows 3
+>>> 47a6ecf3 s1 SELECT DISTINCT AVG(n) FROM p WHERE id > 5 GROUP BY g ORDER BY 1 LIMIT 3
+# AVG(n) newdecimal(16,6) charset 63 binary
+  = AVG(n)
+  -1.000000
+  1.250000
+  1.500000
+  rows 3
+>>> 64c00113 s1 SELECT DISTINCT AVG(n) / 3, g FROM p GROUP BY g ORDER BY 1
+# AVG(n) / 3 newdecimal(20,10) charset 63 binary
+# g long(11) charset 63 not_null no_default_value from test.p
+  = AVG(n) / 3 | g
+  -0.3333333333 | 2
+  0.4019606667 | 1
+  0.6388890000 | 3
+  rows 3
+>>> 2566d676 s1 SELECT COUNT(*) FROM (SELECT DISTINCT AVG(n) / 3, g FROM p GROUP BY g) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> 822c9305 s1 SELECT DISTINCT AVG(n) / 3, g FROM p GROUP BY g HAVING COUNT(*) > 1 ORDER BY 1
+# AVG(n) / 3 newdecimal(20,10) charset 63 binary
+# g long(11) charset 63 not_null no_default_value from test.p
+  = AVG(n) / 3 | g
+  -0.3333333333 | 2
+  0.4019606667 | 1
+  0.6388890000 | 3
+  rows 3
+>>> 83ea1ac4 s1 SELECT DISTINCT AVG(n) / 3, g FROM p WHERE id > 5 GROUP BY g ORDER BY 1 LIMIT 3
+# AVG(n) / 3 newdecimal(20,10) charset 63 binary
+# g long(11) charset 63 not_null no_default_value from test.p
+  = AVG(n) / 3 | g
+  -0.3333333333 | 2
+  0.4166666667 | 3
+  0.5000000000 | 1
+  rows 3
+>>> 3f8cc300 s1 SELECT DISTINCT COUNT(DISTINCT n / k), g FROM p GROUP BY g ORDER BY 1
+# COUNT(DISTINCT n / k) longlong(21) charset 63 not_null
+# g long(11) charset 63 not_null no_default_value from test.p
+  = COUNT(DISTINCT n / k) | g
+  1 | 2
+  4 | 3
+  9 | 1
+  rows 3
+>>> 54ed29e1 s1 SELECT COUNT(*) FROM (SELECT DISTINCT COUNT(DISTINCT n / k), g FROM p GROUP BY g) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> 007e98ea s1 SELECT DISTINCT COUNT(DISTINCT n / k), g FROM p GROUP BY g HAVING COUNT(*) > 1 ORDER BY 1
+# COUNT(DISTINCT n / k) longlong(21) charset 63 not_null
+# g long(11) charset 63 not_null no_default_value from test.p
+  = COUNT(DISTINCT n / k) | g
+  1 | 2
+  4 | 3
+  9 | 1
+  rows 3
+>>> ea249abd s1 SELECT DISTINCT COUNT(DISTINCT n / k), g FROM p WHERE id > 5 GROUP BY g ORDER BY 1 LIMIT 3
+# COUNT(DISTINCT n / k) longlong(21) charset 63 not_null
+# g long(11) charset 63 not_null no_default_value from test.p
+  = COUNT(DISTINCT n / k) | g
+  1 | 2
+  3 | 3
+  7 | 1
+  rows 3
+>>> 4122e06c s1 SELECT DISTINCT GROUP_CONCAT(id ORDER BY id), g FROM p GROUP BY g ORDER BY 1
+# GROUP_CONCAT(id ORDER BY id) blob(16384) charset 255 blob
+# g long(11) charset 63 not_null no_default_value from test.p
+  = GROUP_CONCAT(id ORDER BY id) | g
+  1,1,3,3,4,4,5,6,7,8,9,11,12,13,14,18,19,20,22,23 | 1
+  16,21 | 2
+  2,2,10,15,17,24 | 3
+  rows 3
+>>> 516f8cb5 s1 SELECT COUNT(*) FROM (SELECT DISTINCT GROUP_CONCAT(id ORDER BY id), g FROM p GROUP BY g) t
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> 5ce21486 s1 SELECT DISTINCT GROUP_CONCAT(id ORDER BY id), g FROM p GROUP BY g HAVING COUNT(*) > 1 ORDER BY 1
+# GROUP_CONCAT(id ORDER BY id) blob(16384) charset 255 blob
+# g long(11) charset 63 not_null no_default_value from test.p
+  = GROUP_CONCAT(id ORDER BY id) | g
+  1,1,3,3,4,4,5,6,7,8,9,11,12,13,14,18,19,20,22,23 | 1
+  16,21 | 2
+  2,2,10,15,17,24 | 3
+  rows 3
+>>> 4f1c5ed9 s1 SELECT DISTINCT GROUP_CONCAT(id ORDER BY id), g FROM p WHERE id > 5 GROUP BY g ORDER BY 1 LIMIT 3
+# GROUP_CONCAT(id ORDER BY id) blob(16384) charset 255 blob
+# g long(11) charset 63 not_null no_default_value from test.p
+  = GROUP_CONCAT(id ORDER BY id) | g
+  10,15,17,24 | 3
+  16,21 | 2
+  6,7,8,9,11,12,13,14,18,19,20,22,23 | 1
+  rows 3
+>>> f64e369f s1 SELECT DISTINCT s FROM ck ORDER BY 1
+# s var_string(80) charset 255 num from test.ck
+  = s
+  a
+  b
+  é
+  z
+  rows 4
+>>> 67b5080c s1 SELECT DISTINCT k.s FROM ck k JOIN p ON k.s = p.s ORDER BY 1
+# s var_string(80) charset 255 from test.k (ck.s)
+  = s
+  a
+  b
+  rows 2
+>>> 38e08ae0 s1 SELECT DISTINCT x FROM ck ORDER BY 1
+# x newdecimal(12,2) charset 63 num from test.ck
+  = x
+  \N
+  1.00
+  2.00
+  rows 3
+>>> 2c95f63e s1 SELECT DISTINCT x FROM ck k JOIN p ON k.s = p.s ORDER BY 1
+# x newdecimal(12,2) charset 63 from test.k (ck.x)
+  = x
+  1.00
+  rows 1
+>>> 29453635 s1 SELECT DISTINCT s, x FROM ck ORDER BY 1
+# s var_string(80) charset 255 num from test.ck
+# x newdecimal(12,2) charset 63 num from test.ck
+  = s | x
+  a | 1.00
+  b | 1.00
+  é | 2.00
+  z | \N
+  rows 4
+>>> a46cd88c s1 SELECT DISTINCT k.s, x FROM ck k JOIN p ON k.s = p.s ORDER BY 1
+# s var_string(80) charset 255 from test.k (ck.s)
+# x newdecimal(12,2) charset 63 from test.k (ck.x)
+  = s | x
+  a | 1.00
+  b | 1.00
+  rows 2
+>>> 2c384e44 s1 SELECT DISTINCT UPPER(s) FROM ck ORDER BY 1
+# UPPER(s) var_string(80) charset 255 num
+  = UPPER(s)
+  A
+  B
+  É
+  Z
+  rows 4
+>>> 90fddd91 s1 SELECT DISTINCT UPPER(k.s) FROM ck k JOIN p ON k.s = p.s ORDER BY 1
+# UPPER(k.s) var_string(80) charset 255
+  = UPPER(k.s)
+  A
+  B
+  rows 2
+>>> cd8cb773 s1 SELECT DISTINCT s COLLATE utf8mb4_bin FROM ck ORDER BY 1
+# s COLLATE utf8mb4_bin var_string(80) charset 255 binary num
+  = s COLLATE utf8mb4_bin
+  a
+  b
+  z
+  é
+  rows 4
+>>> c18bb198 s1 SELECT DISTINCT k.s COLLATE utf8mb4_bin FROM ck k JOIN p ON k.s = p.s ORDER BY 1
+# k.s COLLATE utf8mb4_bin var_string(80) charset 255 binary
+  = k.s COLLATE utf8mb4_bin
+  a
+  b
+  rows 2
+>>> 389f18f1 s1 BEGIN
+  ok 0
+>>> d10ec536 s1 INSERT INTO p (id, n, k) SELECT DISTINCT ROW_NUMBER() OVER (ORDER BY a, b) + 100, x, w FROM c
+  error 1364 HY000 Field 'g' doesn't have a default value
+>>> ffc54010 s1 SELECT id, n, k FROM p WHERE id > 99 ORDER BY id
+# id long(11) charset 63 from test.p
+# n newdecimal(12,2) charset 63 from test.p
+# k long(11) charset 63 from test.p
+  = id | n | k
+  rows 0
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 379f175e s1 BEGIN
+  ok 0
+>>> 392d0c67 s1 CREATE TEMPORARY TABLE tt AS SELECT DISTINCT a, b, x / 3 FROM c
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> 91b69ff8 s1 SELECT COUNT(*) FROM tt
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> de529503 s1 ROLLBACK
+  ok 0
+  warning 1751 The creation of some temporary tables could not be rolled back.
+>>> f402ed71 s1 DROP TEMPORARY TABLE IF EXISTS tt
+  ok 0
+>>> 369f15cb s1 BEGIN
+  ok 0
+>>> d20ec6c9 s1 INSERT INTO p (id, n, k) SELECT DISTINCT ROW_NUMBER() OVER (ORDER BY a, b) + 100, x, w FROM c
+  error 1364 HY000 Field 'g' doesn't have a default value
+>>> 00c541a3 s1 SELECT id, n, k FROM p WHERE id > 99 ORDER BY id
+# id long(11) charset 63 from test.p
+# n newdecimal(12,2) charset 63 from test.p
+# k long(11) charset 63 from test.p
+  = id | n | k
+  rows 0
+>>> df529696 s1 ROLLBACK
+  ok 0
+>>> 359f1438 s1 BEGIN
+  ok 0
+>>> b1c95e8b s1 CREATE TEMPORARY TABLE tt AS SELECT DISTINCT w, x FROM c
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> 92b6a18b s1 SELECT COUNT(*) FROM tt
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  6
+  rows 1
+>>> e0529829 s1 ROLLBACK
+  ok 0
+  warning 1751 The creation of some temporary tables could not be rolled back.
+>>> f302ebde s1 DROP TEMPORARY TABLE IF EXISTS tt
+  ok 0
+>>> 3c9f1f3d s1 BEGIN
+  ok 0
+>>> cf0ec210 s1 INSERT INTO p (id, n, k) SELECT DISTINCT ROW_NUMBER() OVER (ORDER BY a, b) + 100, x, w FROM c
+  error 1364 HY000 Field 'g' doesn't have a default value
+>>> 01c54336 s1 SELECT id, n, k FROM p WHERE id > 99 ORDER BY id
+# id long(11) charset 63 from test.p
+# n newdecimal(12,2) charset 63 from test.p
+# k long(11) charset 63 from test.p
+  = id | n | k
+  rows 0
+>>> e15299bc s1 ROLLBACK
+  ok 0
+>>> 3b9f1daa s1 BEGIN
+  ok 0
+>>> f38703a6 s1 CREATE TEMPORARY TABLE tt AS SELECT DISTINCT x, x / 3 FROM c
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 93b6a31e s1 SELECT COUNT(*) FROM tt
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> e2529b4f s1 ROLLBACK
+  ok 0
+  warning 1751 The creation of some temporary tables could not be rolled back.
+>>> f202ea4b s1 DROP TEMPORARY TABLE IF EXISTS tt
+  ok 0
+>>> 3a9f1c17 s1 BEGIN
+  ok 0
+>>> d00ec3a3 s1 INSERT INTO p (id, n, k) SELECT DISTINCT ROW_NUMBER() OVER (ORDER BY a, b) + 100, x, w FROM c
+  error 1364 HY000 Field 'g' doesn't have a default value
+>>> 02c544c9 s1 SELECT id, n, k FROM p WHERE id > 99 ORDER BY id
+# id long(11) charset 63 from test.p
+# n newdecimal(12,2) charset 63 from test.p
+# k long(11) charset 63 from test.p
+  = id | n | k
+  rows 0
+>>> e3529ce2 s1 ROLLBACK
+  ok 0
+>>> 399f1a84 s1 BEGIN
+  ok 0
+>>> 117ad6d9 s1 CREATE TEMPORARY TABLE tt AS SELECT DISTINCT a, x FROM c
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 94b6a4b1 s1 SELECT COUNT(*) FROM tt
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+>>> e4529e75 s1 ROLLBACK
+  ok 0
+  warning 1751 The creation of some temporary tables could not be rolled back.
+>>> f102e8b8 s1 DROP TEMPORARY TABLE IF EXISTS tt
+  ok 0

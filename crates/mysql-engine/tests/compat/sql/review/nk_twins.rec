@@ -1,0 +1,869 @@
+>>> 09702830 s1 SET time_zone = '+00:00'
+  ok 0
+>>> 6ecbf49f s1 CREATE TABLE x (id INT, a INT, n INT, t TIMESTAMP NULL, s VARCHAR(20), d DECIMAL(10,2), dt DATETIME(
+  ok 0
+>>> eb45abe5 s1 CREATE TABLE q (id INT, a INT, n INT, t TIMESTAMP NULL, s VARCHAR(20), d DECIMAL(10,2), dt DATETIME(
+  ok 0
+>>> d3d57951 s1 INSERT INTO x VALUES (1, 10, 3, '2024-02-29 23:30:00', 'a', 10, '2024-01-01 10:00:00.750'), (2, 10, 
+  ok 3 Records: 3  Duplicates: 0  Warnings: 6
+  note 3751 Data truncated for functional index 'k1' at row 1
+  note 3751 Data truncated for functional index 'k7' at row 1
+  note 3751 Data truncated for functional index 'k1' at row 2
+  note 3751 Data truncated for functional index 'k7' at row 2
+  note 3751 Data truncated for functional index 'k1' at row 3
+  note 3751 Data truncated for functional index 'k7' at row 3
+>>> 1a7d87ee s1 INSERT INTO q VALUES (1, 10, 3, '2024-02-29 23:30:00', 'a', 10, '2024-01-01 10:00:00.750'), (2, 10, 
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 0a7029c3 s1 SET time_zone = '+00:00'
+  ok 0
+>>> c0e1cfb2 s1 INSERT INTO x SELECT * FROM x WHERE id < 5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 6
+  note 3751 Data truncated for functional index 'k1' at row 1
+  note 3751 Data truncated for functional index 'k7' at row 1
+  note 3751 Data truncated for functional index 'k1' at row 2
+  note 3751 Data truncated for functional index 'k7' at row 2
+  note 3751 Data truncated for functional index 'k1' at row 3
+  note 3751 Data truncated for functional index 'k7' at row 3
+>>> 8fdabb3a s1 INSERT INTO q SELECT * FROM q WHERE id < 5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ecc18173 s1 ANALYZE TABLE x, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.x | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 2
+>>> 1e57af69 s1 SELECT SUM(a / 3) FROM x
+# SUM(a / 3) newdecimal(38,4) charset 63 binary
+  = SUM(a / 3)
+  20.6667
+  rows 1
+>>> 479c9526 s1 SELECT SUM(a / 3) FROM q
+# SUM(a / 3) newdecimal(38,4) charset 63 binary
+  = SUM(a / 3)
+  20.6667
+  rows 1
+>>> ed56e806 s1 SELECT AVG(a / 3) FROM x
+# AVG(a / 3) newdecimal(20,8) charset 63 binary
+  = AVG(a / 3)
+  3.44444444
+  rows 1
+>>> c2d4cdc9 s1 SELECT AVG(a / 3) FROM q
+# AVG(a / 3) newdecimal(20,8) charset 63 binary
+  = AVG(a / 3)
+  3.44444444
+  rows 1
+>>> 6e3c3411 s1 SELECT SUM(d / n) FROM x
+# SUM(d / n) newdecimal(38,6) charset 63 binary
+  = SUM(d / n)
+  48.571429
+  rows 1
+>>> 668b7fde s1 SELECT SUM(d / n) FROM q
+# SUM(d / n) newdecimal(38,6) charset 63 binary
+  = SUM(d / n)
+  48.571429
+  rows 1
+>>> 2e41b905 s1 SELECT SUM(d / n * n) FROM x
+# SUM(d / n * n) newdecimal(48,6) charset 63 binary
+  = SUM(d / n * n)
+  260.000000
+  rows 1
+>>> d8c49cc2 s1 SELECT SUM(d / n * n) FROM q
+# SUM(d / n * n) newdecimal(48,6) charset 63 binary
+  = SUM(d / n * n)
+  260.000000
+  rows 1
+>>> 4721e736 s1 SELECT id, d / n * n FROM x ORDER BY id
+# id long(11) charset 63 from test.x
+# d / n * n newdecimal(26,6) charset 63 binary
+  = id | d / n * n
+  1 | 10.000000
+  1 | 10.000000
+  2 | 20.000000
+  2 | 20.000000
+  3 | 100.000000
+  3 | 100.000000
+  rows 6
+>>> d238b791 s1 SELECT id, d / n * n FROM q ORDER BY id
+# id long(11) charset 63 from test.q
+# d / n * n newdecimal(26,6) charset 63 binary
+  = id | d / n * n
+  1 | 10.000000
+  1 | 10.000000
+  2 | 20.000000
+  2 | 20.000000
+  3 | 100.000000
+  3 | 100.000000
+  rows 6
+>>> b7e4660e s1 SELECT ROUND(SUM(d / n), 6) FROM x
+# ROUND(SUM(d / n), 6) newdecimal(38,6) charset 63 binary
+  = ROUND(SUM(d / n), 6)
+  48.571429
+  rows 1
+>>> bf951a41 s1 SELECT ROUND(SUM(d / n), 6) FROM q
+# ROUND(SUM(d / n), 6) newdecimal(38,6) charset 63 binary
+  = ROUND(SUM(d / n), 6)
+  48.571429
+  rows 1
+>>> 115fa1ef s1 SELECT id, TIME(dt) FROM x ORDER BY id
+# id long(11) charset 63 from test.x
+# TIME(dt) time(14,3) charset 63 binary
+  = id | TIME(dt)
+  1 | 10:00:00.750
+  1 | 10:00:00.750
+  2 | 10:00:00.250
+  2 | 10:00:00.250
+  3 | 10:00:01.000
+  3 | 10:00:01.000
+  rows 6
+>>> 7e4ef534 s1 SELECT id, TIME(dt) FROM q ORDER BY id
+# id long(11) charset 63 from test.q
+# TIME(dt) time(14,3) charset 63 binary
+  = id | TIME(dt)
+  1 | 10:00:00.750
+  1 | 10:00:00.750
+  2 | 10:00:00.250
+  2 | 10:00:00.250
+  3 | 10:00:01.000
+  3 | 10:00:01.000
+  rows 6
+>>> 8a0a53c5 s1 SELECT MAX(TIME(dt)) FROM x
+# MAX(TIME(dt)) time(56,3) charset 255
+  = MAX(TIME(dt))
+  10:00:01.000
+  rows 1
+>>> 348d3782 s1 SELECT MAX(TIME(dt)) FROM q
+# MAX(TIME(dt)) time(56,3) charset 255
+  = MAX(TIME(dt))
+  10:00:01.000
+  rows 1
+>>> c0eff932 s1 SELECT id FROM x WHERE a / 3 * 3 = 10 ORDER BY id
+# id long(11) charset 63 from test.x
+  = id
+  rows 0
+>>> 6426f177 s1 SELECT id FROM q WHERE a / 3 * 3 = 10 ORDER BY id
+# id long(11) charset 63 from test.q
+  = id
+  rows 0
+>>> 9064d43c s1 SELECT id, DATE(t), HOUR(t), CAST(t AS DATETIME), t FROM x ORDER BY id
+# id long(11) charset 63 from test.x
+# DATE(t) date(10) charset 63 binary
+# HOUR(t) longlong(4) charset 63 binary
+# CAST(t AS DATETIME) datetime(19) charset 63 binary
+# t timestamp(19) charset 63 binary from test.x
+  = id | DATE(t) | HOUR(t) | CAST(t AS DATETIME) | t
+  1 | 2024-02-29 | 23 | 2024-02-29 23:30:00 | 2024-02-29 23:30:00
+  1 | 2024-02-29 | 23 | 2024-02-29 23:30:00 | 2024-02-29 23:30:00
+  2 | 2024-03-01 | 12 | 2024-03-01 12:00:00 | 2024-03-01 12:00:00
+  2 | 2024-03-01 | 12 | 2024-03-01 12:00:00 | 2024-03-01 12:00:00
+  3 | 2024-03-01 | 22 | 2024-03-01 22:30:00 | 2024-03-01 22:30:00
+  3 | 2024-03-01 | 22 | 2024-03-01 22:30:00 | 2024-03-01 22:30:00
+  rows 6
+>>> 291e75c7 s1 SELECT id, DATE(t), HOUR(t), CAST(t AS DATETIME), t FROM q ORDER BY id
+# id long(11) charset 63 from test.q
+# DATE(t) date(10) charset 63 binary
+# HOUR(t) longlong(4) charset 63 binary
+# CAST(t AS DATETIME) datetime(19) charset 63 binary
+# t timestamp(19) charset 63 binary from test.q
+  = id | DATE(t) | HOUR(t) | CAST(t AS DATETIME) | t
+  1 | 2024-02-29 | 23 | 2024-02-29 23:30:00 | 2024-02-29 23:30:00
+  1 | 2024-02-29 | 23 | 2024-02-29 23:30:00 | 2024-02-29 23:30:00
+  2 | 2024-03-01 | 12 | 2024-03-01 12:00:00 | 2024-03-01 12:00:00
+  2 | 2024-03-01 | 12 | 2024-03-01 12:00:00 | 2024-03-01 12:00:00
+  3 | 2024-03-01 | 22 | 2024-03-01 22:30:00 | 2024-03-01 22:30:00
+  3 | 2024-03-01 | 22 | 2024-03-01 22:30:00 | 2024-03-01 22:30:00
+  rows 6
+>>> 9c38574f s1 SELECT DATE(t) AS day, COUNT(*) FROM x GROUP BY DATE(t) ORDER BY day
+# day date(10) charset 63 binary
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = day | COUNT(*)
+  2024-02-29 | 2
+  2024-03-01 | 4
+  rows 2
+>>> 3b4f6810 s1 SELECT DATE(t) AS day, COUNT(*) FROM q GROUP BY DATE(t) ORDER BY day
+# day date(10) charset 63 binary num
+# COUNT(*) longlong(21) charset 63 not_null
+  = day | COUNT(*)
+  2024-02-29 | 2
+  2024-03-01 | 4
+  rows 2
+>>> 763ffb82 s1 SELECT id FROM x WHERE DATE(t) = '2024-03-01' ORDER BY id
+# id long(11) charset 63 from test.x
+  = id
+  2
+  2
+  3
+  3
+  rows 4
+>>> 0f0c60cb s1 SELECT id FROM q WHERE DATE(t) = '2024-03-01' ORDER BY id
+# id long(11) charset 63 from test.q
+  = id
+  2
+  2
+  3
+  3
+  rows 4
+>>> 03d89417 s1 SELECT id FROM x WHERE DATE(t) = '2024-02-29' ORDER BY id
+# id long(11) charset 63 from test.x
+  = id
+  1
+  1
+  rows 2
+>>> d60a622e s1 SELECT id FROM q WHERE DATE(t) = '2024-02-29' ORDER BY id
+# id long(11) charset 63 from test.q
+  = id
+  1
+  1
+  rows 2
+>>> 6863b522 s1 SELECT id FROM x WHERE HOUR(t) < 12 ORDER BY id
+# id long(11) charset 63 from test.x
+  = id
+  rows 0
+>>> 19bba6a7 s1 SELECT id FROM q WHERE HOUR(t) < 12 ORDER BY id
+# id long(11) charset 63 from test.q
+  = id
+  rows 0
+>>> 284fba34 s1 SELECT id FROM x ORDER BY HOUR(t), id
+# id long(11) charset 63 from test.x
+  = id
+  2
+  2
+  3
+  3
+  1
+  1
+  rows 6
+>>> 9656dbc1 s1 SELECT id FROM q ORDER BY HOUR(t), id
+# id long(11) charset 63 from test.q
+  = id
+  2
+  2
+  3
+  3
+  1
+  1
+  rows 6
+>>> 40884d25 s1 SELECT id, DATE(t) = '2024-03-01' AS is_march FROM x ORDER BY id
+# id long(11) charset 63 from test.x
+# is_march longlong(1) charset 63 binary
+  = id | is_march
+  1 | 0
+  1 | 0
+  2 | 1
+  2 | 1
+  3 | 1
+  3 | 1
+  rows 6
+>>> 233f904a s1 SELECT id, DATE(t) = '2024-03-01' AS is_march FROM q ORDER BY id
+# id long(11) charset 63 from test.q
+# is_march longlong(1) charset 63 binary
+  = id | is_march
+  1 | 0
+  1 | 0
+  2 | 1
+  2 | 1
+  3 | 1
+  3 | 1
+  rows 6
+>>> e86ce543 s1 SELECT id FROM x WHERE DATE(t) <> '2024-03-01' ORDER BY id
+# id long(11) charset 63 from test.x
+  = id
+  1
+  1
+  rows 2
+>>> 77faeac8 s1 SELECT id FROM q WHERE DATE(t) <> '2024-03-01' ORDER BY id
+# id long(11) charset 63 from test.q
+  = id
+  1
+  1
+  rows 2
+>>> 049647c6 s1 SET time_zone = '+02:00'
+  ok 0
+>>> 1d57add6 s1 SELECT SUM(a / 3) FROM x
+# SUM(a / 3) newdecimal(38,4) charset 63 binary
+  = SUM(a / 3)
+  20.6667
+  rows 1
+>>> 489c96b9 s1 SELECT SUM(a / 3) FROM q
+# SUM(a / 3) newdecimal(38,4) charset 63 binary
+  = SUM(a / 3)
+  20.6667
+  rows 1
+>>> ee56e999 s1 SELECT AVG(a / 3) FROM x
+# AVG(a / 3) newdecimal(20,8) charset 63 binary
+  = AVG(a / 3)
+  3.44444444
+  rows 1
+>>> c1d4cc36 s1 SELECT AVG(a / 3) FROM q
+# AVG(a / 3) newdecimal(20,8) charset 63 binary
+  = AVG(a / 3)
+  3.44444444
+  rows 1
+>>> 6d3c327e s1 SELECT SUM(d / n) FROM x
+# SUM(d / n) newdecimal(38,6) charset 63 binary
+  = SUM(d / n)
+  48.571429
+  rows 1
+>>> 678b8171 s1 SELECT SUM(d / n) FROM q
+# SUM(d / n) newdecimal(38,6) charset 63 binary
+  = SUM(d / n)
+  48.571429
+  rows 1
+>>> 2d41b772 s1 SELECT SUM(d / n * n) FROM x
+# SUM(d / n * n) newdecimal(48,6) charset 63 binary
+  = SUM(d / n * n)
+  260.000000
+  rows 1
+>>> d9c49e55 s1 SELECT SUM(d / n * n) FROM q
+# SUM(d / n * n) newdecimal(48,6) charset 63 binary
+  = SUM(d / n * n)
+  260.000000
+  rows 1
+>>> 4821e8c9 s1 SELECT id, d / n * n FROM x ORDER BY id
+# id long(11) charset 63 from test.x
+# d / n * n newdecimal(26,6) charset 63 binary
+  = id | d / n * n
+  1 | 10.000000
+  1 | 10.000000
+  2 | 20.000000
+  2 | 20.000000
+  3 | 100.000000
+  3 | 100.000000
+  rows 6
+>>> d138b5fe s1 SELECT id, d / n * n FROM q ORDER BY id
+# id long(11) charset 63 from test.q
+# d / n * n newdecimal(26,6) charset 63 binary
+  = id | d / n * n
+  1 | 10.000000
+  1 | 10.000000
+  2 | 20.000000
+  2 | 20.000000
+  3 | 100.000000
+  3 | 100.000000
+  rows 6
+>>> b8e467a1 s1 SELECT ROUND(SUM(d / n), 6) FROM x
+# ROUND(SUM(d / n), 6) newdecimal(38,6) charset 63 binary
+  = ROUND(SUM(d / n), 6)
+  48.571429
+  rows 1
+>>> be9518ae s1 SELECT ROUND(SUM(d / n), 6) FROM q
+# ROUND(SUM(d / n), 6) newdecimal(38,6) charset 63 binary
+  = ROUND(SUM(d / n), 6)
+  48.571429
+  rows 1
+>>> 105fa05c s1 SELECT id, TIME(dt) FROM x ORDER BY id
+# id long(11) charset 63 from test.x
+# TIME(dt) time(14,3) charset 63 binary
+  = id | TIME(dt)
+  1 | 10:00:00.750
+  1 | 10:00:00.750
+  2 | 10:00:00.250
+  2 | 10:00:00.250
+  3 | 10:00:01.000
+  3 | 10:00:01.000
+  rows 6
+>>> 7f4ef6c7 s1 SELECT id, TIME(dt) FROM q ORDER BY id
+# id long(11) charset 63 from test.q
+# TIME(dt) time(14,3) charset 63 binary
+  = id | TIME(dt)
+  1 | 10:00:00.750
+  1 | 10:00:00.750
+  2 | 10:00:00.250
+  2 | 10:00:00.250
+  3 | 10:00:01.000
+  3 | 10:00:01.000
+  rows 6
+>>> 890a5232 s1 SELECT MAX(TIME(dt)) FROM x
+# MAX(TIME(dt)) time(56,3) charset 255
+  = MAX(TIME(dt))
+  10:00:01.000
+  rows 1
+>>> 358d3915 s1 SELECT MAX(TIME(dt)) FROM q
+# MAX(TIME(dt)) time(56,3) charset 255
+  = MAX(TIME(dt))
+  10:00:01.000
+  rows 1
+>>> c1effac5 s1 SELECT id FROM x WHERE a / 3 * 3 = 10 ORDER BY id
+# id long(11) charset 63 from test.x
+  = id
+  rows 0
+>>> 6326efe4 s1 SELECT id FROM q WHERE a / 3 * 3 = 10 ORDER BY id
+# id long(11) charset 63 from test.q
+  = id
+  rows 0
+>>> 9164d5cf s1 SELECT id, DATE(t), HOUR(t), CAST(t AS DATETIME), t FROM x ORDER BY id
+# id long(11) charset 63 from test.x
+# DATE(t) date(10) charset 63 binary
+# HOUR(t) longlong(4) charset 63 binary
+# CAST(t AS DATETIME) datetime(19) charset 63 binary
+# t timestamp(19) charset 63 binary from test.x
+  = id | DATE(t) | HOUR(t) | CAST(t AS DATETIME) | t
+  1 | 2024-03-01 | 1 | 2024-03-01 01:30:00 | 2024-03-01 01:30:00
+  1 | 2024-03-01 | 1 | 2024-03-01 01:30:00 | 2024-03-01 01:30:00
+  2 | 2024-03-01 | 14 | 2024-03-01 14:00:00 | 2024-03-01 14:00:00
+  2 | 2024-03-01 | 14 | 2024-03-01 14:00:00 | 2024-03-01 14:00:00
+  3 | 2024-03-02 | 0 | 2024-03-02 00:30:00 | 2024-03-02 00:30:00
+  3 | 2024-03-02 | 0 | 2024-03-02 00:30:00 | 2024-03-02 00:30:00
+  rows 6
+>>> 281e7434 s1 SELECT id, DATE(t), HOUR(t), CAST(t AS DATETIME), t FROM q ORDER BY id
+# id long(11) charset 63 from test.q
+# DATE(t) date(10) charset 63 binary
+# HOUR(t) longlong(4) charset 63 binary
+# CAST(t AS DATETIME) datetime(19) charset 63 binary
+# t timestamp(19) charset 63 binary from test.q
+  = id | DATE(t) | HOUR(t) | CAST(t AS DATETIME) | t
+  1 | 2024-03-01 | 1 | 2024-03-01 01:30:00 | 2024-03-01 01:30:00
+  1 | 2024-03-01 | 1 | 2024-03-01 01:30:00 | 2024-03-01 01:30:00
+  2 | 2024-03-01 | 14 | 2024-03-01 14:00:00 | 2024-03-01 14:00:00
+  2 | 2024-03-01 | 14 | 2024-03-01 14:00:00 | 2024-03-01 14:00:00
+  3 | 2024-03-02 | 0 | 2024-03-02 00:30:00 | 2024-03-02 00:30:00
+  3 | 2024-03-02 | 0 | 2024-03-02 00:30:00 | 2024-03-02 00:30:00
+  rows 6
+>>> 9b3855bc s1 SELECT DATE(t) AS day, COUNT(*) FROM x GROUP BY DATE(t) ORDER BY day
+# day date(10) charset 63 binary
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = day | COUNT(*)
+  2024-03-01 | 3
+  2024-03-02 | 1
+  2024-03-01 | 1
+  2024-03-02 | 1
+  rows 4
+>>> 3c4f69a3 s1 SELECT DATE(t) AS day, COUNT(*) FROM q GROUP BY DATE(t) ORDER BY day
+# day date(10) charset 63 binary num
+# COUNT(*) longlong(21) charset 63 not_null
+  = day | COUNT(*)
+  2024-03-01 | 4
+  2024-03-02 | 2
+  rows 2
+>>> 773ffd15 s1 SELECT id FROM x WHERE DATE(t) = '2024-03-01' ORDER BY id
+# id long(11) charset 63 from test.x
+  = id
+  2
+  2
+  3
+  3
+  rows 4
+>>> 0e0c5f38 s1 SELECT id FROM q WHERE DATE(t) = '2024-03-01' ORDER BY id
+# id long(11) charset 63 from test.q
+  = id
+  1
+  1
+  2
+  2
+  rows 4
+>>> 02d89284 s1 SELECT id FROM x WHERE DATE(t) = '2024-02-29' ORDER BY id
+# id long(11) charset 63 from test.x
+  = id
+  1
+  1
+  rows 2
+>>> d70a63c1 s1 SELECT id FROM q WHERE DATE(t) = '2024-02-29' ORDER BY id
+# id long(11) charset 63 from test.q
+  = id
+  rows 0
+>>> 6963b6b5 s1 SELECT id FROM x WHERE HOUR(t) < 12 ORDER BY id
+# id long(11) charset 63 from test.x
+  = id
+  rows 0
+>>> 18bba514 s1 SELECT id FROM q WHERE HOUR(t) < 12 ORDER BY id
+# id long(11) charset 63 from test.q
+  = id
+  1
+  1
+  3
+  3
+  rows 4
+>>> 294fbbc7 s1 SELECT id FROM x ORDER BY HOUR(t), id
+# id long(11) charset 63 from test.x
+  = id
+  3
+  3
+  1
+  1
+  2
+  2
+  rows 6
+>>> 9556da2e s1 SELECT id FROM q ORDER BY HOUR(t), id
+# id long(11) charset 63 from test.q
+  = id
+  3
+  3
+  1
+  1
+  2
+  2
+  rows 6
+>>> 3f884b92 s1 SELECT id, DATE(t) = '2024-03-01' AS is_march FROM x ORDER BY id
+# id long(11) charset 63 from test.x
+# is_march longlong(1) charset 63 binary
+  = id | is_march
+  1 | 1
+  1 | 1
+  2 | 1
+  2 | 1
+  3 | 0
+  3 | 0
+  rows 6
+>>> 243f91dd s1 SELECT id, DATE(t) = '2024-03-01' AS is_march FROM q ORDER BY id
+# id long(11) charset 63 from test.q
+# is_march longlong(1) charset 63 binary
+  = id | is_march
+  1 | 1
+  1 | 1
+  2 | 1
+  2 | 1
+  3 | 0
+  3 | 0
+  rows 6
+>>> e76ce3b0 s1 SELECT id FROM x WHERE DATE(t) <> '2024-03-01' ORDER BY id
+# id long(11) charset 63 from test.x
+  = id
+  3
+  3
+  rows 2
+>>> 78faec5b s1 SELECT id FROM q WHERE DATE(t) <> '2024-03-01' ORDER BY id
+# id long(11) charset 63 from test.q
+  = id
+  3
+  3
+  rows 2
+>>> 060f2185 s1 SET time_zone = '-05:00'
+  ok 0
+>>> 1c57ac43 s1 SELECT SUM(a / 3) FROM x
+# SUM(a / 3) newdecimal(38,4) charset 63 binary
+  = SUM(a / 3)
+  20.6667
+  rows 1
+>>> 459c9200 s1 SELECT SUM(a / 3) FROM q
+# SUM(a / 3) newdecimal(38,4) charset 63 binary
+  = SUM(a / 3)
+  20.6667
+  rows 1
+>>> eb56e4e0 s1 SELECT AVG(a / 3) FROM x
+# AVG(a / 3) newdecimal(20,8) charset 63 binary
+  = AVG(a / 3)
+  3.44444444
+  rows 1
+>>> c0d4caa3 s1 SELECT AVG(a / 3) FROM q
+# AVG(a / 3) newdecimal(20,8) charset 63 binary
+  = AVG(a / 3)
+  3.44444444
+  rows 1
+>>> 6c3c30eb s1 SELECT SUM(d / n) FROM x
+# SUM(d / n) newdecimal(38,6) charset 63 binary
+  = SUM(d / n)
+  48.571429
+  rows 1
+>>> 648b7cb8 s1 SELECT SUM(d / n) FROM q
+# SUM(d / n) newdecimal(38,6) charset 63 binary
+  = SUM(d / n)
+  48.571429
+  rows 1
+>>> 2c41b5df s1 SELECT SUM(d / n * n) FROM x
+# SUM(d / n * n) newdecimal(48,6) charset 63 binary
+  = SUM(d / n * n)
+  260.000000
+  rows 1
+>>> d6c4999c s1 SELECT SUM(d / n * n) FROM q
+# SUM(d / n * n) newdecimal(48,6) charset 63 binary
+  = SUM(d / n * n)
+  260.000000
+  rows 1
+>>> 4521e410 s1 SELECT id, d / n * n FROM x ORDER BY id
+# id long(11) charset 63 from test.x
+# d / n * n newdecimal(26,6) charset 63 binary
+  = id | d / n * n
+  1 | 10.000000
+  1 | 10.000000
+  2 | 20.000000
+  2 | 20.000000
+  3 | 100.000000
+  3 | 100.000000
+  rows 6
+>>> d038b46b s1 SELECT id, d / n * n FROM q ORDER BY id
+# id long(11) charset 63 from test.q
+# d / n * n newdecimal(26,6) charset 63 binary
+  = id | d / n * n
+  1 | 10.000000
+  1 | 10.000000
+  2 | 20.000000
+  2 | 20.000000
+  3 | 100.000000
+  3 | 100.000000
+  rows 6
+>>> b5e462e8 s1 SELECT ROUND(SUM(d / n), 6) FROM x
+# ROUND(SUM(d / n), 6) newdecimal(38,6) charset 63 binary
+  = ROUND(SUM(d / n), 6)
+  48.571429
+  rows 1
+>>> bd95171b s1 SELECT ROUND(SUM(d / n), 6) FROM q
+# ROUND(SUM(d / n), 6) newdecimal(38,6) charset 63 binary
+  = ROUND(SUM(d / n), 6)
+  48.571429
+  rows 1
+>>> 135fa515 s1 SELECT id, TIME(dt) FROM x ORDER BY id
+# id long(11) charset 63 from test.x
+# TIME(dt) time(14,3) charset 63 binary
+  = id | TIME(dt)
+  1 | 10:00:00.750
+  1 | 10:00:00.750
+  2 | 10:00:00.250
+  2 | 10:00:00.250
+  3 | 10:00:01.000
+  3 | 10:00:01.000
+  rows 6
+>>> 804ef85a s1 SELECT id, TIME(dt) FROM q ORDER BY id
+# id long(11) charset 63 from test.q
+# TIME(dt) time(14,3) charset 63 binary
+  = id | TIME(dt)
+  1 | 10:00:00.750
+  1 | 10:00:00.750
+  2 | 10:00:00.250
+  2 | 10:00:00.250
+  3 | 10:00:01.000
+  3 | 10:00:01.000
+  rows 6
+>>> 880a509f s1 SELECT MAX(TIME(dt)) FROM x
+# MAX(TIME(dt)) time(56,3) charset 255
+  = MAX(TIME(dt))
+  10:00:01.000
+  rows 1
+>>> 328d345c s1 SELECT MAX(TIME(dt)) FROM q
+# MAX(TIME(dt)) time(56,3) charset 255
+  = MAX(TIME(dt))
+  10:00:01.000
+  rows 1
+>>> beeff60c s1 SELECT id FROM x WHERE a / 3 * 3 = 10 ORDER BY id
+# id long(11) charset 63 from test.x
+  = id
+  rows 0
+>>> 6626f49d s1 SELECT id FROM q WHERE a / 3 * 3 = 10 ORDER BY id
+# id long(11) charset 63 from test.q
+  = id
+  rows 0
+>>> 9264d762 s1 SELECT id, DATE(t), HOUR(t), CAST(t AS DATETIME), t FROM x ORDER BY id
+# id long(11) charset 63 from test.x
+# DATE(t) date(10) charset 63 binary
+# HOUR(t) longlong(4) charset 63 binary
+# CAST(t AS DATETIME) datetime(19) charset 63 binary
+# t timestamp(19) charset 63 binary from test.x
+  = id | DATE(t) | HOUR(t) | CAST(t AS DATETIME) | t
+  1 | 2024-02-29 | 18 | 2024-02-29 18:30:00 | 2024-02-29 18:30:00
+  1 | 2024-02-29 | 18 | 2024-02-29 18:30:00 | 2024-02-29 18:30:00
+  2 | 2024-03-01 | 7 | 2024-03-01 07:00:00 | 2024-03-01 07:00:00
+  2 | 2024-03-01 | 7 | 2024-03-01 07:00:00 | 2024-03-01 07:00:00
+  3 | 2024-03-01 | 17 | 2024-03-01 17:30:00 | 2024-03-01 17:30:00
+  3 | 2024-03-01 | 17 | 2024-03-01 17:30:00 | 2024-03-01 17:30:00
+  rows 6
+>>> 2b1e78ed s1 SELECT id, DATE(t), HOUR(t), CAST(t AS DATETIME), t FROM q ORDER BY id
+# id long(11) charset 63 from test.q
+# DATE(t) date(10) charset 63 binary
+# HOUR(t) longlong(4) charset 63 binary
+# CAST(t AS DATETIME) datetime(19) charset 63 binary
+# t timestamp(19) charset 63 binary from test.q
+  = id | DATE(t) | HOUR(t) | CAST(t AS DATETIME) | t
+  1 | 2024-02-29 | 18 | 2024-02-29 18:30:00 | 2024-02-29 18:30:00
+  1 | 2024-02-29 | 18 | 2024-02-29 18:30:00 | 2024-02-29 18:30:00
+  2 | 2024-03-01 | 7 | 2024-03-01 07:00:00 | 2024-03-01 07:00:00
+  2 | 2024-03-01 | 7 | 2024-03-01 07:00:00 | 2024-03-01 07:00:00
+  3 | 2024-03-01 | 17 | 2024-03-01 17:30:00 | 2024-03-01 17:30:00
+  3 | 2024-03-01 | 17 | 2024-03-01 17:30:00 | 2024-03-01 17:30:00
+  rows 6
+>>> 9e385a75 s1 SELECT DATE(t) AS day, COUNT(*) FROM x GROUP BY DATE(t) ORDER BY day
+# day date(10) charset 63 binary
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = day | COUNT(*)
+  2024-02-29 | 2
+  2024-03-01 | 4
+  rows 2
+>>> 3d4f6b36 s1 SELECT DATE(t) AS day, COUNT(*) FROM q GROUP BY DATE(t) ORDER BY day
+# day date(10) charset 63 binary num
+# COUNT(*) longlong(21) charset 63 not_null
+  = day | COUNT(*)
+  2024-02-29 | 2
+  2024-03-01 | 4
+  rows 2
+>>> 743ff85c s1 SELECT id FROM x WHERE DATE(t) = '2024-03-01' ORDER BY id
+# id long(11) charset 63 from test.x
+  = id
+  2
+  2
+  3
+  3
+  rows 4
+>>> 110c63f1 s1 SELECT id FROM q WHERE DATE(t) = '2024-03-01' ORDER BY id
+# id long(11) charset 63 from test.q
+  = id
+  2
+  2
+  3
+  3
+  rows 4
+>>> 05d8973d s1 SELECT id FROM x WHERE DATE(t) = '2024-02-29' ORDER BY id
+# id long(11) charset 63 from test.x
+  = id
+  1
+  1
+  rows 2
+>>> d40a5f08 s1 SELECT id FROM q WHERE DATE(t) = '2024-02-29' ORDER BY id
+# id long(11) charset 63 from test.q
+  = id
+  1
+  1
+  rows 2
+>>> 6663b1fc s1 SELECT id FROM x WHERE HOUR(t) < 12 ORDER BY id
+# id long(11) charset 63 from test.x
+  = id
+  2
+  2
+  rows 2
+>>> 1bbba9cd s1 SELECT id FROM q WHERE HOUR(t) < 12 ORDER BY id
+# id long(11) charset 63 from test.q
+  = id
+  2
+  2
+  rows 2
+>>> 2a4fbd5a s1 SELECT id FROM x ORDER BY HOUR(t), id
+# id long(11) charset 63 from test.x
+  = id
+  2
+  2
+  3
+  3
+  1
+  1
+  rows 6
+>>> 9456d89b s1 SELECT id FROM q ORDER BY HOUR(t), id
+# id long(11) charset 63 from test.q
+  = id
+  2
+  2
+  3
+  3
+  1
+  1
+  rows 6
+>>> 3e8849ff s1 SELECT id, DATE(t) = '2024-03-01' AS is_march FROM x ORDER BY id
+# id long(11) charset 63 from test.x
+# is_march longlong(1) charset 63 binary
+  = id | is_march
+  1 | 0
+  1 | 0
+  2 | 1
+  2 | 1
+  3 | 1
+  3 | 1
+  rows 6
+>>> 213f8d24 s1 SELECT id, DATE(t) = '2024-03-01' AS is_march FROM q ORDER BY id
+# id long(11) charset 63 from test.q
+# is_march longlong(1) charset 63 binary
+  = id | is_march
+  1 | 0
+  1 | 0
+  2 | 1
+  2 | 1
+  3 | 1
+  3 | 1
+  rows 6
+>>> ea6ce869 s1 SELECT id FROM x WHERE DATE(t) <> '2024-03-01' ORDER BY id
+# id long(11) charset 63 from test.x
+  = id
+  1
+  1
+  rows 2
+>>> 79faedee s1 SELECT id FROM q WHERE DATE(t) <> '2024-03-01' ORDER BY id
+# id long(11) charset 63 from test.q
+  = id
+  1
+  1
+  rows 2
+>>> 09f2d4ca s1 CREATE TABLE copy AS SELECT id, DATE(t) AS day, d / n AS each_one FROM x
+  ok 6 Records: 6  Duplicates: 0  Warnings: 6
+  note 1265 Data truncated for column 'each_one' at row 1
+  note 1265 Data truncated for column 'each_one' at row 2
+  note 1265 Data truncated for column 'each_one' at row 3
+  note 1265 Data truncated for column 'each_one' at row 4
+  note 1265 Data truncated for column 'each_one' at row 5
+  note 1265 Data truncated for column 'each_one' at row 6
+>>> de2d2d65 s1 CREATE TABLE copy2 AS SELECT id, DATE(t) AS day, d / n AS each_one FROM q
+  ok 6 Records: 6  Duplicates: 0  Warnings: 6
+  note 1265 Data truncated for column 'each_one' at row 1
+  note 1265 Data truncated for column 'each_one' at row 2
+  note 1265 Data truncated for column 'each_one' at row 3
+  note 1265 Data truncated for column 'each_one' at row 4
+  note 1265 Data truncated for column 'each_one' at row 5
+  note 1265 Data truncated for column 'each_one' at row 6
+>>> ad2abd15 s1 SELECT * FROM copy ORDER BY id
+# id long(11) charset 63 from test.copy
+# day date(10) charset 63 binary from test.copy
+# each_one newdecimal(16,6) charset 63 from test.copy
+  = id | day | each_one
+  1 | 2024-02-29 | 3.333333
+  1 | 2024-02-29 | 3.333333
+  2 | 2024-03-01 | 6.666667
+  2 | 2024-03-01 | 6.666667
+  3 | 2024-03-01 | 14.285714
+  3 | 2024-03-01 | 14.285714
+  rows 6
+>>> 3b6f9235 s1 SELECT * FROM copy2 ORDER BY id
+# id long(11) charset 63 from test.copy2
+# day date(10) charset 63 binary from test.copy2
+# each_one newdecimal(16,6) charset 63 from test.copy2
+  = id | day | each_one
+  1 | 2024-02-29 | 3.333333
+  1 | 2024-02-29 | 3.333333
+  2 | 2024-03-01 | 6.666667
+  2 | 2024-03-01 | 6.666667
+  3 | 2024-03-01 | 14.285714
+  3 | 2024-03-01 | 14.285714
+  rows 6
+>>> c7b2b008 s1 CREATE TABLE person (id INT, nick VARCHAR(20), name VARCHAR(20), shown VARCHAR(20) AS (IFNULL(nick, 
+  ok 0
+>>> cc06f737 s1 CREATE TABLE post (id INT, author INT)
+  ok 0
+>>> bdcd4070 s1 INSERT INTO person (id, nick) VALUES (1, 'a'), (2, NULL)
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 78c4618c s1 INSERT INTO post VALUES (1, 1), (2, 2), (3, 3)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> f5306a90 s1 SELECT post.id, IFNULL(nick, 'nobody') AS shown FROM post LEFT JOIN person ON person.id = author ORD
+# id long(11) charset 63 from test.post
+# shown var_string(80) charset 255 not_null
+  = id | shown
+  1 | a
+  2 | nobody
+  3 | nobody
+  rows 3
+>>> 0c8f002c s1 SELECT IFNULL(nick, 'nobody') AS who, COUNT(*) FROM post LEFT JOIN person ON person.id = author GROU
+# who var_string(80) charset 255 not_null
+# COUNT(*) longlong(21) charset 63 not_null
+  = who | COUNT(*)
+  a | 1
+  nobody | 2
+  rows 2
+>>> 1ad6e0ce s1 SELECT post.id FROM post LEFT JOIN person ON person.id = author WHERE IFNULL(nick, 'nobody') = 'nobo
+# id long(11) charset 63 from test.post
+  = id
+  2
+  rows 1
+>>> 2e3e7e2d s1 SELECT post.id FROM post LEFT JOIN person ON person.id = author WHERE IFNULL(nick, 'nobody') <> 'a' 
+# id long(11) charset 63 from test.post
+  = id
+  2
+  3
+  rows 2
+>>> 093e45be s1 SELECT post.id FROM post LEFT JOIN person IGNORE INDEX (shown) ON person.id = author WHERE IFNULL(ni
+# id long(11) charset 63 from test.post
+  = id
+  2
+  3
+  rows 2
+>>> 85967618 s1 ALTER TABLE person DROP KEY shown
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 1bd6e261 s1 SELECT post.id FROM post LEFT JOIN person ON person.id = author WHERE IFNULL(nick, 'nobody') = 'nobo
+# id long(11) charset 63 from test.post
+  = id
+  2
+  3
+  rows 2

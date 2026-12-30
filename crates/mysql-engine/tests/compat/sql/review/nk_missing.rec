@@ -1,0 +1,1410 @@
+>>> 65fe2822 s1 CREATE TABLE a (id INT)
+  ok 0
+>>> e531b145 s1 CREATE TABLE x (id INT, i INT, s VARCHAR(10), g INT AS (COALESCE(i, 0)) VIRTUAL, h VARCHAR(12) AS (I
+  ok 0
+>>> fad324fc s1 CREATE TABLE q (id INT, i INT, s VARCHAR(10))
+  ok 0
+>>> 3012802c s1 INSERT INTO a VALUES (1), (2), (3), (4)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 81eb22b4 s1 INSERT INTO x (id, i, s) VALUES (1, 0, 'a'), (2, NULL, NULL), (3, 5, 'b')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 21a3231f s1 INSERT INTO q VALUES (1, 0, 'a'), (2, NULL, NULL), (3, 5, 'b')
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 7680c73a s1 INSERT INTO a SELECT * FROM a WHERE id < 5
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> c0e1cfb2 s1 INSERT INTO x SELECT * FROM x WHERE id < 5
+  error 3105 HY000 The value specified for generated column 'g' in table 'x' is not allowed.
+>>> 8fdabb3a s1 INSERT INTO q SELECT * FROM q WHERE id < 5
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 65c09404 s1 ANALYZE TABLE a, x, q
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.a | analyze | status | OK
+  test.x | analyze | status | OK
+  test.q | analyze | status | OK
+  rows 3
+>>> fa9fb222 s1 SELECT a.id, x.id FROM a LEFT JOIN x ON x.id = a.id WHERE COALESCE(i, 0) = 0 ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  1 | 1
+  1 | 1
+  2 | 2
+  2 | 2
+  rows 4
+>>> c7af56f3 s1 SELECT a.id, x.id FROM x RIGHT JOIN a ON x.id = a.id AND COALESCE(i, 0) = 0 ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  1 | 1
+  1 | 1
+  2 | 2
+  2 | 2
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 8
+>>> 2b19d90f s1 SELECT a.id, q.id FROM a LEFT JOIN q ON q.id = a.id WHERE COALESCE(i, 0) = 0 ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  1 | 1
+  1 | 1
+  1 | 1
+  1 | 1
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  4 | \N
+  4 | \N
+  rows 10
+>>> 63f688f2 s1 SELECT a.id, q.id FROM q RIGHT JOIN a ON q.id = a.id AND COALESCE(i, 0) = 0 ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  1 | 1
+  1 | 1
+  1 | 1
+  1 | 1
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 12
+>>> 1a6d4a4b s1 SELECT a.id, x.id FROM a LEFT JOIN x ON x.id = a.id WHERE COALESCE(i, 0) + 1 = 1 ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  1 | 1
+  1 | 1
+  2 | 2
+  2 | 2
+  rows 4
+>>> 870003ea s1 SELECT a.id, x.id FROM x RIGHT JOIN a ON x.id = a.id AND COALESCE(i, 0) + 1 = 1 ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  1 | 1
+  1 | 1
+  2 | 2
+  2 | 2
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 8
+>>> 3b3b2f96 s1 SELECT a.id, q.id FROM a LEFT JOIN q ON q.id = a.id WHERE COALESCE(i, 0) + 1 = 1 ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  1 | 1
+  1 | 1
+  1 | 1
+  1 | 1
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  4 | \N
+  4 | \N
+  rows 10
+>>> 23c644fb s1 SELECT a.id, q.id FROM q RIGHT JOIN a ON q.id = a.id AND COALESCE(i, 0) + 1 = 1 ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  1 | 1
+  1 | 1
+  1 | 1
+  1 | 1
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 12
+>>> ade8bea5 s1 SELECT a.id, x.id FROM a LEFT JOIN x ON x.id = a.id WHERE IFNULL(s, 'none') = 'none' ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  2 | 2
+  2 | 2
+  rows 2
+>>> 4b30e25c s1 SELECT a.id, x.id FROM x RIGHT JOIN a ON x.id = a.id AND IFNULL(s, 'none') = 'none' ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  1 | \N
+  1 | \N
+  2 | 2
+  2 | 2
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 8
+>>> f6f42e50 s1 SELECT a.id, q.id FROM a LEFT JOIN q ON q.id = a.id WHERE IFNULL(s, 'none') = 'none' ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  4 | \N
+  4 | \N
+  rows 6
+>>> 85ab4595 s1 SELECT a.id, q.id FROM q RIGHT JOIN a ON q.id = a.id AND IFNULL(s, 'none') = 'none' ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  1 | \N
+  1 | \N
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 10
+>>> 56df89a1 s1 SELECT a.id, x.id FROM a LEFT JOIN x ON x.id = a.id WHERE (i IS NULL) = 1 ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  2 | 2
+  2 | 2
+  rows 2
+>>> b9bc9682 s1 SELECT a.id, x.id FROM x RIGHT JOIN a ON x.id = a.id AND (i IS NULL) = 1 ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  1 | \N
+  1 | \N
+  2 | 2
+  2 | 2
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 8
+>>> 881c320e s1 SELECT a.id, q.id FROM a LEFT JOIN q ON q.id = a.id WHERE (i IS NULL) = 1 ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  4 | \N
+  4 | \N
+  rows 6
+>>> cb270751 s1 SELECT a.id, q.id FROM q RIGHT JOIN a ON q.id = a.id AND (i IS NULL) = 1 ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  1 | \N
+  1 | \N
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 10
+>>> 23c8c11a s1 SELECT a.id, x.id FROM a LEFT JOIN x ON x.id = a.id WHERE i IS NULL ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  2 | 2
+  2 | 2
+  4 | \N
+  4 | \N
+  rows 4
+>>> 00bfe291 s1 SELECT a.id, x.id FROM x RIGHT JOIN a ON x.id = a.id AND i IS NULL ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  1 | \N
+  1 | \N
+  2 | 2
+  2 | 2
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 8
+>>> 8406a8b5 s1 SELECT a.id, q.id FROM a LEFT JOIN q ON q.id = a.id WHERE i IS NULL ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  4 | \N
+  4 | \N
+  rows 6
+>>> f8fbb64a s1 SELECT a.id, q.id FROM q RIGHT JOIN a ON q.id = a.id AND i IS NULL ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  1 | \N
+  1 | \N
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 10
+>>> d568338a s1 SELECT a.id, x.id FROM a LEFT JOIN x ON x.id = a.id WHERE (CASE WHEN i > 1 THEN 1 ELSE 0 END) = 0 OR
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  1 | 1
+  1 | 1
+  2 | 2
+  2 | 2
+  rows 4
+>>> d7fbd781 s1 SELECT a.id, x.id FROM x RIGHT JOIN a ON x.id = a.id AND (CASE WHEN i > 1 THEN 1 ELSE 0 END) = 0 ORD
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  1 | 1
+  1 | 1
+  2 | 2
+  2 | 2
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 8
+>>> 56ced55d s1 SELECT a.id, q.id FROM a LEFT JOIN q ON q.id = a.id WHERE (CASE WHEN i > 1 THEN 1 ELSE 0 END) = 0 OR
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  1 | 1
+  1 | 1
+  1 | 1
+  1 | 1
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  4 | \N
+  4 | \N
+  rows 10
+>>> 72e2abba s1 SELECT a.id, q.id FROM q RIGHT JOIN a ON q.id = a.id AND (CASE WHEN i > 1 THEN 1 ELSE 0 END) = 0 ORD
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  1 | 1
+  1 | 1
+  1 | 1
+  1 | 1
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 12
+>>> b29e3023 s1 SELECT a.id, x.id FROM a LEFT JOIN x ON x.id = a.id WHERE CONCAT_WS('-', 'a', s) = 'a' ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  2 | 2
+  2 | 2
+  rows 2
+>>> 4917bace s1 SELECT a.id, x.id FROM x RIGHT JOIN a ON x.id = a.id AND CONCAT_WS('-', 'a', s) = 'a' ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  1 | \N
+  1 | \N
+  2 | 2
+  2 | 2
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 8
+>>> 59b62e02 s1 SELECT a.id, q.id FROM a LEFT JOIN q ON q.id = a.id WHERE CONCAT_WS('-', 'a', s) = 'a' ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  4 | \N
+  4 | \N
+  rows 6
+>>> 02458ff3 s1 SELECT a.id, q.id FROM q RIGHT JOIN a ON q.id = a.id AND CONCAT_WS('-', 'a', s) = 'a' ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  1 | \N
+  1 | \N
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 10
+>>> 2be1f584 s1 SELECT a.id, x.id FROM a LEFT JOIN x ON x.id = a.id WHERE COALESCE(i, 0) + 1 IN (1, 2) ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  1 | 1
+  1 | 1
+  2 | 2
+  2 | 2
+  rows 4
+>>> 3827d5c1 s1 SELECT a.id, x.id FROM x RIGHT JOIN a ON x.id = a.id AND COALESCE(i, 0) + 1 IN (1, 2) ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  1 | 1
+  1 | 1
+  2 | 2
+  2 | 2
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 8
+>>> 3d2d4a15 s1 SELECT a.id, q.id FROM a LEFT JOIN q ON q.id = a.id WHERE COALESCE(i, 0) + 1 IN (1, 2) ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  1 | 1
+  1 | 1
+  1 | 1
+  1 | 1
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  4 | \N
+  4 | \N
+  rows 10
+>>> 4075dff4 s1 SELECT a.id, q.id FROM q RIGHT JOIN a ON q.id = a.id AND COALESCE(i, 0) + 1 IN (1, 2) ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  1 | 1
+  1 | 1
+  1 | 1
+  1 | 1
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 12
+>>> 63edd196 s1 SELECT a.id, x.id FROM a LEFT JOIN x ON x.id = a.id WHERE COALESCE(i, 0) + 1 IS NULL ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  rows 0
+>>> 39c323df s1 SELECT a.id, x.id FROM x RIGHT JOIN a ON x.id = a.id AND COALESCE(i, 0) + 1 IS NULL ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  1 | \N
+  1 | \N
+  2 | \N
+  2 | \N
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 8
+>>> 4e4af073 s1 SELECT a.id, q.id FROM a LEFT JOIN q ON q.id = a.id WHERE COALESCE(i, 0) + 1 IS NULL ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  rows 0
+>>> 3c4da906 s1 SELECT a.id, q.id FROM q RIGHT JOIN a ON q.id = a.id AND COALESCE(i, 0) + 1 IS NULL ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  1 | \N
+  1 | \N
+  2 | \N
+  2 | \N
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 8
+>>> c9d0919f s1 SELECT a.id, x.id FROM a LEFT JOIN x ON x.id = a.id WHERE IFNULL(s, 'none') IS NULL ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  rows 0
+>>> 7d7b3c88 s1 SELECT a.id, x.id FROM x RIGHT JOIN a ON x.id = a.id AND IFNULL(s, 'none') IS NULL ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.x
+  = id | id
+  1 | \N
+  1 | \N
+  2 | \N
+  2 | \N
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 8
+>>> 72ee5ebc s1 SELECT a.id, q.id FROM a LEFT JOIN q ON q.id = a.id WHERE IFNULL(s, 'none') IS NULL ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  rows 0
+>>> 36ca798f s1 SELECT a.id, q.id FROM q RIGHT JOIN a ON q.id = a.id AND IFNULL(s, 'none') IS NULL ORDER BY a.id
+# id long(11) charset 63 from test.a
+# id long(11) charset 63 from test.q
+  = id | id
+  1 | \N
+  1 | \N
+  2 | \N
+  2 | \N
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  rows 8
+>>> ad8f079f s1 SELECT a.id, COALESCE(i, 0) AS v FROM a LEFT JOIN x ON x.id = a.id ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v longlong(11) charset 63 not_null
+  = id | v
+  1 | 0
+  1 | 0
+  2 | 0
+  2 | 0
+  3 | 5
+  3 | 5
+  4 | 0
+  4 | 0
+  rows 8
+>>> 25ceca72 s1 SELECT COALESCE(i, 0) AS v, COUNT(*) FROM a LEFT JOIN x ON x.id = a.id GROUP BY COALESCE(i, 0) ORDER
+# v longlong(11) charset 63 not_null
+# COUNT(*) longlong(21) charset 63 not_null
+  = v | COUNT(*)
+  0 | 6
+  5 | 2
+  rows 2
+>>> ead962a8 s1 SELECT SUM(COALESCE(i, 0) = COALESCE(i, 0)) FROM a LEFT JOIN x ON x.id = a.id
+# SUM(COALESCE(i, 0) = COALESCE(i, 0)) newdecimal(24) charset 63 binary
+  = SUM(COALESCE(i, 0) = COALESCE(i, 0))
+  8
+  rows 1
+>>> 8a77067f s1 SELECT a.id FROM a LEFT JOIN x ON x.id = a.id ORDER BY COALESCE(i, 0), a.id
+# id long(11) charset 63 from test.a
+  = id
+  1
+  1
+  2
+  2
+  4
+  4
+  3
+  3
+  rows 8
+>>> 627bc66d s1 SELECT a.id, (SELECT COALESCE(i, 0) FROM x WHERE x.id = a.id) AS v FROM a ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v longlong(11) charset 63 binary
+  = id | v
+  1 | 0
+  1 | 0
+  2 | 0
+  2 | 0
+  3 | 5
+  3 | 5
+  4 | \N
+  4 | \N
+  rows 8
+>>> 1ed71c55 s1 SELECT a.id, COALESCE(i, 0) AS v FROM a LEFT JOIN q ON q.id = a.id ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v longlong(11) charset 63 not_null
+  = id | v
+  1 | 0
+  1 | 0
+  1 | 0
+  1 | 0
+  2 | 0
+  2 | 0
+  2 | 0
+  2 | 0
+  3 | 5
+  3 | 5
+  3 | 5
+  3 | 5
+  4 | 0
+  4 | 0
+  rows 14
+>>> 6b797ec4 s1 SELECT COALESCE(i, 0) AS v, COUNT(*) FROM a LEFT JOIN q ON q.id = a.id GROUP BY COALESCE(i, 0) ORDER
+# v longlong(11) charset 63 not_null
+# COUNT(*) longlong(21) charset 63 not_null
+  = v | COUNT(*)
+  0 | 10
+  5 | 4
+  rows 2
+>>> 04ea5bfa s1 SELECT SUM(COALESCE(i, 0) = COALESCE(i, 0)) FROM a LEFT JOIN q ON q.id = a.id
+# SUM(COALESCE(i, 0) = COALESCE(i, 0)) newdecimal(24) charset 63 binary
+  = SUM(COALESCE(i, 0) = COALESCE(i, 0))
+  14
+  rows 1
+>>> 74c54061 s1 SELECT a.id FROM a LEFT JOIN q ON q.id = a.id ORDER BY COALESCE(i, 0), a.id
+# id long(11) charset 63 from test.a
+  = id
+  1
+  1
+  1
+  1
+  2
+  2
+  2
+  2
+  4
+  4
+  3
+  3
+  3
+  3
+  rows 14
+>>> beeb2829 s1 SELECT a.id, (SELECT COALESCE(i, 0) FROM q WHERE q.id = a.id) AS v FROM a ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v longlong(11) charset 63 binary
+  = id | v
+  error 1242 21000 Subquery returns more than 1 row
+>>> 98e71385 s1 SELECT a.id, COALESCE(i, 0) + 1 AS v FROM a LEFT JOIN x ON x.id = a.id ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v longlong(12) charset 63 not_null
+  = id | v
+  1 | 1
+  1 | 1
+  2 | 1
+  2 | 1
+  3 | 6
+  3 | 6
+  4 | 1
+  4 | 1
+  rows 8
+>>> 7ce6f9d2 s1 SELECT COALESCE(i, 0) + 1 AS v, COUNT(*) FROM a LEFT JOIN x ON x.id = a.id GROUP BY COALESCE(i, 0) +
+# v longlong(12) charset 63 not_null
+# COUNT(*) longlong(21) charset 63 not_null
+  = v | COUNT(*)
+  1 | 6
+  6 | 2
+  rows 2
+>>> fd06f530 s1 SELECT SUM(COALESCE(i, 0) + 1 = COALESCE(i, 0) + 1) FROM a LEFT JOIN x ON x.id = a.id
+# SUM(COALESCE(i, 0) + 1 = COALESCE(i, 0) + 1) newdecimal(24) charset 63 binary
+  = SUM(COALESCE(i, 0) + 1 = COALESCE(i, 0) + 1)
+  8
+  rows 1
+>>> c29f3aa5 s1 SELECT a.id FROM a LEFT JOIN x ON x.id = a.id ORDER BY COALESCE(i, 0) + 1, a.id
+# id long(11) charset 63 from test.a
+  = id
+  1
+  1
+  2
+  2
+  4
+  4
+  3
+  3
+  rows 8
+>>> f2a5a21b s1 SELECT a.id, (SELECT COALESCE(i, 0) + 1 FROM x WHERE x.id = a.id) AS v FROM a ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v longlong(12) charset 63 binary
+  = id | v
+  1 | 1
+  1 | 1
+  2 | 1
+  2 | 1
+  3 | 6
+  3 | 6
+  4 | \N
+  4 | \N
+  rows 8
+>>> bb5e2993 s1 SELECT a.id, COALESCE(i, 0) + 1 AS v FROM a LEFT JOIN q ON q.id = a.id ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v longlong(12) charset 63 not_null
+  = id | v
+  1 | 1
+  1 | 1
+  1 | 1
+  1 | 1
+  2 | 1
+  2 | 1
+  2 | 1
+  2 | 1
+  3 | 6
+  3 | 6
+  3 | 6
+  3 | 6
+  4 | 1
+  4 | 1
+  rows 14
+>>> 06853cd0 s1 SELECT COALESCE(i, 0) + 1 AS v, COUNT(*) FROM a LEFT JOIN q ON q.id = a.id GROUP BY COALESCE(i, 0) +
+# v longlong(12) charset 63 not_null
+# COUNT(*) longlong(21) charset 63 not_null
+  = v | COUNT(*)
+  1 | 10
+  6 | 4
+  rows 2
+>>> ea364502 s1 SELECT SUM(COALESCE(i, 0) + 1 = COALESCE(i, 0) + 1) FROM a LEFT JOIN q ON q.id = a.id
+# SUM(COALESCE(i, 0) + 1 = COALESCE(i, 0) + 1) newdecimal(24) charset 63 binary
+  = SUM(COALESCE(i, 0) + 1 = COALESCE(i, 0) + 1)
+  14
+  rows 1
+>>> d44843fb s1 SELECT a.id FROM a LEFT JOIN q ON q.id = a.id ORDER BY COALESCE(i, 0) + 1, a.id
+# id long(11) charset 63 from test.a
+  = id
+  1
+  1
+  1
+  1
+  2
+  2
+  2
+  2
+  4
+  4
+  3
+  3
+  3
+  3
+  rows 14
+>>> 19a5753f s1 SELECT a.id, (SELECT COALESCE(i, 0) + 1 FROM q WHERE q.id = a.id) AS v FROM a ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v longlong(12) charset 63 binary
+  = id | v
+  error 1242 21000 Subquery returns more than 1 row
+>>> 67718ebc s1 SELECT a.id, IFNULL(s, 'none') AS v FROM a LEFT JOIN x ON x.id = a.id ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v var_string(40) charset 255 not_null
+  = id | v
+  1 | a
+  1 | a
+  2 | none
+  2 | none
+  3 | b
+  3 | b
+  4 | none
+  4 | none
+  rows 8
+>>> 81f621c6 s1 SELECT IFNULL(s, 'none') AS v, COUNT(*) FROM a LEFT JOIN x ON x.id = a.id GROUP BY IFNULL(s, 'none')
+# v var_string(40) charset 255 not_null
+# COUNT(*) longlong(21) charset 63 not_null
+  = v | COUNT(*)
+  a | 2
+  b | 2
+  none | 4
+  rows 3
+>>> 3d2720cc s1 SELECT SUM(IFNULL(s, 'none') = IFNULL(s, 'none')) FROM a LEFT JOIN x ON x.id = a.id
+# SUM(IFNULL(s, 'none') = IFNULL(s, 'none')) newdecimal(24) charset 63 binary
+  = SUM(IFNULL(s, 'none') = IFNULL(s, 'none'))
+  8
+  rows 1
+>>> 51d6f9d6 s1 SELECT a.id FROM a LEFT JOIN x ON x.id = a.id ORDER BY IFNULL(s, 'none'), a.id
+# id long(11) charset 63 from test.a
+  = id
+  1
+  1
+  3
+  3
+  2
+  2
+  4
+  4
+  rows 8
+>>> dedac798 s1 SELECT a.id, (SELECT IFNULL(s, 'none') FROM x WHERE x.id = a.id) AS v FROM a ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v var_string(40,31) charset 255
+  = id | v
+  1 | a
+  1 | a
+  2 | none
+  2 | none
+  3 | b
+  3 | b
+  4 | \N
+  4 | \N
+  rows 8
+>>> 515b992e s1 SELECT a.id, IFNULL(s, 'none') AS v FROM a LEFT JOIN q ON q.id = a.id ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v var_string(40) charset 255 not_null
+  = id | v
+  1 | a
+  1 | a
+  1 | a
+  1 | a
+  2 | none
+  2 | none
+  2 | none
+  2 | none
+  3 | b
+  3 | b
+  3 | b
+  3 | b
+  4 | none
+  4 | none
+  rows 14
+>>> ff2febb8 s1 SELECT IFNULL(s, 'none') AS v, COUNT(*) FROM a LEFT JOIN q ON q.id = a.id GROUP BY IFNULL(s, 'none')
+# v var_string(40) charset 255 not_null
+# COUNT(*) longlong(21) charset 63 not_null
+  = v | COUNT(*)
+  a | 4
+  b | 4
+  none | 6
+  rows 3
+>>> f722351e s1 SELECT SUM(IFNULL(s, 'none') = IFNULL(s, 'none')) FROM a LEFT JOIN q ON q.id = a.id
+# SUM(IFNULL(s, 'none') = IFNULL(s, 'none')) newdecimal(24) charset 63 binary
+  = SUM(IFNULL(s, 'none') = IFNULL(s, 'none'))
+  14
+  rows 1
+>>> 1fd44504 s1 SELECT a.id FROM a LEFT JOIN q ON q.id = a.id ORDER BY IFNULL(s, 'none'), a.id
+# id long(11) charset 63 from test.a
+  = id
+  1
+  1
+  1
+  1
+  3
+  3
+  3
+  3
+  2
+  2
+  2
+  2
+  4
+  4
+  rows 14
+>>> 9fd0cfdc s1 SELECT a.id, (SELECT IFNULL(s, 'none') FROM q WHERE q.id = a.id) AS v FROM a ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v var_string(40,31) charset 255
+  = id | v
+  error 1242 21000 Subquery returns more than 1 row
+>>> 3894b134 s1 SELECT a.id, i IS NULL AS v FROM a LEFT JOIN x ON x.id = a.id ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v long(1) charset 63 not_null
+  = id | v
+  1 | 0
+  1 | 0
+  2 | 1
+  2 | 1
+  3 | 0
+  3 | 0
+  4 | 1
+  4 | 1
+  rows 8
+>>> 4572399a s1 SELECT i IS NULL AS v, COUNT(*) FROM a LEFT JOIN x ON x.id = a.id GROUP BY i IS NULL ORDER BY v
+# v long(1) charset 63 not_null
+# COUNT(*) longlong(21) charset 63 not_null
+  = v | COUNT(*)
+  0 | 4
+  1 | 4
+  rows 2
+>>> 24c953c0 s1 SELECT SUM(i IS NULL = i IS NULL) FROM a LEFT JOIN x ON x.id = a.id
+# SUM(i IS NULL = i IS NULL) newdecimal(24) charset 63 binary
+  = SUM(i IS NULL = i IS NULL)
+  4
+  rows 1
+>>> 6c05232e s1 SELECT a.id FROM a LEFT JOIN x ON x.id = a.id ORDER BY i IS NULL, a.id
+# id long(11) charset 63 from test.a
+  = id
+  1
+  1
+  3
+  3
+  2
+  2
+  4
+  4
+  rows 8
+>>> 4db9d5d0 s1 SELECT a.id, (SELECT i IS NULL FROM x WHERE x.id = a.id) AS v FROM a ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v longlong(1) charset 63 binary
+  = id | v
+  1 | 0
+  1 | 0
+  2 | 1
+  2 | 1
+  3 | 0
+  3 | 0
+  4 | \N
+  4 | \N
+  rows 8
+>>> 3badf046 s1 SELECT a.id, i IS NULL AS v FROM a LEFT JOIN q ON q.id = a.id ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v long(1) charset 63 not_null
+  = id | v
+  1 | 0
+  1 | 0
+  1 | 0
+  1 | 0
+  2 | 1
+  2 | 1
+  2 | 1
+  2 | 1
+  3 | 0
+  3 | 0
+  3 | 0
+  3 | 0
+  4 | 1
+  4 | 1
+  rows 14
+>>> 72e624b4 s1 SELECT i IS NULL AS v, COUNT(*) FROM a LEFT JOIN q ON q.id = a.id GROUP BY i IS NULL ORDER BY v
+# v long(1) charset 63 not_null
+# COUNT(*) longlong(21) charset 63 not_null
+  = v | COUNT(*)
+  0 | 8
+  1 | 6
+  rows 2
+>>> 1bb9fe12 s1 SELECT SUM(i IS NULL = i IS NULL) FROM a LEFT JOIN q ON q.id = a.id
+# SUM(i IS NULL = i IS NULL) newdecimal(24) charset 63 binary
+  = SUM(i IS NULL = i IS NULL)
+  6
+  rows 1
+>>> 9629b76c s1 SELECT a.id FROM a LEFT JOIN q ON q.id = a.id ORDER BY i IS NULL, a.id
+# id long(11) charset 63 from test.a
+  = id
+  1
+  1
+  1
+  1
+  3
+  3
+  3
+  3
+  2
+  2
+  2
+  2
+  4
+  4
+  rows 14
+>>> 8dd14df4 s1 SELECT a.id, (SELECT i IS NULL FROM q WHERE q.id = a.id) AS v FROM a ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v longlong(1) charset 63 binary
+  = id | v
+  error 1242 21000 Subquery returns more than 1 row
+>>> 6354a8b4 s1 SELECT a.id, CASE WHEN i > 1 THEN 1 ELSE 0 END AS v FROM a LEFT JOIN x ON x.id = a.id ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v long(2) charset 63 not_null
+  = id | v
+  1 | 0
+  1 | 0
+  2 | 0
+  2 | 0
+  3 | 1
+  3 | 1
+  4 | 0
+  4 | 0
+  rows 8
+>>> 7e91e1c2 s1 SELECT CASE WHEN i > 1 THEN 1 ELSE 0 END AS v, COUNT(*) FROM a LEFT JOIN x ON x.id = a.id GROUP BY C
+# v long(2) charset 63 not_null
+# COUNT(*) longlong(21) charset 63 not_null
+  = v | COUNT(*)
+  0 | 6
+  1 | 2
+  rows 2
+>>> 7416e7f8 s1 SELECT SUM(CASE WHEN i > 1 THEN 1 ELSE 0 END = CASE WHEN i > 1 THEN 1 ELSE 0 END) FROM a LEFT JOIN x
+# SUM(CASE WHEN i > 1 THEN 1 ELSE 0 END = CASE WHEN i > 1 THEN 1 ELSE 0 END) newdecimal(24) charset 63 binary
+  = SUM(CASE WHEN i > 1 THEN 1 ELSE 0 END = CASE WHEN i > 1 THEN 1 ELSE 0 END)
+  8
+  rows 1
+>>> 68dba57e s1 SELECT a.id FROM a LEFT JOIN x ON x.id = a.id ORDER BY CASE WHEN i > 1 THEN 1 ELSE 0 END, a.id
+# id long(11) charset 63 from test.a
+  = id
+  1
+  1
+  2
+  2
+  4
+  4
+  3
+  3
+  rows 8
+>>> 977b0210 s1 SELECT a.id, (SELECT CASE WHEN i > 1 THEN 1 ELSE 0 END FROM x WHERE x.id = a.id) AS v FROM a ORDER B
+# id long(11) charset 63 from test.a
+# v longlong(2) charset 63 binary
+  = id | v
+  1 | 0
+  1 | 0
+  2 | 0
+  2 | 0
+  3 | 1
+  3 | 1
+  4 | \N
+  4 | \N
+  rows 8
+>>> 666de7c6 s1 SELECT a.id, CASE WHEN i > 1 THEN 1 ELSE 0 END AS v FROM a LEFT JOIN q ON q.id = a.id ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v long(2) charset 63 not_null
+  = id | v
+  1 | 0
+  1 | 0
+  1 | 0
+  1 | 0
+  2 | 0
+  2 | 0
+  2 | 0
+  2 | 0
+  3 | 1
+  3 | 1
+  3 | 1
+  3 | 1
+  4 | 0
+  4 | 0
+  rows 14
+>>> bf81d4c4 s1 SELECT CASE WHEN i > 1 THEN 1 ELSE 0 END AS v, COUNT(*) FROM a LEFT JOIN q ON q.id = a.id GROUP BY C
+# v long(2) charset 63 not_null
+# COUNT(*) longlong(21) charset 63 not_null
+  = v | COUNT(*)
+  0 | 10
+  1 | 4
+  rows 2
+>>> cba5f44a s1 SELECT SUM(CASE WHEN i > 1 THEN 1 ELSE 0 END = CASE WHEN i > 1 THEN 1 ELSE 0 END) FROM a LEFT JOIN q
+# SUM(CASE WHEN i > 1 THEN 1 ELSE 0 END = CASE WHEN i > 1 THEN 1 ELSE 0 END) newdecimal(24) charset 63 binary
+  = SUM(CASE WHEN i > 1 THEN 1 ELSE 0 END = CASE WHEN i > 1 THEN 1 ELSE 0 END)
+  14
+  rows 1
+>>> 8c13a054 s1 SELECT a.id FROM a LEFT JOIN q ON q.id = a.id ORDER BY CASE WHEN i > 1 THEN 1 ELSE 0 END, a.id
+# id long(11) charset 63 from test.a
+  = id
+  1
+  1
+  1
+  1
+  2
+  2
+  2
+  2
+  4
+  4
+  3
+  3
+  3
+  3
+  rows 14
+>>> e5ee3e34 s1 SELECT a.id, (SELECT CASE WHEN i > 1 THEN 1 ELSE 0 END FROM q WHERE q.id = a.id) AS v FROM a ORDER B
+# id long(11) charset 63 from test.a
+# v longlong(2) charset 63 binary
+  = id | v
+  error 1242 21000 Subquery returns more than 1 row
+>>> c677ed1f s1 SELECT a.id, CONCAT_WS('-', 'a', s) AS v FROM a LEFT JOIN x ON x.id = a.id ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v var_string(48) charset 255
+  = id | v
+  1 | a-a
+  1 | a-a
+  2 | a
+  2 | a
+  3 | a-b
+  3 | a-b
+  4 | a
+  4 | a
+  rows 8
+>>> 72a4f572 s1 SELECT CONCAT_WS('-', 'a', s) AS v, COUNT(*) FROM a LEFT JOIN x ON x.id = a.id GROUP BY CONCAT_WS('-
+# v var_string(48) charset 255
+# COUNT(*) longlong(21) charset 63 not_null
+  = v | COUNT(*)
+  a | 4
+  a-a | 2
+  a-b | 2
+  rows 3
+>>> 7705a0e8 s1 SELECT SUM(CONCAT_WS('-', 'a', s) = CONCAT_WS('-', 'a', s)) FROM a LEFT JOIN x ON x.id = a.id
+# SUM(CONCAT_WS('-', 'a', s) = CONCAT_WS('-', 'a', s)) newdecimal(24) charset 63 binary
+  = SUM(CONCAT_WS('-', 'a', s) = CONCAT_WS('-', 'a', s))
+  8
+  rows 1
+>>> a1ef4c67 s1 SELECT a.id FROM a LEFT JOIN x ON x.id = a.id ORDER BY CONCAT_WS('-', 'a', s), a.id
+# id long(11) charset 63 from test.a
+  = id
+  2
+  2
+  4
+  4
+  1
+  1
+  3
+  3
+  rows 8
+>>> 9e34c78d s1 SELECT a.id, (SELECT CONCAT_WS('-', 'a', s) FROM x WHERE x.id = a.id) AS v FROM a ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v var_string(48,31) charset 255
+  = id | v
+  1 | a-a
+  1 | a-a
+  2 | a
+  2 | a
+  3 | a-b
+  3 | a-b
+  4 | \N
+  4 | \N
+  rows 8
+>>> 37c001d5 s1 SELECT a.id, CONCAT_WS('-', 'a', s) AS v FROM a LEFT JOIN q ON q.id = a.id ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v var_string(48) charset 255
+  = id | v
+  1 | a-a
+  1 | a-a
+  1 | a-a
+  1 | a-a
+  2 | a
+  2 | a
+  2 | a
+  2 | a
+  3 | a-b
+  3 | a-b
+  3 | a-b
+  3 | a-b
+  4 | a
+  4 | a
+  rows 14
+>>> 16261c34 s1 SELECT CONCAT_WS('-', 'a', s) AS v, COUNT(*) FROM a LEFT JOIN q ON q.id = a.id GROUP BY CONCAT_WS('-
+# v var_string(48) charset 255 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = v | COUNT(*)
+  a | 6
+  a-a | 4
+  a-b | 4
+  rows 3
+>>> c09e0e3a s1 SELECT SUM(CONCAT_WS('-', 'a', s) = CONCAT_WS('-', 'a', s)) FROM a LEFT JOIN q ON q.id = a.id
+# SUM(CONCAT_WS('-', 'a', s) = CONCAT_WS('-', 'a', s)) newdecimal(24) charset 63 binary
+  = SUM(CONCAT_WS('-', 'a', s) = CONCAT_WS('-', 'a', s))
+  14
+  rows 1
+>>> d09090b9 s1 SELECT a.id FROM a LEFT JOIN q ON q.id = a.id ORDER BY CONCAT_WS('-', 'a', s), a.id
+# id long(11) charset 63 from test.a
+  = id
+  2
+  2
+  2
+  2
+  4
+  4
+  1
+  1
+  1
+  1
+  3
+  3
+  3
+  3
+  rows 14
+>>> 11944849 s1 SELECT a.id, (SELECT CONCAT_WS('-', 'a', s) FROM q WHERE q.id = a.id) AS v FROM a ORDER BY a.id
+# id long(11) charset 63 from test.a
+# v var_string(48,31) charset 255
+  = id | v
+  error 1242 21000 Subquery returns more than 1 row
+>>> abd1feae s1 UPDATE a LEFT JOIN x ON x.id = a.id SET a.id = a.id + 10 WHERE COALESCE(i, 0) = 0
+  ok 4 Rows matched: 4  Changed: 4  Warnings: 0
+>>> 90d07425 s1 SELECT * FROM a
+# id long(11) charset 63 from test.a
+  = id
+  11
+  11
+  12
+  12
+  3
+  3
+  4
+  4
+  rows 8
+>>> b1a0ea86 s1 CREATE TABLE w (id INT, s VARCHAR(20), d DATE, t TIMESTAMP NULL, a INT, b INT UNSIGNED, UNIQUE KEY u
+  ok 0
+>>> 89e25475 s1 INSERT INTO w (id, s) VALUES (1, 'a'), (2, NULL), (3, NULL)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> e6040c93 s1 INSERT INTO w (id, s) VALUES (4, 'A')
+  error 1062 23000 Duplicate entry 'a' for key 'w.u'
+>>> f5b6c48b s1 INSERT INTO w (id, s) VALUES (4, 'A') ON DUPLICATE KEY UPDATE s = 'B'
+  ok 2
+>>> f0b5e7cd s1 SELECT id, s FROM w ORDER BY id
+# id long(11) charset 63 from test.w
+# s var_string(80) charset 255 from test.w
+  = id | s
+  1 | B
+  2 | \N
+  3 | \N
+  rows 3
+>>> 1dd5f206 s1 REPLACE INTO w (id, s) VALUES (5, 'b')
+  ok 2
+>>> efb5e63a s1 SELECT id, s FROM w ORDER BY id
+# id long(11) charset 63 from test.w
+# s var_string(80) charset 255 from test.w
+  = id | s
+  2 | \N
+  3 | \N
+  5 | b
+  rows 3
+>>> d75425dd s1 UPDATE w SET s = 'B' WHERE id = 2
+  error 1062 23000 Duplicate entry 'b' for key 'w.u'
+>>> 8a6e537c s1 UPDATE w SET s = 'c' WHERE LOWER(s) = 'b'
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 1c4e412b s1 SELECT id, s FROM w WHERE LOWER(s) = 'c'
+# id long(11) charset 63 from test.w
+# s var_string(80) charset 255 from test.w
+  = id | s
+  5 | c
+  rows 1
+>>> d34f2002 s1 DELETE FROM w WHERE LOWER(s) = 'c'
+  ok 1
+>>> eeb5e4a7 s1 SELECT id, s FROM w ORDER BY id
+# id long(11) charset 63 from test.w
+# s var_string(80) charset 255 from test.w
+  = id | s
+  2 | \N
+  3 | \N
+  rows 2
+>>> a3088a88 s1 ALTER TABLE w ADD KEY d1 ((WEEK(d))), ADD KEY d2 ((DAYNAME(d))), ADD KEY d4 ((DATE_FORMAT(d, '%W')))
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f16c13ab s1 ALTER TABLE w ADD KEY d3 ((DATE(t)))
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 3ad26cd5 s1 ALTER TABLE w ADD KEY d5 ((a / 3))
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> bf6fd7e5 s1 ALTER TABLE w ADD KEY d6 ((b - 1))
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> a9116e3d s1 ALTER TABLE w ADD KEY d7 ((HOUR(t)))
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 1f972f7d s1 ALTER TABLE w ADD KEY d8 ((CAST(t AS CHAR(30))))
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> f381c690 s1 ALTER TABLE w ADD KEY d9 ((CAST(d AS DATETIME) = t))
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> 213a5c26 s1 SHOW CREATE TABLE w
+# Table var_string(256,31) charset 255 not_null
+# Create Table var_string(4096,31) charset 255 not_null
+  = Table | Create Table
+  w | CREATE TABLE `w` (\n  `id` int DEFAULT NULL,\n  `s` varchar(20) DEFAULT NULL,\n  `d` date DEFAULT NULL,\n  `t` timestamp NULL DEFAULT NULL,\n  `a` int DEFAULT NULL,\n  `b` int unsigned DEFAULT NULL,\n  UNIQUE KEY `u` ((lower(`s`))),\n  KEY `d1` ((week(`d`,0))),\n  KEY `d2` ((dayname(`d`))),\n  KEY `d4` ((date_format(`d`,_utf8mb4'%W'))),\n  KEY `d3` ((cast(`t` as date))),\n  KEY `d5` (((`a` / 3))),\n  KEY `d6` (((`b` - 1))),\n  KEY `d7` ((hour(`t`))),\n  KEY `d8` ((cast(`t` as char(30) charset utf8mb4))),\n  KEY `d9` (((cast(`d` as datetime) = `t`)))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+  rows 1
+>>> 09702830 s1 SET time_zone = '+00:00'
+  ok 0
+>>> 80693eeb s1 INSERT INTO w VALUES (10, 'x', '2024-01-07', '2024-02-29 23:30:00', 10, 5)
+  ok 1
+  note 3751 Data truncated for functional index 'd5' at row 1
+>>> a9c96071 s1 SET lc_time_names = 'de_DE', default_week_format = 1, time_zone = '+02:00', div_precision_increment 
+  ok 0
+>>> 498522ef s1 INSERT INTO w VALUES (11, 'y', '2024-01-07', '2024-03-01 01:30:00', 10, 6)
+  ok 1
+  note 3751 Data truncated for functional index 'd5' at row 1
+>>> 5cf7ed68 s1 SELECT id FROM w WHERE WEEK(d) = 1 ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  10
+  11
+  rows 2
+>>> c9dd704c s1 SELECT id FROM w IGNORE INDEX (d1, d2, d3, d4, d5, d6, d7, d8, d9) WHERE WEEK(d) = 1 ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  10
+  11
+  rows 2
+>>> a8e74ffb s1 SELECT id FROM w WHERE WEEK(d) = 0 ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  rows 0
+>>> e3c7d5af s1 SELECT id FROM w IGNORE INDEX (d1, d2, d3, d4, d5, d6, d7, d8, d9) WHERE WEEK(d) = 0 ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  rows 0
+>>> e5e2eb9c s1 SELECT id FROM w WHERE DAYNAME(d) = 'Sonntag' ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  rows 0
+>>> 840d7008 s1 SELECT id FROM w IGNORE INDEX (d1, d2, d3, d4, d5, d6, d7, d8, d9) WHERE DAYNAME(d) = 'Sonntag' ORDE
+# id long(11) charset 63 from test.w
+  = id
+  10
+  11
+  rows 2
+>>> 290838d8 s1 SELECT id FROM w WHERE DAYNAME(d) = 'Sunday' ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  10
+  11
+  rows 2
+>>> 4145075c s1 SELECT id FROM w IGNORE INDEX (d1, d2, d3, d4, d5, d6, d7, d8, d9) WHERE DAYNAME(d) = 'Sunday' ORDER
+# id long(11) charset 63 from test.w
+  = id
+  rows 0
+>>> 2f50fb05 s1 SELECT id FROM w WHERE DATE(t) = '2024-03-01' ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  11
+  rows 1
+>>> 1d508ce9 s1 SELECT id FROM w IGNORE INDEX (d1, d2, d3, d4, d5, d6, d7, d8, d9) WHERE DATE(t) = '2024-03-01' ORDE
+# id long(11) charset 63 from test.w
+  = id
+  10
+  11
+  rows 2
+>>> 270f45b4 s1 SELECT id FROM w WHERE DATE(t) = '2024-02-29' ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  10
+  rows 1
+>>> 11fe7638 s1 SELECT id FROM w IGNORE INDEX (d1, d2, d3, d4, d5, d6, d7, d8, d9) WHERE DATE(t) = '2024-02-29' ORDE
+# id long(11) charset 63 from test.w
+  = id
+  rows 0
+>>> e0bbe838 s1 SELECT id FROM w WHERE a / 3 = 3.3333 ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  10
+  11
+  rows 2
+>>> 11f43884 s1 SELECT id FROM w IGNORE INDEX (d1, d2, d3, d4, d5, d6, d7, d8, d9) WHERE a / 3 = 3.3333 ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  rows 0
+>>> aed2eeea s1 SELECT id FROM w WHERE a / 3 > 3.33331 ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  rows 0
+>>> ece359ae s1 SELECT id FROM w IGNORE INDEX (d1, d2, d3, d4, d5, d6, d7, d8, d9) WHERE a / 3 > 3.33331 ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  10
+  11
+  rows 2
+>>> e3e9fcdc s1 SELECT id FROM w WHERE HOUR(t) = 23 ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  10
+  rows 1
+>>> e1aa6a40 s1 SELECT id FROM w IGNORE INDEX (d1, d2, d3, d4, d5, d6, d7, d8, d9) WHERE HOUR(t) = 23 ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  rows 0
+>>> 3738e7ce s1 SELECT id FROM w WHERE HOUR(t) = 1 ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  11
+  rows 1
+>>> 2fa4de5a s1 SELECT id FROM w IGNORE INDEX (d1, d2, d3, d4, d5, d6, d7, d8, d9) WHERE HOUR(t) = 1 ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  10
+  11
+  rows 2
+>>> 95456be1 s1 SELECT id FROM w WHERE DATE_FORMAT(d, '%W') = 'Sunday' ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  10
+  rows 1
+>>> 6460badd s1 SELECT id FROM w IGNORE INDEX (d1, d2, d3, d4, d5, d6, d7, d8, d9) WHERE DATE_FORMAT(d, '%W') = 'Sun
+# id long(11) charset 63 from test.w
+  = id
+  rows 0
+>>> 31573e8c s1 SELECT id FROM w WHERE CAST(t AS CHAR(30)) = '2024-03-01 01:30:00' ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  11
+  rows 1
+>>> eafff408 s1 SELECT id FROM w IGNORE INDEX (d1, d2, d3, d4, d5, d6, d7, d8, d9) WHERE CAST(t AS CHAR(30)) = '2024
+# id long(11) charset 63 from test.w
+  = id
+  10
+  11
+  rows 2
+>>> b68c56ff s1 SELECT id, WEEK(d), DAYNAME(d), DATE(t), a / 3, HOUR(t) FROM w WHERE id > 9 ORDER BY id
+# id long(11) charset 63 from test.w
+# WEEK(d) longlong(3) charset 63 binary
+# DAYNAME(d) var_string(40,31) charset 255
+# DATE(t) date(10) charset 63 binary
+# a / 3 newdecimal(20,8) charset 63 binary
+# HOUR(t) longlong(4) charset 63 binary
+  = id | WEEK(d) | DAYNAME(d) | DATE(t) | a / 3 | HOUR(t)
+  10 | 1 | Sonntag | 2024-03-01 | 3.33333333 | 1
+  11 | 1 | Sonntag | 2024-03-01 | 3.33333333 | 1
+  rows 2
+>>> 258c5d1e s1 ALTER TABLE w ADD KEY no ((RAND()))
+  error 3758 HY000 Expression of functional index 'no' contains a disallowed function.
+>>> 2f182b09 s1 ALTER TABLE w ADD KEY no ((NOW()))
+  error 3758 HY000 Expression of functional index 'no' contains a disallowed function.
+>>> ad4c34ea s1 ALTER TABLE w ADD KEY no ((UUID()))
+  error 3758 HY000 Expression of functional index 'no' contains a disallowed function.
+>>> d7782271 s1 ALTER TABLE w ADD KEY no ((@a))
+  error 3772 HY000 Default value expression of column 'no' cannot refer user or system variables.
+>>> e8311e00 s1 ALTER TABLE w ADD KEY no ((@@sql_mode))
+  error 3772 HY000 Default value expression of column 'no' cannot refer user or system variables.
+>>> 2b5a26a8 s1 ALTER TABLE w ADD KEY no (((SELECT 1)))
+  error 3758 HY000 Expression of functional index 'no' contains a disallowed function.
+>>> bd91fdd9 s1 ALTER TABLE w ADD KEY no ((a))
+  error 3762 HY000 Functional index on a column is not supported. Consider using a regular index instead.
+>>> 15c8d768 s1 ALTER TABLE w ADD KEY no (((a)))
+  error 3762 HY000 Functional index on a column is not supported. Consider using a regular index instead.
+>>> c94bc349 s1 ALTER TABLE w ADD KEY no ((1))
+  ok 4 Records: 4  Duplicates: 0  Warnings: 4
+  note 3751 Data truncated for functional index 'd5' at row 3
+  note 3751 Data truncated for functional index 'd5' at row 3
+  note 3751 Data truncated for functional index 'd5' at row 4
+  note 3751 Data truncated for functional index 'd5' at row 4
+>>> 09753770 s1 ALTER TABLE w ADD KEY no ((j))
+  error 3762 HY000 Functional index on a column is not supported. Consider using a regular index instead.
+>>> b91834c7 s1 ALTER TABLE w ADD KEY no ((CONNECTION_ID() + a))
+  error 3758 HY000 Expression of functional index 'no' contains a disallowed function.
+>>> 09c02cd4 s1 ALTER TABLE w ADD KEY no ((REPEAT(s, 1000)))
+  error 3757 HY000 Cannot create a functional index on an expression that returns a BLOB or TEXT. Please consider using CAST.
+>>> 4bbc044b s1 ALTER TABLE w ADD KEY no ((CAST(s AS CHAR(5000))))
+  error 3757 HY000 Cannot create a functional index on an expression that returns a BLOB or TEXT. Please consider using CAST.
+>>> b3b68179 s1 ALTER TABLE w ADD KEY no ((CAST(s AS JSON)))
+  error 1061 42000 Duplicate key name 'no'
+>>> 482e48d1 s1 ALTER TABLE w ADD KEY no ((SUM(a)))
+  error 1111 HY000 Invalid use of group function
+>>> 78f97c93 s1 ALTER TABLE w ADD KEY no ((a = 1 AND b = 2))
+  error 1061 42000 Duplicate key name 'no'
+>>> 1b1719a2 s1 ALTER TABLE w ADD KEY no ((USER()))
+  error 3758 HY000 Expression of functional index 'no' contains a disallowed function.
+>>> f5ea4d8c s1 ALTER TABLE w ADD KEY no ((CONCAT(s, s, s)))
+  error 1061 42000 Duplicate key name 'no'
+>>> 63ce9c7f s1 ALTER TABLE w ADD KEY no ((s))
+  error 3762 HY000 Functional index on a column is not supported. Consider using a regular index instead.
+>>> e4decea5 s1 ALTER TABLE w ADD KEY no ((a, b))
+  error 1064 42000 You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ', b))' at line 1
+>>> 94679b6f s1 ALTER TABLE w ADD KEY no ((LAST_INSERT_ID() + a))
+  error 3758 HY000 Expression of functional index 'no' contains a disallowed function.
+>>> e2fee693 s1 ALTER TABLE w ADD KEY no ((t + 0))
+  error 1061 42000 Duplicate key name 'no'
+>>> 28d761ba s1 ALTER TABLE w ADD KEY no ((UNIX_TIMESTAMP(t)))
+  error 3758 HY000 Expression of functional index 'no' contains a disallowed function.
+>>> 14634195 s1 ALTER TABLE w ADD KEY no ((nothing + 1))
+  error 1054 42S22 Unknown column 'nothing' in 'functional index'
+>>> e81991c0 s1 ALTER TABLE w ADD KEY no ((SLEEP(0)))
+  error 3758 HY000 Expression of functional index 'no' contains a disallowed function.
+>>> 0bbe1015 s1 ALTER TABLE w ADD KEY no ((VERSION()))
+  error 3758 HY000 Expression of functional index 'no' contains a disallowed function.
+>>> 05da830a s1 ALTER TABLE w ADD KEY no ((GET_LOCK('a', 0)))
+  error 3758 HY000 Expression of functional index 'no' contains a disallowed function.
+>>> 4c46fc6a s1 ALTER TABLE w ADD KEY no ((VALUES(a)))
+  error 3758 HY000 Expression of functional index 'no' contains a disallowed function.

@@ -1,0 +1,1940 @@
+>>> 4e27c5da s1 SET @i = 2, @s = '2abc', @x = 'x', @d = '2024-01-01'
+  ok 0
+>>> 34ad9e6e s1 CREATE TABLE t (id INT, i INT, u BIGINT UNSIGNED, d DECIMAL(10,2), f DOUBLE, v VARCHAR(30), w VARCHA
+  ok 0
+>>> 54e62691 s1 INSERT INTO t VALUES (1, 1, 18446744073709551615, 0, 1, 'abc', 'x', '2024-01-01 10:00:00', NULL, NUL
+  ok 1
+>>> d9effc95 s1 INSERT INTO t VALUES (2, NULL, 2, NULL, NULL, '2abc', '2024-13-01', '2024-01-01 10:00:00', NULL, '10
+  ok 1
+>>> 4f366b98 s1 INSERT INTO t VALUES (3, 1, 0, 1, 1, '', NULL, NULL, '2024-02-29', '-01:00:00', NULL, 'a', 1, '1', '
+  ok 1
+>>> 796e02a1 s1 INSERT INTO t VALUES (4, -1, 0, NULL, NULL, NULL, '2024-13-01', '2024-01-01', '2024-02-29', '10:00:0
+  ok 1
+>>> ccd6bf53 s1 INSERT INTO t VALUES (5, 20240101, 18446744073709551615, 1, 1, '10:00:00', 'x', NULL, '2024-02-29', 
+  ok 1
+>>> 5c6af347 s1 INSERT INTO t VALUES (6, 1, 1, NULL, NULL, '2024-01-01', '1', '2024-01-01', NULL, '10:00:00', 0, 'a'
+  ok 1
+>>> a0c8dd09 s1 INSERT INTO t VALUES (7, 0, 0, NULL, 0, '2024-01-01', '2024-01-01 10:00:00', '1999-12-31', '2024-01-
+  ok 1
+>>> 58195842 s1 CREATE TABLE o (id INT, i INT, u BIGINT UNSIGNED, d DECIMAL(10,2), f DOUBLE, v VARCHAR(30), w VARCHA
+  ok 0
+>>> 33b5432a s1 INSERT INTO o VALUES (1, 0, 18446744073709551615, 1, 1, '10:00:00', 'x', '2024-01-01', '2024-01-01',
+  ok 1
+>>> ff9be8bc s1 INSERT INTO o VALUES (2, 0, 0, 2.50, 2.5, '', '1', NULL, NULL, '00:00:01', NULL, '2', 255, '1', '203
+  ok 1
+>>> 9053ea6a s1 INSERT INTO o VALUES (3, 0, 18446744073709551615, 2.50, 1, '2', '1', NULL, NULL, '00:00:01', 2024, N
+  ok 1
+>>> 077af049 s1 INSERT INTO o VALUES (4, 2, 18446744073709551615, 2.50, 0, '2', '2024-13-01', NULL, '2024-02-29', NU
+  ok 1
+>>> fe5c3182 s1 INSERT INTO o VALUES (5, 2, 1, 2.50, 0, '2abc', 'x', '2024-01-01 10:00:00', '2024-02-29', NULL, 0, '
+  ok 1
+>>> 5b2ef114 s1 INSERT INTO o VALUES (6, 2, 1, 0, 2.5, '2abc', '1', '1999-12-31', '2024-01-01', NULL, 0, NULL, 2, 'a
+  ok 1
+>>> fc5fa768 s1 INSERT INTO o VALUES (7, 2, 0, 1, 2.5, '2abc', '2024-13-01', '2024-01-01', NULL, '10:00:00', NULL, '
+  ok 1
+>>> 89e920c6 s1 CREATE TABLE e LIKE t
+  ok 0
+>>> 640a1acb s1 CREATE TABLE x LIKE t
+  ok 0
+>>> 67d08347 s1 CREATE TRIGGER xb BEFORE INSERT ON x FOR EACH ROW SET NEW.i = IFNULL(NEW.i, 0) + 1
+  ok 0
+>>> d2c4a841 s1 ANALYZE TABLE t, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 2
+>>> 1e2bd992 s1 INSERT INTO t SELECT * FROM t WHERE id < 5
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> e475bede s1 INSERT INTO o SELECT * FROM o WHERE id < 5
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> d1c4a6ae s1 ANALYZE TABLE t, o
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.o | analyze | status | OK
+  rows 2
+>>> 2c987e0a s1 SELECT t.en NOT IN (CONCAT(TIME '10:00:00', CONCAT('2','x')), t.da) AS x, COUNT(*) FROM t GROUP BY x
+# x long(1) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = x | COUNT(*)
+  \N | 3
+  0 | 6
+  1 | 2
+  rows 3
+  warning 1292 Incorrect date value: '10:00:002x' for column 'da' at row 1
+  warning 1292 Incorrect date value: '10:00:002x' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2' for column 'da' at row 1
+  warning 1292 Incorrect date value: '10:00:002x' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2' for column 'da' at row 1
+  warning 1292 Incorrect date value: '10:00:002x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'a' for column 'da' at row 1
+  warning 1292 Incorrect date value: '10:00:002x' for column 'da' at row 1
+  warning 1292 Incorrect date value: '10:00:002x' for column 'da' at row 1
+  warning 1292 Incorrect date value: '10:00:002x' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2' for column 'da' at row 1
+  warning 1292 Incorrect date value: '10:00:002x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'a' for column 'da' at row 1
+  warning 1292 Incorrect date value: '10:00:002x' for column 'da' at row 1
+  warning 1292 Incorrect date value: '10:00:002x' for column 'da' at row 1
+  warning 1292 Incorrect date value: '10:00:002x' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2' for column 'da' at row 1
+  warning 1292 Incorrect date value: '10:00:002x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'a' for column 'da' at row 1
+  warning 1292 Incorrect date value: '10:00:002x' for column 'da' at row 1
+  warning 1292 Incorrect date value: '10:00:002x' for column 'da' at row 1
+>>> 0d241b75 s1 SELECT t.id FROM t WHERE NOT (t.ti <= GREATEST(' 1', (CONCAT('2','x') + 0x32))) ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  2
+  2
+  4
+  4
+  6
+  rows 5
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+  warning 1292 Truncated incorrect DOUBLE value: '2x'
+>>> 074e0ff9 s1 SELECT t.id FROM t WHERE t.ti BETWEEN GREATEST(' 1', t.en) AND t.ts ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  3
+  3
+  rows 2
+  warning 1292 Incorrect datetime value: '2' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: 'a' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: 'a' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: 'a' for column 'ti' at row 1
+>>> 0f323b92 s1 SELECT t.id FROM t WHERE NOT (t.dt <=> CONCAT(CASE WHEN t.f IS NULL THEN t.dt ELSE t.ti END, 2024134
+# id long(11) charset 63 from test.t
+  = id
+  1
+  1
+  2
+  2
+  3
+  3
+  4
+  4
+  6
+  7
+  rows 10
+  warning 1292 Incorrect datetime value: '2024-01-01 10:00:0020241345'
+  warning 1292 Incorrect datetime value: '2025-12-31 23:00:0020241345'
+  warning 1292 Incorrect datetime value: '2024-01-01 00:00:0020241345'
+  warning 1292 Incorrect datetime value: '2024-01-01 00:00:0020241345'
+  warning 1292 Incorrect datetime value: '2024-01-01 10:00:0020241345'
+  warning 1292 Incorrect datetime value: '2025-12-31 23:00:0020241345'
+  warning 1292 Incorrect datetime value: '2024-01-01 00:00:0020241345'
+>>> b4628e83 s1 SELECT t.id FROM t WHERE t.i IN (SELECT q.da FROM o q) ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  rows 0
+>>> f4179054 s1 SELECT t.id FROM t WHERE @x >= t.da ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  rows 0
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+>>> a903ed67 s1 SELECT t.id FROM t WHERE t.en BETWEEN CASE WHEN EXISTS (SELECT 1 FROM o q WHERE q.da = t.dt) THEN TI
+# id long(11) charset 63 from test.t
+  = id
+  4
+  4
+  rows 2
+  note 1292 Incorrect date value: '2024-01-01 10:00:00' for column 'da' at row 1
+  note 1292 Incorrect date value: '2024-01-01 10:00:00' for column 'da' at row 1
+  note 1292 Incorrect date value: '2024-01-01 10:00:00' for column 'da' at row 1
+  note 1292 Incorrect date value: '2024-01-01 10:00:00' for column 'da' at row 1
+>>> 749e0d2b s1 SELECT t.id FROM t WHERE t.w NOT BETWEEN t.vb AND t.dt ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  7
+  rows 1
+  warning 1292 Incorrect datetime value: 'x' for column 'vb' at row 1
+  warning 1292 Incorrect datetime value: '1' for column 'w' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 'vb' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 'vb' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'w' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'vb' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '1' for column 'vb' at row 1
+  warning 1292 Incorrect datetime value: '1' for column 'w' at row 1
+  warning 1292 Incorrect datetime value: '1' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'w' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'vb' at row 1
+  warning 1292 Incorrect datetime value: '1' for column 'w' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 'vb' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 'vb' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'w' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 'dt' at row 1
+>>> 2270bde6 s1 SELECT t.id FROM t WHERE CASE t.f WHEN IF(@s NOT IN (CASE WHEN t.ti IS NULL THEN t.y ELSE t.v END, C
+# id long(11) charset 63 from test.t
+  = id
+  1
+  1
+  5
+  rows 3
+  warning 1292 Truncated incorrect DOUBLE value: '25:61:00'
+  warning 1292 Truncated incorrect DOUBLE value: '25:61:00'
+>>> 79a11c89 s1 SELECT t.id FROM t WHERE t.f BETWEEN t.vb AND GREATEST(t.bi, t.ti) ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  3
+  3
+  rows 2
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+>>> f58429d5 s1 SELECT t.id FROM t WHERE t.v NOT IN ('b', t.dt) ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  7
+  rows 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'b' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'b' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'b' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'b' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'b' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'b' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'b' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'b' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'b' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'b' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'b' for column 'dt' at row 1
+>>> 5eca3769 s1 SELECT t.id, o.id FROM t LEFT JOIN o ON EXISTS (SELECT 1 FROM o q WHERE q.da = t.i) ORDER BY 1, 2
+# id long(11) charset 63 from test.t
+# id long(11) charset 63 from test.o
+  = id | id
+  1 | \N
+  1 | \N
+  2 | \N
+  2 | \N
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  5 | 1
+  5 | 1
+  5 | 1
+  5 | 1
+  5 | 1
+  5 | 1
+  5 | 2
+  5 | 2
+  5 | 2
+  5 | 2
+  5 | 2
+  5 | 2
+  5 | 3
+  5 | 3
+  5 | 3
+  5 | 3
+  5 | 3
+  5 | 3
+  5 | 4
+  5 | 4
+  5 | 4
+  5 | 4
+  5 | 4
+  5 | 4
+  5 | 5
+  5 | 5
+  5 | 5
+  5 | 6
+  5 | 6
+  5 | 6
+  5 | 7
+  5 | 7
+  5 | 7
+  6 | \N
+  7 | \N
+  rows 43
+  warning 1292 Incorrect date value: '1' for column 'da' at row 1
+  warning 1292 Incorrect date value: '1' for column 'da' at row 1
+  warning 1292 Incorrect date value: '-1' for column 'da' at row 1
+  warning 1292 Incorrect date value: '1' for column 'da' at row 1
+  warning 1292 Incorrect date value: '1' for column 'da' at row 1
+  warning 1292 Incorrect date value: '1' for column 'da' at row 1
+  warning 1292 Incorrect date value: '-1' for column 'da' at row 1
+>>> 4384a403 s1 SELECT t.id FROM t WHERE t.ts <=> CASE WHEN t.v IN (1, t.dt) THEN TIME '10:00:00' ELSE t.i END ORDER
+# id long(11) charset 63 from test.t
+  = id
+  1
+  1
+  2
+  2
+  4
+  4
+  6
+  7
+  rows 8
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '-1'
+  warning 1292 Truncated incorrect DOUBLE value: '10:00:00'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Incorrect datetime value: '0'
+  warning 1292 Truncated incorrect DOUBLE value: 'abc'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '-1'
+>>> 425bbcc6 s1 SELECT t.id FROM t WHERE t.v NOT IN (t.ts, CAST('abc' AS CHAR), '2024') ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2024' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2024' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2024' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2024' for column 'ts' at row 1
+>>> a8c67d14 s1 SELECT t.id FROM t WHERE '1 ' IN (SELECT q.dt FROM o q) ORDER BY t.id
+  error 1525 HY000 Incorrect DATETIME value: '1 '
+>>> 51a97f0b s1 SELECT t.id FROM t WHERE ' 1' IN (t.da, t.en) ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  2
+  2
+  3
+  3
+  5
+  6
+  rows 6
+  warning 1292 Incorrect date value: ' 1' for column 'da' at row 1
+  warning 1292 Incorrect date value: ' 1' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2' for column 'da' at row 1
+  warning 1292 Incorrect date value: ' 1' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'a' for column 'da' at row 1
+  warning 1292 Incorrect date value: ' 1' for column 'da' at row 1
+  warning 1292 Incorrect date value: ' 1' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2' for column 'da' at row 1
+  warning 1292 Incorrect date value: ' 1' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'a' for column 'da' at row 1
+  warning 1292 Incorrect date value: ' 1' for column 'da' at row 1
+  warning 1292 Incorrect date value: ' 1' for column 'da' at row 1
+  warning 1292 Incorrect date value: ' 1' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2' for column 'da' at row 1
+  warning 1292 Incorrect date value: ' 1' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'a' for column 'da' at row 1
+  warning 1292 Incorrect date value: ' 1' for column 'da' at row 1
+>>> 65643911 s1 SELECT t.id FROM t WHERE t.ti BETWEEN CAST(@x AS SIGNED) AND IF(t.w IS NULL, @s, TIME '10:00:00') OR
+# id long(11) charset 63 from test.t
+  = id
+  2
+  2
+  4
+  4
+  6
+  rows 5
+  warning 1292 Truncated incorrect INTEGER value: 'x'
+>>> e64a8dfe s1 SELECT t.id, o.id FROM t LEFT JOIN o ON t.v NOT BETWEEN t.ts AND '2024-13-45' ORDER BY 1, 2
+# id long(11) charset 63 from test.t
+# id long(11) charset 63 from test.o
+  = id | id
+  1 | \N
+  1 | \N
+  2 | \N
+  2 | \N
+  3 | 1
+  3 | 1
+  3 | 1
+  3 | 1
+  3 | 2
+  3 | 2
+  3 | 2
+  3 | 2
+  3 | 3
+  3 | 3
+  3 | 3
+  3 | 3
+  3 | 4
+  3 | 4
+  3 | 4
+  3 | 4
+  3 | 5
+  3 | 5
+  3 | 6
+  3 | 6
+  3 | 7
+  3 | 7
+  4 | \N
+  4 | \N
+  5 | 1
+  5 | 1
+  5 | 2
+  5 | 2
+  5 | 3
+  5 | 3
+  5 | 4
+  5 | 4
+  5 | 5
+  5 | 6
+  5 | 7
+  6 | 1
+  6 | 1
+  6 | 2
+  6 | 2
+  6 | 3
+  6 | 3
+  6 | 4
+  6 | 4
+  6 | 5
+  6 | 6
+  6 | 7
+  7 | 1
+  7 | 1
+  7 | 2
+  7 | 2
+  7 | 3
+  7 | 3
+  7 | 4
+  7 | 4
+  7 | 5
+  7 | 6
+  7 | 7
+  rows 61
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column '2024-13-45' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-45' for column 'v' at row 1
+>>> 0e8a4bbb s1 SELECT t.id FROM t WHERE t.ti NOT BETWEEN t.dt AND 'b' ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  2
+  2
+  3
+  3
+  4
+  4
+  6
+  rows 7
+  warning 1292 Incorrect datetime value: 'b' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: 'b' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: 'b' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: 'b' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: 'b' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: 'b' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: 'b' for column 'ti' at row 1
+>>> bb37aaaf s1 SELECT t.id, o.id FROM t JOIN o ON o.ts IN (NULLIF(@x, o.da), o.ti, o.vb) ORDER BY 1, 2
+# id long(11) charset 63 from test.t
+# id long(11) charset 63 from test.o
+  = id | id
+  rows 0
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '1' for column 'ts' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '1' for column 'ts' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '1' for column 'ts' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+>>> 3157193f s1 SELECT t.id, o.id FROM t LEFT JOIN o ON CAST(t.w AS DATE) > @x ORDER BY 1, 2
+# id long(11) charset 63 from test.t
+# id long(11) charset 63 from test.o
+  = id | id
+  1 | \N
+  1 | \N
+  2 | \N
+  2 | \N
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  5 | \N
+  6 | \N
+  7 | 1
+  7 | 1
+  7 | 2
+  7 | 2
+  7 | 3
+  7 | 3
+  7 | 4
+  7 | 4
+  7 | 5
+  7 | 6
+  7 | 7
+  rows 21
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Truncated incorrect date value: 'x'
+  warning 1292 Truncated incorrect date value: 'x'
+  warning 1292 Truncated incorrect date value: 'x'
+  warning 1292 Truncated incorrect date value: 'x'
+  warning 1292 Truncated incorrect date value: 'x'
+  warning 1292 Truncated incorrect date value: 'x'
+  warning 1292 Truncated incorrect date value: 'x'
+  warning 1292 Truncated incorrect date value: 'x'
+  warning 1292 Truncated incorrect date value: 'x'
+  warning 1292 Truncated incorrect date value: 'x'
+  warning 1292 Truncated incorrect date value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+>>> c391c1bf s1 SELECT t.id FROM t WHERE t.da >= t.w ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  4
+  4
+  5
+  7
+  rows 4
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+>>> 41164d08 s1 SELECT t.id FROM t WHERE t.vb NOT BETWEEN CAST(' 1' AS DATE) AND @s ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  rows 0
+  warning 1292 Truncated incorrect date value: '1'
+  warning 1292 Incorrect datetime value: ' 1'
+  warning 1292 Truncated incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '2abc' for column 'vb' at row 1
+  warning 1292 Truncated incorrect date value: '1'
+  warning 1292 Truncated incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '2abc' for column 'vb' at row 1
+  warning 1292 Truncated incorrect date value: 'abc'
+  warning 1292 Truncated incorrect datetime value: 'abc'
+  warning 1292 Incorrect datetime value: '2abc' for column 'vb' at row 1
+  warning 1292 Truncated incorrect date value: '1'
+  warning 1292 Truncated incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '2abc' for column 'vb' at row 1
+  warning 1292 Truncated incorrect date value: 'abc'
+  warning 1292 Truncated incorrect datetime value: 'abc'
+  warning 1292 Incorrect datetime value: '2abc' for column 'vb' at row 1
+  warning 1292 Truncated incorrect date value: '1'
+  warning 1292 Truncated incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '2abc' for column 'vb' at row 1
+  warning 1292 Truncated incorrect date value: '1'
+  warning 1292 Truncated incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '2abc' for column 'vb' at row 1
+  warning 1292 Truncated incorrect date value: 'abc'
+  warning 1292 Truncated incorrect datetime value: 'abc'
+  warning 1292 Incorrect datetime value: '2abc' for column 'vb' at row 1
+>>> cb492950 s1 SELECT t.id, t.da <=> IF(NOT (t.d < t.w), CAST(t.d AS SIGNED), '2024') AS x FROM t ORDER BY t.id
+# id long(11) charset 63 from test.t
+# x longlong(1) charset 63 not_null binary
+  = id | x
+  1 | 1
+  1 | 1
+  2 | 1
+  2 | 1
+  3 | 0
+  3 | 0
+  4 | 0
+  4 | 0
+  5 | 0
+  6 | 1
+  7 | 0
+  rows 11
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Incorrect datetime value: '0'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Incorrect datetime value: '0'
+  warning 1292 Incorrect datetime value: '2024'
+  warning 1292 Incorrect datetime value: '2024'
+  warning 1292 Incorrect datetime value: '2024'
+  warning 1292 Incorrect datetime value: '2024'
+  warning 1292 Incorrect datetime value: '2024'
+  warning 1292 Incorrect datetime value: '2024'
+  warning 1292 Incorrect datetime value: '2024'
+  warning 1292 Incorrect datetime value: '2024'
+  warning 1292 Incorrect datetime value: '2024'
+  warning 1292 Incorrect datetime value: '2024'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Truncated incorrect DOUBLE value: 'x'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: '2024'
+  warning 1292 Incorrect datetime value: '2024'
+  warning 1292 Incorrect datetime value: '2024'
+>>> 983f0dde s1 SELECT t.id FROM t WHERE t.ti < '2024-02-30' ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  3
+  3
+  rows 2
+  warning 1292 Incorrect time value: '2024-02-30' for column 'ti' at row 1
+  warning 1292 Incorrect time value: '2024-02-30' for column 'ti' at row 1
+>>> 5aa04257 s1 SELECT t.id FROM t WHERE t.ts <> @x ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  3
+  3
+  5
+  rows 3
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+>>> a81e4a09 s1 SELECT t.id, o.id FROM t JOIN o ON t.ti NOT IN ('b', t.v) ORDER BY 1, 2
+# id long(11) charset 63 from test.t
+# id long(11) charset 63 from test.o
+  = id | id
+  2 | 1
+  2 | 1
+  2 | 1
+  2 | 1
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 3
+  2 | 3
+  2 | 3
+  2 | 3
+  2 | 4
+  2 | 4
+  2 | 4
+  2 | 4
+  2 | 5
+  2 | 5
+  2 | 6
+  2 | 6
+  2 | 7
+  2 | 7
+  3 | 1
+  3 | 1
+  3 | 1
+  3 | 1
+  3 | 2
+  3 | 2
+  3 | 2
+  3 | 2
+  3 | 3
+  3 | 3
+  3 | 3
+  3 | 3
+  3 | 4
+  3 | 4
+  3 | 4
+  3 | 4
+  3 | 5
+  3 | 5
+  3 | 6
+  3 | 6
+  3 | 7
+  3 | 7
+  6 | 1
+  6 | 1
+  6 | 2
+  6 | 2
+  6 | 3
+  6 | 3
+  6 | 4
+  6 | 4
+  6 | 5
+  6 | 6
+  6 | 7
+  rows 55
+  warning 1292 Truncated incorrect time value: 'b'
+  warning 1292 Truncated incorrect time value: 'abc'
+  warning 1292 Truncated incorrect time value: 'b'
+  warning 1292 Truncated incorrect time value: '2abc'
+  warning 1292 Truncated incorrect time value: 'b'
+  warning 1292 Truncated incorrect time value: ''
+  warning 1292 Truncated incorrect time value: 'b'
+  warning 1292 Truncated incorrect time value: 'b'
+  warning 1292 Truncated incorrect time value: 'b'
+  warning 1292 Truncated incorrect time value: '2024-01-01'
+  warning 1292 Truncated incorrect time value: 'b'
+  warning 1292 Truncated incorrect time value: '2024-01-01'
+  warning 1292 Truncated incorrect time value: 'b'
+  warning 1292 Truncated incorrect time value: 'abc'
+  warning 1292 Truncated incorrect time value: 'b'
+  warning 1292 Truncated incorrect time value: '2abc'
+  warning 1292 Truncated incorrect time value: 'b'
+  warning 1292 Truncated incorrect time value: ''
+  warning 1292 Truncated incorrect time value: 'b'
+>>> 09810c22 s1 SELECT t.id FROM t WHERE t.da <= IF(t.vb IN (DATE '2024-01-01', t.v), 1e30, IF(t.bi IS NULL, t.v, t.
+# id long(11) charset 63 from test.t
+  = id
+  4
+  4
+  rows 2
+  warning 1292 Truncated incorrect date value: '1'
+  warning 1292 Truncated incorrect date value: ''
+  warning 1292 Incorrect datetime value: '1e30'
+  warning 1292 Truncated incorrect date value: 'abc'
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: 'abc'
+  warning 1292 Truncated incorrect date value: '1'
+  warning 1292 Truncated incorrect date value: ''
+  warning 1292 Incorrect datetime value: '1e30'
+  warning 1292 Truncated incorrect date value: 'abc'
+>>> 59a040c4 s1 SELECT t.id FROM t WHERE t.ts <> @x ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  3
+  3
+  5
+  rows 3
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+>>> dadc25f2 s1 SELECT t.id FROM t WHERE 100000 = GREATEST('1', t.ti) ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  2
+  2
+  4
+  4
+  6
+  rows 5
+>>> 9503f606 s1 SELECT t.id, o.id FROM t JOIN o ON o.ti NOT BETWEEN t.dt AND @s ORDER BY 1, 2
+# id long(11) charset 63 from test.t
+# id long(11) charset 63 from test.o
+  = id | id
+  1 | 1
+  1 | 1
+  1 | 1
+  1 | 1
+  1 | 2
+  1 | 2
+  1 | 2
+  1 | 2
+  1 | 3
+  1 | 3
+  1 | 3
+  1 | 3
+  1 | 7
+  1 | 7
+  2 | 1
+  2 | 1
+  2 | 1
+  2 | 1
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 3
+  2 | 3
+  2 | 3
+  2 | 3
+  2 | 7
+  2 | 7
+  3 | 1
+  3 | 1
+  3 | 1
+  3 | 1
+  3 | 2
+  3 | 2
+  3 | 2
+  3 | 2
+  3 | 3
+  3 | 3
+  3 | 3
+  3 | 3
+  3 | 7
+  3 | 7
+  4 | 1
+  4 | 1
+  4 | 1
+  4 | 1
+  4 | 2
+  4 | 2
+  4 | 2
+  4 | 2
+  4 | 3
+  4 | 3
+  4 | 3
+  4 | 3
+  4 | 7
+  4 | 7
+  5 | 1
+  5 | 1
+  5 | 2
+  5 | 2
+  5 | 3
+  5 | 3
+  5 | 7
+  6 | 1
+  6 | 1
+  6 | 2
+  6 | 2
+  6 | 3
+  6 | 3
+  6 | 7
+  7 | 1
+  7 | 1
+  7 | 2
+  7 | 2
+  7 | 3
+  7 | 3
+  7 | 7
+  rows 77
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ti' at row 1
+>>> c372dfad s1 SELECT t.id FROM t WHERE t.bi NOT BETWEEN 0 AND CASE WHEN t.w IS NULL THEN '2abc' ELSE t.en END ORDE
+# id long(11) charset 63 from test.t
+  = id
+  5
+  rows 1
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+  warning 1292 Truncated incorrect DOUBLE value: '2abc'
+>>> 05fc1c57 s1 SELECT t.id, o.id FROM t JOIN o ON o.dt <=> CASE WHEN t.d <= 2 THEN CONCAT(t.f, o.ti) ELSE t.en END 
+# id long(11) charset 63 from test.t
+# id long(11) charset 63 from test.o
+  = id | id
+  1 | 2
+  1 | 2
+  1 | 2
+  1 | 2
+  1 | 3
+  1 | 3
+  1 | 3
+  1 | 3
+  1 | 4
+  1 | 4
+  1 | 4
+  1 | 4
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 2
+  2 | 3
+  2 | 3
+  2 | 3
+  2 | 3
+  2 | 4
+  2 | 4
+  2 | 4
+  2 | 4
+  3 | 2
+  3 | 2
+  3 | 2
+  3 | 2
+  3 | 3
+  3 | 3
+  3 | 3
+  3 | 3
+  3 | 4
+  3 | 4
+  3 | 4
+  3 | 4
+  4 | 1
+  4 | 1
+  4 | 1
+  4 | 1
+  4 | 7
+  4 | 7
+  5 | 2
+  5 | 2
+  5 | 3
+  5 | 3
+  5 | 4
+  5 | 4
+  6 | 2
+  6 | 2
+  6 | 3
+  6 | 3
+  6 | 4
+  6 | 4
+  7 | 2
+  7 | 2
+  7 | 3
+  7 | 3
+  7 | 4
+  7 | 4
+  rows 60
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: 'a'
+  warning 1292 Incorrect datetime value: 'a'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: 'a'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: 'a'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: 'a'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: 'a'
+  warning 1292 Incorrect datetime value: 'a'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: 'a'
+  warning 1292 Incorrect datetime value: 'a'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: 'a'
+  warning 1292 Incorrect datetime value: 'a'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: 'a'
+  warning 1292 Incorrect datetime value: 'a'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '110:00:00'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: 'a'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: 'a'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: '100:00:01'
+  warning 1292 Incorrect datetime value: '2'
+  warning 1292 Incorrect datetime value: 'a'
+  warning 1292 Incorrect datetime value: '2'
+>>> 643cfba2 s1 SELECT t.w <= t.da AS x, COUNT(*) FROM t GROUP BY x ORDER BY x
+# x long(1) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = x | COUNT(*)
+  \N | 7
+  1 | 4
+  rows 2
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+>>> 40f63661 s1 SELECT t.v BETWEEN t.ts AND CAST('abc' AS CHAR) AS x, COUNT(*) FROM t GROUP BY x ORDER BY x
+# x long(1) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = x | COUNT(*)
+  \N | 6
+  0 | 5
+  rows 2
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Truncated incorrect datetime value: 'abc'
+  warning 1292 Incorrect datetime value: 'abc' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Truncated incorrect datetime value: 'abc'
+  warning 1292 Incorrect datetime value: 'abc' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Truncated incorrect datetime value: '2abc'
+  warning 1292 Incorrect datetime value: 'abc' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Truncated incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'abc' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Truncated incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'abc' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 'ts' at row 1
+  warning 1292 Truncated incorrect datetime value: '10:00:00'
+  warning 1292 Incorrect datetime value: 'abc' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Truncated incorrect datetime value: 'abc'
+  warning 1292 Incorrect datetime value: 'abc' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Truncated incorrect datetime value: '2abc'
+  warning 1292 Incorrect datetime value: 'abc' for column 'v' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Truncated incorrect datetime value: ''
+  warning 1292 Incorrect datetime value: 'abc' for column 'v' at row 1
+>>> 24440651 s1 SELECT t.id FROM t WHERE t.v NOT IN (COALESCE(1/0, 'abc'), t.w, t.ts) ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1365 Division by 0
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '10:00:00' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '1' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: '2024-13-01' for column 'ts' at row 1
+>>> 345017aa s1 SELECT t.id FROM t WHERE t.vb NOT IN (t.da, '2024') ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  rows 0
+  warning 1292 Incorrect date value: '1' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: '1' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'abc' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: '1' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'abc' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: '1' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: '1' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'abc' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024' for column 'da' at row 1
+>>> 62b9db89 s1 SELECT t.id, (t.da <=> @s AND t.v BETWEEN t.en AND t.bi) AS x FROM t ORDER BY t.id
+# id long(11) charset 63 from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 0
+  1 | 0
+  2 | 0
+  2 | 0
+  3 | 0
+  3 | 0
+  4 | 0
+  4 | 0
+  5 | 0
+  6 | 0
+  7 | 0
+  rows 11
+  warning 1292 Incorrect date value: '2abc' for column 'da' at row 5
+  warning 1292 Incorrect date value: '2abc' for column 'da' at row 6
+  warning 1292 Incorrect date value: '2abc' for column 'da' at row 7
+  warning 1292 Incorrect date value: '2abc' for column 'da' at row 8
+  warning 1292 Incorrect date value: '2abc' for column 'da' at row 9
+  warning 1292 Incorrect date value: '2abc' for column 'da' at row 11
+>>> e472c154 s1 SELECT t.id, o.id FROM t JOIN o ON t.ti BETWEEN '10:00:00' AND 'abc' ORDER BY 1, 2
+# id long(11) charset 63 from test.t
+# id long(11) charset 63 from test.o
+  = id | id
+  rows 0
+  warning 1292 Incorrect time value: 'abc' for column 'ti' at row 1
+  warning 1292 Incorrect time value: 'abc' for column 'ti' at row 1
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+  warning 1292 Truncated incorrect INTEGER value: 'abc'
+>>> 5f41bf90 s1 SELECT t.id FROM t WHERE t.dt <=> IF(t.bi <= t.dt, CAST('abc' AS CHAR), 100000) ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  3
+  3
+  5
+  rows 3
+  warning 1292 Incorrect datetime value: '100000'
+  warning 1292 Incorrect datetime value: '100000'
+  warning 1292 Incorrect datetime value: 'abc'
+  warning 1292 Incorrect datetime value: 'abc'
+  warning 1292 Incorrect datetime value: '100000'
+  warning 1292 Incorrect datetime value: 'abc'
+  warning 1292 Incorrect datetime value: 'abc'
+  warning 1292 Incorrect datetime value: '100000'
+  warning 1292 Incorrect datetime value: 'abc'
+  warning 1292 Incorrect datetime value: 'abc'
+  warning 1292 Incorrect datetime value: 'abc'
+  warning 1292 Incorrect datetime value: 'abc'
+  warning 1292 Incorrect datetime value: '100000'
+  warning 1292 Incorrect datetime value: '100000'
+  warning 1292 Incorrect datetime value: 'abc'
+  warning 1292 Incorrect datetime value: 'abc'
+  warning 1292 Incorrect datetime value: '100000'
+  warning 1292 Incorrect datetime value: 'abc'
+  warning 1292 Incorrect datetime value: 'abc'
+>>> 394baed3 s1 SELECT t.id, o.id FROM t LEFT JOIN o ON (o.da, o.f) = (t.w, t.v) ORDER BY 1, 2
+# id long(11) charset 63 from test.t
+# id long(11) charset 63 from test.o
+  = id | id
+  1 | \N
+  1 | \N
+  2 | \N
+  2 | \N
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  5 | \N
+  6 | \N
+  7 | \N
+  rows 11
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024-13-01' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024-13-01' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: '1' for column 'da' at row 1
+  note 1292 Incorrect date value: '2024-01-01 10:00:00' for column 'da' at row 1
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Truncated incorrect DOUBLE value: '2024-01-01'
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024-13-01' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2024-13-01' for column 'da' at row 1
+>>> bd97867f s1 SELECT t.da = @x AS x, COUNT(*) FROM t GROUP BY x ORDER BY x
+# x long(1) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = x | COUNT(*)
+  \N | 5
+  0 | 6
+  rows 2
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+  warning 1292 Incorrect date value: 'x' for column 'da' at row 1
+>>> 83404d1f s1 SELECT t.id, o.id FROM t JOIN o ON o.en NOT IN (CURDATE() - INTERVAL 1000 DAY, o.dt, CAST('abc' AS C
+# id long(11) charset 63 from test.t
+# id long(11) charset 63 from test.o
+  = id | id
+  rows 0
+  warning 1292 Incorrect datetime value: '2' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'a' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'a' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'a' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'abc' for column 'dt' at row 1
+>>> 59a47a64 s1 SELECT t.id, t.en NOT IN (CURDATE() - INTERVAL 1000 DAY, '10:00:00') AS x FROM t ORDER BY t.id
+# id long(11) charset 63 from test.t
+# x longlong(1) charset 63 binary
+  = id | x
+  1 | 1
+  1 | 1
+  2 | 0
+  2 | 0
+  3 | 0
+  3 | 0
+  4 | 1
+  4 | 1
+  5 | 0
+  6 | 0
+  7 | \N
+  rows 11
+  warning 1292 Truncated incorrect date value: '10:00:00'
+  warning 1292 Truncated incorrect date value: '2'
+  warning 1292 Truncated incorrect date value: '2'
+  warning 1292 Truncated incorrect date value: 'a'
+  warning 1292 Truncated incorrect date value: 'a'
+  warning 1292 Truncated incorrect date value: '2'
+  warning 1292 Truncated incorrect date value: 'a'
+>>> dc4aa1c4 s1 SELECT t.id, o.id FROM t JOIN o ON o.da NOT BETWEEN 2 AND '2024-02-30' ORDER BY 1, 2
+# id long(11) charset 63 from test.t
+# id long(11) charset 63 from test.o
+  = id | id
+  rows 0
+  warning 1292 Incorrect date value: '2' for column 'da' at row 1
+  warning 1292 Incorrect date value: '2' for column 'da' at row 1
+>>> 55bc2d51 s1 SELECT t.id FROM t WHERE CASE WHEN t.f IS NULL THEN 'b' ELSE t.dt END BETWEEN '10:00:00' AND 100000 
+# id long(11) charset 63 from test.t
+  = id
+  rows 0
+  warning 1292 Truncated incorrect DOUBLE value: '10:00:00'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: '10:00:00'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: '10:00:00'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: '10:00:00'
+  warning 1292 Truncated incorrect DOUBLE value: '10:00:00'
+  warning 1292 Truncated incorrect DOUBLE value: '10:00:00'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: '10:00:00'
+  warning 1292 Truncated incorrect DOUBLE value: 'b'
+  warning 1292 Truncated incorrect DOUBLE value: '10:00:00'
+>>> 249f165c s1 SELECT t.id, t.da <=> CASE WHEN t.y < t.en THEN @s ELSE t.bi END AS x FROM t ORDER BY t.id
+# id long(11) charset 63 from test.t
+# x longlong(1) charset 63 not_null binary
+  = id | x
+  1 | 1
+  1 | 1
+  2 | 1
+  2 | 1
+  3 | 0
+  3 | 0
+  4 | 0
+  4 | 0
+  5 | 0
+  6 | 1
+  7 | 0
+  rows 11
+  warning 1292 Incorrect datetime value: '2abc'
+  warning 1292 Incorrect datetime value: '2abc'
+  warning 1292 Incorrect datetime value: '\\x01'
+  warning 1292 Incorrect datetime value: '\\x01'
+  warning 1292 Incorrect datetime value: '\\x01'
+  warning 1292 Incorrect datetime value: '\\x01'
+  warning 1292 Incorrect datetime value: '\\x01'
+  warning 1292 Incorrect datetime value: '\\x01'
+  warning 1292 Incorrect datetime value: '\\x01'
+  warning 1292 Incorrect datetime value: '\\x01'
+  warning 1292 Incorrect datetime value: '\\xFF'
+  warning 1292 Incorrect datetime value: '\\xFF'
+  warning 1292 Incorrect datetime value: '2abc'
+  warning 1292 Incorrect datetime value: '\\x01'
+  warning 1292 Incorrect datetime value: '\\x01'
+>>> fa25c8b6 s1 SELECT t.i NOT BETWEEN 0 AND CASE WHEN t.i IS NULL THEN t.dt ELSE t.bi END AS x, COUNT(*) FROM t GRO
+# x long(1) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = x | COUNT(*)
+  \N | 4
+  0 | 4
+  1 | 3
+  rows 3
+>>> 15d0ce2d s1 SELECT t.id FROM t WHERE t.ti NOT BETWEEN CAST(2.5 AS CHAR) AND 1e30 ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  2
+  2
+  3
+  3
+  4
+  4
+  6
+  rows 7
+  warning 1292 Incorrect time value: '1e30' for column 'ti' at row 1
+>>> 8ec435f2 s1 SELECT t.id FROM t WHERE t.ti NOT IN (TRUE, t.v) ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  2
+  2
+  3
+  3
+  6
+  rows 5
+  warning 1292 Truncated incorrect time value: 'abc'
+  warning 1292 Truncated incorrect time value: '2abc'
+  warning 1292 Truncated incorrect time value: ''
+  warning 1292 Truncated incorrect time value: '2024-01-01'
+  warning 1292 Truncated incorrect time value: '2024-01-01'
+  warning 1292 Truncated incorrect time value: 'abc'
+  warning 1292 Truncated incorrect time value: '2abc'
+  warning 1292 Truncated incorrect time value: ''
+>>> 7b41d928 s1 SELECT t.ts < @x AS x, COUNT(*) FROM t GROUP BY x ORDER BY x
+# x long(1) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = x | COUNT(*)
+  \N | 8
+  0 | 3
+  rows 2
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+  warning 1292 Incorrect datetime value: 'x' for column 'ts' at row 1
+>>> 88b71a6a s1 SELECT t.id, o.id FROM t JOIN o ON t.ti BETWEEN CAST(1e0 AS CHAR) AND 1e30 ORDER BY 1, 2
+# id long(11) charset 63 from test.t
+# id long(11) charset 63 from test.o
+  = id | id
+  rows 0
+  warning 1292 Incorrect time value: '1e30' for column 'ti' at row 1
+>>> a7e2a4f0 s1 SELECT t.id FROM t WHERE (NOT (t.dt > CONCAT(t.da, t.da)) OR t.u NOT IN (SELECT q.dt FROM o q)) ORDE
+# id long(11) charset 63 from test.t
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-292024-02-29'
+  warning 1292 Incorrect datetime value: '2024-01-012024-01-01'
+  warning 1292 Incorrect datetime value: '2024-02-292024-02-29'
+>>> 80e9a972 s1 SELECT t.id FROM t WHERE t.w <> t.da ORDER BY t.id
+# id long(11) charset 63 from test.t
+  = id
+  4
+  4
+  5
+  rows 3
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: '1'
+  warning 1292 Incorrect datetime value: 'x'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+  warning 1292 Incorrect datetime value: '2024-13-01'
+>>> 1310bc29 s1 SELECT '2024-02-30' BETWEEN t.da AND ' 1' AS x, COUNT(*) FROM t GROUP BY x ORDER BY x
+# x long(1) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = x | COUNT(*)
+  \N | 5
+  0 | 6
+  rows 2
+  warning 1292 Incorrect date value: '2024-02-30' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '1' at row 1
+  warning 1292 Incorrect datetime value: ' 1' for column '2024-02-30' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '1' at row 1
+  warning 1292 Incorrect datetime value: ' 1' for column '2024-02-30' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '1' at row 1
+  warning 1292 Incorrect datetime value: ' 1' for column '2024-02-30' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '1' at row 1
+  warning 1292 Incorrect datetime value: ' 1' for column '2024-02-30' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '1' at row 1
+  warning 1292 Incorrect datetime value: ' 1' for column '2024-02-30' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '1' at row 1
+  warning 1292 Incorrect datetime value: ' 1' for column '2024-02-30' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '1' at row 1
+  warning 1292 Incorrect datetime value: ' 1' for column '2024-02-30' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '1' at row 1
+  warning 1292 Incorrect datetime value: ' 1' for column '2024-02-30' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '1' at row 1
+  warning 1292 Incorrect datetime value: ' 1' for column '2024-02-30' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '1' at row 1
+  warning 1292 Incorrect datetime value: ' 1' for column '2024-02-30' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '1' at row 1
+  warning 1292 Incorrect datetime value: ' 1' for column '2024-02-30' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '1' at row 1
+  warning 1292 Incorrect datetime value: ' 1' for column '2024-02-30' at row 1
+  warning 1292 Incorrect date value: '2024-02-30' for column 'da' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column '1' at row 1
+  warning 1292 Incorrect datetime value: ' 1' for column '2024-02-30' at row 1
+>>> a6b520dd s1 SELECT t.en NOT IN ('25:61:00', t.dt) AS x, COUNT(*) FROM t GROUP BY x ORDER BY x
+# x long(1) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = x | COUNT(*)
+  \N | 1
+  0 | 8
+  1 | 2
+  rows 3
+  warning 1292 Incorrect datetime value: '25:61:00' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '25:61:00' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '25:61:00' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '25:61:00' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'a' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '25:61:00' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '25:61:00' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '25:61:00' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'a' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '25:61:00' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '25:61:00' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '25:61:00' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '25:61:00' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '2' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '25:61:00' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: 'a' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '25:61:00' for column 'dt' at row 1
+  warning 1292 Incorrect datetime value: '25:61:00' for column 'dt' at row 1
+>>> 10e34bd2 s1 SELECT t.id FROM t WHERE t.dt = NULLIF('abc', TRUE) ORDER BY t.id
+  error 1525 HY000 Incorrect DATETIME value: 'abc'
+>>> 680e33a9 s1 SELECT t.id FROM t WHERE CASE WHEN t.i IS NULL THEN 20241345 ELSE t.da END > CAST(TIME '10:00:00' AS
+# id long(11) charset 63 from test.t
+  = id
+  2
+  2
+  3
+  3
+  4
+  4
+  5
+  7
+  rows 8
+>>> c303894c s1 SELECT t.id, o.id FROM t LEFT JOIN o ON t.dt BETWEEN o.f AND CURDATE() - INTERVAL 1000 DAY ORDER BY 
+# id long(11) charset 63 from test.t
+# id long(11) charset 63 from test.o
+  = id | id
+  1 | \N
+  1 | \N
+  2 | \N
+  2 | \N
+  3 | \N
+  3 | \N
+  4 | \N
+  4 | \N
+  5 | \N
+  6 | \N
+  7 | \N
+  rows 11
+>>> e9e0b64f s1 SELECT t.id, o.id FROM t JOIN o ON o.dt <= CONCAT(CAST(t.y AS SIGNED), CAST(o.ts AS DATE)) ORDER BY 
+# id long(11) charset 63 from test.t
+# id long(11) charset 63 from test.o
+  = id | id
+  2 | 1
+  2 | 1
+  2 | 1
+  2 | 1
+  2 | 6
+  2 | 6
+  6 | 1
+  6 | 1
+  6 | 6
+  rows 9
+>>> d80d2c6c s1 SELECT t.ti IN (t.vb, t.i, t.da) AS x, COUNT(*) FROM t GROUP BY x ORDER BY x
+# x long(1) charset 63 num
+# COUNT(*) longlong(21) charset 63 not_null
+  = x | COUNT(*)
+  \N | 7
+  0 | 4
+  rows 2
+  warning 1292 Truncated incorrect time value: '2024-02-29'
+  warning 1292 Truncated incorrect time value: '2024-02-29'
+  warning 1292 Truncated incorrect time value: 'abc'
+  warning 1292 Truncated incorrect time value: '2024-02-29'
+  warning 1292 Truncated incorrect time value: '2024-02-29'
+  warning 1292 Truncated incorrect time value: 'abc'
+  warning 1292 Truncated incorrect time value: '2024-01-01'
+  warning 1292 Truncated incorrect time value: '2024-02-29'
+  warning 1292 Truncated incorrect time value: 'abc'
+  warning 1292 Truncated incorrect time value: '2024-02-29'
+>>> e1026912 s1 SELECT t.id FROM t WHERE t.ti BETWEEN t.dt AND CASE WHEN t.en IS NULL THEN 2 ELSE '2024-02-30' END O
+# id long(11) charset 63 from test.t
+  = id
+  rows 0
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 'ti' at row 1
+  warning 1292 Incorrect datetime value: '2024-02-30' for column 'ti' at row 1
