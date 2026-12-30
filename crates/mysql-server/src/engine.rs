@@ -47,6 +47,10 @@ pub trait Engine: Send + Sync + 'static {
     /// Whether `db` still is the database `id`. A restore puts other data in its place, or it is deleted, and
     /// a node that only reads what it has open isn't told.
     fn is_current(&self, id: &str, db: &Self::Database) -> impl Future<Output = bool> + Send;
+
+    /// Whether a session that another node put to sleep ([`Session::sleep`]) can go on here with all it had; why not, if it
+    /// can't. That node may run a newer release.
+    fn fits(&self, state: &[u8]) -> Result<(), String>;
 }
 
 /// A loaded database.

@@ -182,6 +182,10 @@ impl mysql_server::Engine for Stored {
             }
         }
     }
+
+    fn fits(&self, state: &[u8]) -> std::result::Result<(), String> {
+        mysql_server::fits(state)
+    }
 }
 
 /// An open database.
