@@ -5,6 +5,7 @@
 //! don't keep the others out (docs/databases/README.md, "What a node gives away").
 
 pub mod cores;
+pub mod json;
 pub mod line;
 
 use parking_lot::Mutex;

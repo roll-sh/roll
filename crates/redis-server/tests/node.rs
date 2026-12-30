@@ -235,6 +235,28 @@ async fn http_wakes_databases_too() {
     let _ = addr;
 }
 
+/// A request over HTTP whose body is still on its way doesn't keep its database here.
+#[tokio::test]
+async fn a_database_leaves_while_a_request_arrives() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_, node) = start(None).await;
+    let http = redis_server::http::start(node.clone()).await.unwrap();
+    let mut c = tokio::net::TcpStream::connect(http).await.unwrap();
+    c.write_all(b"POST / HTTP/1.1\r\nhost: r\r\nauthorization: Bearer beta_pb\r\ncontent-length: 100\r\n\r\n[\"SET\",").await.unwrap();
+    for _ in 0..200 {
+        if node.get_loaded("beta").is_some_and(|db| db.connections.load(std::sync::atomic::Ordering::SeqCst) > 0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let began = std::time::Instant::now();
+    assert!(node.evict("beta").await.unwrap());
+    assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+    let mut said = [0; 12];
+    c.read_exact(&mut said).await.unwrap();
+    assert_eq!(&said, b"HTTP/1.1 503");
+}
+
 #[tokio::test]
 async fn tls_with_sni_routing() {
     use tokio_rustls::rustls::{ClientConfig, RootCertStore, pki_types::ServerName};

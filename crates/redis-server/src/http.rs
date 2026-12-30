@@ -12,35 +12,54 @@
 //! - `Upstash-Response-Format: resp2` returns raw RESP2 instead of JSON.
 //!
 //! Errors are `{"error": "ERR …"}` with status 400 (401 for bad tokens).
+//!
+//! A request has at most 64 MB, and takes at most 256 MB of the node with the commands it becomes: about 235,000 small
+//! ones like `["SET","a","1"]` at a time. A larger one is a 413, and one that finds no room in five seconds a 503 with
+//! `Retry-After`; what a database's requests take at a time has the same bound.
 
+use crate::database::Database;
 use crate::directory::{AuthError, AuthRequest, Directory, Session};
 use crate::exec::Detached;
-use axum::Router;
-use axum::body::Bytes as AxBytes;
-use axum::extract::{ConnectInfo, State};
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use axum::{RequestExt, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use budget::{Budget, Hold, Share, Who};
 use bytes::{Bytes, BytesMut};
+use http_body_util::BodyExt;
 use redis_engine::Reply;
 use serde_json::{Value as Json, json};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::time::Instant;
+
+/// What requests over HTTP take of a node, all of them and one database's: their bytes, and the commands they become.
+const ROOM: Share = Share { node: 768 << 20, owner: 256 << 20, database: 256 << 20 };
+/// So long one waits for that.
+const WAITS: Duration = Duration::from_secs(5);
+/// A body has arrived so long after it began, and a second later for each [`SLOWLY`] of it: a slow line takes its time, one that
+/// only drips doesn't keep its place.
+const ARRIVES: Duration = Duration::from_secs(60);
+const SLOWLY: usize = 32 << 10;
 
 #[derive(Clone)]
 pub struct HttpState {
     pub dir: Arc<dyn Directory>,
     /// Request bodies larger than this are rejected (413).
     pub max_body: usize,
+    room: Arc<Budget>,
 }
 
 pub fn router(dir: Arc<dyn Directory>) -> Router {
-    let state = HttpState { dir, max_body: 64 << 20 };
+    let state = HttpState { dir, max_body: 64 << 20, room: Budget::new(ROOM) };
     Router::new()
         .fallback(handle)
         .layer(axum::extract::DefaultBodyLimit::max(state.max_body))
@@ -69,14 +88,57 @@ fn error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, axum::Json(json!({ "error": msg.into() }))).into_response()
 }
 
-async fn handle(
-    State(st): State<HttpState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: AxBytes,
-) -> Response {
+/// The request takes `n` bytes more, for its database.
+async fn more(place: &mut Hold, n: usize) -> Result<(), Box<Response>> {
+    if n == 0 {
+        return Ok(());
+    }
+    if place.size() + n > ROOM.database {
+        return Err(Box::new(error(StatusCode::PAYLOAD_TOO_LARGE, "ERR the request is too large: send its commands in parts, in several requests")));
+    }
+    let more = place.wait_more(n, Instant::now() + WAITS).await.map_err(|_| {
+        let mut busy = error(StatusCode::SERVICE_UNAVAILABLE, "ERR too much is on its way at once, retry");
+        busy.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+        Box::new(busy)
+    })?;
+    place.join(more);
+    Ok(())
+}
+
+/// A body's bytes, counted as they arrive.
+async fn read(mut body: Body, place: &mut Hold) -> Result<Bytes, Box<Response>> {
+    let (mut read, began) = (BytesMut::new(), Instant::now());
+    loop {
+        let until = began + ARRIVES + Duration::from_secs((read.len() / SLOWLY) as u64);
+        let frame = tokio::time::timeout_at(until, body.frame()).await.map_err(|_| Box::new(error(StatusCode::REQUEST_TIMEOUT, "ERR the request took too long to arrive")))?;
+        let Some(frame) = frame else { return Ok(read.freeze()) };
+        let frame = frame.map_err(|_| Box::new(error(StatusCode::PAYLOAD_TOO_LARGE, "ERR the request is too large, or didn't arrive whole")))?;
+        let Ok(data) = frame.into_data() else { continue };
+        let all = read.len() + data.len();
+        if all > place.size() {
+            let room = all.next_power_of_two().max(4 << 10);
+            more(place, room - place.size()).await?;
+            read.reserve(room - read.len());
+        }
+        read.extend_from_slice(&data);
+    }
+}
+
+/// Resolves once `db` closes here: it unloads, or moves away.
+async fn closes(db: &Database) {
+    loop {
+        let mut kicked = std::pin::pin!(db.kicked.notified());
+        kicked.as_mut().enable();
+        if db.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        // (Its clients may only be asked to leave one by one: a request is over soon anyway.)
+        kicked.await;
+    }
+}
+
+async fn handle(State(st): State<HttpState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request) -> Response {
+    let (method, uri, headers) = (req.method().clone(), req.uri().clone(), req.headers().clone());
     if method == Method::OPTIONS {
         return cors(StatusCode::NO_CONTENT.into_response());
     }
@@ -86,17 +148,34 @@ async fn handle(
         Ok(s) => s,
         Err(r) => return cors(*r),
     };
-    if session.db.closed.load(Ordering::Relaxed) {
-        return cors(error(StatusCode::SERVICE_UNAVAILABLE, "LOADING the database is moving, retry"));
-    }
+    let path = uri.path();
+    let segments: Vec<Bytes> = path.split('/').filter(|s| !s.is_empty()).map(|s| Bytes::from(percent_decode(s))).collect();
+    let first = segments.first().map(|s| s.to_ascii_lowercase());
+    // Its commands are JSON; another body is an argument as it is.
+    let json = segments.is_empty() || matches!(first.as_deref(), Some(b"pipeline" | b"multi-exec")) && segments.len() == 1;
+    let mut place = st.room.nothing(&Who::new(&session.db.id, &session.db.id));
+    let taken = async {
+        let body = read(req.with_limited_body().into_body(), &mut place).await?;
+        // (The commands beside the JSON they're read from.)
+        more(&mut place, if json { 2 * budget::json::takes(&body) } else { body.len() }).await?;
+        Ok::<_, Box<Response>>(body)
+    };
+    // The session keeps the database here, and that doesn't wait for a body.
+    let taken = tokio::select! {
+        biased;
+        () = closes(&session.db) => None,
+        taken = taken => Some(taken),
+    };
+    let body = match taken {
+        Some(Ok(b)) => b,
+        Some(Err(r)) => return cors(*r),
+        None => return cors(error(StatusCode::SERVICE_UNAVAILABLE, "LOADING the database is moving, retry")),
+    };
     session.db.net_in.fetch_add(body.len() as u64, Ordering::Relaxed);
     let opts = Opts {
         base64: header_eq(&headers, "upstash-encoding", "base64"),
         resp2: header_eq(&headers, "upstash-response-format", "resp2"),
     };
-    let path = uri.path();
-    let segments: Vec<Bytes> = path.split('/').filter(|s| !s.is_empty()).map(|s| Bytes::from(percent_decode(s))).collect();
-    let first = segments.first().map(|s| s.to_ascii_lowercase());
     let addr = peer.to_string();
     let resp = match first.as_deref() {
         None if method == Method::POST => match parse_command(&body) {
