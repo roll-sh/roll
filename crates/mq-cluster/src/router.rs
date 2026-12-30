@@ -29,9 +29,19 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
+/// Who has a queue, as far as others know. (Without the lease's guard: a handoff would wait for it while
+/// this lies in a mailbox.)
+pub(crate) enum Found {
+    Here,
+    There(Arc<Peer>),
+    Unknown,
+}
+
 pub(crate) enum Ctl {
     /// Ownership may have changed: find the owner again.
     Retarget,
+    /// What came of that, for a queue that was served meanwhile.
+    Found(Found),
     /// The lease of the tenure `epoch` is moving (a handoff, a drain) or was lost: stop the
     /// actor, then let go of it.
     Release { epoch: i64 },
@@ -348,6 +358,10 @@ pub(crate) struct Router {
     shared: Arc<QueueShared>,
     target: Target,
     tenure: Option<Tenure>,
+    /// A command waits for the queue to be found.
+    asked: bool,
+    /// The owner is being asked for while the one it had goes on ([`Ctl::Found`]).
+    looking: bool,
     regs: HashMap<(ChannelId, Arc<str>), Arc<Reg>>,
     chunk_regs: HashMap<ChannelId, Arc<ChunkReg>>,
     ctl_tx: mpsc::UnboundedSender<Ctl>,
@@ -397,6 +411,8 @@ impl Router {
             shared,
             target: Target::None,
             tenure: None,
+            asked: false,
+            looking: false,
             regs: HashMap::new(),
             chunk_regs: HashMap::new(),
             ctl_tx,
@@ -427,8 +443,21 @@ impl Router {
     /// node).
     async fn resolve(&mut self, first: bool) -> mq_core::Result<()> {
         let Some(c) = self.cluster() else { return Err(AmqpError::internal("cluster stopped")) };
+        let (mut wait, mut due) = (crate::LOOK_AGAIN, tokio::time::Instant::now());
         loop {
-            match c.decide(&self.key).await {
+            // It looks here every time, and asks the others less and less often.
+            let d = match c.nodes.guard(&self.key) {
+                Some(g) => Decision::Local(g),
+                None if tokio::time::Instant::now() < due => Decision::Wait(crate::LOOK_AGAIN),
+                None => {
+                    let d = c.decide(&self.key, &self.shared, &|| first || self.used()).await;
+                    let nothing_new = if let Decision::Wait(d) = &d { *d } else { Duration::ZERO };
+                    due = tokio::time::Instant::now() + wait.max(nothing_new).min(crate::ASK_AGAIN);
+                    wait = (wait * 2).min(crate::ASK_AGAIN);
+                    d
+                }
+            };
+            match d {
                 Decision::Local(guard) => match self.start_local(&c, guard).await {
                     Ok(()) => {
                         self.resubscribe().await;
@@ -444,14 +473,19 @@ impl Router {
                     self.resubscribe().await;
                     return Ok(());
                 }
-                Decision::Wait => {}
+                Decision::Wait(_) => {}
             }
             // Whoever asks it to stop waits for the router's answer.
             if c.stopped() || self.shared.is_stopping() {
                 return Err(AmqpError::internal("cluster stopped"));
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(crate::LOOK_AGAIN).await;
         }
+    }
+
+    /// Somebody waits for the queue, or listens to it.
+    fn used(&self) -> bool {
+        self.asked || !self.regs.is_empty() || !self.chunk_regs.is_empty() || self.me.upgrade().is_some_and(|q| q.has_mail())
     }
 
     /// Run the actor here under `guard`, opening the log with the lease's epoch: that fences
@@ -674,6 +708,7 @@ impl Router {
                         }
                     }
                     Some(Ctl::Retarget) => self.retarget().await,
+                    Some(Ctl::Found(d)) => self.found(d).await,
                     Some(Ctl::Resubscribe) => {
                         // The owner we talked to is gone or no longer has the queue: ask the
                         // store again (the move may still be committing).
@@ -750,21 +785,64 @@ impl Router {
                 warn!(queue = %self.key, "lost the queue's lease; stopping its actor");
                 o.paused.store(true, Ordering::Release);
                 c.owned.write().remove(&self.key);
+                c.notify_moved(&self.key);
                 o.inner.stop().await;
                 self.tenure = None;
             }
-            Target::Remote(p) if !p.is_closed() => match c.decide(&self.key).await {
-                Decision::Remote(q) if q.node == p.node => return,
-                Decision::Local(g) => {
+            Target::Remote(p) if !p.is_closed() => {
+                if c.nodes.guard(&self.key).is_some() {
+                    return self.found(Found::Here).await;
+                }
+                // Its owner is there, so it's served while the others are asked.
+                if !std::mem::replace(&mut self.looking, true) {
+                    let (key, shared, ctl, used) = (self.key.clone(), self.shared.clone(), self.ctl_tx.clone(), self.used());
+                    tokio::spawn(async move {
+                        let _ = ctl.send(Ctl::Found(match c.decide(&key, &shared, &|| used).await {
+                            Decision::Local(_) => Found::Here,
+                            Decision::Remote(p) => Found::There(p),
+                            Decision::Wait(_) => Found::Unknown,
+                        }));
+                    });
+                }
+                return;
+            }
+            Target::Remote(_) | Target::None => {}
+        }
+        self.look_for_it().await;
+    }
+
+    /// Whoever was asked for the owner of a queue that has one says who it is now.
+    async fn found(&mut self, who: Found) {
+        self.looking = false;
+        let Some(c) = self.cluster() else { return };
+        let Target::Remote(p) = &self.target else { return };
+        let there = !p.is_closed();
+        match who {
+            Found::There(q) if !q.is_closed() => {
+                if there && p.node == q.node {
+                    return;
+                }
+                *self.rref.remote.lock() = Some(q.clone());
+                self.target = Target::Remote(q);
+                return self.resubscribe().await;
+            }
+            Found::Here => match c.nodes.guard(&self.key) {
+                Some(g) => {
                     if self.start_local(&c, g).await.is_ok() {
-                        self.resubscribe().await;
-                        return;
+                        return self.resubscribe().await;
                     }
                 }
-                _ => {}
+                None if there => return,
+                None => {}
             },
+            // If it doesn't have the queue any more, it says so itself.
+            _ if there => return,
             _ => {}
         }
+        self.look_for_it().await;
+    }
+
+    async fn look_for_it(&mut self) {
         *self.rref.remote.lock() = None;
         self.target = Target::None;
         let _ = self.resolve(false).await;
@@ -838,7 +916,9 @@ impl Router {
                 }
                 _ => {}
             }
+            self.asked = true;
             let _ = self.resolve(false).await;
+            self.asked = false;
         }
         let Some(c) = self.cluster() else { return true };
         let target = self.target.clone();
@@ -1166,7 +1246,9 @@ impl Router {
     /// A stream-protocol command: to the actor here, or to the owner over RPC.
     async fn handle_stream(&mut self, cmd: StreamCmd) {
         if matches!(self.target, Target::None) {
+            self.asked = true;
             let _ = self.resolve(false).await;
+            self.asked = false;
         }
         let q = self.key.clone();
         match (self.target.clone(), cmd) {

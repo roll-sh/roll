@@ -547,6 +547,11 @@ impl Tx {
         Self(tx)
     }
 
+    /// Whether another transaction waits for a lock of this one now.
+    pub fn is_wanted(&self) -> bool {
+        self.0.db.locks.lock().is_wanted(self.0.id)
+    }
+
     pub fn isolation(&self) -> Isolation {
         self.0.isolation
     }

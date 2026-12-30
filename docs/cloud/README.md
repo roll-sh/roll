@@ -929,7 +929,9 @@ against it, then removes everything it created (all named `roll-cloud-e2e-*`).
   (`ROLL_CLUSTER_BACKEND=dynamodb` on DynamoDB Local, `ROLL_SYSTEM_DATABASE` on
   `postgres:18-alpine`, S3 on MinIO, `ROLL_EDGE=1` with self-signed wildcard certificates for
   `roll.localhost` and `rollsite.localhost` from `deploy/cloud/local/gen-certs.sh`,
-  `ROLL_PRODUCTS` without postgres, `ROLL_LOG_FORMAT=json`), and HAProxy in front as the NLB: TCP
+  `ROLL_PRODUCTS` without postgres, `ROLL_LOG_FORMAT=json`, `ROLL_SYSTEM_DB_CONNECTIONS=7` and
+  `ROLL_SWAP_SOURCE`, so that rolld runs under `rolld supervise`), each held to two processors as on
+  the smallest machine the template allows, and HAProxy in front as the NLB: TCP
   passthrough on every public port, PROXY protocol v2, `GET /healthz` on 7070 every second, out
   after two failures (the drain delay is 5 s to match). A fourth node is the scale-out
   (`--profile scale`). Ports are published on 127.0.0.1 and the test drives the stack from the

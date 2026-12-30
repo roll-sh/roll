@@ -457,6 +457,11 @@ impl QueueHandle {
         &self.meta.name
     }
 
+    /// Whether something that was sent to it waits.
+    pub fn has_mail(&self) -> bool {
+        self.tx.capacity() < self.tx.max_capacity() || self.stream_tx.as_ref().is_some_and(|s| s.capacity() < s.max_capacity())
+    }
+
     pub(crate) fn has_room(&self) -> bool {
         self.tx.capacity() > 0
     }
