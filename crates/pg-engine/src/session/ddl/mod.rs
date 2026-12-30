@@ -24,7 +24,7 @@ mod analyze;
 mod domain;
 mod basetype;
 mod opclass;
-mod operator;
+pub(crate) mod operator;
 mod policy;
 mod rights;
 mod rule;

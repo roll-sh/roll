@@ -220,6 +220,7 @@ impl Binder<'_, '_> {
             // (`partition::keeps_old_places`, the collations at hand.)
             old_order: unasked || self.cat.partition_old_order.contains(&parent.oid) || colls.iter().flatten().any(|c| c.legacy_hash),
             colls,
+            ops: (0..key.cols.len()).map(|i| self.cat.partition_class_operators(parent, i)).collect(),
             unhashable: crate::catalog::partition::unhashable(&self.cat, parent, &self.ctx.search_path),
             raw,
             parent: parent.clone(),

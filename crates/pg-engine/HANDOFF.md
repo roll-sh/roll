@@ -51312,3 +51312,8 @@ a nondeterministic collation) took duplicates, `ORDER BY .. USING` a made operat
 collation went by that too, not by the bytes (found by a371-104's test).
 A database from before index key format 7 has such partitioned tables looked at (`partition::reordered_by_class`): one whose rows aren't where they belong now stays on its order, with a warning (`partition_old_order`). A unique index that holds duplicates is INVALID after an upgrade from format 5, takes new rows and
 refuses further duplicates (`building_unchecked`); REINDEX says which rows. Tests locale a371_made_class_collation, a371_partition_class, index_key_format.
+
+### Partitions are pruned by the key's operator class (a371-104)
+
+`match_clause` took an operator's place in the key's order from its name: `>` was "after". In a class that has it as its first operator it is "before", and `WHERE a > 7` over partitions by such a class read the other end and lost its rows, at default settings (found by a369). An operator
+the class doesn't have prunes nothing now (`<` over text_pattern_ops either), as in 18.6. `Catalog::partition_class_operators`, `PartLevel::ops`. A made operator (`<<<`) isn't used to prune: more is read than in 18.6, nothing lost. Golden a371_partition_class.
