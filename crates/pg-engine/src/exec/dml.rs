@@ -2613,7 +2613,6 @@ fn child_violation_of(
 /// ri_ReportViolation's check: the key's values are shown only to a user who may read them
 /// (not under row-level security; SELECT on the table or on each key column).
 pub(crate) fn ri_key_visible(t: &Table, columns: &[usize], ctx: &ExecCtx) -> bool {
-    let cat = ctx.catalog();
     if t.rls
         && crate::sql::binder::Binder::new(ctx, Vec::new())
             .rls_enabled(t)
@@ -2621,6 +2620,33 @@ pub(crate) fn ri_key_visible(t: &Table, columns: &[usize], ctx: &ExecCtx) -> boo
     {
         return false;
     }
+    may_select(t, columns, ctx)
+}
+
+/// `ri_key_visible` for the key of `row`, which a user under row-level security sees too if the policies on `t` let them see the row.
+/// What isn't plain to say (a policy with a sub-select, one that fails) counts as hidden.
+pub(crate) fn ri_row_visible(t: &Arc<Table>, columns: &[usize], row: &Row, ctx: &ExecCtx) -> bool {
+    if !may_select(t, columns, ctx) {
+        return false;
+    }
+    let mut b = crate::sql::binder::Binder::new(ctx, Vec::new());
+    if matches!(b.rls_enabled(t), Ok(false)) {
+        return true;
+    }
+    let plain = |e: &Expr| {
+        let mut plain = true;
+        e.walk(&mut |x| plain &= !matches!(x, Expr::Subquery(_)));
+        plain
+    };
+    match b.rls_using(t, 'r', None, None) {
+        Ok(Some(quals)) => quals.iter().all(|q| plain(q) && crate::sql::expr::eval_bool(q, row, ctx).unwrap_or(false)),
+        _ => false,
+    }
+}
+
+/// SELECT on the table or on each key column.
+fn may_select(t: &Table, columns: &[usize], ctx: &ExecCtx) -> bool {
+    let cat = ctx.catalog();
     let me = ctx.current_user();
     let db_owner = ctx.db_owner();
     cat.is_superuser(me)
@@ -2790,9 +2816,9 @@ pub(crate) fn refers_into(part: &Arc<Table>, ft: &Table, con: &crate::catalog::C
     find_parent_tree(part, ref_columns, vals, &column_types(ft, columns), false, ctx)
 }
 
-/// The key of one of `refs`, rows of `ft`, that refers to one of `rows` of `part` by foreign key `con` with PERIOD (as `refers_into`):
+/// One of `refs`, rows of `ft`, that refers to one of `rows` of `part` by foreign key `con` with PERIOD (as `refers_into`):
 /// the periods overlap, the rest is equal.
-pub(crate) fn refers_to_period(part: &Table, rows: &[Row], ft: &Table, refs: &[Row], con: &crate::catalog::Constraint, ctx: &ExecCtx) -> Result<Option<Vec<Value>>> {
+pub(crate) fn refers_to_period(part: &Table, rows: &[Row], ft: &Table, refs: &[Row], con: &crate::catalog::Constraint, ctx: &ExecCtx) -> Result<Option<Row>> {
     let ConstraintKind::ForeignKey { columns, ref_columns, .. } = &con.kind else { return Ok(None) };
     let n = columns.len() - 1;
     let (from, nondet) = (column_types(part, &ref_columns[..n]), ri_colls(ft, &columns[..n], ctx));
@@ -2803,7 +2829,7 @@ pub(crate) fn refers_to_period(part: &Table, rows: &[Row], ft: &Table, refs: &[R
         for f in refs {
             let p = &f[columns[n]];
             if !p.is_null() && has_key_under(nondet.as_deref(), ft, &columns[..n], &vals[..n], &from, f, ctx)? && period_overlaps(&vals[n], p) {
-                return Ok(Some(columns.iter().map(|c| f[*c].clone()).collect()));
+                return Ok(Some(f.clone()));
             }
         }
     }
