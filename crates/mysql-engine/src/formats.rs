@@ -193,7 +193,7 @@ fn a_sleeping_connection() {
         roles: BTreeSet::from([Who::new("r", "%")]), database: Some("s".into()), variables: BTreeMap::from([("sql_mode".into(), Some("ANSI".into())), ("character_set_results".into(), None)]),
         user_variables: values.into_iter().zip(0..).map(|(v, n)| (format!("v{n}"), v)).collect(), prepared: vec![(1, None, "SELECT ?".into()), (2, Some("p".into()), "SELECT 1".into())], next_statement: 3,
         begun: true, read_only: true, next: (Some("SERIALIZABLE".into()), Some(true)), lost: true, counts: serde_json::from_str(r#"{"questions":3,"select":2}"#).unwrap(), last_insert_id: 7, found_rows: 8, row_count: 9,
-        login: login(Access::Full, on), ..least.clone()
+        login: login(Access::Full, on),
     };
     let all: Vec<_> = [least, full.clone()].into_iter().chain(access.map(|a| Asleep { login: login(a, on), ..full.clone() })).collect();
     holds("asleep", 1, &all);
