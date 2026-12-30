@@ -272,6 +272,7 @@ Folder = { name, id: null, updated_at: null, created_at: null, last_accessed_at:
   and bound to its path and scope. A
   download token without a scope (Supabase's older format) is accepted for downloads only.
 - An upload through a signed URL belongs to the signer (`owner` in the token).
+- Signed URLs name the bucket by its id (`bucketId` in the token). They end with it.
 - `transform` in the body (`{width, height, resize, quality, format}`, checked like the render
   route's query) makes the URL a `/render/image/sign/...` URL whose token binds the
   transformation: a `transformations` claim in Supabase's `name:value,…` form
@@ -362,9 +363,9 @@ are served from the edge at `<CDN>/storage/v1/...`:
 | route at the edge | edge check | cached as |
 |---|---|---|
 | `object/public/{bucket}/{key}` | none (anonymous at the origin; credentials ignored) | path + query |
-| `object/sign/{bucket}/{key}?token=` | the token's signature, `url`, `exp` | path + query without the token, + the token's `versionId`, private namespace |
+| `object/sign/{bucket}/{key}?token=` | the token's signature, `url`, `exp` | path + query without the token, + the token's `bucketId` and `versionId`, private namespace |
 | `render/image/public/{bucket}/{key}?…` | none | path + query + whether the client accepts WebP |
-| `render/image/sign/{bucket}/{key}?token=` | the token | path + query without the token, + its `transformations`, + WebP support, private namespace |
+| `render/image/sign/{bucket}/{key}?token=` | the token | path + query without the token, + its `bucketId` and `transformations`, + WebP support, private namespace |
 | `v/{token}/{bucket}/{key}[?…]` | none | path + query (+ WebP support with options), a year |
 | anything else under `/storage/v1/` | — | not served: `404` at the edge |
 

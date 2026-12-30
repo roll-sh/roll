@@ -824,8 +824,8 @@ and `s3-store/src/cdn.rs`.
   `/render/image/sign/` and `/v/` (immutable), and `/storage/v1/` itself as `none`, so
   authenticated requests (a user's JWT), uploads and lists never touch the edge. Signed-URL
   tokens are checked at the edge with the API's signed-URL key (`ROLL_CDN_JWT_SECRET`,
-  `hex:…`), and what a valid one binds besides its object (a rendition's `transformations`, a
-  `versionId`) is part of the cache key (internal `roll-cdn-*` parameters, which clients can't
+  `hex:…`), and what a valid one binds besides its path (the `bucketId`, a rendition's `transformations`,
+  a `versionId`) is part of the cache key (internal `roll-cdn-*` parameters, which clients can't
   set). Rendition routes (`vary_accept`) and any request asking for a transformation are keyed
   by whether the client accepts WebP, and the origin sees only that as `Accept` (Cloudflare's
   cache ignores `Vary`). At the origin (`s3-api`), a request with the shared secret is

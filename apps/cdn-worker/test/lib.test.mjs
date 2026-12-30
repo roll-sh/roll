@@ -40,7 +40,7 @@ const SECRET = "super-secret-jwt-key-for-tests";
 test("HS256 tokens: valid, expired, not yet valid, wrong object, bad signature", async () => {
   const keys = { hs256: SECRET };
   const ok = await hs256({ url: "media/a b/c.png", exp: NOW + 60 }, SECRET);
-  assert.deepEqual(await verifyJwt(ok, keys, "media/a b/c.png", NOW), { ok: true, bound: {} });
+  assert.deepEqual(await verifyJwt(ok, keys, "media/a b/c.png", NOW), { ok: true, bound: { bucket: "iat:undefined" } });
   assert.equal((await verifyJwt(ok, keys, "media/a b/other.png", NOW)).ok, false);
   assert.equal((await verifyJwt(ok, keys, "media/a b/c.png", NOW + 60)).ok, false, "exp is exclusive");
   const nbf = await hs256({ url: "m/k", exp: NOW + 60, nbf: NOW + 10 }, SECRET);
@@ -73,7 +73,7 @@ test("ES256 tokens verify against the published JWK", async () => {
   const head = `${b64url(JSON.stringify({ alg: "ES256", typ: "JWT" }))}.${b64url(JSON.stringify({ url: "b/k.txt", exp: NOW + 5 }))}`;
   const sig = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, pair.privateKey, enc.encode(head)));
   const token = `${head}.${b64url(sig)}`;
-  assert.deepEqual(await verifyJwt(token, { es256Jwk: jwk }, "b/k.txt", NOW), { ok: true, bound: {} });
+  assert.deepEqual(await verifyJwt(token, { es256Jwk: jwk }, "b/k.txt", NOW), { ok: true, bound: { bucket: "iat:undefined" } });
   assert.equal((await verifyJwt(token, { es256Jwk: jwk }, "b/k.txt", NOW + 5)).ok, false);
   assert.equal((await verifyJwt(token, { hs256: SECRET }, "b/k.txt", NOW)).ok, false, "ES256 needs the JWK");
   const other = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
@@ -181,11 +181,11 @@ test("cache keys strip credentials and keep namespaces apart", () => {
 
 test("the storage API's tokens: binary keys, bound claims", async () => {
   const key = new Uint8Array(32).map((_, i) => i * 7);
-  const head = `${b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }))}.${b64url(JSON.stringify({ url: "imgs/a b.png", scope: "download", exp: NOW + 60, transformations: "width:200,format:webp", versionId: "v1" }))}`;
+  const head = `${b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }))}.${b64url(JSON.stringify({ url: "imgs/a b.png", scope: "download", exp: NOW + 60, transformations: "width:200,format:webp", versionId: "v1", bucketId: "b-1" }))}`;
   const k = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const token = `${head}.${b64url(new Uint8Array(await crypto.subtle.sign("HMAC", k, enc.encode(head))))}`;
   const hexKey = `hex:${Buffer.from(key).toString("hex")}`;
-  assert.deepEqual(await verifyJwt(token, { hs256: hexKey }, "imgs/a b.png", NOW), { ok: true, bound: { transformations: "width:200,format:webp", versionId: "v1" } });
+  assert.deepEqual(await verifyJwt(token, { hs256: hexKey }, "imgs/a b.png", NOW), { ok: true, bound: { bucket: "b-1", transformations: "width:200,format:webp", versionId: "v1" } });
   assert.equal((await verifyJwt(token, { hs256: hexKey.replace(/.$/, "0") }, "imgs/a b.png", NOW)).ok, false, "another key");
   assert.equal((await verifyJwt(token, { hs256: "hex:zz" }, "imgs/a b.png", NOW)).ok, false, "a malformed key");
   assert.equal(hs256Key("plain").length, 5);

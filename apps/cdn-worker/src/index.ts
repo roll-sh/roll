@@ -428,6 +428,7 @@ export default {
         const v = await verifyJwt(c.token, { hs256: env.ROLL_CDN_JWT_SECRET, es256Jwk: env.ROLL_CDN_JWT_ES256_JWK }, `${target!.bucket}/${target!.key}`, nowS);
         if (!v.ok) return denied(route, 403, v.reason);
         credential = { kind: "token", token: c.token };
+        bound.push(["roll-cdn-b", v.bound.bucket]);
         if (v.bound.transformations !== undefined) bound.push(["roll-cdn-t", v.bound.transformations]);
         if (v.bound.versionId !== undefined) bound.push(["roll-cdn-vid", v.bound.versionId]);
       } else if (c.kind === "presigned") {
