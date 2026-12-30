@@ -1863,10 +1863,7 @@ fn update_by_query_action(b: &[u8]) -> Action {
     if b.iter().all(u8::is_ascii_whitespace) {
         return Action::Write;
     }
-    let mut keys = Vec::new();
-    let mut de = serde_json::Deserializer::from_slice(b);
-    let read = serde::de::DeserializeSeed::deserialize(KeyPaths { prefix: String::new(), out: &mut keys }, &mut de).and_then(|()| de.end());
-    if read.is_err() || keys.iter().any(|k| k.split('.').next() == Some("script")) { Action::Delete } else { Action::Write }
+    if any_key(b, |k, top| top && k.split('.').next() == Some("script")) { Action::Delete } else { Action::Write }
 }
 
 /// Writing an index's settings: `delete` when the body names a lifecycle (ILM's
@@ -1875,47 +1872,50 @@ fn update_by_query_action(b: &[u8]) -> Action {
 /// read, duplicates included, in every form a settings body takes (`{"index": {"lifecycle": …}}`,
 /// `"index.lifecycle.name"`, under `settings`).
 fn index_settings_action(b: &[u8]) -> Action {
-    let mut keys = Vec::new();
-    let mut de = serde_json::Deserializer::from_slice(b);
-    let read = serde::de::DeserializeSeed::deserialize(KeyPaths { prefix: String::new(), out: &mut keys }, &mut de).and_then(|()| de.end());
-    let lifecycle = |k: &String| {
+    let lifecycle = |k: &str, _| {
         let k = k.to_ascii_lowercase();
         k.contains("lifecycle") || k.contains("index_state_management")
     };
-    if read.is_err() || keys.iter().any(lifecycle) { Action::Delete } else { Action::Write }
+    if any_key(b, lifecycle) { Action::Delete } else { Action::Write }
 }
 
-/// Collects every key of a JSON document as a dotted path, as it's parsed: a duplicate key is
-/// seen as often as it appears (a `Value` would keep only the last).
-struct KeyPaths<'a> {
-    prefix: String,
-    out: &'a mut Vec<String>,
+/// Whether `is` holds of a key of the JSON document `b`, or `b` isn't JSON. Each key is looked at as it's parsed: a duplicate as
+/// often as it appears (a `Value` would keep only the last). `is` is told whether the key is in no other object's.
+fn any_key(b: &[u8], is: impl Fn(&str, bool) -> bool) -> bool {
+    let (mut de, mut found) = (serde_json::Deserializer::from_slice(b), false);
+    let read = serde::de::DeserializeSeed::deserialize(Keys { top: true, is: &is, found: &mut found }, &mut de).and_then(|()| de.end());
+    read.is_err() || found
 }
 
-impl<'de> serde::de::DeserializeSeed<'de> for KeyPaths<'_> {
+/// See [`any_key`].
+struct Keys<'a, F> {
+    top: bool,
+    is: &'a F,
+    found: &'a mut bool,
+}
+
+impl<'de, F: Fn(&str, bool) -> bool> serde::de::DeserializeSeed<'de> for Keys<'_, F> {
     type Value = ();
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
         d.deserialize_any(self)
     }
 }
 
-impl<'de> serde::de::Visitor<'de> for KeyPaths<'_> {
+impl<'de, F: Fn(&str, bool) -> bool> serde::de::Visitor<'de> for Keys<'_, F> {
     type Value = ();
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("JSON")
     }
     fn visit_map<M: serde::de::MapAccess<'de>>(self, mut m: M) -> Result<(), M::Error> {
-        let out = self.out;
         while let Some(k) = m.next_key::<String>()? {
-            let path = if self.prefix.is_empty() { k } else { format!("{}.{k}", self.prefix) };
-            out.push(path.clone());
-            m.next_value_seed(KeyPaths { prefix: path, out: &mut *out })?;
+            *self.found |= (self.is)(&k, self.top);
+            // (An empty key's own are as good as in no other's.)
+            m.next_value_seed(Keys { top: self.top && k.is_empty(), is: self.is, found: &mut *self.found })?;
         }
         Ok(())
     }
     fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut s: S) -> Result<(), S::Error> {
-        let out = self.out;
-        while s.next_element_seed(KeyPaths { prefix: self.prefix.clone(), out: &mut *out })?.is_some() {}
+        while s.next_element_seed(Keys { top: self.top, is: self.is, found: &mut *self.found })?.is_some() {}
         Ok(())
     }
     fn visit_bool<E>(self, _: bool) -> Result<(), E> {
