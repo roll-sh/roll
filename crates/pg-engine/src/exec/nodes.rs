@@ -7648,7 +7648,8 @@ impl SetOpNode {
                     (Some(cat), Some(Some(n)), t) => match t {
                         Some(t) if t.own_order() => super::agg::string_order(cat, Some(n), t),
                         _ => crate::types::collation::by_name(cat, n),
-                    },
+                    }
+                    .filter(|c| !c.deterministic),
                     // (Composites with fields under nondeterministic collations.)
                     (Some(cat), _, Some(t)) if t.own_order() => {
                         crate::types::collation::for_type(cat, t).filter(|c| !c.deterministic)

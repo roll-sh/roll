@@ -51259,3 +51259,9 @@ rows (found by rv-a371-5 for domains; 716 of 4,320 comparisons in setcoll/sqldom
 
 plan_union_children makes an inner UNION's arms the outer one's only where their column collations are the same (18.6's colCollations). We did it always, so `SELECT .. COLLATE "C" UNION (SELECT .. COLLATE ci UNION SELECT .. COLLATE ci)` compared all of them by "C" and gave rows the inner one makes one, at default settings, and an
 index over a function with such a query held other rows (rv-a371-5, rest102.py, ixunion.py). `plan::same_nondet`. Test locale a371_union_in_union.
+
+### A COLLATE inside a subquery isn't a written one outside it (a371-102)
+
+`SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT SELECT d COLLATE "C" FROM s` compares by "C" in 18.6: a subquery's column has its collation implicitly, and the other arm's is written. The binder knew it, and the hashed form compared by it; the sorted one
+derives the collation from the arms' plans, where the subquery isn't seen any more, and compared by ci: 8 rows for 0 with hashed grouping off (rv-a371-5, dup95.py). `SetOp::nondet` names the collation there too now, and EXPLAIN's Sort Key follows it.
+Test locale a371_setop_inner_collate.

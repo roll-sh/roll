@@ -1,0 +1,352 @@
+> CREATE DATABASE locale_sic TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_sic
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TABLE s(d text)
+-- CREATE TABLE
+
+> INSERT INTO s SELECT (ARRAY['a','A','b','B','_x','e','z','10','9','Z'])[1+x%10] FROM generate_series(1, 40) x
+-- INSERT 0 40
+
+> CREATE INDEX ON s(d)
+-- CREATE INDEX
+
+> ANALYZE s
+-- ANALYZE
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x INTERSECT SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x INTERSECT SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x UNION SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x UNION SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT ALL SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT ALL SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x INTERSECT ALL SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+40 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x INTERSECT ALL SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+40 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT d COLLATE "C" k FROM s EXCEPT SELECT k FROM (SELECT d COLLATE ci k FROM s OFFSET 0) x) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT d COLLATE "C" k FROM s INTERSECT SELECT k FROM (SELECT d COLLATE ci k FROM s OFFSET 0) x) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT d COLLATE "C" k FROM s UNION SELECT k FROM (SELECT d COLLATE ci k FROM s OFFSET 0) x) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT DISTINCT d COLLATE ci k FROM s) x UNION SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT d COLLATE ci FROM s EXCEPT SELECT d FROM s) z
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x UNION SELECT d FROM s) z
+count:int8
+7
+-- SELECT 1
+
+> SET enable_hashagg = off
+-- SET
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x INTERSECT SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x INTERSECT SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x UNION SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x UNION SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT ALL SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT ALL SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x INTERSECT ALL SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+40 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x INTERSECT ALL SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+40 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT d COLLATE "C" k FROM s EXCEPT SELECT k FROM (SELECT d COLLATE ci k FROM s OFFSET 0) x) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT d COLLATE "C" k FROM s INTERSECT SELECT k FROM (SELECT d COLLATE ci k FROM s OFFSET 0) x) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT d COLLATE "C" k FROM s UNION SELECT k FROM (SELECT d COLLATE ci k FROM s OFFSET 0) x) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT DISTINCT d COLLATE ci k FROM s) x UNION SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT d COLLATE ci FROM s EXCEPT SELECT d FROM s) z
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x UNION SELECT d FROM s) z
+count:int8
+7
+-- SELECT 1
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x INTERSECT SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x INTERSECT SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x UNION SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x UNION SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT ALL SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT ALL SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x INTERSECT ALL SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+40 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x INTERSECT ALL SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+40 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT d COLLATE "C" k FROM s EXCEPT SELECT k FROM (SELECT d COLLATE ci k FROM s OFFSET 0) x) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT d COLLATE "C" k FROM s INTERSECT SELECT k FROM (SELECT d COLLATE ci k FROM s OFFSET 0) x) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT d COLLATE "C" k FROM s UNION SELECT k FROM (SELECT d COLLATE ci k FROM s OFFSET 0) x) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT DISTINCT d COLLATE ci k FROM s) x UNION SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT d COLLATE ci FROM s EXCEPT SELECT d FROM s) z
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x UNION SELECT d FROM s) z
+count:int8
+7
+-- SELECT 1
+
+> RESET ALL
+-- RESET
+
+> SET work_mem = '64kB'
+-- SET
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x INTERSECT SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x INTERSECT SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x UNION SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x UNION SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT ALL SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT ALL SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x INTERSECT ALL SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+40 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x INTERSECT ALL SELECT d COLLATE "sv-x-icu" FROM s) z
+count:int8 | count:int8
+40 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT d COLLATE "C" k FROM s EXCEPT SELECT k FROM (SELECT d COLLATE ci k FROM s OFFSET 0) x) z
+count:int8 | count:int8
+0 | 0
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT d COLLATE "C" k FROM s INTERSECT SELECT k FROM (SELECT d COLLATE ci k FROM s OFFSET 0) x) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT d COLLATE "C" k FROM s UNION SELECT k FROM (SELECT d COLLATE ci k FROM s OFFSET 0) x) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*), count(DISTINCT k COLLATE "C") FROM (SELECT k FROM (SELECT DISTINCT d COLLATE ci k FROM s) x UNION SELECT d COLLATE "C" FROM s) z
+count:int8 | count:int8
+10 | 10
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT d COLLATE ci FROM s EXCEPT SELECT d FROM s) z
+count:int8
+0
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT k FROM (SELECT d COLLATE ci k FROM s) x UNION SELECT d FROM s) z
+count:int8
+7
+-- SELECT 1
+
