@@ -95,8 +95,20 @@ jobs:
       - name: Registry login
         if: steps.plan.outputs.build == 'true'
         run: aws ecr-public get-login-password | docker login --username AWS --password-stdin public.ecr.aws
+      # BuildKit and the images the Dockerfile builds from: with the login above, from AWS's mirror. As in
+      # deploy.yml, BuildKit is pulled first and used by the name it came by (scripts/ci-pull.sh).
+      - name: Pull BuildKit
+        id: buildkit
+        if: steps.plan.outputs.build == 'true'
+        env:
+          BUILDKIT_IMAGE: public.ecr.aws/vend/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+        run: |
+          image=$(scripts/ci-pull.sh "$BUILDKIT_IMAGE")
+          echo "image=$image" >>"$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v3
         if: steps.plan.outputs.build == 'true'
+        with:
+          driver-opts: image=${{ steps.buildkit.outputs.image }}
       - name: Build and push
         if: steps.plan.outputs.build == 'true'
         shell: bash
@@ -107,8 +119,10 @@ jobs:
           SHA: ${{ steps.plan.outputs.sha }}
         run: |
           set -euo pipefail
+          bases=()
+          while IFS= read -r base; do bases+=(--build-context "$base"); done <<<"$(scripts/ci-bases.sh deploy/ci-runner/Dockerfile)"
           for kind in checks actions; do
-            docker buildx build --platform linux/amd64 --provenance=false --push -f deploy/ci-runner/Dockerfile --target "$kind" \
+            docker buildx build "${bases[@]}" --platform linux/amd64 --provenance=false --push -f deploy/ci-runner/Dockerfile --target "$kind" \
               --build-arg "RUNNER_VERSION=$VERSION" --build-arg "RUNNER_SHA256=$SHA" -t "$URI:ci-$kind-$KEY" .
           done
       # Every machine boots what's published next. One built by an earlier run is tried too: that run
