@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { desktopOs } from "./desktop-os";
 import { desktopChip, desktopDownloads, linuxKind, parseRelease, pickDownload } from "./desktop-release";
+import { linuxDistro } from "./linux-distro";
 
 const NAMES = [
   "mac-arm64.dmg", "mac-x64.dmg", "win-x64.exe", "win-arm64.exe",
@@ -34,6 +35,9 @@ it("a visitor's computer is told from their browser, and a phone or an iPad isn'
   expect(desktopOs("Mozilla/5.0 (Linux; Android 16; Pixel 9)")).toBeNull();
   expect(linuxKind("Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:148.0)")).toBe("debian");
   expect(linuxKind("Mozilla/5.0 (X11; Linux x86_64)")).toBe("any");
+  expect(linuxDistro("Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:148.0)")).toBe("ubuntu");
+  expect(linuxDistro("Mozilla/5.0 (X11; Arch Linux; Linux x86_64)")).toBe("arch");
+  expect(linuxDistro("Mozilla/5.0 (X11; Linux x86_64)")).toBeNull();
   // A Mac's "Intel" says nothing: only a browser that's asked knows.
   expect(await desktopChip({ userAgent: mac } as Navigator)).toBeNull();
   const asked = { userAgent: mac, userAgentData: { getHighEntropyValues: async () => ({ architecture: "arm" }) } };

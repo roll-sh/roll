@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type Poin
 import { Link } from "@/components/link";
 import { COMPANY_LINE } from "@/lib/company";
 import { api } from "@/lib/roll-api";
+import { useSignedInHere } from "@/lib/signed-in-here";
 import { GROUPS, PRODUCTS, productHref } from "@/lib/marketing";
 import { ACTION_GO, ACTION_QUIET } from "../header-actions";
 import { useMarkState } from "../mark-state";
@@ -31,7 +32,7 @@ const NAV_ITEM = `flex h-9 items-center gap-1 rounded-md px-3 text-[14px] transi
 /**
  * The marketing pages' header, the same on every one of them: Horizon, the Products and
  * Developers menus, the two products asked for by name, the desktop app, roll's own code on roll and
- * on GitHub with its stars, and the ways in.
+ * on GitHub with its stars, and the ways in (one for someone signed in: the dashboard).
  *
  * - At the top of a page it's clear, so the hero's backdrop runs under it; once the page has
  *   moved it takes a hairline and a blurred backdrop.
@@ -43,6 +44,7 @@ const NAV_ITEM = `flex h-9 items-center gap-1 rounded-md px-3 text-[14px] transi
  */
 export function MarketingHeader() {
   const stars = useOwnStars();
+  const inside = useSignedInHere();
   const { state } = useMarkState();
   const pathname = useLocation({ select: (l) => l.pathname });
   const [open, setOpen] = useState<MenuId | null>(null);
@@ -221,11 +223,13 @@ export function MarketingHeader() {
 
           <div className="ml-auto flex items-center gap-2" onPointerEnter={leave}>
             <SourceLinks stars={stars} className="max-sm:hidden" />
-            <Link href="/signin" data-nav-item className={`${ACTION_QUIET} max-lg:hidden`}>
-              Sign in
-            </Link>
+            {!inside && (
+              <Link href="/signin" data-nav-item className={`${ACTION_QUIET} max-lg:hidden`}>
+                Sign in
+              </Link>
+            )}
             <Link href="/dashboard" data-nav-item className={ACTION_GO}>
-              Get started
+              {inside ? "Dashboard" : "Get started"}
             </Link>
             <button
               type="button"
@@ -320,6 +324,7 @@ function Deployed() {
 
 /** The marketing pages' footer: Horizon and the install line, every product by family, and the rest of the site. */
 export function MarketingFooter({ showInstall = true }: { showInstall?: boolean }) {
+  const inside = useSignedInHere();
   const { state } = useMarkState();
   return (
     <footer className="border-t border-line">
@@ -347,7 +352,7 @@ export function MarketingFooter({ showInstall = true }: { showInstall?: boolean 
           ))}
           {FOOTER.map((col) => (
             <FooterColumn key={col.name} title={col.name}>
-              {col.links.map((l) => (
+              {col.links.filter((l) => !inside || l.href !== "/signin").map((l) => (
                 <li key={l.title}>
                   {l.external ? (
                     <a href={l.href} target="_blank" rel="noreferrer" className={`inline-flex items-center gap-1 ${FOOT_LINK}`}>

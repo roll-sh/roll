@@ -73,11 +73,29 @@ export function signedInHint(): boolean {
 export const drawnSignedIn = () => (typeof document === "undefined" ? signedInHint() : document.documentElement.hasAttribute("data-signed-in"));
 
 /**
- * roll.sh itself: someone signed in goes straight to the app (a 307, decided before anything
- * renders); everyone else gets the marketing page. Every other public page stays readable signed in.
+ * Whether a request came from no page at all: its address was typed, or it's a bookmark
+ * (`Sec-Fetch-Site: none`). A link says whose page it was on. A browser that doesn't send the header
+ * counts as typed.
  */
-export function homeOrApp(signedIn: boolean) {
-  if (signedIn) throw redirect({ href: appHref(), statusCode: 307 });
+export const isTyped = (headers: Headers) => (headers.get("sec-fetch-site") ?? "none") === "none";
+
+/** Whether this page's address was typed (`isTyped`, from start.ts). In a browser somebody follows a link on the site, so never. */
+export function typedAddress(): boolean {
+  if (typeof document !== "undefined") return false;
+  try {
+    return (getGlobalStartContext() as { typed?: boolean } | undefined)?.typed === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * roll.sh itself: someone signed in who typed it goes straight to the app (a 307, decided before
+ * anything renders). Whoever follows a link to it, from the site or from anywhere else, wants the
+ * marketing page, as does everyone signed out. Every other public page stays readable signed in.
+ */
+export function homeOrApp(signedIn: boolean, typed: boolean) {
+  if (signedIn && typed) throw redirect({ href: appHref(), statusCode: 307 });
 }
 
 /**

@@ -2,7 +2,7 @@ import { isNotFound, isRedirect } from "@tanstack/react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fetchShare } from "./agents-server";
 import { fetchRepo } from "./code-server";
-import { canBeOwner, homeOrApp, ownerOr404, repoOr404, signedInHint } from "./public-pages";
+import { canBeOwner, homeOrApp, isTyped, ownerOr404, repoOr404, signedInHint, typedAddress } from "./public-pages";
 import { findRepo } from "./repo-data";
 import { RESERVED_NAMES, ROLL_OWN_NAMES, TAKEN_LATE_NAMES } from "./reserved-names";
 
@@ -107,14 +107,22 @@ describe("a private repo", () => {
 });
 
 describe("home", () => {
-  it("sends someone signed in to the app before anything renders, and shows everyone else the marketing page", () => {
-    expect(() => homeOrApp(signedInHint())).not.toThrow();
+  it("sends someone signed in who typed the address to the app before anything renders, and shows everyone else the marketing page", () => {
+    const from = (site?: string) => isTyped(new Headers(site ? { "sec-fetch-site": site } : {}));
+    // Typed or a bookmark; a browser that doesn't say counts as that.
+    for (const typed of [from("none"), from()]) {
+      expect(() => homeOrApp(false, typed)).not.toThrow();
+      const r = thrown(() => homeOrApp(true, typed));
+      expect(isRedirect(r)).toBe(true);
+      const { statusCode, href } = (r as { options: { statusCode: number; href: string } }).options;
+      expect(statusCode).toBe(307);
+      expect(href).toBe("/dashboard");
+    }
+    // A link on the site, on a subdomain, or anywhere else.
+    for (const site of ["same-origin", "same-site", "cross-site"]) expect(() => homeOrApp(true, from(site))).not.toThrow();
+    // A link followed inside the running page never leaves it.
     vi.stubGlobal("document", { cookie: "roll_signed_in=1" });
-    const r = thrown(() => homeOrApp(signedInHint()));
-    expect(isRedirect(r)).toBe(true);
-    const { statusCode, href } = (r as { options: { statusCode: number; href: string } }).options;
-    expect(statusCode).toBe(307);
-    expect(href).toBe("/dashboard");
+    expect(() => homeOrApp(signedInHint(), typedAddress())).not.toThrow();
   });
 });
 
