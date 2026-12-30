@@ -2166,8 +2166,8 @@ mod tests {
         let (mut waits, mut has) = (VecDeque::new(), VecDeque::new());
         // (For how many choices its owner has waited by now, and at most; and what each owner had.)
         let (mut since, mut longest, mut had) = ([0; OTHERS + 1], [0; OTHERS + 1], [0; OTHERS + 1]);
-        for k in 0..whos.len() {
-            match cores.enter(&whos[k], Some(Instant::now()), || Waker::noop().clone()) {
+        for (k, w) in whos.iter().enumerate() {
+            match cores.enter(w, Some(Instant::now()), || Waker::noop().clone()) {
                 Ok(place) => has.push_back((k, place)),
                 Err(ask) => waits.push_back((k, ask)),
             }
