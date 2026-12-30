@@ -646,6 +646,51 @@ what, and what each crate does for it.
 - Every length or count from a peer is bounded by the bytes present.
 - Tests: one for each behaviour people rely on; answers compared with the real SQLite or MySQL.
 
+## What a release may write
+
+In every deploy old and new nodes run side by side, and a deploy can be taken back. So a release must be able to read what
+the next one stored.
+
+- **What is stored or sent between nodes has a version. A release first learns to read a new one, and only a later release
+  writes it.** A version that a node doesn't know is refused with an error that says so (`tenant_log::Newer`): it isn't guessed
+  at, and nothing of it is written back. Clients hear that the database can't be opened just now, and nobody that it is damaged.
+- **A connection that goes from node to node** speaks a new version only once every node understands it, and until then both
+  are accepted.
+- **A new field, a new kind of a thing or a new name for one is a new version too.** So is a new session variable, or a new
+  value of one that has a list: a sleeping session takes it along to other nodes.
+- **What has been written stays readable for good.** A branch, a restore or a database that sleeps for a year may lead to it.
+- **Other keys for the same rows are a new format.** A collation's weights, how a value is made into a key, which partition a
+  row is in, the words of a FULLTEXT index, and what the expression of a functional index, of an indexed generated column or
+  of a partition answers: if one changes, an index doesn't find its rows, or takes the same value twice.
+
+Which version says what:
+
+| Number | It covers | None means |
+| --- | --- | --- |
+| `v` in a tenant's manifest (`tenant-log`, `manifest::KNOWS`) | the manifest, and the segments, indexes, lists and stored states it leads to. A node that doesn't know it refuses before it takes the database over. A release that writes a new segment or index raises it for every tenant whose frames are in there | 1 |
+| `v` in an index of the log, and in the garbage collection's book | itself: both are read without a manifest | 1 |
+| `format` in kv-store's state | tables, their indexes and filters | |
+| the kind of an entry in kv-store's log: 0-2, 16, 17. The next one that is free is **18** | itself. A database that never flushed has nothing but its log, so what the state's number announces needs a new kind there too | |
+| `v` in sqlite-store's state, and the kind of a commit in its log (1, 2) | layers and their indexes; the commit. New layers need both, as kind 2 names layers | |
+| `v` in front of each of MySQL's definitions, from 2 on: `{"v":2,"is":…}` (`mysql-engine`, `catalog/store.rs`) | itself, and how its table's rows and keys are written | 1 |
+| `rules` in an index's and a partitioning's definition (`catalog::RULES`) | the rules its keys were made by, those of the last point above | 1 |
+| `VERSION` of a connection between nodes (`mysql-server`, `resume.rs`) | all that is sent with it, the sleeping session too | |
+
+There is no number for a whole MySQL database. A release that needs one can bring it in with a kind of entry of its own: every
+node since this rule refuses that. An index whose `rules` are lower than the rules in force has to be built anew before it is used;
+nothing does that yet. **Until it does, whoever repairs a function that an index or a partition may be made with has to say in the
+release which indexes to drop and add again.** (`ALTER TABLE … FORCE` and `OPTIMIZE TABLE` rebuild nothing here.)
+
+**Fences never change**: the segment `TLS1` with nothing but `fences`, each with its two fields. They have to stop an owner of
+any release there ever was.
+
+In the control planes' tables, which nodes of both releases use at once, columns are only added, and may be NULL or have a
+default.
+
+Tests keep this. `crates/<crate>/formats/` has what each version looks like, written by the first release that wrote it, and
+those files never change. Today's code has to write the same bytes and read every one of them (`crates/kept-formats`,
+`cargo test -p <crate> formats`). A new version gets a new file, with `ROLL_FORMATS=record`.
+
 ## Who pays for what is stored
 
 Every stored byte is on one database's bill, or on none for a while; never on two.

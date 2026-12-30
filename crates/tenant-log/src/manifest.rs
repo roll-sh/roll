@@ -3,7 +3,7 @@
 use crate::count::Sizes;
 use crate::segment::{self, Span, pack, pack_json, unpack, unpack_json};
 use crate::tuning::{HashMap, HashSet, Moment, tuning};
-use crate::{At, Error, Lsn, Result, State};
+use crate::{At, Error, Lsn, Newer, Result, State};
 use anyhow::{Context, ensure};
 use base64::Engine;
 use bytes::Bytes;
@@ -289,6 +289,9 @@ pub enum Stored {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Manifest {
+    /// [`KNOWS`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
     /// Makes two manifests different whatever they hold: a conditional write that finds its own
     /// bytes stored takes them for its own.
     pub made: u64,
@@ -344,6 +347,48 @@ pub struct Manifest {
     pub fresh: Arc<Sizes>,
 }
 
+/// The version of all that the log stores, except fences, which never change ([`crate::segment`]). A manifest has one number for
+/// itself and whatever it leads to: segments, indexes, lists and bases. So who doesn't know it refuses before it takes the tenant over,
+/// and not in the middle. An index and the book of the garbage collection have it too, as they are read without a manifest.
+///
+/// Nothing writes a number yet: none is 1. A release that raises this reads the new version, and a later one writes it
+/// (docs/databases/README.md, "What a release may write").
+pub const KNOWS: u32 = 1;
+
+/// What has that version.
+pub trait Versioned: for<'a> Deserialize<'a> {
+    fn version(&self) -> Option<u32>;
+}
+
+/// `json`, if this release knows its version. A newer one is told from one that is damaged also if nothing else in it can be read.
+pub fn known<T: Versioned>(what: impl FnOnce() -> String, json: &[u8]) -> anyhow::Result<T> {
+    #[derive(Deserialize)]
+    struct Only {
+        #[serde(default)]
+        v: Option<u32>,
+    }
+    let read = serde_json::from_slice::<T>(json);
+    let v = match &read {
+        Ok(t) => t.version(),
+        Err(_) => serde_json::from_slice::<Only>(json).ok().and_then(|o| o.v),
+    };
+    if v.is_some_and(|v| v > KNOWS) {
+        Newer::check(what(), v, KNOWS)?;
+    }
+    Ok(read?)
+}
+
+/// The manifest of `id`, whose bytes these are.
+pub fn parse(id: &str, raw: &[u8]) -> anyhow::Result<Manifest> {
+    known(|| format!("the manifest of {id}"), raw)
+}
+
+impl Versioned for Manifest {
+    fn version(&self) -> Option<u32> {
+        self.v
+    }
+}
+
 pub async fn put_json(objects: &Objects, key: &str, v: &impl Serialize) -> anyhow::Result<()> {
     objects.put(key, pack_json(v)?).await
 }
@@ -367,7 +412,7 @@ pub async fn read(objects: &Objects, id: &str) -> Result<(Manifest, ObjectVersio
 pub async fn read_any(objects: &Objects, id: &str) -> Result<Option<(Manifest, ObjectVersion)>> {
     check_id(id)?;
     let Some((raw, version)) = objects.get_versioned(&manifest_key(id)).await? else { return Ok(None) };
-    let m = serde_json::from_slice(&raw).with_context(|| format!("the manifest of {id} is unreadable"))?;
+    let m = parse(id, &raw).with_context(|| format!("the manifest of {id} can't be read"))?;
     Ok(Some((m, version)))
 }
 
@@ -375,6 +420,7 @@ impl Manifest {
     pub fn new(Known { state, sizes }: Known, state_ms: i64, retention_ms: i64) -> Self {
         let now = now_ms();
         Self {
+            v: None,
             made: (tuning().random)(),
             wrote: (tuning().random)(),
             past: Vec::new(),

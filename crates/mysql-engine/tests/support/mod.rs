@@ -80,6 +80,11 @@ impl Server {
         Server { engine, store, directory, work, log, options, room, _dir: dir }
     }
 
+    /// Its database, opened once more.
+    pub async fn open(&self) -> Result<Arc<Engine>> {
+        Engine::open(Options { store: self.store.clone(), tenant: TENANT.into(), work: self.work.clone(), directory: self.directory.clone(), sleepers: None, room: self.room.clone() }).await
+    }
+
     /// Every object there is, and a server on just those.
     pub async fn objects(&self) -> Vec<(String, Vec<u8>)> {
         let objects = Objects::new(&StorageConfig::Local(self._dir.path().into())).unwrap();

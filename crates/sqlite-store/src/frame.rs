@@ -16,6 +16,7 @@ use crate::layer::Meta;
 use crate::{Error, MAX_PAGES, PAGE, Result};
 use bytes::{Buf, Bytes};
 use serde::{Deserialize, Serialize};
+use tenant_log::Newer;
 
 /// A longer delta isn't worth the page's history: the page goes in whole.
 const MAX_DELTA: usize = 3000;
@@ -98,14 +99,21 @@ pub(crate) fn encode_layers(s: &Spilled) -> Bytes {
     out.into()
 }
 
+/// The highest kind of a commit there is. A release that adds one reads it first, and only a later one writes it
+/// (docs/databases/README.md, "What a release may write").
+const LAST: u8 = 2;
+
 pub(crate) fn decode(frame: &Bytes) -> Result<Frame> {
     let bad = || Error::Corrupt("a commit in the log".into());
     let (kind, mut b) = frame.split_first().ok_or_else(bad)?;
     if *kind == 2 {
         return Ok(Frame::Layers(serde_json::from_slice(b).map_err(|_| bad())?));
     }
+    if *kind > LAST {
+        return Err(anyhow::Error::from(Newer { what: "a commit in the log".into(), version: (*kind).into(), knows: LAST.into() }).into());
+    }
     if *kind != 1 {
-        return Err(Error::Corrupt(format!("a commit of the unknown kind {kind}")));
+        return Err(bad());
     }
     let count = varint(&mut b).and_then(|v| u32::try_from(v).ok()).filter(|c| *c <= MAX_PAGES).ok_or_else(bad)?;
     let (mut pages, mut page) = (Vec::new(), 0u32);

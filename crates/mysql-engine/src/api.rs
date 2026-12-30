@@ -16,6 +16,7 @@ use tokio::sync::futures::Notified;
 
 /// Who a connection is, once its password was checked.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Login {
     pub connection_id: u32,
     /// The name the client gave.
@@ -488,6 +489,7 @@ pub enum Awake {
 /// A session with its database unloaded: everything the connection must find again. Small (what a
 /// client set, and its prepared statements' texts), and `serde` makes it bytes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Asleep {
     pub login: Login,
     /// The roles that were active.

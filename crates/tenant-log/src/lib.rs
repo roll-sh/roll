@@ -261,6 +261,13 @@ pub enum Error {
     Storage(#[from] anyhow::Error),
 }
 
+impl Error {
+    /// What is stored has a version that this release doesn't know ([`Newer`]).
+    pub fn is_newer(&self) -> bool {
+        matches!(self, Error::Storage(e) if is_newer(e))
+    }
+}
+
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// It isn't storage's fault, nor what is stored: another time it goes ([`pg_storage::Passing`]).
@@ -331,6 +338,9 @@ pub struct Collected {
     /// What it left alone, and will until a person has looked, each with why
     /// (docs/databases/garbage.md). A hundred at most.
     pub held: Vec<String>,
+    /// What it left alone because a newer release wrote it, each with why: nothing has to be done about that. Its garbage goes
+    /// once a node that knows it has the turn.
+    pub newer: Vec<String>,
     /// Who pays for what a tenant doesn't need itself any more: news of those this pass looked at, and once
     /// more of those the last one did, in case nobody heard it. What was said of others still holds.
     pub kept: Vec<Kept>,

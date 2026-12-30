@@ -106,3 +106,19 @@ fn a_layer() {
         }
     }
 }
+
+/// A newer release's state or commit is refused, whatever is in it, and isn't called damage.
+#[test]
+fn what_a_newer_release_wrote_is_refused() {
+    let newer = |e: crate::Error| {
+        let crate::Error::Storage(e) = e else { panic!("{e}") };
+        assert!(tenant_log::is_newer(&e) && !tenant_log::is_damage(&e), "{e:#}");
+    };
+    for state in [serde_json::json!({ "v": 2 }), serde_json::json!({ "v": 1u64 << 40, "layers": "elsewhere" })] {
+        newer(State::read(&state).map(|_| ()).unwrap_err());
+    }
+    newer(frame::decode(&Bytes::from_static(&[3, 0, 1])).map(|_| ()).unwrap_err());
+    // Damage is still that.
+    assert!(matches!(State::read(&serde_json::json!({ "v": 1, "base": "x" })), Err(crate::Error::Corrupt(_))));
+    assert!(matches!(frame::decode(&Bytes::from_static(&[0, 0, 1])), Err(crate::Error::Corrupt(_))));
+}

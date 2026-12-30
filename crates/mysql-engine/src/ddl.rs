@@ -828,6 +828,7 @@ pub fn add_index(t: &mut Table, d: &ast::IndexDef) -> Result<()> {
         invisible: d.options.visible == Some(false),
         implicit: false,
         ngram,
+        rules: None,
         comment: d.options.comment.as_ref().map_or(String::new(), |c| String::from_utf8_lossy(c).into()),
         using_written: d.options.using.is_some(),
     });
@@ -905,7 +906,7 @@ pub fn cluster(t: &mut Table) {
         Some(at) => t.indexes.remove(at),
         None => {
             t.next_index += 1;
-            Index { id: t.next_index - 1, name: "GEN_CLUST_INDEX".into(), kind: IndexKind::Hidden, parts: vec![], invisible: false, comment: String::new(), using_written: false, implicit: false, ngram: false }
+            Index { id: t.next_index - 1, name: "GEN_CLUST_INDEX".into(), kind: IndexKind::Hidden, parts: vec![], invisible: false, comment: String::new(), using_written: false, implicit: false, ngram: false, rules: None }
         }
     };
     t.indexes.insert(0, first);

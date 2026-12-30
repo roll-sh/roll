@@ -69,10 +69,10 @@ fn columns() -> Vec<Column> {
 }
 
 fn indexes() -> Vec<Index> {
-    let plain = Index { id: 0, name: "PRIMARY".into(), kind: IndexKind::Primary, parts: vec![IndexPart { column: 0, prefix: None, desc: false }], invisible: false, comment: String::new(), using_written: false, implicit: false, ngram: false };
+    let plain = Index { id: 0, name: "PRIMARY".into(), kind: IndexKind::Primary, parts: vec![IndexPart { column: 0, prefix: None, desc: false }], invisible: false, comment: String::new(), using_written: false, implicit: false, ngram: false, rules: None };
     let full = Index {
         id: 1, name: "i".into(), kind: IndexKind::Unique, parts: vec![IndexPart { column: 1, prefix: Some(10), desc: true }], invisible: true, comment: "c".into(), using_written: true,
-        implicit: true, ngram: true,
+        implicit: true, ngram: true, rules: None,
     };
     let kinds = [IndexKind::Plain, IndexKind::Hidden, IndexKind::FullText].into_iter().zip(2..).map(|(kind, id)| Index { id, kind, ..plain.clone() });
     [plain.clone(), full].into_iter().chain(kinds).collect()
@@ -91,7 +91,7 @@ fn partitionings() -> Vec<Partitioning> {
     };
     let one = |by: By, sub: Option<By>| Partitioning {
         column: 9, by, partitions: vec![Partition { name: "p0".into(), values: vec![vec!["1".into(), "MAXVALUE".into()]], said: said.clone(), parts: parts(sub.is_some()) }],
-        listed: true, sub_listed: sub.is_some(), sub, next: 3, bound: Default::default(),
+        listed: true, sub_listed: sub.is_some(), sub, next: 3, rules: None, bound: Default::default(),
     };
     let bare = Partitioning { partitions: vec![Partition { name: "p0".into(), parts: parts(false), ..Partition::default() }], listed: false, ..one(ways[0].clone(), None) };
     let divided = one(ways[4].clone(), Some(ways[2].clone()));
@@ -129,6 +129,8 @@ fn definitions_of_tables() {
     };
     holds("view", 1, &[Relation::View(View { check_option: None, ..view.clone() }), Relation::View(view)]);
     holds("statistics", 1, &[Stats { rows: 5, sampled: 4, distinct: BTreeMap::from([(1, vec![2.0, 2.5])]) }]);
+    holds("temporary", 1, &[5u32]);
+    holds("unfinished", 1, &[(5u32, 2u32)]);
     holds("child", 1, &[Name { schema: "s".into(), name: "t".into() }]);
 }
 
@@ -195,6 +197,12 @@ fn a_sleeping_connection() {
     };
     let all: Vec<_> = [least, full.clone()].into_iter().chain(access.map(|a| Asleep { login: login(a, on), ..full.clone() })).collect();
     holds("asleep", 1, &all);
+    // What a newer release adds isn't passed over: the node it came from offers the connection to another.
+    for more in ["", "/login"] {
+        let mut json = serde_json::to_value(&full).unwrap();
+        json.pointer_mut(more).unwrap()["more"] = 1.into();
+        assert!(serde_json::from_value::<Asleep>(json).is_err(), "{more}");
+    }
 }
 
 /// Which variables such a connection may bring along, and which values of those that have a list. Another release may not know a new
@@ -347,4 +355,92 @@ fn keys_of_the_catalog() {
     ];
     let programs = kinds.map(|k| keys::program(&k.name("s", "Än")));
     of("keys").same(1, &to_text(&all.into_iter().chain(programs).map(|k| (String::from("key"), k)).collect::<Vec<_>>()));
+}
+
+/// Damage is something else, and still told as that.
+#[test]
+fn a_definition_of_a_newer_release_is_refused() {
+    let table = serde_json::to_string(&Relation::Table(tables().remove(1).into())).unwrap();
+    let read = |s: &str| crate::catalog::store::parse::<Relation>(s.as_bytes()).map(|_| ()).map_err(|e| e.code);
+    assert_eq!(read(&table), Ok(()));
+    assert_eq!(read(&format!(r#"{{"v":2,"is":{table}}}"#)), Err(1030));
+    assert_eq!(read(r#"{"v":2,"is":{"table":"in another way"}}"#), Err(1030));
+    // An index's rules, and the partitioning's.
+    for (before, from) in [("using_written", 0), ("\"listed\"", 0)] {
+        let at = table[from..].find(before).unwrap();
+        let at = table[..at].rfind(['{', ',']).unwrap() + 1;
+        assert_eq!(read(&format!("{}\"rules\":1,{}", &table[..at], &table[at..])), Ok(()), "{before}");
+        assert_eq!(read(&format!("{}\"rules\":2,{}", &table[..at], &table[at..])), Err(1030), "{before}");
+    }
+    assert_eq!(read(&table[1..]), Err(1033));
+    // What has nothing that it must have isn't taken for an empty one.
+    assert_eq!(crate::catalog::store::parse::<Settings>(br#"{"v":2,"is":{}}"#).map_err(|e| e.code), Err(1030));
+    assert_eq!(crate::catalog::store::parse::<Settings>(b"{}"), Ok(Settings::default()));
+}
+
+/// Another node of a newer release made an index by rules of its own. Nothing writes it here, or drops it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_with_an_index_of_a_newer_release_isnt_touched() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    assert_eq!(c.run("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(10), KEY v (v)); INSERT INTO t VALUES (1, 'a'); CREATE TABLE other (id INT PRIMARY KEY)").await, "ok 0\nok 1\nok 0");
+    let Relation::Table(old) = &*s.engine.catalog.relation("test", "t").await.unwrap().unwrap() else { panic!("a table") };
+    let mut new = (**old).clone();
+    new.indexes[1].rules = Some(RULES + 1);
+    let mut change = s.engine.catalog.change().unwrap();
+    change.put_table(new, Some(old)).await.unwrap();
+    change.commit().await.unwrap();
+    drop(c);
+    let s = s.restart().await;
+    let mut c = s.connect(Some("test")).await;
+    let all = [
+        "SELECT * FROM t", "INSERT INTO t VALUES (2, 'b')", "UPDATE t SET v = 'c'", "DELETE FROM t", "ALTER TABLE t DROP INDEX v", "ALTER TABLE t ADD COLUMN w INT", "TRUNCATE t", "DROP TABLE t",
+        "RENAME TABLE t TO u", "CHECK TABLE t", "ANALYZE TABLE t", "SHOW CREATE TABLE t", "DROP DATABASE test",
+    ];
+    for q in all {
+        let said = c.run(q).await;
+        assert!(said.contains("A newer release of roll wrote this definition") && said.contains("try again"), "{q}: {said}");
+    }
+    assert_eq!(c.run("INSERT INTO other VALUES (1); SELECT * FROM other").await, "ok 1\n1");
+}
+
+/// What a newer release may bring in without any number that is there already: a kind of entry in the store's log, and a field of its
+/// state. Neither is opened, by anybody, and all that is stored stays as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_whose_store_a_newer_release_wrote_isnt_opened() {
+    for flushed in [false, true] {
+        let s = Server::start().await;
+        let mut c = s.connect(Some("test")).await;
+        assert_eq!(c.run("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)").await, "ok 0\nok 1");
+        drop(c);
+        s.engine.close().await.unwrap();
+        let mut o = s.log.open(support::TENANT).await.unwrap();
+        let mut last = o.state.covered;
+        while let Some(f) = futures::StreamExt::next(&mut o.replay).await {
+            last = f.unwrap().lsn;
+        }
+        if flushed {
+            let mut state = o.state.clone();
+            assert!(state.state.is_object(), "closing it wrote a state: {:?}", state.state);
+            state.state["rules"] = serde_json::json!(2);
+            o.tenant.advance(tenant_log::State { covered: last, ..state }).await.unwrap();
+        } else {
+            let lsn = o.tenant.append(&[&[18, 0, 0, 0, 1]]).unwrap();
+            o.tenant.durable(lsn).await.unwrap();
+        }
+        o.tenant.close().await.unwrap();
+        s.log.flush().await.unwrap();
+        // (The log's own bookkeeping aside.)
+        let its = async |s: &Server| s.objects().await.into_iter().filter(|(k, _)| k.starts_with("dblog/t/")).collect::<Vec<_>>();
+        let before = its(&s).await;
+        let e = s.store.open(support::TENANT).await.map(|_| ()).unwrap_err();
+        let told = anyhow::Error::from(e);
+        assert!(tenant_log::is_newer(&told) && !tenant_log::is_damage(&told), "{told:#}");
+        // Whatever a client asks for, DROP DATABASE too, begins with this.
+        let e = s.open().await.map(|_| ()).unwrap_err();
+        assert_eq!(e.code, 1030, "{e:?}");
+        let done = s.log.collect_garbage().await.unwrap();
+        assert!(done.held.is_empty(), "{done:?}");
+        assert!(its(&s).await == before, "flushed: {flushed}");
+    }
 }

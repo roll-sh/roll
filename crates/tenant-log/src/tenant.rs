@@ -175,6 +175,8 @@ impl Shared {
                 let now = match manifest::read_any(self.log.objects(), &self.id).await {
                     Ok(now) => now.map(|n| n.0),
                     Err(_) if gives_up => return Err(self.fenced()),
+                    // Somebody has it whose manifest this release doesn't know.
+                    Err(e) if e.is_newer() => return Err(self.lost(held, None)),
                     Err(e) => return Err(e),
                 };
                 return Err(match now.as_ref().is_some_and(|m| held.wrote(m)) {
@@ -234,6 +236,9 @@ impl Shared {
                             let closed = matches!(step, Step::Close(_)) && now.is_some_and(|m| m.past.contains(&mark));
                             return if closed { Ok(()) } else { Err(e) };
                         }
+                        // A newer release has the tenant: it is over here, and asking again wouldn't change that. Whether this write
+                        // is stored can't be told.
+                        Err(e) if e.is_newer() => return Err(self.lost(held, None)),
                         Err(e) => e,
                     },
                     Err(e) => e.into(),

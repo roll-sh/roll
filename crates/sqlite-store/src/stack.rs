@@ -8,6 +8,7 @@
 use crate::frame::{Change, Frame};
 use crate::layer::{Layer, Meta};
 use crate::{Error, Result, Version};
+use tenant_log::Newer;
 use bytes::Bytes;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -248,11 +249,10 @@ pub(crate) const FORMAT: u32 = 1;
 
 impl State {
     pub fn read(v: &serde_json::Value) -> Result<Self> {
-        let state: State = serde_json::from_value(v.clone()).map_err(|e| Error::Corrupt(format!("the database's state: {e}")))?;
-        if state.v != FORMAT {
-            return Err(Error::Corrupt(format!("the database's state has format {}, this version reads {FORMAT}", state.v)));
-        }
-        Ok(state)
+        // Before anything else in it: of a newer one that may be anything.
+        let format = v.get("v").and_then(serde_json::Value::as_u64).map(|v| u32::try_from(v).unwrap_or(u32::MAX));
+        Newer::check("the database's state", format, FORMAT).map_err(anyhow::Error::from)?;
+        serde_json::from_value(v.clone()).map_err(|e| Error::Corrupt(format!("the database's state: {e}")))
     }
 
     pub fn stack(&self) -> Result<Stack> {

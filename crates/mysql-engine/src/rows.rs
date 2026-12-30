@@ -307,7 +307,7 @@ mod tests {
             auto_increment: false, generated: None, invisible: false, comment: String::new(), absent: None,
         };
         let index = |id, kind, parts: &[(u32, bool)]| Index {
-            id, name: format!("i{id}"), kind, invisible: false, comment: String::new(), using_written: false, implicit: false, ngram: false,
+            id, name: format!("i{id}"), kind, invisible: false, comment: String::new(), using_written: false, implicit: false, ngram: false, rules: None,
             parts: parts.iter().map(|(column, desc)| IndexPart { column: *column, prefix: None, desc: *desc }).collect(),
         };
         let text = Type::varchar(20, Collation::DEFAULT);

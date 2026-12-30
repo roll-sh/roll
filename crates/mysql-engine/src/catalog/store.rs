@@ -5,7 +5,7 @@
 
 use super::programs::Kind;
 use super::shelf::Shelf;
-use super::{Event, Index, IndexKind, Relation, Routine, Schema, Stats, Table, View, keys};
+use super::{Definition, Event, Index, IndexKind, RULES, Relation, Routine, Schema, Stats, Table, View, keys};
 use crate::api::Killer;
 use crate::error::from_store;
 use crate::family::{name_of, parent_of};
@@ -15,7 +15,7 @@ use crate::upkeep::{GLANCE, SAMPLE, row_estimate, sample};
 use kv_store::{Batch, Cursor, Db, KeyRange, ScanOptions, Span, Tx, TxOptions};
 use mysql_types::{Error, Result};
 use serde::Serialize;
-use serde::de::DeserializeOwned;
+use tenant_log::Newer;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -250,12 +250,12 @@ impl Catalog {
         self.list(keys::program(&Kind::Event.name(schema, ""))).await
     }
 
-    async fn read<T: DeserializeOwned>(&self, key: &[u8]) -> Result<Option<T>> {
+    async fn read<T: Definition>(&self, key: &[u8]) -> Result<Option<T>> {
         Ok(self.read_sized(key).await?.map(|(t, _)| t))
     }
 
     /// The same, and what it takes in memory.
-    async fn read_sized<T: DeserializeOwned>(&self, key: &[u8]) -> Result<Option<(T, usize)>> {
+    async fn read_sized<T: Definition>(&self, key: &[u8]) -> Result<Option<(T, usize)>> {
         // A transaction of its own: the user's must not get its snapshot from a look at a name.
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
         let found = tx.get(key).await.map_err(from_store)?;
@@ -266,7 +266,7 @@ impl Catalog {
         Ok(Some((t, measure.held() + size_of::<T>())))
     }
 
-    pub async fn list<T: DeserializeOwned>(&self, prefix: Vec<u8>) -> Result<Vec<T>> {
+    pub async fn list<T: Definition>(&self, prefix: Vec<u8>) -> Result<Vec<T>> {
         let mut all = self.each(prefix)?;
         let mut out = Vec::new();
         while let Some(t) = all.next(&|_| true).await? {
@@ -277,7 +277,7 @@ impl Catalog {
 
     /// [`Catalog::list`] one at a time, for what may be more than there is memory for: the definitions
     /// of all tables.
-    pub fn each<T: DeserializeOwned>(&self, prefix: Vec<u8>) -> Result<Each<T>> {
+    pub fn each<T: Definition>(&self, prefix: Vec<u8>) -> Result<Each<T>> {
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
         let before = prefix.len();
         let rows = tx.scan(KeyRange::from(Span::prefix(prefix)), ScanOptions::default()).map_err(from_store)?;
@@ -518,7 +518,7 @@ pub struct Each<T> {
     of: PhantomData<fn() -> T>,
 }
 
-impl<T: DeserializeOwned> Each<T> {
+impl<T: Definition> Each<T> {
     /// The next one whose name is `wanted`.
     pub async fn next(&mut self, wanted: &(dyn Fn(&str) -> bool + Sync)) -> Result<Option<T>> {
         loop {
@@ -538,8 +538,34 @@ impl<T: DeserializeOwned> Each<T> {
     }
 }
 
-fn parse<T: DeserializeOwned>(b: &[u8]) -> Result<T> {
-    serde_json::from_slice(b).map_err(|e| broken(&e.to_string()))
+/// The version of the definitions in the store, accounts among them. A definition's version says how the rows and keys of its table
+/// are written too. Nothing writes one yet, and what has none is 1; from 2 on a definition is `{"v":2,"is":…}`, with its version
+/// first. A release that raises this reads such a one, and only a later release writes it (docs/databases/README.md, "What a release
+/// may write").
+const KNOWS: u32 = 1;
+
+/// A definition as it is stored, if this release knows its version.
+pub fn parse<T: Definition>(b: &[u8]) -> Result<T> {
+    #[derive(serde::Deserialize)]
+    struct Only {
+        v: u32,
+    }
+    // (None of 1 has a `v` in front.)
+    if b.starts_with(b"{\"v\":")
+        && let Ok(Only { v }) = serde_json::from_slice(b)
+    {
+        Newer::check("a definition", Some(v), KNOWS).map_err(newer)?;
+    }
+    let read: T = serde_json::from_slice(b).map_err(|e| broken(&e.to_string()))?;
+    Newer::check("an index's or a partitioning's rules", read.rules(), RULES).map_err(newer)?;
+    Ok(read)
+}
+
+/// Another node wrote it, of a release that this one doesn't know. The client may try again: it may be served by such a node then, and
+/// nothing is wrong with what is stored.
+fn newer(e: Newer) -> Error {
+    tracing::warn!(error = %e, "mysql: a definition isn't read on this node");
+    Error::new(1030, "A newer release of roll wrote this definition, and the node that serves the database just now doesn't know it. Nothing was done; try again later")
 }
 
 /// The catalog isn't what we wrote: the server's code for a damaged dictionary.

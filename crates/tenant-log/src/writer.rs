@@ -915,7 +915,7 @@ impl Inner {
             }
             if log == self.name && seq % tuning().block == 0 {
                 let entries = std::mem::take(&mut self.block).into_values().flatten().collect();
-                self.indexes.push_back((log, seq, Index { entries, fences: std::mem::take(&mut self.block_fences), notes: std::mem::take(&mut self.block_notes) }));
+                self.indexes.push_back((log, seq, Index { v: None, entries, fences: std::mem::take(&mut self.block_fences), notes: std::mem::take(&mut self.block_notes) }));
             }
         }
         again

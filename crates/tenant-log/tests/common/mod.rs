@@ -67,6 +67,8 @@ pub struct Bucket {
     pub conflicts: std::sync::atomic::AtomicBool,
     /// So many writes get no answer, ever, and don't happen.
     pub hangs: std::sync::atomic::AtomicUsize,
+    /// So many reads of manifests fail.
+    pub unread: std::sync::atomic::AtomicUsize,
     creating: Mutex<std::collections::HashSet<String>>,
     /// What became of writes that arrived after their sender had given up on them ([`Late`]).
     pub late: Arc<Mutex<Vec<&'static str>>>,
@@ -80,7 +82,7 @@ impl std::fmt::Display for Bucket {
 
 impl Bucket {
     pub fn new(seed: u64, faults: Faults) -> Arc<Self> {
-        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default(), answers: Default::default(), conflicts: Default::default(), hangs: Default::default(), creating: Default::default(), late: Default::default() })
+        Arc::new(Self { inner: Arc::new(InMemory::new()), faults: Arc::new(Mutex::new(faults)), rng: Mutex::new(StdRng::seed_from_u64(seed)), dead: Default::default(), hold: Default::default(), answers: Default::default(), conflicts: Default::default(), hangs: Default::default(), unread: Default::default(), creating: Default::default(), late: Default::default() })
     }
 
     /// Every object there is, and one with just those.
@@ -105,7 +107,7 @@ impl Bucket {
     /// The same objects over a connection of its own, which can [`Bucket::die`].
     pub fn another(&self) -> Arc<Self> {
         let rng = StdRng::seed_from_u64(self.rng.lock().r#gen());
-        Arc::new(Self { inner: self.inner.clone(), faults: self.faults.clone(), rng: Mutex::new(rng), dead: Default::default(), hold: Default::default(), answers: Default::default(), conflicts: Default::default(), hangs: Default::default(), creating: Default::default(), late: self.late.clone() })
+        Arc::new(Self { inner: self.inner.clone(), faults: self.faults.clone(), rng: Mutex::new(rng), dead: Default::default(), hold: Default::default(), answers: Default::default(), conflicts: Default::default(), hangs: Default::default(), unread: Default::default(), creating: Default::default(), late: self.late.clone() })
     }
 
     /// Writes, lists and deletions of this connection whose key has `what` in it wait until it's `None`.
@@ -320,6 +322,10 @@ impl ObjectStore for Bucket {
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         self.travel().await;
+        let unread = location.as_ref().ends_with("/manifest.json") && !options.head;
+        if unread && self.unread.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+            return Err(lost());
+        }
         let r = self.inner.get_opts(location, options).await;
         self.travel().await;
         if self.fails(self.faults.lock().refused) { Err(lost()) } else { r }

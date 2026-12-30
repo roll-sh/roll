@@ -46,10 +46,11 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub const UNOPENED: &str = "the database can't be opened just now, and nothing was done; try again";
 
 /// Database `id` couldn't be opened because of `why`. A client only hears [`UNOPENED`]. The log tells an outage from damage, which no
-/// trying again repairs.
+/// trying again repairs; and from what a newer release wrote, which nobody has to look at.
 pub fn unopened(id: &str, why: &anyhow::Error) -> Error {
     let error = tenant_log::for_the_log(why);
     match tenant_log::is_damage(why) {
+        false if tenant_log::is_newer(why) => tracing::warn!(id, error, "a database isn't opened on this node: a newer release wrote what is stored of it"),
         true => tracing::error!(id, error, "a database can't be opened, and it isn't that storage is away: what is stored of it is damaged"),
         false => tracing::warn!(id, error, "a database can't be opened: storage failed"),
     }

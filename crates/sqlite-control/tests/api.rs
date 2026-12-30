@@ -963,3 +963,35 @@ async fn an_account_that_rewrites_without_end_is_stopped() {
     assert_eq!(sql(&a, rewrite).await.0, StatusCode::OK, "{:?}", c.catalog.held("usr_a"));
     n.ok("POST", all, json!({ "name": "c" })).await;
 }
+
+/// A node that doesn't know what a newer release stored of a database can't tell what its branches share with it. So the purge waits for
+/// one that does; and what the branch has is there before and after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_purge_waits_for_a_node_that_knows_what_is_stored() {
+    let n = Node::start().await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let id = d["id"].as_str().unwrap();
+    let one = format!("/v1/sqlite/databases/{id}");
+    n.ok("POST", &format!("{one}/query"), json!({ "statements": [{ "sql": "CREATE TABLE t (a)" }, { "sql": "INSERT INTO t VALUES (1), (2)" }] })).await;
+    let branch = n.ok("POST", &format!("{one}/branches"), json!({ "name": "b" })).await["id"].as_str().unwrap().to_string();
+    n.ok("DELETE", &one, Value::Null).await;
+    let control = &n.sqlite.control;
+    control.catalog.sql().execute("UPDATE databases SET purge_ms = 1 WHERE id = ?1", [id]).unwrap();
+    let (objects, manifest) = (control.log.objects(), format!("dblog/t/{}/manifest.json", control.catalog.find(id).unwrap().unwrap().tenant));
+    let known = objects.get(&manifest).await.unwrap().unwrap();
+    let mut newer: Value = serde_json::from_slice(&known).unwrap();
+    newer["v"] = json!(2);
+    let newer: Vec<u8> = serde_json::to_vec(&newer).unwrap();
+    objects.put(&manifest, newer.clone().into()).await.unwrap();
+    for _ in 0..2 {
+        control.housekeeping().await.unwrap();
+        assert!(control.catalog.find(id).unwrap().is_some(), "it is still to be purged");
+        assert_eq!(objects.get(&manifest).await.unwrap().unwrap(), newer);
+        assert_eq!(count(&n, &branch).await, 2);
+    }
+    // As the node that knows it finds it.
+    objects.put(&manifest, known).await.unwrap();
+    control.housekeeping().await.unwrap();
+    assert!(control.catalog.find(id).unwrap().is_none());
+    assert_eq!(count(&n, &branch).await, 2);
+}

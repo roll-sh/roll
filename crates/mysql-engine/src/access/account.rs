@@ -13,7 +13,9 @@
 use super::privilege::DYNAMIC;
 use super::privilege::Privileges as P;
 use crate::api::Killer;
+use crate::catalog::Definition;
 use crate::catalog::keys::{ACCOUNT, ACCOUNT_SETTINGS};
+use crate::catalog::store::parse;
 use crate::error::from_store;
 use async_trait::async_trait;
 use kv_store::{Db, KeyRange, ScanOptions, Span, TxOptions};
@@ -101,6 +103,9 @@ pub struct Account {
     #[serde(default)]
     pub role_ids: Vec<(Who, u64)>,
 }
+
+impl Definition for Account {}
+impl Definition for Settings {}
 
 impl Account {
     /// What no other account ever has, made in SQL or through the API.
@@ -580,7 +585,7 @@ impl Accounts {
             };
             let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
             if let Some(b) = tx.get(&[ACCOUNT_SETTINGS]).await.map_err(from_store)? {
-                known.settings = serde_json::from_slice(&b).map_err(broken)?;
+                known.settings = parse(&b)?;
             }
             let mut rows = tx.scan(KeyRange::from(Span::prefix(vec![ACCOUNT])), ScanOptions::default()).map_err(from_store)?;
             loop {
@@ -589,7 +594,7 @@ impl Accounts {
                     break;
                 }
                 for (_, v) in batch.iter() {
-                    let a: Account = serde_json::from_slice(v).map_err(broken)?;
+                    let a: Account = parse(v)?;
                     // What SQL granted to a user of the API goes with that user.
                     let there = a.managed.is_none_or(|at| managed.iter().any(|m| m.name == a.who.user && m.created_ms == at));
                     if there {

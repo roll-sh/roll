@@ -41,6 +41,7 @@ fn pieces() -> Vec<Piece> {
 fn manifest() -> Manifest {
     let base = |covered, state| Base { covered, ms: 1_797_000_000_000, state, number: 3, only: Weight(1000, 1200) };
     Manifest {
+        v: None,
         made: 1 << 63,
         wrote: 12345,
         past: vec![1, 2],
@@ -115,7 +116,7 @@ fn header() -> Header {
 fn what_is_in_a_log() {
     let h = header();
     of("header").same(1, &serde_json::to_vec(&h).unwrap());
-    let index = Index { entries: h.entries.iter().map(|e| (7, e.clone())).collect(), fences: h.fences.iter().map(|f| (8, f.clone())).collect(), notes: h.notes.clone() };
+    let index = Index { v: None, entries: h.entries.iter().map(|e| (7, e.clone())).collect(), fences: h.fences.iter().map(|f| (8, f.clone())).collect(), notes: h.notes.clone() };
     of("index").same(1, &serde_json::to_vec(&index).unwrap());
     for (_, raw) in of("header").all() {
         assert_eq!(serde_json::from_slice::<Header>(&raw).unwrap(), h);
@@ -183,6 +184,7 @@ fn the_collections_book() {
     };
     let side = |n| Side { read: ranges(n, n + 3), unneeded: BTreeMap::from([(1_798_000_000_000, ranges(n, n))]), settled: BTreeMap::from([(1_797_000_000_000, ranges(n + 1, n + 1))]) };
     let book = Book {
+        v: None,
         logs: BTreeMap::from([("node.0123456789abcdef".into(), LogBook { segments: side(1), indexes: side(100), gone: ranges(200, 201), fences: BTreeMap::from([(9, 1_798_000_000_000)]) })]),
         dropped: BTreeMap::from([(TENANT.into(), BTreeMap::from([("o/table-1-2-3".into(), 1_798_000_000_000)]))]),
         look: BTreeMap::from([("sqlite/sq-1".into(), (1_798_000_000_000, true))]),
