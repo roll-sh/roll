@@ -418,12 +418,14 @@ pub struct Users {
     pub max_connections: Mutex<Option<u32>>,
     /// Who pays for whatever database is asked for.
     pub owner: Mutex<Option<String>>,
+    /// The database whose users can't be read: asked for them, it doesn't answer.
+    pub silent: Mutex<Option<String>>,
 }
 
 impl Default for Users {
     fn default() -> Users {
         let local = LocalUsers::new([("app", PASSWORD, false), ("reader", PASSWORD, true)]);
-        Users { local, lookups: AtomicUsize::new(0), gone: Mutex::default(), password: Mutex::default(), max_connections: Mutex::default(), owner: Mutex::default() }
+        Users { local, lookups: AtomicUsize::new(0), gone: Mutex::default(), password: Mutex::default(), max_connections: Mutex::default(), owner: Mutex::default(), silent: Mutex::default() }
     }
 }
 
@@ -438,7 +440,13 @@ impl Catalog for Users {
             known.logins.iter_mut().for_each(|l| l.verifier = Verifier::Is(auth::verifier(p)));
         }
         known.max_connections = self.max_connections.lock().unwrap_or(20_000);
-        Box::pin(async move { Ok(known) })
+        let silent = self.silent.lock().as_deref() == Some(db);
+        Box::pin(async move {
+            if silent {
+                std::future::pending::<()>().await;
+            }
+            Ok(known)
+        })
     }
 
     fn payer<'a>(&'a self, db: &'a str) -> BoxFuture<'a, Option<budget::Who>> {

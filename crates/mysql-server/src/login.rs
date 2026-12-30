@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::SemaphorePermit;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ProtocolVersion;
 use tokio_util::sync::CancellationToken;
@@ -180,7 +180,7 @@ impl<E: Engine> Node<E> {
         let mut wire = Wire::new(io.take().ok_or(None)?, CancellationToken::new());
         wire.input.get_mut().packets.seq = seq.unwrap_or(0);
         wire.output.packets.seq = seq.unwrap_or(0);
-        let checked = self.check(&mut wire, peer, secured.is_some(), &db, &user, Some((&plugin, &had, &nonce))).await;
+        let checked = self.check(&mut wire, peer, secured.is_some(), &db, &user, None, Some((&plugin, &had, &nonce))).await;
         *seq = Some(wire.output.packets.seq);
         let unsent = std::mem::take(&mut wire.output.packets.out);
         let (mut stream, unread) = wire.into_io();
@@ -221,9 +221,13 @@ impl<E: Engine> Node<E> {
 
     /// Check a client's password against the catalog. `had` is what it sent with its login: the
     /// plugin it answered as, its answer, and the nonce that was for. What the client must see
-    /// before the OK is left unsent in `wire`.
-    pub(crate) async fn check(&self, wire: &mut Wire, peer: SocketAddr, tls: bool, db: &str, user: &str, had: Option<(&str, &[u8], &Nonce)>) -> Result<Account, Refusal> {
-        let turn = self.logins.strangers_turn(peer.ip()).await;
+    /// before the OK is left unsent in `wire`. `line` is its database's place among customers; without, it's a stranger.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn check(&self, wire: &mut Wire, peer: SocketAddr, tls: bool, db: &str, user: &str, line: Option<Arc<Semaphore>>, had: Option<(&str, &[u8], &Nonce)>) -> Result<Account, Refusal> {
+        let turn = match line {
+            Some(its) => self.logins.customers_turn(its).await,
+            None => self.logins.strangers_turn(peer.ip()).await,
+        };
         let known = self.catalog.lookup(db, user).await.map_err(|e| {
             tracing::warn!(db, error = %e, "mysql: the catalog couldn't be read");
             Some(try_again("'s users couldn't be read", true))

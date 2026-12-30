@@ -498,7 +498,18 @@ impl<E: Engine> Conn<E> {
         // Days may have passed since the password was checked, or as long as the client took to answer:
         // whoever it is may not be a user any more. The connection is listed under that user by now, so
         // whoever deletes them after this look finds it and closes it.
-        let turn = self.node.logins.customers_turn(self.entry.of.asks.clone()).await;
+        let closed = self.entry.handle.close.clone();
+        // (Those before it may each wait for the catalog in vain, one after the other.)
+        let turn = tokio::time::timeout(self.node.cfg.handshake_timeout, self.node.logins.customers_turn(self.entry.of.asks.clone()));
+        let turn = tokio::select! {
+            biased;
+            _ = closed.cancelled() => return Err(Stop::Close(None)),
+            _ = self.node.stopping.cancelled(), if !self.entry.of.elsewhere() => return Err(Stop::Close(Some(shutdown()))),
+            turn = turn => turn.map_err(|_| {
+                tracing::warn!(db = self.db, "mysql: no turn to read the users, others wait for the catalog");
+                try_again("'s users couldn't be read", login)
+            })?,
+        };
         let known = self.node.catalog.lookup(&self.db, &self.user).await.map_err(|e| {
             tracing::warn!(db = self.db, error = %e, "mysql: the catalog couldn't be read");
             try_again("'s users couldn't be read", login)
@@ -512,7 +523,6 @@ impl<E: Engine> Conn<E> {
         let owners = account.owners;
         self.entry.of.belongs_to(self.node.catalog.payer(&self.db).await);
         drop(turn);
-        let closed = self.entry.handle.close.clone();
         let opened = tokio::select! {
             biased;
             o = self.node.open(&self.db) => o,
@@ -916,7 +926,9 @@ impl<E: Engine> Conn<E> {
             _ => who.user,
         };
         // Whatever goes wrong from here ends the connection, as MySQL does.
-        let asked = self.node.check(&mut self.wire, self.peer, self.tls.is_some(), &self.db, &user, None);
+        // (In the customers' line: somebody logged in here before.)
+        let line = Some(self.entry.of.asks.clone());
+        let asked = self.node.check(&mut self.wire, self.peer, self.tls.is_some(), &self.db, &user, line, None);
         let account = match tokio::time::timeout(self.node.cfg.handshake_timeout, asked).await {
             Ok(checked) => checked.map_err(Stop::Close)?,
             Err(_) => return Err(Stop::Close(Some(SqlError::new(1159, "08S01", "Got timeout reading communication packets")))),
