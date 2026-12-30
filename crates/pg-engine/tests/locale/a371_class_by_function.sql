@@ -30,6 +30,25 @@ SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM b WHERE d ~>=~ 'a';
 CREATE TYPE r_my AS RANGE (subtype = text, subtype_opclass = my_pattern_ops);
 SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p WHERE d <@ r_my('a', 'M');
 SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p WHERE r_my('a', NULL) @> d;
+-- (By a class in the order of the bytes, built-in or made, its bounds are in that order.)
+CREATE TYPE r_tp AS RANGE (subtype = text, subtype_opclass = text_pattern_ops);
+CREATE TYPE r_byt AS RANGE (subtype = text, subtype_opclass = k_byt, collation = "en-US-x-icu");
+SELECT r_tp('B', 'b'), r_byt('B', 'b');
+SELECT r_tp('b', 'B');
+SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p WHERE d <@ r_tp('a', 'm');
+SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p WHERE d <@ r_byt('a', 'm');
+SELECT string_agg(d, ' ' ORDER BY d COLLATE "C") FROM p x WHERE x.d <@ (SELECT r_tp('a', 'm') OFFSET 0);
+CREATE TABLE rs AS SELECT r_tp(d, NULL) r FROM p;
+CREATE INDEX rs_r ON rs (r);
+CREATE INDEX rs_g ON rs USING gist (r);
+SELECT string_agg(r::text, ' ') FROM (SELECT r FROM rs ORDER BY r) q;
+SET enable_seqscan = off;
+SELECT string_agg(r::text, ' ') FROM (SELECT r FROM rs ORDER BY r) q;
+SELECT count(*) FROM rs WHERE r > r_tp('a', NULL);
+SELECT count(*) FROM rs WHERE r @> 'a'::text;
+SELECT count(*) FROM rs WHERE r && r_tp('B', 'a');
+RESET enable_seqscan;
+SELECT multirange(r_tp('B', 'Z')) + multirange(r_tp('Y', 'b')) FROM p LIMIT 1;
 -- Unique indexes.
 CREATE TABLE u1(d text COLLATE ci, i int);
 CREATE UNIQUE INDEX u1_d ON u1(d my_pattern_ops);

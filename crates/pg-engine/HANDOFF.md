@@ -51349,3 +51349,9 @@ where two rows are one now.
 such a call is built again (`opfuncs::recollated_by_name`). Nor did any built-in function as a made aggregate's (`sfunc = text_larger`).
 Open: a partition key keeps its class's bare name, so of two made classes with one name in two schemas the older is meant. EXPLAIN shows an Append in the partitions' order where 18.6 merges, for a key by another class or collation than the ORDER BY's (`mergeappend::level_order` asks neither); the rows are sorted
 all the same. Tests locale a371_class_by_function, index_key_format.
+
+### A range type by a class in the order of the bytes has its bounds in that order (a371-119)
+
+A range type made with `subtype_opclass = text_pattern_ops` (or a made class over `bttext_pattern_cmp`) went by its collation: in an ICU database `r('B', 'b')` failed, and containment, `<`, sorts and indexes gave other rows than 18.6. Older than the collation work. `RangeDef::coll_def`, what the bounds are compared under, is "C"'s for a new
+type of such a class; `rngcollation` still says what was declared. A type from before keeps its order, which its indexes and stored multiranges are in: make it anew (a dump and restore does).
+Open: a range type by any other made class, one whose function is a user's (a reversed order, say), still goes by its collation; its index keys would need an order the function gives. Test locale a371_class_by_function.
