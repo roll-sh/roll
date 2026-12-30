@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+/// As in rolld: what a statement takes while it is bound is counted, and bounded.
+#[global_allocator]
+static ALLOCATOR: thread_heap::Counting<std::alloc::System> = thread_heap::Counting(std::alloc::System);
+
 /// One packet's payload.
 async fn packet(io: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     let n = io.read_u32_le().await? & 0xff_ffff;
