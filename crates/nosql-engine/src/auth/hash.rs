@@ -77,6 +77,11 @@ pub fn verify(password: &str, hash: &str, dialect: Dialect) -> bool {
     computed.is_some_and(|c| constant_eq(c.as_bytes(), hash.as_bytes()))
 }
 
+/// How many bytes of `password` are compared with `hash`: bcrypt takes 72.
+pub fn taken(password: &str, hash: &str) -> usize {
+    if is_bcrypt(hash) { password.ceil_char_boundary(72) } else { password.len() }
+}
+
 fn is_bcrypt(h: &str) -> bool {
     ["$2a$", "$2b$", "$2y$", "$2x$"]
         .iter()

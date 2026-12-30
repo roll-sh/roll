@@ -45,6 +45,9 @@ use crate::version::{Dialect, Direction, Version};
 /// body costs nothing until the bytes come.
 const READ_RESERVE: usize = 64 * 1024;
 
+/// So many messages of one v5 segment are taken before a login.
+const BEFORE_LOGIN: usize = 32;
+
 /// Size limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -56,6 +59,8 @@ pub struct Limits {
     pub max_message_size: usize,
     /// ScyllaDB's cap on a body before STARTUP.
     pub max_initial_body: Option<usize>,
+    /// The largest message until [`ServerDecoder::logged_in`], as sent and unpacked.
+    pub max_before_login: Option<usize>,
     /// Payload bytes per outgoing v5 segment.
     pub segment_payload: usize,
 }
@@ -67,6 +72,7 @@ impl Default for Limits {
             max_frame_size: 256 << 20,
             max_message_size: 256 << 20,
             max_initial_body: None,
+            max_before_login: None,
             segment_payload: segment::CASSANDRA_PAYLOAD,
         }
     }
@@ -223,7 +229,31 @@ impl ServerDecoder {
 
     /// Switches to v5 segments (after the answer to STARTUP).
     pub fn start_segments(&mut self, lz4: bool) {
-        self.segments = Some(Segments { lz4, asm: Assembler::new(self.limits.max_message_size.saturating_add(Header::LEN)) });
+        self.segments = Some(Segments { lz4, asm: Assembler::new(self.most(self.limits.max_message_size).saturating_add(Header::LEN)) });
+    }
+
+    /// The client may use the database: [`Limits::max_before_login`] is over.
+    pub fn logged_in(&mut self) {
+        self.limits.max_before_login = None;
+        if let Some(s) = &mut self.segments {
+            s.asm.set_max(self.limits.max_message_size.saturating_add(Header::LEN));
+        }
+    }
+
+    /// `limit`, or less before a login.
+    fn most(&self, limit: usize) -> usize {
+        self.limits.max_before_login.map_or(limit, |n| n.min(limit))
+    }
+
+    /// A message of `len` bytes that is too large before a login.
+    fn too_early(&self, len: usize) -> bool {
+        self.limits.max_before_login.is_some_and(|n| len > n)
+    }
+
+    /// The answer to that; the connection closes.
+    fn early(&self, len: usize, stream: i16) -> Rejection {
+        let msg = format!("Request is too big: length {len} exceeds maximum allowed length {} before the login.", self.limits.max_before_login.unwrap_or(0));
+        Rejection::new(ErrorBody::invalid(msg), stream, self.reply_version(), true)
     }
 
     pub fn segments(&self) -> bool {
@@ -301,6 +331,11 @@ impl ServerDecoder {
             let r = Rejection::new(ErrorBody::invalid(msg), h.stream, self.reply_version(), false);
             return self.skip(buf, total, r);
         }
+        if self.too_early(h.length as usize) {
+            buf.clear();
+            let r = self.early(h.length as usize, h.stream);
+            return Some(self.reject(r));
+        }
         if buf.len() < total {
             buf.reserve((total - buf.len()).min(READ_RESERVE));
             return None;
@@ -321,7 +356,7 @@ impl ServerDecoder {
         let mut body = env.freeze();
         let mut flags = h.flags;
         if let (true, Some(c)) = (flags.has(Flags::COMPRESSION), self.compression) {
-            match c.decompress(&body, self.limits.max_frame_size) {
+            match c.decompress(&body, self.most(self.limits.max_frame_size)) {
                 Ok(b) => body = b,
                 Err(_) => return Some(self.reject(Rejection::silent())),
             }
@@ -374,6 +409,11 @@ impl ServerDecoder {
             }
             _ => {}
         }
+        if self.too_early(len) {
+            buf.clear();
+            let r = self.early(len, h.stream);
+            return Some(self.reject(r));
+        }
         let total = Header::LEN + len;
         if buf.len() < total {
             buf.reserve((total - buf.len()).min(READ_RESERVE));
@@ -401,7 +441,7 @@ impl ServerDecoder {
         if flags.has(Flags::COMPRESSION) {
             let unknown = || Rejection::new(ErrorBody::protocol("Unknown compression algorithm"), 0, version.as_u8(), true);
             let Some(c) = self.compression else { return Some(self.reject(unknown())) };
-            match c.decompress(&body, self.limits.max_frame_size) {
+            match c.decompress(&body, self.most(self.limits.max_frame_size)) {
                 Ok(b) => body = b,
                 Err(e) => {
                     let r = Rejection::new(ErrorBody::protocol(e.to_string()), 0, version.as_u8(), true);
@@ -493,13 +533,22 @@ impl Decoder for ServerDecoder {
             if let Err(e) = seg.asm.push(segment, &mut out) {
                 return Ok(Some(self.segment_error(e)));
             }
+            if self.limits.max_before_login.is_some() && out.len() > BEFORE_LOGIN {
+                let r = Rejection::new(ErrorBody::protocol("Too many messages before the login"), 0, self.reply_version(), true);
+                return Ok(Some(self.reject(r)));
+            }
             for a in out {
                 let item = match a {
+                    Assembled::Envelope(env) if self.too_early(env.len() - Header::LEN) => {
+                        let stream = Header::peek(&env).expect("assembled envelopes have a header").stream;
+                        let r = self.early(env.len() - Header::LEN, stream);
+                        self.reject(r)
+                    }
                     Assembled::Envelope(env) => self.segment_envelope(env),
                     Assembled::TooLarge(h) => {
                         let msg = format!(
                             "CQL Message of size {} bytes exceeds allowed maximum of {} bytes",
-                            h.length, self.limits.max_message_size
+                            h.length, self.most(self.limits.max_message_size)
                         );
                         Inbound::Reject(Rejection::new(ErrorBody::invalid(msg), h.stream, self.reply_version(), false))
                     }

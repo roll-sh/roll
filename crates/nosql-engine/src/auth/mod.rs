@@ -326,7 +326,7 @@ pub async fn authenticate(
         return certificate::authenticate(db, state).await;
     }
     let d = db.dialect();
-    let (user, password) = decode_plain(d, sasl)?;
+    let (user, mut password) = decode_plain(d, sasl)?;
     let snap = store::ensure_fresh(db).await?;
     let lookup = || snap.roles.get(&user).and_then(|r| r.salted_hash.clone());
     let hash = match d {
@@ -340,10 +340,10 @@ pub async fn authenticate(
     let Some(hash) = hash else {
         return Err(m::bad_credentials(d, &user));
     };
-    let ok = {
-        let (pw, h) = (password.clone(), hash.clone());
-        in_turn(db, move || hash::verify(&pw, &h, d)).await?
-    };
+    // (It may wait for a while.)
+    password.truncate(hash::taken(&password, &hash));
+    password.shrink_to_fit();
+    let ok = in_turn(db, move || hash::verify(&password, &hash, d)).await?;
     if !ok {
         return Err(m::bad_credentials(d, &user));
     }
