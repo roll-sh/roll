@@ -4878,8 +4878,7 @@ fn sort_suffix(k: &SortKey) -> String {
             s.push_str(" DESC");
         }
     } else if let Some(op) = k.using.as_ref().filter(|op| {
-        !(matches!(op.name, "<" | ">")
-            && default_coll)
+        !(matches!(op.name, "<" | ">") && default_coll) && !crate::sql::binder::is_indeterminate(op)
     }) {
         // (`~<~` with the descending mark is `~>~`.)
         let name = match (op.name, k.desc) {

@@ -2518,7 +2518,8 @@ impl<'a> ExecCtx<'a> {
                         if op.name == "="
                             && t.without_typmod() == it.without_typmod()
                             && crate::sql::binder::optimize::hashable_type(it)
-                            && op.coll.as_ref().is_none_or(|c| c.deterministic) =>
+                            && op.coll.as_ref().is_none_or(|c| c.deterministic)
+                            && !crate::sql::binder::no_collation(op) =>
                     {
                         Some(*i)
                     }
@@ -2557,7 +2558,8 @@ impl<'a> ExecCtx<'a> {
                         if op.name == "="
                             && t.without_typmod() == it.without_typmod()
                             && crate::sql::binder::optimize::hashable_type(it)
-                            && op.coll.as_ref().is_none_or(|c| c.deterministic) =>
+                            && op.coll.as_ref().is_none_or(|c| c.deterministic)
+                            && !crate::sql::binder::no_collation(op) =>
                     {
                         Some(*i)
                     }

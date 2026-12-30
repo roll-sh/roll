@@ -11,7 +11,7 @@ pub(crate) mod dml;
 mod expr;
 pub(crate) use expr::{argument_values, domain_tag, numeric_const};
 pub(crate) mod fold;
-pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, body_of, conflict_of, NO_COLLATION, indeterminate_eq, no_collation, is_indeterminate};
+pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, body_of, conflict_of, NO_COLLATION, wants_collation, indeterminate_eq, no_collation, is_indeterminate};
 pub(crate) use expr::{check_sql_retval, sql_fn_frame};
 pub use expr::{check_folds, is_whole_row, nullable_whole_row};
 pub mod inherit;
@@ -3867,6 +3867,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     ) -> Result<Coll> {
         let col = match e {
             Expr::Collate(_, c, IMPLICIT_COLLATE) if let Some((a, b)) = conflict_of(c) => return Ok(Coll::Conflict(a.to_string(), b.to_string())),
+            Expr::Collate(_, c, IMPLICIT_COLLATE) if c == NO_COLLATION => return Ok(Coll::None),
             Expr::Collate(_, c, IMPLICIT_COLLATE | OMITTED_COLLATE) => return Ok(Coll::Implicit(c.clone())),
             Expr::Collate(_, c, l) => return Ok(Coll::Explicit(c.clone(), written_at(*l))),
             // (A cast goes under a COLLATE: coerce_type's CollateExpr.)
@@ -3887,7 +3888,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                 None
             }
             // (One of a type without collation brings none.)
-            Expr::Subquery(s) if s.kind == crate::sql::expr::SubqueryKind::Scalar && s.ty.collatable() => {
+            Expr::Subquery(s) if matches!(s.kind, crate::sql::expr::SubqueryKind::Scalar | crate::sql::expr::SubqueryKind::Array { .. }) && s.ty.collatable() => {
                 if let Some(c) = self.sub_colls.get(&s.id) {
                     return Ok(c.clone());
                 }
@@ -3951,7 +3952,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                     .and_then(|l| self.levels.get(l))
                     .and_then(|l| l.param_colls.as_ref()?.get(*i)) =>
             {
-                return Ok(Coll::Implicit(c.clone()));
+                return Ok(if c == NO_COLLATION { Coll::None } else { Coll::Implicit(c.clone()) });
             }
             Expr::Outer(1, i, _)
                 if let Some(p) = depth
@@ -4068,6 +4069,10 @@ impl<'b, 'a> Binder<'b, 'a> {
             let field = row.and_then(|r| crate::types::collation::field_collation(&self.cat, r, i));
             c.collation = field.or_else(|| self.cat.typcollation(c.domain?)).map(Coll::Implicit);
         }
+        // (A domain's value is relabelled to its base type before anything compares it, and has the default then: `cast_default`.)
+        for c in cols.iter_mut().filter(|c| c.collation == Some(Coll::None) && c.domain.is_some()) {
+            c.collation = c.ty.default_collation().map(|d| Coll::Implicit(d.to_string()));
+        }
     }
 
     /// Whether `e` is a FULL JOIN USING column of a level within `depth`.
@@ -4083,7 +4088,18 @@ impl<'b, 'a> Binder<'b, 'a> {
         })
     }
 
+    /// `fold_cast`; a column without a collation has its new type's after it (assign_collations_walker: nothing collatable went in).
     fn fold_cast(&mut self, e: Expr, from: DataType, to: DataType, explicit: bool) -> Result<Expr> {
+        let bare = matches!(e, Expr::Col(..) | Expr::Outer(..)) && from.collatable() && from.oid() != to.oid() && matches!(self.collation_of(&e), Ok(Coll::None));
+        let coll = if bare { to.default_collation() } else { None };
+        let e = self.fold_cast_as_is(e, from, to, explicit)?;
+        Ok(match coll {
+            Some(c) if e.ty().collatable() => Expr::Collate(Box::new(e), c.to_string(), IMPLICIT_COLLATE),
+            _ => e,
+        })
+    }
+
+    fn fold_cast_as_is(&mut self, e: Expr, from: DataType, to: DataType, explicit: bool) -> Result<Expr> {
         // find_expr_references: a RelabelType (text / varchar to text, varchar, bpchar)
         // depends on its result's collation, its input's.
         if self.deps.is_some()
