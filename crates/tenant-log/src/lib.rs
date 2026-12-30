@@ -227,7 +227,7 @@ use std::time::Duration;
 use tenant::{Held, Shared, Spare, Step};
 use tuning::{HashSet, Moment, tuning};
 
-pub use failure::{for_the_log, is_damage};
+pub use failure::{Newer, for_the_log, is_damage, is_newer};
 #[doc(hidden)]
 pub use tuning::Tuning;
 pub use writer::Log;
