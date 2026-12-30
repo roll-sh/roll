@@ -485,6 +485,20 @@ async fn serve(spec: InstanceSpec, listener: tokio::net::TcpListener, log: LogSi
                 });
                 return axum::response::Response::new(axum::body::Body::from_stream(pieces));
             }
+            // `/ws`: a WebSocket that says everything back.
+            if req.uri().path() == "/ws" {
+                use axum::extract::{FromRequest, WebSocketUpgrade};
+                return match WebSocketUpgrade::from_request(req, &()).await {
+                    Ok(up) => up.on_upgrade(|mut s| async move {
+                        while let Some(Ok(m)) = s.recv().await {
+                            if s.send(m).await.is_err() {
+                                return;
+                            }
+                        }
+                    }),
+                    Err(e) => e.into_response(),
+                };
+            }
             // `/says/<status>`: that status, marked as if a node of roll had said it.
             if let Some(status) = req.uri().path().strip_prefix("/says/").and_then(|s| s.parse::<u16>().ok()).and_then(|s| axum::http::StatusCode::from_u16(s).ok()) {
                 return (status, [("x-roll-code-unavailable", "10")], "the app's own").into_response();
