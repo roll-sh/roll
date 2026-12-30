@@ -136,3 +136,11 @@ texts | ok 0 | DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT r.n / r.k
 texts | ok 0 | DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT r.n / r.k FROM r)
 texts, cut | ok 100 Rows matched: 100 Changed: 100 | UPDATE t SET z = IF(1 = 1, 1 / 3, t.n) IN (SELECT r.n / r.k FROM r)
 texts, cut | ok 0 Rows matched: 100 Changed: 0 | UPDATE t SET z = IF(1 = 1, 1 / 3, t.n) NOT IN (SELECT r.n / r.k FROM r)
+numbers | ? | UPDATE t SET z = 1 WHERE n IN (SELECT r.id * 100000067 / 7 FROM r UNION SELECT 'none')
+texts | ? | UPDATE t SET z = 1 WHERE n IN (SELECT r.id * 100000067 / 7 FROM r UNION SELECT 'none')
+numbers | ? | UPDATE t SET z = 1 WHERE n NOT IN (SELECT r.id * 100000067 / 7 FROM r WHERE r.g = t.g UNION SELECT 'none')
+texts | ? | UPDATE t SET z = 1 WHERE n NOT IN (SELECT r.id * 100000067 / 7 FROM r WHERE r.g = t.g UNION SELECT 'none')
+numbers | ? | INSERT INTO took (id) SELECT CHAR_LENGTH(x) FROM (SELECT r.id * 100000067 / 7 x FROM r UNION ALL SELECT 'none') y
+texts | ? | INSERT INTO took (id) SELECT CHAR_LENGTH(x) FROM (SELECT r.id * 100000067 / 7 x FROM r UNION ALL SELECT 'none') y
+numbers | ? | DELETE FROM t WHERE '14285723.857142857' IN (SELECT r.id * 100000067 / 7 FROM r UNION SELECT 'none')
+texts | ? | DELETE FROM t WHERE '14285723.857142857' IN (SELECT r.id * 100000067 / 7 FROM r UNION SELECT 'none')
