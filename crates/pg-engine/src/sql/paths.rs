@@ -8531,22 +8531,22 @@ fn pull_up_semi_trees(ctx: &ExecCtx, plan: &mut Plan, any: bool) {
         joinpath::has_bound_semi_tree(p, bound, any)
             || above_joins(p) && crate::sql::explain::plan_inputs(p).into_iter().any(|c| found(c, bound, any))
     }
-    fn go(p: &mut Plan, bound: &[BoundTree], any: bool) {
-        if let Some(t) = joinpath::bound_semi_tree(p, bound, any) {
+    fn go(cat: &crate::catalog::Catalog, p: &mut Plan, bound: &[BoundTree], any: bool) {
+        if let Some(t) = joinpath::bound_semi_tree(cat, p, bound, any) {
             *p = t;
             return;
         }
         if above_joins(p) {
             for c in crate::sql::explain::plan_inputs_mut(p) {
                 if found(c, bound, any) {
-                    go(Arc::make_mut(c), bound, any);
+                    go(cat, Arc::make_mut(c), bound, any);
                 }
             }
         }
     }
     let bound = ctx.bound_trees.borrow();
     if !bound.is_empty() && found(plan, &bound, any) {
-        go(plan, &bound, any);
+        go(&ctx.catalog(), plan, &bound, any);
     }
 }
 

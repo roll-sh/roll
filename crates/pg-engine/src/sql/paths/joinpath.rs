@@ -25,9 +25,18 @@ pub(super) fn lift_subst(e: &Expr, map: &[Expr]) -> Expr {
 /// before planning, its scans to plan again (`lift::bound_tree`); not one reading a value of
 /// an enclosing level (as `lift` pulls up none: a correlated sub-select's level stays apart).
 /// `any`: one without them too.
-pub(super) fn bound_semi_tree(p: &Plan, bound: &[super::BoundTree], any: bool) -> Option<Plan> {
+/// The clauses pushed into it since go down to its FROM items, as the level's own WHERE did when its semi / anti joins were made
+/// (`sublink::pull_up`): an anti join's or an unmade semi join's rows are its left side's.
+pub(super) fn bound_semi_tree(cat: &crate::catalog::Catalog, p: &Plan, bound: &[super::BoundTree], any: bool) -> Option<Plan> {
     let (t, _) = lift::bound_tree(p, bound, any)?;
-    (!lift::semi_tree_reads_outer(&t)).then(|| lift::unplanned(Arc::unwrap_or_clone(t)))
+    if lift::semi_tree_reads_outer(&t) {
+        return None;
+    }
+    let pushed = lift::has_pushed(p);
+    Some(match lift::unplanned(Arc::unwrap_or_clone(t)) {
+        Plan::Filter { input, pred } if pushed => crate::sql::binder::optimize::add_filter(cat, Arc::unwrap_or_clone(input), pred),
+        t => t,
+    })
 }
 
 /// Whether `bound_semi_tree` has a tree for `p`.
