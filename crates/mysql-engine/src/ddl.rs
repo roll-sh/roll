@@ -159,7 +159,51 @@ pub fn check_columns(t: &Table) -> Result<()> {
     if t.columns.len() > MAX_COLUMNS || t.next_column > u16::MAX as u32 {
         return Err(Error::new(1117, "Too many columns"));
     }
+    if row_bytes(t) > MAX_ROW {
+        return Err(Error::new(1118, format!("Row size too large. The maximum row size for the used table type, not counting BLOBs, is {MAX_ROW}. This includes storage overhead, check the manual. You have to change some columns to TEXT or BLOBs")));
+    }
     auto_column(t)
+}
+
+const MAX_ROW: u64 = 65_535;
+
+/// What MySQL counts of a row at most: each column as it stores it (virtual ones too), of a TEXT its length and an address, and a bit for each
+/// that may be NULL.
+fn row_bytes(t: &Table) -> u64 {
+    let nullable = t.columns.iter().filter(|c| c.nullable).count() as u64;
+    let of = |c: &Column| -> u64 {
+        let Ok(ty) = c.ty.to_type() else { return 0 };
+        let members = c.ty.members.len();
+        let fraction = (ty.scale.min(6) as u64).div_ceil(2);
+        let text = ty.length as u64 * ty.charset().max_len() as u64;
+        // Nine digits in four bytes, on each side of the point.
+        let digits = |n: u64| n / 9 * 4 + (n % 9).div_ceil(2);
+        match ty.kind {
+            Kind::Null => 0,
+            Kind::TinyInt | Kind::Year => 1,
+            Kind::SmallInt => 2,
+            Kind::MediumInt | Kind::Date => 3,
+            Kind::Int | Kind::Float => 4,
+            Kind::BigInt | Kind::Double => 8,
+            Kind::Decimal => digits((ty.length - ty.scale as u32) as u64) + digits(ty.scale as u64),
+            Kind::Bit => (ty.length as u64).div_ceil(8),
+            Kind::Time => 3 + fraction,
+            Kind::Timestamp => 4 + fraction,
+            Kind::DateTime => 5 + fraction,
+            Kind::Char => text,
+            Kind::VarChar => text + if text > 255 { 2 } else { 1 },
+            Kind::TinyText => 9,
+            Kind::Text => 10,
+            Kind::MediumText => 11,
+            Kind::LongText | Kind::Json | Kind::Geometry => 12,
+            Kind::Enum => if members > 255 { 2 } else { 1 },
+            Kind::Set => match members.div_ceil(8) as u64 {
+                n @ 0..=4 => n,
+                _ => 8,
+            },
+        }
+    };
+    nullable.div_ceil(8) + t.columns.iter().map(of).sum::<u64>()
 }
 
 /// `a INT UNIQUE`: the index of one column by itself.
