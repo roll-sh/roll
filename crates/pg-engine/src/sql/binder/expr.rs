@@ -9742,9 +9742,11 @@ impl Binder<'_, '_> {
             Err(e) => return Err(e),
         };
         // (inline_function: a function declared immutable whose body isn't stays a call, `immutable_unaccent` over
-        // the stable unaccent say. It looks before a call in the body has its defaults: one that isn't immutable is
+        // the stable unaccent say, and so does one whose body calls a function declared more volatile, whatever that
+        // one's own body does. It looks before a call in the body has its defaults: one that isn't immutable is
         // found once it is inlined.)
-        let truthful = fdef.volatility != 'i' || mutable_default || crate::sql::expr::body_immutable(&plan) != Some(false);
+        let truthful = !calls_worse
+            && (fdef.volatility != 'i' || mutable_default || crate::sql::expr::body_immutable(&plan) != Some(false));
         let tried = at.filter(|c| matches!(c.at, SqlFnAt::Inlining));
         let at = match at {
             Some(c) if !truthful && matches!(c.at, SqlFnAt::Inlining) => Some(SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..c }),
@@ -9761,7 +9763,7 @@ impl Binder<'_, '_> {
         });
         // (Such a call reads its body when it is run, not here where it was only tried: `Procs::bodies`.)
         let (plan, cols) = match tried {
-            Some(c) if (!truthful || calls_worse || context_dependent) && fdef.language == "sql" && fdef.sql_body.is_none() => {
+            Some(c) if (!truthful || context_dependent) && fdef.language == "sql" && fdef.sql_body.is_none() => {
                 self.procs.bodies = true;
                 match self.ctx.sess.bodies_when_called.get() {
                     true => self.in_sql_fn(&fdef, Some(SqlFnCall { at: SqlFnAt::Statement(1), fold: false, ..c }), |b| b.scalar_fn_body(&fdef, &coerced))?,

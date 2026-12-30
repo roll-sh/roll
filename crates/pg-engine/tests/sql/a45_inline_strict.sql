@@ -19,3 +19,15 @@ CREATE VIEW v0 AS (SELECT t1.b = '{A,a}' AS c0 FROM t0 t1 ORDER BY 1 NULLS LAST)
 SELECT 1 AS c0 FROM (SELECT 1 AS c0 FROM (t1 t2 FULL JOIN t0 t3 ON t2.a = t3.d) WHERE isfinite(t3.c) ORDER BY 1) s1 CROSS JOIN (SELECT 1 AS c0 FROM (v0 t5 LEFT JOIN t1 t6 ON NULL)) s4;
 DROP VIEW v0;
 DROP FUNCTION fs1(int), fs2(int), fs3(int), fs4(int), fs5(int);
+-- Nor is one whose body calls a function declared more volatile than itself, whatever that one's own body does.
+CREATE FUNCTION fv1() RETURNS text LANGUAGE sql STABLE AS 'SELECT 1::text';
+CREATE FUNCTION fv2() RETURNS text LANGUAGE sql VOLATILE AS 'SELECT 2::text';
+CREATE FUNCTION fv3(p int) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT p::text || fv1()';
+CREATE FUNCTION fv4(p int) RETURNS text LANGUAGE sql STABLE AS 'SELECT p::text || fv2()';
+CREATE FUNCTION fv5(p int) RETURNS text LANGUAGE sql STABLE AS 'SELECT p::text || fv1()';
+CREATE FUNCTION fv6(p int) RETURNS text LANGUAGE sql VOLATILE AS 'SELECT p::text || fv2()';
+EXPLAIN (VERBOSE, COSTS OFF) SELECT fv3(a), fv4(a), fv5(a), fv6(a) FROM ti;
+EXPLAIN (VERBOSE, COSTS OFF) UPDATE ti SET a = 2 RETURNING fv3(a), fv4(a), fv5(a), fv6(a);
+EXPLAIN (VERBOSE, COSTS OFF) SELECT 1 FROM ti WHERE fv3(a) = '11' AND fv4(a) = '12' AND fv5(a) = '11';
+SELECT fv3(a), fv4(a), fv5(a), fv6(a) FROM ti;
+DROP FUNCTION fv1(), fv2(), fv3(int), fv4(int), fv5(int), fv6(int);
