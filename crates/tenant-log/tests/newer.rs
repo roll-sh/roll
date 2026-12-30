@@ -231,6 +231,9 @@ async fn an_owner_goes_on_when_storage_fails_where_it_would_have_heard_of_anothe
 
 /// A key that a tenant lets go of may be a branch's still. If a newer release wrote the branch, it can't be told here: what it noted of
 /// the key, and when, is in a log that this one may not be able to read. The branch's own manifest is what keeps the key then.
+///
+/// Such a later note isn't in this test, as nothing can write one yet. The release that raises `manifest::KNOWS` adds it: the branch lets
+/// go of the key later than its parent did, in a newer log, and the key stays a quarantine from then on.
 #[tokio::test]
 async fn a_key_stays_while_a_newer_release_has_a_branch_that_may_need_it() {
     let b = Bucket::new(6, Faults::default());

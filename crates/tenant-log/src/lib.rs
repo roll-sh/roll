@@ -677,7 +677,9 @@ impl Log {
         Ok(())
     }
 
-    /// Change a manifest whoever owns the tenant: the owner goes on from there.
+    /// Change a manifest whoever owns the tenant: the owner goes on from there. So its version stays as it is, and no key is let go of
+    /// here, which would need it raised if that is noted in a newer log ([`manifest::KNOWS`]). Only [`Log::delete`] does both, and
+    /// takes the tenant over with it.
     async fn edit(&self, id: &str, change: impl Fn(&mut Manifest)) -> Result<()> {
         // What was noted of it has to come true soon, or not at all (`gc`).
         let (began, quarantine) = (Moment::now(), self.config().quarantine);
