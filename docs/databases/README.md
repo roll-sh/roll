@@ -552,14 +552,14 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   of these waits. Then it is rolled back with error 1041, which says so: that is how it's meant when more is committed at
   once than storage takes in that time. An owner whose tables storage doesn't take fills only their own part: three of
   them leave half of the room for others' large commits, six none, and small commits still go on. What that costs, on a
-  node of 8 GB with the largest commits that stay in memory, 7.5 MB each and one after the other: an owner alone there is
-  about a quarter slower than without a bound, and 40 at once take about one and a half times as long while three more
-  hang. What a long reader keeps of rows that are written out isn't counted, nor are the 1,000 rows a statement's plan
-  looks at by itself.
+  node of 8 GB with the largest commits that stay in memory, 7.5 MB each and one after the other (30 December 2026, in turns
+  with a build without the bound): next to nothing, 8.7 s for 8.5 for an owner alone, and 40 at once were as fast, also while
+  three more hung, with 120 MB of such rows in memory at most and not 240 to 470. What a long reader keeps of rows that are
+  written out isn't counted, nor are the 1,000 rows a statement's plan looks at by itself.
 - **What one database can take from the others of its node** is bounded: 16 GiB of 64 for its large
   transactions on disk, 64 MiB for its locks, keys included, and 64 MiB of commits that aren't in
-  tables yet, after which its own commits wait. When the node has 512 MiB of those, only databases
-  with more than their share wait, so one whose uploads hang holds up only itself. A merge that takes
+  tables yet, after which its own commits wait (above). So one whose uploads hang holds up only its
+  owner's. A merge that takes
   longer than half a minute gives its turn to the next, up to four for each turn: if that many
   databases' uploads hang at once, the others' tables aren't merged until the storage client gives up
   (30 seconds for the log and manifests, three minutes for tables), and reads get slower, but nobody waits.
