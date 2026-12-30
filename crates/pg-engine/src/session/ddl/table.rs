@@ -4942,12 +4942,6 @@ impl Ddl<'_, '_> {
             c.name = n.clone();
         }
         let mut collations = Vec::with_capacity(cols.len());
-        // (Of a merged function's body whose call's arguments' conflict, the body's: it is taken from what is planned.)
-        let merged = |i: usize| {
-            let crate::sql::plan::Plan::Project { exprs, .. } = &*bq.plan else { return None };
-            let marked = matches!(exprs.get(i)?, Expr::Collate(_, n, _) if crate::sql::binder::conflict_of(n).is_some());
-            marked.then(|| crate::sql::paths::colls::plan_col_collation(&bq.plan, i)).flatten()
-        };
         for (i, c) in cols.iter().enumerate() {
             let ty = if matches!(c.ty, DataType::Unknown) {
                 DataType::Text
@@ -4957,11 +4951,12 @@ impl Ddl<'_, '_> {
             // (The type's own said, where the column's domain has another: a column of a domain without a COLLATE has the domain's.)
             let other = || c.domain.filter(|_| ty.collatable()).and_then(|d| b.cat.typcollation(d));
             let own = || other().map(|_| ty.default_collation().unwrap_or("default").to_string());
-            if let Some(n) = merged(i) {
-                collations.push(Some(n).filter(|n| ty.default_collation() != Some(n.as_str())).or_else(own));
-                continue;
-            }
-            collations.push(b.stored_collation(c, &ty, true)?.or_else(own));
+            let coll = b.stored_collation(c, &ty, true).or_else(|e| {
+                // (Where the call of a merged function has none its body does: it is taken from what is planned.)
+                let planned = crate::sql::paths::colls::plan_col_collation(&bq.plan, i).ok_or(e)?;
+                Ok::<_, Error>(Some(planned).filter(|n| ty.default_collation() != Some(n.as_str())))
+            })?;
+            collations.push(coll.or_else(own));
         }
         // (DefineRelation: who may make it there.)
         self.check_on_commit(into.on_commit, rv)?;

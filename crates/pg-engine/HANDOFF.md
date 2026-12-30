@@ -51512,3 +51512,9 @@ Open, older: COLLATE in such a column list is ignored, and not printed. CREATE V
 
 `under_call` left a call whose arguments' implicit collations conflict unmerged (a371-107): an argument the body leaves out was computed, and one that needs a collation raised a false 42P22 (`one(u, replace(c, u, 'x'))`). 18.6's inline_function merges it, without a CollateExpr. The body goes
 under a mark (`conflicting`, `conflict_of`) that says the conflict to whoever derives a collation from it at parse (`Coll::Conflict`); the planner and CREATE TABLE AS take the body's own. Test locale a371_unused_argument.
+
+### A polymorphic call's result keeps the domain of its arguments (a371-126)
+
+`f1(1::di)` of `f1(anyelement) RETURNS anyelement` is of type di (enforce_generic_type_consistency). Since ca10f76218 a merged call was relabelled to the base type unless the function itself declares a domain: CREATE TABLE AS, a view, SELECT INTO made a plain column, and its CHECK was gone without a word. Now
+`resolve_polymorphic`'s callers fill in `ret_domain` and `out_domains` (`with_poly_domains`, `poly_fn_domains`), so that a call that isn't merged, one in FROM and OUT parameters have it too; those had the base type before as well. A literal of unknown type says nothing of the element type, and is checked as the
+result. Test locale a371_polymorphic_domain. CREATE TABLE AS takes a merged body's collation wherever the call is below a sort, a limit or a cast (`body_of`: what the body derived, or its argument's own).
