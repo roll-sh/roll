@@ -9,6 +9,7 @@
 
 use super::config::DeadLetterStrategy;
 use super::letters::{Arrived, Handed, Letters, OUT, OUT_BYTES};
+use super::passed::{Known, Numbers};
 use super::*;
 use crate::deadletter::{self, Reason};
 use crate::error::{ACCESS_REFUSED, AmqpError};
@@ -56,8 +57,10 @@ const LOOK_AGAIN: Duration = Duration::from_secs(1);
 // ── log records ──
 
 pub(crate) enum Record {
-    Enqueue { seq: u64, delivery_count: u32, msg: MessageRef },
-    Settle { seqs: Vec<u64> },
+    /// `passed`, if another node passed it on, is behind the message.
+    Enqueue { seq: u64, delivery_count: u32, msg: MessageRef, passed: Option<Number> },
+    /// `unstored`: those of them whose write failed, though it may have landed. They're behind the others.
+    Settle { seqs: Vec<u64>, unstored: Vec<u64> },
     /// Back in the queue, or `leaving` it for good (`at-least-once`). That's an extra byte at the
     /// end: a version that doesn't know it hands the message out again.
     Returned { seq: u64, delivery_count: u32, leaving: Option<Reason> },
@@ -69,18 +72,25 @@ impl Record {
     pub(crate) fn encode(&self) -> Bytes {
         let mut b = BytesMut::new();
         match self {
-            Record::Enqueue { seq, delivery_count, msg } => {
-                b.reserve(13 + msg.encoded_len());
+            Record::Enqueue { seq, delivery_count, msg, passed } => {
+                b.reserve(38 + msg.encoded_len());
                 b.put_u8(1);
                 b.put_u64(*seq);
                 b.put_u32(*delivery_count);
                 msg.encode(&mut b);
+                if let Some(number) = passed {
+                    number.encode(&mut b);
+                }
             }
-            Record::Settle { seqs } => {
+            Record::Settle { seqs, unstored } => {
                 b.put_u8(2);
-                b.put_u32(seqs.len() as u32);
-                for s in seqs {
-                    b.put_u64(*s);
+                let mut put = |list: &[u64]| {
+                    b.put_u32(list.len() as u32);
+                    list.iter().for_each(|s| b.put_u64(*s));
+                };
+                put(seqs);
+                if !unstored.is_empty() {
+                    put(unstored);
                 }
             }
             Record::Returned { seq, delivery_count, leaving } => {
@@ -108,14 +118,16 @@ impl Record {
             1 => {
                 let seq = get_u64(&mut b)?;
                 let delivery_count = get_u32(&mut b)?;
-                Record::Enqueue { seq, delivery_count, msg: Arc::new(Message::decode(&mut b)?) }
+                let msg = Arc::new(Message::decode(&mut b)?);
+                Record::Enqueue { seq, delivery_count, msg, passed: Number::decode(&mut b) }
             }
             2 => {
-                let n = get_u32(&mut b)? as usize;
-                if b.remaining() < n * 8 {
-                    anyhow::bail!("truncated settle record");
-                }
-                Record::Settle { seqs: (0..n).map(|_| b.get_u64()).collect() }
+                let mut list = || -> anyhow::Result<Vec<u64>> {
+                    let n = get_u32(&mut b)? as usize;
+                    anyhow::ensure!(b.remaining() / 8 >= n, "truncated settle record");
+                    Ok((0..n).map(|_| b.get_u64()).collect())
+                };
+                Record::Settle { seqs: list()?, unstored: list().unwrap_or_default() }
             }
             3 => {
                 let seq = get_u64(&mut b)?;
@@ -209,6 +221,8 @@ pub(crate) struct Engine {
     pending_new: Vec<New>,
     forgotten: Vec<u64>,
     pending_settles: Vec<u64>,
+    /// Those of them that were taken back.
+    pending_unstored: Vec<u64>,
     /// When the oldest of `pending_settles` gets written even without other records.
     settles_due: Option<Instant>,
     pending_confirms: Vec<(ConfirmTicket, bool)>,
@@ -216,6 +230,8 @@ pub(crate) struct Engine {
     /// Classic queues' writes waiting for their fsync, oldest first, with the confirms and
     /// replies that wait for them. The queue keeps working meanwhile.
     inflight: VecDeque<Inflight>,
+    /// What other nodes passed on.
+    numbers: Numbers,
     dedup: HashMap<String, u64>,
     dedup_order: VecDeque<String>,
     last_used: Instant,
@@ -236,6 +252,8 @@ struct New {
     seq: u64,
     /// Its sender hears whether it was stored.
     told: bool,
+    /// It has a number.
+    passed: bool,
 }
 
 /// A write on its way to disk and what waits for it.
@@ -293,10 +311,12 @@ pub async fn spawn(meta: QueueMeta, config: QueueConfig, log: Option<Arc<dyn Log
         pending_new: Vec::new(),
         forgotten: Vec::new(),
         pending_settles: Vec::new(),
+        pending_unstored: Vec::new(),
         settles_due: None,
         pending_confirms: Vec::new(),
         pending_replies: Vec::new(),
         inflight: VecDeque::new(),
+        numbers: Numbers::new(),
         dedup: HashMap::new(),
         dedup_order: VecDeque::new(),
         last_used: Instant::now(),
@@ -328,11 +348,17 @@ impl Engine {
             for (idx, data) in batch {
                 at = idx + 1;
                 match Record::decode(data)? {
-                    Record::Enqueue { seq, delivery_count, msg } => {
+                    Record::Enqueue { seq, delivery_count, msg, passed } => {
+                        if let Some(number) = passed {
+                            self.numbers.store(number, seq);
+                        }
                         let e = self.entry(seq, msg, delivery_count);
                         live.insert(seq, (e, idx));
                     }
-                    Record::Settle { seqs } => {
+                    Record::Settle { seqs, unstored } => {
+                        if !unstored.is_empty() {
+                            self.numbers.take_back(&unstored.into_iter().collect());
+                        }
                         for s in seqs {
                             live.remove(&s);
                             leaving.remove(&s);
@@ -658,7 +684,7 @@ impl Engine {
 
     async fn handle(&mut self, cmd: QueueCmd) {
         match cmd {
-            QueueCmd::Publish { msg, confirm, reply } => self.publish(msg, confirm, reply),
+            QueueCmd::Publish { msg, confirm, reply, passed } => self.publish(msg, confirm, reply, passed.map(|p| p.number)),
             QueueCmd::Consume { spec, reply } => {
                 let _ = reply.send(self.add_consumer(*spec));
             }
@@ -846,19 +872,29 @@ impl Engine {
         }
     }
 
-    fn publish(&mut self, msg: MessageRef, confirm: Option<ConfirmTicket>, reply: Option<oneshot::Sender<PublishResult>>) {
+    /// A message that's here already is confirmed once the first one is stored: with that one's write,
+    /// if it's under way.
+    fn same_as(&mut self, first: u64, confirm: Option<ConfirmTicket>, reply: Option<oneshot::Sender<PublishResult>>, r: PublishResult) {
+        if let Some(f) = self.inflight.iter_mut().find(|f| f.new.last().is_some_and(|n| n.seq >= first) && f.new.iter().any(|n| n.seq == first)) {
+            f.confirms.extend(confirm.map(|c| (c, true)));
+            f.replies.extend(reply.map(|tell| (tell, r)));
+            return;
+        }
+        self.finish_publish(confirm, reply, r, true);
+    }
+
+    fn publish(&mut self, msg: MessageRef, confirm: Option<ConfirmTicket>, reply: Option<oneshot::Sender<PublishResult>>, passed: Option<Number>) {
         self.shared.last_activity_ms.store(crate::now_ms() as i64, Ordering::Relaxed);
+        // Before anything else: the first one may be what filled the queue, or have its key.
+        match passed.map(|number| self.numbers.look(number)) {
+            Some(Known::Stored(first)) => return self.same_as(first, confirm, reply, PublishResult::Accepted),
+            Some(Known::Answered) => return self.finish_publish(confirm, reply, PublishResult::Accepted, true),
+            Some(Known::New) | None => {}
+        }
         if let Some(k) = self.dedup_key(&msg)
             && let Some(&first) = self.dedup.get(&k)
         {
-            // It's confirmed once the first one is stored: with that one's write, if it's under way.
-            if let Some(f) = self.inflight.iter_mut().find(|f| f.new.iter().any(|n| n.seq == first)) {
-                f.confirms.extend(confirm.map(|c| (c, true)));
-                f.replies.extend(reply.map(|r| (r, PublishResult::Duplicate)));
-                return;
-            }
-            self.finish_publish(confirm, reply, PublishResult::Duplicate, true);
-            return;
+            return self.same_as(first, confirm, reply, PublishResult::Duplicate);
         }
         // reject-publish decides at publish time from the ready count.
         if matches!(self.config.overflow, Overflow::RejectPublish | Overflow::RejectPublishDlx) && self.over_limit(1, msg.size() as u64) {
@@ -876,12 +912,15 @@ impl Engine {
         self.next_seq += 1;
         let e = self.entry(seq, msg.clone(), 0);
         self.track_dedup(&msg, seq);
+        if let Some(number) = passed {
+            self.numbers.store(number, seq);
+        }
         let durable = self.log.is_some() && (msg.props.persistent() || self.config.kind == QueueType::Quorum);
         if durable {
-            self.pending_records.push(Record::Enqueue { seq, delivery_count: 0, msg });
+            self.pending_records.push(Record::Enqueue { seq, delivery_count: 0, msg, passed });
             self.pending_seqs.push(Some(seq));
             self.pending_enq.insert(seq);
-            self.pending_new.push(New { prio: e.prio, seq, told: confirm.is_some() || reply.is_some() });
+            self.pending_new.push(New { prio: e.prio, seq, told: confirm.is_some() || reply.is_some(), passed: passed.is_some() });
         }
         if self.is_zero_ttl(&e.msg) {
             self.zero_ttl.push((e.prio, seq));
@@ -953,7 +992,8 @@ impl Engine {
             if !self.pending_records.is_empty() || self.pending_settles.len() >= SETTLE_GROUP || now >= due {
                 self.settles_due = None;
                 let seqs = std::mem::take(&mut self.pending_settles);
-                self.pending_records.push(Record::Settle { seqs });
+                let unstored = std::mem::take(&mut self.pending_unstored);
+                self.pending_records.push(Record::Settle { seqs, unstored });
                 self.pending_seqs.push(None);
             }
         }
@@ -1040,11 +1080,19 @@ impl Engine {
             self.dedup.retain(|_, seq| !seqs.contains(seq));
             self.dedup_order.retain(|k| self.dedup.contains_key(k));
         }
-        for n in new.into_iter().filter(|n| n.told) {
+        let told: Vec<New> = new.into_iter().filter(|n| n.told).collect();
+        let numbered: HashSet<u64> = told.iter().filter(|n| n.passed).map(|n| n.seq).collect();
+        if !numbered.is_empty() {
+            self.numbers.take_back(&numbered);
+        }
+        for n in told {
             let Some(e) = self.ready.remove(&(n.prio, n.seq)) else { continue };
             self.ready_bytes -= e.size;
             // The write may land after all: then this undoes it.
             self.pending_settles.push(n.seq);
+            if n.passed {
+                self.pending_unstored.push(n.seq);
+            }
             if let Some(idx) = self.persisted.remove(&n.seq) {
                 self.live_idx.remove(&idx);
             }
@@ -1165,7 +1213,7 @@ impl Engine {
                     marks.push(Record::Returned { seq, delivery_count: e.delivery_count, leaving: Some(reason) }.encode());
                 }
                 let e = letter.map(|(e, _)| e).or_else(|| self.ready.values().find(|e| e.seq == seq)).or_else(|| self.unacked.get(&seq).map(|u| &u.entry))?;
-                Some((seq, Record::Enqueue { seq, delivery_count: e.delivery_count, msg: e.msg.clone() }.encode()))
+                Some((seq, Record::Enqueue { seq, delivery_count: e.delivery_count, msg: e.msg.clone(), passed: None }.encode()))
             })
             .unzip();
         if seqs.is_empty() {
@@ -1881,7 +1929,7 @@ mod tests {
     /// A queue with [`BODIES`] confirmed long ago, whose log has to copy the older half forward.
     async fn pinned(kind: QueueType) -> (Arc<GatedLog>, QueueRef) {
         let log = gated(1);
-        let written = BODIES.iter().zip(0..).map(|(&b, seq)| Record::Enqueue { seq, delivery_count: 0, msg: persistent(b) }.encode()).collect();
+        let written = BODIES.iter().zip(0..).map(|(&b, seq)| Record::Enqueue { seq, delivery_count: 0, msg: persistent(b), passed: None }.encode()).collect();
         log.mem.append(written).await.unwrap();
         log.heavy.store(true, Ordering::Relaxed);
         let q = open_on(kind, log.clone()).await;
@@ -1909,6 +1957,110 @@ mod tests {
             q.peek(0, 1).await.unwrap();
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    fn number(n: u64, open: u64) -> Option<Box<Passed>> {
+        Some(Box::new(Passed { number: Number { from: 9, n, open }, held: None }))
+    }
+
+    async fn passed_on(q: &QueueRef, msg: MessageRef, passed: Option<Box<Passed>>) -> PublishResult {
+        let (reply, said) = oneshot::channel();
+        q.send(QueueCmd::Publish { msg, confirm: None, reply: Some(reply), passed }).await.unwrap();
+        said.await.unwrap()
+    }
+
+    async fn bodies(q: &QueueRef) -> Vec<String> {
+        q.peek(0, 100).await.unwrap().iter().map(|p| String::from_utf8(p.msg.body.to_vec()).unwrap()).collect()
+    }
+
+    /// What another node passes on twice is stored once, by the owner that has it and by the next, though
+    /// the queue is full of it by now or knows its key. The same message published twice is stored twice.
+    #[tokio::test]
+    async fn what_is_passed_on_twice_is_stored_once() {
+        for kind in [QueueType::Classic, QueueType::Quorum] {
+            let log = Arc::new(MemLog::new(100));
+            let meta = QueueMeta { name: "q".into(), vhost: "/".into(), durable: true, auto_delete: false, exclusive_owner: None, arguments: FieldTable::new(), created_at: 0, generation: String::new() };
+            let open = async || {
+                let config = QueueConfig { kind, max_length: Some(3), overflow: Overflow::RejectPublish, dedup: true, ..Default::default() };
+                spawn(meta.clone(), config, Some(log.clone()), Arc::new(NoHost)).await.unwrap()
+            };
+            let mut keyed = FieldTable::new();
+            keyed.insert("x-deduplication-header", crate::value::FieldValue::LongStr(Bytes::from_static(b"k")));
+            let props = Properties { delivery_mode: Some(2), headers: Some(keyed), ..Default::default() };
+            let keyed = Arc::new(Message::new("", "q", props, Bytes::from_static(b"keyed")));
+            let mut q = open().await;
+            for (msg, n) in [(persistent("same"), 0), (persistent("same"), 1), (keyed.clone(), 2)] {
+                assert_eq!(passed_on(&q, msg, number(n, 0)).await, PublishResult::Accepted);
+            }
+            for next_owner in [false, true] {
+                if next_owner {
+                    q.stop().await;
+                    q = open().await;
+                }
+                for (msg, n) in [(persistent("same"), 1), (keyed.clone(), 2), (persistent("same"), 0)] {
+                    assert_eq!(passed_on(&q, msg, number(n, 0)).await, PublishResult::Accepted, "{kind:?}, {next_owner}: {n}");
+                }
+                assert_eq!(bodies(&q).await, ["same", "same", "keyed"]);
+                assert_eq!(passed_on(&q, keyed.clone(), number(3, 0)).await, PublishResult::Duplicate);
+                assert_eq!(passed_on(&q, persistent("more"), number(4, 0)).await, PublishResult::Rejected);
+            }
+            // One that was refused isn't here: there's room for it now.
+            q.get(1, true).await.unwrap().unwrap();
+            assert_eq!(passed_on(&q, persistent("more"), number(4, 0)).await, PublishResult::Accepted);
+            assert_eq!(bodies(&q).await, ["same", "keyed", "more"]);
+        }
+    }
+
+    /// A write fails and lands all the same. The sender never heard of it, and passes the message on again:
+    /// to the same owner or to the next one, which stores it.
+    #[tokio::test]
+    async fn what_was_taken_back_is_stored_when_it_comes_again() {
+        for next_owner in [false, true] {
+            let log = gated(100);
+            let mut q = open_on(QueueType::Classic, log.clone()).await;
+            log.fail.store(true, Ordering::Relaxed);
+            let first = tokio::spawn({
+                let q = q.clone();
+                async move { passed_on(&q, persistent("job"), number(0, 0)).await }
+            });
+            busy_until(&q, "the write", || log.started.load(Ordering::SeqCst) == 1).await;
+            log.open.send_modify(|n| *n += 1);
+            assert_eq!(first.await.unwrap(), PublishResult::Failed);
+            log.fail.store(false, Ordering::Relaxed);
+            let opens = tokio::spawn({
+                let log = log.clone();
+                async move {
+                    loop {
+                        log.open.send_modify(|n| *n += 1);
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+            });
+            if next_owner {
+                q.stop().await;
+                q = open_on(QueueType::Classic, log.clone()).await;
+            }
+            assert!(bodies(&q).await.is_empty());
+            assert_eq!(passed_on(&q, persistent("job"), number(0, 0)).await, PublishResult::Accepted);
+            assert_eq!(bodies(&q).await, ["job"], "next owner: {next_owner}");
+            opens.abort();
+        }
+    }
+
+    /// Whoever doesn't know what's behind a record reads it as before, and the other way round.
+    #[test]
+    fn records_are_read_with_and_without_what_is_behind_them() {
+        let msg = persistent("job");
+        let enqueue = |passed| Record::Enqueue { seq: 1, delivery_count: 0, msg: msg.clone(), passed }.encode();
+        let settle = |unstored| Record::Settle { seqs: vec![1, 2], unstored }.encode();
+        let number = Number { from: 1, n: 2, open: 3 };
+        for (old, new) in [(enqueue(None), enqueue(Some(number))), (settle(vec![]), settle(vec![2]))] {
+            assert!(new.starts_with(&old) && new.len() > old.len());
+        }
+        assert!(matches!(Record::decode(enqueue(None)).unwrap(), Record::Enqueue { passed: None, .. }));
+        assert!(matches!(Record::decode(enqueue(Some(number))).unwrap(), Record::Enqueue { passed: Some(n), .. } if n == number));
+        assert!(matches!(Record::decode(settle(vec![])).unwrap(), Record::Settle { seqs, unstored } if seqs == [1, 2] && unstored.is_empty()));
+        assert!(matches!(Record::decode(settle(vec![2])).unwrap(), Record::Settle { seqs, unstored } if seqs == [1, 2] && unstored == [2]));
     }
 
     #[tokio::test]

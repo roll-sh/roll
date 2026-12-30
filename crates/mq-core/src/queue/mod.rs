@@ -9,6 +9,7 @@ pub mod config;
 pub mod engine;
 pub mod letters;
 pub mod partitioned;
+mod passed;
 pub mod stream;
 pub(crate) mod unopened;
 
@@ -17,6 +18,7 @@ use crate::log::Log;
 use crate::message::MessageRef;
 use crate::value::FieldTable;
 pub use config::{Overflow, QueueConfig, QueueType};
+pub use passed::{Number, Passed};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::sync::Arc;
@@ -333,7 +335,8 @@ pub enum StreamOffset {
 /// Rare commands box their large fields: a queue's mailbox allocates its first block of
 /// slots up front, so the enum's size is memory every idle queue pays for.
 pub enum QueueCmd {
-    Publish { msg: MessageRef, confirm: Option<ConfirmTicket>, reply: Option<oneshot::Sender<PublishResult>> },
+    /// `passed`: another node passed it on, or may have.
+    Publish { msg: MessageRef, confirm: Option<ConfirmTicket>, reply: Option<oneshot::Sender<PublishResult>>, passed: Option<Box<Passed>> },
     Consume { spec: Box<ConsumerSpec>, reply: oneshot::Sender<Result<()>> },
     Cancel { channel: ChannelId, tag: Arc<str>, reply: Option<oneshot::Sender<bool>> },
     Get { channel: ChannelId, no_ack: bool, reply: oneshot::Sender<Result<Option<Delivery>>> },
@@ -471,13 +474,13 @@ impl QueueHandle {
     }
 
     pub async fn publish(&self, msg: MessageRef, confirm: Option<ConfirmTicket>) -> Result<()> {
-        self.send(QueueCmd::Publish { msg, confirm, reply: None }).await
+        self.send(QueueCmd::Publish { msg, confirm, reply: None, passed: None }).await
     }
 
     /// Publish and wait for the queue's verdict (HTTP API, shovels).
     pub async fn publish_wait(&self, msg: MessageRef, confirm: Option<ConfirmTicket>) -> Result<PublishResult> {
         let (reply, rx) = oneshot::channel();
-        self.send(QueueCmd::Publish { msg, confirm, reply: Some(reply) }).await?;
+        self.send(QueueCmd::Publish { msg, confirm, reply: Some(reply), passed: None }).await?;
         rx.await.map_err(|_| self.gone())
     }
 

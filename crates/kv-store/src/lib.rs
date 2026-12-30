@@ -32,13 +32,14 @@ mod room;
 mod table;
 mod tree;
 mod tx;
+mod unflushed;
 mod work;
 mod writes;
 
 pub use api::*;
 pub use codec::Pieces;
 pub use cache::CacheStats;
-pub use room::{Grow, Reads};
+pub use room::{Ends, Grow, Reads, Wanted};
 pub use db::{Counter, Db, Store, StoreStats};
 pub use tx::{Cursor, InUse, LockCursor, Tx};
 

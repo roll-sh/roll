@@ -340,6 +340,18 @@ impl Killer {
         }
     }
 
+    /// Resolves once the statement is to end, with what it ends with.
+    pub(crate) async fn ended(&self) -> Error {
+        loop {
+            let mut wake = std::pin::pin!(self.0.wake.notified());
+            wake.as_mut().enable();
+            if let Err(e) = self.check() {
+                return e;
+            }
+            wake.await;
+        }
+    }
+
     pub(crate) fn place(&self) -> &crate::exec::place::Place {
         &self.0.place
     }

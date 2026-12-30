@@ -3,11 +3,11 @@ import { useState } from "react";
 import { INSTALL } from "@/lib/marketing";
 import { copyPlain } from "@/lib/clipboard";
 
-/** The one-line install, with a copy button. */
-export function InstallCommand({ className, wrap = false }: { className?: string; wrap?: boolean }) {
+/** A command with a copy button: the one-line install unless told another. */
+export function InstallCommand({ command = INSTALL, className, wrap = false }: { command?: string; className?: string; wrap?: boolean }) {
   const [copied, setCopied] = useState(false);
   const copy = () => {
-    void copyPlain(INSTALL).then(() => {
+    void copyPlain(command).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
     }, () => {});
@@ -19,7 +19,7 @@ export function InstallCommand({ className, wrap = false }: { className?: string
       className={`group flex w-full items-center gap-3 rounded-lg border border-line bg-panel px-3.5 py-2.5 text-left font-mono text-[12.5px] transition-colors duration-200 outline-none hover:border-line-2 focus-visible:border-accent ${className ?? ""}`}
     >
       <span className="text-subtle select-none">$</span>
-      <span className={`min-w-0 flex-1 text-fg ${wrap ? "wrap-anywhere" : "truncate"}`}>{INSTALL}</span>
+      <span className={`min-w-0 flex-1 text-fg ${wrap ? "wrap-anywhere" : "truncate"}`}>{command}</span>
       {copied ? <Check className="size-3.5 shrink-0 text-ok" strokeWidth={1.5} /> : <Copy className="size-3.5 shrink-0 text-subtle transition-colors group-hover:text-fg" strokeWidth={1.5} />}
       <span className="sr-only" aria-live="polite">
         {copied ? "Copied" : "Copy the install command"}

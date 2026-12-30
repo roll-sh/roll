@@ -1,8 +1,10 @@
 //! A database's newest commits in memory, until they are written out as a table.
 
 use crate::codec::Value;
+use budget::Hold;
 use bytes::Bytes;
 use crossbeam_skiplist::SkipMap;
+use parking_lot::Mutex;
 use std::cmp::Ordering;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -34,6 +36,8 @@ const OVERHEAD: usize = 168;
 pub struct Mem {
     map: SkipMap<MemKey, Value>,
     bytes: AtomicUsize,
+    /// What counts them, until they are written out.
+    held: Mutex<Option<Hold>>,
 }
 
 /// (key, version, value)
@@ -47,6 +51,30 @@ impl Mem {
 
     pub fn bytes(&self) -> usize {
         self.bytes.load(Relaxed)
+    }
+
+    /// `room` counts what came last.
+    pub fn keep(&self, room: Hold) {
+        let mut held = self.held.lock();
+        match &mut *held {
+            Some(h) => h.join(room),
+            none => *none = Some(room),
+        }
+    }
+
+    /// It is written out: its room is for others, also if somebody still reads it.
+    pub fn let_go(&self) {
+        let held = self.held.lock().take();
+        drop(held);
+    }
+
+    /// `to`, which holds nothing yet, counts it from now on: it is known whose it is.
+    pub fn counts_for(&self, mut to: Hold) {
+        let mut held = self.held.lock();
+        if let Some(h) = &mut *held {
+            to.must_grow(h.size());
+            drop(std::mem::replace(h, to));
+        }
     }
 
     /// The bytes of the rows themselves, about what they are in a table before it's packed.
