@@ -230,6 +230,18 @@ It costs about 20 uploads a second while it runs: some $0.36 an hour. Run it for
 
 **Back** is as in step 3, and touches nobody but us.
 
+### Clients that share an address
+
+A login's limits count by address, as nobody knows yet who it is: 64 places for one IPv4 address (or one IPv6 /64), and one of them at a time has its user
+looked up. Offices, and other clouds behind a NAT, share an address today. That is enough for them as long as a login takes well under a second: the others
+wait for a place, up to 10 s.
+
+- **Apps on roll have an address each today**, by the code: each instance is a Fargate task with a public IP of its own (`ROLL_APPS_FARGATE_PUBLIC_IP=1`), and
+  there is no NAT gateway.
+- **The day roll apps gets fixed outgoing addresses** (docs/apps/README.md plans a NAT gateway with Elastic IPs), all apps of a region share a few. Before that day roll mysql
+  has to know those addresses: more places for them, counted by database and not by address. Otherwise one customer's app that connects a lot, or
+  tries wrong passwords, keeps all others' waiting. Nothing in the code does that yet.
+
 ## 5. Open to everybody
 
 A decision of its own, by the numbers of step 4. Before it: the review's findings are done, a test holds that a release reads
@@ -297,7 +309,7 @@ commit. "Meant" is what the authors believe.
 
 | Question | Meant |
 | --- | --- |
-| How much memory, how many tasks and descriptors can somebody without a password hold? | 1,024 logins at once, 64 from one network (IPv4 address, IPv6 /64), 10 s each, 80 KB each. One more ends the oldest |
+| How much memory, how many tasks and descriptors can somebody without a password hold? | 1,024 logins at once, 64 from one network (IPv4 address, IPv6 /64), 10 s each. What they say over 4 KB has 16 MB for all together; a TLS handshake that stops half way holds up to 70 KB beside that. One more ends the oldest (docs/mysql/README.md, "Before a password is checked") |
 | Is anything that a client says (lengths, counts, compressed sizes) used before it's bounded? | nothing sizes memory by what a peer says |
 | Does the answer, or the time it takes, tell whether a database or a user exists? | one answer for all, the same work for all |
 | Can a password be guessed? How fast, and does it cost the system database? | roll's have 170 bits; those made in SQL have rules. Each try is one lookup in the catalog. **Nothing slows down tries but the bounds above** |
