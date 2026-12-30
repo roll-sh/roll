@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{app, git, git_raw, write};
+use common::{app, app_with, git, git_raw, write};
 use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -487,4 +487,50 @@ async fn checkout_benchmark(a: &common::App) {
             common::git(home, &path, &["fsck", "--full"]);
         }
     }
+}
+
+/// A push may take as long as its line needs. Only what a read asks for has to arrive in time: it has a place to start meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_over_a_slow_line_has_the_time_it_needs() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let a = app_with(|c| c.git_asks_within = std::time::Duration::from_secs(1));
+    a.repo("acme", "web").await;
+    let server = a.serve().await.trim_start_matches("http://").to_string();
+    // Between git and the server: the pack, and what a fetch wants, come three seconds after what's before them.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/git/acme/web.git", listener.local_addr().unwrap());
+    let direct = format!("http://{server}/git/acme/web.git");
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let ((mut from, mut back), (mut answers, mut to)) = (client.into_split(), tokio::net::TcpStream::connect(&server).await.unwrap().into_split());
+            tokio::spawn(async move { tokio::io::copy(&mut answers, &mut back).await });
+            tokio::spawn(async move {
+                let mut some = vec![0; 64 << 10];
+                while let Ok(n @ 1..) = from.read(&mut some).await {
+                    let slow = [&b"PACK"[..], b"0032want "].iter().find_map(|w| some[..n].windows(w.len()).position(|x| x == *w));
+                    let (first, rest) = some[..n].split_at(slow.unwrap_or(0));
+                    if slow.is_some() {
+                        to.write_all(first).await.unwrap();
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    }
+                    if to.write_all(rest).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, w) = (tmp.path(), tmp.path().join("w"));
+    git(home, home, &["init", "-q", "w"]);
+    write(&w, "README.md", "# web\n");
+    git(home, &w, &["add", "-A"]);
+    git(home, &w, &["commit", "-qm", "initial"]);
+    let began = std::time::Instant::now();
+    git(home, &w, &["push", "-q", &url, "main"]);
+    assert!(began.elapsed() >= std::time::Duration::from_secs(3));
+    assert!(!git_raw(home, home, &["clone", "-q", &url, "slow"]).status.success());
+    git(home, home, &["clone", "-q", &direct, "b"]);
+    assert!(home.join("b/README.md").exists());
 }
