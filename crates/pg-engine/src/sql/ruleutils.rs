@@ -2283,7 +2283,28 @@ fn stand_in(ctx: &ExecCtx, place: Place, d: &crate::catalog::Def, why: &str) -> 
     {
         return format!("false {}", remark(&format!("{why}. It was: {}", d.sql)));
     }
+    // (In the middle of CREATE TABLE: the table would be missing after a restore, with its rows.)
+    match place {
+        Place::Default(ty, _) => return fails_when_used(ctx, ty, &d.sql, why, None),
+        Place::Generated(t, ty, name) | Place::Virtual(t, ty, name, _) if t.columns.iter().any(|c| c.name == *name && !c.dropped && c.virtual_gen) => {
+            if let Some(c) = t.columns.iter().find(|c| !c.dropped && c.generated.is_none()) {
+                return fails_when_used(ctx, ty, &d.sql, why, Some(&c.name));
+            }
+        }
+        _ => {}
+    }
     failing(&d.sql, why)
+}
+
+/// An expression of type `ty` that every server takes, and that fails where its value is asked for, with why it does: no text of
+/// this kind is a boolean. (`over`: a column it is made to depend on. A generated column's is planned as its table is made, and
+/// over constants alone it would fail there.)
+fn fails_when_used(ctx: &ExecCtx, ty: &DataType, text: &str, why: &str, over: Option<&str>) -> String {
+    let mut said = quoted(&format!("{why}. It was: {text}"));
+    if let Some(c) = over {
+        said = format!("({said} || CASE WHEN {} IS NULL THEN ''::text ELSE ''::text END)", crate::catalog::quote_ident(c));
+    }
+    format!("CASE WHEN ({said}::text)::boolean THEN NULL::{} END", ctx.catalog().format_type(ty, None, &ctx.search_path))
 }
 
 /// Says that `what` can't be printed, in a warning; and why a text stands there instead.
@@ -2486,8 +2507,12 @@ pub fn column_names(t: &crate::catalog::Table) -> Vec<String> {
 /// before a `;`, a function's body ends for it where it has counted as many `end`s as `begin`s and `case`s, names or not, and
 /// `:name` is a variable of its own. In a string it finds nothing.
 fn failing(text: &str, why: &str) -> String {
+    format!("{} {} <>", quoted(text), remark(why))
+}
+
+fn quoted(text: &str) -> String {
     let quoted = text.replace('\\', "\\\\").replace('\'', "\'\'");
-    format!("{}'{quoted}' {} <>", if quoted.contains('\\') { "E" } else { "" }, remark(why))
+    format!("{}'{quoted}'", if quoted.contains('\\') { "E" } else { "" })
 }
 
 /// A comment that ends where it ends.
@@ -2495,9 +2520,36 @@ fn remark(text: &str) -> String {
     format!("/* {} */", text.replace("*/", "* /").replace("/*", "/ *"))
 }
 
-/// A body that must fail wherever it is read, with its text (`failing`).
-pub(crate) fn failing_body(text: &str, why: &str) -> String {
-    format!("BEGIN ATOMIC\nSELECT {};\nEND", failing(text.trim(), why))
+/// A query of the columns `types` that every server takes, and that fails as it is planned or run, whatever is read of it: with
+/// `why`, and `text`, what stood there. (Its table, function or view is made in a dump's restore: a CHECK that calls the function
+/// stands in a CREATE TABLE, and without that the rows are lost.)
+fn failing_query(types: &[String], names: &[String], text: &str, why: &str) -> String {
+    let columns = types.iter().enumerate().map(|(i, t)| match names.get(i) {
+        Some(n) => format!("NULL::{t} AS {}", quote_ident(n)),
+        None => format!("NULL::{t}"),
+    });
+    format!("SELECT {} WHERE ({}::text)::boolean", columns.collect::<Vec<_>>().join(", "), quoted(&format!("{why}. It was: {}", text.trim())))
+}
+
+/// `failing_query` as the body of function `f`.
+pub(crate) fn failing_body(ctx: &ExecCtx, f: &crate::catalog::Function, why: &str) -> String {
+    let cat = ctx.catalog();
+    let shown = |t: &DataType, domain: Option<u32>| cat.format_type(t, domain, &ctx.search_path);
+    let types: Vec<String> = match &f.ret {
+        _ if !f.out_cols.is_empty() => f.out_cols.iter().enumerate().map(|(i, (_, t))| shown(t, f.out_domains.get(i).copied().flatten())).collect(),
+        // (Anything will do.)
+        DataType::Void | DataType::Record => vec!["text".into()],
+        t => vec![shown(t, f.ret_domain)],
+    };
+    format!("BEGIN ATOMIC\n {};\nEND", failing_query(&types, &[], &f.body, why))
+}
+
+/// `failing_query` in the place of view `v`'s.
+fn failing_view(ctx: &ExecCtx, v: &crate::catalog::ViewDef, why: &str) -> String {
+    let cat = ctx.catalog();
+    let types: Vec<String> = v.columns.iter().enumerate().map(|(i, (_, t))| cat.format_type(t, v.domains.get(i).copied().flatten(), &ctx.search_path)).collect();
+    let names: Vec<String> = v.columns.iter().map(|c| c.0.clone()).collect();
+    format!(" {};", failing_query(&types, &names, &v.query.sql, why))
 }
 
 const STD: i32 = 8;
@@ -2533,13 +2585,13 @@ fn unprintable() -> crate::error::Error {
 /// `view_def_wrap`; a text that fails when it can't be printed, as a body's (`function_body`): an error would stop a dump of the
 /// whole database.
 pub fn view_text(ctx: &ExecCtx, v: &crate::catalog::ViewDef, pretty: bool, wrap: usize) -> crate::Result<String> {
-    if let Some(shown) = as_stored(ctx, &v.query.uses, &v.query.sql) {
-        return Ok(format!(" {shown};"));
+    if let Some(why) = untold(ctx, &v.query.uses) {
+        return Ok(failing_view(ctx, v, &why));
     }
     if let Ok(Some(shown)) = known(|| view_def_wrap(ctx, v, pretty, wrap)) {
         return Ok(shown);
     }
-    Ok(format!(" SELECT {};", failing(&v.query.sql, &cannot_print(ctx, &format!("the query of view {}", v.name)))))
+    Ok(failing_view(ctx, v, &cannot_print(ctx, &format!("the query of view {}", v.name))))
 }
 
 /// `view_def` wrapping select-list and FROM items only past column `wrap` (0: always).
@@ -2686,13 +2738,13 @@ fn known(print: impl FnOnce() -> Option<String>) -> crate::Result<Option<String>
 /// `pg_get_function_sqlbody`: a SQL-standard function body (`RETURN …` / `BEGIN ATOMIC … END`).
 pub fn function_body(ctx: &ExecCtx, f: &crate::catalog::Function) -> crate::Result<String> {
     if let Some(why) = untold(ctx, &f.uses) {
-        return Ok(failing_body(&f.body, &why));
+        return Ok(failing_body(ctx, f, &why));
     }
     if let Ok(Some(shown)) = known(|| query::function_body(ctx, f)) {
         return Ok(shown);
     }
     // (Of a shape the printer doesn't cover, a column that is gone. Not an error: that would stop a dump of the whole database.)
-    Ok(failing_body(&f.body, &cannot_print(ctx, &format!("the body of function {}", f.name))))
+    Ok(failing_body(ctx, f, &cannot_print(ctx, &format!("the body of function {}", f.name))))
 }
 
 /// `get_json_table`: a JSON_TABLE call's text. `show` renders its expressions; `pretty`, the

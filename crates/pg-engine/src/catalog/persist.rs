@@ -593,6 +593,8 @@ stored_fields! {
         index_keys_begun,
         index_keys_for,
         recollated,
+        upgrade_report,
+        unsaved,
         version,
         next_oid,
         comment_tick,

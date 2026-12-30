@@ -570,6 +570,30 @@ pub struct CopyOut {
 }
 
 impl Session {
+    /// An error if a dump's restore would refuse the rows of `t`, by a definition that an upgrade left (`old_defs::not_restored`), or
+    /// for a generated column fails for one now (`Catalog::unsaved`: tried again, for it may be mended).
+    pub(crate) fn refuse_lost(&mut self, cat: &crate::catalog::Catalog, t: &Arc<crate::catalog::Table>, may: impl FnOnce(&ExecCtx) -> Result<()>) -> Result<()> {
+        use crate::catalog::old_defs;
+        let lost = old_defs::not_restored(cat, t);
+        if lost.is_none() && !cat.unsaved.contains(&t.oid) {
+            return Ok(());
+        }
+        self.with_ctx(&[], |ctx| may(ctx))?;
+        if let Some(e) = lost {
+            return Err(e);
+        }
+        let found = self.with_ctx(&[], |ctx| crate::session::maintain::as_owner(ctx, t.owner, |ctx| crate::exec::dml::restored(t, &[], ctx)))?;
+        match found.lost {
+            None => Ok(()),
+            Some((column, e)) => Err(old_defs::lost_in_a_dump(
+                cat,
+                t,
+                format!("Its generated column \"{column}\" is computed anew by a restore, and that fails for a row: {}", crate::engine::Engine::without_values(&e)),
+                &format!("Mend the row or the function, or ALTER TABLE .. ALTER COLUMN {} DROP EXPRESSION, which keeps the values.", crate::catalog::quote_ident(&column)),
+            )),
+        }
+    }
+
     /// DoCopy's table_openrv: the relation is locked before anything is read of it, and its name
     /// looked up again once the lock is held (`Ddl::open_locked`).
     fn copy_lock(&mut self, s: &pb::CopyStmt, params: &[Value]) -> Result<()> {
@@ -958,6 +982,8 @@ impl Session {
                     named_locks: 1,
                     ..crate::sql::binder::perms::Perms::new(self.txn.as_ref().unwrap().borrow().bound(cat.version))
                 };
+                // (What pg_dump asks for: it would end well, and its dump restore without these rows.)
+                self.refuse_lost(&cat, &t, |ctx| crate::sql::binder::perms::check(&perms, ctx))?;
                 rel_perms = Some(perms);
                 let rel = if rv.schemaname.is_empty() {
                     crate::catalog::quote_ident(&rv.relname)

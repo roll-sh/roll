@@ -7,10 +7,11 @@
 //! so `in_doubt` has every one that can be concerned, and the partitioned tables whose key can: they are built again, or
 //! their rows looked at, once (`Catalog::recollated`, `Engine::upgrade_index_keys`).
 
+use super::report::Class;
 use super::{Catalog, Column, Doubt, IndexKey, Table, quote_ident};
 use crate::types::DataType;
 use crate::types::collation::{identity, static_by_name};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 /// What a name meant to the builds before.
@@ -33,38 +34,37 @@ fn meant(cat: &Catalog, name: &str) -> Meant {
             let several = made.len() > 1 || builtin.is_some();
             let doubt = several.then(|| {
                 let others = made[1..].iter().map(|d| shown(d)).chain(builtin.map(|_| format!("pg_catalog.{}", quote_ident(name))));
-                format!("names a collation {}, which can be {} or {}: it is the first, as that version took it. Give it another with ALTER if that isn't meant", quote_ident(name), shown(d), others.collect::<Vec<_>>().join(", "))
+                format!("names a collation {}, which can be {} or {}: it is the first, as the version before took it", quote_ident(name), shown(d), others.collect::<Vec<_>>().join(", "))
             });
             Meant { id: Some(identity(d)), doubt }
         }
         (None, Some(_)) => Meant { id: Some(name.into()), doubt: None },
         (None, None) => Meant {
             id: None,
-            doubt: Some(format!("names a collation {} that is there no more (it was renamed): it is the default one now. Give it the one that is meant with ALTER", quote_ident(name))),
+            doubt: Some(format!("names a collation {} that is there no more (it was renamed): it is the default one now, as the version before took it", quote_ident(name))),
         },
     }
 }
 
-struct Upgrade<'s> {
+struct Upgrade {
     cat: Catalog,
-    said: &'s mut Vec<(String, String)>,
 }
 
 /// `cat` with its collations kept by what they are.
-pub(super) fn upgrade(cat: Catalog, said: &mut Vec<(String, String)>) -> Catalog {
-    let mut u = Upgrade { cat, said };
+pub(super) fn upgrade(cat: Catalog) -> Catalog {
+    let mut u = Upgrade { cat };
     u.all();
     u.cat
 }
 
-impl Upgrade<'_> {
-    /// `of`'s collation; whether it changed.
-    fn one(&mut self, c: &mut Option<String>, of: impl FnOnce(&Catalog) -> String) -> bool {
+impl Upgrade {
+    /// `of`'s collation, and what gives it the one that is meant; whether it changed.
+    fn one(&mut self, c: &mut Option<String>, mend: &str, of: impl FnOnce(&Catalog) -> String) -> bool {
         let Some(name) = c.as_deref() else { return false };
         let m = meant(&self.cat, name);
         if let Some(doubt) = m.doubt {
             let what = of(&self.cat);
-            self.said.push((what, doubt));
+            self.cat.tell(Class::Known, what, doubt, "", format!("if another one is meant, {mend}"));
         }
         let changed = m.id.as_deref() != Some(name);
         *c = m.id;
@@ -95,11 +95,13 @@ impl Upgrade<'_> {
         let named = |cat: &Catalog| format!("{}.{}", quote_ident(cat.schema_name(t.schema)), quote_ident(&t.name));
         for c in &mut n.columns {
             let Column { collation, name, ty, .. } = c;
-            changed |= self.one(collation, |cat| format!("column {} of table {}", quote_ident(name), named(cat)));
+            // (18.6 refuses to change the type of a column that one of these reads.)
+            let mend = "ALTER TABLE .. ALTER COLUMN .. TYPE .. COLLATE .. gives it that one. A generated column, a view, a policy or a trigger that reads it has to be dropped before and made again after, which computes a stored column for every row; a column of a partition key can't be changed, and its table has to be made again";
+            changed |= self.one(collation, mend, |cat| format!("column {} of table {}", quote_ident(name), named(cat)));
             changed |= self.within(ty);
         }
         for k in n.partkey.iter_mut().flat_map(|k| &mut k.cols) {
-            changed |= self.one(&mut k.collation, |cat| format!("the partition key of table {}", named(cat)));
+            changed |= self.one(&mut k.collation, "the table has to be made again", |cat| format!("the partition key of table {}", named(cat)));
         }
         changed.then_some(n)
     }
@@ -107,7 +109,7 @@ impl Upgrade<'_> {
     fn all(&mut self) {
         for d in self.cat.domains.values().filter(|d| d.collation.is_some()).cloned().collect::<Vec<_>>() {
             let mut n = (*d).clone();
-            if self.one(&mut n.collation, |cat| format!("domain {}.{}", quote_ident(cat.schema_name(d.schema)), quote_ident(&d.name))) {
+            if self.one(&mut n.collation, "the domain has to be made again", |cat| format!("domain {}.{}", quote_ident(cat.schema_name(d.schema)), quote_ident(&d.name))) {
                 self.cat.domains.insert(n.oid, Arc::new(n));
             }
         }
@@ -120,7 +122,7 @@ impl Upgrade<'_> {
             };
             for field in c.collations.keys() {
                 let mut coll = n.collations.remove(field);
-                changed |= self.one(&mut coll, |cat| of(cat, field));
+                changed |= self.one(&mut coll, "ALTER TYPE .. ALTER ATTRIBUTE .. TYPE .. COLLATE .. gives it that one", |cat| of(cat, field));
                 n.collations.extend(coll.map(|c| (field.clone(), c)));
             }
             for d in &mut n.dropped {
@@ -142,7 +144,7 @@ impl Upgrade<'_> {
             let schema = self.cat.index_table(ix.table).map_or(0, |t| t.schema);
             let mut changed = false;
             for c in &mut n.columns {
-                changed |= self.one(&mut c.collation, |cat| format!("index {}.{}", quote_ident(cat.schema_name(schema)), quote_ident(&ix.name)));
+                changed |= self.one(&mut c.collation, "the index has to be made again", |cat| format!("index {}.{}", quote_ident(cat.schema_name(schema)), quote_ident(&ix.name)));
             }
             if changed {
                 self.cat.put_index(n);
@@ -173,6 +175,86 @@ impl Upgrade<'_> {
     }
 }
 
+/// Whether a value of type `ty` has one under a collation that `named` picks inside.
+fn holds(cat: &Catalog, ty: &DataType, named: &dyn Fn(Option<&String>) -> bool, depth: usize) -> bool {
+    if depth > 32 {
+        return true;
+    }
+    match ty {
+        DataType::Array(e) => holds(cat, e, named, depth + 1),
+        // (A range has a copy of its own collation's definition, and its oid.)
+        DataType::Range(r) | DataType::Multirange(r) => holds(cat, &r.subtype, named, depth + 1),
+        DataType::Row(rt) => {
+            let domain = |oid: &u32| cat.domains.get(oid).is_some_and(|d| named(d.collation.as_ref()));
+            rt.oid == 0
+                || cat.composites.get(&rt.oid).is_some_and(|c| c.collations.values().any(|c| named(Some(c))))
+                || cat.composite_domains.get(&rt.oid).is_some_and(|m| m.values().any(domain))
+                || cat.tables.ix().rowtypes.get(&rt.oid).and_then(|r| cat.tables.get(&r.0)).is_some_and(|t| t.columns.iter().any(|c| named(c.collation.as_ref())))
+                || rt.fields.iter().any(|f| holds(cat, &f.1, named, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+/// The columns of `cat`, a catalog of a build before, that compare otherwise now than some of their rows were written under, or
+/// may: by table, their names, and whether their collation's name is nobody's any more, or several's. And such domains, and the names that several collations have.
+pub fn compared_otherwise(cat: &Catalog) -> (HashMap<u32, Vec<(String, bool)>>, HashSet<u32>, HashSet<String>) {
+    let made = !cat.collations.is_empty();
+    let named = |c: Option<&String>| c.is_some_and(|n| n != "default" && (made || static_by_name(n).is_none()));
+    let mut tables = HashMap::new();
+    for t in cat.tables.values() {
+        let of = t.live_columns().filter(|(_, c)| named(c.collation.as_ref()) || holds(cat, &c.ty, &named, 0));
+        let of: Vec<_> = of.map(|(_, c)| (c.name.to_ascii_lowercase(), c.collation.as_deref().is_some_and(|n| meant(cat, n).doubt.is_some()))).collect();
+        if !of.is_empty() {
+            tables.insert(t.oid, of);
+        }
+    }
+    let several = cat.collations.values().filter(|d| static_by_name(&d.name).is_some() || cat.collations.values().any(|x| x.name == d.name && x.namespace != d.namespace));
+    let several = several.map(|d| d.name.to_ascii_lowercase()).collect();
+    (tables, cat.domains.values().filter(|d| named(d.collation.as_ref())).map(|d| d.oid).collect(), several)
+}
+
+/// The names behind the word COLLATE in a function's body, each without its schema.
+pub fn named_in(body: &str) -> Vec<String> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || !c.is_ascii();
+    let mut out = Vec::new();
+    // (ASCII only is changed: every place in the one is that in the other.)
+    let lower = body.to_ascii_lowercase();
+    for (i, _) in lower.match_indices("collate") {
+        let mut rest = &body[i + "collate".len()..];
+        if body[..i].ends_with(ident) || rest.starts_with(ident) {
+            continue;
+        }
+        let mut name = None;
+        loop {
+            rest = rest.trim_start();
+            let len = match rest.strip_prefix('"') {
+                Some(q) => match q.find('"') {
+                    Some(n) => {
+                        name = Some(q[..n].to_string());
+                        n + 2
+                    }
+                    None => break,
+                },
+                None => {
+                    let n = rest.find(|c| !ident(c)).unwrap_or(rest.len());
+                    if n == 0 {
+                        break;
+                    }
+                    name = Some(rest[..n].to_ascii_lowercase());
+                    n
+                }
+            };
+            match rest[len..].trim_start().strip_prefix('.') {
+                Some(r) => rest = r,
+                None => break,
+            }
+        }
+        out.extend(name);
+    }
+    out
+}
+
 /// The indexes of `cat`, a catalog of a build before, whose entries can be in another order than its collations' names say
 /// now, and the partitioned tables whose rows can be in another partition. Each with whether its key itself is under such a
 /// collation (else only something its expressions or its predicate do can be).
@@ -182,25 +264,6 @@ pub fn in_doubt(cat: &Catalog) -> BTreeMap<u32, Doubt> {
     let made = !cat.collations.is_empty();
     // (With collations of users' about, one may have had a built-in's name for a time.)
     let named = |c: Option<&String>| c.is_some_and(|n| n != "default" && (made || static_by_name(n).is_none()));
-    fn holds(cat: &Catalog, ty: &DataType, named: &dyn Fn(Option<&String>) -> bool, depth: usize) -> bool {
-        if depth > 32 {
-            return true;
-        }
-        match ty {
-            DataType::Array(e) => holds(cat, e, named, depth + 1),
-            // (A range has a copy of its own collation's definition, and its oid.)
-            DataType::Range(r) | DataType::Multirange(r) => holds(cat, &r.subtype, named, depth + 1),
-            DataType::Row(rt) => {
-                let domain = |oid: &u32| cat.domains.get(oid).is_some_and(|d| named(d.collation.as_ref()));
-                rt.oid == 0
-                    || cat.composites.get(&rt.oid).is_some_and(|c| c.collations.values().any(|c| named(Some(c))))
-                    || cat.composite_domains.get(&rt.oid).is_some_and(|m| m.values().any(domain))
-                    || cat.tables.ix().rowtypes.get(&rt.oid).and_then(|r| cat.tables.get(&r.0)).is_some_and(|t| t.columns.iter().any(|c| named(c.collation.as_ref())))
-                    || rt.fields.iter().any(|f| holds(cat, &f.1, named, depth + 1))
-            }
-            _ => false,
-        }
-    }
     let column = |t: &Table, i: usize| t.columns.get(i).is_some_and(|c| named(c.collation.as_ref()) || holds(cat, &c.ty, &named, 0));
     let any = |t: &Table| made || (0..t.columns.len()).any(|i| column(t, i));
     for ix in cat.indexes.values() {

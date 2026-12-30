@@ -1057,6 +1057,8 @@ fn derived_depends(ctx: &ExecCtx, cat: &Arc<Catalog>, scope: Option<&Scope>) -> 
         );
         // (RangeCreate: the subtype's operator class.)
         out.add(me, (OPCLASS, r.subtype_opc, 0), 'n');
+        // (And its subtype_diff function: pg_dump writes the type behind it.)
+        out.add(me, (PROC, r.subdiff_function(cat).unwrap_or(0), 0), 'n');
         out.add((TYPE, r.array_oid, 0), me, 'i');
         out.add(multi, (NAMESPACE, cat.multirange_schema(r), 0), 'n');
         out.add(multi, me, 'i');

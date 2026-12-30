@@ -10,6 +10,7 @@ pub mod old_defs;
 pub mod btsim;
 pub mod comments;
 pub mod depend;
+mod domains;
 pub mod ginsim;
 pub mod gistsim;
 pub mod hashidx;
@@ -24,6 +25,7 @@ pub mod pmap;
 pub(crate) mod seal;
 pub mod relindex;
 pub mod reldir;
+pub mod report;
 pub mod pglz;
 pub mod planepoch;
 pub mod identify;
@@ -51,7 +53,7 @@ use crate::{bail, err};
 pub use partition::{PartBound, PartKey, PartKeyCol, PartStrategy, RangeDatum};
 pub use shared::{SubRel, Subscription, Tablespace};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 pub const PG_CATALOG_OID: u32 = 11;
@@ -2293,6 +2295,12 @@ pub struct Catalog {
     /// look at, and why (`old_collations::in_doubt`, `old_defs`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub recollated: BTreeMap<u32, Doubt>,
+    /// What the upgrade has to tell, until it has (`report`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upgrade_report: Vec<report::Item>,
+    /// The tables whose rows a restored dump would refuse, as the upgrade found (`dml::restored`): who dumps one tries again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unsaved: BTreeSet<u32>,
     /// The format the catalog was stored in (`persist::CATALOG_FORMAT`; 0: one JSON value),
     /// as loaded: the header record writes its own.
     #[serde(default, skip_serializing)]
@@ -2711,6 +2719,8 @@ impl Catalog {
             index_keys_begun: false,
             index_keys_for: 0,
             recollated: BTreeMap::new(),
+            upgrade_report: Vec::new(),
+            unsaved: BTreeSet::new(),
             catalog_format: persist::CATALOG_FORMAT,
             ..Default::default()
         };

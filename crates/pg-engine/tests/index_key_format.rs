@@ -1157,7 +1157,7 @@ fn an_upgrade_runs_an_owners_functions_as_the_owner() {
     // said so, and works once that is mended.)
     let marked = "SELECT partrelid::regclass::text FROM pg_partitioned_table WHERE array_length(partclass::oid[], 1) > partnatts";
     assert_eq!(rows(&mut s, marked), [r#"Text("bad")"#]);
-    assert!(text.lines().any(|l| l.contains("public.bad") && l.contains("broken comparison")), "{text}");
+    assert!(text.lines().any(|l| l.contains("public.bad") && l.contains("SQLSTATE P0001")), "{text}");
     // (Read whole, it compares nothing.)
     assert_eq!(rows(&mut s, "SELECT n FROM bad WHERE v = 'a' AND n = 8"), ["Int4(8)"]);
     assert_eq!(s.query("INSERT INTO bad VALUES ('a', 3)").unwrap_err().message, "broken comparison");
@@ -1290,11 +1290,11 @@ fn partitions_an_older_build_gave_no_foreign_key_are_named() {
         engine.shutdown();
     }
     let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
-    let said: Vec<&str> = text.lines().filter(|l| l.contains("lack a foreign key")).collect();
+    let said: Vec<&str> = text.lines().filter(|l| l.contains("lack it: an older version")).collect();
     // (Keys that refer to a partitioned table are whole, but one: `whole`, `later` and `own` aren't named.)
     assert_eq!(said.len(), 2, "{text}");
-    for named in ["table=\"S\".p key=gap partitions=public.p1, public.p2", "table=public.odd key=\"k = 1\" partitions=public.odd1"] {
-        assert!(said.iter().any(|l| l.contains("WARN") && l.contains(named) && !l.contains(&format!("{named},"))), "{named}: {said:?}");
+    for named in ["foreign key gap of table \"S\".p: its partitions public.p1, public.p2 lack it", "foreign key \"k = 1\" of table public.odd: its partitions public.odd1 lack it"] {
+        assert!(said.iter().any(|l| l.contains("WARN") && l.contains(named)), "{named}: {said:?}");
     }
 }
 
