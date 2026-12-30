@@ -1682,7 +1682,7 @@ async fn scim_groups_give_and_take_a_projects_role() {
     assert_eq!(scim(Method::PUT, format!("/Groups/{group}"), Some(put)).await.status, StatusCode::OK);
     assert!(ws.reaches(&project, &carol).unwrap() && !ws.reaches(&project, &dave).unwrap());
 
-    // Bounds: a body past 1 MiB isn't read; too many members or operations change nothing.
+    // Bounds: a body that is too long isn't read; too many members or operations change nothing.
     let huge = format!("{{\"pad\": \"{}\"}}", "x".repeat(roll_accounts::scim_groups::BODY_MAX));
     assert_eq!(scim(Method::PATCH, format!("/Groups/{group}"), Some(huge)).await.status, StatusCode::PAYLOAD_TOO_LARGE);
     let many: Vec<Value> = (0..=roll_accounts::scim_groups::MEMBERS_PER_REQUEST).map(|i| json!({ "value": format!("usr_{i}") })).collect();
