@@ -455,6 +455,27 @@ async fn a_database_that_is_lost_is_let_go_at_once_and_nothing_written() {
     }
 }
 
+/// Its move waits, the others go on, and then it is lost: whoever has held it since before the move hears of that by their lease,
+/// as a console's query does, which has no connection that is closed.
+#[tokio::test]
+async fn whoever_holds_a_database_that_is_lost_while_it_moves_hears_of_it() {
+    let ms = Duration::from_millis;
+    for by_storage in [false, true] {
+        let s = server(Config { grace: ms(10_000), ..quick() }, None).await;
+        let owner = Until::default();
+        s.node.set_owner(Arc::new(owner.clone()));
+        let held = s.node.open("my-1").await.unwrap();
+        owner.ending.cancel();
+        // The first moment is over once somebody else may have it.
+        drop(tokio::time::timeout(ms(5000), async {
+            tokio::time::sleep(ms(50)).await;
+            s.node.open("my-1").await.unwrap()
+        }).await.expect("others go on"));
+        if by_storage { s.counts.lost.cancel() } else { owner.lost.store(true, SeqCst) }
+        tokio::time::timeout(ms(3000), held.over()).await.unwrap_or_else(|_| panic!("it isn't told; by storage: {by_storage}"));
+    }
+}
+
 /// While a database is being handed over, everybody who wants it waits for those who hold something. A
 /// client that says nothing holds them up for less long than one that works.
 #[tokio::test]

@@ -63,6 +63,11 @@ impl World {
         Arc::new(World { shared: Shared::new(name), leases: MemoryStore::new(), bucket: Bucket::new(seed, faults), waits: MS * 1500 })
     }
 
+    /// As with real nodes, where a lease waits for longer than statements and transactions may go on.
+    fn patient(name: &str, seed: u64, faults: Faults) -> Arc<World> {
+        Arc::new(World { waits: MS * 10_000, ..Arc::into_inner(World::new(name, seed, faults)).unwrap() })
+    }
+
     async fn start(self: &Arc<Self>, name: &str) -> Machine {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let (w, bucket) = (self.clone(), self.bucket.another());
@@ -199,10 +204,8 @@ async fn pair(name: &str) -> (Arc<World>, Vec<Machine>, String, String) {
     pair_in(World::new(name, 1, Faults { latency: MS * 5, ..Default::default() })).await
 }
 
-/// As on a real node, where a lease waits for longer than statements and transactions may go on.
 async fn patient_pair(name: &str) -> (Arc<World>, Vec<Machine>, String, String) {
-    let w = World::new(name, 1, Faults { latency: MS * 5, ..Default::default() });
-    pair_in(Arc::new(World { waits: MS * 10_000, ..Arc::into_inner(w).unwrap() })).await
+    pair_in(World::patient(name, 1, Faults { latency: MS * 5, ..Default::default() })).await
 }
 
 async fn pair_in(w: Arc<World>) -> (Arc<World>, Vec<Machine>, String, String) {
@@ -1026,9 +1029,10 @@ fn check(txns: &[Txn], reads: &[Read], done: &BTreeSet<u64>, last: &[(u32, u64, 
 /// `first`: what happens to nodes, in any order, before it goes on with any of these.
 /// `readers`: those that stay connected only read, and a node that freezes does so as a whole, as when its machine is
 /// suspended: what ends its leases stands still too.
-async fn storm(seed: u64, length: Duration, first: &[usize], readers: bool) -> Vec<String> {
+async fn storm(seed: u64, length: Duration, first: &[usize], readers: bool, patient: bool) -> Vec<String> {
     let flaky = if seed.is_multiple_of(2) { 0.0 } else { 0.003 };
-    let w = World::new(&format!("mysql_nodes_{seed}"), seed, Faults { latency: MS * 12, jitter: MS * 9, slow: 0.02, refused: flaky, unanswered: flaky, ..Default::default() });
+    let world = if patient { World::patient } else { World::new };
+    let w = world(&format!("mysql_nodes_{seed}"), seed, Faults { latency: MS * 12, jitter: MS * 9, slow: 0.02, refused: flaky, unanswered: flaky, ..Default::default() });
     let mut rng = StdRng::seed_from_u64(seed);
     let mut all = Vec::new();
     for n in 0..3 {
@@ -1141,11 +1145,11 @@ async fn storm(seed: u64, length: Duration, first: &[usize], readers: bool) -> V
 
 /// `ROLL_NODES_SEEDS=from-to` runs others, `ROLL_NODES_SECONDS` longer. (Real time and real sockets: a
 /// seed says what happens, not exactly when.)
-async fn storms(from: u64, to: u64, first: &'static [usize], readers: bool) {
+async fn storms(from: u64, to: u64, first: &'static [usize], readers: bool, patient: bool) {
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
     let (from, to) = std::env::var("ROLL_NODES_SEEDS").ok().and_then(|s| s.split_once('-').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap()))).unwrap_or((from, to));
     let seconds = std::env::var("ROLL_NODES_SECONDS").map_or(12, |s| s.parse().unwrap());
-    let seeds: Vec<_> = (from..to).map(|s| tokio::spawn(storm(s, Duration::from_secs(seconds), first, readers))).collect();
+    let seeds: Vec<_> = (from..to).map(|s| tokio::spawn(storm(s, Duration::from_secs(seconds), first, readers, patient))).collect();
     let mut wrong = Vec::new();
     for s in seeds {
         wrong.extend(s.await.unwrap());
@@ -1156,14 +1160,20 @@ async fn storms(from: u64, to: u64, first: &'static [usize], readers: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nobody_is_told_what_isnt_so_whatever_happens_to_nodes() {
-    storms(0, 2, &[0, 1, 2, 2, 3, 4], false).await
+    storms(0, 2, &[0, 1, 2, 2, 3, 4], false, false).await
+}
+
+/// Databases that are handed over again and again while transactions are open, and whose other clients go on until then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nobody_is_told_what_isnt_so_by_databases_that_move() {
+    storms(20, 22, &[4, 4, 4], false, true).await
 }
 
 /// Nodes that lose what they serve, again and again, and don't notice for a while. Whoever stays connected to them only
 /// reads: nothing but the lease tells them that another node has newer commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nobody_is_told_what_isnt_so_by_a_node_that_freezes() {
-    storms(10, 11, &[2, 2, 2], true).await
+    storms(10, 11, &[2, 2, 2], true, false).await
 }
 
 // -- the query route: "try again" is only said of what isn't stored
