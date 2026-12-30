@@ -51547,4 +51547,11 @@ our own generators taught, each in `exec/epq.rs`:
 - New values that can be seen being asked for are computed before the lock (`asked_ahead`).
 - **A row security policy is always asked of the row as it is now**, and so is a WITH in it (`epq::secured`).
 A WITH over a volatile SQL function is never inlined (`paths::calls_volatile_sql`). Tests: ddl_scenarios `asked_again`; object_rights `a_row_that_left_its_policy_during_a_wait_stays_hidden`.
+
+**The partner found before the wait (a373-34).** What 18.6 joins is checked beside the row it had found, not beside any that fits now. DELETE and UPDATE did so, these didn't:
+- SELECT .. FOR UPDATE where our plan has the sub-select as a scan's condition (a function's rows, something volatile): `epq::partners_stand` reads the changed row's two versions and asks as `Recheck::newer` does. Not of a sub-plan, a test other than `=`, a UNION ALL (read
+  again whole), nor where row security has conditions.
+- An EXISTS over a FROM sub-select that isn't pulled up (`row_kept`: a `Plan::Barrier` over something volatile) compared by `=` alone.
+- A WITH that no row had asked for before the wait is read for the first changed row as it is now, and those rows stand for later rechecks.
+- **MERGE with WHEN NOT MATCHED BY SOURCE has a copy of ON of its own** (`MergeNode::own_cond`, ri_MergeJoinCondition), with sub-plans of its own: asked when a joined row comes, before any wait, and after one with the rows it has. The join's InitPlans have their values from the first recheck on.
 OPEN: where the answer depends on 18.6's plan, which ours doesn't have: the join order of volatile sub-selects, the order rows are visited in, an EXISTS under OR that 18.6 hashes.
