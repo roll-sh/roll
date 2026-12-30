@@ -686,9 +686,14 @@ A service whose image is in roll's own registry needs neither:
 | Token lifetime | 300 s (roll apps': 1 h) | fixed |
 | Tokens minted a credential a minute | 60 (`429`) | `ROLL_PACKAGES_MINT_RATE` |
 | Failed logins an address a minute | 10 (`429`, `Retry-After`) | fixed |
-| Anonymous manifest requests an address a minute | 600 (`429 TOOMANYREQUESTS`) | `ROLL_PACKAGES_ANON_RATE` |
+| Anonymous requests an address a minute | 600, and ten times as many for blobs (`429 TOOMANYREQUESTS`) | `ROLL_PACKAGES_ANON_RATE` |
 | Tag list / referrers page | 1,000 (`n` caps lower) | fixed |
 | Trash | 7 days | fixed |
+
+An anonymous `docker pull` of an image with 30 layers asks for three manifests (the tag, the index,
+the platform's) and 31 blobs, so one address (an office, a CI provider's exit; an IPv6 one with its
+/64) pulls about 190 such images a minute from one node before its first `429`. Signed in, it isn't
+counted. A blob's second request, at the data host, isn't either.
 
 Rate limits are per node, each node enforcing its share of the fleet's (`Access::rate_share`'s
 rule). A grant's own rate limits apply as on any route.

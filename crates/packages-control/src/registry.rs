@@ -433,8 +433,21 @@ struct Req {
     body: Body,
 }
 
+/// How many blobs an anonymous address may ask for, for each of its other requests ([`crate::Config::anon_rate`]).
+const BLOBS_A_MANIFEST: u32 = 10;
+
 async fn auth_for(pk: &Packages, parts: &Parts, name: &str, action: Action) -> Result<(Authed, Target), Response> {
     let a = authed(pk, &parts.headers, &parts.extensions).await?;
+    // Blobs have a count of their own: an image has many.
+    if a.caller.is_anonymous()
+        && let Some(ip) = address(parts)
+    {
+        let blob = parts.uri.path().contains("/blobs/");
+        let (kind, most) = if blob { ("anon-blob", pk.config.anon_rate.saturating_mul(BLOBS_A_MANIFEST)) } else { ("anon", pk.config.anon_rate) };
+        if !pk.limits.hit(&format!("{kind}:{ip}"), most, pk.now()) {
+            return Err(too_many(60));
+        }
+    }
     let t = decide(pk, &a, name, action).await?;
     Ok((a, t))
 }
@@ -463,12 +476,6 @@ async fn get_manifest(pk: &Packages, req: Req, name: &str, reference: &str, head
         Ok(x) => x,
         Err(r) => return r,
     };
-    if a.caller.is_anonymous()
-        && let Some(ip) = address(&req.parts)
-        && !pk.limits.hit(&format!("anon:{ip}"), pk.config.anon_rate, pk.now())
-    {
-        return too_many(60);
-    }
     let p = match readable(&t) {
         Ok(p) => p,
         Err(r) => return r,
