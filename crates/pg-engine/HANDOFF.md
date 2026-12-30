@@ -51378,3 +51378,10 @@ Such a key's collation is a stand-in (`partition::comparator`) that looks bytewi
 "en-US-x-icu" cls)` and `WHERE d < 'b'` lost rows, also in UPDATE and DELETE. New in a "C" database with a371-110, which calls the function under the key's collation; in an ICU one older. `coll_matches` asks `Collation::under_order` too. It prunes no more than before: under a
 collation that isn't bytewise nothing is pruned by such a key, where 18.6 does. To prune there, the upgrade has to look at every table with such a class first (`partition::reordered_by_class` leaves out keys under the default collation, whose function may order otherwise since
 a371-109), and needs a new index key format for it. Test locale a371_class_key_collation.
+
+### A made hash operator class's function is called under the partition key's collation (a371-124)
+
+`FUNCTION 2` of a made class for a hash partition key was called under the database's default collation (FunctionCall2Coll takes `partcollation`), and `hashbpchar(extended)` ignored any collation: under a nondeterministic one equal values lay in different partitions, `=` pruned
+to one of them and lost rows, and a unique index let equal values in. `partition::hash_collation` names the collation, `Binder::hash_call` and satisfies_hash_partition call under it. A key by its type's own class was right. The upgrade to index key format 9 (catalog format 11) looks at
+every row of such a table (`partition::rehashed_by_class`): one with misplaced rows is named in the log, stays in `partition_old_order` (nothing is pruned, new rows go by the old call) until it is loaded from its dump; its unique indexes go on taking equal values in different
+partitions. From format 8 only that is looked at, and the indexes over an expression that calls a user's function or a built-in by name (`Engine::asks_function`: hashbpchar gives other values). Tests: locale a371_hash_class_collation, index_key_format `hash_partitions_by_a_made_class_are_looked_at`.

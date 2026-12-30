@@ -34,6 +34,24 @@ pub fn reordered_by_class(cat: &super::Catalog) -> Vec<u32> {
     cat.tables.values().filter(|t| !cat.partition_old_order.contains(&t.oid) && asked(t)).map(|t| t.oid).collect()
 }
 
+/// The collation the hash support function a made operator class names for key column `k` of `t` is called under, where that isn't the
+/// database's default; None in a table that keeps its rows where builds before index key format 9 put them, under the default (a371-124).
+pub fn hash_collation(cat: &super::Catalog, t: &super::Table, k: usize) -> Option<String> {
+    let k = t.partkey.as_ref()?.cols.get(k).filter(|k| k.ty.collatable() && !cat.partition_old_order.contains(&t.oid))?;
+    let own = k.collation.as_ref().or_else(|| t.columns.get(k.col?)?.collation.as_ref());
+    own.filter(|c| *c != "default").cloned()
+}
+
+/// The hash partitioned tables whose rows builds before index key format 9 placed by a made operator class's function under the database's
+/// default collation and not the key's own. (One a user made for bpchar, whatever its collation: hashbpchar ignored one its body writes.)
+pub fn rehashed_by_class(cat: &super::Catalog) -> Vec<u32> {
+    let other = |t: &super::Table, i: usize, k: &PartKeyCol| {
+        cat.hash_support_oid(t, i).is_some_and(|f| hash_collation(cat, t, i).is_some() || (f >= super::FIRST_USER_OID && matches!(k.ty, DataType::Bpchar(_))))
+    };
+    let asked = |t: &&super::Table| t.partkey.as_ref().is_some_and(|p| p.cols.iter().enumerate().any(|(i, k)| other(t, i, k)));
+    cat.tables.values().map(|t| &**t).filter(|t| !cat.partition_old_order.contains(&t.oid)).filter(asked).map(|t| t.oid).collect()
+}
+
 /// The collations a partition key's columns compare under (`partcollation`): an explicit
 /// COLLATE, else the column's, or the order of the column's type (`collation::for_type`); None
 /// where values compare as they are.

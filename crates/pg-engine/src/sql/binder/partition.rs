@@ -34,15 +34,20 @@ impl Binder<'_, '_> {
     }
 
     /// Key column `k`'s value hashed by its operator class's made or built-in support
-    /// function (None: hashed as its type is).
+    /// function, called under the key's collation (None: hashed as its type is).
     fn hash_call(&mut self, p: &Table, k: usize, e: Expr) -> Result<Option<Expr>> {
+        let coll = crate::catalog::partition::hash_collation(&self.cat, p, k);
+        let under = |arg: Expr| match coll {
+            Some(c) => Expr::Collate(Box::new(arg), c, super::IMPLICIT_COLLATE),
+            None => arg,
+        };
         let seed = Expr::Const(
             Value::Int8(crate::types::hash::PARTITION_SEED as i64),
             crate::types::DataType::Int8,
         );
         if let Some(f) = self.hash_support(p, k) {
             let arg_ty = f.args.first().map(|a| a.1.clone()).unwrap_or_else(|| e.ty());
-            let arg = self.coerce_implicit(e, &arg_ty)?;
+            let arg = under(self.coerce_implicit(e, &arg_ty)?);
             let prev = std::mem::replace(&mut self.fmgr_call, true);
             let r = self.user_call(f, vec![arg, seed], -1);
             self.fmgr_call = prev;
@@ -50,8 +55,8 @@ impl Binder<'_, '_> {
         }
         if let Some(d) = self.hash_support_builtin(p, k) {
             let arg_ty = d.args.first().cloned().unwrap_or_else(|| e.ty());
-            let arg = self.coerce_implicit(e, &arg_ty)?;
-            return Ok(Some(Expr::Call(d, vec![arg, seed], crate::types::DataType::Int8)));
+            let args = vec![under(self.coerce_implicit(e, &arg_ty)?), seed];
+            return Ok(Some(Expr::Call(self.input_collation_def(d, &args), args, crate::types::DataType::Int8)));
         }
         Ok(None)
     }
