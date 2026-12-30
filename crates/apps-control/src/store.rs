@@ -5620,11 +5620,20 @@ impl Store {
         Ok(Revocation { service: service.into(), kind, r#ref: r#ref.into(), hash, kept: Some(kept.into()), since: 0, until: 0, deadline: None, windows: BTreeMap::new() })
     }
 
-    /// [`Store::owe`] by itself: a credential no link has (its write failed, or another request's
-    /// came first), or one whose service is being deleted for good.
+    /// [`Store::owe`] by itself: the credential of a link whose service is being deleted for good.
     pub fn owe_revocation(&self, service: &str, kind: LinkKind, r#ref: &str, kept: &str) -> Result<Revocation> {
         let at = self.now()?;
         self.write(|c| self.owe(c, service, kind, r#ref, kept, at))
+    }
+
+    /// The same of one just made that its link didn't take (the write failed, or another request's
+    /// came first). None: the link has it after all, as a write whose answer was lost may be done.
+    pub fn owe_unless_linked(&self, service: &str, kind: LinkKind, r#ref: &str, kept: &str) -> Result<Option<Revocation>> {
+        let at = self.now()?;
+        self.write(|c| match self.link_kept(c, service, kind, r#ref)?.as_deref() == Some(kept) {
+            true => Ok(None),
+            false => self.owe(c, service, kind, r#ref, kept, at).map(Some),
+        })
     }
 
     /// A rotation: the link's credential `old` replaced by `new` if it still has `old` (a

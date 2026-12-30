@@ -266,7 +266,7 @@ impl Apps {
                 let swapped = self.db(move |s| s.rotate_link_minted(&sid, kind, &r, &was, &n, until)).await;
                 if let Err(e) = swapped {
                     // Not kept: what was just made goes again.
-                    self.end_credential(service, kind, r#ref, &new.kept).await;
+                    self.end_untaken(service, kind, r#ref, &new.kept).await;
                     return Err(e);
                 }
                 (Some(Credential::Minted { old, new: new.kept }), until)
@@ -628,17 +628,34 @@ impl Apps {
         self.try_revocation(Arc::new(owed), now).await;
     }
 
-    /// End a credential no link has: recorded first, then revoked as [`Apps::revoke_owed`] does.
-    pub(crate) async fn end_credential(self: &Arc<Self>, service: &str, kind: LinkKind, r#ref: &str, kept: &str) {
+    /// End a credential just made that its link didn't take ([`Store::owe_unless_linked`]): recorded
+    /// first, then revoked as [`Apps::revoke_owed`] does. While the store can't say whether the link
+    /// has it, it isn't touched: that is asked again for some minutes, by nobody's request.
+    ///
+    /// [`Store::owe_unless_linked`]: crate::store::Store::owe_unless_linked
+    pub(crate) async fn end_untaken(self: &Arc<Self>, service: &str, kind: LinkKind, r#ref: &str, kept: &str) {
         let (sid, r, k) = (service.to_string(), r#ref.to_string(), kept.to_string());
-        match self.db(move |s| s.owe_revocation(&sid, kind, &r, &k)).await {
-            Ok(owed) => self.revoke_owed(owed).await,
-            // (The store is away: this is the only try.)
-            Err(e) => {
-                let revoked = self.deps.resources.unlink(kind, r#ref, kept).await;
-                tracing::error!(service, kind = kind.as_str(), r#ref, error = %e, revoked = revoked.is_ok(), "apps: a credential no link has couldn't be recorded to be revoked");
-            }
+        let owed = move |this: Arc<Self>| {
+            let (sid, r, k) = (sid.clone(), r.clone(), k.clone());
+            async move { this.db(move |s| s.owe_unless_linked(&sid, kind, &r, &k)).await }
+        };
+        match owed(self.clone()).await {
+            Ok(Some(o)) => return self.revoke_owed(o).await,
+            Ok(None) => return,
+            Err(e) => tracing::warn!(service, kind = kind.as_str(), r#ref, error = %e, "apps: a credential its link didn't take couldn't be recorded to be revoked; tried again"),
         }
+        let (this, service, r#ref) = (self.clone(), service.to_string(), r#ref.to_string());
+        tokio::spawn(async move {
+            for wait in [1, 5, 30, 120, 600] {
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                match owed(this.clone()).await {
+                    Ok(Some(o)) => return this.revoke_owed(o).await,
+                    Ok(None) => return,
+                    Err(_) => {}
+                }
+            }
+            tracing::error!(service, kind = kind.as_str(), r#ref, "apps: a credential its link didn't take couldn't be recorded: it works until somebody deletes it at the product");
+        });
     }
 
     /// A revocation failing for an hour (its `link.revoke_failed` is written): said in the log of
