@@ -4343,34 +4343,16 @@ pub const UNREAD_PUSH: [Action; 3] = [Action::Write, Action::Delete, Action::Dep
 /// `delete` when it deletes a ref, else `write`. A push needs every action its updates take:
 /// actions don't imply each other.
 pub fn git_push(prefix: &[u8], default_branch: Option<&str>) -> Push {
-    let mut rest = prefix;
+    let mut commands = Commands::default();
     let mut out = Vec::new();
     loop {
-        let Some(head) = rest.get(..4) else { return Push::More };
-        let Some(len) = std::str::from_utf8(head).ok().and_then(|h| usize::from_str_radix(h, 16).ok()) else { return Push::Bad };
-        if len == 0 {
-            return if out.is_empty() { Push::Bad } else { Push::Commands(out) };
-        }
-        if len < 4 {
-            return Push::Bad;
-        }
-        if rest.len() < len {
-            return Push::More;
-        }
-        let line = &rest[4..len];
-        rest = &rest[len..];
-        let line = line.split(|b| *b == 0).next().unwrap_or(line);
-        let Ok(text) = std::str::from_utf8(line) else { return Push::Bad };
-        let text = text.trim_end_matches('\n');
-        // A shallow client says which commits it has the history of before its commands.
-        if out.is_empty() && text.strip_prefix("shallow ").is_some_and(is_oid) {
-            continue;
-        }
-        let mut parts = text.split(' ');
-        let (Some(old), Some(new), Some(name), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return Push::Bad };
-        if !is_oid(old) || !is_oid(new) || name.is_empty() {
-            return Push::Bad;
-        }
+        let (old, new, name) = match commands.next(prefix) {
+            Line::More => return Push::More,
+            Line::Bad => return Push::Bad,
+            Line::End => return Push::Commands(out),
+            Line::Shallow => continue,
+            Line::Update { old, new, name } => (old, new, name),
+        };
         let onto = name.strip_prefix("refs/heads/").or_else(|| name.strip_prefix("refs/land/"));
         let ships = match (onto, default_branch) {
             (Some(b), Some(d)) => b == d,
@@ -4385,6 +4367,65 @@ pub fn git_push(prefix: &[u8], default_branch: Option<&str>) -> Push {
             Action::Write
         };
         out.push(RefUpdate { name: name.to_string(), old: old.to_string(), new: new.to_string(), action });
+    }
+}
+
+/// How far a push's commands were read: more of them may arrive, and none is read twice.
+#[derive(Default)]
+pub(crate) struct Commands {
+    at: usize,
+    any: bool,
+}
+
+enum Line<'a> {
+    More,
+    Bad,
+    End,
+    /// Which commits a shallow client has the history of: it says so before its commands.
+    Shallow,
+    Update { old: &'a str, new: &'a str, name: &'a str },
+}
+
+impl Commands {
+    /// Whether the commands go on after `prefix`, which is what was there the last time and more.
+    pub(crate) fn go_on(&mut self, prefix: &[u8]) -> bool {
+        loop {
+            match self.next(prefix) {
+                Line::More => return true,
+                Line::Bad | Line::End => return false,
+                Line::Shallow | Line::Update { .. } => {}
+            }
+        }
+    }
+
+    fn next<'a>(&mut self, prefix: &'a [u8]) -> Line<'a> {
+        let rest = &prefix[self.at..];
+        let Some(head) = rest.get(..4) else { return Line::More };
+        let Some(len) = std::str::from_utf8(head).ok().and_then(|h| usize::from_str_radix(h, 16).ok()) else { return Line::Bad };
+        if len == 0 {
+            return if self.any { Line::End } else { Line::Bad };
+        }
+        if len < 4 {
+            return Line::Bad;
+        }
+        if rest.len() < len {
+            return Line::More;
+        }
+        let line = &rest[4..len];
+        let line = line.split(|b| *b == 0).next().unwrap_or(line);
+        let Ok(text) = std::str::from_utf8(line) else { return Line::Bad };
+        let text = text.trim_end_matches('\n');
+        if !self.any && text.strip_prefix("shallow ").is_some_and(is_oid) {
+            self.at += len;
+            return Line::Shallow;
+        }
+        let mut parts = text.split(' ');
+        let (Some(old), Some(new), Some(name), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return Line::Bad };
+        if !is_oid(old) || !is_oid(new) || name.is_empty() {
+            return Line::Bad;
+        }
+        (self.at, self.any) = (self.at + len, true);
+        Line::Update { old, new, name }
     }
 }
 
@@ -4738,6 +4779,17 @@ mod tests {
         assert_eq!(actions(git_push(&push(&[pkt(&format!("{z} {a} refs/land/main\0caps\n"))]), Some("main"))), [Action::Deploy]);
         assert_eq!(actions(git_push(&push(&[pkt(&format!("{z} {a} refs/land/feature\0caps\n"))]), None)), [Action::Deploy]);
         assert_eq!(git_push(b"00", Some("main")), Push::More);
+        // In pieces of one byte they end where they do in one.
+        let commands = [pkt(&format!("shallow {a}")), pkt(&format!("shallow {b}\n", b = a.replace('a', "b"))), pkt(&format!("{z} {a} refs/heads/x\0caps\n")), pkt(&format!("{a} {z} refs/tags/v1\n"))];
+        for sent in [push(&commands), (commands.join("") + "0009oops\n0000").into_bytes(), b"0000PACK".to_vec()] {
+            let (mut commands, mut pieces) = (Commands::default(), 0);
+            while pieces < sent.len() && commands.go_on(&sent[..pieces]) {
+                assert_eq!(git_push(&sent[..pieces], None), Push::More, "{pieces}");
+                pieces += 1;
+            }
+            assert_ne!(git_push(&sent[..pieces], None), Push::More, "{pieces}");
+            assert_eq!(git_push(&sent[..pieces], None), git_push(&sent, None));
+        }
         assert_eq!(git_push(b"0000", Some("main")), Push::Bad);
         assert_eq!(git_push(pkt(&format!("{z} {a}")).as_bytes(), Some("main")), Push::Bad);
         assert_eq!(action("POST", "/v1/previews/projects/{p}/bypass", "/v1/previews/projects/prj_a/bypass"), Some(Action::Reveal));
