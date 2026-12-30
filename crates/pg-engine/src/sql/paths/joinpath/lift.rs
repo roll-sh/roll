@@ -294,6 +294,14 @@ pub(super) fn bound_tree(p: &Plan, bound: &[crate::sql::paths::BoundTree], unbin
     Some((Arc::new(tree), b.semi))
 }
 
+/// Whether clauses were pushed into the planned join `p` since (`JoinMeta::bound_pushed`): `bound_tree` has them in a filter over the tree.
+pub(super) fn has_pushed(mut p: &Plan) -> bool {
+    while let Plan::Project { input, .. } = p {
+        p = input;
+    }
+    matches!(p, Plan::Join { meta, .. } if !meta.bound_pushed.is_empty())
+}
+
 /// A FROM subquery (`p`, perhaps under a clause pushed down onto it) with the join tree its
 /// level had before planning in place of the planned one (`ExecCtx::bound_trees`); whether
 /// that tree has semi / anti joins. Trees without them only when `unbind`.
