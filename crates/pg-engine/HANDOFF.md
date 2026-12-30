@@ -49949,6 +49949,10 @@ as its owner is looked up at each call, by its present definition (`ExecCtx::fun
 columns' defaults from the Bind, whatever the transaction does to them since (`plandeps::Entry::as_bound`: a table is the same but for these). Where it changes the
 table otherwise too (a CHECK besides), the plan is made again, with the new defaults; 18.6 keeps the Bind's there too. The written table's
 CHECKs, generated columns and trigger conditions 18.6 plans as the statement starts to run: all that their functions read is left to the call then (`Binder::planned_as_run`).
+**For a release note**, all of one statement whose function is replaced between its Bind and its Execute, the next one has the new function whole: an
+IMMUTABLE function put in place of its call, or computed, at the Bind keeps its old body, as in 18.6 (one that only says it is IMMUTABLE and calls
+a more volatile one stays a call, `calls_worse`); an UPDATE, DELETE or MERGE runs a committed new definition as it starts, where a session of 18.6 that has called the old one and
+waits for no lock can still run that (113 of 390 UPDATEs measured); a function that gets a new body and a SET clause at once can run the new body once without the SET.
 A stable expression in a one-row FROM item isn't folded (golden a364_stable_in_from). Also open, older:
 in a rule's condition 18.6 numbers the alias of a table the action reads too (`s1.u u_1`), we print it without. After another session's
 REVOKE USAGE ON SCHEMA, an EXECUTE in a transaction that has used the table already is refused at once; 18.6 answers it until the transaction ends. Tests: ddl_scenarios/protocol.txt; tools/random-sessions, area
