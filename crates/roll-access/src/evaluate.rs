@@ -2982,8 +2982,8 @@ fn reviewer_name(g: &Grant) -> String {
 async fn peek_push(body: Body) -> (bytes::Bytes, axum::body::BodyDataStream) {
     use futures::StreamExt;
     let mut stream = body.into_data_stream();
-    let mut prefix = bytes::BytesMut::new();
-    while catalog::git_push(&prefix, None) == catalog::Push::More && prefix.len() < (1 << 20) {
+    let (mut prefix, mut commands) = (bytes::BytesMut::new(), catalog::Commands::default());
+    while commands.go_on(&prefix) && prefix.len() < (1 << 20) {
         match stream.next().await {
             Some(Ok(chunk)) => prefix.extend_from_slice(&chunk),
             _ => break,
