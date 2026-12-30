@@ -74,6 +74,11 @@
 
 /* The desktop app (lib/desktop-frame.ts marks the document before the first paint). */
 @custom-variant desktop (html[data-desktop] &);
+/* The computer the visitor is on, marked before the first paint (osMark); none of these on a phone. */
+@custom-variant computer (html[data-os] &);
+@custom-variant os-mac (html[data-os="mac"] &);
+@custom-variant os-win (html[data-os="win"] &);
+@custom-variant os-linux (html[data-os="linux"] &);
 @custom-variant sidebar-hidden (html[data-desktop][data-sidebar="hidden"] &);
 
 @theme inline {
@@ -991,6 +996,7 @@ body {
    colour (OpenAI, Cursor, Grok, Copilot) is the text's: white in dark mode, black in light. */
 :root {
   --logo-claude: #d97757;
+  --logo-windows: #0078d4;
   --logo-chatgpt: #10a37f; /* the marketing hero's */
   --logo-gemini: #3186ff;
   --logo-meta: #0082fb;

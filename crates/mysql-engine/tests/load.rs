@@ -155,3 +155,136 @@ async fn a_statement_in_pieces_reads_one_moment() {
     assert!(!writer.is_finished());
     writer.abort();
 }
+
+/// Who waits for a row that somebody has locked ends with KILL, whatever would write there. Nothing of the statement is left, what
+/// its transaction did before is, and it goes on. (With `ROLL_COMPAT_URL` it asks that server: 8.4.13
+/// passes it, with `local_infile` on.)
+#[tokio::test(flavor = "multi_thread")]
+async fn kill_ends_whoever_waits_to_write() {
+    // Locked: the row 5, what it had and has in the unique `u`, and everything after 100. Each would write a row before it waits.
+    const WAYS: [(&str, &str); 12] = [
+        ("INSERT", "INSERT INTO t VALUES (1, 1, 0), (5, 9, 0)"),
+        ("INSERT of a unique value", "INSERT INTO t VALUES (1, 1, 0), (6, 51, 0)"),
+        ("INSERT into a gap", "INSERT INTO t VALUES (1, 1, 0), (200, 200, 0)"),
+        ("INSERT ... SELECT", "INSERT INTO t SELECT id, id, 0 FROM s ORDER BY id"),
+        ("INSERT IGNORE", "INSERT IGNORE INTO t VALUES (1, 1, 0), (5, 9, 0)"),
+        ("ON DUPLICATE KEY UPDATE", "INSERT INTO t VALUES (2, 2, 0), (5, 9, 0) ON DUPLICATE KEY UPDATE v = 9"),
+        ("REPLACE", "REPLACE INTO t VALUES (2, 2, 9), (5, 9, 9)"),
+        ("UPDATE to a unique value", "UPDATE t SET v = 9, u = IF(id = 2, 22, 51) WHERE id IN (2, 3)"),
+        ("LOAD DATA", "LOAD DATA LOCAL INFILE 'x' INTO TABLE t"),
+        ("a child's parent", "INSERT INTO c VALUES (1, 2), (2, 5)"),
+        ("a trigger", "INSERT INTO fires VALUES (1), (5)"),
+        ("a procedure with a handler", "CALL p()"),
+    ];
+    let own = ours::Server::start().await;
+    let url = std::env::var("ROLL_COMPAT_URL").unwrap_or_else(|_| own.url.clone());
+    let connect = async |database: &str| {
+        let mut c = Conn::new(Opts::from_url(&url).unwrap()).await.unwrap();
+        c.query_drop(format!("USE {database}")).await.unwrap();
+        c.query_drop("SET innodb_lock_wait_timeout = 5").await.unwrap();
+        c
+    };
+    let one = async |n: usize, name: &str, sql: &str| -> Result<(), String> {
+        let database = format!("waits_{n}");
+        let mut made = Conn::new(Opts::from_url(&url).unwrap()).await.unwrap();
+        for sql in ["DROP DATABASE IF EXISTS", "CREATE DATABASE"] {
+            made.query_drop(format!("{sql} {database}")).await.unwrap();
+        }
+        let (mut has, mut waits) = (connect(&database).await, connect(&database).await);
+        for sql in [
+            "CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE, v INT)", "INSERT INTO t VALUES (2, 2, 0), (3, 3, 0), (5, 50, 0), (100, 100, 0)",
+            "CREATE TABLE s (id INT PRIMARY KEY)", "INSERT INTO s VALUES (1), (5)",
+            "CREATE TABLE c (id INT PRIMARY KEY, t INT, FOREIGN KEY (t) REFERENCES t (id))",
+            "CREATE TABLE fires (id INT PRIMARY KEY)", "CREATE TRIGGER fires_i BEFORE INSERT ON fires FOR EACH ROW INSERT INTO t VALUES (NEW.id, NEW.id, 0)",
+            "CREATE PROCEDURE p() BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET @handled = 1; INSERT INTO t VALUES (1, 1, 0), (5, 9, 0); INSERT INTO t VALUES (7, 7, 0); END",
+            "BEGIN", "UPDATE t SET u = 51 WHERE id = 5", "SELECT id FROM t WHERE id = 200 FOR UPDATE",
+        ] {
+            has.query_drop(sql).await.unwrap();
+        }
+        waits.query_drop("BEGIN").await.unwrap();
+        waits.query_drop("INSERT INTO t VALUES (90, 90, 0)").await.unwrap();
+        waits.set_infile_handler(async move { Ok(futures::stream::iter([Ok("1\t1\t0\n5\t9\t0\n".into())]).boxed()) });
+        let (id, sql) = (waits.id(), sql.to_string());
+        let statement = tokio::spawn(async move { (waits.query_drop(sql).await, waits) });
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        if statement.is_finished() {
+            return Err(format!("{name} didn't wait: {:?}", statement.await.unwrap().0));
+        }
+        let began = std::time::Instant::now();
+        has.query_drop(format!("KILL QUERY {id}")).await.unwrap();
+        let (said, mut waits) = statement.await.unwrap();
+        let took = began.elapsed();
+        println!("{name}: {said:?} {took:.1?} after KILL");
+        if !matches!(&said, Err(mysql_async::Error::Server(e)) if e.code == 1317 && e.state == "70100") || took > std::time::Duration::from_secs(1) {
+            return Err(format!("{name}: {said:?} {took:.1?} after KILL"));
+        }
+        // What it has still sees nothing of the statement, and so does everybody once both are through.
+        let there = "SELECT CONCAT_WS(' ', (SELECT GROUP_CONCAT(id, ':', u, ':', v ORDER BY id) FROM t), (SELECT COUNT(*) FROM c), (SELECT COUNT(*) FROM fires), @handled)";
+        let seen = rows(&mut waits, there).await;
+        waits.query_drop("COMMIT").await.unwrap();
+        has.query_drop("ROLLBACK").await.unwrap();
+        let left = rows(&mut has, there).await;
+        has.query_drop(format!("DROP DATABASE {database}")).await.unwrap();
+        let want = ["2:2:0,3:3:0,5:50:0,90:90:0,100:100:0 0 0"];
+        if seen == want && left == want { Ok(()) } else { Err(format!("{name} left {seen:?}, and then {left:?}")) }
+    };
+    let all = futures::future::join_all(WAYS.iter().enumerate().map(|(n, (name, sql))| one(n, name, sql))).await;
+    let wrong: Vec<String> = all.into_iter().filter_map(Result::err).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `max_execution_time` ends a query that waits for a row, and nothing else: whoever writes waits as long as for any lock.
+/// (With `ROLL_COMPAT_URL` as above.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_limit_is_for_queries() {
+    let own = ours::Server::start().await;
+    let url = std::env::var("ROLL_COMPAT_URL").unwrap_or_else(|_| own.url.clone());
+    let (mut has, mut waits) = (Conn::new(Opts::from_url(&url).unwrap()).await.unwrap(), Conn::new(Opts::from_url(&url).unwrap()).await.unwrap());
+    for sql in ["DROP DATABASE IF EXISTS timed", "CREATE DATABASE timed", "CREATE TABLE timed.t (id INT PRIMARY KEY, v INT)", "INSERT INTO timed.t VALUES (1, 0), (5, 0)", "BEGIN", "UPDATE timed.t SET v = 1 WHERE id = 5"] {
+        has.query_drop(sql).await.unwrap();
+    }
+    waits.query_drop("SET innodb_lock_wait_timeout = 2, max_execution_time = 300").await.unwrap();
+    for (sql, code) in [
+        ("SELECT v FROM timed.t WHERE id = 5 FOR UPDATE", 3024), ("SELECT v FROM timed.t WHERE id = 5 FOR SHARE", 3024),
+        ("INSERT INTO timed.t VALUES (2, 0), (5, 0)", 1205), ("INSERT INTO timed.t SELECT id + 4, 0 FROM timed.t WHERE id = 1", 1205), ("UPDATE timed.t SET v = 2 WHERE id = 5", 1205),
+    ] {
+        match waits.query_drop(sql).await {
+            Err(mysql_async::Error::Server(e)) if e.code == code => {}
+            said => panic!("{sql}: {said:?}"),
+        }
+    }
+    has.query_drop("ROLLBACK").await.unwrap();
+    assert_eq!(rows(&mut has, "SELECT id, v FROM timed.t").await, ["1|0", "5|0"]);
+    has.query_drop("DROP DATABASE timed").await.unwrap();
+}
+
+/// A table that takes long to fill holds up nobody else's definitions. (With `ROLL_COMPAT_URL` as above.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_copy_holds_up_no_other_definition() {
+    let own = ours::Server::start().await;
+    let url = std::env::var("ROLL_COMPAT_URL").unwrap_or_else(|_| own.url.clone());
+    let connect = async || Conn::new(Opts::from_url(&url).unwrap()).await.unwrap();
+    let (mut has, mut fills, mut other) = (connect().await, connect().await, connect().await);
+    for sql in [
+        "DROP DATABASE IF EXISTS copies", "CREATE DATABASE copies", "CREATE TABLE copies.s (id INT PRIMARY KEY)", "INSERT INTO copies.s VALUES (1), (5)",
+        "CREATE TABLE copies.u (id INT PRIMARY KEY, v INT)", "INSERT INTO copies.u VALUES (7, 7)", "BEGIN", "SELECT id FROM copies.s WHERE id = 5 FOR UPDATE",
+    ] {
+        has.query_drop(sql).await.unwrap();
+    }
+    let filled = tokio::spawn(async move { fills.query_drop("CREATE TABLE copies.made SELECT id FROM copies.s").await });
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    for sql in [
+        "CREATE TABLE copies.one (id INT PRIMARY KEY)", "INSERT INTO copies.one VALUES (11)", "CREATE TEMPORARY TABLE copies.two (id INT PRIMARY KEY)", "INSERT INTO copies.two VALUES (12)",
+        "ALTER TABLE copies.u MODIFY v BIGINT, ALGORITHM=COPY", "CREATE TABLE copies.three SELECT 13 AS id", "TRUNCATE copies.one", "INSERT INTO copies.one VALUES (14)",
+    ] {
+        tokio::time::timeout(std::time::Duration::from_secs(10), other.query_drop(sql)).await.unwrap_or_else(|_| panic!("it waits: {sql}")).unwrap();
+    }
+    assert!(!filled.is_finished(), "nothing was being filled");
+    has.query_drop("COMMIT").await.unwrap();
+    filled.await.unwrap().unwrap();
+    // Each has its own rows.
+    for (table, its) in [("made", &["1", "5"][..]), ("one", &["14"]), ("two", &["12"]), ("three", &["13"]), ("u", &["7"])] {
+        assert_eq!(rows(&mut other, &format!("SELECT id FROM copies.{table} ORDER BY id")).await, its, "{table}");
+    }
+    has.query_drop("DROP DATABASE copies").await.unwrap();
+}
