@@ -362,15 +362,14 @@ impl Binder<'_> {
         }
         let phase = if groups { Phase::Group } else { Phase::Input };
 
+        // Rows that MySQL keeps before it sends them, for a window or for the order of a join, have the DECIMAL in them.
+        let is_kept = groups || s.options.buffer_result || items.iter().map(|i| &*i.ast).chain(order.iter().map(|o| &o.expr)).any(|e| walk::any(e, &mut |e| over(e)))
+            || !order.is_empty() && !matches!(from.items[..], [] | [Item::Table { .. }]);
+        let hands_out = hands_out && !is_kept;
         let mut exprs = Vec::with_capacity(items.len());
         for (n, i) in items.iter().enumerate() {
             let into = goes_into.types.get(n);
-            // (What ORDER BY names is sorted as what it is.)
-            let named = |o: &ast::OrderItem| match &o.expr.kind {
-                ast::ExprKind::Column(c) => c.table.is_none() && c.name.name.eq_ignore_ascii_case(&i.name),
-                _ => matches!(position(&o.expr, items.len(), "order clause"), Ok(Some(at)) if at == n),
-            };
-            self.hands_out = hands_out && !groups && !order.iter().any(named);
+            self.hands_out = hands_out;
             let e = self.during("field list", phase, |b| b.keeping(into.is_some() && goes_into.at_once || goes_into.types.is_empty() && b.through, |b| match into {
                 Some(ty) if !matches!(i.ast.kind, ast::ExprKind::Param(_)) => b.expr_as(&i.ast, ty),
                 _ => b.expr(&i.ast),
@@ -422,9 +421,11 @@ impl Binder<'_> {
                 _ => None,
             };
             let at = match position(&o.expr, width, "order clause")?.or(window) {
-                Some(at) => at,
-                None => {
-                    let e = match self.during("order clause", phase, |b| b.expr(&o.expr)) {
+                Some(at) if !(hands_out && expr::is_choice(&items[at].ast)) => at,
+                // (A text that is handed on is sorted as the DECIMAL, by whichever name.)
+                item => {
+                    let sorted = item.map_or(&o.expr, |at| &*items[at].ast);
+                    let e = match self.during("order clause", phase, |b| b.expr(sorted)) {
                         // The one row of aggregates without GROUP BY is in order whatever is asked.
                         Err(Fail::Error(e)) if e.code == 1140 && s.group_by.is_empty() => continue,
                         e => e.map_err(|e| nth(e, n + 1, "ORDER BY"))?,
