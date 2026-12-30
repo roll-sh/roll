@@ -11,6 +11,7 @@ import { drawnSignedIn, signedInHint } from "@/lib/public-pages";
 import { sheetReady } from "@/components/sheet/frame";
 import { bootGuardScript } from "@/lib/boot-guard";
 import { DESKTOP_MARK } from "@/lib/desktop-frame";
+import { osMark } from "@/lib/desktop-os";
 import { asksScript } from "@/lib/html-asks";
 import { TOKEN_KEY } from "@/lib/code-token";
 import { anySearch } from "@/lib/search";
@@ -45,7 +46,7 @@ export const Route = createRootRoute({
 });
 
 /** Only the server writes it: by the time the page's code runs, so has this, and React leaves it be. */
-const HEAD_SCRIPT = import.meta.env.SSR ? `${DESKTOP_MARK};${bootGuardScript()}` : "";
+const HEAD_SCRIPT = import.meta.env.SSR ? `${DESKTOP_MARK};${osMark()};${bootGuardScript()}` : "";
 const headScript = () => (import.meta.env.SSR ? HEAD_SCRIPT + asksScript(TOKEN_KEY) : "");
 
 function Document({ children }: { children: ReactNode }) {

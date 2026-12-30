@@ -1739,7 +1739,11 @@ code, and a plain git remote through `code_forge::git`.
 | protocol v0 clone and push | `git_cli.rs::protocol_v0_clone_and_push` |
 | v2: capability advertisement, `ls-refs` (`ref-prefix`, `symrefs`, `peel`, `unborn`), fetch acknowledgments | `code-git/tests/http.rs::advertisements`, `http.rs::ls_refs_arguments`, `http.rs::gzip_bodies_and_protocol_errors` |
 | A cold fetch streams a complete pack when live delta search stalls | `code-git/tests/http.rs::cold_fetch_streams_the_plan_when_delta_search_stalls` |
-| two clones blocked in synchronous planning stream progress while health checks succeed and an excess fetch gets a retryable 503 | `code-git/tests/http.rs::clone_streams_before_the_history_walk_finishes` |
+| two clones blocked in synchronous planning stream progress while health checks and another clone succeed | `code-git/tests/http.rs::clone_streams_before_the_history_walk_finishes` |
+| a fetch waits in line for a place, up to ten seconds, then gets a retryable 503; a client that goes away in line, while its pack is prepared or while it's sent leaves nothing behind; one that stops reading is given up, and one that takes next to nothing makes room when others wait; one caller has at most half of the places, and the last ones are for callers who have none | `code-git/tests/http.rs::a_fetch_waits_in_line_for_a_place`, `code-git/tests/http.rs::a_client_that_stops_reading_is_given_up`, `code-git/src/places.rs::the_line_goes_in_order_and_past_who_has_enough`, `code-git/tests/http.rs::a_slow_client_makes_room_when_others_wait`, `code-git/src/places.rs::the_last_places_are_for_who_has_none`, `code-git/src/places.rs::the_line_ends`, `code-git/src/places.rs::work_is_held_only_while_there_is_some` |
+| packs ask Postgres one after the other, so others find a connection | `code-sql/tests/backends.rs::those_who_take_turns_leave_a_connection_for_others` |
+| what a read asks for has to arrive in 30 s, a push has the time it needs | `code-control/tests/git.rs::a_push_over_a_slow_line_has_the_time_it_needs` |
+| a fetch that another node passes on counts for the client it came from | `code-control/tests/cluster.rs::a_forwarded_fetch_counts_for_its_client` |
 | a full clone reuses the verified shared pack byte for byte, bounded delta chains, appending a later head, dropping a branch, shallow and blobless clones with lazy checkout and strict fsck, prepared checkout recovery with the indexed default pack and a gap to HEAD | `git.rs::clones_reuse_only_wanted_deltas_after_refs_move` |
 | shallow (depth, deepen, unshallow) and partial clones (`blob:none`, `tree:0`), through the generic walk and through changesets | `git_cli.rs::shallow_and_partial_clones`, `git_more.rs::shallow_partial_and_incremental_fetches` |
 | a fetch leaves nothing out: a folder changed and put back since the client's copy (both planners), a merged branch from below a shallow boundary | `git_cli.rs::a_folder_changed_and_put_back_arrives_whole`, `git_cli.rs::a_branch_from_below_a_shallow_boundary_brings_its_history`, `code-store/tests/roundtrip.rs::a_fetch_across_a_change_and_its_undo_misses_nothing` |
@@ -3692,6 +3696,20 @@ Every provider URL goes to one mock; no test reaches a real provider.
 | which device attestation settings let more in than the ones before (StrongBox, lists of apps and signers) | `roll-secrets/src/acme/attest.rs::settings_let_more_in_only_when_they_take_what_was_refused` |
 | a refusal offers the elevation the policy allows (`request` on the 403: to the session, never to a token it wouldn't reach); a token of the person asks for them, named on the ask, and it stays unconfirmed (invisible to approvers, not approvable) until the person confirms it in their session; the same ask from the session is its own request | `roll-access/tests/access.rs::an_elevation_is_rules_on_the_session_for_a_while` |
 | the dashboard reads a 403's offer and opens the request sheet filled in; the CLI prints the `roll access request` for it | `apps/dashboard/src/lib/workspace-elevation.test.ts`, `roll-cli/src/main.rs::a_refusal_names_the_elevation_to_ask_for` |
+
+## Notifications (`roll-notify/tests/notify.rs`, docs/notifications.md)
+
+| behaviour | test |
+| --- | --- |
+| a problem is mailed once to whoever it's about, saying it again tells nobody, and its end is told to who heard of it | `roll-notify/tests/notify.rs::a_problem_is_mailed_once_and_so_is_its_end` |
+| one that's over before its wait is nobody's | `roll-notify/tests/notify.rs::a_short_problem_is_nobodys` |
+| each place hears the topics picked for it, a webhook signed | `roll-notify/tests/notify.rs::places_hear_what_was_picked_for_them` |
+| a place that fails is tried again and says why | `roll-notify/tests/notify.rs::a_place_that_fails_is_tried_again` |
+| an email's one-click link stops that person's own email only | `roll-notify/tests/notify.rs::one_click_stops_ones_own_email` |
+| an org's members read its notifications, its admins run them, strangers get a 404 | `rolld/tests/auth.rs::an_orgs_notifications_are_read_by_its_members_and_run_by_its_admins` |
+| which gateway accounts are somebody's problem, each told once | `code-control/src/agents/gateway_alerts.rs::only_what_needs_somebody_is_wrong` |
+| a provider refuses an account only after several refusals over minutes | `model-gateway/src/subscription/mod.rs::a_provider_refuses_an_account_only_after_a_while` |
+| the page: what's wrong with the way to it for who can act, a place added by its address, a test and why it failed | `apps/dashboard/src/components/notifications/notifications-page.test.tsx` |
 
 ## Measurements
 

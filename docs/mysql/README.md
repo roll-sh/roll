@@ -46,7 +46,8 @@ What `mysql-control` decides:
 - **A login that finds the catalog or the database out of reach** gets 1105 with SQLSTATE 08S01 and "try again". Connector/J
   goes on to its next server then (with HY000 its `loadbalance` gave the error to the application in 13 to 18 of 30 connections);
   mysql2, Go's driver and HikariCP do the same with either. A session that can't wake gets HY000 and keeps its connection.
-  HikariCP throws that away all the same, as after any 1105.
+  HikariCP throws that away all the same, as after any 1105, and Go's driver closes one after any class 08 since its version 1.11.0. If
+  all of several servers say 08S01, Connector/J goes round for about 30 s before the application hears of it (`retriesAllDown`).
 - A branch starts with a user and password of its own and none of its parent's; a restore keeps
   today's users.
 - **Error 1030** ("Got error 168 … from storage engine") may end one query on a branch that keeps no history and whose
@@ -58,9 +59,17 @@ What `mysql-control` decides:
 - **In a cluster** any node greets a client and checks its password; the connection then goes on at the
   database's owner, the holder of the lease `mysql:db:<id>`. When a database moves, its connections
   follow at their next command, and the client sees one connection.
-  - A move waits up to 10 seconds for statements and transactions, then ends them; new commands of that
-    database wait as long. A client that is silent inside a transaction for 3 seconds of it loses its connection
-    (and the transaction), so that it doesn't hold up the others longer (`mysql_server::Config`, `idle_grace`).
+  - A move takes milliseconds when nobody is in the middle of something. Otherwise it waits up to 10 seconds for
+    statements and transactions, then ends them.
+    - **The database's other clients don't wait for all of that.** New commands wait for the first second. If something is
+      still going on then, everybody works on where the database is, new logins too, until 8 seconds are over. From then on new
+      commands wait again, for the 2 seconds that are left. So nobody waits much longer than 3 seconds for somebody else's
+      transaction. (`mysql_server::Config`, `grace`, of which all of these are parts.)
+    - Once what was in the way in the first second is over, the move is tried again, for a quarter of a second. It succeeds if
+      nobody else has a transaction open.
+    - What was in the way from the beginning is ended first, and whoever waited for its locks has another second.
+    - A client that is silent inside a transaction for 3 seconds of a move loses its connection and the transaction
+      (`idle_grace`).
   - A command goes to one node or none: the old one lets go of it only once the new one has said it takes it,
     and the new one begins only when told so. If that breaks off in between, the client's connection ends.
   - A node that stops lets connections that only pass through it end like its own: a statement has the same
@@ -70,6 +79,9 @@ What `mysql-control` decides:
     own client, busy, idle and in a transaction: the process that hands over ends after 9.4 to 11.5 s where it has the databases,
     after 7.1 to 7.5 s where connections only pass through it, and after 0.2 s with no client. Every answered commit was
     there. The databases themselves had moved at once, and a busy client waited 0.2 to 1.6 s at most for an answer meanwhile.
+    With a transaction open on every database the two come one after the other: first the databases move, for which it waits 10
+    seconds, then the clients that followed theirs through the old node are at rest. On the fleet test's stack a node's swap took
+    1.9 to 17.5 s then (2026-12-30, six of them), and a client waited 2.1 to 2.6 s for its database's move.
   - When a node dies, its clients' connections end, and the database is served elsewhere once the lease has
     run out. If it only stands still, or its network is cut, those who wait for its answer hear of it about then
     (a `LOOK` every 2 seconds at the list of members, only while an answer is awaited). A commit nobody answered may be stored or not, as with any lost connection.
@@ -592,6 +604,12 @@ that compute, not for those that want to. If that thread is in a long call meanw
 first place that somebody waits for, stays, and sleeps without a timer while none is on its way.) (That is for a place on its way. Whoever has one keeps it for as
 long as they compute, and also while their own task waits behind something else on a thread that is busy.) Every command counts, not
 only statements.
+
+Those who wait are kept in order, so that who is next is found in the same time however many they are: 0.7 µs with 50,000
+waiting on arm64 and 0.8 on x86-64, where a look at each of them took 13 and 8 ms under the node's one lock (optimised, GitHub's
+machines, 30 December 2026). Where an owner stands goes back while they wait if their other connections work, and comes forward when a
+piece turns out to be less than it looked: whoever would be next is looked at anew before they are. It's the same for turns in long
+calls (1 µs instead of 1 ms).
 
 What no place covers: reading what clients send and sending them answers, which grows with their connections, of which an
 owner has a bounded number; logging in, and opening a database; and what a node does by itself with what was written,

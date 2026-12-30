@@ -20,6 +20,7 @@
 //! | queues | lapin over AMQPS, the URL the API gave for a vhost (SNI `<vhost>.mq.…`) | publishes with confirms to a quorum queue | a consumer with manual acks |
 //! | search | the Elasticsearch REST API on `<cluster>.search.…`, basic auth | `PUT` of documents by id | realtime `GET` of acknowledged documents |
 //! | sqlite | HTTPS and WebSockets on `<id>.sqlite.…` (fleet_e2e/sqlite.rs) | transactions over two tables, in four databases | counts, transactions and sockets held open |
+//! | mysql | a MySQL driver's pool over TLS on port 3306 of `<id>.mysql.…` (fleet_e2e/mysql.rs) | transactions over two tables, in four databases | counts, and transactions held open |
 //!
 //! Under that load: (a) SIGKILL the node holding the most leases, then start it again; (b) a rolling
 //! restart, each node in turn stopped with SIGTERM (it must drain and exit 0), started again and
@@ -43,9 +44,14 @@
 //! was confirmed on a later attempt within 90 s of it, is printed and doesn't fail the test. The longest a
 //! publish waited is printed in every run.
 //!
+//! `ROLL_E2E_MYSQL=1` runs what roll mysql has for itself instead (many databases that wake at once, a node that goes silent, a swap of
+//! every node to another build; fleet_e2e/mysql.rs).
+//!
 //! `ROLL_E2E_KILL=<lease key>` (e.g. `tasks:cell:default`) makes the SIGKILL hit that lease's
 //! holder rather than the node holding the most leases, to reproduce a finding.
 
+#[path = "fleet_e2e/mysql.rs"]
+mod mysql;
 #[path = "fleet_e2e/sqlite.rs"]
 mod sqlite;
 
@@ -163,6 +169,7 @@ enum Product {
     Queues,
     Search,
     Sqlite,
+    Mysql,
 }
 
 impl Product {
@@ -177,6 +184,7 @@ impl Product {
             Product::Queues => "queues",
             Product::Search => "search",
             Product::Sqlite => "sqlite",
+            Product::Mysql => "mysql",
         }
     }
 
@@ -207,6 +215,8 @@ impl Product {
     ///   the new owner and is confirmed there, so a nack or a confirm timeout is never allowed.
     /// - sqlite (docs/sqlite/http-api.md): reconnects, `503` `busy` (nothing was done), and `500`
     ///   `uncertain` (it may have been: the writer sends the same key again).
+    /// - mysql (docs/mysql/README.md): reconnects, 1053 (the database moved or its node stops), and 1105 "try again" (it can't be
+    ///   opened just now).
     fn allows(self, kind: &str) -> bool {
         let k = kind.split_whitespace().next().unwrap_or_default();
         match self {
@@ -217,6 +227,7 @@ impl Product {
             Product::Kafka => matches!(k, "reconnect" | "NotLeaderForPartition" | "NotCoordinator" | "NotEnoughReplicas" | "LeaderNotAvailable"),
             Product::Queues => matches!(k, "connect" | "closed"),
             Product::Sqlite => matches!(k, "connect" | "closed" | "busy" | "uncertain"),
+            Product::Mysql => matches!(k, "connect" | "closed" | "1053" | "again"),
         }
     }
 }
@@ -242,6 +253,7 @@ struct Ports {
     kafka: u16,
     nosql: u16,
     amqps: u16,
+    mysql: u16,
     ddb: u16,
     stats: u16,
 }
@@ -2206,6 +2218,8 @@ async fn every_product_keeps_every_acknowledged_write_through_kill_rolling_resta
         eprintln!("skipped: set ROLL_E2E=1 and bring the local fleet up (scripts/test-fleet.sh does both)");
         return;
     }
+    // (The MySQL driver takes the process's, and with two built in there is none by itself.)
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let certs = PathBuf::from(std::env::var("ROLL_E2E_CERTS").expect("ROLL_E2E_CERTS: the directory deploy/cloud/local/gen-certs.sh wrote"));
     let ca_pem = std::fs::read_to_string(certs.join("ca.crt")).expect("ca.crt");
     let mut roots = rustls::RootCertStore::empty();
@@ -2218,6 +2232,7 @@ async fn every_product_keeps_every_acknowledged_write_through_kill_rolling_resta
         kafka: port("ROLL_E2E_KAFKA_PORT", 29092),
         nosql: port("ROLL_E2E_NOSQL_PORT", 29042),
         amqps: port("ROLL_E2E_AMQPS_PORT", 25671),
+        mysql: port("ROLL_E2E_MYSQL_PORT", 23306),
         ddb: port("ROLL_E2E_DDB_PORT", 28000),
         stats: port("ROLL_E2E_LB_STATS_PORT", 28404),
     };
@@ -2259,8 +2274,15 @@ async fn every_product_keeps_every_acknowledged_write_through_kill_rolling_resta
     let info = ok(&w, "GET", &w.api("/v1/info"), None).await;
     let products: HashSet<String> = info["products"].as_array().unwrap().iter().filter_map(|p| p.as_str().map(str::to_string)).collect();
     eprintln!("fleet up: {info}");
-    for p in ["code", "redis", "nosql", "streams", "storage", "tasks", "queues", "search", "sqlite"] {
+    for p in ["code", "redis", "nosql", "streams", "storage", "tasks", "queues", "search", "sqlite", "mysql"] {
         assert!(products.contains(p), "{p} is off on the fleet (ROLL_PRODUCTS): {info}");
+    }
+
+    if std::env::var("ROLL_E2E_MYSQL").is_ok_and(|v| v == "1") {
+        mysql::alone(&w, &ddb).await;
+        let problems = w.problems.lock();
+        assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
+        return;
     }
 
     // ── setup, through the edge ──
@@ -2329,7 +2351,7 @@ async fn every_product_keeps_every_acknowledged_write_through_kill_rolling_resta
     assert!(sc["url"].as_str().is_some_and(|u| u.contains(&format!("{SEARCH_CLUSTER}.search.{REGION}.{DOMAIN}"))), "the cluster's URL names its public hostname: {sc}");
     let search = Arc::new(SearchState { password: sc["password"].as_str().unwrap().into(), acks: Mutex::default() });
     search_call(&w, &search, reqwest::Method::PUT, &format!("/{SEARCH_INDEX}"), &json!({ "settings": { "number_of_shards": 2 } }), None).await.expect("create the search index");
-    let sqlite = sqlite::setup(&w).await;
+    let (sqlite, mysql) = tokio::join!(sqlite::setup(&w), mysql::setup(&w, ATTEMPT_TIMEOUT));
     eprintln!("setup done in {:.1}s", w.at(Instant::now()));
 
     // ── traffic ──
@@ -2356,6 +2378,7 @@ async fn every_product_keeps_every_acknowledged_write_through_kill_rolling_resta
     }
     tasks.push(tokio::spawn(search_reader(w.clone(), search.clone())));
     sqlite.start(&w, &mut tasks);
+    mysql.start(&w, &mut tasks);
     let kafka_threads = {
         let (w1, k1, s1) = (w.clone(), kafka.clone(), kafka_setup.clone());
         let (w2, k2, s2) = (w.clone(), kafka.clone(), kafka_setup.clone());
@@ -2369,6 +2392,7 @@ async fn every_product_keeps_every_acknowledged_write_through_kill_rolling_resta
     tokio::time::sleep(Duration::from_secs(20)).await;
     tokio::task::block_in_place(|| sqlite.revoked(&w));
     sqlite.sleeping(&w, &ddb, &mut tl).await;
+    mysql.sleeping(&w, &ddb, &mut tl).await;
     tl.add(&w, format!("leases: {}", summary(&lease_counts(&ddb).await)));
 
     // (a) SIGKILL the node holding the most leases, then start it again (ECS replacing it).
@@ -2377,10 +2401,10 @@ async fn every_product_keeps_every_acknowledged_write_through_kill_rolling_resta
     let chosen = std::env::var("ROLL_E2E_KILL").ok().and_then(|k| (0..3).find(|i| counts.get(NODES[*i]).is_some_and(|ks| ks.contains(&k))));
     let victim = chosen.unwrap_or_else(|| (0..3).max_by_key(|i| counts.get(NODES[*i]).map_or(0, Vec::len)).unwrap());
     let held = counts.get(NODES[victim]).cloned().unwrap_or_default();
-    let had = sqlite.before(&w, victim, &held, true);
+    let had = (sqlite.before(&w, victim, &held, true), mysql.before(&w, victim, &held, true));
     let kill_at = Instant::now();
     docker(&["kill", "-s", "KILL", &container(victim)]);
-    let woken = sqlite.killed(&w, victim);
+    let woken = (sqlite.killed(&w, victim), mysql.killed(&w, victim));
     tl.add(&w, format!("SIGKILL {} (holds {} leases: {:?})", NODES[victim], held.len(), held));
     let moved = loop {
         let now = lease_counts(&ddb).await;
@@ -2395,8 +2419,9 @@ async fn every_product_keeps_every_acknowledged_write_through_kill_rolling_resta
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
     tl.add(&w, format!("every lease of {} taken over {:.1}s after the kill; leases: {}", NODES[victim], moved.as_secs_f64(), summary(&lease_counts(&ddb).await)));
-    sqlite.after(&w, had, false).await;
-    woken.await.unwrap();
+    tokio::join!(sqlite.after(&w, had.0, false), mysql.after(&w, had.1));
+    woken.0.await.unwrap();
+    woken.1.await.unwrap();
     tokio::time::sleep(Duration::from_secs(5)).await;
     start_node(&w, &mut tl, victim).await;
     wait_placed(&w, &ddb, &mut tl, &NODES[..3], Duration::from_secs(45), "the killed node came back").await;
@@ -2406,9 +2431,10 @@ async fn every_product_keeps_every_acknowledged_write_through_kill_rolling_resta
     // (b) Rolling restart: each node in turn, healthy before the next (the deploy pipeline).
     let roll_at = Instant::now();
     for (i, node) in NODES[..3].iter().enumerate() {
-        let had = sqlite.before(&w, i, lease_counts(&ddb).await.get(*node).map_or(&[], Vec::as_slice), true);
+        let held = lease_counts(&ddb).await.remove(*node).unwrap_or_default();
+        let had = (sqlite.before(&w, i, &held, true), mysql.before(&w, i, &held, true));
         stop_node(&w, &ddb, &mut tl, i).await;
-        sqlite.after(&w, had, true).await;
+        tokio::join!(sqlite.after(&w, had.0, true), mysql.after(&w, had.1));
         start_node(&w, &mut tl, i).await;
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
@@ -2428,9 +2454,10 @@ async fn every_product_keeps_every_acknowledged_write_through_kill_rolling_resta
     }
     tokio::time::sleep(Duration::from_secs(10)).await;
     // (Placement may have given it none of them.)
-    let had = sqlite.before(&w, 3, lease_counts(&ddb).await.get(NODES[3]).map_or(&[], Vec::as_slice), false);
+    let held = lease_counts(&ddb).await.remove(NODES[3]).unwrap_or_default();
+    let had = (sqlite.before(&w, 3, &held, false), mysql.before(&w, 3, &held, false));
     stop_node(&w, &ddb, &mut tl, 3).await;
-    sqlite.after(&w, had, true).await;
+    tokio::join!(sqlite.after(&w, had.0, true), mysql.after(&w, had.1));
     docker(&["rm", "-v", &container(3)]);
     wait_placed(&w, &ddb, &mut tl, &NODES[..3], Duration::from_secs(45), "scaling back to three").await;
     phases.push(("scale out and in", scale_at, Instant::now()));
@@ -2484,6 +2511,7 @@ async fn every_product_keeps_every_acknowledged_write_through_kill_rolling_resta
     let excused = queues_waits(&w, &queues, (phases[0].1, phases[0].2));
     search_verify(&w, &search).await;
     sqlite.verify(&w).await;
+    mysql.verify(&w).await;
 
     // ── the scoreboard ──
     eprintln!("\n=== roll cloud fleet e2e: {:.0}s of traffic ===", (traffic_to - traffic_from).as_secs_f64());

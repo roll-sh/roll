@@ -218,8 +218,14 @@ async fn housekeeping_purges_and_then_has_nothing_to_do() {
     let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
     let id = d["id"].as_str().unwrap();
     n.ok("POST", &format!("/v1/sqlite/databases/{id}/query"), json!({ "sql": "CREATE TABLE t (a)" })).await;
-    n.sqlite.control.usage.flush().await;
-    assert_eq!(n.sqlite.control.usage.pending(), 0);
+    // (Its process says after the answer how long it worked.)
+    let written = async {
+        n.sqlite.control.usage.flush().await;
+        while n.sqlite.control.usage.pending() > 0 {
+            n.sqlite.control.usage.flush().await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), written).await.expect("all of it is written");
     let u = n.ok("GET", &format!("/v1/sqlite/databases/{id}/usage?days=2"), Value::Null).await;
     assert_eq!((&u["queries"], &u["commits"], &u["by_day"][0]["wakes"]), (&json!(1), &json!(1), &json!(1)));
     assert!(n.ok("GET", &format!("/v1/sqlite/databases/{id}"), Value::Null).await["last_used_ms"].is_i64());

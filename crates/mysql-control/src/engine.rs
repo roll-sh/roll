@@ -21,9 +21,15 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tenant_control::{Catalog, Closed, Database, Error, Fut, Payer, Result, Room, SizeNow, Usage, Used, count, lease_key};
 use tenant_log::{At, Log};
+use tokio::sync::Semaphore;
 
 /// A database's connections on one node.
 const MAX_CONNECTIONS: u32 = 1000;
+/// And its queries over HTTP: one that nobody waits for any more goes on until its commit is stored, however long storage is away.
+/// (Of small ones that wait some 900 fill the memory that a database's statements have. Half of it stays for others.)
+const MAX_QUERIES: usize = 500;
+/// Places of roll's own ([`Query::own`]): whoever holds all the others can still be thrown out.
+const OWN_QUERIES: usize = 16;
 
 pub struct Engine {
     log: Arc<Log>,
@@ -162,7 +168,7 @@ impl mysql_server::Engine for Stored {
             let (usage, id) = (self.usage.clone(), id.to_string());
             Arc::new(move |work| usage.add(&id, Used { work_us: work.as_micros() as i64, ..Default::default() }))
         };
-        Ok(Open { served, id: id.to_string(), tenant, catalog: self.catalog.clone(), usage: self.usage.clone(), works, opened: self.opened.clone(), closed: AtomicBool::new(false), cluster: self.cluster.clone() })
+        Ok(Open { served, id: id.to_string(), tenant, catalog: self.catalog.clone(), usage: self.usage.clone(), works, opened: self.opened.clone(), closed: AtomicBool::new(false), cluster: self.cluster.clone(), queries: Arc::new(Semaphore::new(MAX_QUERIES)), own_queries: Arc::new(Semaphore::new(OWN_QUERIES)) })
     }
 
     async fn is_current(&self, id: &str, db: &Open) -> bool {
@@ -192,6 +198,9 @@ pub struct Open {
     /// In good order: nothing of it is on its way to storage any more.
     closed: AtomicBool,
     cluster: Leases,
+    /// Places for queries over HTTP.
+    queries: Arc<Semaphore>,
+    own_queries: Arc<Semaphore>,
 }
 
 impl Drop for Open {
@@ -400,16 +409,19 @@ impl crate::Engine for Engine {
         Box::pin(async move {
             let opening = tokio::time::timeout(console::TIME, self.node.open(&d.id));
             let db = opening.await.map_err(|_| Error::Busy("opening the database takes longer than usual; try again".into()))?.map_err(unopened)?;
+            let places = if q.own { &db.own_queries } else { &db.queries };
+            let place = places.clone().try_acquire_owned().map_err(|_| Error::Busy("as many queries of this database are at work as it may have at a time; try again".into()))?;
             db.usage.add(&d.id, Used { queries: q.statements.len() as i64, ..Default::default() });
-            // Its lease moves: what runs has as long as clients' statements do.
-            let leaving = async {
-                db.leaving().await;
-                tokio::time::sleep(self.node.cfg.grace).await;
-            };
             let who = self.pays.get().map(|f| f(&d.id)).map_or_else(|| Who::new(&d.id, &d.id), |p| Who::new(&p.account, &d.id).with_percent(p.percent));
             let runs = self.node.cfg.cores.runs(&who);
             runs.tell(&db.works);
-            console::run(&db.served.0, runs, q, leaving).await
+            // Should its database move, it has as long as clients' statements do.
+            let db = Arc::new(db);
+            let over = {
+                let db = db.clone();
+                async move { db.over().await }
+            };
+            console::run(db.served.0.clone(), runs, q, (db, place), over).await
         })
     }
 

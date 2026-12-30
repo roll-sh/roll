@@ -20,7 +20,7 @@ use roll_cluster::backend::{Confirmed, Holder, Member, Registration, Timing};
 use roll_cluster::{Backend, DynamoDb, DynamoDbConfig, Memory, MemoryStore};
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
@@ -263,6 +263,8 @@ struct Cut {
     silent: AtomicBool,
     /// It hears the others, and they don't hear it.
     mute: AtomicBool,
+    /// What it says takes so many ms longer.
+    late: AtomicU64,
     /// Every connection breaks.
     sever: tokio::sync::Notify,
     /// Connections the other nodes still have to it.
@@ -295,6 +297,9 @@ async fn cuttable(to: std::net::SocketAddr, cut: Arc<Cut>) -> std::net::SocketAd
             if n == 0 && silent {
                 // The other side isn't told.
                 std::future::pending::<()>().await;
+            }
+            if !counted {
+                tokio::time::sleep(Duration::from_millis(cut.late.load(Ordering::SeqCst))).await;
             }
             if n == 0 || w.write_all(&buf[..n]).await.is_err() {
                 return;
@@ -443,15 +448,17 @@ fn queues_are_reachable_from_every_node() {
 struct Sticky {
     logs: Arc<mq_core::log::MemStore>,
     stuck: tokio::sync::watch::Sender<bool>,
+    /// How many writes have come while it was.
+    held: Arc<AtomicUsize>,
 }
 
-struct StickyLog(Arc<dyn Log>, tokio::sync::watch::Receiver<bool>);
+struct StickyLog(Arc<dyn Log>, tokio::sync::watch::Receiver<bool>, Arc<AtomicUsize>);
 
 #[async_trait::async_trait]
 impl LogStore for Sticky {
     async fn open(&self, key: &str, epoch: u64) -> anyhow::Result<Arc<dyn Log>> {
         let log = self.logs.open(key, epoch).await?;
-        Ok(if key.contains("/slow") { Arc::new(StickyLog(log, self.stuck.subscribe())) } else { log })
+        Ok(if key.contains("/slow") { Arc::new(StickyLog(log, self.stuck.subscribe(), self.held.clone())) } else { log })
     }
     fn describe(&self) -> String {
         "sticky".into()
@@ -461,6 +468,7 @@ impl LogStore for Sticky {
 #[async_trait::async_trait]
 impl Log for StickyLog {
     async fn append(&self, entries: Vec<bytes::Bytes>) -> anyhow::Result<u64> {
+        self.2.fetch_add(*self.1.borrow() as usize, Ordering::SeqCst);
         let _ = self.1.clone().wait_for(|stuck| !*stuck).await;
         self.0.append(entries).await
     }
@@ -555,7 +563,7 @@ fn queues_that_are_published_to_are_looked_for_first() {
                             let mut entry = bytes::BytesMut::new();
                             msg.encode(&mut entry);
                             let entries = vec![(0, entry.freeze())];
-                            let _ = q.stream_publish(NativePublish { writer: None, entries, confirm: mq_core::queue::ConfirmTicket::new(|_| {}) }).await;
+                            let _ = q.stream_publish(NativePublish { writer: None, entries, confirm: mq_core::queue::ConfirmTicket::new(|_| {}), passed: None }).await;
                         } else {
                             let _ = q.publish(Arc::new(msg), None).await;
                         }
@@ -674,6 +682,288 @@ fn after_a_broken_connection_the_owner_is_looked_for_once() {
     });
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum By {
+    Publish,
+    /// A client of the stream protocol.
+    Native,
+    /// An exchange that holds it for a moment first.
+    Delayed,
+}
+
+/// An owner stores what another node passed on, and dies before its answer arrives. Whether the next owner
+/// is that node itself or a third one, each message is there once.
+fn stored_unheard(cases: &[(&str, By, bool)]) {
+    use mq_core::queue::stream::{NativeBody, NativePublish, NativeView, encode_native};
+    let client = Runtime::new().unwrap();
+    for &(kind, by, itself) in cases {
+        let env = Env::memory();
+        let cut = Arc::new(Cut::default());
+        let (a, mut b, c) = (Node::start(&env, "a"), Node::start_with(&env, "b", Some((&client, cut.clone()))), Node::start(&env, "c"));
+        client.block_on(async {
+            let (_ca, cha) = channel(&a.url).await;
+            let key = |q: &str| mq_cluster::queue_key("/", q, 0);
+            wait_until("all see each other", Duration::from_secs(5), async || [&a, &b, &c].iter().all(|n| n.nodes.nodes().len() == 3)).await;
+            let next = if itself { "a" } else { "c" };
+            let q = (0..).map(|i| format!("q{i}")).find(|q| {
+                let first = |of: &[&str]| roll_cluster::placement::rendezvous(&key(q), of.iter().copied()).map(String::from);
+                first(&["a", "b", "c"]).as_deref() == Some("b") && first(&["a", "c"]).as_deref() == Some(next)
+            });
+            let q = q.unwrap();
+            let mut args = FieldTable::default();
+            args.insert("x-queue-type".into(), AMQPValue::LongString(kind.into()));
+            cha.queue_declare(q.as_str().into(), QueueDeclareOptions { durable: true, ..Default::default() }, args).await.unwrap();
+            wait_until("it runs on b", Duration::from_secs(10), async || b.owns(&q)).await;
+            known_on(&c, &q).await;
+            let (here, there) = (a.broker.vhost("/").unwrap().queue(&q).unwrap(), b.broker.vhost("/").unwrap().queue(&q).unwrap());
+            let vh = a.broker.vhost("/").unwrap();
+            if by == By::Delayed {
+                let fanout = mq_core::FieldValue::LongStr("fanout".into());
+                // (Not durable: a durable one is on every node.)
+                vh.declare_exchange("later", "x-delayed-message", false, false, false, [("x-delayed-type", fanout)].into_iter().collect(), false).await.unwrap();
+                vh.bind("later", mq_core::exchange::Dest::queue(&q), "", Default::default(), None).await.unwrap();
+            }
+            let (told, mut hears) = tokio::sync::mpsc::unbounded_channel();
+            let publish = async |body: Vec<u8>| {
+                let told = told.clone();
+                let confirm = mq_core::queue::ConfirmTicket::new(move |ok| {
+                    let _ = told.send(ok);
+                });
+                if by == By::Native {
+                    let view = NativeView { exchange: "", routing_key: &q, props_raw: &[0, 0], body: NativeBody::Slice { offset: 0, len: body.len() } };
+                    let mut e = bytes::BytesMut::new();
+                    encode_native(&mut e, 1, None, None, &view, &body);
+                    here.stream_publish(NativePublish { writer: None, entries: vec![(0, e.freeze())], confirm, passed: None }).await.unwrap();
+                    return;
+                }
+                let mut props = mq_core::Properties { delivery_mode: Some(2), ..Default::default() };
+                if by == By::Delayed {
+                    props.headers = Some([("x-delay", mq_core::FieldValue::I64(200))].into_iter().collect());
+                    vh.publish("later", mq_core::Message::new("later", &q, props, body.into()), Some(confirm)).await.unwrap();
+                } else {
+                    here.publish(Arc::new(mq_core::Message::new("", &q, props, body.into())), Some(confirm)).await.unwrap();
+                }
+            };
+            publish(b"heard".to_vec()).await;
+            assert_eq!(tokio::time::timeout(Duration::from_secs(5), hears.recv()).await.unwrap(), Some(true));
+            wait_until("it's there", Duration::from_secs(5), async || there.shared.published.load(Ordering::SeqCst) == 1).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cut.mute.store(true, Ordering::SeqCst);
+            for i in 0..20 {
+                publish(format!("{}", i / 2).into_bytes()).await;
+            }
+            let published = |n: u64| there.shared.published.load(Ordering::SeqCst) >= n;
+            wait_until("b has them all", Duration::from_secs(5), async || published(21)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // (The exchange has it, and says so.)
+            assert_eq!(hears.try_recv().is_err(), by != By::Delayed, "nobody heard of it");
+            drop(there);
+            b.kill();
+            for _ in if by == By::Delayed { 1 } else { 0 }..20 {
+                assert_eq!(tokio::time::timeout(Duration::from_secs(20), hears.recv()).await.expect("an answer"), Some(true));
+            }
+            let owner = if itself { &a } else { &c };
+            wait_until("the next owner runs it", Duration::from_secs(20), async || owner.owns(&q)).await;
+            if by == By::Delayed {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            let mut got: Vec<String> = here.peek(0, 100).await.unwrap().iter().map(|p| String::from_utf8(p.msg.body.to_vec()).unwrap()).collect();
+            got.sort();
+            let mut want: Vec<String> = (0..20).map(|i| format!("{}", i / 2)).chain(["heard".into()]).collect();
+            want.sort();
+            assert_eq!(got, want, "{kind}, {by:?}, next is a itself: {itself}");
+        });
+    }
+}
+
+#[test]
+fn what_a_queue_stored_unheard_is_there_once() {
+    stored_unheard(&[("quorum", By::Publish, true), ("quorum", By::Publish, false), ("classic", By::Publish, false)]);
+}
+
+#[test]
+fn what_a_stream_stored_unheard_is_there_once() {
+    stored_unheard(&[("stream", By::Publish, true), ("stream", By::Publish, false)]);
+}
+
+#[test]
+fn what_a_stream_stored_unheard_from_its_own_clients_is_there_once() {
+    stored_unheard(&[("stream", By::Native, true), ("stream", By::Native, false)]);
+}
+
+#[test]
+fn a_delayed_message_that_was_stored_unheard_is_there_once() {
+    stored_unheard(&[("quorum", By::Delayed, true), ("quorum", By::Delayed, false)]);
+}
+
+/// Three nodes, and a stream that runs on `b`, and on `c` without `b`. Its log takes nothing while it's
+/// stuck.
+fn a_stream_that_sticks(client: &Runtime, cut: &Arc<Cut>) -> (Arc<Sticky>, [Node; 3], String) {
+    let sticky = Arc::new(Sticky { logs: mq_core::log::MemStore::new(), stuck: tokio::sync::watch::channel(false).0, held: Arc::default() });
+    let env = Env { logs: Some(sticky.clone()), ..Env::memory() };
+    let (a, b, c) = (Node::start(&env, "a"), Node::start_with(&env, "b", Some((client, cut.clone()))), Node::start(&env, "c"));
+    let q = client.block_on(async {
+        let (_c, ch) = channel(&a.url).await;
+        wait_until("all see each other", Duration::from_secs(5), async || [&a, &b, &c].iter().all(|n| n.nodes.nodes().len() == 3)).await;
+        let q = (0..).map(|i| format!("slow{i}")).find(|q| {
+            let first = |of: &[&str]| roll_cluster::placement::rendezvous(&mq_cluster::queue_key("/", q, 0), of.iter().copied()).map(String::from);
+            first(&["a", "b", "c"]).as_deref() == Some("b") && first(&["a", "c"]).as_deref() == Some("c")
+        });
+        let q = q.unwrap();
+        let mut args = FieldTable::default();
+        args.insert("x-queue-type".into(), AMQPValue::LongString("stream".into()));
+        ch.queue_declare(q.as_str().into(), QueueDeclareOptions { durable: true, ..Default::default() }, args).await.unwrap();
+        wait_until("it runs on b", Duration::from_secs(10), async || b.owns(&q)).await;
+        known_on(&c, &q).await;
+        q
+    });
+    (sticky, [a, b, c], q)
+}
+
+/// A batch as a client of the stream protocol sends it, and whether it's confirmed.
+fn a_batch(q: &str, bodies: &[&str]) -> (mq_core::queue::stream::NativePublish, tokio::sync::oneshot::Receiver<bool>) {
+    use mq_core::queue::stream::{NativeBody, NativePublish, NativeView, encode_native};
+    let entries = bodies.iter().map(|body| {
+        let view = NativeView { exchange: "", routing_key: q, props_raw: &[0, 0], body: NativeBody::Slice { offset: 0, len: body.len() } };
+        let mut e = bytes::BytesMut::new();
+        encode_native(&mut e, 1, None, None, &view, body.as_bytes());
+        (0, e.freeze())
+    });
+    let (told, hears) = tokio::sync::oneshot::channel();
+    let confirm = mq_core::queue::ConfirmTicket::new(move |ok| {
+        let _ = told.send(ok);
+    });
+    (NativePublish { writer: None, entries: entries.collect(), confirm, passed: None }, hears)
+}
+
+async fn bodies_of(q: &mq_core::queue::QueueRef) -> Vec<String> {
+    let mut all: Vec<String> = q.peek(0, 100).await.unwrap().iter().map(|p| String::from_utf8(p.msg.body.to_vec()).unwrap()).collect();
+    all.sort();
+    all
+}
+
+/// Messages that nobody waits for lie in a busy stream's mailbox when a client of the stream protocol
+/// publishes to it from the same node. They're stored, too.
+#[test]
+fn what_nobody_waits_for_is_stored_as_well() {
+    let client = Runtime::new().unwrap();
+    let (sticky, [a, b, _c], q) = a_stream_that_sticks(&client, &Arc::default());
+    client.block_on(async {
+        let (here, there) = (a.broker.vhost("/").unwrap().queue(&q).unwrap(), b.broker.vhost("/").unwrap().queue(&q).unwrap());
+        sticky.stuck.send_replace(true);
+        // One of its own keeps it busy: from a nothing waits for an answer.
+        let (first, stored) = a_batch(&q, &["first"]);
+        there.stream_publish(first).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for i in 0..10 {
+            here.publish(Arc::new(mq_core::Message::new("", &q, Default::default(), format!("m{i}").into())), None).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (last, last_stored) = a_batch(&q, &["last"]);
+        here.stream_publish(last).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        sticky.stuck.send_replace(false);
+        assert!(stored.await.unwrap() && last_stored.await.unwrap());
+        let want: Vec<String> = ["first".into(), "last".into()].into_iter().chain((0..10).map(|i| format!("m{i}"))).collect();
+        wait_until("they're all there", Duration::from_secs(5), async || bodies_of(&here).await.len() >= want.len()).await;
+        assert_eq!(bodies_of(&here).await, want);
+    });
+}
+
+/// An empty batch is answered while the message after it isn't stored yet, and then the owner dies. The next
+/// one stores what's confirmed.
+#[test]
+fn a_message_after_an_empty_batch_is_stored() {
+    let client = Runtime::new().unwrap();
+    let cut = Arc::new(Cut::default());
+    let (sticky, [a, mut b, c], q) = a_stream_that_sticks(&client, &cut);
+    client.block_on(async {
+        let here = a.broker.vhost("/").unwrap().queue(&q).unwrap();
+        cut.late.store(500, Ordering::SeqCst);
+        let (empty, mut answered) = a_batch(&q, &[]);
+        here.stream_publish(empty).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sticky.stuck.send_replace(true);
+        let (x, mut x_stored) = a_batch(&q, &["x"]);
+        here.stream_publish(x).await.unwrap();
+        let (y, mut y_stored) = a_batch(&q, &["y"]);
+        here.stream_publish(y).await.unwrap();
+        let held = async |n: usize| wait_until("a write that waits", Duration::from_secs(20), async || sticky.held.load(Ordering::SeqCst) >= n).await;
+        held(1).await;
+        assert!(answered.try_recv().is_err(), "x is on its way before that answer is back");
+        assert!(tokio::time::timeout(Duration::from_secs(5), answered).await.unwrap().unwrap());
+        assert!(x_stored.try_recv().is_err() && y_stored.try_recv().is_err(), "and isn't answered itself, nor is y");
+        assert_eq!(b.broker.vhost("/").unwrap().queue(&q).unwrap().shared.next_offset.load(Ordering::SeqCst), 0, "b has stored neither");
+        b.kill();
+        // The next owner's log takes nothing either until both have come to it.
+        held(2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(y_stored.try_recv().is_err());
+        sticky.stuck.send_replace(false);
+        for stored in [x_stored, y_stored] {
+            assert!(tokio::time::timeout(Duration::from_secs(20), stored).await.expect("an answer").unwrap());
+        }
+        assert!(c.owns(&q));
+        assert_eq!(bodies_of(&here).await, ["x", "y"]);
+    });
+}
+
+/// The connection between two nodes breaks while a thousand messages wait for their answer, and the
+/// owner lives on: each is there once, and each is confirmed. One that its reader refuses comes back to
+/// the queue as a dead letter, and isn't taken for the one that was there.
+#[test]
+fn what_is_sent_again_to_the_same_owner_is_there_once() {
+    let env = Env::memory();
+    let client = Runtime::new().unwrap();
+    let cut = Arc::new(Cut::default());
+    let (a, b) = (Node::start(&env, "a"), Node::start_with(&env, "b", Some((&client, cut.clone()))));
+    client.block_on(async {
+        let (_ca, ch) = channel(&a.url).await;
+        wait_until("they see each other", Duration::from_secs(5), async || a.nodes.nodes().len() == 2 && b.nodes.nodes().len() == 2).await;
+        let q = (0..).map(|i| format!("q{i}")).find(|q| a.nodes.preferred(&mq_cluster::queue_key("/", q, 0)).is_some_and(|p| p.id == "b")).unwrap();
+        let mut args = quorum();
+        args.insert("x-dead-letter-exchange".into(), AMQPValue::LongString("".into()));
+        args.insert("x-dead-letter-routing-key".into(), AMQPValue::LongString(q.as_str().into()));
+        ch.queue_declare(q.as_str().into(), QueueDeclareOptions { durable: true, ..Default::default() }, args).await.unwrap();
+        wait_until("it runs on b", Duration::from_secs(10), async || b.owns(&q)).await;
+        ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        assert_eq!(publish_confirmed(&ch, &q, 0..1).await.len(), 1);
+        cut.mute.store(true, Ordering::SeqCst);
+        let mut sent = Vec::new();
+        for i in 1..1000 {
+            sent.push(ch.basic_publish("".into(), q.as_str().into(), BasicPublishOptions::default(), i.to_string().as_bytes(), BasicProperties::default()).await.unwrap());
+        }
+        let there = b.broker.vhost("/").unwrap().queue(&q).unwrap();
+        let has = |n: u64| there.shared.ready.load(Ordering::SeqCst) == n;
+        wait_until("b has them all", Duration::from_secs(5), async || has(1000)).await;
+        cut.mute.store(false, Ordering::SeqCst);
+        cut.sever.notify_waiters();
+        for s in sent {
+            assert!(tokio::time::timeout(Duration::from_secs(20), s).await.expect("a confirm").unwrap().is_ack());
+        }
+        // Which of them aren't there, and which are there more than once.
+        let wrong = async || {
+            let mut times = vec![0; 1000];
+            for p in there.peek(0, 10_000).await.unwrap() {
+                times[std::str::from_utf8(&p.msg.body).unwrap().parse::<usize>().unwrap()] += 1;
+            }
+            let those = |f: fn(i32) -> bool| (0..1000).filter(|i| f(times[*i])).collect::<Vec<_>>();
+            (those(|n| n == 0), those(|n| n > 1))
+        };
+        assert_eq!(wrong().await, (vec![], vec![]), "missing, and there twice");
+
+        for _ in 0..10 {
+            let got = ch.basic_get(q.as_str().into(), BasicGetOptions::default()).await.unwrap().expect("a message");
+            got.reject(BasicRejectOptions { requeue: false }).await.unwrap();
+        }
+        let since = Instant::now();
+        while wrong().await != (vec![], vec![]) && since.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(wrong().await, (vec![], vec![]), "missing, and there twice, after they were refused");
+    });
+}
+
 /// Logs in memory that take a second to close.
 struct Closing(Arc<mq_core::log::MemStore>);
 
@@ -764,7 +1054,7 @@ fn a_slow_queue_holds_up_no_other() {
         fn cancelled(&self) {}
     }
     let (stuck, _) = tokio::sync::watch::channel(false);
-    let sticky = Arc::new(Sticky { logs: mq_core::log::MemStore::new(), stuck });
+    let sticky = Arc::new(Sticky { logs: mq_core::log::MemStore::new(), stuck, held: Arc::default() });
     let env = Env { logs: Some(sticky.clone()), ..Env::memory() };
     let (a, b) = (Node::start(&env, "a"), Node::start(&env, "b"));
     let client = Runtime::new().unwrap();

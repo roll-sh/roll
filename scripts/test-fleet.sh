@@ -11,7 +11,7 @@
 # Everything it creates is named roll-cloud-e2e-*: the containers, their volumes, the network
 # roll-cloud-e2e-net and the image; that is all it removes. On a failure the stack's logs are saved
 # to $ROLL_E2E_WORK/fleet.log. Ports on 127.0.0.1 (ROLL_E2E_*_PORT in the compose file move them):
-# 28443 HTTPS, 26379 Redis, 29092 Kafka, 29042 CQL, 25671 AMQPS, 28000 DynamoDB, 28404 HAProxy stats.
+# 28443 HTTPS, 26379 Redis, 29092 Kafka, 29042 CQL, 23306 MySQL, 25671 AMQPS, 28000 DynamoDB, 28404 HAProxy stats.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
