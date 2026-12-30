@@ -50,9 +50,9 @@ x-node: &node
     # writes the fleet's record there, which names the image's own build.
     ROLL_SWAP_SOURCE: /swap
     # Every port a client may reach: the supervisor listens there, for one build after the other.
-    ROLL_SWAP_SHARE: ROLL_API=0.0.0.0:7070,ROLL_EDGE_HTTPS=0.0.0.0:8443,ROLL_EDGE_REDIS=0.0.0.0:6379,ROLL_EDGE_KAFKA=0.0.0.0:${ROLL_E2E_KAFKA_PORT:-29092},ROLL_EDGE_NOSQL=0.0.0.0:9042,ROLL_EDGE_AMQPS=0.0.0.0:${ROLL_E2E_AMQPS_PORT:-25671}
+    ROLL_SWAP_SHARE: ROLL_API=0.0.0.0:7070,ROLL_EDGE_HTTPS=0.0.0.0:8443,ROLL_EDGE_REDIS=0.0.0.0:6379,ROLL_EDGE_KAFKA=0.0.0.0:${ROLL_E2E_KAFKA_PORT:-29092},ROLL_EDGE_NOSQL=0.0.0.0:9042,ROLL_EDGE_MYSQL=0.0.0.0:3306,ROLL_EDGE_AMQPS=0.0.0.0:${ROLL_E2E_AMQPS_PORT:-25671}
     ROLL_COMMIT: e2e
-    ROLL_PRODUCTS: redis,streams,tasks,storage,nosql,queues,code,search,sqlite
+    ROLL_PRODUCTS: redis,streams,tasks,storage,nosql,queues,code,search,sqlite,mysql
     # Four nodes share one machine.
     ROLL_SQLITE_CACHE_MB: "256"
     ROLL_S3_BUCKET: roll-cloud-e2e
@@ -199,6 +199,7 @@ services:
       - 127.0.0.1:${ROLL_E2E_REDIS_PORT:-26379}:6379
       - 127.0.0.1:${ROLL_E2E_KAFKA_PORT:-29092}:${ROLL_E2E_KAFKA_PORT:-29092}
       - 127.0.0.1:${ROLL_E2E_NOSQL_PORT:-29042}:9042
+      - 127.0.0.1:${ROLL_E2E_MYSQL_PORT:-23306}:3306
       - 127.0.0.1:${ROLL_E2E_AMQPS_PORT:-25671}:${ROLL_E2E_AMQPS_PORT:-25671}
       - 127.0.0.1:${ROLL_E2E_LB_STATS_PORT:-28404}:8404
 
