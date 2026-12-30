@@ -13,7 +13,7 @@
 
 use crate::access::{Action, Caller, Scope};
 use crate::aws::{Sts, external_id};
-use crate::links::{Field, Issued, Link, LinkProvider, Mode};
+use crate::links::{Field, Issued, Link, LinkProvider, Mode, named};
 use crate::{Error, Result, Secrets, Value, audit, names};
 use code_sql::{Db, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -151,7 +151,7 @@ impl LinkProvider for Provider {
 
     /// The grace period ended: the key goes (one that's gone already is fine).
     fn revoke(&self, r#ref: &str, handle: &Json) -> Result<()> {
-        let Some(key) = handle["key_id"].as_str() else { return Ok(()) };
+        let key = named(handle, "key_id", &format!("aws-user {ref}"))?;
         let (_, user, arn, project) = self.user(r#ref)?;
         self.sts.iam_delete_key(&arn, &external_id(&project), &user, key).map_err(|why| Error::Link(format!("deleting {user}'s key {key}: {why}")))
     }
