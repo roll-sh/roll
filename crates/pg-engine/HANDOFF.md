@@ -51533,3 +51533,10 @@ Test locale a371_taken_out.
 
 `coalesce(NULL, d)` of a domain is of its base type (select_common_type counts the NULL), also
 once the NULL is gone. `ORDER BY (SELECT s2(c, u))`, s2 merged and its arguments' collations in conflict, raised a false 42P22: the sub-select has the body's (`plan_col_collation`), which a sort by it takes. Left: 18.6 refuses such a sub-select in a comparison, here it is answered, as before a371-125. A merged body that is a parameter left to its DEFAULT kept the mark of an argument without a say (`OMITTED_COLLATE`), and a comparison of two such calls had no collation at all: a false 42P22. Test locale a371_sub_select_body.
+
+### A made hash operator class's function is called under the partition key's collation (a371-124)
+
+`FUNCTION 2` of a made class for a hash partition key was called under the database's default collation (FunctionCall2Coll takes `partcollation`), and `hashbpchar(extended)` ignored any collation: under a nondeterministic one equal values lay in different partitions, `=` pruned
+to one of them and lost rows, and a unique index let equal values in. `partition::hash_collation` names the collation, `Binder::hash_call` and satisfies_hash_partition call under it. A key by its type's own class was right. The upgrade to index key format 9 (catalog format 11) looks at
+every row of such a table (`partition::rehashed_by_class`): one with misplaced rows is named in the log, stays in `partition_old_order` (nothing is pruned, new rows go by the old call) until it is loaded from its dump; its unique indexes go on taking equal values in different
+partitions. From format 8 only that is looked at, and the indexes over an expression that calls a user's function or a built-in by name (`Engine::asks_function`: hashbpchar gives other values). Tests: locale a371_hash_class_collation, index_key_format `hash_partitions_by_a_made_class_are_looked_at`.

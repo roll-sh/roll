@@ -1,0 +1,390 @@
+> CREATE DATABASE locale_hcc TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_hcc
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> SELECT hashbpchar('A '::bpchar COLLATE ci) = hashbpchar('a'::bpchar COLLATE ci) h, hashbpcharextended('A'::bpchar COLLATE ci, 7) = hashbpcharextended('a  '::bpchar COLLATE ci, 7) x, hashbpchar('A'::bpchar) = hashbpchar('a'::bpchar) d,
+>        hashbpchar('a'::bpchar COLLATE ci) = hashtext('a' COLLATE ci) t, hashbpchar('a'::bpchar COLLATE ci) b, hashbpcharextended('a'::bpchar COLLATE ci, 7) e
+h:bool | x:bool | d:bool | t:bool | b:int4 | e:int8
+t | t | f | t | 1973526318 | -628243764881071957
+-- SELECT 1
+
+> CREATE FUNCTION b_int(bpchar, bigint) RETURNS bigint LANGUAGE internal IMMUTABLE STRICT AS 'hashbpcharextended'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION t_int(text, bigint) RETURNS bigint LANGUAGE internal IMMUTABLE STRICT AS 'hashtextextended'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION t_sql(text, bigint) RETURNS bigint LANGUAGE sql IMMUTABLE STRICT AS 'SELECT hashtextextended($1, $2)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION t_pl(text, bigint) RETURNS bigint LANGUAGE plpgsql IMMUTABLE STRICT AS 'BEGIN RETURN hashtextextended($1, $2); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION t_low(text, bigint) RETURNS bigint LANGUAGE sql IMMUTABLE STRICT AS 'SELECT hashtextextended(lower($1) COLLATE "C", $2)'
+-- CREATE FUNCTION
+
+> CREATE OPERATOR CLASS b_dir FOR TYPE bpchar USING hash AS OPERATOR 1 =, FUNCTION 2 hashbpcharextended(bpchar, bigint)
+-- CREATE OPERATOR CLASS
+
+> CREATE OPERATOR CLASS b_int FOR TYPE bpchar USING hash AS OPERATOR 1 =, FUNCTION 2 b_int(bpchar, bigint)
+-- CREATE OPERATOR CLASS
+
+> CREATE OPERATOR CLASS t_dir FOR TYPE text USING hash AS OPERATOR 1 =, FUNCTION 2 hashtextextended(text, bigint)
+-- CREATE OPERATOR CLASS
+
+> CREATE OPERATOR CLASS t_int FOR TYPE text USING hash AS OPERATOR 1 =, FUNCTION 2 t_int(text, bigint)
+-- CREATE OPERATOR CLASS
+
+> CREATE OPERATOR CLASS t_sql FOR TYPE text USING hash AS OPERATOR 1 =, FUNCTION 2 t_sql(text, bigint)
+-- CREATE OPERATOR CLASS
+
+> CREATE OPERATOR CLASS t_pl FOR TYPE text USING hash AS OPERATOR 1 =, FUNCTION 2 t_pl(text, bigint)
+-- CREATE OPERATOR CLASS
+
+> CREATE OPERATOR CLASS t_low FOR TYPE text USING hash AS OPERATOR 1 =, FUNCTION 2 t_low(text, bigint)
+-- CREATE OPERATOR CLASS
+
+> CREATE OPERATOR CLASS a_dir FOR TYPE anyarray USING hash AS OPERATOR 1 =, FUNCTION 2 hash_array_extended(anyarray, bigint)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE src AS SELECT w || x d FROM unnest(ARRAY['a', 'A', 'b', 'B', 'I', 'i']) w, generate_series(1, 9) x
+-- SELECT 54
+
+> CREATE TABLE bd(d bpchar COLLATE ci) PARTITION BY HASH (d b_dir)
+-- CREATE TABLE
+
+> CREATE TABLE bd0 PARTITION OF bd FOR VALUES WITH (MODULUS 3, REMAINDER 0)
+-- CREATE TABLE
+
+> CREATE TABLE bd1 PARTITION OF bd FOR VALUES WITH (MODULUS 3, REMAINDER 1)
+-- CREATE TABLE
+
+> CREATE TABLE bd2 PARTITION OF bd FOR VALUES WITH (MODULUS 3, REMAINDER 2)
+-- CREATE TABLE
+
+> INSERT INTO bd SELECT d FROM src
+-- INSERT 0 54
+
+> SELECT right(tableoid::regclass::text, 1) p, count(*), md5(string_agg(d::text, ' ' ORDER BY d COLLATE "C")) FROM bd GROUP BY 1 ORDER BY 1
+p:text | count:int8 | md5:text
+0 | 20 | 9d12a639ded81516b5ad269fc1f467ca
+1 | 20 | b7c335611b11b9f7e40bf0bb5a5f7748
+2 | 14 | 0e95f8c034f0192a6e86e4f3a2196d43
+-- SELECT 3
+
+> SELECT sum(n) FROM src s, LATERAL (SELECT count(*) n FROM bd WHERE d = s.d::bpchar) z
+sum:numeric
+108
+-- SELECT 1
+
+> SELECT (SELECT count(*) FROM bd WHERE d = 'A7') one, (SELECT bool_and(satisfies_hash_partition('bd'::regclass, 3, right(tableoid::regclass::text, 1)::int, d)) FROM bd) here
+one:int8 | here:bool
+2 | t
+-- SELECT 1
+
+> CREATE TABLE bi(d bpchar COLLATE ci) PARTITION BY HASH (d b_int)
+-- CREATE TABLE
+
+> CREATE TABLE bi0 PARTITION OF bi FOR VALUES WITH (MODULUS 3, REMAINDER 0)
+-- CREATE TABLE
+
+> CREATE TABLE bi1 PARTITION OF bi FOR VALUES WITH (MODULUS 3, REMAINDER 1)
+-- CREATE TABLE
+
+> CREATE TABLE bi2 PARTITION OF bi FOR VALUES WITH (MODULUS 3, REMAINDER 2)
+-- CREATE TABLE
+
+> INSERT INTO bi SELECT d FROM src
+-- INSERT 0 54
+
+> SELECT right(tableoid::regclass::text, 1) p, count(*), md5(string_agg(d::text, ' ' ORDER BY d COLLATE "C")) FROM bi GROUP BY 1 ORDER BY 1
+p:text | count:int8 | md5:text
+0 | 20 | 9d12a639ded81516b5ad269fc1f467ca
+1 | 20 | b7c335611b11b9f7e40bf0bb5a5f7748
+2 | 14 | 0e95f8c034f0192a6e86e4f3a2196d43
+-- SELECT 3
+
+> SELECT sum(n) FROM src s, LATERAL (SELECT count(*) n FROM bi WHERE d = s.d::bpchar) z
+sum:numeric
+108
+-- SELECT 1
+
+> SELECT (SELECT count(*) FROM bi WHERE d = 'A7') one, (SELECT bool_and(satisfies_hash_partition('bi'::regclass, 3, right(tableoid::regclass::text, 1)::int, d)) FROM bi) here
+one:int8 | here:bool
+2 | t
+-- SELECT 1
+
+> CREATE TABLE td(d text COLLATE ci) PARTITION BY HASH (d t_dir)
+-- CREATE TABLE
+
+> CREATE TABLE td0 PARTITION OF td FOR VALUES WITH (MODULUS 3, REMAINDER 0)
+-- CREATE TABLE
+
+> CREATE TABLE td1 PARTITION OF td FOR VALUES WITH (MODULUS 3, REMAINDER 1)
+-- CREATE TABLE
+
+> CREATE TABLE td2 PARTITION OF td FOR VALUES WITH (MODULUS 3, REMAINDER 2)
+-- CREATE TABLE
+
+> INSERT INTO td SELECT d FROM src
+-- INSERT 0 54
+
+> SELECT right(tableoid::regclass::text, 1) p, count(*), md5(string_agg(d::text, ' ' ORDER BY d COLLATE "C")) FROM td GROUP BY 1 ORDER BY 1
+p:text | count:int8 | md5:text
+0 | 20 | 9d12a639ded81516b5ad269fc1f467ca
+1 | 20 | b7c335611b11b9f7e40bf0bb5a5f7748
+2 | 14 | 0e95f8c034f0192a6e86e4f3a2196d43
+-- SELECT 3
+
+> SELECT sum(n) FROM src s, LATERAL (SELECT count(*) n FROM td WHERE d = s.d) z
+sum:numeric
+108
+-- SELECT 1
+
+> SELECT (SELECT count(*) FROM td WHERE d = 'b9') one, (SELECT bool_and(satisfies_hash_partition('td'::regclass, 3, right(tableoid::regclass::text, 1)::int, d)) FROM td) here
+one:int8 | here:bool
+2 | t
+-- SELECT 1
+
+> CREATE TABLE ti(d text COLLATE ci) PARTITION BY HASH (d t_int)
+-- CREATE TABLE
+
+> CREATE TABLE ti0 PARTITION OF ti FOR VALUES WITH (MODULUS 3, REMAINDER 0)
+-- CREATE TABLE
+
+> CREATE TABLE ti1 PARTITION OF ti FOR VALUES WITH (MODULUS 3, REMAINDER 1)
+-- CREATE TABLE
+
+> CREATE TABLE ti2 PARTITION OF ti FOR VALUES WITH (MODULUS 3, REMAINDER 2)
+-- CREATE TABLE
+
+> INSERT INTO ti SELECT d FROM src
+-- INSERT 0 54
+
+> SELECT right(tableoid::regclass::text, 1) p, count(*), md5(string_agg(d::text, ' ' ORDER BY d COLLATE "C")) FROM ti GROUP BY 1 ORDER BY 1
+p:text | count:int8 | md5:text
+0 | 20 | 9d12a639ded81516b5ad269fc1f467ca
+1 | 20 | b7c335611b11b9f7e40bf0bb5a5f7748
+2 | 14 | 0e95f8c034f0192a6e86e4f3a2196d43
+-- SELECT 3
+
+> SELECT sum(n) FROM src s, LATERAL (SELECT count(*) n FROM ti WHERE d = s.d) z
+sum:numeric
+108
+-- SELECT 1
+
+> SELECT (SELECT count(*) FROM ti WHERE d = 'b9') one, (SELECT bool_and(satisfies_hash_partition('ti'::regclass, 3, right(tableoid::regclass::text, 1)::int, d)) FROM ti) here
+one:int8 | here:bool
+2 | t
+-- SELECT 1
+
+> CREATE TABLE ts(d text COLLATE ci) PARTITION BY HASH (d t_sql)
+-- CREATE TABLE
+
+> CREATE TABLE ts0 PARTITION OF ts FOR VALUES WITH (MODULUS 3, REMAINDER 0)
+-- CREATE TABLE
+
+> CREATE TABLE ts1 PARTITION OF ts FOR VALUES WITH (MODULUS 3, REMAINDER 1)
+-- CREATE TABLE
+
+> CREATE TABLE ts2 PARTITION OF ts FOR VALUES WITH (MODULUS 3, REMAINDER 2)
+-- CREATE TABLE
+
+> INSERT INTO ts SELECT d FROM src
+-- INSERT 0 54
+
+> SELECT right(tableoid::regclass::text, 1) p, count(*), md5(string_agg(d::text, ' ' ORDER BY d COLLATE "C")) FROM ts GROUP BY 1 ORDER BY 1
+p:text | count:int8 | md5:text
+0 | 20 | 9d12a639ded81516b5ad269fc1f467ca
+1 | 20 | b7c335611b11b9f7e40bf0bb5a5f7748
+2 | 14 | 0e95f8c034f0192a6e86e4f3a2196d43
+-- SELECT 3
+
+> SELECT sum(n) FROM src s, LATERAL (SELECT count(*) n FROM ts WHERE d = s.d) z
+sum:numeric
+108
+-- SELECT 1
+
+> SELECT (SELECT count(*) FROM ts WHERE d = 'b9') one, (SELECT bool_and(satisfies_hash_partition('ts'::regclass, 3, right(tableoid::regclass::text, 1)::int, d)) FROM ts) here
+one:int8 | here:bool
+2 | t
+-- SELECT 1
+
+> CREATE TABLE tp(d text COLLATE ci) PARTITION BY HASH (d t_pl)
+-- CREATE TABLE
+
+> CREATE TABLE tp0 PARTITION OF tp FOR VALUES WITH (MODULUS 3, REMAINDER 0)
+-- CREATE TABLE
+
+> CREATE TABLE tp1 PARTITION OF tp FOR VALUES WITH (MODULUS 3, REMAINDER 1)
+-- CREATE TABLE
+
+> CREATE TABLE tp2 PARTITION OF tp FOR VALUES WITH (MODULUS 3, REMAINDER 2)
+-- CREATE TABLE
+
+> INSERT INTO tp SELECT d FROM src
+-- INSERT 0 54
+
+> SELECT right(tableoid::regclass::text, 1) p, count(*), md5(string_agg(d::text, ' ' ORDER BY d COLLATE "C")) FROM tp GROUP BY 1 ORDER BY 1
+p:text | count:int8 | md5:text
+0 | 20 | 9d12a639ded81516b5ad269fc1f467ca
+1 | 20 | b7c335611b11b9f7e40bf0bb5a5f7748
+2 | 14 | 0e95f8c034f0192a6e86e4f3a2196d43
+-- SELECT 3
+
+> SELECT sum(n) FROM src s, LATERAL (SELECT count(*) n FROM tp WHERE d = s.d) z
+sum:numeric
+108
+-- SELECT 1
+
+> SELECT (SELECT count(*) FROM tp WHERE d = 'b9') one, (SELECT bool_and(satisfies_hash_partition('tp'::regclass, 3, right(tableoid::regclass::text, 1)::int, d)) FROM tp) here
+one:int8 | here:bool
+2 | t
+-- SELECT 1
+
+> CREATE TABLE tl(d text COLLATE "tr-x-icu") PARTITION BY HASH (d t_low)
+-- CREATE TABLE
+
+> CREATE TABLE tl0 PARTITION OF tl FOR VALUES WITH (MODULUS 3, REMAINDER 0)
+-- CREATE TABLE
+
+> CREATE TABLE tl1 PARTITION OF tl FOR VALUES WITH (MODULUS 3, REMAINDER 1)
+-- CREATE TABLE
+
+> CREATE TABLE tl2 PARTITION OF tl FOR VALUES WITH (MODULUS 3, REMAINDER 2)
+-- CREATE TABLE
+
+> INSERT INTO tl SELECT d FROM src
+-- INSERT 0 54
+
+> SELECT right(tableoid::regclass::text, 1) p, count(*), md5(string_agg(d::text, ' ' ORDER BY d COLLATE "C")) FROM tl GROUP BY 1 ORDER BY 1
+p:text | count:int8 | md5:text
+0 | 15 | 3d59dc56acd8528f2f6f4beff52268fd
+1 | 29 | dbdc7df73c9cb21d51240f9f63309522
+2 | 10 | 7f96e4b8f4e43dc1216a44ca8a83ee70
+-- SELECT 3
+
+> SELECT sum(n) FROM src s, LATERAL (SELECT count(*) n FROM tl WHERE d = s.d) z
+sum:numeric
+54
+-- SELECT 1
+
+> SELECT (SELECT count(*) FROM tl WHERE d = 'I3') one, (SELECT bool_and(satisfies_hash_partition('tl'::regclass, 3, right(tableoid::regclass::text, 1)::int, d)) FROM tl) here
+one:int8 | here:bool
+1 | t
+-- SELECT 1
+
+> CREATE TABLE tk(d text) PARTITION BY HASH (d COLLATE ci t_sql)
+-- CREATE TABLE
+
+> CREATE TABLE tk0 PARTITION OF tk FOR VALUES WITH (MODULUS 3, REMAINDER 0)
+-- CREATE TABLE
+
+> CREATE TABLE tk1 PARTITION OF tk FOR VALUES WITH (MODULUS 3, REMAINDER 1)
+-- CREATE TABLE
+
+> CREATE TABLE tk2 PARTITION OF tk FOR VALUES WITH (MODULUS 3, REMAINDER 2)
+-- CREATE TABLE
+
+> INSERT INTO tk SELECT d FROM src
+-- INSERT 0 54
+
+> SELECT right(tableoid::regclass::text, 1) p, count(*), md5(string_agg(d::text, ' ' ORDER BY d COLLATE "C")) FROM tk GROUP BY 1 ORDER BY 1
+p:text | count:int8 | md5:text
+0 | 20 | 9d12a639ded81516b5ad269fc1f467ca
+1 | 20 | b7c335611b11b9f7e40bf0bb5a5f7748
+2 | 14 | 0e95f8c034f0192a6e86e4f3a2196d43
+-- SELECT 3
+
+> SELECT sum(n) FROM src s, LATERAL (SELECT count(*) n FROM tk WHERE d = s.d COLLATE ci) z
+sum:numeric
+108
+-- SELECT 1
+
+> SELECT (SELECT count(*) FROM tk WHERE d = 'b9' COLLATE ci) one, (SELECT bool_and(satisfies_hash_partition('tk'::regclass, 3, right(tableoid::regclass::text, 1)::int, d)) FROM tk) here
+one:int8 | here:bool
+2 | t
+-- SELECT 1
+
+> CREATE TABLE ta(d text[] COLLATE ci) PARTITION BY HASH (d a_dir)
+-- CREATE TABLE
+
+> CREATE TABLE ta0 PARTITION OF ta FOR VALUES WITH (MODULUS 3, REMAINDER 0)
+-- CREATE TABLE
+
+> CREATE TABLE ta1 PARTITION OF ta FOR VALUES WITH (MODULUS 3, REMAINDER 1)
+-- CREATE TABLE
+
+> CREATE TABLE ta2 PARTITION OF ta FOR VALUES WITH (MODULUS 3, REMAINDER 2)
+-- CREATE TABLE
+
+> INSERT INTO ta SELECT ARRAY[d] FROM src
+-- INSERT 0 54
+
+> SELECT right(tableoid::regclass::text, 1) p, count(*), md5(string_agg(d::text, ' ' ORDER BY d COLLATE "C")) FROM ta GROUP BY 1 ORDER BY 1
+p:text | count:int8 | md5:text
+0 | 14 | 8895f01c44daa2b29d72fc34902bb030
+1 | 20 | bc805ed5ae0b5abd86a01b37549e60cc
+2 | 20 | 4fc5a15587314ff168ecc9839e95f5d3
+-- SELECT 3
+
+> SELECT sum(n) FROM src s, LATERAL (SELECT count(*) n FROM ta WHERE d = ARRAY[s.d]) z
+sum:numeric
+108
+-- SELECT 1
+
+> SELECT (SELECT count(*) FROM ta WHERE d = ARRAY['b9']) one, (SELECT bool_and(satisfies_hash_partition('ta'::regclass, 3, right(tableoid::regclass::text, 1)::int, d)) FROM ta) here
+one:int8 | here:bool
+2 | t
+-- SELECT 1
+
+> DELETE FROM ts WHERE d <> 'b9'
+-- DELETE 52
+
+> CREATE UNIQUE INDEX ON ts (d)
+ERROR 23505: could not create unique index "ts2_d_idx"
+DETAIL: Key (d)=(b9) is duplicated.
+OBJECTS: schema=public table=ts2 constraint=ts2_d_idx
+
+> DELETE FROM ts
+-- DELETE 2
+
+> CREATE UNIQUE INDEX ON ts (d)
+-- CREATE INDEX
+
+> INSERT INTO ts VALUES ('q')
+-- INSERT 0 1
+
+> INSERT INTO ts VALUES ('Q')
+ERROR 23505: duplicate key value violates unique constraint "ts2_d_idx"
+DETAIL: Key (d)=(Q) already exists.
+OBJECTS: schema=public table=ts2 constraint=ts2_d_idx
+
+> INSERT INTO ts SELECT 'r' || x FROM generate_series(1, 20) x
+-- INSERT 0 20
+
+> INSERT INTO ts SELECT 'R' || x FROM generate_series(1, 20) x ON CONFLICT DO NOTHING
+-- INSERT 0 0
+
+> SELECT count(*) FROM ts
+count:int8
+21
+-- SELECT 1
+
+> SET enable_partitionwise_join = on
+-- SET
+
+> SELECT count(*) FROM td x JOIN ti y ON x.d = y.d
+count:int8
+108
+-- SELECT 1
+
+> SELECT count(*) FROM ts x JOIN ts y ON x.d = y.d
+count:int8
+21
+-- SELECT 1
+

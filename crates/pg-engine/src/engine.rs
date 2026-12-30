@@ -2151,7 +2151,7 @@ impl Engine {
                 }))
     }
 
-    /// Whether a function's result may have another collation since the upgrade from format `from` (formats 7 and 8), so that what compares it
+    /// Whether a function's result may have another collation since the upgrade from format `from` (formats 7 to 9), so that what compares it
     /// inside an expression, or in another function's body, compares otherwise. Always where the default doesn't sort by bytes: a `name`
     /// brings "C" with it, which nobody has to write down. Else where one that doesn't is written down somewhere, a domain's, a
     /// column's, in a function, a view or an index. (Without any, every result compares as before.)
@@ -2159,7 +2159,7 @@ impl Engine {
         let other = |c: &str| !matches!(c, "default" | "C" | "POSIX" | "ucs_basic");
         let of = |c: &Option<String>| c.as_deref().is_some_and(other);
         let named = |s: &str| s.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"collate"));
-        from < 8
+        from < 9
             && (cat.db_locale.as_ref().is_some_and(|d| !d.collation.bytewise())
                 || cat.domains.values().any(|d| of(&d.collation))
                 || cat.functions.values().any(|f| {
@@ -2406,7 +2406,7 @@ impl Engine {
         }
         let cat = db.catalog();
         let from = cat.index_key_format;
-        match !Self::reencoded_indexes(&cat, from).is_empty() || (from < 5 && !Self::reordered_partitions(&cat).is_empty()) || (from < 8 && !crate::catalog::partition::reordered_by_class(&cat).is_empty()) {
+        match !Self::reencoded_indexes(&cat, from).is_empty() || (from < 5 && !Self::reordered_partitions(&cat).is_empty()) || !Self::placed_by_class(&cat, from).is_empty() {
             true => all,
             false => db.twophase().gids(db.oid, true),
         }
@@ -2821,6 +2821,14 @@ impl Engine {
         })
     }
 
+    /// The partitioned tables whose rows a made operator class puts elsewhere than before the upgrade from format `from`: since 8 by its
+    /// comparison function, since 9 by its hash function.
+    fn placed_by_class(cat: &Catalog, from: u32) -> Vec<u32> {
+        use crate::catalog::partition;
+        let ordered = if from < 8 { partition::reordered_by_class(cat) } else { Vec::new() };
+        ordered.into_iter().chain(if from < 9 { partition::rehashed_by_class(cat) } else { Vec::new() }).collect()
+    }
+
     /// Index key format 5 also changed the order partition keys compare in where that isn't the
     /// values' bytes: an enum's, a bpchar's, an array's, a range's and a composite's. A partitioned table whose bounds and rows are
     /// where the new order puts them follows it from here on; any other stays on the order
@@ -2832,9 +2840,7 @@ impl Engine {
         let mut stay = Vec::new();
         let recollated = |oid: &u32| cat.recollated.contains_key(oid) && !cat.partition_old_order.contains(oid);
         let mut look = if from < 5 { Self::reordered_partitions(&cat) } else { Vec::new() };
-        if from < 8 {
-            look.extend(partition::reordered_by_class(&cat).into_iter().filter(|o| !look.contains(o)).collect::<Vec<_>>());
-        }
+        look.extend(Self::placed_by_class(&cat, from).into_iter().filter(|o| !look.contains(o)).collect::<Vec<_>>());
         let reordered = look.clone();
         // (What fails tells nothing of such a one: `Doubt::Called`.)
         let only_called = |oid: &u32| from >= 5 && cat.recollated.get(oid) == Some(&Doubt::Called);
@@ -2896,7 +2902,7 @@ impl Engine {
                 let hashed = t.partkey.as_ref().is_some_and(|k| k.strategy == partition::PartStrategy::Hash);
                 let how = match agree {
                     _ if recollated(&t.oid) => "a new table made from its dump follows its key as the collation, the literals and the functions in it are taken now, which isn't how they were put there",
-                    _ if hashed => "a new table made from its dump has each where its value belongs (labels of its enum were renamed)",
+                    _ if hashed => "a new table made from its dump has each where its value belongs (labels of its enum were renamed, or its operator class's function is called under the key's collation now)",
                     true => "a new table made from its dump follows the type's order",
                     false => "its bounds cross in the type's order, so a new table needs other ones",
                 };
@@ -3076,7 +3082,7 @@ impl Engine {
     pub fn set_index_key_format_for_test(&self, dbname: &str, format: u32) -> Result<()> {
         let entry = self.entry(dbname).ok_or_else(|| internal(format!("no database {dbname}")))?;
         let db = self.open_db(&entry)?;
-        if let Some(before) = [(5, 6), (6, 8), (7, 9)].into_iter().find(|f| f.0 == format).map(|f| f.1) {
+        if let Some(before) = [(5, 6), (6, 8), (7, 9), (8, 10)].into_iter().find(|f| f.0 == format).map(|f| f.1) {
             Self::change_catalog(&db, "the catalog format before", |c| c.catalog_format = before)?;
         }
         Self::set_index_key_format(&db, format)

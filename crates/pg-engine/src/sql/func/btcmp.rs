@@ -366,6 +366,7 @@ pub(super) fn hash_any64(a: &[Value], c: &FnCtx) -> Result<Value> {
 fn collated_hash(a: &Value, c: &FnCtx, seed: u64) -> Option<u64> {
     let coll = c.coll.filter(|k| !k.deterministic)?;
     let Value::Text(s) = a else { return None };
+    let s = if matches!(c.arg_type(0), DataType::Bpchar(_)) { crate::types::text::bpchar_trim(s) } else { s };
     // hashtext hashes the sort key with its terminating NUL.
     let key = coll.key(s);
     Some(crate::types::hash::hash_bytes_extended(&key, seed))

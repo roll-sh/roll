@@ -1456,7 +1456,7 @@ fn a_unique_index_by_a_made_class_takes_new_rows_beside_old_duplicates() {
 /// `a_unique_index_by_a_made_class_takes_new_rows_beside_old_duplicates`.)
 #[test]
 fn an_index_by_a_class_over_a_built_in_is_built_again() {
-    // (From the format before, and from 7, whose rules grew after databases had been opened with it.)
+    // (From the format before, from 7, whose rules grew after databases had been opened with it.)
     for start in [6, 7] {
         built_again_by_class(start);
     }
@@ -1492,11 +1492,11 @@ fn built_again_by_class(start: u32) {
     assert_eq!(rows(&mut s, "SELECT i FROM t WHERE a = 'A'"), ["Int4(1)"]);
 }
 
-/// The rows of a CHECK that calls a function are looked at from every format before 8, as the indexes are built again: from 7 too, whose
-/// rules grew after databases had been opened with it. One that a row breaks isn't VALID any more; from 8 nothing is looked at.
+/// The rows of a CHECK that calls a function are looked at from every format before 9, as the indexes are built again: from 7 too, whose
+/// rules grew after databases had been opened with it. One that a row breaks isn't VALID any more; from 9 nothing is looked at.
 #[test]
 fn the_rows_of_checks_are_looked_at_from_each_format_before() {
-    for start in [6, 7, 8] {
+    for start in [6, 7, 8, 9] {
         let dir = tempfile::tempdir().unwrap();
         let engine = open(dir.path());
         let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
@@ -1513,7 +1513,7 @@ fn the_rows_of_checks_are_looked_at_from_each_format_before() {
         let engine = open(dir.path());
         let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
         let valid = rows(&mut s, "SELECT convalidated FROM pg_constraint WHERE conname IN ('breaks', 'holds') ORDER BY conname");
-        assert_eq!(valid, [format!("Bool({})", start == 8), "Bool(true)".to_string()], "from {start}");
+        assert_eq!(valid, [format!("Bool({})", start == 9), "Bool(true)".to_string()], "from {start}");
     }
 }
 
@@ -1552,6 +1552,48 @@ fn a_table_that_stays_on_its_classs_order_is_not_told_to_update_its_rows() {
         s.query(&format!("UPDATE {t} SET d = d")).unwrap();
         let first = if update { r#"Text("B b")"# } else { r#"Text("b")"# };
         assert_eq!(rows(&mut s, &format!("SELECT string_agg(d, ' ' ORDER BY d COLLATE \"C\") FROM {t}_1")), [first], "{t}");
+    }
+}
+
+/// Format 9: a hash partitioned table by a made operator class has its rows where the class's function puts them under the key's collation.
+/// One whose rows a build before put elsewhere is read whole, and its new rows go where the build before had put them; one whose rows lie
+/// right is pruned. (The function is replaced under the tables: what it was is how the build before called it.)
+#[test]
+fn hash_partitions_by_a_made_class_are_looked_at() {
+    for start in [5, 7, 8] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        let hash = |inside: &str| format!("CREATE OR REPLACE FUNCTION h(text, bigint) RETURNS bigint LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT hashtextextended($1 {inside}, $2) $$");
+        s.query("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").unwrap();
+        s.query(&hash("COLLATE \"C\"")).unwrap();
+        s.query("CREATE OPERATOR CLASS k_h FOR TYPE text USING hash AS OPERATOR 1 =, FUNCTION 2 h(text, bigint)").unwrap();
+        for (t, coll) in [("torn", "COLLATE ci"), ("empty", "COLLATE ci"), ("plain", "")] {
+            s.query(&format!("CREATE TABLE {t} (d text {coll}, n int) PARTITION BY HASH (d k_h)")).unwrap();
+            for r in 0..4 {
+                s.query(&format!("CREATE TABLE {t}{r} PARTITION OF {t} FOR VALUES WITH (MODULUS 4, REMAINDER {r})")).unwrap();
+            }
+            if t != "empty" {
+                s.query(&format!("INSERT INTO {t} SELECT chr(97 + x % 26 - 32 * (x / 26)), x FROM generate_series(0, 51) x")).unwrap();
+            }
+        }
+        s.query(&hash("")).unwrap();
+        drop(s);
+        engine.set_index_key_format_for_test("postgres", start).unwrap();
+        engine.shutdown();
+        drop(engine);
+        let engine = open(dir.path());
+        let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+        s.query("INSERT INTO empty SELECT * FROM torn").unwrap();
+        s.query("INSERT INTO torn VALUES ('Q', 99)").unwrap();
+        for (t, found) in [("torn", 2), ("empty", 2), ("plain", 1)] {
+            for letter in ["a", "G", "k", "T", "z"] {
+                assert_eq!(rows(&mut s, &format!("SELECT count(*) FROM {t} WHERE d = '{letter}'")), [format!("Int8({found})")], "{t} {letter} from {start}");
+            }
+        }
+        assert_eq!(rows(&mut s, "SELECT count(*) FROM torn WHERE d = 'q'"), ["Int8(3)"], "from {start}");
+        let mut read = |t: &str| rows(&mut s, &format!("EXPLAIN (COSTS OFF) SELECT * FROM {t} WHERE d = 'a'")).iter().filter(|l| l.contains("Seq Scan")).count();
+        assert_eq!((read("torn"), read("empty"), read("plain")), (4, 1, 1), "from {start}");
     }
 }
 

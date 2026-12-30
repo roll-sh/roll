@@ -35,8 +35,8 @@ use std::sync::Arc;
 /// what their names mean (`binder::decisions`, `old_defs`), which no older build can read. (Set by
 /// the first commit of that upgrade: a database it isn't begun in still opens in the build before.)
 /// Format 8 says of index key format 6 what format 6 says of 5, format 9 of index key
-/// format 7, and format 10 of index key format 8.
-pub const CATALOG_FORMAT: u32 = 10;
+/// format 7, format 10 of index key format 8, and format 11 of index key format 9.
+pub const CATALOG_FORMAT: u32 = 11;
 
 /// The first format whose records are laid out as this build's.
 pub const RECORDS_FORMAT: u32 = 5;

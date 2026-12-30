@@ -3747,11 +3747,9 @@ fn hash_partition_check(a: &[Value], c: &FnCtx, variadic: Option<&T>) -> Result<
         let k = if variadic.is_some() { 0 } else { i };
         let x = match cat.hash_support_fn(&t, k) {
             Some(f) => {
-                let rows = crate::plpgsql::call_function(
-                    c.exec,
-                    &f,
-                    vec![v.clone(), Value::Int8(crate::types::hash::PARTITION_SEED as i64)],
-                )?;
+                let under = crate::catalog::partition::hash_collation(&cat, &t, k);
+                let args = vec![v.clone(), Value::Int8(crate::types::hash::PARTITION_SEED as i64)];
+                let rows = crate::plpgsql::call_function_coll(c.exec, &f, args, under.as_deref())?;
                 rows.first()
                     .and_then(|r| r.first())
                     .and_then(Value::as_i64)

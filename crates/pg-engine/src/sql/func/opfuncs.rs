@@ -501,7 +501,7 @@ pub(crate) fn operator_of(name: &str) -> Option<&'static str> {
 /// took no collation, or gave the other one of two equal strings.
 pub(crate) fn recollated_by_name(name: &str) -> bool {
     operator_of(name).is_some()
-        || matches!(name, "text_larger" | "text_smaller" | "bpchar_larger" | "bpchar_smaller" | "array_larger" | "array_smaller" | "btarraycmp")
+        || matches!(name, "text_larger" | "text_smaller" | "bpchar_larger" | "bpchar_smaller" | "array_larger" | "array_smaller" | "btarraycmp" | "hashbpchar" | "hashbpcharextended")
 }
 
 pub fn register(r: &mut Registry) {
