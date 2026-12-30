@@ -1803,23 +1803,25 @@ mod tests {
             if lost {
                 write_back(&dir.path().join("base").join(db.to_string()), &before);
             }
-            // (Who waits as it is found out.)
-            let (engine, (tell, told)) = (e.clone(), std::sync::mpsc::channel());
-            std::thread::spawn(move || {
+            // (Who waits as it is found out. One that is to be let go has the time that opening the database takes on a busy
+            // machine, one that isn't may give up before it is.)
+            let stays = matches!((finish, lost), ("PREPARE TRANSACTION", false) | ("COMMIT PREPARED" | "ROLLBACK PREPARED", true));
+            let (engine, limit) = (e.clone(), if stays { 600 } else { 120_000 });
+            let waiter = std::thread::spawn(move || {
                 let mut s = engine.connect(7, "two", "postgres", "t").unwrap();
-                s.query("CREATE TABLE w (i int); SET lock_timeout = 600").unwrap();
-                tell.send(code_of(&mut s, "GRANT SELECT ON w TO r"))
+                s.query(&format!("CREATE TABLE w (i int); SET lock_timeout = {limit}")).unwrap();
+                code_of(&mut s, "GRANT SELECT ON w TO r")
             });
-            while get(&mut two, "SELECT count(*) FROM pg_locks WHERE NOT granted AND pid = 7") == "0" {
+            while !waiter.is_finished() && get(&mut two, "SELECT count(*) FROM pg_locks WHERE NOT granted AND pid = 7") == "0" {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             known(&two, db);
-            let waited = told.recv().unwrap();
+            let waited = waiter.join().unwrap();
             let got = code_of(&mut two, "GRANT SELECT ON u TO r");
             let p = prepared(&mut two, "p");
             let gone = get(&mut two, "SELECT count(*) FROM pg_roles WHERE rolname = 'r'") == "0";
             assert_eq!((waited, got, p, gone), match (finish, lost) {
-                ("PREPARE TRANSACTION", false) | ("COMMIT PREPARED" | "ROLLBACK PREPARED", true) => ("55P03", "55P03", true, false),
+                _ if stays => ("55P03", "55P03", true, false),
                 ("COMMIT PREPARED", false) => ("42704", "42704", false, true),
                 _ => ("", "", false, false),
             }, "{at}");
