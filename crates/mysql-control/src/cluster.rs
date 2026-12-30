@@ -429,10 +429,12 @@ impl Front {
                 t.leaving.cancelled().await;
                 let soon = async {
                     t.soon.cancelled().await;
-                    talk.rests(Duration::ZERO, Duration::ZERO, link).await
+                    // (It has to hit the moment between an answer and the next command. The more there are the less often each looks.)
+                    let look = Duration::from_millis(1 + t.count.load(SeqCst) as u64 / 200);
+                    talk.rests(Duration::ZERO, Duration::ZERO, look, link).await
                 };
                 tokio::select! {
-                    () = talk.rests(cfg.idle_grace, cfg.spread, link) => {}
+                    () = talk.rests(cfg.idle_grace, cfg.spread, LOOK_IN, link) => {}
                     () = soon => {}
                 }
             } => {}
@@ -483,6 +485,8 @@ fn some_of(long: Duration) -> Duration {
 /// How often it's looked whether somebody is still there: a node that owes an answer, a client that hasn't
 /// acknowledged its own, a node that clients came by. That asks nobody.
 const LOOK: Duration = Duration::from_secs(2);
+/// How often it's looked whether somebody still waits for an answer, on a connection of a node that stops.
+const LOOK_IN: Duration = Duration::from_millis(50);
 /// So long after an owner's last byte its answer counts as whole. (What passes isn't read: its next part
 /// may be on its way.)
 const WHOLE: Duration = Duration::from_secs(30);
@@ -544,13 +548,12 @@ impl Talk {
     /// its answer), and nothing was said for `silent` (it may be in a transaction), and then some time of `spread`, so that not
     /// all come back at once. An owner that pauses for longer than that in the middle of an answer can't be told from one that
     /// is done: what passes isn't read.
-    async fn rests(&self, silent: Duration, spread: Duration, client: &Link) {
+    /// `look`: so often while somebody waits.
+    async fn rests(&self, silent: Duration, spread: Duration, look: Duration, client: &Link) {
         loop {
             let (waits, since) = *self.last.lock();
             let waits = waits || client.heard() == Heard::Waiting;
             if waits || since.elapsed() < silent {
-                // (Who has no time left for silence has to hit the moment between an answer and the next command.)
-                let look = Duration::from_millis(if silent.is_zero() { 1 } else { 50 });
                 tokio::time::sleep(if waits { look } else { silent.saturating_sub(since.elapsed()) }).await;
                 continue;
             }
@@ -650,11 +653,11 @@ mod tests {
         let has = Arc::new(Mutex::new(Heard::Waiting));
         let (talk, link) = (Talk::new(), Link::new({ let has = has.clone(); move || *has.lock() }, || false));
         let silent = Duration::from_millis(50);
-        assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, &link)).await.is_err(), "it asked, and hasn't been answered");
+        assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, LOOK_IN, &link)).await.is_err(), "it asked, and hasn't been answered");
         talk.says(false);
-        assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, &link)).await.is_err(), "the answer is on its way");
+        assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, LOOK_IN, &link)).await.is_err(), "the answer is on its way");
         *has.lock() = Heard::All;
-        tokio::time::timeout(Duration::from_secs(5), talk.rests(silent, Duration::ZERO, &link)).await.expect("it has all of it");
+        tokio::time::timeout(Duration::from_secs(5), talk.rests(silent, Duration::ZERO, LOOK_IN, &link)).await.expect("it has all of it");
     }
 
     /// An idle client whose database's node is gone hears of it then, not at its next command. And an
