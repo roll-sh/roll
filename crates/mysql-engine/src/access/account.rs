@@ -494,10 +494,34 @@ pub fn managed(m: &Managed) -> Account {
 pub struct Accounts {
     db: Db,
     directory: Option<Arc<dyn Directory>>,
-    known: Mutex<Option<Arc<Known>>>,
-    version: AtomicU64,
+    read: Arc<Read>,
     /// One statement changes accounts at a time.
     turn: tokio::sync::Mutex<()>,
+}
+
+/// What was read, and is as it's stored until a change of it is.
+struct Read {
+    known: Mutex<Option<Arc<Known>>>,
+    version: AtomicU64,
+}
+
+/// A change's commit has this, and lets go of it as soon as others see it, also if nobody waits for that any more: a right that was
+/// taken away is gone then. After an error too: whether it was stored isn't sure.
+struct Forgets(Arc<Read>);
+
+impl Drop for Forgets {
+    fn drop(&mut self) {
+        self.0.forget();
+    }
+}
+
+impl Read {
+    fn forget(&self) {
+        // (Both under the lock: whoever puts a list there looks whether it is still what was read.)
+        let mut known = self.known.lock().unwrap();
+        self.version.fetch_add(1, Ordering::AcqRel);
+        *known = None;
+    }
 }
 
 fn key(who: &Who) -> Vec<u8> {
@@ -510,7 +534,7 @@ fn broken(e: serde_json::Error) -> Error {
 
 impl Accounts {
     pub fn new(db: Db, directory: Option<Arc<dyn Directory>>) -> Accounts {
-        Accounts { db, directory, known: Mutex::default(), version: AtomicU64::new(1), turn: tokio::sync::Mutex::default() }
+        Accounts { db, directory, read: Arc::new(Read { known: Mutex::default(), version: AtomicU64::new(1) }), turn: tokio::sync::Mutex::default() }
     }
 
     /// Is there somebody to keep passwords?
@@ -520,19 +544,16 @@ impl Accounts {
 
     /// Moves with every change.
     pub fn version(&self) -> u64 {
-        self.version.load(Ordering::Acquire)
+        self.read.version.load(Ordering::Acquire)
     }
 
     /// The control plane's users changed, or what is known may be wrong: read again when next asked.
     pub fn forget(&self) {
-        // (Both under the lock: whoever puts a list there looks whether it is still what was read.)
-        let mut known = self.known.lock().unwrap();
-        self.version.fetch_add(1, Ordering::AcqRel);
-        *known = None;
+        self.read.forget();
     }
 
     pub async fn known(&self) -> Result<Arc<Known>> {
-        if let Some(k) = &*self.known.lock().unwrap() {
+        if let Some(k) = &*self.read.known.lock().unwrap() {
             return Ok(k.clone());
         }
         let _turn = self.turn.lock().await;
@@ -542,7 +563,7 @@ impl Accounts {
     /// With the turn.
     async fn load(&self) -> Result<Arc<Known>> {
         loop {
-            if let Some(k) = &*self.known.lock().unwrap() {
+            if let Some(k) = &*self.read.known.lock().unwrap() {
                 return Ok(k.clone());
             }
             let version = self.version();
@@ -587,7 +608,7 @@ impl Accounts {
                 known.accounts.insert(a.who.clone(), a.into());
             }
             let known = Arc::new(known);
-            let mut at = self.known.lock().unwrap();
+            let mut at = self.read.known.lock().unwrap();
             // Somebody said meanwhile that it changed: once more.
             if self.version() == version {
                 *at = Some(known.clone());
@@ -689,17 +710,15 @@ impl Draft<'_> {
                 d.put(l).await?;
             }
         }
-        if let Err(e) = tx.commit().await {
-            // Whether it was stored isn't sure.
-            self.accounts.forget();
-            return Err(from_store(e));
-        }
+        tx.commit_holding(Forgets(self.accounts.read.clone())).await.map_err(from_store)?;
         {
-            let mut known = self.accounts.known.lock().unwrap();
-            let before = self.accounts.version.fetch_add(1, Ordering::AcqRel);
-            self.new.version = before + 1;
+            let mut known = self.accounts.read.known.lock().unwrap();
+            let version = self.accounts.version();
             // A user of the API may be gone since the old list was read, and the new one was made of it.
-            *known = (before == self.old.version).then(|| Arc::new(self.new));
+            if version == self.old.version + 1 {
+                self.new.version = version;
+                *known = Some(Arc::new(self.new));
+            }
         }
         if let Some(d) = &self.accounts.directory {
             for id in gone {
