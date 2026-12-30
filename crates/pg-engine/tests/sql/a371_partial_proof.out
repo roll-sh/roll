@@ -1,0 +1,263 @@
+> SET enable_seqscan = off
+-- SET
+
+> SET enable_bitmapscan = off
+-- SET
+
+> CREATE TYPE mood AS ENUM ('zz', 'mm', 'aa')
+-- CREATE TYPE
+
+> CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
+-- CREATE COLLATION
+
+> CREATE TYPE txr AS RANGE (subtype = text, collation = "en-x-icu")
+-- CREATE TYPE
+
+> CREATE TYPE ct AS (a text COLLATE "en-x-icu", b int)
+-- CREATE TYPE
+
+> CREATE TABLE pp(v int, d text COLLATE "en-x-icu", b text COLLATE "C", k text COLLATE ci, c char(4), m mood, r txr, a text[] COLLATE "en-x-icu", w ct)
+-- CREATE TABLE
+
+> INSERT INTO pp SELECT x, w, w, w, w, (ARRAY['zz','mm','aa'])[1+x%3]::mood, txr(w, NULL), ARRAY[w], ROW(w, 1)::ct
+>   FROM (SELECT x, (ARRAY['a','A','b','B','_x','e','Z','z'])[1+x%8] || x%3 w FROM generate_series(1, 48) x) y
+-- INSERT 0 48
+
+> CREATE INDEX pp_d ON pp(v) WHERE d < 'a'
+-- CREATE INDEX
+
+> SELECT count(*) FROM pp WHERE d = 'A1'
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM pp WHERE d < 'Z'
+count:int8
+36
+-- SELECT 1
+
+> SELECT count(*) FROM pp WHERE d = '_x1'
+count:int8
+2
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT v FROM pp WHERE d = 'A1'
+QUERY PLAN:text
+Seq Scan on pp
+  Disabled: true
+  Filter: (d = 'A1'::text)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT v FROM pp WHERE d = '_x1'
+QUERY PLAN:text
+Index Scan using pp_d on pp
+  Filter: (d = '_x1'::text)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT v FROM pp WHERE d < '_x1' COLLATE "C"
+QUERY PLAN:text
+Seq Scan on pp
+  Disabled: true
+  Filter: (d < '_x1'::text COLLATE "C")
+-- EXPLAIN
+
+> DROP INDEX pp_d
+-- DROP INDEX
+
+> CREATE INDEX pp_b ON pp(v) WHERE b < 'a'
+-- CREATE INDEX
+
+> SELECT count(*) FROM pp WHERE b = 'A1'
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM pp WHERE b COLLATE "en-x-icu" < 'a'
+count:int8
+6
+-- SELECT 1
+
+> SELECT count(*) FROM pp WHERE b COLLATE "en-x-icu" <= 'A0'
+count:int8
+10
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT v FROM pp WHERE b = 'A1'
+QUERY PLAN:text
+Index Scan using pp_b on pp
+  Filter: (b = 'A1'::text)
+-- EXPLAIN
+
+> DROP INDEX pp_b
+-- DROP INDEX
+
+> CREATE INDEX pp_k ON pp(v) WHERE k < 'a1'
+-- CREATE INDEX
+
+> SELECT count(*) FROM pp WHERE k = 'A1'
+count:int8
+4
+-- SELECT 1
+
+> SELECT count(*) FROM pp WHERE k <= 'A1'
+count:int8
+14
+-- SELECT 1
+
+> DROP INDEX pp_k
+-- DROP INDEX
+
+> CREATE INDEX pp_k ON pp(v) WHERE k = 'a1'
+-- CREATE INDEX
+
+> SELECT count(*) FROM pp WHERE k = 'A1'
+count:int8
+4
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT v FROM pp WHERE k = 'A1'
+QUERY PLAN:text
+Index Only Scan using pp_k on pp
+-- EXPLAIN
+
+> DROP INDEX pp_k
+-- DROP INDEX
+
+> CREATE INDEX pp_c ON pp(v) WHERE c < 'a1  '
+-- CREATE INDEX
+
+> SELECT count(*) FROM pp WHERE c = 'a1'
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM pp WHERE c <= 'a1'
+count:int8
+28
+-- SELECT 1
+
+> DROP INDEX pp_c
+-- DROP INDEX
+
+> CREATE INDEX pp_m ON pp(v) WHERE m < 'aa'
+-- CREATE INDEX
+
+> SELECT count(*) FROM pp WHERE m = 'mm'
+count:int8
+16
+-- SELECT 1
+
+> SELECT count(*) FROM pp WHERE m <= 'aa'
+count:int8
+48
+-- SELECT 1
+
+> SELECT count(*) FROM pp WHERE m IN ('zz', 'mm')
+count:int8
+32
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT v FROM pp WHERE m = 'mm'
+QUERY PLAN:text
+Index Scan using pp_m on pp
+  Filter: (m = 'mm'::mood)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT v FROM pp WHERE m <= 'aa'
+QUERY PLAN:text
+Seq Scan on pp
+  Disabled: true
+  Filter: (m <= 'aa'::mood)
+-- EXPLAIN
+
+> DROP INDEX pp_m
+-- DROP INDEX
+
+> CREATE INDEX pp_r ON pp(v) WHERE r < txr('a', NULL)
+-- CREATE INDEX
+
+> SELECT count(*) FROM pp WHERE r = txr('A1', NULL)
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM pp WHERE r < txr('Z', NULL)
+count:int8
+36
+-- SELECT 1
+
+> DROP INDEX pp_r
+-- DROP INDEX
+
+> CREATE INDEX pp_a ON pp(v) WHERE a < '{a}'
+-- CREATE INDEX
+
+> SELECT count(*) FROM pp WHERE a = '{A1}'
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM pp WHERE a < '{Z}'
+count:int8
+36
+-- SELECT 1
+
+> DROP INDEX pp_a
+-- DROP INDEX
+
+> CREATE INDEX pp_w ON pp(v) WHERE w < ROW('a', 1)::ct
+-- CREATE INDEX
+
+> SELECT count(*) FROM pp WHERE w = ROW('A1', 1)::ct
+count:int8
+2
+-- SELECT 1
+
+> SELECT count(*) FROM pp WHERE w < ROW('Z', 1)::ct
+count:int8
+36
+-- SELECT 1
+
+> DROP INDEX pp_w
+-- DROP INDEX
+
+> CREATE TABLE oc(v int, m mood, d text COLLATE "en-x-icu")
+-- CREATE TABLE
+
+> CREATE UNIQUE INDEX oc_m ON oc(v) WHERE m < 'aa'
+-- CREATE INDEX
+
+> INSERT INTO oc VALUES (1, 'zz', 'x')
+-- INSERT 0 1
+
+> INSERT INTO oc VALUES (1, 'mm', 'y') ON CONFLICT (v) WHERE m = 'mm' DO UPDATE SET d = 'updated' RETURNING *
+v:int4 | m:user | d:text
+1 | zz | updated
+-- INSERT 0 1
+
+> INSERT INTO oc VALUES (1, 'aa', 'y') ON CONFLICT (v) WHERE m <= 'aa' DO NOTHING RETURNING *
+ERROR 42P10: there is no unique or exclusion constraint matching the ON CONFLICT specification
+
+> DROP INDEX oc_m
+-- DROP INDEX
+
+> CREATE UNIQUE INDEX oc_d ON oc(v) WHERE d < 'a'
+-- CREATE INDEX
+
+> INSERT INTO oc VALUES (2, 'zz', 'A') ON CONFLICT (v) WHERE d = 'A' DO NOTHING RETURNING *
+ERROR 42P10: there is no unique or exclusion constraint matching the ON CONFLICT specification
+
+> INSERT INTO oc VALUES (2, 'zz', '_x') ON CONFLICT (v) WHERE d = '_x' DO NOTHING RETURNING *
+v:int4 | m:user | d:text
+2 | zz | _x
+-- INSERT 0 1
+
+> DROP TABLE pp, oc
+-- DROP TABLE
+
+> DROP TYPE mood, txr, ct
+-- DROP TYPE
+
+> DROP COLLATION ci
+-- DROP COLLATION
+

@@ -1755,7 +1755,9 @@ fn implies(q: &Expr, p: &Expr) -> bool {
     if pv.is_null() || qv.is_null() {
         return false;
     }
-    let o = crate::exec::agg::cmp_rows(std::slice::from_ref(qv), std::slice::from_ref(pv));
+    let Some(o) = proof_order(q, p, qv, pv) else {
+        return false;
+    };
     use Ordering::*;
     // q: x qop qv; p: x pop pv. Does every x satisfying q satisfy p?
     match (qop, pop) {
@@ -1775,6 +1777,36 @@ fn implies(q: &Expr, p: &Expr) -> bool {
         (">=", "<>") => o == Greater,
         _ => false,
     }
+}
+
+/// How the constant `qv` of clause `q` compares to `pv` of predicate `p` as their operators compare them (operator_predicate_proof runs one
+/// of the family on the two): under the collation, which is the same for both or nothing is proved, an enum's labels by their places, a
+/// bpchar without its trailing spaces. None: not known, of an operator or a type that is made.
+fn proof_order(q: &Expr, p: &Expr, qv: &Value, pv: &Value) -> Option<Ordering> {
+    use crate::sql::binder::refute::blank_padded;
+    let (Expr::Call(qd, qa, _), Expr::Call(pd, pa, _)) = (q, p) else {
+        return None;
+    };
+    let made = |d: &FuncDef, args: &[Expr]| {
+        d.oid >= crate::catalog::FIRST_USER_OID || args.iter().any(|a| matches!(a, Expr::Const(Value::Text(_), t) if !t.is_string() && !matches!(t, DataType::Enum(..))))
+    };
+    if made(qd, qa) || made(pd, pa) {
+        return None;
+    }
+    let coll = match (&qd.coll, &pd.coll) {
+        (None, None) => None,
+        (Some(a), Some(b)) if a.oid == b.oid && a.name == b.name => Some(a),
+        _ => return None,
+    };
+    let trimmed = |v: &Value| match v {
+        Value::Text(t) => Value::text(crate::types::text::bpchar_trim(t)),
+        v => v.clone(),
+    };
+    let order = |a: &Value, b: &Value| match coll {
+        Some(c) => crate::types::collation::cmp_values(c, a, b),
+        None => a.cmp_total(b),
+    };
+    Some(if blank_padded(q) || blank_padded(p) { order(&trimmed(qv), &trimmed(pv)) } else { order(qv, pv) })
 }
 
 /// `x op const` (commuted when the constant is on the left).
