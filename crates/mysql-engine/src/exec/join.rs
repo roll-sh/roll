@@ -1,6 +1,6 @@
 //! Joins: by looking up each left row's matches, and by a hash table of the right side.
 
-use super::many::Many;
+use super::many::Held;
 use super::spill::{Parts, Run, RunReader};
 use super::work::{Budget, Charge, row_size};
 use super::{BATCH, BATCH_BYTES, Block, Cursor, Cx, key_part};
@@ -95,8 +95,7 @@ pub struct Hash {
     rows: VecDeque<(Vec<u8>, Row)>,
     /// The one that is being: how many right rows of its key it was put beside, and whether one matched.
     at: Option<(Vec<u8>, Row, usize, bool)>,
-    table: Many<Vec<Row>>,
-    charge: Charge,
+    table: Held<Vec<Row>>,
     /// The slots the right side fills.
     slots: Vec<Range<usize>>,
     level: u32,
@@ -110,8 +109,7 @@ const DEEPEST: u32 = 5;
 
 /// Right rows on their way into the table, or onto disk.
 struct Build {
-    table: Many<Vec<Row>>,
-    charge: Charge,
+    table: Held<Vec<Row>>,
     parts: Option<Parts>,
     level: u32,
 }
@@ -121,18 +119,18 @@ impl Build {
         if let Some(p) = &mut self.parts {
             return p.push(&key, &[&[Value::bytes(key.clone())], &row]).await;
         }
-        self.charge.keep(&mut row)?;
-        self.charge.add(key.len() + 48)?;
+        self.table.charge.keep(&mut row)?;
+        self.table.charge.add(key.len() + 48)?;
         self.table.or_default(key).push(row);
-        if self.charge.is_full() && self.level < DEEPEST {
-            let mut parts = Parts::new(&self.charge.budget, self.level);
+        if self.table.charge.is_full() && self.level < DEEPEST {
+            let mut parts = Parts::new(&self.table.charge.budget, self.level);
             for (key, rows) in self.table.take() {
                 let head = [Value::bytes(key.clone())];
                 for r in rows {
                     parts.push(&key, &[&head, &r]).await?;
                 }
             }
-            self.charge.clear();
+            self.table.charge.clear();
             self.parts = Some(parts);
         }
         Ok(())
@@ -150,7 +148,7 @@ impl Hash {
     pub(super) async fn new(left: Cursor, mut right: Cursor, keys: &[HashKey], cx: &mut Cx<'_>, block: &mut Block) -> Result<Hash> {
         let mut slots = Vec::new();
         filled(&right.node, &mut slots);
-        let mut b = Build { table: Many::default(), charge: cx.charge(), parts: None, level: 0 };
+        let mut b = Build { table: Held::new(cx.charge()), parts: None, level: 0 };
         while let Some(rows) = right.next(cx, block).await? {
             cx.killer.check()?;
             for r in rows {
@@ -160,7 +158,7 @@ impl Hash {
             }
         }
         let mut h = Hash {
-            budget: cx.budget.clone(), probe: Probe::Input(left), rows: VecDeque::new(), at: None, table: Many::default(), charge: cx.charge(),
+            budget: cx.budget.clone(), probe: Probe::Input(left), rows: VecDeque::new(), at: None, table: Held::new(cx.charge()),
             slots, level: 0, split: None, pieces: Vec::new(),
         };
         h.take(b).await?;
@@ -168,7 +166,7 @@ impl Hash {
     }
 
     async fn take(&mut self, b: Build) -> Result<()> {
-        (self.table, self.charge, self.level) = (b.table, b.charge, b.level);
+        (self.table, self.level) = (b.table, b.level);
         self.split = match b.parts {
             Some(p) => Some((p.finish().await?, Parts::new(&self.budget, b.level))),
             None => None,
@@ -210,10 +208,9 @@ impl Hash {
                     // A piece without left rows gives nothing in any of our joins.
                     self.pieces.extend(right.into_iter().zip(left).filter_map(|(r, l)| Some((level, r, l?))));
                 }
-                self.table.clear();
-                self.charge.clear();
+                self.table.empty().await;
                 let Some((level, right, left)) = self.pieces.pop() else { return Ok(false) };
-                let mut b = Build { table: Many::default(), charge: Charge::new(&self.budget), parts: None, level };
+                let mut b = Build { table: Held::new(Charge::new(&self.budget)), parts: None, level };
                 if let Some(right) = right {
                     let mut right = right.read();
                     while let Some(row) = right.next().await? {

@@ -1,10 +1,16 @@
 //! What a statement keeps by a key, of which there may be very many: DISTINCT, groups, the table of a join. One hash table grows and goes in
-//! one piece, and with 200,000 keys that holds up everybody on its thread for 0.1 s. So a large one is many small ones, and is let go of
-//! where it holds up nobody. (A small one is a `HashMap` as ever.)
+//! one piece, and with 200,000 keys that holds up everybody on its thread for 0.1 s. So a large one is many small ones, which are let go of
+//! by turns with others. (A small one is a `HashMap` as ever.)
 
+use super::SLICE;
+use super::work::Charge;
+use crate::api::Killer;
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::ops::{Deref, DerefMut};
+use std::sync::Mutex;
+use std::time::Instant;
 
 type Piece<V> = HashMap<Vec<u8>, V, RandomState>;
 
@@ -100,8 +106,11 @@ impl<V: Send + 'static> Many<V> {
         pieces.into_iter().chain([one]).flatten()
     }
 
-    pub fn clear(&mut self) {
-        *self = Many::default();
+    /// Drop it, a large one by turns with others.
+    pub async fn let_go(self) {
+        if let Many::Pieces(p) = self {
+            in_turns(p.into_iter().map(drop)).await;
+        }
     }
 }
 
@@ -110,11 +119,85 @@ fn place(hasher: &RandomState, key: &[u8]) -> usize {
     (hasher.hash_one(key) >> 40) as usize % PIECES
 }
 
-impl<V: Send + 'static> Drop for Many<V> {
+/// The same with the memory it takes. Dropped, a large one stays with its statement, which lets go of it in small parts ([`Killer::lets_go`]).
+pub struct Held<V: Send + 'static> {
+    many: Many<V>,
+    pub charge: Charge,
+}
+
+impl<V: Send + 'static> Held<V> {
+    pub fn new(charge: Charge) -> Held<V> {
+        Held { many: Many::default(), charge }
+    }
+
+    /// Let go of all there is, now.
+    pub async fn empty(&mut self) {
+        std::mem::take(&mut self.many).let_go().await;
+        self.charge.clear();
+    }
+}
+
+impl<V: Send + 'static> Deref for Held<V> {
+    type Target = Many<V>;
+
+    fn deref(&self) -> &Many<V> {
+        &self.many
+    }
+}
+
+impl<V: Send + 'static> DerefMut for Held<V> {
+    fn deref_mut(&mut self) -> &mut Many<V> {
+        &mut self.many
+    }
+}
+
+impl<V: Send + 'static> Drop for Held<V> {
     fn drop(&mut self) {
-        if let Many::Pieces(p) = self && !p.is_empty() && let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let pieces = std::mem::take(p);
-            runtime.spawn_blocking(move || drop(pieces));
+        if let Many::Pieces(p) = std::mem::take(&mut self.many) {
+            self.charge.stays(p.into_iter().map(drop));
+        }
+    }
+}
+
+/// What a statement needs no more, each with the memory it takes until it's gone. A part of it goes with each `next`.
+#[derive(Default)]
+pub struct Left(Mutex<Vec<(Box<dyn Iterator<Item = ()> + Send>, Charge)>>);
+
+impl Left {
+    pub fn clear(&self) {
+        let all = std::mem::take(&mut *self.0.lock().unwrap());
+        drop(all);
+    }
+}
+
+impl Charge {
+    /// What this was for goes later, in these parts, and stays counted until then.
+    pub fn stays(&mut self, parts: impl Iterator<Item = ()> + Send + 'static) {
+        let its = std::mem::replace(self, Charge::new(&self.budget));
+        let killer = its.budget.killer.clone();
+        killer.left().0.lock().unwrap().push((Box::new(parts), its));
+    }
+}
+
+impl Killer {
+    fn next_left(&self) -> Option<(Box<dyn Iterator<Item = ()> + Send>, Charge)> {
+        self.left().0.lock().unwrap().pop()
+    }
+
+    /// Let go of what the statement needs no more, by turns with others.
+    pub(crate) async fn lets_go(&self) {
+        while let Some((parts, _charge)) = self.next_left() {
+            in_turns(parts).await;
+        }
+    }
+}
+
+async fn in_turns(parts: impl Iterator<Item = ()>) {
+    let mut since = Instant::now();
+    for () in parts {
+        if since.elapsed() >= SLICE {
+            tokio::task::yield_now().await;
+            since = Instant::now();
         }
     }
 }

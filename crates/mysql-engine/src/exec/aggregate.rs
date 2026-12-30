@@ -4,7 +4,7 @@
 //! When memory is full, the groups there are go on; rows of others are split by the hash of their
 //! key onto disk, and grouped piece by piece after the rest.
 
-use super::many::Many;
+use super::many::{Held, Many};
 use super::spill::{Parts, Run};
 use super::work::{Budget, Charge, own_short};
 use super::{BATCH, one_key, row_key};
@@ -22,7 +22,7 @@ pub struct Grouping {
     /// WITH ROLLUP: a row counts for its group, for that of its first keys, and so on to that of all.
     /// Its groups are given in the keys' order, so they stay in memory.
     rollup: bool,
-    by_key: Many<usize>,
+    by_key: Held<usize>,
     /// In the order they were met: how many of the keys count, the keys, and the aggregates.
     groups: Vec<Group>,
     charge: Charge,
@@ -49,7 +49,7 @@ pub struct Collected {
 impl Grouping {
     pub fn new(keys: &[Expr], aggregates: &[Aggregate], rollup: bool, budget: &Arc<Budget>) -> Grouping {
         let mut g = Grouping {
-            budget: budget.clone(), keys: keys.iter().map(|k| k.ty.clone()).collect(), rollup, by_key: Many::default(), groups: Vec::new(),
+            budget: budget.clone(), keys: keys.iter().map(|k| k.ty.clone()).collect(), rollup, by_key: Held::new(Charge::new(budget)), groups: Vec::new(),
             charge: Charge::new(budget), level: 0, later: None, pieces: Vec::new(), out: None,
         };
         // Without GROUP BY there is one group, of no rows too.
@@ -80,7 +80,7 @@ impl Grouping {
             return later.push(&bytes, &parts).await;
         }
         self.put(self.keys.len(), bytes, key, args, aggregates, env)?;
-        if self.later.is_none() && !self.rollup && !self.keys.is_empty() && self.charge.is_full() {
+        if self.later.is_none() && !self.rollup && !self.keys.is_empty() && (self.charge.is_full() || self.by_key.charge.is_full()) {
             self.later = Some(Parts::new(&self.budget, self.level));
         }
         Ok(())
@@ -91,7 +91,8 @@ impl Grouping {
             Some(at) => *at,
             None => {
                 self.charge.keep(&mut key)?;
-                self.charge.add(bytes.len() + 64 + aggregates.len() * size_of::<Collected>())?;
+                self.charge.add(aggregates.len() * size_of::<Collected>())?;
+                self.by_key.charge.add(bytes.len() + 64)?;
                 self.by_key.insert(bytes, self.groups.len());
                 self.groups.push((level, key, aggregates.iter().map(Collected::new).collect()));
                 self.groups.len() - 1
@@ -111,7 +112,10 @@ impl Grouping {
                 for (level, mut row, collected) in out.by_ref().take(BATCH) {
                     *given += 1;
                     env.row = *given;
-                    for (c, a) in collected.into_iter().zip(aggregates) {
+                    for (mut c, a) in collected.into_iter().zip(aggregates) {
+                        if let Some(seen) = c.seen.take() {
+                            seen.let_go().await;
+                        }
                         row.push(match &a.grouping[..] {
                             [] => c.finish(a, env)?,
                             keys => Value::Int(keys.iter().fold(0, |bits, k| bits << 1 | (*k >= level) as i64)),
@@ -137,12 +141,12 @@ impl Grouping {
                     self.add(key, args, aggregates, env).await?;
                 }
             }
+            self.by_key.empty().await;
             self.out = Some((0, self.finish(env)?.into_iter()));
         }
     }
 
     fn finish(&mut self, env: &mut Env) -> Result<Vec<Group>> {
-        self.by_key.clear();
         let mut groups = std::mem::take(&mut self.groups);
         if self.rollup {
             // In the keys' order, and a sum after the groups it sums.

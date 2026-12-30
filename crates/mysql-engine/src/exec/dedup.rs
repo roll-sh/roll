@@ -1,7 +1,7 @@
 //! Rows each once: DISTINCT, and UNION. What doesn't fit in memory is split by its hash and gone
 //! through piece by piece after the rest.
 
-use super::many::Many;
+use super::many::Held;
 use super::spill::{Parts, Run, RunReader};
 use super::work::{Budget, Charge, row_size};
 use super::{BATCH, BATCH_BYTES};
@@ -10,8 +10,7 @@ use std::sync::Arc;
 
 pub struct Dedup {
     budget: Arc<Budget>,
-    seen: Many<()>,
-    charge: Charge,
+    seen: Held<()>,
     level: u32,
     /// Keys that weren't seen go there from when memory is full: whether they are new is found later.
     later: Option<Parts>,
@@ -22,7 +21,7 @@ pub struct Dedup {
 
 impl Dedup {
     pub fn new(budget: &Arc<Budget>) -> Dedup {
-        Dedup { budget: budget.clone(), seen: Many::default(), charge: Charge::new(budget), level: 0, later: None, pieces: Vec::new(), piece: None }
+        Dedup { budget: budget.clone(), seen: Held::new(Charge::new(budget)), level: 0, later: None, pieces: Vec::new(), piece: None }
     }
 
     /// The row back when it's a new one. `None`: it was there, or will come out of [`Dedup::rest`].
@@ -34,9 +33,9 @@ impl Dedup {
             later.push(&key, &[&[Value::bytes(key.clone())], &row]).await?;
             return Ok(None);
         }
-        self.charge.add(key.len() + 48)?;
+        self.seen.charge.add(key.len() + 48)?;
         self.seen.insert(key, ());
-        if self.charge.is_full() {
+        if self.seen.charge.is_full() {
             self.later = Some(Parts::new(&self.budget, self.level));
         }
         Ok(Some(row))
@@ -52,8 +51,7 @@ impl Dedup {
                     let level = self.level + 1;
                     self.pieces.extend(parts.finish().await?.into_iter().flatten().map(|r| (level, r)));
                 }
-                self.seen.clear();
-                self.charge.clear();
+                self.seen.empty().await;
                 let Some((level, run)) = self.pieces.pop() else { break };
                 (self.level, self.piece) = (level, Some(run.read()));
                 continue;

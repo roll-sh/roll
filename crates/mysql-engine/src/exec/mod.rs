@@ -8,7 +8,7 @@ pub mod aggregate;
 mod dedup;
 pub mod eval;
 mod join;
-mod many;
+pub(crate) mod many;
 mod near;
 pub(crate) mod scan;
 mod sort;
@@ -29,7 +29,7 @@ use crate::session::Session;
 use crate::userlocks::{LockCall, UserLocks};
 use eval::{Answer, Scope, Set, Stop, Want};
 use join::{Hash, Loop};
-use many::Many;
+use many::Held;
 use sort::{Sorted, Sorter};
 use spill::{Kept, List};
 pub use spill::Reader;
@@ -107,6 +107,7 @@ impl<'a> Cx<'a> {
     /// a while lets others have it.
     pub async fn step(&mut self) -> Result<()> {
         self.killer.check()?;
+        self.killer.lets_go().await;
         if self.since.elapsed() >= SLICE {
             tokio::task::yield_now().await;
             self.since = Instant::now();
@@ -572,8 +573,7 @@ impl Cursor {
             }
             Op::Recursive { base, step, distinct, id } => {
                 let types: Vec<Type> = base.columns.iter().map(|c| c.ty.clone()).collect();
-                let mut seen = distinct.then(Many::default);
-                let mut charge = cx.charge();
+                let mut seen = distinct.then(|| Held::new(cx.charge()));
                 let mut all = List::new(&cx.budget);
                 let mut round = cx.all(base).await?;
                 let (mut rounds, mut met) = (0, 0);
@@ -589,7 +589,7 @@ impl Cursor {
                             if seen.contains(&key) {
                                 continue;
                             }
-                            charge.add(key.len() + 48)?;
+                            seen.charge.add(key.len() + 48)?;
                             seen.insert(key, ());
                         }
                         all.push(r.clone()).await?;
@@ -751,7 +751,7 @@ async fn answer(cx: &mut Cx<'_>, q: &Query, shown: bool, want: Want) -> Result<A
         }
         Want::Set(by) => (by, q.columns[0].ty.clone()),
     };
-    let (mut keys, mut null, mut charge) = (Many::default(), false, cx.charge());
+    let (mut keys, mut null) = (Held::new(cx.charge()), false);
     let mut run = Run::new(q);
     while let Some(rows) = run.next(cx).await? {
         for mut r in rows {
@@ -766,12 +766,12 @@ async fn answer(cx: &mut Cx<'_>, q: &Query, shown: bool, want: Want) -> Result<A
                 false => key_part(&r[0], &ty, &by, cx.env, &mut key)?,
             }
             if !keys.contains(&key) {
-                charge.add(key.len() + 48)?;
+                keys.charge.add(key.len() + 48)?;
                 keys.insert(key, ());
             }
         }
     }
-    Ok(Answer::Set(Set { keys, null, _charge: charge }))
+    Ok(Answer::Set(Set { keys, null }))
 }
 
 async fn limits(cx: &mut Cx<'_>, block: &mut Block, l: &Limit) -> Result<(u64, u64)> {
@@ -931,8 +931,7 @@ async fn combine(op: SetOp, all: bool, left: Arc<Kept>, right: &Query, types: &[
         }
         return out.finish().await;
     }
-    let mut charge = cx.charge();
-    let mut counts: Many<usize> = Many::default();
+    let mut counts: Held<usize> = Held::new(cx.charge());
     while let Some(rows) = run.next(cx).await? {
         for mut r in rows {
             r.iter_mut().zip(types).for_each(|(v, t)| stored(v, t));
@@ -940,13 +939,13 @@ async fn combine(op: SetOp, all: bool, left: Arc<Kept>, right: &Query, types: &[
             match counts.get_mut(&key) {
                 Some(n) => *n += 1,
                 None => {
-                    charge.add(key.len() + 48)?;
+                    counts.charge.add(key.len() + 48)?;
                     counts.insert(key, 1);
                 }
             }
         }
     }
-    let mut given = Many::default();
+    let mut given = Held::new(cx.charge());
     while let Some(r) = left.next().await? {
         cx.row(&mut met).await?;
         let key = row_key(&r, types)?;
@@ -966,7 +965,7 @@ async fn combine(op: SetOp, all: bool, left: Arc<Kept>, right: &Query, types: &[
             if given.contains(&key) {
                 continue;
             }
-            charge.add(key.len() + 48)?;
+            given.charge.add(key.len() + 48)?;
             given.insert(key, ());
         }
         out.push(r).await?;

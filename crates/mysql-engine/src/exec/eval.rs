@@ -1,6 +1,6 @@
 //! The value of a bound expression for a row.
 
-use super::many::Many;
+use super::many::Held;
 use super::work::Charge;
 use super::{hashes, key_part};
 use crate::fulltext::{Found, Search};
@@ -49,10 +49,9 @@ pub enum Answer {
 }
 
 pub struct Set {
-    pub keys: Many<()>,
+    pub keys: Held<()>,
     /// There was a NULL.
     pub null: bool,
-    pub _charge: Charge,
 }
 
 /// One block's surroundings while it runs.
