@@ -13,6 +13,7 @@ pub(crate) use expr::{argument_values, domain_tag, numeric_const};
 pub(crate) mod fold;
 pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, body_of, conflict_of, NO_COLLATION, indeterminate_eq, no_collation, is_indeterminate};
 pub(crate) use expr::{check_sql_retval, sql_fn_frame};
+pub(crate) use expr::routines_on;
 pub use expr::{check_folds, is_whole_row, nullable_whole_row};
 pub mod inherit;
 pub(crate) mod decisions;
@@ -1236,6 +1237,10 @@ pub struct Binder<'b, 'a> {
     pub caller_vars_used: bool,
     /// The next SQL function body bound is inlined in place of its call (`in_sql_fn`).
     pub(crate) inline_body: bool,
+    /// The names of the body to be bound next, of a function that isn't merged into the calling statement: that one's session keeps them.
+    pub(crate) body_names: Option<std::rc::Rc<crate::session::kept_names::Binding>>,
+    /// Those of the body bound last (`fn_perms`).
+    fn_names: Option<Arc<crate::session::kept_names::Analysis>>,
     /// The level whose expression is being bound (`bind_expr_unmarked`): a
     /// subexpression of it is checked with it.
     pub(crate) expr_top: usize,
@@ -1586,6 +1591,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             fn_args_used: false,
             caller_vars_used: false,
             inline_body: false,
+            body_names: None,
+            fn_names: None,
             expr_top: usize::MAX,
             inlining: Vec::new(),
             bodies: Vec::new(),
@@ -2660,7 +2667,11 @@ impl<'b, 'a> Binder<'b, 'a> {
                 _ => Ok(None),
             };
         }
-        let found = resolve(&self.cat, self.names_path(), names)?;
+        let find = || resolve(&self.cat, self.names_path(), names);
+        let found = match &self.mode {
+            Mode::Free => crate::session::kept_names::collation(&self.cat, self.names_path(), names, find)?,
+            _ => find()?,
+        };
         if matches!(self.mode, Mode::Record(_)) {
             let answer = match &found {
                 Some(d) if d.oid >= crate::catalog::FIRST_USER_OID => Answer::User(d.oid),
@@ -2739,7 +2750,10 @@ impl<'b, 'a> Binder<'b, 'a> {
             let Answer::Relation(oid, _) = d.answer(&ask())? else { return Ok(None) };
             return self.cat.relation_by_oid(*oid).map(Some).ok_or_else(|| decisions::gone("relation", *oid));
         }
-        let found = self.cat.find(schema, name, path)?;
+        let found = match &self.mode {
+            Mode::Free => crate::session::kept_names::relation(&self.cat, path, schema, name, || self.cat.find(schema, name, path))?,
+            _ => self.cat.find(schema, name, path)?,
+        };
         if matches!(self.mode, Mode::Record(_)) {
             let system = || crate::catalog::system::SysTable::lookup(schema, name, path);
             let answer = match &found {
@@ -3007,9 +3021,12 @@ impl<'b, 'a> Binder<'b, 'a> {
                             | DataType::Regdictionary => pin::builtin_reg(&base.display(), &s),
                             _ => None,
                         };
-                        // (Of a statement that is kept: the type it named when it was first analyzed.)
-                        let regtype = matches!((&base, &self.mode), (DataType::Regtype, decisions::Mode::Free));
-                        let kept = regtype.then(|| crate::session::kept_names::literal_regtype(&self.cat, self.names_path(), &s)).flatten();
+                        // (Of a statement that is kept: the object it named when it was first analyzed.)
+                        let names_one = matches!(self.mode, decisions::Mode::Free) && base.elem().is_none() && Self::names_objects(&base).is_some();
+                        let kept = names_one.then(|| crate::session::kept_names::literal(&self.cat, self.names_path(), &base, &s)).flatten();
+                        if let (Some(o), DataType::Regclass) = (kept, &base) {
+                            crate::catalog::planepoch::note(o);
+                        }
                         let v = match kept.map_or_else(|| self.object_literal(&base, &s), |o| Ok(Some(Value::Oid(o))))? {
                             Some(v) => v,
                             None => {
@@ -3017,8 +3034,8 @@ impl<'b, 'a> Binder<'b, 'a> {
                                     .read_literal(builtin.as_deref().unwrap_or(&s), &base, explicit)
                                     .map_err(|e| ast::with_pos(e, loc))?;
                                 self.object_answer(&base, &s, &v)?;
-                                if regtype && let Value::Oid(o) = &v {
-                                    crate::session::kept_names::note_regtype(self.names_path(), &s, *o);
+                                if names_one && let Value::Oid(o) = &v {
+                                    crate::session::kept_names::note_literal(self.names_path(), &base, &s, *o);
                                 }
                                 v
                             }

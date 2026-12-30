@@ -832,7 +832,7 @@ pub(super) struct Parsed {
     pub param_types: Vec<DataType>,
     pub param_oids: Vec<(usize, u32)>,
     pub fixed_result: Option<super::ResultRow>,
-    /// What its types' names meant, for the statement of the next Parse to keep.
+    /// What its names meant, for the statement of the next Parse to keep.
     pub names: Option<Arc<super::kept_names::Analysis>>,
     pub bq: Arc<BoundQuery>,
 }
@@ -987,10 +987,15 @@ impl Session {
         false
     }
 
-    /// Whether a type's name in `p` means another than it would in a Parse of its text now: then what is kept by its text isn't `p`'s.
+    /// Whether a name in `p` means another than it would in a Parse of its text now: then what is kept by its text isn't `p`'s.
     fn names_apart(&mut self, p: &Prepared) -> bool {
-        let names = p.plans.lock().names.clone().filter(|n| !n.is_empty());
-        names.is_some_and(|n| self.with_ctx(&[], |ctx| Ok(n.fingerprint(&ctx.catalog(), &ctx.search_path))).is_ok_and(|f| f != 0))
+        let Some(names) = p.plans.lock().names.clone() else { return false };
+        if let Some(txn) = &self.txn
+            && names.as_now(0, txn.borrow().catalog_version(), &self.state.shared_search_path())
+        {
+            return false;
+        }
+        self.with_ctx(&[], |ctx| Ok(names.fingerprint(0, &ctx.catalog(), &ctx.search_path))).is_ok_and(|f| f != 0)
     }
 
     /// Whether a custom plan of `p` with `params` may be its generic binding: values not

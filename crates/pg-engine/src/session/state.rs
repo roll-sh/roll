@@ -385,9 +385,11 @@ pub struct SessionState {
     /// PL/pgSQL statements' CachedPlanSource counters, per function (oid, body) and
     /// statement, for the session (a DO block's are its run's: `Interp::do_plans`).
     pub pl_plans: RefCell<HashMap<(u32, u64, usize), PlPlans>>,
-    /// What the names of types in functions' statements and declarations meant (funccache.c's functions), by (database instance, function,
+    /// What the names in functions' statements and declarations meant (funccache.c's functions), by (database instance, function,
     /// what a call compiles it for), with the function as it was then.
     pub pl_names: RefCell<HashMap<(u64, u32, u64), (Arc<crate::catalog::Function>, Arc<super::kept_names::KeptNames>)>>,
+    /// `kept_names::next_of`, for what was seen to have this session's names (`SqlFnCustom::seen`).
+    pub names_of: Cell<u64>,
     /// Session-level advisory locks held: key → count.
     pub advisory: RefCell<HashMap<Vec<u8>, u32>>,
     /// Temporary tables with ON COMMIT DELETE ROWS (false) or DROP (true): what each
@@ -645,6 +647,7 @@ impl SessionState {
             sql_fn_plans: RefCell::new(HashMap::new()),
             pl_plans: RefCell::new(HashMap::new()),
             pl_names: RefCell::new(HashMap::new()),
+            names_of: Cell::new(super::kept_names::next_of()),
             advisory: RefCell::new(HashMap::new()),
             on_commit: RefCell::new(Vec::new()),
             on_commit_truncating: std::cell::Cell::new(false),

@@ -6104,7 +6104,8 @@ impl Binder<'_, '_> {
             return Ok(None);
         }
         // (What a stored definition calls is asked with its arguments.)
-        if matches!(self.mode, super::decisions::Mode::Free) && self.cat.functions_named(&name).next().is_none() {
+        // (Of a statement that is kept, those of the name that were there when it was first analyzed: `routines_called`.)
+        if matches!(self.mode, super::decisions::Mode::Free) && self.routines_called(schema.as_deref(), &name).is_ok_and(|r| r.users.is_empty()) {
             return Ok(None);
         }
         let (r, params) = self.in_level(|b| {

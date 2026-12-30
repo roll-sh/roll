@@ -1,0 +1,430 @@
+> create schema a375kf1
+-- CREATE SCHEMA
+
+> create schema a375kf2
+-- CREATE SCHEMA
+
+> set search_path = a375kf1, a375kf2
+-- SET
+
+> create table a375kf2.t (i int, v varchar)
+-- CREATE TABLE
+
+> insert into t values (1, 'Ab'), (2, 'Cd')
+-- INSERT 0 2
+
+> create table a375kf2.l (s text)
+-- CREATE TABLE
+
+> create function a375kf2.h() returns text language sql volatile as $$ select 'first'::text $$
+-- CREATE FUNCTION
+
+> create function a375kf2.im() returns text language sql immutable as $$ select 'first'::text $$
+-- CREATE FUNCTION
+
+> create function a375kf2.g(bigint) returns text language sql volatile as $$ select 'bigint'::text $$
+-- CREATE FUNCTION
+
+> create function a375kf2.d(x int, y int default 1) returns text language sql volatile as $$ select 'two'::text $$
+-- CREATE FUNCTION
+
+> create function a375kf2.va(variadic int[]) returns text language sql volatile as $$ select 'variadic'::text $$
+-- CREATE FUNCTION
+
+> create function a375kf2.po(anyelement) returns text language sql volatile as $$ select 'any'::text $$
+-- CREATE FUNCTION
+
+> create function a375kf2.r() returns setof int language sql as 'select 1'
+-- CREATE FUNCTION
+
+> create aggregate a375kf2.a (anyelement) (sfunc = int8inc_any, stype = int8, initcond = '0')
+-- CREATE AGGREGATE
+
+> create procedure a375kf2.pr() language sql as $$ insert into a375kf2.l values ('first') $$
+-- CREATE PROCEDURE
+
+> create type a375kf2.rr as range (subtype = int)
+-- CREATE TYPE
+
+> create collation a375kf2.cc from "C"
+-- CREATE COLLATION
+
+> create text search configuration a375kf2.cf (copy = simple)
+-- CREATE TEXT SEARCH CONFIGURATION
+
+> create function tf() returns trigger language plpgsql as 'begin new.v := h(); return new; end'
+-- CREATE FUNCTION
+
+> create trigger g before insert on t for each row execute function tf()
+-- CREATE TRIGGER
+
+> prepare p1 as select h(), im(), g(1), d(1), d(x => 1), va(1, 2), po(1)
+-- PREPARE
+
+> prepare p2 as select g(i), upper(v), a(i) over () from t
+-- PREPARE
+
+> prepare p3 as select a(i), max(v), count(*) from t
+-- PREPARE
+
+> prepare p4 as select * from r()
+-- PREPARE
+
+> prepare p5(int) as select g($1)
+-- PREPARE
+
+> prepare p6 as select rr(1, 3)::text as x, 'a' < 'B' collate cc as y
+-- PREPARE
+
+> prepare p7 as select 'h'::regproc::oid = 'a375kf2.h'::regproc::oid as x, 'h()'::regprocedure::oid = 'a375kf2.h()'::regprocedure::oid as y, to_tsvector('cf', 'the cats')::text as z
+-- PREPARE
+
+> prepare p8 as select pg_catalog.upper(v) from t
+-- PREPARE
+
+> prepare p9 as select a375kf2.g(1)
+-- PREPARE
+
+> create function f1() returns text language plpgsql as 'declare x text; n int := 0; r int; begin x := h(); perform g(1); select h() || g(1) into x; for r in select * from r() loop n := n + r; end loop; call pr(); return x || h() || n || (select upper(v) from t where i = 1); end'
+-- CREATE FUNCTION
+
+> create function f2() returns text language sql volatile as 'insert into l values (h()); select h() || g(1)'
+-- CREATE FUNCTION
+
+> create function f3() returns text language sql volatile as 'select h()'
+-- CREATE FUNCTION
+
+> create function f4() returns text language plpgsql as 'begin return h() || g(1); end'
+-- CREATE FUNCTION
+
+> create procedure pc() language plpgsql as 'begin call pr(); end'
+-- CREATE PROCEDURE
+
+> select f1(), f2(), f3()
+f1:text | f2:text | f3:text
+firstbigintfirst1AB | firstbigint | first
+-- SELECT 1
+
+> insert into t values (3, 'x') returning v
+v:varchar
+first
+-- INSERT 0 1
+
+> delete from t where i = 3
+-- DELETE 1
+
+> create function a375kf1.h() returns text language sql volatile as $$ select 'other'::text $$
+-- CREATE FUNCTION
+
+> create function a375kf1.im() returns text language sql immutable as $$ select 'other'::text $$
+-- CREATE FUNCTION
+
+> create function a375kf2.g(int) returns text language sql volatile as $$ select 'int'::text $$
+-- CREATE FUNCTION
+
+> create function a375kf1.d(x int) returns text language sql volatile as $$ select 'one'::text $$
+-- CREATE FUNCTION
+
+> create function a375kf2.va(int, int) returns text language sql volatile as $$ select 'two'::text $$
+-- CREATE FUNCTION
+
+> create function a375kf2.po(int) returns text language sql volatile as $$ select 'int'::text $$
+-- CREATE FUNCTION
+
+> create function a375kf1.r() returns setof int language sql as 'select 2'
+-- CREATE FUNCTION
+
+> create function a375kf2.upper(varchar) returns text language sql volatile as $$ select 'other'::text $$
+-- CREATE FUNCTION
+
+> create aggregate a375kf1.a (anyelement) (sfunc = int8inc_any, stype = int8, initcond = '100')
+-- CREATE AGGREGATE
+
+> create aggregate a375kf2.max (varchar) (sfunc = int8inc_any, stype = int8, initcond = '100')
+-- CREATE AGGREGATE
+
+> create procedure a375kf1.pr() language sql as $$ insert into a375kf2.l values ('other') $$
+-- CREATE PROCEDURE
+
+> create function a375kf1.rr(int, int) returns text language sql as $$ select 'other'::text $$
+-- CREATE FUNCTION
+
+> create collation a375kf1.cc (provider = icu, locale = 'und')
+-- CREATE COLLATION
+
+> create text search configuration a375kf1.cf (copy = english)
+-- CREATE TEXT SEARCH CONFIGURATION
+
+> execute p1
+h:text | im:text | g:text | d:text | d:text | va:text | po:text
+first | first | bigint | two | two | variadic | any
+-- SELECT 1
+
+> execute p2
+g:text | upper:text | a:int8
+bigint | AB | 2
+bigint | CD | 2
+-- SELECT 2
+
+> execute p3
+a:int8 | max:text | count:int8
+2 | Cd | 2
+-- SELECT 1
+
+> execute p4
+r:int4
+1
+-- SELECT 1
+
+> execute p6
+x:text | y:bool
+[1,3) | f
+-- SELECT 1
+
+> execute p7
+x:bool | y:bool | z:text
+t | t | 'cats':2 'the':1
+-- SELECT 1
+
+> execute p8
+upper:text
+AB
+CD
+-- SELECT 2
+
+> execute p9
+g:text
+bigint
+-- SELECT 1
+
+> execute p5(1)
+g:text
+bigint
+-- SELECT 1
+
+> execute p5(1)
+g:text
+bigint
+-- SELECT 1
+
+> execute p5(1)
+g:text
+bigint
+-- SELECT 1
+
+> execute p5(1)
+g:text
+bigint
+-- SELECT 1
+
+> execute p5(1)
+g:text
+bigint
+-- SELECT 1
+
+> execute p5(1)
+g:text
+bigint
+-- SELECT 1
+
+> execute p5(1)
+g:text
+bigint
+-- SELECT 1
+
+> select f1(), f2(), f3()
+f1:text | f2:text | f3:text
+firstbigintfirst1AB | firstbigint | other
+-- SELECT 1
+
+> insert into t values (3, 'x') returning v
+v:varchar
+first
+-- INSERT 0 1
+
+> delete from t where i = 3
+-- DELETE 1
+
+> select s, count(*) from l group by s order by s
+s:text | count:int8
+first | 4
+-- SELECT 1
+
+> select f4()
+f4:text
+otherint
+-- SELECT 1
+
+> call pc()
+-- CALL
+
+> select h(), g(1), upper(v), (select max(v) from t) from t where i = 1
+h:text | g:text | upper:text | max:int8
+other | int | other | 102
+-- SELECT 1
+
+> select s, count(*) from l group by s order by s
+s:text | count:int8
+first | 4
+other | 1
+-- SELECT 2
+
+> create or replace function a375kf1.h() returns text language sql volatile as $$ select 'other again'::text $$
+-- CREATE FUNCTION
+
+> prepare h1 as select h()
+-- PREPARE
+
+> execute h1
+h:text
+other again
+-- SELECT 1
+
+> drop function a375kf1.h()
+-- DROP FUNCTION
+
+> execute h1
+h:text
+first
+-- SELECT 1
+
+> create function a375kf1.h() returns text language sql volatile as $$ select 'other'::text $$
+-- CREATE FUNCTION
+
+> execute h1
+h:text
+first
+-- SELECT 1
+
+> create or replace function a375kf2.h() returns text language sql volatile as $$ select 'first again'::text $$
+-- CREATE FUNCTION
+
+> execute h1
+h:text
+other
+-- SELECT 1
+
+> select f3()
+f3:text
+other
+-- SELECT 1
+
+> prepare g1 as select a375kf2.g(1::bigint)
+-- PREPARE
+
+> prepare g2 as select im()
+-- PREPARE
+
+> execute g1
+g:text
+bigint
+-- SELECT 1
+
+> execute g2
+im:text
+other
+-- SELECT 1
+
+> create table a375kf1.zz (i int)
+-- CREATE TABLE
+
+> alter table a375kf1.zz add x int
+-- ALTER TABLE
+
+> execute g2
+im:text
+other
+-- SELECT 1
+
+> prepare g3 as select a375kf2.h(), po(1)
+-- PREPARE
+
+> create function a375kf1.po(int) returns text language sql volatile as $$ select 'nearer'::text $$
+-- CREATE FUNCTION
+
+> execute g3
+h:text | po:text
+first again | int
+-- SELECT 1
+
+> grant execute on function a375kf2.h() to pg_monitor
+-- GRANT
+
+> execute g3
+h:text | po:text
+first again | nearer
+-- SELECT 1
+
+> revoke execute on function a375kf2.h() from pg_monitor
+-- REVOKE
+
+> create domain a375kf2.dm as int
+-- CREATE DOMAIN
+
+> prepare g4 as select dm('5') + 1 as x
+-- PREPARE
+
+> create function a375kf1.dm(text) returns int language sql as 'select 100'
+-- CREATE FUNCTION
+
+> create function a375kf1.dm(int) returns int language sql as 'select 200'
+-- CREATE FUNCTION
+
+> execute g4
+x:int4
+6
+-- SELECT 1
+
+> create operator a375kf2.### (leftarg = int, rightarg = int, function = int4pl)
+-- CREATE OPERATOR
+
+> execute g2
+im:text
+other
+-- SELECT 1
+
+> create table a375kf2.w (c varchar(3), i int)
+-- CREATE TABLE
+
+> create function e1() returns text language plpgsql as 'declare a w.c%type; b w.i%type; begin a := ''abcdef''::varchar(9); return pg_typeof(b); exception when string_data_right_truncation then return pg_typeof(b) || '' too long''; end'
+-- CREATE FUNCTION
+
+> create function e2() returns text language plpgsql as 'declare r w%rowtype; begin select * into r from w; return r::text; end'
+-- CREATE FUNCTION
+
+> insert into w values ('a', 1)
+-- INSERT 0 1
+
+> select e1(), e2()
+e1:text | e2:text
+integer too long | (a,1)
+-- SELECT 1
+
+> alter table w alter c type varchar(9), alter i type text, add z int default 9
+-- ALTER TABLE
+
+> select e1(), e2()
+e1:text | e2:text
+integer too long | (a,1,9)
+-- SELECT 1
+
+> create or replace function e1() returns text language plpgsql as 'declare a w.c%type; b w.i%type; begin a := ''abcdef''::varchar(9); return a || pg_typeof(b); end'
+-- CREATE FUNCTION
+
+> select e1()
+e1:text
+abcdeftext
+-- SELECT 1
+
+> deallocate all
+-- DEALLOCATE ALL
+
+> reset search_path
+-- RESET
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a375kf1, a375kf2 cascade
+-- DROP SCHEMA
+

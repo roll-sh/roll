@@ -949,8 +949,10 @@ fn prepared_plans_stay_beside_ddl_that_is_not_theirs() {
     // the plan's catalog.)
     after(true, "BEGIN; CREATE TEMP TABLE own (a int)", false);
     after(true, "COMMIT", false);
+    // (A table that takes the name of the statement's isn't the one it means, as in 18.6: `kept_names`.)
     a.query("CREATE TEMP TABLE t AS SELECT 7 AS id, 70 AS v").unwrap();
-    assert_eq!(one(&mut a, "EXECUTE s"), Some(Value::Int4(70)));
+    assert_eq!(one(&mut a, "EXECUTE s"), Some(Value::Int4(7)));
+    assert_eq!(one(&mut a, "SELECT v FROM t WHERE id = 7"), Some(Value::Int4(70)));
     // A table whose row type it names, which is none of its relations.
     b.query("CREATE TABLE rt (i int); CREATE TABLE rt2 (i int)").unwrap();
     a.query("PREPARE w AS SELECT NULL::rt; EXECUTE w").unwrap();

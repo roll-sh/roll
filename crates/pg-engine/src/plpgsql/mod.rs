@@ -12,7 +12,7 @@ pub mod parse;
 use crate::catalog::{Function, Relation, Table};
 use crate::error::{Error, Frame, PlAt, Result, code};
 use crate::exec::{ExecCtx, Row, collect};
-use crate::session::kept_names::{self, Analysis, DECLARED, KeptNames};
+use crate::session::kept_names::{self, Analysis, Bodies, DECLARED, KeptNames};
 use crate::sql::binder::{Binder, VarConflict};
 use crate::sql::expr::{Expr, eval};
 use crate::sql::plan::{OutCol, Plan};
@@ -488,6 +488,17 @@ impl compile::Env for CatalogEnv<'_> {
 /// A declared type naming no variable: a SQL type, `table%ROWTYPE`, `table.column%TYPE`; and
 /// the domain (or array of one) it names.
 fn resolve_spec(
+    cat: &crate::catalog::Catalog,
+    path: &crate::catalog::names::SearchPath,
+    t: &TypeSpec,
+) -> Result<(DataType, Option<u32>)> {
+    match t {
+        TypeSpec::RowType(_) | TypeSpec::TypeOf(_) => kept_names::declared(cat, path, format!("{t:?}"), || spec_type(cat, path, t)),
+        _ => spec_type(cat, path, t),
+    }
+}
+
+fn spec_type(
     cat: &crate::catalog::Catalog,
     path: &crate::catalog::names::SearchPath,
     t: &TypeSpec,
@@ -1021,8 +1032,10 @@ fn names_key(ctx: &ExecCtx, f: &Function, coll: Option<&str>, trigger: Option<(u
     (ctx.sess.db.instance, f.oid, h.finish())
 }
 
-/// What the names of types in `f`'s own statements and declarations meant, in this session: until its row changes. `trigger`: what it is
+/// What the names in `f`'s own statements and declarations meant, in this session: until its row changes. `trigger`: what it is
 /// called by.
+const MAX_NAMED: usize = 1 << 16;
+
 fn routine_names(ctx: &ExecCtx, f: &Function, coll: Option<&str>, trigger: Option<(u32, &str)>) -> Arc<KeptNames> {
     let Some(row) = ctx.with_catalog(|c| c.functions.get(&f.oid).cloned()) else { return Default::default() };
     let key = names_key(ctx, f, coll, trigger);
@@ -1033,9 +1046,9 @@ fn routine_names(ctx: &ExecCtx, f: &Function, coll: Option<&str>, trigger: Optio
             *was = row;
             return names.clone();
         }
-    } else if map.len() >= 4096 {
+    } else if map.len() >= MAX_NAMED {
         map.retain(|_, (_, n)| !n.is_empty());
-        if map.len() >= 4096 {
+        if map.len() >= MAX_NAMED {
             map.clear();
         }
     }
@@ -1109,12 +1122,16 @@ pub(crate) fn sql_fn_context_plan(
     generic: &Arc<Plan>,
     folds: Option<&crate::sql::plan::Folds>,
 ) -> Result<Option<(Arc<Plan>, crate::sql::binder::perms::Perms)>> {
+    let own_names = has_own_names(ctx, c);
     // (No ParamListInfo without arguments: always the generic one.)
-    if c.arg_types.is_empty() {
+    if c.arg_types.is_empty() && own_names {
         return Ok(None);
     }
     let args = sql_fn_args(ctx, c)?;
     let f = &*c.func;
+    if !own_names {
+        return sql_fn_again(ctx, ctx, c).map(Some);
+    }
     let scalar = matches!(c.place, crate::sql::plan::SqlFnPlace::Scalar);
     let generic_cost = || sql_fn_cost(ctx, &args, statement_plan(generic, scalar), 0, false);
     if !sql_fn_custom(ctx, f, 0, &args, generic_cost)? {
@@ -1125,6 +1142,30 @@ pub(crate) fn sql_fn_context_plan(
     let cost = sql_fn_cost(ctx, &args, statement_plan(&plan, scalar), rtes, true)?;
     sql_fn_custom_built(ctx, f, 0, cost);
     Ok(Some((plan, perms)))
+}
+
+/// The names in the one statement of SQL function `f`, which this session keeps from its first run on. None: it has none to keep, it is a
+/// SQL-standard body or not in the catalog.
+pub(crate) fn sql_fn_names(ctx: &ExecCtx, f: &Function) -> Option<Arc<KeptNames>> {
+    (f.language == "sql" && f.sql_body.is_none() && ctx.with_catalog(|c| c.functions.contains_key(&f.oid))).then(|| routine_names(ctx, f, None, None))
+}
+
+/// Statement `c` of a call is about to run by the plan that was bound with its caller: whether the names in it mean there what they do in
+/// this session, which keeps them from now on.
+fn has_own_names(ctx: &ExecCtx, c: &crate::sql::plan::SqlFnCustom) -> bool {
+    use std::hash::{Hash, Hasher};
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (ctx.sess.names_of.get(), ctx.with_catalog(|c| c.version)).hash(&mut h);
+    let now = h.finish();
+    if c.seen.0.load(Relaxed) == now {
+        return true;
+    }
+    let own = sql_fn_names(ctx, &c.func).is_none_or(|n| n.ran(0, &c.names, &ctx.catalog(), &ctx.search_path));
+    if own {
+        c.seen.0.store(now, Relaxed);
+    }
+    own
 }
 
 /// The arguments of the call whose statement `c` is: the innermost outer row.
@@ -1153,12 +1194,17 @@ fn sql_fn_vars(ctx: &ExecCtx, f: &crate::catalog::Function, consts: &[Expr]) -> 
     }
 }
 
-/// A body's plan, as `bind` makes it, with its relations locked and its privileges checked.
+/// A body's plan, as `bind` makes it, with its relations locked and its privileges checked. `names`: what its names are kept in, and where.
 #[allow(clippy::type_complexity)]
-fn body_locked(ctx: &ExecCtx, bind: impl Fn(&mut Binder) -> Result<(Plan, Vec<OutCol>)>) -> Result<(Arc<Plan>, Vec<OutCol>, crate::sql::binder::perms::Perms)> {
+fn body_locked(ctx: &ExecCtx, names: Option<(Arc<KeptNames>, usize)>, bind: impl Fn(&mut Binder) -> Result<(Plan, Vec<OutCol>)>) -> Result<(Arc<Plan>, Vec<OutCol>, crate::sql::binder::perms::Perms)> {
     let made = |ctx: &ExecCtx| {
         let mut b = Binder::new(ctx, Vec::new());
+        let binding = names.as_ref().map(|(n, at)| n.begin(*at, &b.cat, &ctx.search_path));
+        b.body_names = binding.clone();
         let (plan, cols) = bind(&mut b)?;
+        if let Some(n) = binding {
+            n.done(&b.cat, Some(&b.perms));
+        }
         b.perms.add_plan_locks(&plan, &b.cat, b.expanded);
         Ok((Arc::new(plan), cols, b.perms))
     };
@@ -1222,7 +1268,7 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>, coll: Option<&str>) -
                             };
                             let names = routine_names(ctx, f, coll, None);
                             let bind = |custom: bool| {
-                                let binding = names.begin(i, &ctx.catalog(), &ctx.search_path);
+                                let binding = names.begin_plan(i, &ctx.catalog(), &ctx.search_path, if custom { Bodies::Now } else { Bodies::Kept });
                                 let _names = kept_names::keep(Some(binding.clone()));
                                 let mut b = Binder::new(ctx, Vec::new());
                                 b.sql_fn_statement = true;
@@ -1305,7 +1351,7 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>, coll: Option<&str>) -
                             return Err(crate::session::cmdtag::not_allowed(&crate::session::cmdtag::command_tag(n)));
                         }
                         Some(NodeEnum::DoStmt(d)) => run_do(ctx, &do_body(d)?, true)?,
-                        Some(NodeEnum::CallStmt(c)) => sql_fn_call(ctx, f, c, &consts, &args)?,
+                        Some(NodeEnum::CallStmt(c)) => sql_fn_call(ctx, f, c, &consts, &args, (routine_names(ctx, f, coll, None), i))?,
                         // DECLARE: its query reads the arguments as parameters.
                         Some(n @ NodeEnum::DeclareCursorStmt(_)) => {
                             let params: Vec<(Value, DataType)> = args
@@ -1420,6 +1466,9 @@ fn sql_fn_pgss(ctx: &ExecCtx, f: &Function, text: &str, rows: u64, started: std:
     crate::ext::pg_stat_statements::nested(ctx.sess, text, &vars, rows, started.elapsed());
 }
 
+/// The place of a CALL's own names, beside that of its arguments'.
+const THE_CALL: usize = 1 << 40;
+
 /// CALL in a SQL function's body: its arguments evaluated over the function's parameters,
 /// then the procedure run with them (as constants).
 fn sql_fn_call(
@@ -1428,6 +1477,7 @@ fn sql_fn_call(
     c: &pg_query::protobuf::CallStmt,
     consts: &[Expr],
     args: &[Value],
+    (names, at): (Arc<KeptNames>, usize),
 ) -> Result<()> {
     use pg_query::protobuf as pb;
     let Some(fc) = c.funccall.as_deref() else {
@@ -1448,7 +1498,7 @@ fn sql_fn_call(
             body: format!("SELECT {}", texts.join(", ")),
             ..f.clone()
         };
-        let (plan, cols, _) = body_locked(ctx, |b| crate::sql::scs::quietly(|| b.bind_user_body(&one, consts)))?;
+        let (plan, cols, _) = body_locked(ctx, Some((names.clone(), at)), |b| crate::sql::scs::quietly(|| b.bind_user_body(&one, consts)))?;
         let rows = ctx.routine_command(|| ctx.with_outer(Rc::new(args.to_vec()), || collect(&plan, ctx, None)))?;
         (
             rows.into_iter().next().unwrap_or_default(),
@@ -1472,7 +1522,7 @@ fn sql_fn_call(
         }
     }
     let child = ctx.child(&vals);
-    let (p, exprs) = crate::session::bind_call_typed(&child, &call, &types)?;
+    let (p, exprs) = crate::session::bind_call_typed(&child, &call, &types, Some((&names, at | THE_CALL)))?;
     let modes: Vec<char> = p.all_params().into_iter().map(|x| x.2).collect();
     let values = exprs
         .iter()
@@ -1691,7 +1741,7 @@ fn call_procedure_in(
             .zip(&f.args)
             .map(|(v, (_, t))| Expr::Const(v, t.clone()))
             .collect();
-        let (plan, cols, _) = body_locked(ctx, |b| b.bind_user_body(f, &consts))?;
+        let (plan, cols, _) = body_locked(ctx, sql_fn_names(ctx, f).map(|n| (n, 0)), |b| b.bind_user_body(f, &consts))?;
         let values: Vec<Value> = consts
             .iter()
             .map(|e| match e {
@@ -3023,7 +3073,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         sync_key(self.ctx).hash(&mut h);
         self.cx().search_path.hash(&mut h);
-        self.names.fingerprint(&self.cx().catalog(), &self.cx().search_path).hash(&mut h);
+        self.names.fingerprint(id, &self.cx().catalog(), &self.cx().search_path).hash(&mut h);
         (id, stmt, targets).hash(&mut h);
         for v in &self.vars {
             (&v.ty, &v.coll, v.declared_domain()).hash(&mut h);
@@ -3080,7 +3130,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             enrs,
             pl_vars,
             self.cx().sess.rls_unforced.get(),
-            self.names.fingerprint(&cat, &self.cx().search_path)
+            self.names.fingerprint(e.id, &cat, &self.cx().search_path)
         );
         if keep && let Some((c, names)) = PLANS.with(|p| p.borrow().get(&key).filter(|c| c.0.reusable()).cloned()) {
             self.names.adopt(e.id, &names);
@@ -3170,7 +3220,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             lvl.params = self.values_as_constants();
             lvl.inline_args = true;
         }
-        let binding = self.names.begin(at, &cx.catalog(), &cx.search_path);
+        let binding = self.names.begin_plan(at, &cx.catalog(), &cx.search_path, if consts { Bodies::Now } else { Bodies::Kept });
         let _names = kept_names::keep(Some(binding.clone()));
         let c = bind_node(&mut b, *node, targets)?;
         binding.done(&cx.catalog(), Some(c.perms()));
@@ -5359,10 +5409,14 @@ impl<'c, 'a> Interp<'c, 'a> {
         };
         let cx = self.cx();
         let mut b = self.binder(&cx);
-        let (f, args) = b
-            .resolve_routine(schema, name, &fc.args, fc.func_variadic, fc.location, true)
-            .map_err(internal_pos)?
-            .expect("CALL resolves or fails");
+        let binding = self.names.begin(e.id, &cx.catalog(), &cx.search_path);
+        let (f, args) = {
+            let _names = kept_names::keep(Some(binding.clone()));
+            b.resolve_routine(schema, name, &fc.args, fc.func_variadic, fc.location, true)
+        }
+        .map_err(internal_pos)?
+        .expect("CALL resolves or fails");
+        binding.done(&cx.catalog(), Some(&b.perms));
         // Where each output parameter's value goes.
         let params = f.all_params();
         let mut targets = Vec::new();
