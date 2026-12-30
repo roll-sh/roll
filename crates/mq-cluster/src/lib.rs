@@ -458,13 +458,9 @@ impl Cluster {
                     continue;
                 }
             };
-            let queues: Vec<String> = changes.iter().filter(|ch| ch.kind == mq_core::meta::kind::QUEUE).map(|ch| ch.key.clone()).collect();
             // Those that fail stay with the broker, which tries them again the next time.
             if missed || !changes.is_empty() {
-                broker.apply_changes(changes.into_iter().map(|ch| (ch.kind, ch.key)).collect()).await;
-            }
-            for row in queues {
-                self.keep_log(&row).await;
+                broker.take_changes(changes.into_iter().map(|ch| (ch.kind, ch.key)).collect());
             }
             self.version.store(latest.max(from) as u64, Ordering::Release);
         }
@@ -1016,6 +1012,10 @@ impl Placement for ClusterPlacement {
             }
         }
         Router::spawn(c, key, start).await
+    }
+
+    async fn row_changed(&self, row: &str) {
+        self.0.keep_log(row).await;
     }
 
     fn renamed(&self, vhost: &str, name: &str, generation: &str) {
