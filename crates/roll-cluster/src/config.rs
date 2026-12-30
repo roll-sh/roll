@@ -124,7 +124,7 @@ impl ClusterConfig {
             // 12 MB more with the bodies visitors may have kept (`keep::Room`). While the backend is away, that many do wait.
             waits: 2000,
             // A quarter, so that one key that has no owner leaves room for the others. A move leaves a key without one for up to about 2 s:
-            // that's 250 requests a second for it.
+            // that's 250 requests a second for it on each node.
             waits_for_one: 500,
             connect_timeout: ms(2000),
             max_retry_wait: ms(1000),
