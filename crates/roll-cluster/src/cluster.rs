@@ -235,6 +235,8 @@ pub(crate) struct Inner {
     pub(crate) http: reqwest::Client,
     pub(crate) looked: crate::hop::Looked,
     pub(crate) room: crate::keep::Room,
+    /// Answers still being sent, whose keys may move ([`Stay`]).
+    staying: AtomicUsize,
 }
 
 /// A request (or unit of work) in flight on a key this node owns. While any guard of a key is
@@ -254,6 +256,13 @@ pub struct Guard {
 impl Guard {
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// The work needs its key no more, which may move now. What is left is an answer to send: keep the [`Stay`] until it's sent
+    /// ([`Stay::until_sent`]).
+    pub fn let_go(self) -> Stay {
+        self.inner.staying.fetch_add(1, Ordering::AcqRel);
+        Stay(self.inner.clone())
     }
 
     /// The lease epoch this guard was granted under.
@@ -319,6 +328,16 @@ impl Drop for Guard {
             // A handoff may be waiting for this one.
             self.inner.wake_tick();
         }
+    }
+}
+
+/// An answer that this node is still sending, after [`Guard::let_go`]. A node that drains stays a member until the last of them is sent,
+/// for up to `handoff_timeout`: the others end what they pass on from a node that is gone.
+pub struct Stay(Arc<Inner>);
+
+impl Drop for Stay {
+    fn drop(&mut self) {
+        self.0.staying.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1069,6 +1088,7 @@ impl Cluster {
             http,
             looked: Default::default(),
             room,
+            staying: AtomicUsize::new(0),
         });
         let cluster = Cluster { inner: inner.clone(), threads: Mutex::new(Vec::new()) };
         // From here on, dropping `cluster` on an error leaves cleanly.
@@ -1484,7 +1504,8 @@ impl Cluster {
 
     /// Leave gracefully (SIGTERM): mark this node draining so no node picks it, hand every key
     /// off (each waits for its guards, up to `handoff_timeout`), and [`Cluster::leave`] once
-    /// nothing is held or `timeout` has passed.
+    /// nothing is held and what it still sends is sent ([`Stay`], up to `handoff_timeout` too), or
+    /// `timeout` has passed.
     pub async fn drain(&self, timeout: Duration) {
         let inner = self.inner.clone();
         if inner.flags.left.load(Ordering::SeqCst) {
@@ -1508,8 +1529,12 @@ impl Cluster {
             }
         }
         inner.wake_tick();
-        let deadline = Instant::now() + timeout;
+        let began = Instant::now();
+        let (deadline, sent_by) = (began + timeout, began + timeout.min(inner.cfg.handoff_timeout));
         while Instant::now() < deadline && !inner.state.lock().held.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        while Instant::now() < sent_by && inner.staying.load(Ordering::Acquire) > 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let left = inner.state.lock().held.len();
