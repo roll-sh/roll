@@ -51680,4 +51680,9 @@ A WITH over a volatile SQL function is never inlined (`paths::calls_volatile_sql
 - An EXISTS over a FROM sub-select that isn't pulled up (`row_kept`: a `Plan::Barrier` over something volatile) compared by `=` alone.
 - A WITH that no row had asked for before the wait is read for the first changed row as it is now, and those rows stand for later rechecks.
 - **MERGE with WHEN NOT MATCHED BY SOURCE has a copy of ON of its own** (`MergeNode::own_cond`, ri_MergeJoinCondition), with sub-plans of its own: asked when a joined row comes, before any wait, and after one with the rows it has. The join's InitPlans have their values from the first recheck on.
-OPEN: where the answer depends on 18.6's plan, which ours doesn't have: the join order of volatile sub-selects, the order rows are visited in, an EXISTS under OR that 18.6 hashes.
+
+**An EXISTS that is run once and hashed (a373-33).** convert_EXISTS_to_ANY gives a correlated EXISTS that is no join a second plan, `outer = ANY (inner values)`; fix_alternative_subplan takes the cheaper one. Ours ran it by row unless nothing volatile was in it and its FROM was one table, so a
+volatile function in its FROM or JOIN ON ran for each row, and after a wait saw what the statement's had not. The binder binds the second form (`Binder::hashed_exists`, `HashKey::of`: the conditions `outer = inner` of a WHERE clause without anything volatile) of those alone whose runs can be seen; every other
+EXISTS is planned as before. `explain::decide_exists` chooses once the level is planned, by the code that chooses for EXPLAIN (`AltSubPlan::pick`), and `HashedExists::chosen` is shared by all copies of the condition, a recheck's too. MERGE's own copy of ON is by row unless there is a RETURNING: a
+ModifyTable without one gives no rows, so its conditions count as asked no times.
+OPEN: where the answer depends on 18.6's plan, which ours doesn't have: the join order of volatile sub-selects, the order rows are visited in.

@@ -5697,6 +5697,9 @@ impl Builder<'_, '_> {
             } else if let Some(alt) = self.alts.get_mut(&s.id) {
                 // (Another place reading it: its own choice.)
                 let i = alt.pick(self.num_exec.unwrap_or(0.0));
+                if let Some(h) = s.hashed.as_ref().filter(|_| DECIDES.get() && self.num_exec.is_some()) {
+                    h.chosen.store(i == 1, std::sync::atomic::Ordering::Relaxed);
+                }
                 let (label, node) = alt.get(i).clone();
                 if !alt.shown[i] && !self.detach {
                     alt.shown[i] = true;
@@ -5964,15 +5967,23 @@ impl Builder<'_, '_> {
         let exists_any = None;
         if s.kind == SubqueryKind::Exists
             && correlated
-            && let Some((mut hplan, keys)) = exists_hashed_from(&s.plan, true)
+            && let Some((mut hplan, keys)) = match &s.hashed {
+                Some(h) => Some(((*h.any.plan).clone(), h.outer.iter().cloned().zip(h.any.ops.iter().cloned()).collect())),
+                None => exists_hashed_from(&s.plan, true),
+            }
         {
             // (Planned for itself: its scan reads the whole table.)
-            crate::sql::paths::plan_query(self.ctx, &mut hplan);
+            if s.hashed.is_none() {
+                crate::sql::paths::plan_query(self.ctx, &mut hplan);
+            }
             // (Where how often it runs isn't known, the plain one.)
             let n_exec = self.num_exec.unwrap_or(0.0);
             let per_plain = (node.total_cost - node.startup_cost) / costs::clamp_rows(node.rows)
                 + node.startup_cost;
             let hplan = Arc::new(hplan);
+            if s.hashed.is_some() {
+                self.name_as(&s.plan, &hplan);
+            }
             // Its scan is the plain plan's under the same name, unless both are shown: its
             // relation is a range table entry of its own then, named after the plain one's
             // (`fresh_hashed`, from a build before).
@@ -6060,6 +6071,9 @@ impl Builder<'_, '_> {
                 shown: [false; 2],
             };
             let i = alt.pick(n_exec);
+            if let Some(h) = s.hashed.as_ref().filter(|_| DECIDES.get() && self.num_exec.is_some()) {
+                h.chosen.store(i == 1, std::sync::atomic::Ordering::Relaxed);
+            }
             alt.shown[i] = true;
             let (l, n) = alt.get(i).clone();
             self.alts.insert(s.id, alt);
@@ -6085,6 +6099,16 @@ impl Builder<'_, '_> {
             self.inits.last_mut().expect("query level").push(node);
         } else {
             self.pending.push(node);
+        }
+    }
+
+    /// The relations of `other`, `plan`'s query planned another way, under the names those of `plan` have.
+    fn name_as(&mut self, plan: &Plan, other: &Plan) {
+        let own = assign_refnames(plan).0;
+        let named: HashMap<String, String> = own.into_iter().filter_map(|(at, own)| Some((own, self.refnames.get(&at)?.clone()))).collect();
+        for (at, own) in assign_refnames(other).0 {
+            let name = named.get(&own).cloned().unwrap_or(own);
+            self.refnames.insert(at, name);
         }
     }
 
@@ -23115,6 +23139,40 @@ fn level_node(plan: &Arc<Plan>, ctx: &ExecCtx) -> ExNode {
         dummy_target: None,
     };
     b.level(plan)
+}
+
+thread_local! {
+    /// An EXISTS with a second plan was bound on this thread (`HashedExists`): else no plan is looked through for one.
+    pub(crate) static HASHED_EXISTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DECIDES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// fix_alternative_subplan for a query level just planned: which plan each EXISTS that has two (`HashedExists`) runs, by how often
+/// it is asked there.
+pub(crate) fn decide_exists(plan: &mut Plan, ctx: &ExecCtx) {
+    if !HASHED_EXISTS.get() || !has_hashed_exists(plan) {
+        return;
+    }
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            DECIDES.set(self.0);
+        }
+    }
+    let _back = Back(DECIDES.replace(true));
+    let whole = Arc::new(std::mem::replace(plan, Plan::One));
+    estimate(&whole, ctx);
+    *plan = Arc::try_unwrap(whole).unwrap_or_else(|a| (*a).clone());
+}
+
+fn has_hashed_exists(p: &Plan) -> bool {
+    let mut es = Vec::new();
+    node_exprs(p, &mut es);
+    let mut found = false;
+    for e in es {
+        e.walk(&mut |x| found |= matches!(x, Expr::Subquery(s) if s.hashed.is_some()));
+    }
+    found || plan_inputs(p).iter().any(|c| has_hashed_exists(c))
 }
 
 pub fn estimate(plan: &Arc<Plan>, ctx: &ExecCtx) -> PlanEstimate {

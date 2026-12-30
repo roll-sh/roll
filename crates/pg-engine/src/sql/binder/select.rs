@@ -2065,6 +2065,11 @@ impl Binder<'_, '_> {
             let lv = self.level();
             lv.written.where_reads = lv.reads > reads;
             lv.written.where_volatile |= volatile;
+            if lv.written.where_reads && !lv.written.where_volatile {
+                let cat = &self.cat;
+                let keys = super::HashKey::of(&pred, &|t| cat.type_hashable(t));
+                self.level().hash_keys = keys;
+            }
             let pred = self.simplify_where(pred);
             let below = self.level().on_reads > 0;
             self.note_joins_read(&pred, below);

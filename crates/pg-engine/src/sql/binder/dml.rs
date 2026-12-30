@@ -2479,6 +2479,7 @@ impl Binder<'_, '_> {
                                     qual: false,
                                     tlist: false,
                                     joined: Default::default(),
+                                    hashed: None,
                                 }));
                                 let exprs = if one {
                                     vec![sq]

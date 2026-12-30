@@ -65,12 +65,14 @@ pub struct MergeNode {
     own_cond: Option<Expr>,
 }
 
-/// `e` with sub-plans of its own: what they keep is kept apart from what the join's condition, which it is a copy of, does.
-fn own_copy(e: &Expr) -> Result<Expr> {
+/// `e` with sub-plans of its own: what they keep is kept apart from what the join's condition, which it is a copy of, does. An EXISTS runs by row there
+/// but with a RETURNING: a ModifyTable without one gives no rows, so fix_alternative_subplan takes it to be asked no times.
+fn own_copy(e: &Expr, returning: bool) -> Result<Expr> {
     e.clone().transform(&mut |x| {
         Ok(match x {
             Expr::Subquery(mut s) => {
                 crate::sql::paths::make_subquery_copy(&mut s);
+                s.hashed = s.hashed.filter(|_| returning);
                 Expr::Subquery(s)
             }
             x => x,
@@ -168,7 +170,7 @@ impl MergeNode {
             && let Some(c) = p.join_cond.as_ref().filter(|c| asks_anew(c))
         {
             if self.own_cond.is_none() {
-                self.own_cond = Some(own_copy(c)?);
+                self.own_cond = Some(own_copy(c, !p.returning.is_empty())?);
             }
             has_source = self.own_cond.as_ref().map_or(Ok(true), |c| eval_bool(c, &row, ctx))?;
         }

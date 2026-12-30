@@ -2867,6 +2867,11 @@ impl<'a> ExecCtx<'a> {
     }
 
     pub fn eval_subquery(&self, s: &Subquery, row: &[Value]) -> Result<Value> {
+        // (An EXISTS run once for all rows; without a match it is false, for a NULL too: unknownEqFalse.)
+        if let Some(h) = s.hashed.as_ref().filter(|h| h.runs()) {
+            let params = s.params.iter().map(|e| crate::sql::expr::eval(e, row, self)).collect::<Result<Row>>()?;
+            return Ok(Value::Bool(self.eval_subquery(&h.any, &params)? == Value::Bool(true)));
+        }
         // (An InitPlan's value is the statement's; one of a sub-plan's own is made anew with it.)
         if self.rechecking.get() == Rechecking::Level {
             let init = !self.in_with.get() && s.func.is_none() && s.params.is_empty() && !matches!(s.kind, SubqueryKind::Any | SubqueryKind::All);
