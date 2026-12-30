@@ -2521,9 +2521,15 @@ that the person asks for it themselves (403 `reveal_approval_required`).
   (`a_takeover_keeps_the_instances_the_dead_owner_ran` and
   `a_handoff_on_a_shared_runtime_keeps_the_instances`, two nodes on one runtime;
   `fargate.rs::a_restart_keeps_the_running_task`, on the fake ECS; an independent review found
-  the job, handoff, TCP-probe and naming cases). Deploys in flight on a lost
-  node fail and are retried once by the new owner (builds are idempotent: same revision, same
-  image tag).
+  the job, handoff, TCP-probe and naming cases). A deploy in flight when its
+  service leaves the node goes on at the new owner, from the start (builds are idempotent: same
+  revision, same image tag). The node that lost the service stores no end of it and reports none,
+  whether its lease ran out or was handed over (`Apps::goes_on`,
+  `cluster.rs::a_deploy_in_flight_on_a_killed_owner_finishes_on_the_node_left`); one a person
+  canceled stays canceled. Jobs, cron runs and data copies aren't run again: the new owner ends
+  those it finds running as failed (`Apps::end_of`,
+  `cluster.rs::a_run_stopped_with_its_nodes_lease_isnt_canceled`); so one a person canceled shows
+  as failed when the service leaves the node before it has stopped.
 - Every catalog write that belongs to a service is a `code_sql` write closure; the switch of an
   environment's active deployment is a compare-and-swap on the previous pointer, so two nodes
   that briefly both think they own a service can't both switch it.
@@ -3413,8 +3419,9 @@ advance|all|abort` does the same (`POST …/deploys/{dep}/rollout`, audited as
 `rollout.decided`). It's still judged while it waits, so a deployment that starts failing at
 10% rolls back by itself whether or not anyone is looking. Advancing past the last step puts it
 live. A held rollout is a running deploy: the environment's next deploy queues behind it until
-it's decided or canceled. The wait is in the owning node's memory; a takeover fails the deploy,
-as it does any rollout, and every request stays on the old deployment.
+it's decided or canceled. The wait is in the owning node's memory: after a takeover the new owner
+rolls the deployment out again from its first step, as it does any rollout, and until then every
+request stays on the old deployment.
 
 With `rollout.checks` (Checkly's deployment checks, through Vercel; Settings' "Its browser checks
 fail", among the reasons to go back, `roll apps set --rollout-checks true`), the canary starts with

@@ -387,6 +387,10 @@ impl Apps {
                         Ok(()) => {}
                         Err(why) => return self.fail_data_rollback(&d, why).await,
                     }
+                    // Waited for a while: whoever has the service now ends it.
+                    if !self.owns(&service) {
+                        return Ok(());
+                    }
                     // Started again: what it stopped (it was resumed for the image's rollback).
                     let rid = id.to_string();
                     let stopped = self.db(move |s| s.data_rollback_stopped(&rid)).await?.unwrap_or_default();
@@ -482,7 +486,12 @@ impl Apps {
     /// Ended as `failed`: before any database was rewound, what it stopped starts again; after,
     /// it stays stopped (paused again if it was resumed for the image's rollback): the live code
     /// would meet data from before it.
+    ///
+    /// Not once the service has left this node: its owner drives the rollback on.
     async fn fail_data_rollback(self: &Arc<Self>, d: &DataRollback, why: String) -> Result<()> {
+        if !self.owns(&d.service) {
+            return Ok(());
+        }
         let rewound: Vec<String> = d.databases.iter().filter(|x| x.state == "rewound").map(|x| x.point.label()).collect();
         let (service, env, id) = (d.service.clone(), d.environment.clone(), d.id.clone());
         let rid = id.clone();

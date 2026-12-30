@@ -101,7 +101,7 @@ impl Apps {
         let cancel = CancellationToken::new();
         self.cancels.lock().insert(job.id.clone(), cancel.clone());
         let (this, id, cmd, job_deployment) = (self.clone(), job.id.clone(), command.to_string(), job.deployment.clone());
-        let sid = service.to_string();
+        let (sid, stay) = (service.to_string(), self.stay(service));
         let task = tokio::spawn(async move {
             // Its tasks, `parallelism` at once, each told which it is and which try; a failed or
             // timed-out task tried again up to `retries` times, never after a cancel.
@@ -163,7 +163,9 @@ impl Apps {
             // A job that failed (not one canceled) is its `job.failed` event (off by default), in
             // the same transaction, if it was still running (a takeover may have failed it).
             let id2 = id.clone();
-            let _ = this.db(move |s| s.finish_job(&id2, status, code)).await;
+            if let Some(end) = this.end_of(&sid, stay, status) {
+                let _ = this.db(move |s| s.finish_job(&id2, end, code)).await;
+            }
             // Whoever follows the service sees it end.
             this.changed(&sid);
             this.logs.flush().await;
