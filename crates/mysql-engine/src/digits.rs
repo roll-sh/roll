@@ -172,6 +172,12 @@ pub fn with_all(query: &mut Query, further: bool) {
         // An arm that is made to fit the others.
         if let Op::Project { input, exprs } = &mut arm.root.op && matches!(input.op, Op::Project { .. } | Op::Distinct { .. }) {
             write_nothing(Arc::make_mut(input));
+            // (Nor is it cut to a column of texts.)
+            for e in exprs.iter_mut().filter(|e| e.ty.is_string()) {
+                if let ExprKind::Call { function, args } = &e.kind && function.0.name() == "left" && matches!(&args[0].kind, ExprKind::Cast(its) if its.ty.kind == Kind::Decimal && matches!(its.kind, ExprKind::Slot(_))) {
+                    *e = args[0].clone();
+                }
+            }
             for e in exprs.iter_mut().filter(|e| e.ty.kind == Kind::Decimal) {
                 if let ExprKind::Cast(its) = &e.kind && its.ty.kind == Kind::Decimal && matches!(its.kind, ExprKind::Slot(_)) {
                     *e = Expr::clone(its);

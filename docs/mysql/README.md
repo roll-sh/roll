@@ -763,9 +763,9 @@ in both.
   - `IF(t.id > 3, 1 / 3, 5.5) IN (SELECT MAX(a / b) … GROUP BY id)`, and over `GROUP BY id HAVING …`: MySQL finds the rows with 1/3, here none.
 - **A UNION that reads the row around it, with a text sent for a branch**, `0.3333 IN (SELECT a / b FROM r WHERE r.g = t.g UNION SELECT ?)`: MySQL compares the digits
   that `a / b` shows, and here all of them count. (With DISTINCT or GROUP BY in that branch all of them count there too.)
-- **A large quotient beside a text in a UNION that reads the row around it**, `UPDATE t SET z = 1 WHERE v NOT IN (SELECT a / b FROM r WHERE r.g = t.g UNION SELECT 'none')`
-  with 100000067 / 7: MySQL refuses the change with 1406, "Data too long for column 'a / b'". Here it's done. (In other changes, and in a SELECT, both cut
-  the quotient to what the column has room for, and say nothing.)
+- **An UPDATE that looks for a text among cut quotients**, `UPDATE t SET z = 1 WHERE v IN (SELECT a / b FROM r UNION SELECT 'none')` with 100000067 / 7 in `r`: if `t`
+  holds the text with all digits, '14285723.857142857', MySQL refuses the UPDATE with 1406, "Data too long for column 'a / b'". Here it's done, and takes the
+  rows that a DELETE or an INSERT … SELECT with the same condition takes in both.
 - **What the last comparison before the switch didn't cover** (`tests/compat/last_round.py`: 5,292 changes with quotients, written and with their
   constants sent as whole numbers, texts and doubles; a LIMIT
   not as a double, which MySQL refuses). A decimal that a driver sends as a DECIMAL was only asked with `EXECUTE … USING`: beside a text
