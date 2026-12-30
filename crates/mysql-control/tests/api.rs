@@ -241,10 +241,11 @@ async fn a_users_connections_end_also_when_nobody_waits_for_that() {
     n.told.unsure.store(false, Relaxed);
     *n.told.takes.lock().unwrap() = Duration::from_millis(200);
     for (method, path) in [("POST", "/password"), ("DELETE", "")] {
-        let asks = n.call(method, &format!("/v1/mysql/databases/{id}/users/ann{path}"), Value::Null);
+        let path = format!("/v1/mysql/databases/{id}/users/ann{path}");
+        let asks = n.call(method, &path, Value::Null);
         assert!(tokio::time::timeout(Duration::from_millis(50), asks).await.is_err(), "it was answered already");
         let ends = async { while n.told.ended.lock().unwrap().pop().is_none() { tokio::time::sleep(Duration::from_millis(10)).await } };
-        tokio::time::timeout(Duration::from_secs(5), ends).await.unwrap_or_else(|_| panic!("{method}{path}: they go on"));
+        tokio::time::timeout(Duration::from_secs(5), ends).await.unwrap_or_else(|_| panic!("{method} {path}: they go on"));
     }
     assert!(n.mysql.users.records(id, "ann").unwrap().is_none_or(|(_, r)| r.is_empty()));
 }
