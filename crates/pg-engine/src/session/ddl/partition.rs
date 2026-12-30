@@ -865,6 +865,18 @@ impl Ddl<'_, '_> {
         Ok(())
     }
 
+    /// No statement of this session goes on to change `oid` or what is below it, by the indexes and constraints they had as it began.
+    fn not_being_written(&self, oid: u32, stmt: &str) -> Result<()> {
+        self.cat.inheritors(oid).into_iter().filter_map(|o| self.cat.table(o)).try_for_each(|x| self.ctx.sess.check_no_use(crate::session::state::Use::goes_on, x.oid, stmt, &x.name))
+    }
+
+    /// `not_being_written` of `parent`'s default partition, which takes fewer rows once there is another one: a statement that writes
+    /// it directly went on to put rows there that belong in the new one, where a search by the key looks for them. (18.6 finds the new
+    /// constraint at the next row: 23514.)
+    pub(super) fn default_not_being_written(&self, parent: u32, stmt: &str) -> Result<()> {
+        self.cat.default_partition(parent).map_or(Ok(()), |d| self.not_being_written(d, stmt))
+    }
+
     /// ALTER TABLE parent ATTACH PARTITION t FOR VALUES ...
     pub(super) fn attach_partition(
         &mut self,
@@ -903,11 +915,8 @@ impl Ddl<'_, '_> {
         self.lock_inheritors(t.oid, super::table::lockmode::ACCESS_EXCLUSIVE)?;
         // (18.6 doesn't ask, and its executor mostly finds what the table got meanwhile. Here a statement that is changing it goes on
         // without: its rows weren't in the new indexes, nor asked whether they belong in the partition.)
-        for o in self.cat.inheritors(t.oid) {
-            if let Some(x) = self.cat.table(o) {
-                self.ctx.sess.check_no_use(crate::session::state::Use::goes_on, o, "ALTER TABLE", &x.name)?;
-            }
-        }
+        self.not_being_written(t.oid, "ALTER TABLE")?;
+        self.default_not_being_written(parent.oid, "ALTER TABLE")?;
         // (Its indexes are attached to the parent's.)
         for i in parent.indexes.iter().chain(&parent.pkey_index) {
             self.note_lock(*i, super::table::lockmode::SHARE_UPDATE_EXCLUSIVE)?;
