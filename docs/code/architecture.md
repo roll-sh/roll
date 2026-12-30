@@ -771,12 +771,15 @@ Git reads run on blocking threads, including routing, synchronous SQL, planning,
 compression. The HTTP runtime can still serve health checks. Each node starts eight reads at a
 time and sends up to 16 packs, across its routers (`code_git::places`). Whoever finds no place
 waits in line, up to ten seconds for both together, and then gets a 503 with Retry-After before
-a transfer starts. When a node stops, whoever waits goes on to the node that has the repo next.
+a transfer starts. When a node stops, whoever waits goes on to the node that has the repo next. A pack
+needs its repo until it's planned. While it's sent the repo may move, and a node that stops stays
+in the cluster until it's sent, up to 30 s.
 One caller has at most eight of the 16: whose token it is, or without one the client's address
 (an IPv6 /64), as roll's edge saw it and also after a forward. The last six go only to callers
 who have none, so whoever pulls once finds one while others clone. Callers without a token have
 at most twelve together, and of them those whose address isn't known ten. The line goes on past
-those whose caller has enough. Git sends its token only when it's asked for one, so on a public
+those whose caller has enough. A pull, by whoever has some of the repository already, stands
+in it as if it had come five seconds earlier, so it goes past the clones that just came. Git sends its token only when it's asked for one, so on a public
 repository a member counts by the address too, like everybody there: an office or a CI behind one
 address shares its places (`roll clone` sends the token at once). What a read asks for has to arrive within 30 seconds, as it has a
 place to start meanwhile. A push has the time it needs.
@@ -789,8 +792,8 @@ is only used when a place is free at once. Each pack has a thread of its own wit
 priority than the rest of the process. Planning mostly waits for the database, so at most four
 plan at once instead, two for one caller. However many packs are under way, they ask Postgres
 one after the other (`code_sql::in_turn`), so landings and pages find a connection. A client
-that takes less than 8 KiB a second for two minutes, or nothing, gives its place to whoever
-waits for it. While nobody does it keeps it, unless it takes nothing for half an hour. (The
+that takes less than 8 KiB a second for two minutes, or nothing for as long, gives its place to
+whoever waits for it. While nobody does it keeps it, unless it takes nothing for half an hour. (The
 system's send buffer empties in steps of up to a MB, so shorter times say nothing about a
 client.) While there's room nobody is cut off for being slow. A pack being sent holds up to
 about 25 MiB of the memory budget, so 16 hold 400 MiB. The producer combines small storage reads

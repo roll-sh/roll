@@ -24,7 +24,7 @@ use crate::backend::{
 use crate::budget::{BudgetError, CancelOnDrop, Charge, Lease, LeaseMeter, MemoryBudget};
 use crate::object::{Object, ObjectId};
 use crate::pack::{self, Limits, Meter};
-use crate::places::{Asked, Place, Who, plans_of, sends_of};
+use crate::places::{AHEAD, Asked, Place, Planned, Who, plans_of, sends_of};
 use crate::pktline::{self, BAND_DATA, BAND_ERROR, BAND_PROGRESS, Pkt, PktError, Reader};
 use axum::Router;
 use axum::body::Body;
@@ -62,8 +62,8 @@ pub struct ServerConfig {
     /// system's send buffer holds some MB and has room again only when a third of them are gone, so a slow client that keeps reading seems
     /// to take nothing for many minutes.
     pub reader_wait: Duration,
-    /// While others wait in line, a client that takes fewer bytes a second than this, for so long, gives its place to them. With room for
-    /// everybody nobody is cut off for being slow. Default 8 KiB for two minutes.
+    /// While others wait in line, a client that takes fewer bytes a second than this, for so long, or nothing for as long, gives its place
+    /// to them. With room for everybody nobody is cut off for being slow. Default 8 KiB for two minutes.
     pub slowest: (u64, Duration),
     /// A budget to use instead of one built from the three fields above: to share one between
     /// routers, or to watch it.
@@ -421,7 +421,7 @@ async fn post_handler(State(s): State<Arc<Server>>, Path(path): Path<String>, ex
             if let Err(e) = s.backend.authorize(&repo, creds.as_ref(), Access::Read).await {
                 return error_response(e);
             }
-            let turn = Turn { asked: ext.get::<Asked>().cloned(), who: ext.get::<Who>().cloned().unwrap_or(Who::Unknown), until: tokio::time::Instant::now() + s.config.line_wait };
+            let turn = Turn { asked: ext.get::<Asked>().cloned(), who: ext.get::<Who>().cloned().unwrap_or(Who::Unknown), until: tokio::time::Instant::now() + s.config.line_wait, planned: ext.get::<Planned>().cloned() };
             let lease = Arc::new(s.budget.lease());
             let (body, charge) = match BodyReader::new(&headers, body, s.config.max_request_bytes, lease.clone()).read_all().await {
                 Ok(b) => b,
@@ -505,6 +505,7 @@ struct Turn {
     asked: Option<Asked>,
     who: Who,
     until: tokio::time::Instant,
+    planned: Option<Planned>,
 }
 
 enum UploadError {
@@ -824,7 +825,8 @@ impl Out {
                 }
                 return sent.map_err(drop);
             }
-            let slow = pace.waited + waited >= long && pace.is_slow(waited, least) && self.place.is_wanted();
+            // (Nothing at all for that long counts whatever it took before: it may be gone.)
+            let slow = (waited >= long || pace.waited + waited >= long && pace.is_slow(waited, least)) && self.place.is_wanted();
             if slow || waited >= self.wait {
                 tracing::info!(took = pace.bytes, waited_s = (pace.waited + waited).as_secs(), slow, "a client took nothing of its pack, or next to nothing while others wait: given up");
                 let waiting = self.rx.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -861,7 +863,9 @@ async fn stream_pack(
     if let Some(asked) = &turn.asked {
         asked.started();
     }
-    let place = s.budget.gate().sends.enter(&turn.who, sends_of(&turn.who), until).await.ok_or(UploadError::Busy)?;
+    // (Who has some of it already asks for little, as a rule.)
+    let ahead = if f.req.haves.is_empty() { Duration::ZERO } else { AHEAD };
+    let place = s.budget.gate().sends.enter_ahead(&turn.who, sends_of(&turn.who), until, ahead).await.ok_or(UploadError::Busy)?;
     const FIRST_BATCH: usize = 16;
     const MAX_BATCH: usize = 256;
     const BATCH_BYTES: u64 = 8 << 20;
@@ -936,6 +940,9 @@ async fn stream_pack(
             }
         };
         let plan_ms = started.elapsed().as_millis() as u64;
+        if let Some(Planned(planned)) = turn.planned {
+            planned();
+        }
         if shallow {
             f.section(&mut prefix, section);
             if tx.send(Ok(prefix.freeze())).await.is_err() {
