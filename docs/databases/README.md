@@ -459,9 +459,10 @@ rolld writes these metrics once a minute (namespace `RollCloud`, dimension `serv
 - **What roll mysql told its clients** in the last minute, on this node (where roll mysql is on, as all that follow):
   `MysqlNoPlace` (1040, too many connections), `MysqlNoMemory` (1041) and `MysqlFailed` (1105: the database or its users couldn't be
   read just now, or what should never happen did). The first two may be one account at its own bound, which is as it
-  should be; with `MysqlMemory` near 100 it's the node. A query over HTTP isn't counted.
+  should be, or the node, and **the node refuses long before it's full**: whoever holds much themselves from half of it on, others from
+  three quarters on. So a `MysqlMemory` of 50 may be the node already. A query over HTTP isn't counted.
 - **`MysqlMemory`** and **`MysqlUnflushed`**, in percent: how much is taken of what clients may hold of the node's memory, and
-  of what commits may take until they are in tables. While the second stays at 100, commits wait for storage.
+  of what commits may take until they are in tables. While the second stays over 75, large commits wait for storage, and near 100 all do.
 - **`MysqlOpen`**: databases that are loaded. Without use it's 0.
 
 All of these come from each node and have no dimension that says which: look at the `Maximum` of a wait or a percentage, as an average
