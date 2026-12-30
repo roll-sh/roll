@@ -9,6 +9,7 @@ use mysql_control::users::{Access, Login};
 use mysql_engine::Verifier;
 use mysql_control::{Address, Engine, Mysql, PRODUCT};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tenant_control::{Catalog, Database, Fut, Result, Usage};
@@ -29,6 +30,8 @@ struct Told {
     ended: Mutex<Vec<String>>,
     /// So long every query takes.
     takes: Mutex<Duration>,
+    /// Nobody can tell what became of any.
+    unsure: AtomicBool,
 }
 
 impl tenant_control::Engine for Told {
@@ -58,6 +61,9 @@ impl Engine for Told {
             self.asked.lock().unwrap().push((d.id.clone(), q.clone()));
             let takes = *self.takes.lock().unwrap();
             tokio::time::sleep(takes).await;
+            if self.unsure.load(Relaxed) {
+                return Err(tenant_control::Error::Uncertain("it may be stored or not".into()));
+            }
             let mut results = Vec::new();
             for (n, s) in q.statements.iter().enumerate() {
                 // (Nobody has an account that only the database knows.)
@@ -218,7 +224,8 @@ async fn queries_run_in_app_and_the_schema_is_put_together() {
     assert_eq!(table["foreign_keys"][0]["on_delete"], "CASCADE");
 }
 
-/// Whoever deletes a user, or gives them a new password, and goes before the answer: their connections end all the same.
+/// Whoever deletes a user, or gives them a new password, and goes before the answer: their connections end all the same. So they do
+/// when nobody knows whether it was done.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_users_connections_end_also_when_nobody_waits_for_that() {
     use mysql_control::users::Logins;
@@ -228,6 +235,10 @@ async fn a_users_connections_end_also_when_nobody_waits_for_that() {
     let id = d["id"].as_str().unwrap();
     let sql = Logins { users: n.mysql.users.clone(), db: id.into() };
     sql.put(LoginRecord { id: 7, user: "ann".into(), host: "%".into(), verifier: Verifier::Is([9; 32]), locked: false, require_tls: false, max_connections: 0 }).await.unwrap();
+    n.told.unsure.store(true, Relaxed);
+    let (status, _) = n.call("POST", &format!("/v1/mysql/databases/{id}/users/ann/password"), Value::Null).await;
+    assert_eq!((status, n.told.ended.lock().unwrap().pop()), (StatusCode::INTERNAL_SERVER_ERROR, Some(format!("ann.{id}"))));
+    n.told.unsure.store(false, Relaxed);
     *n.told.takes.lock().unwrap() = Duration::from_millis(200);
     for (method, path) in [("POST", "/password"), ("DELETE", "")] {
         let asks = n.call(method, &format!("/v1/mysql/databases/{id}/users/ann{path}"), Value::Null);

@@ -382,7 +382,7 @@ mod tests {
         let options = mysql_engine::Options { store, tenant: "mysql/my-test".into(), work, directory: None, sleepers: None, room: None };
         Engine::create(&options, crate::SCHEMA, Duration::from_secs(60)).await.unwrap();
         let engine = Engine::open(options).await.unwrap();
-        let query = |sql: &str| Query { statements: vec![Statement::new(sql)], read_only: false, accounts: false, schema: Some(crate::SCHEMA.into()) };
+        let query = |sql: &str| Query { statements: vec![Statement::new(sql)], read_only: false, accounts: false, schema: Some(crate::SCHEMA.into()), own: false };
         let cores = budget::cores::Cores::new(1);
         let runs = || cores.runs(&budget::Who::new("o", "mysql/my-test"));
         let soon = || tokio::time::sleep(Duration::from_millis(300));
@@ -423,7 +423,7 @@ mod tests {
         Engine::create(&options(), crate::SCHEMA, Duration::from_secs(60)).await.unwrap();
         let cores = budget::cores::Cores::new(2);
         let ask = |engine: &Arc<Engine>, sql: String| {
-            let q = Query { statements: vec![Statement::new(sql)], read_only: false, accounts: false, schema: Some(crate::SCHEMA.into()) };
+            let q = Query { statements: vec![Statement::new(sql)], read_only: false, accounts: false, schema: Some(crate::SCHEMA.into()), own: false };
             run(engine.clone(), cores.runs(&budget::Who::new("o", "mysql/my-test")), q, (), std::future::pending())
         };
         let engine = Engine::open(options()).await.unwrap();

@@ -139,7 +139,7 @@ async fn only_who_administers_a_database_changes_its_users_in_sql() {
     let (id, _) = n.create("shop").await;
     let d = n.mysql.control.catalog.live(&id).unwrap();
     let run = async |accounts: bool, sql: &str| {
-        let q = Query { statements: vec![Statement::new(sql)], read_only: false, accounts, schema: Some("app".into()) };
+        let q = Query { statements: vec![Statement::new(sql)], read_only: false, accounts, schema: Some("app".into()), own: false };
         n.engine.run(&d, q).await.map(drop).map_err(|e| e.to_string())
     };
     run(false, "CREATE TABLE t (a INT)").await.unwrap();
@@ -428,7 +428,7 @@ async fn queries_nobody_waits_for_leave_their_places_to_others() {
     let n = std::sync::Arc::new(shared.node("test", None).await);
     let (id, _) = n.create("shop").await;
     let path = format!("/v1/mysql/databases/{id}/query");
-    assert_eq!(n.console(&id, "SELECT 1").await, json!([[1]]));
+    n.console(&id, "CREATE USER ann IDENTIFIED BY 'a long password of hers'").await;
     let mut all = tokio::task::JoinSet::new();
     for _ in 0..1000 {
         let (n, path) = (n.clone(), path.clone());
@@ -448,6 +448,8 @@ async fn queries_nobody_waits_for_leave_their_places_to_others() {
         tokio::time::timeout(std::time::Duration::from_secs(20), looks).await.unwrap_or_else(|_| panic!("it was never answered with {with}"));
     };
     is_answered(StatusCode::SERVICE_UNAVAILABLE).await;
+    // Whoever holds them all can still be thrown out.
+    n.ok("DELETE", &format!("/v1/mysql/databases/{id}/users/ann"), Value::Null).await;
     // Their clients go.
     drop(all);
     is_answered(StatusCode::OK).await;
