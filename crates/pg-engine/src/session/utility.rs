@@ -1065,6 +1065,20 @@ impl Session {
                 "DECLARE CURSOR must be a SELECT statement",
             ));
         }
+        // (pg_dump --inserts reads a table's rows through a cursor of this name, and would end well where its COPY is refused.
+        // Everybody else reads the table as ever, so the name is all there is to know it by. THIS FAILS OPEN: a pg_dump that gives
+        // its cursor another name, or another client's dump, isn't stopped; the upgrade's report and the release note say so.)
+        if s.portalname == "_pg_dump_cursor"
+            && let Some(NodeEnum::SelectStmt(sel)) = inner(q)
+            && let Some(NodeEnum::RangeVar(rv)) = sel.from_clause.first().and_then(inner)
+        {
+            self.ensure_txn();
+            let cat = self.txn.as_ref().unwrap().borrow().catalog();
+            let schema = (!rv.schemaname.is_empty()).then_some(rv.schemaname.as_str());
+            if let Some(crate::catalog::Relation::Table(t)) = cat.lookup(schema, &rv.relname, &self.state.lookup_path(&cat))? {
+                self.refuse_lost(&cat, &t)?;
+            }
+        }
         let p = Prepared {
             sql: String::new(),
             offset: 0,

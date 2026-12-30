@@ -22,7 +22,7 @@ use crate::txn::{DeferredFk, Taken};
 use crate::txn::locks::{LockMode, RowLockMode, WaitPolicy};
 use crate::types::text::format_value;
 use crate::types::{DataType, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 thread_local! {
@@ -1217,7 +1217,7 @@ pub(crate) fn misplaced_rows(leaf: &Arc<Table>, parent: u32, ctx: &ExecCtx) -> R
     Ok(n)
 }
 
-/// Whether a stored row of `t` breaks its CHECK `d`: for `Engine::validate_again`, as the table's owner.
+/// Whether a stored row of `t` breaks its CHECK `d`, with the values it has.
 pub(crate) fn breaks_check(t: &Arc<Table>, d: &crate::catalog::Def, ctx: &ExecCtx) -> Result<bool> {
     if hold_no_row(std::iter::once(t), ctx)? || t.foreign.is_some() {
         return Ok(false);
@@ -1242,6 +1242,147 @@ pub(crate) fn breaks_check(t: &Arc<Table>, d: &crate::catalog::Def, ctx: &ExecCt
         }
         if crate::sql::expr::eval(&check, &row, ctx)? == Value::Bool(false) {
             return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What a dump's restore would find in the rows of a table (`restored`).
+#[derive(Default)]
+pub(crate) struct Restored {
+    /// The constraints a row breaks, by their oids, and how: it is refused, or the constraint raises.
+    pub broken: BTreeMap<u32, Option<Error>>,
+    /// Those that couldn't be tried, for they name what isn't found without a session's search_path.
+    pub unread: BTreeMap<u32, Error>,
+    /// The generated column that a row can't be given again, and why: no text of a dump brings the row back.
+    pub lost: Option<(String, Error)>,
+}
+
+/// Whether `e` says that a name isn't found which another search_path may find: one with its schema (`a.gone`, `s.f(integer)`) is
+/// nowhere, and a schema that isn't there isn't on any.
+pub(crate) fn finds_no_name(e: &Error) -> bool {
+    let with_schema = |m: &str| {
+        let name = m.split(['"', ' ']).find(|w| w.contains('.')).unwrap_or_default();
+        name.split_once('.').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty())
+    };
+    matches!(e.code, code::UNDEFINED_TABLE | code::UNDEFINED_FUNCTION | code::UNDEFINED_COLUMN | code::UNDEFINED_OBJECT) && !with_schema(&e.message)
+}
+
+/// Whether `e` says something of the server's state, not of what is computed (`Engine::passing`).
+fn of_the_server(e: &Error) -> bool {
+    (matches!(&e.code[..2], "53" | "57" | "58" | "40") || e.code == code::LOCK_NOT_AVAILABLE) && e.context.is_none()
+}
+
+/// The generated columns of `t`, the stored ones first, with what computes each now.
+fn computed_now(t: &Arc<Table>, ctx: &ExecCtx) -> Vec<(usize, Result<Expr>)> {
+    use crate::sql::binder::place::Place;
+    let mut b = crate::sql::binder::Binder::new(ctx, Vec::new());
+    let mut of: Vec<usize> = (0..t.columns.len()).filter(|i| !t.columns[*i].dropped && t.columns[*i].generated.is_some()).collect();
+    of.sort_by_key(|i| t.columns[*i].virtual_gen);
+    let mut bind = |i: usize| {
+        let c = &t.columns[i];
+        let d = c.generated.as_ref().ok_or_else(|| crate::error::internal("a generated column"))?;
+        b.bind_def_at(Place::Generated(t, &c.ty, &c.name), d)
+    };
+    of.into_iter().map(|i| (i, bind(i))).collect()
+}
+
+/// Every row of `t` as a dump's restore writes it, its generated columns computed anew, against the constraints `look` (CHECK and
+/// NOT NULL) as they are taken now. As the table's owner, whose functions they call.
+pub(crate) fn restored(t: &Arc<Table>, look: &[&crate::catalog::Constraint], ctx: &ExecCtx) -> Result<Restored> {
+    use crate::catalog::ConstraintKind;
+    use crate::sql::binder::place::Place;
+    let mut out = Restored::default();
+    if hold_no_row(std::iter::once(t), ctx)? || t.foreign.is_some() {
+        return Ok(out);
+    }
+    let computed = computed_now(t, ctx);
+    let mut b = crate::sql::binder::Binder::new(ctx, Vec::new());
+    let mut checks = Vec::new();
+    for c in look {
+        match &c.kind {
+            ConstraintKind::Check { expr, .. } => checks.push((c.oid, None, b.bind_def_at(Place::Check(t), expr))),
+            ConstraintKind::NotNull { column } => checks.push((c.oid, Some(*column), Ok(Expr::Const(Value::Null, DataType::Bool)))),
+            _ => {}
+        }
+    }
+    let not_null = |i: usize| t.columns[i].domain.and_then(|d| ctx.catalog().domains.get(&d).cloned()).is_some_and(|d| ctx.catalog().domain_constraints(&d).0);
+    let start = index_prefix(t.oid, 0);
+    let rows = ctx.txn.borrow().scan(&start, &prefix_end(&start));
+    for r in rows {
+        ctx.check()?;
+        let mut row = decode_table_row(t, &r?.1)?;
+        let mut raises: BTreeMap<usize, Error> = BTreeMap::new();
+        for (i, e) in &computed {
+            let c = &t.columns[*i];
+            match e.as_ref().map_err(Clone::clone).and_then(|e| crate::sql::expr::eval(e, &row, ctx)) {
+                Ok(Value::Null) if !c.virtual_gen && not_null(*i) => {
+                    out.lost.get_or_insert_with(|| (c.name.clone(), Error::new(code::NOT_NULL_VIOLATION, "its domain does not allow null values")));
+                }
+                Ok(v) => row[*i] = v,
+                Err(e) if of_the_server(&e) => return Err(e),
+                Err(e) if c.virtual_gen => {
+                    raises.insert(*i, e);
+                }
+                // (With the value it has: another search_path may find the name.)
+                Err(e) if finds_no_name(&e) => {}
+                Err(e) => {
+                    out.lost.get_or_insert_with(|| (c.name.clone(), e));
+                }
+            }
+        }
+        for (oid, column, check) in &checks {
+            if out.broken.contains_key(oid) {
+                continue;
+            }
+            let found = match (column, check) {
+                (Some(i), _) => raises.get(i).cloned().map_or(Ok(row[*i].is_null()), Err),
+                (None, Err(e)) => Err(e.clone()),
+                (None, Ok(e)) => match e.columns().iter().find_map(|i| raises.get(i)) {
+                    Some(e) => Err(e.clone()),
+                    None => crate::sql::expr::eval(e, &row, ctx).map(|v| v == Value::Bool(false)),
+                },
+            };
+            match found {
+                Ok(false) => {}
+                Ok(true) => drop(out.broken.insert(*oid, None)),
+                Err(e) if of_the_server(&e) => return Err(e),
+                Err(e) if finds_no_name(&e) => drop(out.unread.entry(*oid).or_insert(e)),
+                Err(e) => drop(out.broken.insert(*oid, Some(e))),
+            }
+        }
+        if out.lost.is_some() && out.broken.len() == checks.len() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a stored value of domain `d` breaks its CHECK `check`, those of generated columns computed anew: as `restored`, as the
+/// domain's owner.
+pub(crate) fn breaks_domain_check(d: &crate::catalog::Domain, check: &crate::catalog::Def, ctx: &ExecCtx) -> Result<bool> {
+    let cat = ctx.catalog();
+    let mut columns = cat.columns_of_domain(d)?;
+    let stored = |t: &Arc<Table>| t.live_columns().filter(|(_, c)| c.generated.is_some() && !c.virtual_gen && c.domain.and_then(|o| cat.domains.get(&o)).is_some_and(|x| cat.domain_derives(x, d.oid))).map(|x| x.0).collect::<Vec<_>>();
+    for t in cat.tables.values() {
+        columns.extend(stored(t).into_iter().map(|i| (t.clone(), i)));
+    }
+    let check = crate::sql::binder::Binder::new(ctx, Vec::new()).bind_def_at(crate::sql::binder::place::Place::Domain(&d.base, d.over()), check)?;
+    for (t, i) in columns.iter().filter(|(t, _)| t.foreign.is_none()) {
+        let anew = computed_now(t, ctx).into_iter().find(|x| x.0 == *i).and_then(|x| x.1.ok());
+        let start = index_prefix(t.oid, 0);
+        let rows = ctx.txn.borrow().scan(&start, &prefix_end(&start));
+        for r in rows {
+            ctx.check()?;
+            let row = decode_table_row(t, &r?.1)?;
+            // (One that can't be computed is the table's to tell.)
+            let value = match &anew {
+                Some(e) => crate::sql::expr::eval(e, &row, ctx).unwrap_or_else(|_| row[*i].clone()),
+                None => row[*i].clone(),
+            };
+            if crate::sql::expr::eval(&check, std::slice::from_ref(&value), ctx)? == Value::Bool(false) {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
