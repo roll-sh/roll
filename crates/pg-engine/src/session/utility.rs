@@ -543,6 +543,8 @@ impl Session {
             lit: None,
         };
         p.plans.lock().param_oids = domains.clone();
+        let names = Some(Arc::<super::kept_names::KeptNames>::default());
+        p.plans.lock().names = names.clone();
         // SELECT ... INTO: its parameters are the query's.
         let select_into = match p.stmt.as_ref().and_then(inner) {
             Some(NodeEnum::CreateTableAsStmt(c)) if c.is_select_into => c.query.as_deref().cloned(),
@@ -568,6 +570,7 @@ impl Session {
                 lit: None,
             };
             q.plans.lock().param_oids = domains;
+            q.plans.lock().names = names.clone();
             self.infer_params = true;
             self.defer_procs = true;
             // Parse analysis locks the relations the statement names (as it will run them), until
@@ -617,7 +620,7 @@ impl Session {
                     b.params.clone()
                 }
                 Err(e) => {
-                    let (params, cols) = self.analyzed_params(&stmt, &p.param_types, e)?;
+                    let (params, cols) = self.analyzed_params(&stmt, &p.param_types, names, e)?;
                     if !is_select_into && !cols.is_empty() {
                         p.plans.lock().cols = Some(super::result_types(&cols));
                     }
@@ -1259,7 +1262,11 @@ impl Session {
             M::DiscardPlans => {
                 for p in self.prepared.values() {
                     *p.bound.lock() = None;
+                    if let Some(n) = &p.plans.lock().names {
+                        n.discard();
+                    }
                 }
+                self.state.pl_names.borrow().values().for_each(|n| n.1.discard());
                 Ok(QueryResult::command("DISCARD PLANS"))
             }
             M::DiscardSequences => {

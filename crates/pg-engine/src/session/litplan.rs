@@ -832,6 +832,8 @@ pub(super) struct Parsed {
     pub param_types: Vec<DataType>,
     pub param_oids: Vec<(usize, u32)>,
     pub fixed_result: Option<super::ResultRow>,
+    /// What its types' names meant, for the statement of the next Parse to keep.
+    pub names: Option<Arc<super::kept_names::Analysis>>,
     pub bq: Arc<BoundQuery>,
 }
 
@@ -985,6 +987,12 @@ impl Session {
         false
     }
 
+    /// Whether a type's name in `p` means another than it would in a Parse of its text now: then what is kept by its text isn't `p`'s.
+    fn names_apart(&mut self, p: &Prepared) -> bool {
+        let names = p.plans.lock().names.clone().filter(|n| !n.is_empty());
+        names.is_some_and(|n| self.with_ctx(&[], |ctx| Ok(n.fingerprint(&ctx.catalog(), &ctx.search_path))).is_ok_and(|f| f != 0))
+    }
+
     /// Whether a custom plan of `p` with `params` may be its generic binding: values not
     /// null, no domain parameters, no auto_explain (which would show `$n`); the Parse's types.
     fn param_custom_key(&self, p: &Prepared, params: &[Value]) -> Option<Box<[u32]>> {
@@ -1020,7 +1028,7 @@ impl Session {
         }
         // (Custom plans not known to be the binding need no environment read: the caller
         // binds them, starting the transaction itself.)
-        if self.param_entry(&p.sql, &oids)?.custom_is_generic != Some(true) {
+        if self.param_entry(&p.sql, &oids)?.custom_is_generic != Some(true) || self.names_apart(p) {
             return None;
         }
         let env = self.lit_env()?;
@@ -1093,7 +1101,7 @@ impl Session {
     /// way: note whether its custom plans are its generic binding, when not known yet.
     pub(super) fn param_learn(&mut self, p: &Prepared, stmt: &Node, custom: &BoundQuery, params: &[Value], cost: f64) {
         let Some(oids) = self.param_custom_key(p, params) else { return };
-        if !self.param_plans.map.contains_key(&*p.sql) {
+        if !self.param_plans.map.contains_key(&*p.sql) || self.names_apart(p) {
             return;
         }
         let Some(env) = self.lit_env() else { return };
@@ -1134,6 +1142,9 @@ impl Session {
             plans.parse_oids.clone()?
         };
         self.param_plans.map.get(&*p.sql)?;
+        if self.names_apart(p) {
+            return None;
+        }
         let env = self.lit_env()?;
         let mut e = self.param_entry(&p.sql, &oids)?;
         if e.env != env {

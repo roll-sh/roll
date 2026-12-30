@@ -884,3 +884,45 @@ fn a_constraint_with_an_index_isnt_added_under_a_writer() {
         e.shutdown();
     });
 }
+
+/// Two sessions of one thread, whose PL/pgSQL plans are the thread's: the one that ran the function before a type took a name goes on with
+/// what the name meant, a new one has the new type, whoever runs it first after that.
+#[test]
+fn sessions_of_one_thread_keep_their_own_names() {
+    on_thread(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        let session = |pid| {
+            let mut s = e.connect(pid, "postgres", "postgres", "t").unwrap();
+            s.query("SET search_path = s1, s2").unwrap();
+            s
+        };
+        let mut old = e.connect(1, "postgres", "postgres", "t").unwrap();
+        old.query("CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE TYPE s2.st AS ENUM ('open', 'done'); SET search_path = s1, s2").unwrap();
+        old.query("CREATE FUNCTION f() RETURNS bool LANGUAGE plpgsql AS $$ DECLARE x st := 'done'; BEGIN RETURN x > 'open'::st AND 'done'::st > 'open'::st; END $$").unwrap();
+        old.query("CREATE FUNCTION g() RETURNS bool LANGUAGE sql VOLATILE AS $$ SELECT 1; SELECT 'done'::st > 'open'::st $$; PREPARE p AS SELECT 'done'::st > 'open'::st").unwrap();
+        let answers = |s: &mut Session| ["SELECT f()", "SELECT g()", "SELECT f()"].map(|q| run(s, q).lines().nth(2).unwrap_or_default().to_string());
+        let t = ["t"; 3].map(String::from);
+        let f = ["f"; 3].map(String::from);
+        assert_eq!(answers(&mut old), t);
+        // (It runs by the plans that the first one made.)
+        let mut beside = session(4);
+        assert_eq!(answers(&mut beside), t);
+        old.query("CREATE TYPE s1.st AS ENUM ('done', 'open')").unwrap();
+        // (The new one first, then in turns.)
+        let mut new = session(2);
+        for _ in 0..3 {
+            assert_eq!(answers(&mut new), f, "a session that begins now");
+            assert_eq!(answers(&mut old), t, "one that ran them before");
+            assert_eq!(answers(&mut beside), t, "another that ran them before");
+            assert!(run(&mut old, "EXECUTE p").contains("\nt\n"));
+        }
+        let mut third = session(3);
+        old.query("CREATE TABLE unrelated (i int)").unwrap();
+        assert_eq!((answers(&mut old), answers(&mut third), answers(&mut new)), (t.clone(), f.clone(), f));
+        old.query("DROP TYPE s1.st").unwrap();
+        assert_eq!((answers(&mut new), answers(&mut old)), (t.clone(), t));
+        drop((old, new, third, beside));
+        e.shutdown();
+    });
+}

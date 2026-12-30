@@ -3007,13 +3007,19 @@ impl<'b, 'a> Binder<'b, 'a> {
                             | DataType::Regdictionary => pin::builtin_reg(&base.display(), &s),
                             _ => None,
                         };
-                        let v = match self.object_literal(&base, &s)? {
+                        // (Of a statement that is kept: the type it named when it was first analyzed.)
+                        let regtype = matches!((&base, &self.mode), (DataType::Regtype, decisions::Mode::Free));
+                        let kept = regtype.then(|| crate::session::kept_names::literal_regtype(&self.cat, self.names_path(), &s)).flatten();
+                        let v = match kept.map_or_else(|| self.object_literal(&base, &s), |o| Ok(Some(Value::Oid(o))))? {
                             Some(v) => v,
                             None => {
                                 let v = self
                                     .read_literal(builtin.as_deref().unwrap_or(&s), &base, explicit)
                                     .map_err(|e| ast::with_pos(e, loc))?;
                                 self.object_answer(&base, &s, &v)?;
+                                if regtype && let Value::Oid(o) = &v {
+                                    crate::session::kept_names::note_regtype(self.names_path(), &s, *o);
+                                }
                                 v
                             }
                         };

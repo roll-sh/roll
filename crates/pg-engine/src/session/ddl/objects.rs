@@ -4589,6 +4589,8 @@ impl Ddl<'_, '_> {
         let func = Arc::new(func);
         self.cat.functions.insert(func.oid, func.clone());
         self.save()?;
+        // (One that is made again is compiled again, whatever it says.)
+        self.ctx.sess.pl_names.borrow_mut().retain(|k, _| k.1 != func.oid);
         if let Some(shape) = validate {
             self.validate_function(&func, shape)?;
         }

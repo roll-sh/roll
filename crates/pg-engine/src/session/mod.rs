@@ -19,7 +19,8 @@ pub mod maintain;
 pub mod state;
 mod pgss;
 pub(crate) mod litplan;
-mod plandeps;
+pub(crate) mod kept_names;
+pub(crate) mod plandeps;
 mod prepared;
 mod temp;
 pub mod sink;
@@ -172,6 +173,8 @@ struct PlanUses {
     /// it, and their plan is the generic one whichever it chooses.
     uncosted: Vec<(Arc<BoundQuery>, Vec<Value>)>,
     unnamed: bool,
+    /// Of a statement that is kept (PREPARE, a Parse message): what its types' names meant when it was analyzed.
+    names: Option<Arc<kept_names::KeptNames>>,
     /// Whether a custom plan folds parameter values into constants that may fail
     /// (`fold::param_folds` of the generic binding), found at the first Bind with values.
     param_folds: Option<bool>,
@@ -2252,7 +2255,10 @@ impl Session {
         });
         let keep_unplanned = self.infer_params && !cursor;
         let defer_procs = self.defer_procs;
+        let names = p.plans.lock().names.clone();
         let (bound, named) = crate::catalog::planepoch::naming(|| self.with_ctx_path(params, Some(path.clone()), |ctx| {
+            let binding = names.map(|n| n.begin(0, &ctx.catalog(), &ctx.search_path));
+            let _names = kept_names::keep(binding.clone());
             let mut b = Binder::new(ctx, types);
             b.no_params = no_params;
             b.defer_procs = defer_procs;
@@ -2277,6 +2283,9 @@ impl Session {
             } else {
                 b.bind_statement(stmt).map(|bq| (bq, None))
             };
+            if let (Some(n), Ok((bq, _))) = (&binding, &bound) {
+                n.done(&ctx.catalog(), Some(&bq.perms));
+            }
             let waited = ctx.defer_estimates(false);
             bound.map(|(mut bq, u)| {
                 bq.procs.deferred |= waited.call;
@@ -2362,9 +2371,11 @@ impl Session {
         let (no_params, domains) = (!self.infer_params && params.is_empty() && types.is_empty(), p.plans.lock().param_oids.clone());
         let version = self.txn.as_ref().unwrap().borrow().catalog_version();
         let notices = self.notices.len();
+        let names = p.plans.lock().names.clone();
         let own = crate::exec::collected_notices(|| {
             crate::sql::literals::uncounted(|| {
                 self.with_ctx_path(params, Some(path), |ctx| {
+                    let _names = kept_names::keep(names.map(|n| n.begin(0, &ctx.catalog(), &ctx.search_path)));
                     let mut b = Binder::new(ctx, types);
                     (b.no_params, b.param_domains) = (no_params, domains);
                     b.bind_statement(stmt)
@@ -2393,6 +2404,7 @@ impl Session {
         &mut self,
         stmt: &Node,
         types: &[DataType],
+        names: Option<Arc<kept_names::KeptNames>>,
         planned: Error,
     ) -> Result<(Vec<DataType>, Vec<OutCol>)> {
         let inlining = |e: &Error| {
@@ -2402,9 +2414,15 @@ impl Session {
         };
         let types = types.to_vec();
         let analyzed = self.with_ctx(&[], |ctx| {
+            let binding = names.map(|n| n.begin(0, &ctx.catalog(), &ctx.search_path));
+            let _names = kept_names::keep(binding.clone());
             let mut b = Binder::new(ctx, types.clone());
             b.unplanned = true;
-            b.bind_statement(stmt)
+            let bq = b.bind_statement(stmt)?;
+            if let Some(n) = binding {
+                n.done(&ctx.catalog(), Some(&bq.perms));
+            }
+            Ok(bq)
         });
         match analyzed {
             Ok(b) => Ok((b.params.clone(), b.cols.to_vec())),
@@ -2443,12 +2461,20 @@ impl Session {
     /// A custom plan bound afresh: the statement with the parameters' values as constants.
     pub(super) fn bound_custom_afresh(&mut self, p: &Prepared, stmt: &Node, params: &[Value]) -> Result<BoundQuery> {
         let types = p.param_types.clone();
-        let domains = p.plans.lock().param_oids.clone();
+        let (domains, names) = {
+            let plans = p.plans.lock();
+            (plans.param_oids.clone(), plans.names.clone())
+        };
         self.with_ctx(params, |ctx| {
+            let binding = names.map(|n| n.begin(0, &ctx.catalog(), &ctx.search_path));
+            let _names = kept_names::keep(binding.clone());
             let mut b = Binder::new(ctx, types);
             b.param_consts = true;
             b.param_domains = domains;
             let bq = b.bind_statement(stmt)?;
+            if let Some(n) = binding {
+                n.done(&ctx.catalog(), Some(&bq.perms));
+            }
             if b.kept_casts {
                 crate::sql::binder::custom::estimate_casts(&bq.plan, ctx)?;
             }
@@ -3144,6 +3170,7 @@ impl Session {
             plans: Default::default(),
             lit: None,
         };
+        p.plans.lock().names = Some(Default::default());
         // exec_parse_message: a failed transaction parses only its end.
         if self.status == TxnStatus::Failed
             && p.stmt.is_some()
@@ -3202,7 +3229,10 @@ impl Session {
                 assert_eq!(own.params, parsed.param_types, "parameter types of {sql:?}");
             }
             p.param_types = parsed.param_types;
+            let names = kept_names::KeptNames::default();
+            names.adopt(0, &parsed.names);
             let mut plans = p.plans.lock();
+            plans.names = Some(names.into());
             plans.proc_deferred = parsed.bq.procs.deferred || parsed.bq.procs.ends;
             plans.procs = parsed.bq.procs.deferred || parsed.bq.procs.folded;
             plans.param_oids = parsed.param_oids;
@@ -3254,7 +3284,8 @@ impl Session {
                     b.params.clone()
                 }
                 Err(e) => {
-                    let (params, cols) = self.analyzed_params(&stmt, &p.param_types, e)?;
+                    let names = p.plans.lock().names.clone();
+                    let (params, cols) = self.analyzed_params(&stmt, &p.param_types, names, e)?;
                     if !cols.is_empty() {
                         p.plans.lock().fixed_result = Some(ResultRow::of(&self.visible_catalog(), &cols));
                     }
@@ -3289,6 +3320,7 @@ impl Session {
                     param_types: p.param_types.clone(),
                     param_oids: plans.param_oids.clone(),
                     fixed_result: plans.fixed_result.clone(),
+                    names: plans.names.as_ref().and_then(|n| n.analysis(0)),
                     bq,
                 };
                 drop(plans);
@@ -3414,7 +3446,7 @@ impl Session {
                     Err(_) if let Some(e) = self.stale_param_error(p, stmt) => return Err(e),
                     Err(e) => {
                         self.generic_failed = true;
-                        self.analyzed_params(stmt, &p.param_types, e)?.1.into()
+                        self.analyzed_params(stmt, &p.param_types, None, e)?.1.into()
                     }
                 })),
                 Some(
@@ -3446,7 +3478,7 @@ impl Session {
                         Err(_) if let Some(e) = self.stale_param_error(p, stmt) => return Err(e),
                         Err(e) => {
                             self.generic_failed = true;
-                            self.analyzed_params(stmt, &p.param_types, e)?.1.into()
+                            self.analyzed_params(stmt, &p.param_types, None, e)?.1.into()
                         }
                     };
                     Ok((!cols.is_empty()).then_some(cols))

@@ -9325,6 +9325,8 @@ impl Binder<'_, '_> {
             crate::catalog::planepoch::note_sql_body();
         }
         let by_statement = std::mem::take(&mut self.sql_fn_statement);
+        // (A body that is merged into the query is read as that is planned.)
+        let _names = (!by_statement).then(|| crate::session::kept_names::keep(None));
         let inline = std::mem::take(&mut self.inline_body);
         let row = std::mem::take(&mut self.call_row);
         if std::mem::take(&mut self.body_here) {
