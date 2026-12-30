@@ -3229,6 +3229,7 @@ impl Binder<'_, '_> {
     ) -> Arc<func::FuncDef> {
         let c_def = func::string::c_ctype_variant(&def);
         let needs = needs_collation(&def, args);
+        let splits = def.srf.is_some() && def.name == "string_to_table";
         let sensitive = crate::types::collation::sensitive(&def);
         if (c_def.is_none() && needs.is_none() && !sensitive) || (sensitive && !args.iter().any(|a| a.ty().collatable())) {
             return self.record_compare_def(def, args);
@@ -3266,6 +3267,9 @@ impl Binder<'_, '_> {
         }
         // Inputs whose implicit collations conflict, or that have none: the call fails
         // when it runs.
+        if splits && matches!(coll, super::Coll::Conflict(..) | super::Coll::None) {
+            return Arc::new(func::FuncDef { srf: Some(splits_nothing), ..(*def).clone() });
+        }
         if matches!(coll, super::Coll::Conflict(..) | super::Coll::None)
             && let Some(imp) = needs
         {
@@ -5549,6 +5553,13 @@ impl Binder<'_, '_> {
                 // A domain over an array is one element. An array of a domain
                 // contributes a subarray and keeps its array type.
                 let mut nested = ct.is_array();
+                // (exprCollation of an array's sublink: its column's.)
+                match self.out_col_collation(&cols[0], &ct) {
+                    super::Coll::Implicit(c) if ct.default_collation() == Some(c.as_str()) => {}
+                    c => {
+                        self.sub_colls.insert(id, c.implicit());
+                    }
+                }
                 if let Some(d) = cols[0].domain
                     && let Some((domain, array)) = self.cat.domain_type(d)
                 {
@@ -8972,6 +8983,14 @@ impl Binder<'_, '_> {
     fn passed_collation(&self, fdef: &crate::catalog::Function, args: &[Expr]) -> Option<String> {
         let own = |(i, a): (usize, &Expr)| a.ty().collatable() && own_collation(&self.cat, fdef, i, &a.ty()) != "default";
         let named = args.iter().enumerate().any(own);
+        // (An internal one is the built-in it names, and fails as that does without a collation. SQL and PL/pgSQL have the default then.)
+        if fdef.language == "internal" {
+            let colls = args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)).map(|a| self.collation_of(a));
+            let merged = colls.reduce(|a, b| a?.merge(b?));
+            if matches!(merged, Some(Ok(super::Coll::Conflict(..) | super::Coll::None))) {
+                return Some(NO_COLLATION.to_string());
+            }
+        }
         self.call_collation(args).ok()?.or_else(|| {
             let mut all = args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)).map(|a| self.collation_of(a)).peekable();
             (named && all.peek().is_some() && all.all(|c| matches!(c, Ok(super::Coll::Implicit(c) | super::Coll::Explicit(c, _)) if c == "default"))).then(|| "default".into())
@@ -9023,6 +9042,8 @@ impl Binder<'_, '_> {
         }
         let input = match input {
             super::Coll::Implicit(c) | super::Coll::Explicit(c, _) => Some(c),
+            // (A user's internal function called without one: `passed_collation`.)
+            _ if args.iter().any(|a| matches!(a, Expr::Collate(_, c, super::IMPLICIT_COLLATE) if c == NO_COLLATION)) => Some(NO_COLLATION.to_string()),
             _ => None,
         };
         let one = |(i, a): (usize, &Expr)| {
@@ -11230,6 +11251,9 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
     if def.srf.is_some() || !args.iter().any(|a| stringy(&a.ty())) {
         return None;
     }
+    if let Some(imp) = unless(def.name, args) {
+        return Some(imp);
+    }
     let arrays = args.len() == 2 && args.iter().all(|a| matches!(a.ty(), DataType::Array(_)));
     Some(match def.name {
         "=" if arrays => indeterminate::<8>,
@@ -11241,11 +11265,15 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
         "<=" if arrays => indeterminate::<14>,
         ">" if arrays => indeterminate::<15>,
         ">=" if arrays => indeterminate::<16>,
+        "arrayoverlap" if arrays => indeterminate::<10>,
+        "arraycontains" if arrays => indeterminate::<11>,
+        "arraycontained" if arrays => indeterminate::<12>,
+        "hashtext" | "hashtextextended" | "hashbpchar" | "hashbpcharextended" => indeterminate::<7>,
+        "substring" if args.get(1).is_some_and(|a| stringy(&a.ty())) => indeterminate::<6>,
         "btarraycmp" if arrays => indeterminate_array::<0>,
         "array_larger" if arrays => indeterminate_array::<1>,
         "array_smaller" if arrays => indeterminate_array::<2>,
-        "=" | "<>" | "<" | "<=" | ">" | ">=" | "^@" | "strpos" | "position" | "replace"
-        | "split_part" | "starts_with" | "text_larger" | "text_smaller" | "bpchar_larger" | "bpchar_smaller" | "bttextcmp"
+        "=" | "<>" | "<" | "<=" | ">" | ">=" | "^@" | "strpos" | "position" | "starts_with" | "text_larger" | "text_smaller" | "bpchar_larger" | "bpchar_smaller" | "bttextcmp"
         | "btnamecmp" | "btnametextcmp" | "bttextnamecmp" | "bpcharcmp" => indeterminate::<0>,
         "upper" => indeterminate::<1>,
         "lower" | "casefold" => indeterminate::<2>,
@@ -11257,6 +11285,86 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
         | "regexp_split_to_array" => indeterminate::<6>,
         _ => return None,
     })
+}
+
+/// A built-in that without a collation fails only when it comes to compare something: its name, whether it does for these arguments, and
+/// what it wanted the collation for.
+type Unless = (&'static str, fn(&[Value]) -> bool, &'static str);
+
+const UNLESS: [Unless; 12] = [
+    ("array_position", looks_for, "string comparison"),
+    ("array_positions", looks_for, "string comparison"),
+    ("array_remove", looks_for, "string comparison"),
+    ("array_replace", |a| !a[1].is_null() && some_item(&a[0], 0), "string comparison"),
+    ("array_sort", |a| matches!(&a[0], Value::Array(x) if x.dims.first().is_some_and(|d| d.0 >= 2)), "string comparison"),
+    ("string_to_array", splits, "string comparison"),
+    ("string_to_table", splits, "string comparison"),
+    ("hash_array", |a| some_item(&a[0], 0), "string hashing"),
+    ("hash_array_extended", |a| some_item(&a[0], 0), "string hashing"),
+    // (NULLs among the thresholds are refused before, and more than one dimension.)
+    ("width_bucket", |a| matches!(&a[1], Value::Array(x) if x.dims.len() == 1 && !x.items.iter().any(Value::is_null)), "string comparison"),
+    ("replace", |a| !empty(&a[0]) && !empty(&a[1]), "string comparison"),
+    ("split_part", |a| !empty(&a[0]) && !empty(&a[1]), "string comparison"),
+];
+
+fn empty(v: &Value) -> bool {
+    matches!(v, Value::Text(s) if s.is_empty())
+}
+
+/// Whether an array has a value that isn't NULL from item `from` on.
+fn some_item(a: &Value, from: usize) -> bool {
+    matches!(a, Value::Array(a) if a.items.iter().skip(from).any(|v| !v.is_null()))
+}
+
+/// array_position's kin compare a value that isn't NULL with each item that isn't, of an array of one dimension.
+fn looks_for(a: &[Value]) -> bool {
+    let Value::Array(x) = &a[0] else { return false };
+    let from = match (a.get(2).and_then(Value::as_i64), x.dims.first()) {
+        (Some(from), Some(d)) => usize::try_from(from - i64::from(d.1)).unwrap_or(0),
+        _ => 0,
+    };
+    x.dims.len() < 2 && !a[1].is_null() && some_item(&a[0], from)
+}
+
+/// split_text looks for a delimiter that isn't empty, and compares each piece with the text that stands for NULL.
+fn splits(a: &[Value]) -> bool {
+    let delimited = !a[1].is_null() && !empty(&a[1]);
+    !a[0].is_null() && !empty(&a[0]) && (delimited || a.get(2).is_some_and(|n| !n.is_null()))
+}
+
+pub(crate) fn wants_collation(what: &str) -> Error {
+    Error::new(code::INDETERMINATE_COLLATION, format!("could not determine which collation to use for {what}")).hint("Use the COLLATE clause to set the collation explicitly.")
+}
+
+/// `UNLESS[K]` without a collation: the function itself where it compares nothing.
+fn compares_nothing<const K: usize>(args: &[Value], c: &func::FnCtx) -> Result<Value> {
+    let (name, compares, what) = UNLESS[K];
+    if compares(args) {
+        return Err(wants_collation(what));
+    }
+    let def = func::registry().funcs.get(name).and_then(|d| d.iter().find(|d| d.args.len() == args.len()));
+    (def.ok_or_else(|| crate::error::internal(name))?.imp)(args, c)
+}
+
+/// `compares_nothing` for string_to_table.
+fn splits_nothing(args: &[Value], c: &func::FnCtx) -> Result<func::SrfIter> {
+    if splits(args) {
+        return Err(wants_collation("string comparison"));
+    }
+    let def = func::registry().funcs.get("string_to_table").and_then(|d| d.iter().find(|d| d.args.len() == args.len()));
+    def.and_then(|d| d.srf).ok_or_else(|| crate::error::internal("string_to_table"))?(args, c)
+}
+
+/// The implementation of built-in `name` for a call without a collation, where it is one of `UNLESS`.
+fn unless(name: &str, args: &[Expr]) -> Option<func::FnImpl> {
+    const ALL: [func::FnImpl; 12] = [
+        compares_nothing::<0>, compares_nothing::<1>, compares_nothing::<2>, compares_nothing::<3>, compares_nothing::<4>, compares_nothing::<5>,
+        compares_nothing::<6>, compares_nothing::<7>, compares_nothing::<8>, compares_nothing::<9>, compares_nothing::<10>, compares_nothing::<11>,
+    ];
+    if name == "width_bucket" && args.len() != 2 {
+        return None;
+    }
+    UNLESS.iter().position(|u| u.0 == name).map(|i| ALL[i])
 }
 
 /// What an array operator (`indeterminate`'s `k`: `=`, `<>`, `&&`, `@>`, `<@`, `<`, `<=`, `>`, `>=`) says of two arrays before it
@@ -11323,11 +11431,7 @@ fn indeterminate<const K: u8>(args: &[Value], _: &func::FnCtx) -> Result<Value> 
         7 => "string hashing",
         _ => "regular expression",
     };
-    Err(Error::new(
-        code::INDETERMINATE_COLLATION,
-        format!("could not determine which collation to use for {what}"),
-    )
-    .hint("Use the COLLATE clause to set the collation explicitly."))
+    Err(wants_collation(what))
 }
 
 /// `indeterminate` for btarraycmp (`K` 0), array_larger (1) and array_smaller (2): what they give for arrays that differ, or don't,

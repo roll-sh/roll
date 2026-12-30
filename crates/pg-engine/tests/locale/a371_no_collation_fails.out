@@ -1,0 +1,580 @@
+> CREATE DATABASE locale_rai TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_rai
+
+> CREATE TABLE t(k int, c text COLLATE "C", u text COLLATE "en-US-x-icu", ac text[] COLLATE "C", au text[] COLLATE "en-US-x-icu")
+-- CREATE TABLE
+
+> INSERT INTO t VALUES (1, 'a', 'A', '{a,b}', '{A,b}'), (2, NULL, 'A', '{a}', '{A}'), (3, 'a', NULL, NULL, '{A}'), (4, '', '', '{}', '{}'), (5, 'aXb', 'X', '{NULL,a}', '{a,NULL}'), (6, 'b', '', '{{a,b},{c,d}}', '{b}'), (7, 'x', 'xy', '{NULL,NULL}', '{NULL}')
+-- INSERT 0 7
+
+> CREATE FUNCTION f(text, text) RETURNS boolean LANGUAGE internal IMMUTABLE STRICT AS 'text_lt'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sd(text, text) RETURNS boolean LANGUAGE internal IMMUTABLE STRICT SECURITY DEFINER AS 'text_lt'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION said(q text) RETURNS text LANGUAGE plpgsql AS $$DECLARE r text; BEGIN EXECUTE q INTO r; RETURN coalesce(r, 'NULL'); EXCEPTION WHEN OTHERS THEN RETURN SQLSTATE || ' ' || SQLERRM; END$$
+-- CREATE FUNCTION
+
+> SELECT e, k, said(format('SELECT (%s)::text FROM t WHERE k = %s', e, k)) FROM (VALUES
+>   (0, $$array_position(ac, u)$$),
+>   (1, $$array_position(ac, u, 2)$$),
+>   (2, $$array_positions(ac, u)::text$$),
+>   (3, $$array_remove(ac, u)::text$$),
+>   (4, $$array_replace(ac, u, 'q')::text$$),
+>   (5, $$array_replace(ac, 'a', u)::text$$),
+>   (6, $$array_sort(ac || u)::text$$),
+>   (7, $$array_sort(ac || au)::text$$),
+>   (8, $$array_sort(ARRAY[c || u])::text$$),
+>   (9, $$string_to_array(c, u)::text$$),
+>   (10, $$string_to_array(c, NULL, u)::text$$),
+>   (11, $$string_to_array(c, '', u)::text$$),
+>   (12, $$string_to_array(c, 'X', u)::text$$),
+>   (13, $$arraycontains(ac, au)$$),
+>   (14, $$arraycontained(ac, au)$$),
+>   (15, $$arrayoverlap(ac, au)$$),
+>   (16, $$hashtext(c || u) IS NULL$$),
+>   (17, $$hashtextextended(c || u, 1) IS NULL$$),
+>   (18, $$hashbpchar((c || u)::bpchar) IS NULL$$),
+>   (19, $$hash_array(ac || au) IS NULL$$),
+>   (20, $$hash_array_extended(ac || au, 1) IS NULL$$),
+>   (21, $$width_bucket(c, au)$$),
+>   (22, $$width_bucket(u, ac)$$),
+>   (23, $$text_larger(c, u)$$),
+>   (24, $$array_larger(ac, au)::text$$),
+>   (25, $$btarraycmp(ac, au)$$),
+>   (26, $$array_eq(ac, au)$$),
+>   (27, $$greatest(c, u)$$),
+>   (28, $$nullif(c, u)$$),
+>   (29, $$starts_with(c, u)$$),
+>   (30, $$strpos(c, u)$$),
+>   (31, $$replace(c, u, 'z')$$),
+>   (32, $$split_part(c, u, 1)$$),
+>   (33, $$translate(c, u, 'z')$$),
+>   (34, $$btrim(c, u)$$),
+>   (35, $$overlay(c placing u from 1)$$),
+>   (36, $$concat(c, u)$$),
+>   (37, $$format('%s%s', c, u)$$),
+>   (38, $$regexp_count(c, u)$$),
+>   (39, $$regexp_split_to_array(c, u)::text$$),
+>   (40, $$c SIMILAR TO u$$),
+>   (41, $$substring(c from u)$$),
+>   (42, $$to_tsvector('simple', c || u)::text$$),
+>   (43, $$c ^@ u$$),
+>   (44, $$ROW(c) = ROW(u)$$),
+>   (45, $$ROW(c,1) < ROW(u,2)$$),
+>   (46, $$c = ANY (au)$$),
+>   (47, $$u <> ALL (ac)$$),
+>   (48, $$lower(c || u)$$),
+>   (49, $$casefold(c || u)$$),
+>   (50, $$(SELECT count(*) FROM string_to_table(c, u))$$),
+>   (51, $$(SELECT count(*) FROM unnest(ac || au) z(x) WHERE x = 'a')$$),
+>   (52, $$(SELECT min(x) FROM unnest(ARRAY[c, u]) z(x))$$),
+>   (53, $$(SELECT mode() WITHIN GROUP (ORDER BY x) FROM unnest(ARRAY[c, u]) z(x))$$),
+>   (54, $$to_jsonb(c || u)::text$$),
+>   (55, $$EXISTS (SELECT 1 FROM t z WHERE z.c = t.u)$$),
+>   (56, $$NOT EXISTS (SELECT 1 FROM t z WHERE z.c = t.u)$$),
+>   (57, $$c = ANY (ARRAY(SELECT u FROM t))$$),
+>   (58, $$(SELECT array_agg(z.c ORDER BY z.c) FROM t z)::text$$)
+> ) v(i, e), generate_series(1, 7) k ORDER BY i, k
+e:text | k:int4 | said:text
+array_position(ac, u) | 1 | 42P22 could not determine which collation to use for string comparison
+array_position(ac, u) | 2 | 42P22 could not determine which collation to use for string comparison
+array_position(ac, u) | 3 | NULL
+array_position(ac, u) | 4 | NULL
+array_position(ac, u) | 5 | 42P22 could not determine which collation to use for string comparison
+array_position(ac, u) | 6 | 0A000 searching for elements in multidimensional arrays is not supported
+array_position(ac, u) | 7 | NULL
+array_position(ac, u, 2) | 1 | 42P22 could not determine which collation to use for string comparison
+array_position(ac, u, 2) | 2 | NULL
+array_position(ac, u, 2) | 3 | NULL
+array_position(ac, u, 2) | 4 | NULL
+array_position(ac, u, 2) | 5 | 42P22 could not determine which collation to use for string comparison
+array_position(ac, u, 2) | 6 | 0A000 searching for elements in multidimensional arrays is not supported
+array_position(ac, u, 2) | 7 | NULL
+array_positions(ac, u)::text | 1 | 42P22 could not determine which collation to use for string comparison
+array_positions(ac, u)::text | 2 | 42P22 could not determine which collation to use for string comparison
+array_positions(ac, u)::text | 3 | NULL
+array_positions(ac, u)::text | 4 | {}
+array_positions(ac, u)::text | 5 | 42P22 could not determine which collation to use for string comparison
+array_positions(ac, u)::text | 6 | 0A000 searching for elements in multidimensional arrays is not supported
+array_positions(ac, u)::text | 7 | {}
+array_remove(ac, u)::text | 1 | 42P22 could not determine which collation to use for string comparison
+array_remove(ac, u)::text | 2 | 42P22 could not determine which collation to use for string comparison
+array_remove(ac, u)::text | 3 | NULL
+array_remove(ac, u)::text | 4 | {}
+array_remove(ac, u)::text | 5 | 42P22 could not determine which collation to use for string comparison
+array_remove(ac, u)::text | 6 | 0A000 removing elements from multidimensional arrays is not supported
+array_remove(ac, u)::text | 7 | {NULL,NULL}
+array_replace(ac, u, 'q')::text | 1 | 42P22 could not determine which collation to use for string comparison
+array_replace(ac, u, 'q')::text | 2 | 42P22 could not determine which collation to use for string comparison
+array_replace(ac, u, 'q')::text | 3 | NULL
+array_replace(ac, u, 'q')::text | 4 | {}
+array_replace(ac, u, 'q')::text | 5 | 42P22 could not determine which collation to use for string comparison
+array_replace(ac, u, 'q')::text | 6 | 42P22 could not determine which collation to use for string comparison
+array_replace(ac, u, 'q')::text | 7 | {NULL,NULL}
+array_replace(ac, 'a', u)::text | 1 | 42P22 could not determine which collation to use for string comparison
+array_replace(ac, 'a', u)::text | 2 | 42P22 could not determine which collation to use for string comparison
+array_replace(ac, 'a', u)::text | 3 | NULL
+array_replace(ac, 'a', u)::text | 4 | {}
+array_replace(ac, 'a', u)::text | 5 | 42P22 could not determine which collation to use for string comparison
+array_replace(ac, 'a', u)::text | 6 | 42P22 could not determine which collation to use for string comparison
+array_replace(ac, 'a', u)::text | 7 | {NULL,NULL}
+array_sort(ac || u)::text | 1 | 42P22 could not determine which collation to use for string comparison
+array_sort(ac || u)::text | 2 | 42P22 could not determine which collation to use for string comparison
+array_sort(ac || u)::text | 3 | {NULL}
+array_sort(ac || u)::text | 4 | {""}
+array_sort(ac || u)::text | 5 | 42P22 could not determine which collation to use for string comparison
+array_sort(ac || u)::text | 6 | 22000 argument must be empty or one-dimensional array
+array_sort(ac || u)::text | 7 | 42P22 could not determine which collation to use for string comparison
+array_sort(ac || au)::text | 1 | 42P22 could not determine which collation to use for string comparison
+array_sort(ac || au)::text | 2 | 42P22 could not determine which collation to use for string comparison
+array_sort(ac || au)::text | 3 | {A}
+array_sort(ac || au)::text | 4 | {}
+array_sort(ac || au)::text | 5 | 42P22 could not determine which collation to use for string comparison
+array_sort(ac || au)::text | 6 | 2202E cannot concatenate incompatible arrays
+array_sort(ac || au)::text | 7 | 42P22 could not determine which collation to use for string comparison
+array_sort(ARRAY[c || u])::text | 1 | {aA}
+array_sort(ARRAY[c || u])::text | 2 | {NULL}
+array_sort(ARRAY[c || u])::text | 3 | {NULL}
+array_sort(ARRAY[c || u])::text | 4 | {""}
+array_sort(ARRAY[c || u])::text | 5 | {aXbX}
+array_sort(ARRAY[c || u])::text | 6 | {b}
+array_sort(ARRAY[c || u])::text | 7 | {xxy}
+string_to_array(c, u)::text | 1 | 42P22 could not determine which collation to use for string comparison
+string_to_array(c, u)::text | 2 | NULL
+string_to_array(c, u)::text | 3 | {a}
+string_to_array(c, u)::text | 4 | {}
+string_to_array(c, u)::text | 5 | 42P22 could not determine which collation to use for string comparison
+string_to_array(c, u)::text | 6 | {b}
+string_to_array(c, u)::text | 7 | 42P22 could not determine which collation to use for string comparison
+string_to_array(c, NULL, u)::text | 1 | 42P22 could not determine which collation to use for string comparison
+string_to_array(c, NULL, u)::text | 2 | NULL
+string_to_array(c, NULL, u)::text | 3 | {a}
+string_to_array(c, NULL, u)::text | 4 | {}
+string_to_array(c, NULL, u)::text | 5 | 42P22 could not determine which collation to use for string comparison
+string_to_array(c, NULL, u)::text | 6 | 42P22 could not determine which collation to use for string comparison
+string_to_array(c, NULL, u)::text | 7 | 42P22 could not determine which collation to use for string comparison
+string_to_array(c, '', u)::text | 1 | 42P22 could not determine which collation to use for string comparison
+string_to_array(c, '', u)::text | 2 | NULL
+string_to_array(c, '', u)::text | 3 | {a}
+string_to_array(c, '', u)::text | 4 | {}
+string_to_array(c, '', u)::text | 5 | 42P22 could not determine which collation to use for string comparison
+string_to_array(c, '', u)::text | 6 | 42P22 could not determine which collation to use for string comparison
+string_to_array(c, '', u)::text | 7 | 42P22 could not determine which collation to use for string comparison
+string_to_array(c, 'X', u)::text | 1 | 42P22 could not determine which collation to use for string comparison
+string_to_array(c, 'X', u)::text | 2 | NULL
+string_to_array(c, 'X', u)::text | 3 | 42P22 could not determine which collation to use for string comparison
+string_to_array(c, 'X', u)::text | 4 | {}
+string_to_array(c, 'X', u)::text | 5 | 42P22 could not determine which collation to use for string comparison
+string_to_array(c, 'X', u)::text | 6 | 42P22 could not determine which collation to use for string comparison
+string_to_array(c, 'X', u)::text | 7 | 42P22 could not determine which collation to use for string comparison
+arraycontains(ac, au) | 1 | 42P22 could not determine which collation to use for string comparison
+arraycontains(ac, au) | 2 | 42P22 could not determine which collation to use for string comparison
+arraycontains(ac, au) | 3 | NULL
+arraycontains(ac, au) | 4 | true
+arraycontains(ac, au) | 5 | 42P22 could not determine which collation to use for string comparison
+arraycontains(ac, au) | 6 | 42P22 could not determine which collation to use for string comparison
+arraycontains(ac, au) | 7 | false
+arraycontained(ac, au) | 1 | 42P22 could not determine which collation to use for string comparison
+arraycontained(ac, au) | 2 | 42P22 could not determine which collation to use for string comparison
+arraycontained(ac, au) | 3 | NULL
+arraycontained(ac, au) | 4 | true
+arraycontained(ac, au) | 5 | false
+arraycontained(ac, au) | 6 | 42P22 could not determine which collation to use for string comparison
+arraycontained(ac, au) | 7 | false
+arrayoverlap(ac, au) | 1 | 42P22 could not determine which collation to use for string comparison
+arrayoverlap(ac, au) | 2 | 42P22 could not determine which collation to use for string comparison
+arrayoverlap(ac, au) | 3 | NULL
+arrayoverlap(ac, au) | 4 | false
+arrayoverlap(ac, au) | 5 | 42P22 could not determine which collation to use for string comparison
+arrayoverlap(ac, au) | 6 | 42P22 could not determine which collation to use for string comparison
+arrayoverlap(ac, au) | 7 | false
+hashtext(c || u) IS NULL | 1 | 42P22 could not determine which collation to use for string hashing
+hashtext(c || u) IS NULL | 2 | true
+hashtext(c || u) IS NULL | 3 | true
+hashtext(c || u) IS NULL | 4 | 42P22 could not determine which collation to use for string hashing
+hashtext(c || u) IS NULL | 5 | 42P22 could not determine which collation to use for string hashing
+hashtext(c || u) IS NULL | 6 | 42P22 could not determine which collation to use for string hashing
+hashtext(c || u) IS NULL | 7 | 42P22 could not determine which collation to use for string hashing
+hashtextextended(c || u, 1) IS NULL | 1 | 42P22 could not determine which collation to use for string hashing
+hashtextextended(c || u, 1) IS NULL | 2 | true
+hashtextextended(c || u, 1) IS NULL | 3 | true
+hashtextextended(c || u, 1) IS NULL | 4 | 42P22 could not determine which collation to use for string hashing
+hashtextextended(c || u, 1) IS NULL | 5 | 42P22 could not determine which collation to use for string hashing
+hashtextextended(c || u, 1) IS NULL | 6 | 42P22 could not determine which collation to use for string hashing
+hashtextextended(c || u, 1) IS NULL | 7 | 42P22 could not determine which collation to use for string hashing
+hashbpchar((c || u)::bpchar) IS NULL | 1 | 42P22 could not determine which collation to use for string hashing
+hashbpchar((c || u)::bpchar) IS NULL | 2 | true
+hashbpchar((c || u)::bpchar) IS NULL | 3 | true
+hashbpchar((c || u)::bpchar) IS NULL | 4 | 42P22 could not determine which collation to use for string hashing
+hashbpchar((c || u)::bpchar) IS NULL | 5 | 42P22 could not determine which collation to use for string hashing
+hashbpchar((c || u)::bpchar) IS NULL | 6 | 42P22 could not determine which collation to use for string hashing
+hashbpchar((c || u)::bpchar) IS NULL | 7 | 42P22 could not determine which collation to use for string hashing
+hash_array(ac || au) IS NULL | 1 | 42P22 could not determine which collation to use for string hashing
+hash_array(ac || au) IS NULL | 2 | 42P22 could not determine which collation to use for string hashing
+hash_array(ac || au) IS NULL | 3 | 42P22 could not determine which collation to use for string hashing
+hash_array(ac || au) IS NULL | 4 | false
+hash_array(ac || au) IS NULL | 5 | 42P22 could not determine which collation to use for string hashing
+hash_array(ac || au) IS NULL | 6 | 2202E cannot concatenate incompatible arrays
+hash_array(ac || au) IS NULL | 7 | false
+hash_array_extended(ac || au, 1) IS NULL | 1 | 42P22 could not determine which collation to use for string hashing
+hash_array_extended(ac || au, 1) IS NULL | 2 | 42P22 could not determine which collation to use for string hashing
+hash_array_extended(ac || au, 1) IS NULL | 3 | 42P22 could not determine which collation to use for string hashing
+hash_array_extended(ac || au, 1) IS NULL | 4 | false
+hash_array_extended(ac || au, 1) IS NULL | 5 | 42P22 could not determine which collation to use for string hashing
+hash_array_extended(ac || au, 1) IS NULL | 6 | 2202E cannot concatenate incompatible arrays
+hash_array_extended(ac || au, 1) IS NULL | 7 | false
+width_bucket(c, au) | 1 | 42P22 could not determine which collation to use for string comparison
+width_bucket(c, au) | 2 | NULL
+width_bucket(c, au) | 3 | 42P22 could not determine which collation to use for string comparison
+width_bucket(c, au) | 4 | 0
+width_bucket(c, au) | 5 | 22004 thresholds array must not contain NULLs
+width_bucket(c, au) | 6 | 42P22 could not determine which collation to use for string comparison
+width_bucket(c, au) | 7 | 22004 thresholds array must not contain NULLs
+width_bucket(u, ac) | 1 | 42P22 could not determine which collation to use for string comparison
+width_bucket(u, ac) | 2 | 42P22 could not determine which collation to use for string comparison
+width_bucket(u, ac) | 3 | NULL
+width_bucket(u, ac) | 4 | 0
+width_bucket(u, ac) | 5 | 22004 thresholds array must not contain NULLs
+width_bucket(u, ac) | 6 | 2202E thresholds must be one-dimensional array
+width_bucket(u, ac) | 7 | 22004 thresholds array must not contain NULLs
+text_larger(c, u) | 1 | 42P22 could not determine which collation to use for string comparison
+text_larger(c, u) | 2 | NULL
+text_larger(c, u) | 3 | NULL
+text_larger(c, u) | 4 | 42P22 could not determine which collation to use for string comparison
+text_larger(c, u) | 5 | 42P22 could not determine which collation to use for string comparison
+text_larger(c, u) | 6 | 42P22 could not determine which collation to use for string comparison
+text_larger(c, u) | 7 | 42P22 could not determine which collation to use for string comparison
+array_larger(ac, au)::text | 1 | 42P22 could not determine which collation to use for string comparison
+array_larger(ac, au)::text | 2 | 42P22 could not determine which collation to use for string comparison
+array_larger(ac, au)::text | 3 | NULL
+array_larger(ac, au)::text | 4 | {}
+array_larger(ac, au)::text | 5 | {NULL,a}
+array_larger(ac, au)::text | 6 | 42P22 could not determine which collation to use for string comparison
+array_larger(ac, au)::text | 7 | {NULL,NULL}
+btarraycmp(ac, au) | 1 | 42P22 could not determine which collation to use for string comparison
+btarraycmp(ac, au) | 2 | 42P22 could not determine which collation to use for string comparison
+btarraycmp(ac, au) | 3 | NULL
+btarraycmp(ac, au) | 4 | 0
+btarraycmp(ac, au) | 5 | 1
+btarraycmp(ac, au) | 6 | 42P22 could not determine which collation to use for string comparison
+btarraycmp(ac, au) | 7 | 1
+array_eq(ac, au) | 1 | 42P22 could not determine which collation to use for string comparison
+array_eq(ac, au) | 2 | 42P22 could not determine which collation to use for string comparison
+array_eq(ac, au) | 3 | NULL
+array_eq(ac, au) | 4 | true
+array_eq(ac, au) | 5 | false
+array_eq(ac, au) | 6 | false
+array_eq(ac, au) | 7 | false
+greatest(c, u) | 1 | 42P22 could not determine which collation to use for string comparison
+greatest(c, u) | 2 | A
+greatest(c, u) | 3 | a
+greatest(c, u) | 4 | 42P22 could not determine which collation to use for string comparison
+greatest(c, u) | 5 | 42P22 could not determine which collation to use for string comparison
+greatest(c, u) | 6 | 42P22 could not determine which collation to use for string comparison
+greatest(c, u) | 7 | 42P22 could not determine which collation to use for string comparison
+nullif(c, u) | 1 | 42P22 could not determine which collation to use for string comparison
+nullif(c, u) | 2 | NULL
+nullif(c, u) | 3 | a
+nullif(c, u) | 4 | 42P22 could not determine which collation to use for string comparison
+nullif(c, u) | 5 | 42P22 could not determine which collation to use for string comparison
+nullif(c, u) | 6 | 42P22 could not determine which collation to use for string comparison
+nullif(c, u) | 7 | 42P22 could not determine which collation to use for string comparison
+starts_with(c, u) | 1 | 42P22 could not determine which collation to use for string comparison
+starts_with(c, u) | 2 | NULL
+starts_with(c, u) | 3 | NULL
+starts_with(c, u) | 4 | 42P22 could not determine which collation to use for string comparison
+starts_with(c, u) | 5 | 42P22 could not determine which collation to use for string comparison
+starts_with(c, u) | 6 | 42P22 could not determine which collation to use for string comparison
+starts_with(c, u) | 7 | 42P22 could not determine which collation to use for string comparison
+strpos(c, u) | 1 | 42P22 could not determine which collation to use for string comparison
+strpos(c, u) | 2 | NULL
+strpos(c, u) | 3 | NULL
+strpos(c, u) | 4 | 42P22 could not determine which collation to use for string comparison
+strpos(c, u) | 5 | 42P22 could not determine which collation to use for string comparison
+strpos(c, u) | 6 | 42P22 could not determine which collation to use for string comparison
+strpos(c, u) | 7 | 42P22 could not determine which collation to use for string comparison
+replace(c, u, 'z') | 1 | 42P22 could not determine which collation to use for string comparison
+replace(c, u, 'z') | 2 | NULL
+replace(c, u, 'z') | 3 | NULL
+replace(c, u, 'z') | 4 | 
+replace(c, u, 'z') | 5 | 42P22 could not determine which collation to use for string comparison
+replace(c, u, 'z') | 6 | b
+replace(c, u, 'z') | 7 | 42P22 could not determine which collation to use for string comparison
+split_part(c, u, 1) | 1 | 42P22 could not determine which collation to use for string comparison
+split_part(c, u, 1) | 2 | NULL
+split_part(c, u, 1) | 3 | NULL
+split_part(c, u, 1) | 4 | 
+split_part(c, u, 1) | 5 | 42P22 could not determine which collation to use for string comparison
+split_part(c, u, 1) | 6 | b
+split_part(c, u, 1) | 7 | 42P22 could not determine which collation to use for string comparison
+translate(c, u, 'z') | 1 | a
+translate(c, u, 'z') | 2 | NULL
+translate(c, u, 'z') | 3 | NULL
+translate(c, u, 'z') | 4 | 
+translate(c, u, 'z') | 5 | azb
+translate(c, u, 'z') | 6 | b
+translate(c, u, 'z') | 7 | z
+btrim(c, u) | 1 | a
+btrim(c, u) | 2 | NULL
+btrim(c, u) | 3 | NULL
+btrim(c, u) | 4 | 
+btrim(c, u) | 5 | aXb
+btrim(c, u) | 6 | b
+btrim(c, u) | 7 | 
+overlay(c placing u from 1) | 1 | A
+overlay(c placing u from 1) | 2 | NULL
+overlay(c placing u from 1) | 3 | NULL
+overlay(c placing u from 1) | 4 | 
+overlay(c placing u from 1) | 5 | XXb
+overlay(c placing u from 1) | 6 | b
+overlay(c placing u from 1) | 7 | xy
+concat(c, u) | 1 | aA
+concat(c, u) | 2 | A
+concat(c, u) | 3 | a
+concat(c, u) | 4 | 
+concat(c, u) | 5 | aXbX
+concat(c, u) | 6 | b
+concat(c, u) | 7 | xxy
+format('%s%s', c, u) | 1 | aA
+format('%s%s', c, u) | 2 | A
+format('%s%s', c, u) | 3 | a
+format('%s%s', c, u) | 4 | 
+format('%s%s', c, u) | 5 | aXbX
+format('%s%s', c, u) | 6 | b
+format('%s%s', c, u) | 7 | xxy
+regexp_count(c, u) | 1 | 42P22 could not determine which collation to use for regular expression
+regexp_count(c, u) | 2 | NULL
+regexp_count(c, u) | 3 | NULL
+regexp_count(c, u) | 4 | 42P22 could not determine which collation to use for regular expression
+regexp_count(c, u) | 5 | 42P22 could not determine which collation to use for regular expression
+regexp_count(c, u) | 6 | 42P22 could not determine which collation to use for regular expression
+regexp_count(c, u) | 7 | 42P22 could not determine which collation to use for regular expression
+regexp_split_to_array(c, u)::text | 1 | 42P22 could not determine which collation to use for regular expression
+regexp_split_to_array(c, u)::text | 2 | NULL
+regexp_split_to_array(c, u)::text | 3 | NULL
+regexp_split_to_array(c, u)::text | 4 | 42P22 could not determine which collation to use for regular expression
+regexp_split_to_array(c, u)::text | 5 | 42P22 could not determine which collation to use for regular expression
+regexp_split_to_array(c, u)::text | 6 | 42P22 could not determine which collation to use for regular expression
+regexp_split_to_array(c, u)::text | 7 | 42P22 could not determine which collation to use for regular expression
+c SIMILAR TO u | 1 | 42P22 could not determine which collation to use for regular expression
+c SIMILAR TO u | 2 | NULL
+c SIMILAR TO u | 3 | NULL
+c SIMILAR TO u | 4 | 42P22 could not determine which collation to use for regular expression
+c SIMILAR TO u | 5 | 42P22 could not determine which collation to use for regular expression
+c SIMILAR TO u | 6 | 42P22 could not determine which collation to use for regular expression
+c SIMILAR TO u | 7 | 42P22 could not determine which collation to use for regular expression
+substring(c from u) | 1 | 42P22 could not determine which collation to use for regular expression
+substring(c from u) | 2 | NULL
+substring(c from u) | 3 | NULL
+substring(c from u) | 4 | 42P22 could not determine which collation to use for regular expression
+substring(c from u) | 5 | 42P22 could not determine which collation to use for regular expression
+substring(c from u) | 6 | 42P22 could not determine which collation to use for regular expression
+substring(c from u) | 7 | 42P22 could not determine which collation to use for regular expression
+to_tsvector('simple', c || u)::text | 1 | 'aa':1
+to_tsvector('simple', c || u)::text | 2 | NULL
+to_tsvector('simple', c || u)::text | 3 | NULL
+to_tsvector('simple', c || u)::text | 4 | 
+to_tsvector('simple', c || u)::text | 5 | 'axbx':1
+to_tsvector('simple', c || u)::text | 6 | 'b':1
+to_tsvector('simple', c || u)::text | 7 | 'xxy':1
+c ^@ u | 1 | 42P22 could not determine which collation to use for string comparison
+c ^@ u | 2 | NULL
+c ^@ u | 3 | NULL
+c ^@ u | 4 | 42P22 could not determine which collation to use for string comparison
+c ^@ u | 5 | 42P22 could not determine which collation to use for string comparison
+c ^@ u | 6 | 42P22 could not determine which collation to use for string comparison
+c ^@ u | 7 | 42P22 could not determine which collation to use for string comparison
+ROW(c) = ROW(u) | 1 | 42P22 could not determine which collation to use for string comparison
+ROW(c) = ROW(u) | 2 | NULL
+ROW(c) = ROW(u) | 3 | NULL
+ROW(c) = ROW(u) | 4 | 42P22 could not determine which collation to use for string comparison
+ROW(c) = ROW(u) | 5 | 42P22 could not determine which collation to use for string comparison
+ROW(c) = ROW(u) | 6 | 42P22 could not determine which collation to use for string comparison
+ROW(c) = ROW(u) | 7 | 42P22 could not determine which collation to use for string comparison
+ROW(c,1) < ROW(u,2) | 1 | 42P22 could not determine which collation to use for string comparison
+ROW(c,1) < ROW(u,2) | 2 | NULL
+ROW(c,1) < ROW(u,2) | 3 | NULL
+ROW(c,1) < ROW(u,2) | 4 | 42P22 could not determine which collation to use for string comparison
+ROW(c,1) < ROW(u,2) | 5 | 42P22 could not determine which collation to use for string comparison
+ROW(c,1) < ROW(u,2) | 6 | 42P22 could not determine which collation to use for string comparison
+ROW(c,1) < ROW(u,2) | 7 | 42P22 could not determine which collation to use for string comparison
+c = ANY (au) | 1 | 42P22 could not determine which collation to use for string comparison
+c = ANY (au) | 2 | NULL
+c = ANY (au) | 3 | 42P22 could not determine which collation to use for string comparison
+c = ANY (au) | 4 | false
+c = ANY (au) | 5 | 42P22 could not determine which collation to use for string comparison
+c = ANY (au) | 6 | 42P22 could not determine which collation to use for string comparison
+c = ANY (au) | 7 | NULL
+u <> ALL (ac) | 1 | 42P22 could not determine which collation to use for string comparison
+u <> ALL (ac) | 2 | 42P22 could not determine which collation to use for string comparison
+u <> ALL (ac) | 3 | NULL
+u <> ALL (ac) | 4 | true
+u <> ALL (ac) | 5 | 42P22 could not determine which collation to use for string comparison
+u <> ALL (ac) | 6 | 42P22 could not determine which collation to use for string comparison
+u <> ALL (ac) | 7 | NULL
+lower(c || u) | 1 | 42P22 could not determine which collation to use for lower() function
+lower(c || u) | 2 | NULL
+lower(c || u) | 3 | NULL
+lower(c || u) | 4 | 42P22 could not determine which collation to use for lower() function
+lower(c || u) | 5 | 42P22 could not determine which collation to use for lower() function
+lower(c || u) | 6 | 42P22 could not determine which collation to use for lower() function
+lower(c || u) | 7 | 42P22 could not determine which collation to use for lower() function
+casefold(c || u) | 1 | 42P22 could not determine which collation to use for lower() function
+casefold(c || u) | 2 | NULL
+casefold(c || u) | 3 | NULL
+casefold(c || u) | 4 | 42P22 could not determine which collation to use for lower() function
+casefold(c || u) | 5 | 42P22 could not determine which collation to use for lower() function
+casefold(c || u) | 6 | 42P22 could not determine which collation to use for lower() function
+casefold(c || u) | 7 | 42P22 could not determine which collation to use for lower() function
+(SELECT count(*) FROM string_to_table(c, u)) | 1 | 42P22 could not determine which collation to use for string comparison
+(SELECT count(*) FROM string_to_table(c, u)) | 2 | 0
+(SELECT count(*) FROM string_to_table(c, u)) | 3 | 1
+(SELECT count(*) FROM string_to_table(c, u)) | 4 | 0
+(SELECT count(*) FROM string_to_table(c, u)) | 5 | 42P22 could not determine which collation to use for string comparison
+(SELECT count(*) FROM string_to_table(c, u)) | 6 | 1
+(SELECT count(*) FROM string_to_table(c, u)) | 7 | 42P22 could not determine which collation to use for string comparison
+(SELECT count(*) FROM unnest(ac || au) z(x) WHERE x = 'a') | 1 | 1
+(SELECT count(*) FROM unnest(ac || au) z(x) WHERE x = 'a') | 2 | 1
+(SELECT count(*) FROM unnest(ac || au) z(x) WHERE x = 'a') | 3 | 0
+(SELECT count(*) FROM unnest(ac || au) z(x) WHERE x = 'a') | 4 | 0
+(SELECT count(*) FROM unnest(ac || au) z(x) WHERE x = 'a') | 5 | 2
+(SELECT count(*) FROM unnest(ac || au) z(x) WHERE x = 'a') | 6 | 2202E cannot concatenate incompatible arrays
+(SELECT count(*) FROM unnest(ac || au) z(x) WHERE x = 'a') | 7 | 0
+(SELECT min(x) FROM unnest(ARRAY[c, u]) z(x)) | 1 | 42P22 could not determine which collation to use for string comparison
+(SELECT min(x) FROM unnest(ARRAY[c, u]) z(x)) | 2 | A
+(SELECT min(x) FROM unnest(ARRAY[c, u]) z(x)) | 3 | a
+(SELECT min(x) FROM unnest(ARRAY[c, u]) z(x)) | 4 | 42P22 could not determine which collation to use for string comparison
+(SELECT min(x) FROM unnest(ARRAY[c, u]) z(x)) | 5 | 42P22 could not determine which collation to use for string comparison
+(SELECT min(x) FROM unnest(ARRAY[c, u]) z(x)) | 6 | 42P22 could not determine which collation to use for string comparison
+(SELECT min(x) FROM unnest(ARRAY[c, u]) z(x)) | 7 | 42P22 could not determine which collation to use for string comparison
+(SELECT mode() WITHIN GROUP (ORDER BY x) FROM unnest(ARRAY[c, u]) z(x)) | 1 | 42P22 could not determine which collation to use for string comparison
+(SELECT mode() WITHIN GROUP (ORDER BY x) FROM unnest(ARRAY[c, u]) z(x)) | 2 | 42P22 could not determine which collation to use for string comparison
+(SELECT mode() WITHIN GROUP (ORDER BY x) FROM unnest(ARRAY[c, u]) z(x)) | 3 | 42P22 could not determine which collation to use for string comparison
+(SELECT mode() WITHIN GROUP (ORDER BY x) FROM unnest(ARRAY[c, u]) z(x)) | 4 | 42P22 could not determine which collation to use for string comparison
+(SELECT mode() WITHIN GROUP (ORDER BY x) FROM unnest(ARRAY[c, u]) z(x)) | 5 | 42P22 could not determine which collation to use for string comparison
+(SELECT mode() WITHIN GROUP (ORDER BY x) FROM unnest(ARRAY[c, u]) z(x)) | 6 | 42P22 could not determine which collation to use for string comparison
+(SELECT mode() WITHIN GROUP (ORDER BY x) FROM unnest(ARRAY[c, u]) z(x)) | 7 | 42P22 could not determine which collation to use for string comparison
+to_jsonb(c || u)::text | 1 | "aA"
+to_jsonb(c || u)::text | 2 | NULL
+to_jsonb(c || u)::text | 3 | NULL
+to_jsonb(c || u)::text | 4 | ""
+to_jsonb(c || u)::text | 5 | "aXbX"
+to_jsonb(c || u)::text | 6 | "b"
+to_jsonb(c || u)::text | 7 | "xxy"
+EXISTS (SELECT 1 FROM t z WHERE z.c = t.u) | 1 | 42P22 could not determine which collation to use for string comparison
+EXISTS (SELECT 1 FROM t z WHERE z.c = t.u) | 2 | 42P22 could not determine which collation to use for string comparison
+EXISTS (SELECT 1 FROM t z WHERE z.c = t.u) | 3 | false
+EXISTS (SELECT 1 FROM t z WHERE z.c = t.u) | 4 | 42P22 could not determine which collation to use for string comparison
+EXISTS (SELECT 1 FROM t z WHERE z.c = t.u) | 5 | 42P22 could not determine which collation to use for string comparison
+EXISTS (SELECT 1 FROM t z WHERE z.c = t.u) | 6 | 42P22 could not determine which collation to use for string comparison
+EXISTS (SELECT 1 FROM t z WHERE z.c = t.u) | 7 | 42P22 could not determine which collation to use for string comparison
+NOT EXISTS (SELECT 1 FROM t z WHERE z.c = t.u) | 1 | 42P22 could not determine which collation to use for string comparison
+NOT EXISTS (SELECT 1 FROM t z WHERE z.c = t.u) | 2 | 42P22 could not determine which collation to use for string comparison
+NOT EXISTS (SELECT 1 FROM t z WHERE z.c = t.u) | 3 | true
+NOT EXISTS (SELECT 1 FROM t z WHERE z.c = t.u) | 4 | 42P22 could not determine which collation to use for string comparison
+NOT EXISTS (SELECT 1 FROM t z WHERE z.c = t.u) | 5 | 42P22 could not determine which collation to use for string comparison
+NOT EXISTS (SELECT 1 FROM t z WHERE z.c = t.u) | 6 | 42P22 could not determine which collation to use for string comparison
+NOT EXISTS (SELECT 1 FROM t z WHERE z.c = t.u) | 7 | 42P22 could not determine which collation to use for string comparison
+c = ANY (ARRAY(SELECT u FROM t)) | 1 | 42P22 could not determine which collation to use for string comparison
+c = ANY (ARRAY(SELECT u FROM t)) | 2 | NULL
+c = ANY (ARRAY(SELECT u FROM t)) | 3 | 42P22 could not determine which collation to use for string comparison
+c = ANY (ARRAY(SELECT u FROM t)) | 4 | 42P22 could not determine which collation to use for string comparison
+c = ANY (ARRAY(SELECT u FROM t)) | 5 | 42P22 could not determine which collation to use for string comparison
+c = ANY (ARRAY(SELECT u FROM t)) | 6 | 42P22 could not determine which collation to use for string comparison
+c = ANY (ARRAY(SELECT u FROM t)) | 7 | 42P22 could not determine which collation to use for string comparison
+(SELECT array_agg(z.c ORDER BY z.c) FROM t z)::text | 1 | {"",a,a,aXb,b,x,NULL}
+(SELECT array_agg(z.c ORDER BY z.c) FROM t z)::text | 2 | {"",a,a,aXb,b,x,NULL}
+(SELECT array_agg(z.c ORDER BY z.c) FROM t z)::text | 3 | {"",a,a,aXb,b,x,NULL}
+(SELECT array_agg(z.c ORDER BY z.c) FROM t z)::text | 4 | {"",a,a,aXb,b,x,NULL}
+(SELECT array_agg(z.c ORDER BY z.c) FROM t z)::text | 5 | {"",a,a,aXb,b,x,NULL}
+(SELECT array_agg(z.c ORDER BY z.c) FROM t z)::text | 6 | {"",a,a,aXb,b,x,NULL}
+(SELECT array_agg(z.c ORDER BY z.c) FROM t z)::text | 7 | {"",a,a,aXb,b,x,NULL}
+-- SELECT 413
+
+> SELECT min(x) FROM t, unnest(ARRAY[c, u]) z(x)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT string_agg(x, '' ORDER BY x) FROM t, unnest(ARRAY[c, u]) z(x)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT string_agg(x, '' ORDER BY x) FROM t, unnest(ARRAY[c, u]) z(x) WHERE k = 99
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT mode() WITHIN GROUP (ORDER BY x) FROM t, unnest(ARRAY[c, u]) z(x) WHERE k = 99
+mode:text
+NULL
+-- SELECT 1
+
+> SELECT x FROM t, unnest(ARRAY[c, u]) z(x) ORDER BY x
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT string_agg(y, '' ORDER BY y) FROM t, unnest(ARRAY[k], ARRAY[c || u]) z(x, y)
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT string_agg(y, ' ' ORDER BY y) FROM unnest(ARRAY[1, 2, 3], ARRAY['b', 'B', 'a'] COLLATE "C") z(x, y)
+string_agg:text
+B a b
+-- SELECT 1
+
+> SELECT left(said('SELECT count(*) FROM t WHERE k = 9 OR EXISTS (SELECT 1 FROM t z WHERE z.c = t.u)'), 5)
+left:text
+42P22
+-- SELECT 1
+
+> SELECT count(*) FROM t WHERE c = ANY (ARRAY(SELECT u FROM t))
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT 'B' = ANY (ARRAY(SELECT 'b' COLLATE "C")) x, 'B' < ANY (ARRAY(SELECT 'a' COLLATE "C")) y
+x:bool | y:bool
+f | t
+-- SELECT 1
+
+> WITH RECURSIVE r(x) AS (SELECT CASE WHEN k = 1 THEN c ELSE u END FROM t UNION SELECT x FROM r WHERE false) SELECT count(*) FROM r
+ERROR 42P21: collation mismatch between implicit collations "C" and "en-US-x-icu" (at 60)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> WITH RECURSIVE r(x) AS (SELECT CASE WHEN k = 1 THEN c ELSE u END FROM t UNION ALL SELECT x FROM r WHERE false) SELECT count(*) FROM r
+count:int8
+7
+-- SELECT 1
+
+> WITH RECURSIVE r(x) AS (SELECT c FROM t UNION SELECT u FROM t, r WHERE false) SELECT count(*) FROM r
+ERROR 42P21: collation mismatch between implicit collations "C" and "en-US-x-icu" (at 54)
+HINT: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+> SELECT z.* FROM t, f(c, u) z WHERE k = 1
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT z.* FROM t, f(c, u) z WHERE k = 2
+z:bool
+NULL
+-- SELECT 1
+
+> SELECT sd(c, u) FROM t WHERE k = 1
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> SELECT z.* FROM t, ROWS FROM (f(c, u), f('a', 'b')) z WHERE k = 1
+ERROR 42P22: could not determine which collation to use for string comparison
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> EXPLAIN (COSTS OFF) SELECT x FROM t, unnest(ARRAY[c, u]) z(x) ORDER BY x
+QUERY PLAN:text
+Sort
+  Sort Key: z.x
+  ->  Nested Loop
+        ->  Seq Scan on t
+        ->  Function Scan on unnest z
+-- EXPLAIN
+

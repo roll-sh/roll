@@ -829,10 +829,19 @@ impl Binder<'_, '_> {
                                 format!("collation mismatch between implicit collations \"{}\" and \"{}\"", crate::types::collation::label(a), crate::types::collation::label(&b)),
                             )
                             .hint("You can choose the collation by applying the COLLATE clause to one or both expressions."),
-                            -1,
+                            s.rarg.as_deref().and_then(|r| r.target_list.get(i)).map_or(-1, last_column),
                         ));
                     }
                     super::Coll::None
+                }
+                // (UNION compares: a side whose own expressions conflict says so.)
+                (_, r) if !s.all && !matches!(r, super::Coll::Explicit(..)) && let super::Coll::Conflict(a, b) = &lc => {
+                    let at = s.larg.as_deref().and_then(|l| l.target_list.get(i)).map_or(-1, last_column);
+                    return Err(with_pos(
+                        Error::new(code::COLLATION_MISMATCH, format!("collation mismatch between implicit collations \"{}\" and \"{}\"", crate::types::collation::label(a), crate::types::collation::label(b)))
+                            .hint("You can choose the collation by applying the COLLATE clause to one or both expressions."),
+                        at,
+                    ));
                 }
                 (_, r) => lc.clone().merge(r)?,
             };
@@ -1399,15 +1408,7 @@ impl Binder<'_, '_> {
         };
         // (The left query's: at the last column it names, which brings the second collation in as a rule.)
         let llocs: Vec<i32> = match s.larg.as_deref() {
-            Some(l) if l.target_list.len() == types.len() => l
-                .target_list
-                .iter()
-                .map(|t| {
-                    t.node.as_ref().map_or(-1, |n| {
-                        n.nodes().into_iter().filter_map(|(n, ..)| if let pg_query::NodeRef::ColumnRef(c) = n { Some(c.location) } else { None }).max().unwrap_or(-1)
-                    })
-                })
-                .collect(),
+            Some(l) if l.target_list.len() == types.len() => l.target_list.iter().map(last_column).collect(),
             _ => Vec::new(),
         };
         let mut colls = Vec::with_capacity(types.len());
@@ -5714,6 +5715,23 @@ impl Binder<'_, '_> {
         )))
     }
 
+    /// The lone column of a function in FROM has the collation its arguments derive (exprCollation of the FuncExpr): none where they
+    /// conflict, its type's own where nothing collatable goes in.
+    fn lone_col_collation(&self, args: &[Expr], cols: &mut [OutCol]) -> Result<()> {
+        if let [c] = cols
+            && c.ty.collatable()
+        {
+            let mut merged = super::Coll::None;
+            for a in args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)) {
+                merged = merged.merge(self.collation_of(a)?)?;
+            }
+            if args.iter().any(|a| a.ty().collatable()) {
+                c.collation = Some(merged.implicit());
+            }
+        }
+        Ok(())
+    }
+
     fn bind_range_function(&mut self, rf: &pb::RangeFunction) -> Result<(Plan, Scope, Vec<Expr>)> {
         if let Some(r) = self.bind_user_range_function(rf)? {
             return Ok(r);
@@ -5751,9 +5769,10 @@ impl Binder<'_, '_> {
                                 ..(**fc).clone()
                             }))),
                         };
-                        let (call, fcols) = b.in_clause(Clause::FromFunction, |b| {
+                        let (call, mut fcols) = b.in_clause(Clause::FromFunction, |b| {
                             b.bind_from_function(&one, &[], false)
                         })?;
+                        b.lone_col_collation(&call.args, &mut fcols)?;
                         calls.push(call);
                         cols.extend(fcols);
                     }
@@ -5763,17 +5782,7 @@ impl Binder<'_, '_> {
                     b.bind_from_function(fnode, &coldefs, rf.functions.len() == 1 && !rf.ordinality)
                 })?;
                 // A scalar result's collation is what the arguments derive.
-                if let [c] = fcols.as_mut_slice()
-                    && c.ty.collatable()
-                {
-                    let mut merged = super::Coll::None;
-                    for a in &call.args {
-                        merged = merged.merge(b.collation_of(a)?)?;
-                    }
-                    if let super::Coll::Implicit(_) | super::Coll::Explicit(..) = merged {
-                        c.collation = Some(merged);
-                    }
-                }
+                b.lone_col_collation(&call.args, &mut fcols)?;
                 // A polymorphic function's lone column is of the domain its arguments fix:
                 // unnest() of an array of a domain is the domain.
                 if let [c] = fcols.as_mut_slice()
@@ -6215,12 +6224,8 @@ impl Binder<'_, '_> {
             });
             // (A call's result has the collation its arguments derive: exprCollation of the FuncExpr.)
             // (Its type's own only where nothing collatable goes in.)
-            if let [c] = cols.as_mut_slice()
-                && c.ty.collatable()
-                && (fdef.out_cols.len() == 1 || !matches!(fdef.ret, DataType::Row(_) | DataType::Record))
-                && args.iter().any(|a| a.ty().collatable())
-            {
-                c.collation = Some(super::Coll::Implicit(b.call_collation(&args)?.unwrap_or_else(|| "default".into())));
+            if fdef.out_cols.len() == 1 || !matches!(fdef.ret, DataType::Row(_) | DataType::Record) {
+                b.lone_col_collation(&args, &mut cols)?;
             }
             // (Inlined and pulled up, its column is the body's expression by the time it is sorted: that one's, where the body says it.)
             // (Not for a query only stored, a view's: its body isn't read then, and 18.6 stores the call's.)
@@ -9753,4 +9758,10 @@ fn pulled_up(body: &Plan) -> bool {
         Plan::Append { inh, .. } => inh.is_some(),
         _ => false,
     }
+}
+
+/// The place of the last column that target `t` of a query names (-1: none).
+fn last_column(t: &Node) -> i32 {
+    let columns = |n: &NodeEnum| n.nodes().into_iter().filter_map(|(n, ..)| if let pg_query::NodeRef::ColumnRef(c) = n { Some(c.location) } else { None }).max();
+    t.node.as_ref().and_then(columns).unwrap_or(-1)
 }

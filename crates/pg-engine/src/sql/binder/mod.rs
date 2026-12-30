@@ -11,7 +11,7 @@ pub(crate) mod dml;
 mod expr;
 pub(crate) use expr::{argument_values, domain_tag, numeric_const};
 pub(crate) mod fold;
-pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, NO_COLLATION, indeterminate_eq, no_collation, is_indeterminate};
+pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, NO_COLLATION, wants_collation, indeterminate_eq, no_collation, is_indeterminate};
 pub(crate) use expr::{check_sql_retval, sql_fn_frame};
 pub use expr::{check_folds, is_whole_row, nullable_whole_row};
 pub mod inherit;
@@ -3799,6 +3799,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         kid: &mut dyn FnMut(&Expr) -> Result<Coll>,
     ) -> Result<Coll> {
         let col = match e {
+            Expr::Collate(_, c, IMPLICIT_COLLATE) if c == NO_COLLATION => return Ok(Coll::None),
             Expr::Collate(_, c, IMPLICIT_COLLATE | OMITTED_COLLATE) => return Ok(Coll::Implicit(c.clone())),
             Expr::Collate(_, c, l) => return Ok(Coll::Explicit(c.clone(), *l)),
             // (A cast goes under a COLLATE: coerce_type's CollateExpr.)
@@ -3819,7 +3820,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                 None
             }
             // (One of a type without collation brings none.)
-            Expr::Subquery(s) if s.kind == crate::sql::expr::SubqueryKind::Scalar && s.ty.collatable() => {
+            Expr::Subquery(s) if matches!(s.kind, crate::sql::expr::SubqueryKind::Scalar | crate::sql::expr::SubqueryKind::Array { .. }) && s.ty.collatable() => {
                 if let Some(c) = self.sub_colls.get(&s.id) {
                     return Ok(c.clone());
                 }
@@ -3883,7 +3884,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                     .and_then(|l| self.levels.get(l))
                     .and_then(|l| l.param_colls.as_ref()?.get(*i)) =>
             {
-                return Ok(Coll::Implicit(c.clone()));
+                return Ok(if c == NO_COLLATION { Coll::None } else { Coll::Implicit(c.clone()) });
             }
             Expr::Outer(1, i, _)
                 if let Some(p) = depth
