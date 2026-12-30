@@ -67,14 +67,30 @@ linux:
     entry:
       Name: roll
       StartupWMClass: roll
+# What each package asks for: electron-builder's own lists miss the sound and graphics libraries (libasound,
+# libgbm), without which the app doesn't start on a bare system. release-desktop.yml installs them on one.
 deb:
   packageName: roll-desktop
+  depends: [libasound2t64 | libasound2, libatspi2.0-0, libgbm1, libgtk-3-0, libnotify4, libnss3, libsecret-1-0, libuuid1, libxss1, libxtst6, xdg-utils]
 rpm:
   packageName: roll-desktop
+  # Fedora's name or openSUSE's.
+  depends:
+    - (alsa-lib or libasound2)
+    - (at-spi2-core or libatspi0)
+    - (gtk3 or libgtk-3-0)
+    - (libXScrnSaver or libXss1)
+    - (libXtst or libXtst6)
+    - (libnotify or libnotify4)
+    - (libsecret or libsecret-1-0)
+    - (libuuid or libuuid1)
+    - (mesa-libgbm or libgbm1)
+    - (nss or mozilla-nss)
+    - xdg-utils
 pacman:
   packageName: roll-desktop
-  # electron-builder's own list names packages Arch has dropped (http-parser, libappindicator-gtk3),
-  # so pacman would refuse the app. These are what Electron links to and what the app opens.
+  # electron-builder's own list also names packages Arch has dropped (http-parser, libappindicator-gtk3),
+  # so pacman would refuse the app.
   depends: [alsa-lib, at-spi2-core, gtk3, libcups, libnotify, libsecret, libxss, libxtst, mesa, nss, xdg-utils]
 # Where installed apps look for a newer version (scripts/feed.ts; src/main/updater.ts has the same
 # address). Nothing is published from here: the release workflow does that.
