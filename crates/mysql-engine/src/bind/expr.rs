@@ -825,7 +825,7 @@ impl Binder<'_> {
         let is_looked_up = is_found && !is_union && b.clause == "field list" && !b.tables.is_empty() && b.subqueries[query].free;
         let exact = Type::decimal(65, 30);
         let mut types = columns.iter().map(|c| &c.ty);
-        let mut left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
+        let left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
             (Some(e), _) => Ok(e),
             // (Prepared anew it is a DECIMAL beside any number.)
             (None, Some(ty)) if by_column => self.expr_as(w, if ty.is_numeric() && self.is_prepared_anew(w) { &exact } else { ty }),

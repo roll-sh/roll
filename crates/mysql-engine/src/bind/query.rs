@@ -491,9 +491,11 @@ impl Binder<'_> {
                 digits::of_exists(&mut from.filter, found);
             }
         }
-        digits::keep_constants(&mut from, &mut having, &b.subqueries);
+        let read: Vec<usize> = over.iter().flat_map(|e| e.slots()).collect();
+        // (HAVING with a LIMIT: which digits those have is the plan's choice there, docs/mysql.)
+        digits::keep_constants(&mut from, if limit.is_some() { &mut [] } else { &mut having }, &mut b.subqueries, reads_only);
         planner::unnest(&mut from, &b.subqueries);
-        from.used = over.iter().map(|e| &**e).chain(from.conditions()).flat_map(|e| e.slots()).chain(b.lent.iter().copied()).filter(|s| *s < from.width).collect();
+        from.used = read.into_iter().chain(from.conditions().into_iter().flat_map(|e| e.slots())).chain(b.lent.iter().copied()).filter(|s| *s < from.width).collect();
         b.width = from.width;
         b.apart = groups || s.options.distinct || !windows.is_empty() || s.having.is_some() || limit.is_some() || from.tree.is_none() || digits::stays_apart(&exprs[..width]);
 

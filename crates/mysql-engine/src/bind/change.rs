@@ -418,7 +418,7 @@ impl Binder<'_> {
             }).collect::<Option<_>>().unwrap_or_default();
             // (With an ORDER BY or a LIMIT it all is asked anew for each row, and nothing is put anywhere before.)
             if by.is_empty() && limit.is_none() {
-                crate::digits::keep_constants(&mut f, &mut [], &b.subqueries);
+                crate::digits::keep_constants(&mut f, &mut [], &mut b.subqueries, false);
             }
             planner::unnest(&mut f, &b.subqueries);
             // (Its rows have place for the subqueries' values too.)
