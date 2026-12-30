@@ -803,6 +803,7 @@ whoever wrote it and whenever ("Deploy status" lists what is known to wait). Thi
 aws cloudformation get-template --region us-east-1 --stack-name roll-cloud --template-stage Original \
   --query TemplateBody --output text > live.yaml
 diff live.yaml deploy/cloud/aws/roll-cloud.yaml
+deploy/cloud/aws/compare.py live.yaml deploy/cloud/aws/roll-cloud.yaml Apps=true   # what would be made otherwise, with these parameters
 ```
 
 To bring one change alone, add it to `live.yaml` and pass that as `--template-file`. Say so in
@@ -876,6 +877,7 @@ mail through an SNS topic whose subscriptions are confirmed already (`TopicArn`)
 | `roll-cloud-site-down`, `roll-cloud-api-down` | `https://roll.sh/` or `https://api.roll.sh/v1/info` fails from outside AWS (Route 53's checkers, every 30 s) |
 | `roll-cloud-crashes` | rolld or the dashboard's server died while serving, whether or not its task stopped |
 | `roll-cloud-fleet` | `healthy-nodes`, `task-failures` or `errors` is in ALARM |
+| `roll-cloud-databases-store`, `-databases-garbage`, `-mysql-memory`, `-mysql-unflushed`, `-mysql-failed`, `-node-memory` | only with `Databases=true`: docs/databases/README.md, "What to watch" |
 
 `latency` isn't mailed: it goes off by itself. The stack is its own, so a change to it never touches
 the fleet:

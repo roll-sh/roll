@@ -1,8 +1,8 @@
 # Before roll sqlite and roll mysql are switched on
 
 A list for the day `ROLL_PRODUCTS` on the fleet names `sqlite` or `mysql`. Until then a node has nothing of
-them (README.md). None of it is done by the merge itself. The steps for roll sqlite, one after the other, with their checks and the
-way back: [sqlite-on.md](sqlite-on.md).
+them (README.md). None of it is done by the merge itself. The steps, one after the other, with their checks and the
+way back: [sqlite-on.md](sqlite-on.md) and [mysql-on.md](mysql-on.md).
 
 ## No way back behind the merge
 
@@ -27,10 +27,9 @@ products are named. (Taking a product off `ROLL_PRODUCTS` again is safe: its car
 
 ## The template and the port
 
-- MySQL's port, 3306 (`ROLL_EDGE_MYSQL`), needs a listener and a target group in
-  `deploy/cloud/aws/roll-cloud.yaml`, its security groups, and the container's port mappings.
-- It joins the listeners that two processes of a node share while one takes over from the other
-  (`rolld supervise`): try a swap with MySQL clients connected.
+- MySQL's port, 3306 (`ROLL_EDGE_MYSQL`), has its listener, target group, security groups and port mapping in
+  `deploy/cloud/aws/roll-cloud.yaml`, all with the parameter `Mysql`, and is among the listeners that two processes of a node share
+  while one takes over from the other ([mysql-on.md](mysql-on.md)).
 - Nodes need 8 GB, **and rolld doesn't start on less** (the template's have 4), and the room of README.md, "What a node needs".
   None of it was tried on an instance of the fleet.
 
@@ -100,7 +99,7 @@ at `/sqlite` or `/mysql` needs that name free: look for such an owner first.
 
 ## Also
 
-- The two alarms of README.md, "What to watch", go into `deploy/cloud/aws/roll-alerts.yaml`.
+- The alarms of README.md, "What to watch", are in `deploy/cloud/aws/roll-alerts.yaml`, for the parameter `Databases=true`.
 - The numbers in README.md, "What an account may have", are decided (2026-12-27) and hold from the first day, where billing
   is on. Only how many databases there may be with those in the trash is still proposed.
 - **Nothing is charged until there are prices** (`PRICES`, README.md, "Bills and the spend cap"), which aren't decided. The
