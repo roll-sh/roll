@@ -720,6 +720,52 @@ async fn a_deploy_in_flight_isnt_set_back_by_a_node_that_lost_it_first() {
     assert_eq!(Fake::count(&dead.fake.counts.builds), 0, "the node that lost it built nothing");
 }
 
+/// While a service has no owner (its node died, its lease hasn't run out), a visitor and a call to
+/// the API wait for the next owner, each at the first node they reached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_comes_while_a_service_has_no_owner_waits_for_the_next() {
+    let mut f = fleet(2).await;
+    let (id, name) = f.image_service(&f.nodes[0], "web").await;
+    let owner = f.nodes.iter().position(|n| n.apps.owns(&id)).unwrap();
+    let dead = f.nodes.remove(owner);
+    dead.server.abort();
+    dead.apps.deps.cluster.fault_kill();
+    let left = &f.nodes[0];
+    assert!(!left.apps.owns(&id));
+    let visit = |method: &'static str| {
+        let (public, h) = (left.public.clone(), name.clone());
+        async move { public.oneshot(Request::builder().method(method).uri("/").header("host", h.as_str()).body(Body::from(if method == "POST" { "hello" } else { "" })).unwrap()).await.unwrap().status() }
+    };
+    let path = format!("/v1/apps/services/{id}/environments/production");
+    let (get, post, api) = tokio::join!(visit("GET"), visit("POST"), call(&left.api, "GET", &path, None));
+    assert_eq!((get, post, api.0), (StatusCode::OK, StatusCode::OK, StatusCode::OK), "{}", api.1);
+    drop(dead);
+}
+
+/// An app's own answer is the answer, whatever it says: a 508, or a 503 that looks like a node's.
+/// The request ran, and isn't sent to it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_app_answers_is_never_asked_again() {
+    let f = fleet(2).await;
+    let (id, name) = f.image_service(&f.nodes[0], "web").await;
+    let ask = |n: &Node, method: &'static str, path: &'static str| {
+        let (public, h) = (n.public.clone(), name.clone());
+        async move {
+            let r = public.oneshot(Request::builder().method(method).uri(path).header("host", h.as_str()).body(Body::empty()).unwrap()).await.unwrap();
+            let (status, marked) = (r.status().as_u16(), r.headers().contains_key("x-roll-code-unavailable"));
+            (status, marked, String::from_utf8_lossy(&r.into_body().collect().await.unwrap().to_bytes()).into_owned())
+        }
+    };
+    let (owner, other) = f.owner_and_other(&id);
+    let count = async || ask(owner, "GET", "/count").await.2.parse::<u32>().unwrap();
+    assert_eq!(ask(other, "GET", "/").await.0, 200);
+    for (node, path, status) in [(other, "/says/508", 508), (owner, "/says/508", 508), (other, "/says/503", 503), (owner, "/says/503", 503)] {
+        let before = count().await;
+        assert_eq!(ask(node, "POST", path).await, (status, false, "the app's own".into()), "{path}");
+        assert_eq!(count().await, before + 1, "{path} ran once");
+    }
+}
+
 /// A cron run stopped because its node lost the service wasn't canceled by anybody: the node
 /// stores no end of it, and the next owner says it failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

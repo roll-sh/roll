@@ -185,9 +185,9 @@ the node item, above).
   fail requests. Bodies up to 4 MiB are kept for this, on each node up to 48 MiB of them
   (`ClusterConfig::keep`, one bound for every product's forwards; small ones find room when large
   ones don't); a bigger or streamed one (a large `git push`), and one that finds no room, gets one
-  try and may answer `503` with `Retry-After`. Only "unavailable" answers (nothing ran)
-  and a `508` from two nodes briefly disagreeing about placement are retried, and a node never
-  forwards a request back to the node it came from.
+  try and may answer `503` with `Retry-After`. Only "unavailable" answers (nothing ran) are
+  retried, also those of nodes that disagree for a moment about who the owner is: a node never
+  forwards a request back to the node it came from, nor further than three times.
 - **Losing it.** A node only acts as an owner while its last successful renewal is younger than
   the lease minus a safety margin, on its own monotonic clock. A node cut off from its backend
   stops serving its repos (503 with `Retry-After`) before anyone else can take them. Work in

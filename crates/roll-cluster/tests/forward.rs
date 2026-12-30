@@ -504,14 +504,16 @@ async fn an_owners_indexing_answer_is_marked_here_too() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn refuses_to_forward_past_the_hop_limit() {
+async fn a_request_that_goes_round_is_to_come_again() {
     let (_env, a, b) = pair("fwd_hops").await;
     let resp = client().get(a.url("/loop/x")).send().await.unwrap();
-    assert_eq!(resp.status(), 508);
-    // a (0) → b (1) → a (2) → b (3), which refuses.
-    assert_eq!(a.loops.load(Ordering::SeqCst) + b.loops.load(Ordering::SeqCst), MAX_HOPS as usize + 1);
+    let again = |status: u16, h: &HeaderMap| status == 503 && h.contains_key("x-roll-code-unavailable") && h.contains_key("retry-after");
+    assert!(again(resp.status().as_u16(), resp.headers()), "{resp:?}");
+    // a (0) → b (1) → a (2) → b (3), which refuses; each of them tried twice.
+    assert_eq!(a.loops.load(Ordering::SeqCst) + b.loops.load(Ordering::SeqCst), (1 << (MAX_HOPS + 1)) - 1);
     let req = Request::builder().uri("/r/x/echo").body(Body::empty()).unwrap();
-    assert_eq!(a.cluster.forward(&b.cluster.node(), req, MAX_HOPS).await.status(), 508);
+    let resp = a.cluster.forward(&b.cluster.node(), req, MAX_HOPS).await;
+    assert!(again(resp.status().as_u16(), resp.headers()), "{resp:?}");
 }
 
 fn manual_sig(secret: &[u8], node: &str, ts: i64, method: &str, pq: &str, hop: &str, client: &str) -> HeaderMap {

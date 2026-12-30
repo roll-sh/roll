@@ -570,12 +570,31 @@ async fn serve_once(apps: Arc<Apps>, service: String, env: String, deployment: O
         Err(r) => return *r,
     };
     let cluster = apps.deps.cluster.clone();
-    cluster
-        .dispatch(&lease_key(&service), req, move |req, _guard| async move {
+    let first = roll_cluster::hops(&req) == 0;
+    // While the service has no owner (it moves, or its node died), the visitor waits for the next.
+    let mut r = cluster
+        .dispatch_waiting(&lease_key(&service), req, move |req| async move {
             let req = from_internal(req);
-            proxy(apps, &service, &env, deployment.as_deref(), req).await
+            answered(proxy(apps, &service, &env, deployment.as_deref(), req).await)
         })
-        .await
+        .await;
+    if first && r.headers().contains_key(NODES_OWN[0]) {
+        r = retry_soon(page(StatusCode::SERVICE_UNAVAILABLE, "Starting up", "The service is moving to another server. Try again in a moment."));
+    }
+    r
+}
+
+/// Headers with which a node marks what it answers to another (`roll_cluster`): that nothing ran and
+/// the request may go again, that nobody knows whether it ran, that an index is still being built.
+const NODES_OWN: [&str; 3] = ["x-roll-code-unavailable", roll_cluster::FORWARD_FAILED, "x-roll-code-indexing"];
+
+/// The owner's answer, whatever it is: the request ran. What nodes tell each other is theirs to
+/// say, never an app's or a handler's, or the request would be sent again.
+pub(crate) fn answered(mut r: Response) -> Response {
+    for h in NODES_OWN {
+        r.headers_mut().remove(h);
+    }
+    r
 }
 
 /// A request roll makes itself on a schedule (`run.schedules`' `path`, Vercel's crons): an
