@@ -910,7 +910,8 @@ impl Runs {
     }
 
     /// Do it here, on another thread than the command's, and without a place: others wait for what it lets go of, so it can't wait
-    /// for its turn. It counts all the same, and is working time.
+    /// for its turn. It counts all the same, and is working time. (Only for what took more to come to, with a place: whatever is
+    /// cheap to ask for and long to do would get around them here.)
     pub fn aside<T>(&self, f: impl FnOnce() -> T) -> T {
         let began = thread_clock();
         let r = f();
