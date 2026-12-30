@@ -298,6 +298,8 @@ struct IndexInfo {
     /// Per key column with a made btree operator class ordering it: its comparison
     /// function, and its family's operators by strategy.
     order: Vec<Option<(u32, Vec<(String, &'static str)>)>>,
+    /// Per key column, `class_order`.
+    ops_order: Vec<Option<&'static str>>,
     /// Per key column of a GiST, SP-GiST, GIN or BRIN index: its operator family's
     /// operators (pg_amop: oid, purpose 's' search / 'o' ordering, sort family).
     fam_ops: Vec<Vec<(u32, char, u32)>>,
@@ -745,7 +747,9 @@ fn index_infos(ctx: &ExecCtx, t: &Arc<Table>, rel_tuples: f64) -> Vec<IndexInfo>
                 })
             })
             .collect();
+        let ops_order = ix.columns.iter().map(|c| if am == Am::Btree { class_order(&cat, c.opclass) } else { None }).collect();
         out.push(IndexInfo {
+            ops_order,
             ix,
             am,
             keys: b.keys.clone(),
@@ -768,6 +772,27 @@ fn index_infos(ctx: &ExecCtx, t: &Arc<Table>, rel_tuples: f64) -> Vec<IndexInfo>
     // get_relation_info builds its list with lcons over ascending OIDs.
     out.sort_by_key(|a| std::cmp::Reverse(a.ix.oid));
     out
+}
+
+/// The built-in operator that btree operator class `opclass` has as its first where that isn't the type's `<`: `~<~` of the pattern
+/// classes and `*<` of record_image_ops, and of a made class over their comparison functions. Its keys are in that order, which is
+/// another one than an ORDER BY's under any collation that doesn't sort by bytes, and another to the planner always.
+fn class_order(cat: &crate::catalog::Catalog, opclass: u32) -> Option<&'static str> {
+    if matches!(opclass, 4217..=4219) {
+        return Some("~<~");
+    }
+    let oc = cat.opclasses.get(&opclass).filter(|o| o.method == 403)?;
+    let own = |m: &&crate::catalog::userobj::MemberInfo| m.family == oc.family && m.number == 1 && m.left == oc.intype && m.right == oc.intype;
+    let cmp = cat.opmembers_all(true).iter().find(own)?.object;
+    if cat.functions.contains_key(&cmp) {
+        return None;
+    }
+    let first = cat.opmembers_all(false).iter().find(|m| own(m) && m.purpose == 's')?.object;
+    match crate::session::ddl::operator::builtin_operator_name(first)?.as_str() {
+        "~<~" => Some("~<~"),
+        "*<" => Some("*<"),
+        _ => None,
+    }
 }
 
 /// A made btree operator class ordering by a made comparison function: the function,
@@ -1981,6 +2006,8 @@ pub struct PathKey {
     /// The collation it sorts under by identity, by name (an index column's; the one an
     /// ORDER BY key derives); None: not collatable, or not known where it was made.
     pub ident: Option<String>,
+    /// The operator that orders it where that is a built-in one but not the type's `<` (`class_order`): `~<~` of a pattern class.
+    pub op: Option<&'static str>,
 }
 
 impl PathKey {
@@ -1989,6 +2016,7 @@ impl PathKey {
             && self.nulls_first == o.nulls_first
             && self.cmp == o.cmp
             && self.coll == o.coll
+            && self.op == o.op
             && self.matches(&o.expr, o.ident.as_deref())
     }
 
@@ -3580,6 +3608,7 @@ fn index_pathkeys(rel: &Rel, ii: &IndexInfo, backward: bool, w: &Want) -> Vec<Pa
             cmp: ii.order.get(i).and_then(|o| o.as_ref()).map_or(0, |o| o.0),
             coll: sort_key_coll(ii.kcolls.get(i).and_then(Option::as_ref)).map_or(0, |k| k.coll.oid),
             ident: index_collation(ii, i).map(str::to_string),
+            op: ii.ops_order.get(i).copied().flatten(),
         };
         // Only keys the query sorts or merges by have an equivalence class to be a
         // pathkey of (a boolean one fixed by a clause has none: past it).
@@ -7209,7 +7238,7 @@ impl Planner<'_, '_> {
                     continue;
                 }
                 let (desc, nulls_first) = dir_of(e);
-                k.push(PathKey { expr: e.clone(), desc, nulls_first, cmp: 0, coll: 0, ident: None });
+                k.push(PathKey { expr: e.clone(), desc, nulls_first, cmp: 0, coll: 0, ident: None, op: None });
             }
             k
         } else {
@@ -7827,6 +7856,7 @@ impl Planner<'_, '_> {
                     cmp,
                     coll,
                     ident,
+                    op: None,
                 })
                 .collect(),
             limit: lim,
@@ -8966,7 +8996,10 @@ pub fn index_order_collated(ctx: &ExecCtx, s: &ScanPlan) -> Vec<(SortKey, Option
             let lt = crate::sql::func::family_op("<", &k.ty()).or_else(|_| crate::sql::func::planner_op("<", &DataType::Int4, &DataType::Int4)).ok()?.def;
             Some(Arc::new(FuncDef { coll: crate::catalog::partition::comparator_for_op(f, op, 0), ..(*lt).clone() }))
         });
-        out.push((SortKey { expr: k.clone(), desc, nulls_first: c.nulls_first != s.reverse, using }, coll));
+        // (By a pattern class: as `ORDER BY .. USING ~<~`, under no collation.)
+        let op = class_order(&cat, c.opclass).and_then(|op| Some(crate::sql::func::family_op(op, &k.ty()).ok()?.def));
+        let coll = coll.filter(|_| op.is_none() && using.is_none());
+        out.push((SortKey { expr: k.clone(), desc, nulls_first: c.nulls_first != s.reverse, using: using.or(op) }, coll));
     }
     out
 }

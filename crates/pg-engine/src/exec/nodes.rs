@@ -10140,8 +10140,10 @@ fn order_of(p: &Plan, e: &Expr, merged: bool, own: &dyn Fn(&Plan, &Expr, bool, &
         Plan::Filter { input, .. } | Plan::Barrier { input, .. } | Plan::Limit { input, .. } => return order_of(input, e, merged, own, ctx),
         Plan::Join { left, hash, nleft, meta, .. } => {
             let merge = meta.method == Some(crate::sql::plan::JoinMethod::Merge);
-            // (A key it compares under a collation: its rows come in that one's order.)
-            let collated = |i: usize| meta.merge_dirs.get(i).filter(|_| merge).and_then(|d| d.2.as_ref()).map(|u| By::using(Some(u)));
+            // (A key it compares under a collation: its rows come in that one's order where they are sorted for it, `sorted_for`. An index's
+            // or a Sort's below stay as they come, by a pattern class's bytes say, whatever it compares under.)
+            let for_it = merge && !comes_sorted(left, ctx);
+            let collated = |i: usize| meta.merge_dirs.get(i).filter(|_| for_it).and_then(|d| d.2.as_ref()).map(|u| By::using(Some(u)));
             let below = |e: &Expr| order_of(left, e, merged || merge, own, ctx);
             if e.columns().iter().all(|c| c < nleft) {
                 let key = hash.as_ref().and_then(|(l, _)| l.iter().position(|x| x.uncollated().same_as(e)));

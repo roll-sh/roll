@@ -1,0 +1,535 @@
+> CREATE DATABASE locale_po LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_po
+
+> CREATE OPERATOR CLASS pat FOR TYPE text USING btree AS OPERATOR 1 ~<~, OPERATOR 2 ~<=~, OPERATOR 3 =, OPERATOR 4 ~>=~, OPERATOR 5 ~>~, FUNCTION 1 bttext_pattern_cmp(text, text)
+-- CREATE OPERATOR CLASS
+
+> CREATE TABLE ap(d text, id int)
+-- CREATE TABLE
+
+> INSERT INTO ap SELECT (ARRAY['a','A','b','B','_x','e','z','Z'])[1+x%8] || x, x FROM generate_series(1, 1200) x
+-- INSERT 0 1200
+
+> CREATE INDEX ON ap(d text_pattern_ops)
+-- CREATE INDEX
+
+> CREATE TABLE bp(d text, id int)
+-- CREATE TABLE
+
+> INSERT INTO bp SELECT (ARRAY['a','A','b','B','_x','e','z','Z'])[1+x%8] || x, x FROM generate_series(1, 300) x
+-- INSERT 0 300
+
+> CREATE INDEX ON bp(d text_pattern_ops)
+-- CREATE INDEX
+
+> CREATE TABLE am(d text, id int)
+-- CREATE TABLE
+
+> INSERT INTO am SELECT (ARRAY['a','A','b','B','_x','e','z','Z'])[1+x%8] || x, x FROM generate_series(1, 1200) x
+-- INSERT 0 1200
+
+> CREATE INDEX ON am(d pat)
+-- CREATE INDEX
+
+> CREATE TABLE bm(d text, id int)
+-- CREATE TABLE
+
+> INSERT INTO bm SELECT (ARRAY['a','A','b','B','_x','e','z','Z'])[1+x%8] || x, x FROM generate_series(1, 300) x
+-- INSERT 0 300
+
+> CREATE INDEX ON bm(d pat)
+-- CREATE INDEX
+
+> VACUUM ANALYZE
+-- VACUUM
+
+> SELECT a.d, a.id FROM ap a JOIN bp b ON a.d = b.d ORDER BY a.d, a.id LIMIT 4
+d:text | id:int4
+_x100 | 100
+_x108 | 108
+_x116 | 116
+_x12 | 12
+-- SELECT 4
+
+> SELECT a.d FROM ap a JOIN bp b ON a.d = b.d ORDER BY a.d LIMIT 4
+d:text
+_x100
+_x108
+_x116
+_x12
+-- SELECT 4
+
+> SELECT a.d FROM ap a JOIN bp b ON a.d = b.d ORDER BY b.d DESC, a.id LIMIT 4
+d:text
+Z95
+z94
+Z87
+z86
+-- SELECT 4
+
+> SELECT DISTINCT ON (a.d) a.d, a.id FROM ap a JOIN bp b ON a.d = b.d ORDER BY a.d, a.id LIMIT 4
+d:text | id:int4
+_x100 | 100
+_x108 | 108
+_x116 | 116
+_x12 | 12
+-- SELECT 4
+
+> SELECT a.d, count(*) FROM ap a JOIN bp b ON a.d = b.d GROUP BY a.d ORDER BY a.d LIMIT 4
+d:text | count:int8
+_x100 | 1
+_x108 | 1
+_x116 | 1
+_x12 | 1
+-- SELECT 4
+
+> SELECT count(*) FROM ap a JOIN bp b ON a.d = b.d
+count:int8
+300
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT d FROM bp EXCEPT SELECT a.d FROM ap a JOIN bp b ON a.d = b.d) z
+count:int8
+0
+-- SELECT 1
+
+> SELECT d FROM ap ORDER BY d USING ~<~ LIMIT 4
+d:text
+A1
+A1001
+A1009
+A1017
+-- SELECT 4
+
+> SELECT d FROM ap ORDER BY d USING ~>~ LIMIT 4
+d:text
+z998
+z990
+z982
+z974
+-- SELECT 4
+
+> SELECT d FROM (SELECT d FROM ap ORDER BY d USING ~<~ LIMIT 900) q ORDER BY d USING ~>~ LIMIT 4
+d:text
+b994
+b986
+b98
+b978
+-- SELECT 4
+
+> SET enable_hashjoin = off
+-- SET
+
+> SELECT a.d, a.id FROM ap a JOIN bp b ON a.d = b.d ORDER BY a.d, a.id LIMIT 4
+d:text | id:int4
+_x100 | 100
+_x108 | 108
+_x116 | 116
+_x12 | 12
+-- SELECT 4
+
+> SELECT a.d FROM ap a JOIN bp b ON a.d = b.d ORDER BY a.d LIMIT 4
+d:text
+_x100
+_x108
+_x116
+_x12
+-- SELECT 4
+
+> SELECT a.d FROM ap a JOIN bp b ON a.d = b.d ORDER BY b.d DESC, a.id LIMIT 4
+d:text
+Z95
+z94
+Z87
+z86
+-- SELECT 4
+
+> SELECT DISTINCT ON (a.d) a.d, a.id FROM ap a JOIN bp b ON a.d = b.d ORDER BY a.d, a.id LIMIT 4
+d:text | id:int4
+_x100 | 100
+_x108 | 108
+_x116 | 116
+_x12 | 12
+-- SELECT 4
+
+> SELECT a.d, count(*) FROM ap a JOIN bp b ON a.d = b.d GROUP BY a.d ORDER BY a.d LIMIT 4
+d:text | count:int8
+_x100 | 1
+_x108 | 1
+_x116 | 1
+_x12 | 1
+-- SELECT 4
+
+> SELECT count(*) FROM ap a JOIN bp b ON a.d = b.d
+count:int8
+300
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT d FROM bp EXCEPT SELECT a.d FROM ap a JOIN bp b ON a.d = b.d) z
+count:int8
+0
+-- SELECT 1
+
+> SELECT d FROM ap ORDER BY d USING ~<~ LIMIT 4
+d:text
+A1
+A1001
+A1009
+A1017
+-- SELECT 4
+
+> SELECT d FROM ap ORDER BY d USING ~>~ LIMIT 4
+d:text
+z998
+z990
+z982
+z974
+-- SELECT 4
+
+> SELECT d FROM (SELECT d FROM ap ORDER BY d USING ~<~ LIMIT 900) q ORDER BY d USING ~>~ LIMIT 4
+d:text
+b994
+b986
+b98
+b978
+-- SELECT 4
+
+> SET enable_nestloop = off
+-- SET
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT a.d, a.id FROM ap a JOIN bp b ON a.d = b.d ORDER BY a.d, a.id LIMIT 4
+d:text | id:int4
+_x100 | 100
+_x108 | 108
+_x116 | 116
+_x12 | 12
+-- SELECT 4
+
+> SELECT a.d FROM ap a JOIN bp b ON a.d = b.d ORDER BY a.d LIMIT 4
+d:text
+_x100
+_x108
+_x116
+_x12
+-- SELECT 4
+
+> SELECT a.d FROM ap a JOIN bp b ON a.d = b.d ORDER BY b.d DESC, a.id LIMIT 4
+d:text
+Z95
+z94
+Z87
+z86
+-- SELECT 4
+
+> SELECT DISTINCT ON (a.d) a.d, a.id FROM ap a JOIN bp b ON a.d = b.d ORDER BY a.d, a.id LIMIT 4
+d:text | id:int4
+_x100 | 100
+_x108 | 108
+_x116 | 116
+_x12 | 12
+-- SELECT 4
+
+> SELECT a.d, count(*) FROM ap a JOIN bp b ON a.d = b.d GROUP BY a.d ORDER BY a.d LIMIT 4
+d:text | count:int8
+_x100 | 1
+_x108 | 1
+_x116 | 1
+_x12 | 1
+-- SELECT 4
+
+> SELECT count(*) FROM ap a JOIN bp b ON a.d = b.d
+count:int8
+300
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT d FROM bp EXCEPT SELECT a.d FROM ap a JOIN bp b ON a.d = b.d) z
+count:int8
+0
+-- SELECT 1
+
+> SELECT d FROM ap ORDER BY d USING ~<~ LIMIT 4
+d:text
+A1
+A1001
+A1009
+A1017
+-- SELECT 4
+
+> SELECT d FROM ap ORDER BY d USING ~>~ LIMIT 4
+d:text
+z998
+z990
+z982
+z974
+-- SELECT 4
+
+> SELECT d FROM (SELECT d FROM ap ORDER BY d USING ~<~ LIMIT 900) q ORDER BY d USING ~>~ LIMIT 4
+d:text
+b994
+b986
+b98
+b978
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT a.d FROM ap a JOIN bp b ON a.d = b.d ORDER BY a.d
+QUERY PLAN:text
+Sort
+  Sort Key: a.d
+  ->  Merge Join
+        Merge Cond: (a.d = b.d)
+        ->  Index Only Scan using ap_d_idx on ap a
+        ->  Index Only Scan using bp_d_idx on bp b
+-- EXPLAIN
+
+> RESET ALL
+-- RESET
+
+> SELECT a.d, a.id FROM am a JOIN bm b ON a.d = b.d ORDER BY a.d, a.id LIMIT 4
+d:text | id:int4
+_x100 | 100
+_x108 | 108
+_x116 | 116
+_x12 | 12
+-- SELECT 4
+
+> SELECT a.d FROM am a JOIN bm b ON a.d = b.d ORDER BY a.d LIMIT 4
+d:text
+_x100
+_x108
+_x116
+_x12
+-- SELECT 4
+
+> SELECT a.d FROM am a JOIN bm b ON a.d = b.d ORDER BY b.d DESC, a.id LIMIT 4
+d:text
+Z95
+z94
+Z87
+z86
+-- SELECT 4
+
+> SELECT DISTINCT ON (a.d) a.d, a.id FROM am a JOIN bm b ON a.d = b.d ORDER BY a.d, a.id LIMIT 4
+d:text | id:int4
+_x100 | 100
+_x108 | 108
+_x116 | 116
+_x12 | 12
+-- SELECT 4
+
+> SELECT a.d, count(*) FROM am a JOIN bm b ON a.d = b.d GROUP BY a.d ORDER BY a.d LIMIT 4
+d:text | count:int8
+_x100 | 1
+_x108 | 1
+_x116 | 1
+_x12 | 1
+-- SELECT 4
+
+> SELECT count(*) FROM am a JOIN bm b ON a.d = b.d
+count:int8
+300
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT d FROM bm EXCEPT SELECT a.d FROM am a JOIN bm b ON a.d = b.d) z
+count:int8
+0
+-- SELECT 1
+
+> SELECT d FROM am ORDER BY d USING ~<~ LIMIT 4
+d:text
+A1
+A1001
+A1009
+A1017
+-- SELECT 4
+
+> SELECT d FROM am ORDER BY d USING ~>~ LIMIT 4
+d:text
+z998
+z990
+z982
+z974
+-- SELECT 4
+
+> SELECT d FROM (SELECT d FROM am ORDER BY d USING ~<~ LIMIT 900) q ORDER BY d USING ~>~ LIMIT 4
+d:text
+b994
+b986
+b98
+b978
+-- SELECT 4
+
+> SET enable_hashjoin = off
+-- SET
+
+> SELECT a.d, a.id FROM am a JOIN bm b ON a.d = b.d ORDER BY a.d, a.id LIMIT 4
+d:text | id:int4
+_x100 | 100
+_x108 | 108
+_x116 | 116
+_x12 | 12
+-- SELECT 4
+
+> SELECT a.d FROM am a JOIN bm b ON a.d = b.d ORDER BY a.d LIMIT 4
+d:text
+_x100
+_x108
+_x116
+_x12
+-- SELECT 4
+
+> SELECT a.d FROM am a JOIN bm b ON a.d = b.d ORDER BY b.d DESC, a.id LIMIT 4
+d:text
+Z95
+z94
+Z87
+z86
+-- SELECT 4
+
+> SELECT DISTINCT ON (a.d) a.d, a.id FROM am a JOIN bm b ON a.d = b.d ORDER BY a.d, a.id LIMIT 4
+d:text | id:int4
+_x100 | 100
+_x108 | 108
+_x116 | 116
+_x12 | 12
+-- SELECT 4
+
+> SELECT a.d, count(*) FROM am a JOIN bm b ON a.d = b.d GROUP BY a.d ORDER BY a.d LIMIT 4
+d:text | count:int8
+_x100 | 1
+_x108 | 1
+_x116 | 1
+_x12 | 1
+-- SELECT 4
+
+> SELECT count(*) FROM am a JOIN bm b ON a.d = b.d
+count:int8
+300
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT d FROM bm EXCEPT SELECT a.d FROM am a JOIN bm b ON a.d = b.d) z
+count:int8
+0
+-- SELECT 1
+
+> SELECT d FROM am ORDER BY d USING ~<~ LIMIT 4
+d:text
+A1
+A1001
+A1009
+A1017
+-- SELECT 4
+
+> SELECT d FROM am ORDER BY d USING ~>~ LIMIT 4
+d:text
+z998
+z990
+z982
+z974
+-- SELECT 4
+
+> SELECT d FROM (SELECT d FROM am ORDER BY d USING ~<~ LIMIT 900) q ORDER BY d USING ~>~ LIMIT 4
+d:text
+b994
+b986
+b98
+b978
+-- SELECT 4
+
+> SET enable_nestloop = off
+-- SET
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT a.d, a.id FROM am a JOIN bm b ON a.d = b.d ORDER BY a.d, a.id LIMIT 4
+d:text | id:int4
+_x100 | 100
+_x108 | 108
+_x116 | 116
+_x12 | 12
+-- SELECT 4
+
+> SELECT a.d FROM am a JOIN bm b ON a.d = b.d ORDER BY a.d LIMIT 4
+d:text
+_x100
+_x108
+_x116
+_x12
+-- SELECT 4
+
+> SELECT a.d FROM am a JOIN bm b ON a.d = b.d ORDER BY b.d DESC, a.id LIMIT 4
+d:text
+Z95
+z94
+Z87
+z86
+-- SELECT 4
+
+> SELECT DISTINCT ON (a.d) a.d, a.id FROM am a JOIN bm b ON a.d = b.d ORDER BY a.d, a.id LIMIT 4
+d:text | id:int4
+_x100 | 100
+_x108 | 108
+_x116 | 116
+_x12 | 12
+-- SELECT 4
+
+> SELECT a.d, count(*) FROM am a JOIN bm b ON a.d = b.d GROUP BY a.d ORDER BY a.d LIMIT 4
+d:text | count:int8
+_x100 | 1
+_x108 | 1
+_x116 | 1
+_x12 | 1
+-- SELECT 4
+
+> SELECT count(*) FROM am a JOIN bm b ON a.d = b.d
+count:int8
+300
+-- SELECT 1
+
+> SELECT count(*) FROM (SELECT d FROM bm EXCEPT SELECT a.d FROM am a JOIN bm b ON a.d = b.d) z
+count:int8
+0
+-- SELECT 1
+
+> SELECT d FROM am ORDER BY d USING ~<~ LIMIT 4
+d:text
+A1
+A1001
+A1009
+A1017
+-- SELECT 4
+
+> SELECT d FROM am ORDER BY d USING ~>~ LIMIT 4
+d:text
+z998
+z990
+z982
+z974
+-- SELECT 4
+
+> SELECT d FROM (SELECT d FROM am ORDER BY d USING ~<~ LIMIT 900) q ORDER BY d USING ~>~ LIMIT 4
+d:text
+b994
+b986
+b98
+b978
+-- SELECT 4
+
+> EXPLAIN (COSTS OFF) SELECT a.d FROM ap a JOIN bp b ON a.d = b.d ORDER BY a.d
+QUERY PLAN:text
+Sort
+  Sort Key: a.d
+  ->  Merge Join
+        Merge Cond: (a.d = b.d)
+        ->  Index Only Scan using ap_d_idx on ap a
+        ->  Index Only Scan using bp_d_idx on bp b
+-- EXPLAIN
+
+> RESET ALL
+-- RESET
+
