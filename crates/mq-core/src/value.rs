@@ -38,6 +38,9 @@ pub struct FieldTable(pub Vec<(String, FieldValue)>);
 #[error("malformed frame: {0}")]
 pub struct DecodeError(pub &'static str);
 
+/// How deep tables and arrays may be nested in what a client sends (as with AMQP 1.0).
+const MAX_DEPTH: usize = 64;
+
 pub type DecodeResult<T> = Result<T, DecodeError>;
 
 impl FieldValue {
@@ -166,6 +169,12 @@ impl FieldValue {
     }
 
     pub fn decode(buf: &mut Bytes) -> DecodeResult<Self> {
+        Self::decode_to(buf, MAX_DEPTH)
+    }
+
+    /// `deeper`: how many more tables or arrays may be in each other here.
+    fn decode_to(buf: &mut Bytes, deeper: usize) -> DecodeResult<Self> {
+        let inside = || deeper.checked_sub(1).ok_or(DecodeError("table nested too deeply"));
         let tag = get_u8(buf)?;
         Ok(match tag {
             b't' => FieldValue::Bool(get_u8(buf)? != 0),
@@ -184,13 +193,14 @@ impl FieldValue {
             }
             b'S' => FieldValue::LongStr(get_longstr(buf)?),
             b'T' => FieldValue::Timestamp(need(buf, 8)?.get_u64()),
-            b'F' => FieldValue::Table(FieldTable::decode(buf)?),
+            b'F' => FieldValue::Table(FieldTable::decode_to(buf, inside()?)?),
             b'A' => {
+                let deeper = inside()?;
                 let n = need(buf, 4)?.get_u32() as usize;
                 let mut inner = take(buf, n)?;
                 let mut items = Vec::new();
                 while inner.has_remaining() {
-                    items.push(FieldValue::decode(&mut inner)?);
+                    items.push(FieldValue::decode_to(&mut inner, deeper)?);
                 }
                 FieldValue::Array(items)
             }
@@ -316,12 +326,21 @@ impl FieldTable {
     }
 
     pub fn decode(buf: &mut Bytes) -> DecodeResult<Self> {
+        Self::decode_to(buf, MAX_DEPTH)
+    }
+
+    /// One that a node stored or passed on, read as it is.
+    pub fn decode_stored(buf: &mut Bytes) -> DecodeResult<Self> {
+        Self::decode_to(buf, usize::MAX)
+    }
+
+    fn decode_to(buf: &mut Bytes, deeper: usize) -> DecodeResult<Self> {
         let n = need(buf, 4)?.get_u32() as usize;
         let mut inner = take(buf, n)?;
         let mut out = Vec::new();
         while inner.has_remaining() {
             let k = get_shortstr(&mut inner)?;
-            let v = FieldValue::decode(&mut inner)?;
+            let v = FieldValue::decode_to(&mut inner, deeper)?;
             out.push((k, v));
         }
         Ok(FieldTable(out))
