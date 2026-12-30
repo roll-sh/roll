@@ -3017,4 +3017,7 @@ replaced. Last it points the rolling release `desktop-latest` at it: `latest*.ym
 apps read to update themselves (electron-updater; `autoUpdate` in settings turns it off or names
 another feed), and `latest.json`, which https://roll.sh/download reads. The Windows installer isn't
 signed yet, so Windows warns about it the first time. A pull request that touches the app packages
-everything unsigned, as the run's artifacts.
+everything unsigned, as the run's artifacts. Either way each system's app is started before anything
+is published (`scripts/check-start.ts`): it has to open its window and look for updates. Everything
+the app needs is bundled into `dist/main.cjs`: electron-builder leaves out what a dependency needs
+when pnpm keeps it in its shared store.
