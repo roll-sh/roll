@@ -21,6 +21,12 @@ const CURSOR_OPT_SCROLL: i32 = 0x0002;
 const CURSOR_OPT_NO_SCROLL: i32 = 0x0004;
 const CURSOR_OPT_HOLD: i32 = 0x0020;
 
+/// (Errors analyzing a prepared statement anew point at its own text, not EXECUTE's.)
+fn without_position(mut e: Error) -> Error {
+    e.position = None;
+    e
+}
+
 impl Session {
     // ── SET / RESET ──
 
@@ -649,31 +655,31 @@ impl Session {
 
     fn execute_prepared(&mut self, s: &pb::ExecuteStmt) -> Result<Outcome> {
         let (p, values) = self.prepared_args(s)?;
-        // (Errors analyzing the statement anew point at its own text, not EXECUTE's.)
-        let strip = |mut e: Error| {
-            e.position = None;
-            e
-        };
-        // RevalidateCachedQuery: what it names is locked (`prepared_args`), then it is analyzed again (`bound`, which
-        // refuses another result row; not planned: planning's PL/pgSQL calls run with the plan).
+        self.revalidate(&p, &values)?;
+        self.sql_execute = true;
+        let r = self.execute_with(&p, &values, 0).map_err(without_position);
+        self.sql_execute = false;
+        r
+    }
+
+    /// RevalidateCachedQuery, for an EXECUTE of `p`: what it names is locked (`prepared_args`), then it is analyzed again (`bound`, which
+    /// refuses another result row; not planned: planning's PL/pgSQL calls run with the plan).
+    pub(super) fn revalidate(&mut self, p: &Arc<Prepared>, values: &[Value]) -> Result<()> {
         let known = p.plans.lock().cols.is_some();
         if known && let Some(stmt) = p.stmt.clone() {
             let mut rounds = crate::sql::binder::perms::Rounds::default();
             loop {
                 let defer = std::mem::replace(&mut self.defer_procs, true);
-                let b = self.bound(&p, &stmt, &values);
+                let b = self.bound(p, &stmt, values);
                 self.defer_procs = defer;
-                let b = b.map_err(strip)?;
+                let b = b.map_err(without_position)?;
                 if self.hold_executed(&b)? {
                     break;
                 }
-                self.bound_round(&p, &[], &mut rounds)?;
+                self.bound_round(p, &[], &mut rounds)?;
             }
         }
-        self.sql_execute = true;
-        let r = self.execute_with(&p, &values, 0).map_err(strip);
-        self.sql_execute = false;
-        r
+        Ok(())
     }
 
     /// EXECUTE's prepared statement and its argument values.

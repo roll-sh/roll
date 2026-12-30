@@ -2828,6 +2828,7 @@ impl Session {
             return Ok(QueryResult::command("CREATE TABLE AS"));
         }
         let (prep, values) = self.prepared_args(es)?;
+        self.revalidate(&prep, &values)?;
         if !prep.is_query()
             || !matches!(prep.stmt.as_ref().and_then(inner), Some(NodeEnum::SelectStmt(_)))
         {

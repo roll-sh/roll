@@ -1371,3 +1371,21 @@ s1: \execute pa
 s1: \sync
 s1: ROLLBACK
 s1: DROP TABLE kept, parts
+== CREATE TABLE AS EXECUTE refuses another result row, as EXECUTE does
+s1: CREATE DOMAIN whole AS int
+s1: CREATE TABLE kept(k int, d whole, v varchar(5))
+s1: INSERT INTO kept VALUES (1, 2, 'x')
+s1: PREPARE p AS SELECT * FROM kept
+s1: PREPARE q(int) AS SELECT v FROM kept WHERE k = $1
+s1: PREPARE r AS UPDATE kept SET k = k RETURNING v
+s1: PREPARE w AS SELECT k FROM kept
+s1: ALTER TABLE kept ALTER d TYPE int, ALTER v TYPE varchar(6)
+s1: CREATE TABLE made AS EXECUTE p
+s1: CREATE TABLE made AS EXECUTE q(1)
+s1: CREATE TABLE made AS EXECUTE r
+s1: CREATE TABLE made AS EXECUTE w
+s1: CREATE TABLE IF NOT EXISTS made AS EXECUTE p
+s1: SELECT * FROM made
+s1: DEALLOCATE ALL
+s1: DROP TABLE kept, made
+s1: DROP DOMAIN whole
