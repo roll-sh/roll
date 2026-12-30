@@ -1098,7 +1098,7 @@ async fn attempt(req: &mut Req, up: &Arc<Upstream>, t: &Target, permit: &mut Opt
             && let Some(a) = account
         {
             // That account's sign-in: renewed before its next use, and the next one tried.
-            gw.inner.accounts.unauthorized(a, &why);
+            gw.inner.accounts.unauthorized(a, &why, now_ms());
             failure.account = true;
             gw.note_attempt(&t.upstream, at, None);
             tried(req, status, Some(why.clone()));

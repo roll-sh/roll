@@ -920,6 +920,22 @@ impl Session {
         kv_store::Grow(Arc::new(move |hold, n| killer.place().draw(hold, n)))
     }
 
+    /// A statement that waits for a lock ends when it is killed, its time is over or its client is gone.
+    fn ends(&self) -> kv_store::Ends {
+        let killer = self.killer.clone();
+        kv_store::Ends(Arc::new(move || {
+            let killer = killer.clone();
+            Box::pin(async move { killer.ended().await.into() })
+        }))
+    }
+
+    /// The names of its tables stay locked until its commit is stored: others may wait for them. (Not GET_LOCK's, which its session
+    /// keeps when a commit is refused.)
+    fn wanted(&self) -> kv_store::Wanted {
+        let (engine, me) = (Arc::downgrade(&self.engine), self.login.connection_id);
+        kv_store::Wanted(Arc::new(move || engine.upgrade().is_some_and(|e| e.names.is_wanted(me))))
+    }
+
     /// Locks from before this statement stay when it goes back to where it began.
     pub(crate) fn keeps_locks(&self) -> bool {
         self.transaction.holds && (self.transaction.begun || !self.vars.on("autocommit"))
@@ -938,6 +954,8 @@ impl Session {
             tally: self.tally.clone(),
             grow: Some(self.grow()),
             reads: Some(crate::exec::work::Budget::reads(&self.engine, &self.killer)),
+            ends: Some(self.ends()),
+            wanted: Some(self.wanted()),
         };
         let tx = self.engine.db.begin(options).map_err(from_store)?;
         self.transaction.in_use = Some(tx.in_use().map_err(from_store)?);
@@ -976,7 +994,7 @@ impl Session {
         let Some(tx) = t.tx else { return Ok(()) };
         let tx = Arc::into_inner(tx).ok_or_else(|| Error::new(1105, "Unknown error: a statement of the transaction is still at work"))?;
         // The names stay locked until the commit is stored: DDL waits for it.
-        let out = tx.commit().await.map(|_| ()).map_err(from_store);
+        let out = tx.commit().await.map(|_| ()).map_err(crate::error::of_commit);
         self.engine.watched.ended(self.login.connection_id);
         out
     }

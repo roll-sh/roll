@@ -6,6 +6,7 @@
 use super::programs::Kind;
 use super::shelf::Shelf;
 use super::{Event, Index, IndexKind, Relation, Routine, Schema, Stats, Table, View, keys};
+use crate::api::Killer;
 use crate::error::from_store;
 use crate::family::{name_of, parent_of};
 use crate::kept::Room;
@@ -277,6 +278,15 @@ impl Catalog {
         Ok(Each { _tx: tx, rows, batch: Batch::default(), at: 0, before, of: PhantomData })
     }
 
+    /// A table id for whoever then works with it for long, as a copy of a table does. It is committed at once, so nobody waits for that
+    /// work: what never becomes a table's is lost, and nobody gets it again.
+    pub async fn new_table_id(&self, killer: &Killer) -> Result<u32> {
+        let change = self.change()?;
+        let id = change.new_table_id(killer).await?;
+        change.commit().await?;
+        Ok(id)
+    }
+
     /// Begin a change of definitions. It holds the names' locks already.
     pub fn change(&self) -> Result<Change<'_>> {
         let tx = self.db.begin(TxOptions::default()).map_err(from_store)?;
@@ -411,12 +421,13 @@ impl Change<'_> {
         self.tx.drop_range(&Span::prefix(keys::index(table, index))).map_err(from_store)
     }
 
-    /// A table id nobody had. Two changes at once wait for each other here, and only here.
-    pub async fn new_table_id(&self) -> Result<u32> {
+    /// A table id nobody had. Two changes at once wait for each other here, and only here: until this one is over, which has to be soon
+    /// ([`Catalog::new_table_id`]).
+    pub async fn new_table_id(&self, killer: &Killer) -> Result<u32> {
         let key = keys::next_table();
         let index = Span::prefix(key.clone());
         let (mode, wait) = (kv_store::LockMode::Exclusive, kv_store::OnLocked::Wait);
-        let last = self.tx.get_locked(&index, &key, mode, wait).await.map_err(from_store)?;
+        let last = killer.guard(std::pin::pin!(self.tx.get_locked(&index, &key, mode, wait))).await?.map_err(from_store)?;
         let id = match last {
             Some(b) => u32::from_be_bytes(b[..].try_into().map_err(|_| broken("a counter"))?),
             None => 1,

@@ -52,16 +52,9 @@ fn prefix(repo: &str) -> String {
     format!("code/{repo}/clone/v1")
 }
 
+#[derive(Default)]
 pub(super) struct Jobs {
     pending: Mutex<HashSet<String>>,
-    pub(super) negotiations: Arc<Semaphore>,
-}
-
-impl Default for Jobs {
-    fn default() -> Self {
-        // Leave half the default 16-connection SQL pool for other work.
-        Self { pending: Mutex::default(), negotiations: Arc::new(Semaphore::new(8)) }
-    }
 }
 
 pub(super) fn start(code: &Arc<Code>) {

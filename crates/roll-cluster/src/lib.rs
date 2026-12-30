@@ -150,6 +150,7 @@ mod cluster;
 mod config;
 mod forward;
 mod hop;
+mod keep;
 pub mod placement;
 pub mod sign;
 
@@ -158,6 +159,7 @@ pub use cluster::{Cluster, Guard, Node, Ownership, Route, Stats};
 pub use config::ClusterConfig;
 pub use forward::{Acting, ClientAddr, Decided, FORWARD_FAILED, Forwarded, Indexing, MAX_HOPS, Mark, Pin, accept_forwarded, carry, client_addr, hops, is_upgrade, require_signed, unavailable};
 pub use hop::{Attached, while_client_is_there};
+pub use keep::{Counted, Keep, Kept, read_off};
 pub use sign::VerifyError;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

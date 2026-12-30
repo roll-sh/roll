@@ -332,7 +332,7 @@ async fn every_control_plane_route_needs_the_operator_token() {
     assert_ne!(upgrade(Some(DASHBOARD), Some(cookie.clone()), None).await, 403, "a session's WebSocket from the dashboard");
     // A public route is public with a session too: a plain form's POST (an unsubscribe page's
     // button, signed in on the API's site) carries no CSRF header and isn't refused for it.
-    for page in ["/v1/apps/unsubscribe", "/v1/code/email/unsubscribe"] {
+    for page in ["/v1/apps/unsubscribe", "/v1/code/email/unsubscribe", "/v1/notifications/unsubscribe"] {
         let form = http.post(format!("{api}{page}?t=not-a-token")).header("cookie", &cookie).header("content-type", "application/x-www-form-urlencoded").body("List-Unsubscribe=One-Click").send().await.unwrap();
         assert_eq!(form.status().as_u16(), 400, "{page}: the page for a bad token, not a CSRF refusal");
     }
@@ -620,6 +620,8 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/v1/workspace/shortcuts", "a person's own shortcuts to what's in their orgs: their session, never a token"),
         ("/v1/org-invites", "a person's own org invites: their session, never a token"),
         ("/v1/billing/me", "a person's own billing account (their personal org): their session, never a token"),
+        ("/v1/notifications/me", "a person's own notifications: their session, never a token"),
+        ("/v1/notifications/unsubscribe", "a mail's one-click unsubscribe link: its signed token is the credential"),
         ("/v1/billing/plans", "roll's plans and list prices: public"),
         ("/v1/billing/stripe/webhook", "Stripe's webhook: its signature is the credential"),
         ("/v1/workspace/groups", "groups are the operator's and roll's admins' (a person's session lists its own); never a token's"),
@@ -2709,6 +2711,83 @@ async fn an_orgs_billing_is_read_by_its_members_and_run_by_its_admins() {
     // Plans are public; Stripe's webhook answers only its signature.
     assert_eq!(http.get(format!("{api}/v1/billing/plans")).send().await.unwrap().status(), 200);
     assert_eq!(http.post(format!("{api}/v1/billing/stripe/webhook")).body("{}").send().await.unwrap().status(), 400);
+}
+
+/// An org's notifications (docs/notifications.md) through the gate: its members read where they go
+/// and turn their own email off, only its owners and admins change where they go, an address is
+/// never given back, someone outside the org finds nothing, and a person's own are their session's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_orgs_notifications_are_read_by_its_members_and_run_by_its_admins() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "code".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer:\n{}", started.tail());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut people = Vec::new();
+    for email in ["ada@example.com", "bob@example.com", "cy@example.com"] {
+        let cookie = sign_in(&http, &api, &home.path().join("outbox"), email).await;
+        let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        people.push((cookie, session["csrf"].as_str().unwrap().to_string()));
+    }
+    let does = |who: usize, method: reqwest::Method, path: &str, body: serde_json::Value| {
+        let (cookie, csrf) = &people[who];
+        let mut req = http.request(method.clone(), format!("{api}{path}")).header("cookie", cookie).header("origin", DASHBOARD).header("x-roll-csrf", csrf);
+        if method != reqwest::Method::GET {
+            req = req.json(&body);
+        }
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    use reqwest::Method;
+    use serde_json::json;
+    let (ada, bob, cy) = (0, 1, 2);
+    assert_eq!(does(ada, Method::POST, "/v1/orgs", json!({ "name": "acme" })).await.0, 201);
+    let (_, inv) = does(ada, Method::POST, "/v1/orgs/acme/invites", json!({ "email": "bob@example.com", "role": "member" })).await;
+    assert_eq!(does(bob, Method::POST, &format!("/v1/org-invites/{}/accept", inv["id"].as_str().unwrap()), json!({})).await.0, 200);
+    let places = "/v1/orgs/acme/notifications/places";
+    let hook = json!({ "kind": "slack", "name": "#ops", "url": "https://hooks.slack.com/services/T0/B0/hush" });
+    assert_eq!(does(bob, Method::POST, places, hook.clone()).await.0, 403, "a member doesn't say where they go");
+    let (s, p) = does(ada, Method::POST, places, hook).await;
+    assert_eq!(s, 201, "{p}");
+    let (s, v) = does(bob, Method::GET, "/v1/orgs/acme/notifications", json!({})).await;
+    assert_eq!((s, v["places"][0]["kind"].as_str(), v["places"][1]["name"].as_str(), v["my_email"].as_bool()), (200, Some("email"), Some("#ops"), Some(true)), "{v}");
+    assert!(!v.to_string().contains("hush"), "{v}");
+    let place = format!("{places}/{}", p["id"].as_str().unwrap());
+    assert_eq!(does(bob, Method::GET, &format!("{place}/deliveries"), json!({})).await.0, 200);
+    assert_eq!(does(bob, Method::PATCH, &place, json!({ "follows": "all" })).await.0, 403);
+    assert_eq!(does(bob, Method::POST, &format!("{place}/test"), json!({})).await.0, 403);
+    // Bob's own email, and nobody else's.
+    assert_eq!(does(bob, Method::PUT, "/v1/orgs/acme/notifications/email", json!({ "on": false })).await.0, 200);
+    assert_eq!(does(bob, Method::GET, "/v1/orgs/acme/notifications", json!({})).await.1["my_email"], json!(false));
+    assert_eq!(does(ada, Method::GET, "/v1/orgs/acme/notifications", json!({})).await.1["my_email"], json!(true));
+    // Outside the org there's nothing; a person's own are theirs.
+    assert_eq!(does(cy, Method::GET, "/v1/orgs/acme/notifications", json!({})).await.0, 404);
+    assert_eq!(does(cy, Method::GET, &format!("{place}/deliveries"), json!({})).await.0, 404);
+    let (s, v) = does(cy, Method::GET, "/v1/notifications/me", json!({})).await;
+    assert_eq!((s, v["places"].as_array().map(Vec::len)), (200, Some(1)), "{v}");
+    // An admin's token reads and changes the org's, but turns nobody's email off.
+    let (s, t) = does(ada, Method::POST, "/v1/access/tokens", json!({ "name": "ops", "rules": [{ "product": "workspace", "resources": "*", "actions": { "read": "allow", "write": "allow", "admin": "allow" } }] })).await;
+    assert_eq!(s, 201, "{t}");
+    let token = |method: Method, path: &str| http.request(method, format!("{api}{path}")).bearer_auth(t["token"].as_str().unwrap()).json(&json!({ "on": false })).send();
+    assert_eq!(token(Method::GET, "/v1/orgs/acme/notifications").await.unwrap().status(), 200);
+    assert_eq!(token(Method::PUT, "/v1/orgs/acme/notifications/email").await.unwrap().status(), 403);
+    assert_eq!(token(Method::GET, "/v1/notifications/me").await.unwrap().status(), 403, "a person's own are their session's");
+    assert_eq!(does(ada, Method::DELETE, &place, json!({})).await.0, 204);
 }
 
 /// docs/code/bots.md §4.1 (a user's report: "my repo access list is still empty"): roll's admin

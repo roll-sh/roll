@@ -405,7 +405,11 @@ Every later `aws cloudformation deploy` of the stack takes the same `--s3-bucket
   `https://machines.roll.sh` by default; docs/code/agents.md, "Sandboxes"). `MachinesImage` is
   only the fallback: `.github/workflows/agent-image.yml` builds the image on every merge that
   changes it and publishes its digest to `releases/agent-image.json` in the data bucket, which the
-  nodes read each minute, so a new image needs no stack update. The
+  nodes read each minute, so a new image needs no stack update. roll CI on roll's machines is
+  `CiActionsImage` (GitHub Actions jobs, docs/code/ci-actions.md) and `CiChecksImage` (roll's own
+  checks, docs/code/ci-hosted.md), once `roll-cloud/ci-actions-api-key` and
+  `roll-cloud/ci-checks-api-key` each hold the key of a tenant of their own; `CiActionsOwners` keeps
+  the first to some owners while it's tried. The
   defaults are the testing size in docs/cloud/README.md, "Cost".
 - roll code's GitHub App (docs/code/github-app.md) is off until `GitHubAppId` is set, with
   `GitHubAppSlug`: first put the App's private key (the PEM) in `roll-cloud/github-app-private-key`

@@ -13,6 +13,7 @@ import { EYEBROW, WRAP } from "./layout";
 import { FOOTER, LEGAL_LINKS, PINNED, revisitSection } from "./nav";
 import { DevelopersPanel, FOCUS, MobileSheet, ProductsPanel } from "./nav-panels";
 import { SourceLinks, useOwnStars } from "./source-links";
+import { OwnSystemMark } from "./system-marks";
 
 export { InstallCommand };
 
@@ -29,8 +30,8 @@ const NAV_ITEM = `flex h-9 items-center gap-1 rounded-md px-3 text-[14px] transi
 
 /**
  * The marketing pages' header, the same on every one of them: Horizon, the Products and
- * Developers menus, the two products asked for by name, roll's own code on roll and on GitHub
- * with its stars, and the ways in.
+ * Developers menus, the two products asked for by name, the desktop app, roll's own code on roll and
+ * on GitHub with its stars, and the ways in.
  *
  * - At the top of a page it's clear, so the hero's backdrop runs under it; once the page has
  *   moved it takes a hairline and a blurred backdrop.
@@ -206,6 +207,16 @@ export function MarketingHeader() {
                 {p.name}
               </Link>
             ))}
+            {/* Not in the app itself: whoever sees it there has it. */}
+            <Link
+              href="/download"
+              data-nav-item
+              onPointerEnter={leave}
+              className={`${NAV_ITEM} desktop:hidden ${pathname === "/download" ? "text-fg" : "text-muted hover:text-fg"}`}
+            >
+              <OwnSystemMark className="mr-0.5 size-3.5" />
+              Download
+            </Link>
           </nav>
 
           <div className="ml-auto flex items-center gap-2" onPointerEnter={leave}>

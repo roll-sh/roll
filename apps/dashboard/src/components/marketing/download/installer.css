@@ -1,0 +1,40 @@
+/* The download page's installer window (installer.tsx). */
+.installer-floor {
+  background: radial-gradient(circle, color-mix(in oklab, var(--fg) 13%, transparent) 1px, transparent 1.4px) center / 22px 22px;
+}
+.installer-catcher {
+  translate: 0 var(--up);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .installer-catcher {
+    transition: translate 300ms ease-out;
+  }
+  .installer-peek {
+    animation: installer-bob 5s ease-in-out infinite;
+  }
+  .installer-peek + .installer-peek {
+    animation-delay: -2.3s;
+  }
+  /* Until someone touches it, the icon leans towards the folder now and then. */
+  .installer-icon[data-hint] {
+    animation: installer-hint 4.8s ease-in-out 1.4s infinite;
+  }
+}
+@keyframes installer-bob {
+  50% {
+    translate: 0 -0.5rem;
+  }
+}
+@keyframes installer-hint {
+  0%,
+  70%,
+  100% {
+    transform: none;
+  }
+  80% {
+    transform: translateX(26px) rotate(3deg);
+  }
+  90% {
+    transform: translateX(-3px);
+  }
+}

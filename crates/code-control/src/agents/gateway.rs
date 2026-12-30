@@ -201,6 +201,7 @@ pub(super) async fn delete_plan(State(code): State<Arc<Code>>, caller: Caller, P
         Ok(())
     })?;
     code.agents.tunnels.close_owner(&code, &o.id, TunnelTarget::Gateway, None, "the gateway was removed");
+    code.gateway_looked_at(&o.id);
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -495,6 +496,9 @@ pub(crate) fn member_hello(code: &Arc<Code>, machine: &MachineRow) {
         }),
         false => Vec::new(),
     };
+    if hosts {
+        code.gateway_looked_at(&machine.owner_id);
+    }
     if !retired && join.is_none() && !hosts {
         return;
     }

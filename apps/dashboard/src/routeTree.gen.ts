@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as BrandRouteImport } from './routes/brand'
+import { Route as DownloadRouteImport } from './routes/download'
 import { Route as ExploreRouteImport } from './routes/explore'
 import { Route as SigninRouteImport } from './routes/signin'
 import { Route as OwnerIndexRouteImport } from './routes/$owner/index'
@@ -102,7 +103,7 @@ import { Route as AgentsSIdIndexRouteImport } from './routes/agents/s/$id/index'
 import { Route as AgentsSIdOpengraphImageRouteImport } from './routes/agents/s/$id/opengraph-image'
 import { Route as DashboardAccessTokensIdRouteImport } from './routes/dashboard/access/tokens.$id'
 import { Route as DashboardOpenKindSplatRouteImport } from './routes/dashboard/open/$kind/$'
-import { Route as DashboardOrgsOrgBillingRouteImport } from './routes/dashboard/orgs/$org/billing'
+import { Route as DashboardOrgsOrgPageRouteImport } from './routes/dashboard/orgs/$org/$page'
 import { Route as DashboardProjectsIdLogsRouteImport } from './routes/dashboard/projects/$id/logs'
 import { Route as DashboardProjectsIdMembersRouteImport } from './routes/dashboard/projects/$id/members'
 import { Route as DashboardProjectsIdMetricsRouteImport } from './routes/dashboard/projects/$id/metrics'
@@ -133,6 +134,11 @@ const IndexRoute = IndexRouteImport.update({
 const BrandRoute = BrandRouteImport.update({
   id: '/brand',
   path: '/brand',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DownloadRoute = DownloadRouteImport.update({
+  id: '/download',
+  path: '/download',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ExploreRoute = ExploreRouteImport.update({
@@ -593,9 +599,9 @@ const DashboardOpenKindSplatRoute = DashboardOpenKindSplatRouteImport.update({
   path: '/dashboard/open/$kind/$',
   getParentRoute: () => rootRouteImport,
 } as any)
-const DashboardOrgsOrgBillingRoute = DashboardOrgsOrgBillingRouteImport.update({
-  id: '/dashboard/orgs/$org/billing',
-  path: '/dashboard/orgs/$org/billing',
+const DashboardOrgsOrgPageRoute = DashboardOrgsOrgPageRouteImport.update({
+  id: '/dashboard/orgs/$org/$page',
+  path: '/dashboard/orgs/$org/$page',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DashboardProjectsIdLogsRoute = DashboardProjectsIdLogsRouteImport.update({
@@ -724,6 +730,7 @@ const DashboardBotsOwnerHandleSessionsIdRoute =
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/brand': typeof BrandRoute
+  '/download': typeof DownloadRoute
   '/explore': typeof ExploreRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
@@ -810,7 +817,7 @@ export interface FileRoutesByFullPath {
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
   '/dashboard/open/$kind/$': typeof DashboardOpenKindSplatRoute
-  '/dashboard/orgs/$org/billing': typeof DashboardOrgsOrgBillingRoute
+  '/dashboard/orgs/$org/$page': typeof DashboardOrgsOrgPageRoute
   '/dashboard/projects/$id/logs': typeof DashboardProjectsIdLogsRoute
   '/dashboard/projects/$id/members': typeof DashboardProjectsIdMembersRoute
   '/dashboard/projects/$id/metrics': typeof DashboardProjectsIdMetricsRoute
@@ -841,6 +848,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/brand': typeof BrandRoute
+  '/download': typeof DownloadRoute
   '/explore': typeof ExploreRoute
   '/signin': typeof SigninRoute
   '/dashboard/account': typeof DashboardAccountRoute
@@ -926,7 +934,7 @@ export interface FileRoutesByTo {
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
   '/dashboard/open/$kind/$': typeof DashboardOpenKindSplatRoute
-  '/dashboard/orgs/$org/billing': typeof DashboardOrgsOrgBillingRoute
+  '/dashboard/orgs/$org/$page': typeof DashboardOrgsOrgPageRoute
   '/dashboard/projects/$id/logs': typeof DashboardProjectsIdLogsRoute
   '/dashboard/projects/$id/members': typeof DashboardProjectsIdMembersRoute
   '/dashboard/projects/$id/metrics': typeof DashboardProjectsIdMetricsRoute
@@ -958,6 +966,7 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/brand': typeof BrandRoute
+  '/download': typeof DownloadRoute
   '/explore': typeof ExploreRoute
   '/signin': typeof SigninRoute
   '/$owner/$repo': typeof OwnerRepoRouteRouteWithChildren
@@ -1044,7 +1053,7 @@ export interface FileRoutesById {
   '/agents/s/$id/opengraph-image': typeof AgentsSIdOpengraphImageRoute
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
   '/dashboard/open/$kind/$': typeof DashboardOpenKindSplatRoute
-  '/dashboard/orgs/$org/billing': typeof DashboardOrgsOrgBillingRoute
+  '/dashboard/orgs/$org/$page': typeof DashboardOrgsOrgPageRoute
   '/dashboard/projects/$id/logs': typeof DashboardProjectsIdLogsRoute
   '/dashboard/projects/$id/members': typeof DashboardProjectsIdMembersRoute
   '/dashboard/projects/$id/metrics': typeof DashboardProjectsIdMetricsRoute
@@ -1077,6 +1086,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/brand'
+    | '/download'
     | '/explore'
     | '/signin'
     | '/$owner/$repo'
@@ -1163,7 +1173,7 @@ export interface FileRouteTypes {
     | '/agents/s/$id/opengraph-image'
     | '/dashboard/access/tokens/$id'
     | '/dashboard/open/$kind/$'
-    | '/dashboard/orgs/$org/billing'
+    | '/dashboard/orgs/$org/$page'
     | '/dashboard/projects/$id/logs'
     | '/dashboard/projects/$id/members'
     | '/dashboard/projects/$id/metrics'
@@ -1194,6 +1204,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/brand'
+    | '/download'
     | '/explore'
     | '/signin'
     | '/dashboard/account'
@@ -1279,7 +1290,7 @@ export interface FileRouteTypes {
     | '/agents/s/$id/opengraph-image'
     | '/dashboard/access/tokens/$id'
     | '/dashboard/open/$kind/$'
-    | '/dashboard/orgs/$org/billing'
+    | '/dashboard/orgs/$org/$page'
     | '/dashboard/projects/$id/logs'
     | '/dashboard/projects/$id/members'
     | '/dashboard/projects/$id/metrics'
@@ -1310,6 +1321,7 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/brand'
+    | '/download'
     | '/explore'
     | '/signin'
     | '/$owner/$repo'
@@ -1396,7 +1408,7 @@ export interface FileRouteTypes {
     | '/agents/s/$id/opengraph-image'
     | '/dashboard/access/tokens/$id'
     | '/dashboard/open/$kind/$'
-    | '/dashboard/orgs/$org/billing'
+    | '/dashboard/orgs/$org/$page'
     | '/dashboard/projects/$id/logs'
     | '/dashboard/projects/$id/members'
     | '/dashboard/projects/$id/metrics'
@@ -1428,6 +1440,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   BrandRoute: typeof BrandRoute
+  DownloadRoute: typeof DownloadRoute
   ExploreRoute: typeof ExploreRoute
   SigninRoute: typeof SigninRoute
   OwnerRepoRouteRoute: typeof OwnerRepoRouteRouteWithChildren
@@ -1496,7 +1509,7 @@ export interface RootRouteChildren {
   AgentsSIdOpengraphImageRoute: typeof AgentsSIdOpengraphImageRoute
   DashboardAccessTokensIdRoute: typeof DashboardAccessTokensIdRoute
   DashboardOpenKindSplatRoute: typeof DashboardOpenKindSplatRoute
-  DashboardOrgsOrgBillingRoute: typeof DashboardOrgsOrgBillingRoute
+  DashboardOrgsOrgPageRoute: typeof DashboardOrgsOrgPageRoute
   DashboardProjectsIdSecretsRoute: typeof DashboardProjectsIdSecretsRoute
   DashboardStorageChar91Char93AccountsRoute: typeof DashboardStorageChar91Char93AccountsRoute
   DashboardStorageChar91Char93AllRoute: typeof DashboardStorageChar91Char93AllRoute
@@ -1526,6 +1539,13 @@ declare module '@tanstack/react-router' {
       path: '/brand'
       fullPath: '/brand'
       preLoaderRoute: typeof BrandRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/download': {
+      id: '/download'
+      path: '/download'
+      fullPath: '/download'
+      preLoaderRoute: typeof DownloadRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/explore': {
@@ -2165,11 +2185,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardOpenKindSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/dashboard/orgs/$org/billing': {
-      id: '/dashboard/orgs/$org/billing'
-      path: '/dashboard/orgs/$org/billing'
-      fullPath: '/dashboard/orgs/$org/billing'
-      preLoaderRoute: typeof DashboardOrgsOrgBillingRouteImport
+    '/dashboard/orgs/$org/$page': {
+      id: '/dashboard/orgs/$org/$page'
+      path: '/dashboard/orgs/$org/$page'
+      fullPath: '/dashboard/orgs/$org/$page'
+      preLoaderRoute: typeof DashboardOrgsOrgPageRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dashboard/projects/$id/logs': {
@@ -2429,6 +2449,7 @@ const DashboardProjectsIdRouteWithChildren =
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   BrandRoute: BrandRoute,
+  DownloadRoute: DownloadRoute,
   ExploreRoute: ExploreRoute,
   SigninRoute: SigninRoute,
   OwnerRepoRouteRoute: OwnerRepoRouteRouteWithChildren,
@@ -2497,7 +2518,7 @@ const rootRouteChildren: RootRouteChildren = {
   AgentsSIdOpengraphImageRoute: AgentsSIdOpengraphImageRoute,
   DashboardAccessTokensIdRoute: DashboardAccessTokensIdRoute,
   DashboardOpenKindSplatRoute: DashboardOpenKindSplatRoute,
-  DashboardOrgsOrgBillingRoute: DashboardOrgsOrgBillingRoute,
+  DashboardOrgsOrgPageRoute: DashboardOrgsOrgPageRoute,
   DashboardProjectsIdSecretsRoute: DashboardProjectsIdSecretsRoute,
   DashboardStorageChar91Char93AccountsRoute:
     DashboardStorageChar91Char93AccountsRoute,

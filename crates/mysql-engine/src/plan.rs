@@ -294,6 +294,8 @@ pub struct Query {
     pub otherwise: bool,
     /// And one that takes in a condition from there.
     pub takes: bool,
+    /// Which of its columns decide others.
+    pub rules: Option<Arc<crate::bind::depends::Rules>>,
 }
 
 /// More is refused: common tables that each name the one before nest without a high tree.
@@ -694,7 +696,7 @@ pub enum Edge {
 
 impl Query {
     pub fn new(root: Node, width: usize, columns: Vec<Output>, subqueries: Arc<[Subquery]>) -> Query {
-        let mut q = Query { plain: None, indexed: false, root, width, columns, subqueries, depth: 0, counts: None, free: false, apart: true, by_key: false, gathers: false, otherwise: false, takes: true };
+        let mut q = Query { plain: None, indexed: false, root, width, columns, subqueries, depth: 0, counts: None, free: false, apart: true, by_key: false, gathers: false, otherwise: false, takes: true, rules: None };
         q.measure();
         q
     }

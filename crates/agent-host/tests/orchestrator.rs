@@ -1348,6 +1348,8 @@ async fn a_restart_marks_the_threads_bots_made_before() {
         private_to: None,
         runtime_mode: None,
         turn: None,
+        sealed: false,
+        unattended: false,
     };
     let Reply::BotStarted { id, .. } = w.run(turn).await else { panic!("the bot's turn didn't start") };
     let of_turn = made(w.run(Command::ThreadFork { thread: ThreadId(id), at: None, worktree: true, runtime_mode: None, bot_turn: None }).await);

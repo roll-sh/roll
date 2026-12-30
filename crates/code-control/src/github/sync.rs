@@ -12,12 +12,6 @@ use code_git::Credentials;
 use code_github::webhook::{InstallationAction, IssueAction, RepositoriesAction};
 use code_github::{Event, mapping};
 use std::sync::Arc;
-use std::time::Duration;
-
-/// How long a webhook delivery is processed before GitHub gets a 202 and it finishes in the
-/// background, retried from the inbox if it fails. Short: GitHub's wait is a request's latency
-/// on roll's own alarms, and an import's push can take seconds.
-const WEBHOOK_BUDGET: Duration = Duration::from_secs(1);
 
 fn gh(e: code_github::Error) -> Error {
     Error::Internal(e.into())
@@ -223,7 +217,7 @@ pub async fn webhook(code: Arc<Code>, headers: HeaderMap, body: Bytes) -> Result
             (outcome, unreached)
         }
     });
-    match tokio::time::timeout(WEBHOOK_BUDGET, task).await {
+    match tokio::time::timeout(hub.opts.webhook_budget, task).await {
         Ok(Ok((super::inbox::Outcome::Done, _))) => Ok(StatusCode::OK),
         Ok(Ok((super::inbox::Outcome::Failed(e), _))) => {
             tracing::warn!(event = %event_name, error = %e, "GitHub webhook failed");

@@ -360,8 +360,9 @@ impl Account {
 
 impl Code {
     async fn actions_account(&self, o: &Owner, binding: bindings::Binding, caller: &Caller) -> Result<Account> {
-        let on = self.actions_missing().is_none() && store::on_of_owner(self.db.sql(), &o.id)?.iter().any(|x| x.installation == binding.installation_id && !x.going);
-        let needs = if let Some(why) = self.actions_missing() {
+        let off = self.actions_off_for(o);
+        let on = off.is_none() && store::on_of_owner(self.db.sql(), &o.id)?.iter().any(|x| x.installation == binding.installation_id && !x.going);
+        let needs = if let Some(why) = off {
             Some(Needs("machines", why.into()))
         } else if binding.account_type.as_deref() == Some("User") {
             Some(Needs("organisation", format!("{} is a personal account on GitHub, and GitHub lets only organisations share runners between their repositories", binding.account)))
@@ -456,7 +457,7 @@ impl Code {
         }
         let repos: Vec<Value> = found.iter().filter_map(|f| rows.remove(&f.2.to_ascii_lowercase())).collect();
         Ok(json!({
-            "unavailable_because": self.actions_missing(),
+            "unavailable_because": self.actions_off_for(o),
             "accounts": accounts.iter().map(|a| json!({
                 "installation_id": a.binding.installation_id, "account": a.binding.account,
                 "organisation": a.binding.account_type.as_deref() != Some("User"), "on": a.on,

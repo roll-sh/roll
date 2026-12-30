@@ -69,7 +69,7 @@ export class Leaving {
         if (said === "stay" || this.going) return;
         this.#agreed = said === "leave";
         this.going = true;
-        this.#o.quit();
+        this.#quitAgain();
       })
       .finally(() => (this.#asking = false));
   }
@@ -89,8 +89,13 @@ export class Leaving {
     this.#stop = "stopping";
     void this.#o.stop().finally(() => {
       this.#stop = "done";
-      this.#o.quit();
+      this.#quitAgain();
     });
+  }
+
+  /** Quits after an event held the last quit. Electron ignores one until it's done with that event. */
+  #quitAgain(): void {
+    setTimeout(() => this.#o.quit());
   }
 
   /** The system ends the app (a signal, as when Linux shuts down): there's nobody to ask. */

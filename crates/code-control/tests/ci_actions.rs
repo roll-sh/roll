@@ -405,6 +405,20 @@ async fn on_full_servers_jobs_wait_for_a_machine_to_end() {
     assert!(w.machines.0.lock().len() <= 2);
 }
 
+/// While it's tried, it's there for the owners it's kept to and off for everyone else.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_can_be_kept_to_some_owners() {
+    let w = world(|c| c.only = Some(vec!["Acme".into()])).await;
+    w.a.code.create_owner(&Caller::Admin, "globex", OwnerKind::Org, None).unwrap();
+    let path = |owner: &str| format!("/v1/code/owners/{owner}/ci/actions");
+    assert_eq!(w.a.ok("GET", &path("acme"), None).await["available"], true);
+    let v = w.a.ok("GET", &path("globex"), None).await;
+    assert_eq!(v["available"], false, "{v}");
+    let (s, v) = w.a.req("PUT", &path("globex"), Some(json!({ "on": true })), None).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    w.on().await;
+}
+
 /// Off: GitHub has nothing of roll's any more, and machines no job took are gone. What GitHub refuses
 /// is said where it's turned on, and a personal account is told why it can't.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

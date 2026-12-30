@@ -200,6 +200,13 @@ async fn start_node(env: &Env, id: &str, f: &(dyn Fn(&mut Config) + Send + Sync)
             next.run(req)
         }))
         .layer(axum::middleware::from_fn_with_state(code.clone(), code_control::agents::public::route))
+        // The client's address as rolld's gate leaves it.
+        .layer(axum::middleware::from_fn(|mut req: axum::extract::Request, next: axum::middleware::Next| {
+            if let Some(ip) = req.headers().get("x-test-client").map(|v| v.to_str().unwrap().to_string()) {
+                req.extensions_mut().insert(roll_cluster::ClientAddr(ip));
+            }
+            next.run(req)
+        }))
         .layer(axum::middleware::from_fn_with_state(code.cluster().expect("a cluster node").clone(), roll_cluster::accept_forwarded));
     // A server of our own (not axum::serve) so a kill can drop every open connection.
     let conns: Arc<Mutex<Vec<AbortHandle>>> = Arc::default();
@@ -521,7 +528,110 @@ async fn concurrent_landings_through_every_node_land_exactly_once() {
     assert_eq!(paths["paths"].as_array().unwrap().len(), 65);
 }
 
+/// A fetch that another node passes on counts for the client it came from, not for that node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forwarded_fetch_counts_for_its_client() {
+    let net = net("fetches", 2).await;
+    let id = net.repo(0, "api").await;
+    let head = net.ok(0, "GET", "/v1/code/repos/acme/api", None).await["head_git"].as_str().unwrap().to_string();
+    let owner = net.owner(&id).unwrap();
+    let sends = &net.nodes[owner].code.git_budget.gate().sends;
+    let who = |ip: &str| code_git::Who::Address(ip.into());
+    // One address has as many as it may.
+    let soon = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut has = Vec::new();
+    for _ in 0..8 {
+        has.push(sends.enter(&who("203.0.113.7"), 8, soon).await.unwrap());
+    }
+    let pkt = |s: &str| format!("{:04x}{s}", s.len() + 4);
+    let body = pkt("command=fetch\n") + "0001" + &pkt(&format!("want {head}\n")) + &pkt("done\n") + "0000";
+    let fetch = |ip: &'static str| {
+        let sent = net.http.post(format!("{}/git/acme/api.git/git-upload-pack", net.nodes[1 - owner].url)).header("git-protocol", "version=2").header("x-test-client", ip).body(body.clone()).send();
+        tokio::spawn(async move { sent.await.unwrap().status() })
+    };
+    let waits = fetch("203.0.113.7");
+    until("it's in line", Duration::from_secs(5), || sends.count().1 == 1).await;
+    assert_eq!(fetch("203.0.113.8").await.unwrap(), StatusCode::OK, "another address has places of its own");
+    assert!(!waits.is_finished());
+    has.pop();
+    assert_eq!(waits.await.unwrap(), StatusCode::OK);
+}
+
 // ── failures ──
+
+/// What a node keeps of the requests that wait for a repo is bounded, however many come: while it moves, large ones that find no
+/// room are told at once to come back, and small ones wait. All that waited are answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn what_waits_for_a_repo_is_bounded() {
+    let set = |c: &mut Config| {
+        let c = c.cluster.as_mut().unwrap();
+        (c.keep, c.handoff_timeout) = (1 << 20, Duration::from_secs(20));
+    };
+    let net = net_with("bounded", 2, Arc::new(set)).await;
+    let repo_id = net.repo(0, "api").await;
+    let o = net.owner(&repo_id).unwrap();
+    let under_way = net.nodes[o].cluster().guard(&repo_id).expect("it's the owner's");
+    let drain = tokio::spawn({
+        let cluster = net.nodes[o].cluster().clone();
+        async move { cluster.drain(Duration::from_secs(20)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let url = net.nodes[1 - o].url.clone();
+    let send = |method: &'static str, path: &str, body: Option<Value>| {
+        let mut b = net.http.request(method.parse().unwrap(), format!("{url}{path}")).timeout(Duration::from_secs(60));
+        if let Some(v) = body {
+            b = b.header("content-type", "application/json").body(v.to_string());
+        }
+        tokio::spawn(async move {
+            let r = b.send().await.unwrap();
+            (r.status(), r.headers().contains_key("retry-after"))
+        })
+    };
+    // 200 kB each, of which three have room in three quarters of 1 MiB.
+    let large: Vec<_> = (0..24).map(|i| send("POST", "/v1/code/repos/acme/api/land", Some(json!({ "message": format!("large {i}"), "files": { format!("large{i}.txt"): { "content": "m".repeat(200_000) } } })))).collect();
+    let small: Vec<_> = (0..24).map(|_| send("GET", "/v1/code/repos/acme/api", None)).collect();
+    until("those without room are answered", Duration::from_secs(2), || large.iter().filter(|r| r.is_finished()).count() == 21).await;
+    assert!(small.iter().all(|r| !r.is_finished()), "the repo is nobody's");
+    drop(under_way);
+    let (mut landed, mut later) = (0, 0);
+    for r in large {
+        match r.await.unwrap() {
+            (StatusCode::OK, _) => landed += 1,
+            (StatusCode::SERVICE_UNAVAILABLE, true) => later += 1,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!((landed, later), (3, 21));
+    for r in small {
+        assert_eq!(r.await.unwrap().0, StatusCode::OK);
+    }
+    drain.await.unwrap();
+}
+
+/// A repo is handed off while a request that takes long is under way there, as a push is. The handoff waits for that one, and a small
+/// request for the repo through another node waits for the handoff, longer than a lease, and is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_small_request_waits_out_a_handoff_that_waits_for_a_long_one() {
+    let net = net_with("long", 2, Arc::new(|c| c.cluster.as_mut().unwrap().handoff_timeout = Duration::from_secs(20))).await;
+    let repo_id = net.repo(0, "api").await;
+    let o = net.owner(&repo_id).unwrap();
+    let long = net.nodes[o].cluster().guard(&repo_id).expect("it's the owner's");
+    let drain = tokio::spawn({
+        let cluster = net.nodes[o].cluster().clone();
+        async move { cluster.drain(Duration::from_secs(20)).await }
+    });
+    let cfg = net.nodes[1 - o].cluster().config();
+    let holds = cfg.lease_ttl + cfg.sweep_every * 2 + Duration::from_secs(3);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (http, url) = (net.http.clone(), net.nodes[1 - o].url.clone());
+    let small = tokio::spawn(async move { req(&http, &url, "GET", "/v1/code/repos/acme/api", None).await });
+    tokio::time::sleep(holds).await;
+    assert!(!small.is_finished(), "the repo is nobody's until the long one is over");
+    drop(long);
+    let (status, body) = tokio::time::timeout(Duration::from_secs(10), small).await.expect("it goes on").unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    drain.await.unwrap();
+}
 
 /// Kill the owner while landings keep coming through the other nodes: after its lease expires
 /// another node takes the repo and serves it, and every acknowledged landing is on main once.
@@ -1624,6 +1734,37 @@ async fn a_command_waiting_for_its_machine_moves_with_the_lease() {
         }
         other => panic!("{other:?}"),
     }
+    assert_eq!(sent.await.unwrap(), (StatusCode::OK, json!({ "type": "ok" })));
+}
+
+/// A machine's command that the node it reached has no room to keep can't be sent again: the owner doesn't give it back in a handoff,
+/// but waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_command_without_room_stays_where_it_is() {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let set = |c: &mut Config| {
+        let c = c.cluster.as_mut().unwrap();
+        (c.keep, c.handoff_timeout) = (0, Duration::from_secs(20));
+    };
+    let net = net_with("agents-room", 2, Arc::new(set)).await;
+    net.ok(0, "POST", "/v1/code/owners", Some(json!({ "name": "acme", "kind": "org" }))).await;
+    let m = net.ok(0, "POST", "/v1/code/agents/acme/machines", Some(json!({ "name": "box" }))).await;
+    let (mid, minted) = (m["machine"]["id"].as_str().unwrap().to_string(), m["token"].as_str().unwrap().to_string());
+    let key = format!("agents:{}", net.nodes[0].code.owner_or_404("acme").unwrap().id);
+    let o = net.owner(&key).expect("adding the machine took the lease");
+    let (mut ws, _) = agent_link(&net.nodes[o].url, &minted).await.expect("linked");
+    let cmd = json!({ "id": "c1", "command": { "type": "provider.refresh" } });
+    let (http, url, path) = (net.http.clone(), net.nodes[1 - o].url.clone(), format!("/v1/code/agents/acme/machines/{mid}/commands"));
+    let sent = tokio::spawn(async move { req(&http, &url, "POST", &path, Some(cmd)).await });
+    let Ok(agent_proto::RelayFrame::Command { id, .. }) = agent_recv(&mut ws).await else { panic!("no command") };
+
+    assert!(net.nodes[o].cluster().handoff(&key));
+    // Longer than the owner waits for one that can be sent again.
+    tokio::time::sleep(net.nodes[o].cluster().config().handoff_timeout / 15 + Duration::from_secs(2)).await;
+    assert!(!sent.is_finished(), "it was given back, and may have run");
+    let reply = agent_proto::DaemonFrame::Reply { id, result: agent_proto::Reply::Ok };
+    ws.send(Message::text(serde_json::to_string(&reply).unwrap())).await.unwrap();
     assert_eq!(sent.await.unwrap(), (StatusCode::OK, json!({ "type": "ok" })));
 }
 

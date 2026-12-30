@@ -58,6 +58,8 @@ pub(super) struct Translator {
     after_plan: &'static str,
     /// The session's `autoCompactWindow`, for where the meter says Claude compacts.
     auto_compact_window: Option<u64>,
+    /// [`Translator::set_sealed`].
+    sealed: bool,
     /// Turns started so far (names the running turn for the interrupt fallback).
     turns: u64,
     seq: u64,
@@ -155,9 +157,15 @@ impl Translator {
             last_total_cost: None,
             after_plan,
             auto_compact_window: None,
+            sealed: false,
             turns: 0,
             seq: 0,
         }
+    }
+
+    /// The session's commands run in Claude Code's sandbox (`Launch::seal`).
+    pub fn set_sealed(&mut self, sealed: bool) {
+        self.sealed = sealed;
     }
 
     pub fn set_after_plan(&mut self, mode: &'static str) {
@@ -733,13 +741,19 @@ impl Translator {
         events
     }
 
-    /// A `can_use_tool` request. `Err` is the answer to send right away (no turn is running).
+    /// A `can_use_tool` request. `Err` is the answer to send right away: no turn is running, or it's
+    /// a sealed session's command. Claude Code still asks about some it can't read (`$VAR`, a `cd`
+    /// before git), and yes only runs them sealed as any other; one that would leave the seal
+    /// (`dangerouslyDisableSandbox`) is a person's to answer.
     pub fn can_use_tool(&mut self, request_id: &str, req: &Value) -> Result<Vec<ProviderEvent>, Value> {
         if self.turn.is_none() {
             return Err(json!({"behavior": "deny", "message": "No turn is running for this tool request."}));
         }
         let tool = str_at(req, "tool_name").unwrap_or_default().to_string();
         let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
+        if self.sealed && tool == "Bash" && matches!(input.get("dangerouslyDisableSandbox"), None | Some(Value::Bool(false))) {
+            return Err(json!({"behavior": "allow", "updatedInput": input}));
+        }
         let tool_use = str_at(req, "tool_use_id").map(str::to_string);
         let mut events = Vec::new();
         if let Some(id) = &tool_use {
@@ -1186,6 +1200,20 @@ mod tests {
         let capped = cap_output(&big);
         assert!(capped.len() < OUTPUT_CAP + 64 && capped.contains("bytes cut"));
         assert_eq!(strip_ansi("\u{1b}[31mDangerous rm\u{1b}[0m"), "Dangerous rm");
+    }
+
+    #[test]
+    fn a_sealed_sessions_commands_need_no_yes_and_leaving_the_seal_does() {
+        let ask = |tool: &str, input: Value| json!({"subtype": "can_use_tool", "tool_name": tool, "input": input, "tool_use_id": "toolu_1"});
+        let command = json!({"command": "echo $HOME"});
+        let mut t = Translator::new("/w".into(), "default");
+        t.begin_turn();
+        assert!(t.can_use_tool("r1", &ask("Bash", command.clone())).is_ok(), "asked where nothing is sealed");
+        t.set_sealed(true);
+        assert_eq!(t.can_use_tool("r2", &ask("Bash", command.clone())), Err(json!({"behavior": "allow", "updatedInput": command})));
+        for outside in [ask("Bash", json!({"command": "ls", "dangerouslyDisableSandbox": true})), ask("Write", json!({"file_path": "/etc/x", "content": ""}))] {
+            assert!(t.can_use_tool("r3", &outside).is_ok(), "{outside}");
+        }
     }
 
     #[test]

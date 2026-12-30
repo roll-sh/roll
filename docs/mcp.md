@@ -4126,6 +4126,8 @@ previews and packages are listed once those products are on.
 | `workspace_get_org_billing` | Where an org's billing stands this month: plan, included usage, usage so far, overage, spend cap, past due. | `GET /v1/orgs/{org}/billing` |
 | `workspace_get_org_billing_days` | What an org used on each of the last 30 days, at list prices: a total a day. | `GET /v1/orgs/{org}/billing/days` |
 | `workspace_get_org_statement` | An org's statement for a month: lines per product and resource at list prices, included applied, overage, what's due. | `GET /v1/orgs/{org}/billing/statements/{period}` |
+| `workspace_get_org_notifications` | What's wrong now or was lately in an org, and where it's told: the places, what each follows, and the topics (docs/notifications.md). | `GET /v1/orgs/{org}/notifications` |
+| `workspace_list_notification_deliveries` | The last messages sent to one of an org's notification places: whether each arrived, the tries, and why one didn't. | `GET /v1/orgs/{org}/notifications/places/{place}/deliveries` |
 | `postgres_list_projects` | Postgres projects with their branches and endpoints. | `GET /v1/projects` |
 | `postgres_get_project` | A Postgres project with its branches and endpoints (connection strings need reveal). | `GET /v1/projects/{project}` |
 | `postgres_quote` | What a Postgres project would cost a month before making it: its compute range and suspend timeout, and its storage, at this roll's prices (compute only while it runs; an idle project pays its storage). | `POST /v1/projects/quote` |

@@ -65,14 +65,15 @@ pub(crate) fn takes_full_access(m: &MachineRow) -> bool {
 /// lowering turns, `lowers`, its daemon lowers a running thread too; without, it's the mode alone),
 /// and always the daemon holding an agent's fork, message or edit to `auto_edit`, and keeping a
 /// checkout's own settings out of the threads a bot starts (the relay refuses those to a daemon
-/// that can't, so the home is brought up to it first).
-pub(crate) fn needs(platform: bool, full_access: bool, lowers: bool) -> Vec<&'static str> {
+/// that can't, so the home is brought up to it first). A turn no one waits on (`alone`) on its own
+/// sandbox needs its commands sealed, or it would stop at the first.
+pub(crate) fn needs(platform: bool, full_access: bool, lowers: bool, alone: bool) -> Vec<&'static str> {
     let full: &[&str] = match (full_access, lowers) {
         (false, _) => &[],
         (true, true) => &FULL_ACCESS[..],
         (true, false) => &[feature::BOT_RUNTIME_MODE],
     };
-    platform.then_some(feature::BOT_MORE_MCP).into_iter().chain(full.iter().copied()).chain([feature::AGENT_CEILING, feature::BOT_NO_PROJECT_CONFIG]).collect()
+    platform.then_some(feature::BOT_MORE_MCP).into_iter().chain(full.iter().copied()).chain([feature::AGENT_CEILING, feature::BOT_NO_PROJECT_CONFIG]).chain(alone.then_some(feature::BOT_SEALED)).collect()
 }
 
 /// What the person would miss, in words.
@@ -84,6 +85,7 @@ fn what(missing: &[&str]) -> String {
             feature::BOT_RUNTIME_MODE | feature::BOT_LOWER => "full access on its own sandbox",
             feature::AGENT_CEILING => "agents held to auto_edit in others' threads",
             feature::BOT_NO_PROJECT_CONFIG => "threads a bot starts in a checkout",
+            feature::BOT_SEALED => "commands that run with no one there to approve them",
             other => other,
         })
         .collect();

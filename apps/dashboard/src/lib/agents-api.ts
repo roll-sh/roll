@@ -928,6 +928,8 @@ export interface GatewayAccount {
   state: AccountState;
   error?: string;
   cooling_until?: Millis;
+  /** The provider has turned down every request since then, though it's still signed in. */
+  refused_since?: Millis;
   created_at: Millis;
   /** Who connected it (a roll user id): theirs to pause and remove. */
   added_by?: string;
@@ -1833,6 +1835,10 @@ export type Command =
       runtime_mode?: RuntimeMode;
       /** The turn (roll's id): its threads, agents and forks are its, and `bot.lower` lowers them. */
       turn?: string;
+      /** The bot's own sandbox: below `full_access` its commands run at once, sealed from the network (docs/code/bots.md §7.3). */
+      sealed?: boolean;
+      /** No one waits on the turn (a routine's): with `sealed`, what it asks is refused at once. */
+      unattended?: boolean;
     }
   /** A bot's turn read outside text: its threads run in `auto_edit` at most from now on (roll's relay only). */
   | { type: "bot.lower"; turn: string }
@@ -2890,6 +2896,7 @@ const gatewayAccountD = obj<GatewayAccount>({
   state: accountStateD,
   error: optional(str),
   cooling_until: optional(int),
+  refused_since: optional(int),
   created_at: int,
   added_by: optional(str),
 });
@@ -3205,6 +3212,8 @@ export const commandD: Decoder<Command> = tagged("type", {
       private_to: optional(str),
       runtime_mode: optional(runtimeModeD),
       turn: optional(str),
+      sealed: optional(bool),
+      unattended: optional(bool),
     }),
   ),
   "bot.lower": cmd<"bot.lower">(obj({ turn: str })),

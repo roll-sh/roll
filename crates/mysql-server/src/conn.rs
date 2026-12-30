@@ -2,7 +2,7 @@
 
 use crate::engine::{Database, Engine, Interrupt, Sent, Session, Settings, SqlError, Start};
 use crate::io::{Broken, Input, Io, Wire};
-use crate::login::{CHARSET, denied, protocol};
+use crate::login::{CHARSET, denied, protocol, try_again};
 use crate::node::{Lease, Node, OpenError};
 use crate::peers::{Asleep, Connections, Counted, Entry, Why, no_memory};
 use crate::results::{Results, Stash};
@@ -53,8 +53,6 @@ const PARAM: usize = 80;
 struct Conn<E: Engine> {
     // Before `entry` and the lease in it: a session must go before its database.
     life: Life<E>,
-    /// What it computes, while its session is awake or it has a command.
-    runs: Option<Arc<Runs>>,
     node: Arc<Node<E>>,
     entry: Entry,
     db: String,
@@ -248,13 +246,13 @@ impl<E: Engine> Node<E> {
             }
         };
         wire.input.get_mut().quiet = settings.net_read_timeout.max(Duration::from_secs(1));
-        Some(Box::new(Conn { life, runs: None, node: self, entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, used: Instant::now() }))
+        Some(Box::new(Conn { life, node: self, entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, used: Instant::now() }))
     }
 }
 
 impl<E: Engine> Conn<E> {
     fn runs(&mut self) -> Arc<Runs> {
-        self.runs.get_or_insert_with(|| self.node.cfg.cores.runs(&self.entry.of.who())).clone()
+        self.wire.output.runs.get_or_insert_with(|| self.node.cfg.cores.runs(&self.entry.of.who())).clone()
     }
 
     async fn begin(&mut self) -> Next {
@@ -467,7 +465,7 @@ impl<E: Engine> Conn<E> {
                     let asleep = Arc::new(Asleep::new(state, types_size(&self.statements), &self.entry.of));
                     *self.entry.handle.asleep.lock() = Some((std::time::Instant::now(), asleep.clone()));
                     self.life = Life::Asleep(asleep);
-                    self.runs = None;
+                    self.wire.output.runs = None;
                     self.entry.handle.awake.store(false, Ordering::SeqCst);
                     drop(lease);
                     self.wire.output.tenure = None;
@@ -488,12 +486,13 @@ impl<E: Engine> Conn<E> {
         if self.node.stopping.is_cancelled() {
             return Err(Stop::Close(Some(shutdown())));
         }
+        let login = matches!(self.life, Life::New { .. });
         // Days may have passed since the password was checked, or as long as the client took to answer:
         // whoever it is may not be a user any more. The connection is listed under that user by now, so
         // whoever deletes them after this look finds it and closes it.
         let known = self.node.catalog.lookup(&self.db, &self.user).await.map_err(|e| {
             tracing::warn!(db = self.db, error = %e, "mysql: the catalog couldn't be read");
-            SqlError::new(1105, "HY000", "The database's users couldn't be read just now: try again")
+            try_again("'s users couldn't be read", login)
         })?;
         // (And with another password: `Node::disconnect` closes only what is on its own node.)
         let account = known.account(self.peer.ip(), self.tls.is_some());
@@ -512,7 +511,7 @@ impl<E: Engine> Conn<E> {
             OpenError::Elsewhere(node) => Stop::Elsewhere(node),
             e => {
                 tracing::warn!(db = self.db, error = %e, "mysql: the database couldn't be opened");
-                Stop::Sql(SqlError::new(1105, "HY000", "The database couldn't be opened just now: try again"))
+                Stop::Sql(try_again(" couldn't be opened", login))
             }
         })?;
         // From here on it is the database that answers, also that there is no such schema.
@@ -601,7 +600,7 @@ impl<E: Engine> Conn<E> {
         match &mut self.life {
             Life::Awake { session, .. } => session.traffic(std::mem::take(&mut self.wire.input.get_mut().came), std::mem::take(went)),
             // (One that was answered asleep.)
-            _ => (self.wire.output.tenure, self.runs) = (None, None),
+            _ => (self.wire.output.tenure, self.wire.output.runs) = (None, None),
         }
         self.wire.shrink(false);
         if !asks_nothing {

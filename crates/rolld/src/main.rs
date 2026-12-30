@@ -31,6 +31,7 @@ mod listen;
 mod cache;
 mod logs;
 mod nosql;
+mod notify;
 mod intercept;
 mod previews;
 mod packages;
@@ -879,6 +880,12 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // (Once it's known who is roll's own.)
     if let Some(a) = &apps {
         a.apps.set_payers(std::sync::Arc::new(apps::Payers { workspace: workspace.clone(), orgs: billing_orgs.clone() }));
+    }
+    // Notifications (docs/notifications.md): what's wrong, told where a person or an org chose.
+    let notify = notify::start(&args, &home, workspace.clone(), accounts.clone(), cluster.clone())?;
+    router = router.merge(roll_notify::api::router(notify.clone()));
+    if let Some(c) = &code {
+        c.code.set_notify(notify.clone());
     }
     if let Some(d) = &databases {
         d.mailed_by(&workspace, &accounts, &args.web_url);

@@ -1402,3 +1402,96 @@ async fn keys_made_side_by_side_stay_under_a_persons_cap() {
     answering.abort();
     assert_eq!((made, issued.load(std::sync::atomic::Ordering::SeqCst)), (cap, cap));
 }
+
+/// Whose the test's owners are, and nobody's mail.
+struct Acme(String);
+
+impl code_control::agents::sandbox::Namespaces for Acme {
+    fn owner(&self, owner_id: &str) -> Result<String, String> {
+        Ok(if owner_id == self.0 { "org_acme" } else { "usr_ana" }.into())
+    }
+    fn project(&self, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn roll_own(&self, _: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+}
+
+struct Mail(std::sync::Mutex<Vec<(String, String)>>);
+
+#[async_trait::async_trait]
+impl roll_notify::People for Mail {
+    fn org_id(&self, _: &str) -> Result<Option<String>, String> {
+        Ok(Some("org_acme".into()))
+    }
+    fn accounts_of(&self, _: &str) -> Result<Vec<roll_notify::Mine>, String> {
+        Ok(vec![])
+    }
+    fn of(&self, _: &str) -> Result<Vec<roll_notify::Person>, String> {
+        Ok(["usr_ana", "usr_bo"].map(|u| roll_notify::Person { user: u.into(), admin: false }).to_vec())
+    }
+    fn mail_on(&self) -> bool {
+        true
+    }
+    async fn mail(&self, user: &str, subject: &str, _: &str, _: Option<&str>) -> Result<(), String> {
+        self.0.lock().unwrap().push((user.into(), subject.into()));
+        Ok(())
+    }
+}
+
+/// An account signed out on the gateway's machine reaches whoever connected it, once; signed in
+/// again, or the gateway gone, it's over (docs/notifications.md).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_out_account_reaches_whoever_connected_it() {
+    let w = Arc::new(world().await);
+    let acme = w.a.code.owner_or_404("acme").unwrap().id;
+    let dir = tempfile::tempdir().unwrap();
+    let db = code_sql::Db::open_sqlite(&dir.path().join("notify.db"), code_sql::SqliteOptions::default()).unwrap();
+    let keys = roll_keyring::DeploymentKeys::new("k".repeat(32).into(), None, None).unwrap();
+    let mail = Arc::new(Mail(Default::default()));
+    let cfg = roll_notify::Config { web_url: "https://roll.test".into(), api_url: None, on_call: Default::default(), allow_private: false };
+    let n = roll_notify::Notify::open(db, cfg, roll_notify::Sealer::new(&keys), mail.clone(), Arc::new(roll_notify::Alone)).unwrap();
+    w.a.code.set_sandbox_billing(Arc::new(Acme(acme)), None);
+    w.a.code.set_notify(n.clone());
+
+    let (host, token) = w.machine("studio").await;
+    let hosting = |state: &str| -> MachineInfo {
+        let mut v = serde_json::to_value(hello_hosting(1)).unwrap();
+        v["settings"]["gateway"]["accounts"] = json!([
+            { "id": "gwa_1", "provider": "claude", "email": "ana@acme.dev", "state": state, "created_at": 1, "added_by": "own_ana" },
+            { "id": "gwa_2", "provider": "claude", "state": "ready", "created_at": 1 },
+        ]);
+        serde_json::from_value(v).unwrap()
+    };
+    let mut h = connect(&w.url, &token, hosting("ready")).await;
+    let base = "/v1/code/agents/acme/gateway";
+    let (s, v) = w.req("PUT", base, Some(plan(&host, "http://studio.tail.ts.net:8790")), &w.owner).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let open = || {
+        let v = n.view("org_acme", None).unwrap();
+        v["problems"].as_array().unwrap().iter().filter(|p| p["closed_at"].is_null()).map(|p| p["topic"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let until = |want: Vec<&'static str>| {
+        let open = &open;
+        async move {
+            let from = std::time::Instant::now();
+            while open() != want {
+                assert!(from.elapsed() < std::time::Duration::from_secs(10), "{:?} isn't {want:?}", open());
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    };
+    let say = |state: &str| DaemonFrame::Hello { protocol: agent_proto::PROTOCOL, info: hosting(state) };
+    h.send(&say("signed_out")).await;
+    until(vec!["gateway.signed_out"]).await;
+    n.pass().await;
+    assert_eq!(*mail.0.lock().unwrap(), [("usr_ana".to_string(), "[roll] A Claude account needs a new sign-in".to_string())]);
+    h.send(&say("ready")).await;
+    until(vec![]).await;
+    h.send(&say("signed_out")).await;
+    until(vec!["gateway.signed_out"]).await;
+    let (s, v) = w.req("DELETE", base, None, &w.owner).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    until(vec![]).await;
+}

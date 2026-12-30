@@ -26,6 +26,7 @@ pub mod provider;
 pub mod registry;
 pub mod relay;
 pub mod runs;
+pub mod seal;
 pub mod store;
 pub mod terminal;
 pub mod tunnel;

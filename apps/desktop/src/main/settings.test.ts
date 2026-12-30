@@ -21,7 +21,7 @@ describe("settings", () => {
     expect(s.origin).toBe("https://roll.sh");
     expect(s.apiUrl).toBe("https://api.roll.sh");
     expect(s.daemon).toBe(true);
-    expect(s.autoUpdate.enabled).toBe(false);
+    expect(s.autoUpdate).toEqual({ enabled: true, url: null });
     expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(defaults);
     expect(statSync(file).mode & 0o777).toBe(0o600);
     expect(s.warnings).toEqual([]);

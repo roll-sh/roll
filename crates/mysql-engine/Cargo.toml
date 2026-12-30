@@ -33,5 +33,7 @@ mysql-server = { path = "../mysql-server" }
 pg-storage = { path = "../pg-storage" }
 mysql_async.workspace = true
 object_store.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

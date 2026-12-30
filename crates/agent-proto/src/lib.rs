@@ -1337,6 +1337,9 @@ pub mod feature {
     /// Not a field: a bot's sessions run without their provider's own memory (docs/code/bots.md
     /// §7.8).
     pub const BOT_NO_MEMORY: &str = "bot.no_memory";
+    /// `bot.start`'s `sealed` and `unattended`: a bot's commands on its own sandbox run without
+    /// asking, sealed off from the network (docs/code/bots.md, "Sealed commands").
+    pub const BOT_SEALED: &str = "bot.sealed";
     /// It says what the machine is using (`DaemonFrame::Usage`).
     pub const USAGE: &str = "machine.usage";
     /// Not a field: it finds and clears what its tools can make again (`disk.look`,
@@ -1346,7 +1349,7 @@ pub mod feature {
     /// may, or may leave the stream unanswered.
     pub const RUNS: &str = "sandbox.runs";
     /// Every feature this build's daemon has.
-    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, BOT_LOWER, AGENT_CEILING, BOT_NO_PROJECT_CONFIG, BOT_NO_MEMORY, USAGE, RUNS];
+    pub const ALL: &[&str] = &[BOT_MORE_MCP, BOT_RUNTIME_MODE, BOT_LOWER, AGENT_CEILING, BOT_NO_PROJECT_CONFIG, BOT_NO_MEMORY, BOT_SEALED, USAGE, RUNS];
     /// Not a field: this daemon runs agents as a user of their own that can't read its data
     /// (docs/code/agents.md, "Two users"). Only a daemon that switched users names it, so it isn't
     /// in [`ALL`]; the relay lets a bot's turn run in `full_access` only where it's named.
@@ -2409,6 +2412,15 @@ pub enum Command {
         /// stays lowered when a later turn goes on in it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<String>,
+        /// Below `full_access`, the turn's commands and its agents' run sealed (no network, writes
+        /// only in the checkout) and without asking, where the machine can (docs/code/bots.md,
+        /// "Sealed commands"). The relay sends it only for the bot's own sandbox.
+        #[serde(default, skip_serializing_if = "is_false")]
+        sealed: bool,
+        /// No one waits on the turn (a routine's): with `sealed`, what it still asks is refused at
+        /// once instead of waiting for a person.
+        #[serde(default, skip_serializing_if = "is_false")]
+        unattended: bool,
     },
     /// A roll bot's turn read outside text (docs/code/bots.md, "Its own sandbox"): the daemon
     /// keeps the turn lowered for good, lowers every thread of the turn (and every agent and fork

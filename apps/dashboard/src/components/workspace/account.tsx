@@ -1,10 +1,11 @@
-import { Cable, ChartNoAxesColumn, ChevronsUpDown, CircleUserRound, KeyRound, LogOut, Plus, Settings, UserRound, Users } from "lucide-react";
+import { Bell, Cable, ChartNoAxesColumn, ChevronsUpDown, CircleUserRound, Download, KeyRound, LogOut, Plus, Settings, UserRound, Users } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import { useCallback, useRef, useState, type KeyboardEvent } from "react";
 import { useSession } from "@/lib/accounts-session";
 import { useOperatorToken } from "@/lib/code-token";
 import { Link } from "@/components/link";
-import { useOrgs } from "@/lib/org-scope";
+import { scopedOrg, useOrgs } from "@/lib/org-scope";
+import { notificationsPage } from "@/lib/notifications-api";
 import { openNewOrg, openOrg } from "../orgs/org-sheet-open";
 import { Portrait } from "../repo/avatar";
 import { useSigninHref } from "@/lib/signin-href";
@@ -30,7 +31,9 @@ export function AccountMenu() {
   const user = session.status === "signed_in" ? session.user : null;
   const operator = useOperatorToken();
   const billing = useContextBilling();
-  const { orgs } = useOrgs();
+  const context = useOrgs();
+  const { orgs } = context;
+  const org = scopedOrg(context);
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -121,6 +124,11 @@ export function AccountMenu() {
         <Link href="/dashboard/access" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
           <KeyRound className="size-3.5" /> Connections
         </Link>
+        {user && (
+          <Link href={notificationsPage(org ? { org: org.name } : "me")} onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
+            <Bell className="size-3.5" /> Notifications
+          </Link>
+        )}
         <button
           onClick={() => {
             setOpen(false);
@@ -144,6 +152,10 @@ export function AccountMenu() {
         >
           <Settings className="size-3.5" /> Agent settings
         </button>
+        {/* Not on a phone, nor in the app itself. */}
+        <Link href="/download" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg max-md:hidden desktop:hidden`}>
+          <Download className="size-3.5" /> Get the desktop app
+        </Link>
         <button
           onClick={() => {
             setOpen(false);

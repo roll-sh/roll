@@ -806,10 +806,15 @@ mod linux {
 
     /// The agent user's home: `roll`'s, in the agent's group, setgid, 2770, so it can be made on
     /// a disk only the daemon's user owns (no CAP_CHOWN) and the agent writes everything in it.
-    /// The daemon's own home goes 0711: an agent passes through it to its home but can't list it.
+    /// The daemon's own home goes 0751 in the agent's group: an agent passes through it to its home
+    /// and may list it (bubblewrap opens every folder above what it binds: `seal`), no more. What
+    /// the daemon keeps there is in folders of its own, 0700.
     fn make_home(daemon: &Agent, agent: &Agent) -> anyhow::Result<()> {
         if daemon.home.parent().is_some() && agent.home.starts_with(&daemon.home) && owned_by(&daemon.home, daemon.uid) {
-            std::fs::set_permissions(&daemon.home, std::fs::Permissions::from_mode(0o711)).with_context(|| format!("closing {}", daemon.home.display()))?;
+            let path = CString::new(daemon.home.as_os_str().as_bytes())?;
+            // SAFETY: a NUL-terminated path; -1 keeps the owner. The daemon is in the agent's group.
+            cvt(unsafe { libc::chown(path.as_ptr(), u32::MAX, agent.gid) }.into()).with_context(|| format!("giving {} to {}'s group", daemon.home.display(), agent.name))?;
+            std::fs::set_permissions(&daemon.home, std::fs::Permissions::from_mode(0o751)).with_context(|| format!("closing {}", daemon.home.display()))?;
         }
         match std::fs::symlink_metadata(&agent.home) {
             Ok(m) if m.is_dir() && m.uid() == agent.uid => return Ok(()),

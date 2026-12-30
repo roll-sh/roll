@@ -1,12 +1,13 @@
-# electron-builder: `pnpm --filter @roll/desktop dist` packages for the host platform.
-# The roll CLI is staged into resources/bin by scripts/stage-cli.ts and ships as an extra
+# electron-builder: `pnpm --filter @roll/desktop dist` packages for the host platform, and
+# .github/workflows/release-desktop.yml for all of them on a `desktop-v*` tag.
+# The roll CLI is staged into resources/bin/<arch> by scripts/stage-cli.ts and ships as an extra
 # resource (<resources>/bin/roll), next to the asar, so it can be executed.
 appId: sh.roll.desktop
 productName: roll
 # Not "roll": the deb links /usr/bin/<executableName>, and `roll` is the CLI's name.
 executableName: roll-desktop
 copyright: roll — keep the code rolling
-artifactName: roll-${version}-${arch}.${ext}
+artifactName: roll-${version}-${os}-${arch}.${ext}
 directories:
   output: release
   buildResources: resources
@@ -16,18 +17,34 @@ files:
   - "!dist/**/*.map"
   - resources/icons/**
 extraResources:
-  - from: resources/bin
+  - from: resources/bin/${arch}
     to: bin
     filter: ["roll", "roll.exe"]
 asar: true
+# roll is in English. The others are 200 files, and a Mac build asks Apple about each as it signs it.
+electronLanguages: [en, en-US, en-GB]
+# The shipped Electron runs only this app's own, unchanged code: never as Node, nor with a debugger
+# or options from outside. The session's cookies are encrypted with the system's keychain.
+electronFuses:
+  runAsNode: false
+  enableCookieEncryption: true
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
 protocols:
   - name: roll
     schemes: [roll]
 mac:
   category: public.app-category.developer-tools
   icon: resources/icons/icon.icns
+  # The app in the Applications folder: roll.app.
+  executableName: roll
+  # The zip is what an update installs.
   target: [dmg, zip]
   hardenedRuntime: true
+  # Runs only where Apple's credentials are set (APPLE_API_KEY, APPLE_API_KEY_ID, APPLE_API_ISSUER).
+  notarize: true
 dmg:
   title: roll
 win:
@@ -37,9 +54,11 @@ nsis:
   oneClick: true
   perMachine: false
   shortcutName: roll
+  # An installer for each architecture, not one of twice the size for both.
+  buildUniversalInstaller: false
 linux:
   icon: resources/icons/icon.png
-  target: [AppImage, deb]
+  target: [AppImage, deb, rpm, pacman]
   category: Development
   synopsis: roll agents on this machine
   description: The roll agents canvas, with this machine's agent daemon.
@@ -48,8 +67,33 @@ linux:
     entry:
       Name: roll
       StartupWMClass: roll
+# What each package asks for: electron-builder's own lists miss the sound and graphics libraries (libasound,
+# libgbm), without which the app doesn't start on a bare system. release-desktop.yml installs them on one.
 deb:
   packageName: roll-desktop
-  artifactName: roll-desktop_${version}_${arch}.${ext}
-# No update feed yet: auto-update stays off (settings.autoUpdate) and nothing is published.
-publish: null
+  depends: [libasound2t64 | libasound2, libatspi2.0-0, libgbm1, libgtk-3-0, libnotify4, libnss3, libsecret-1-0, libuuid1, libxss1, libxtst6, xdg-utils]
+rpm:
+  packageName: roll-desktop
+  # Fedora's name or openSUSE's.
+  depends:
+    - (alsa-lib or libasound2)
+    - (at-spi2-core or libatspi0)
+    - (gtk3 or libgtk-3-0)
+    - (libXScrnSaver or libXss1)
+    - (libXtst or libXtst6)
+    - (libnotify or libnotify4)
+    - (libsecret or libsecret-1-0)
+    - (libuuid or libuuid1)
+    - (mesa-libgbm or libgbm1)
+    - (nss or mozilla-nss)
+    - xdg-utils
+pacman:
+  packageName: roll-desktop
+  # electron-builder's own list also names packages Arch has dropped (http-parser, libappindicator-gtk3),
+  # so pacman would refuse the app.
+  depends: [alsa-lib, at-spi2-core, gtk3, libcups, libnotify, libsecret, libxss, libxtst, mesa, nss, xdg-utils]
+# Where installed apps look for a newer version (scripts/feed.ts; src/main/updater.ts has the same
+# address). Nothing is published from here: the release workflow does that.
+publish:
+  provider: generic
+  url: https://github.com/roll-sh/roll/releases/download/desktop-latest

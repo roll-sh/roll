@@ -289,7 +289,17 @@ pub fn router(code: Arc<Code>) -> Router {
             let name = format!("token:{}", g.name);
             req.extensions_mut().insert(code_git::Vouched(name));
         }
-        crate::profile::GIT_PERSON.scope(person, next.run(req)).await
+        if req.uri().path().ends_with("/git-upload-pack")
+            && let Some(who) = crate::git::whose(&code, &req)
+        {
+            req.extensions_mut().insert(who);
+        }
+        let reads = !req.uri().path().ends_with("/git-receive-pack");
+        let answer = crate::profile::GIT_PERSON.scope(person, next.run(req)).await;
+        match reads && answer.status() == StatusCode::SERVICE_UNAVAILABLE && code.git_budget.gate().is_closed() {
+            true => crate::git::busy(&code),
+            false => answer,
+        }
     }));
     // Include cluster routing in the read worker: even looking up a repo's
     // owner can wait synchronously for a database connection. Pushes keep
