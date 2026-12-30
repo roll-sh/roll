@@ -430,7 +430,7 @@ async fn queries_nobody_waits_for_leave_their_places_to_others() {
     let path = format!("/v1/mysql/databases/{id}/query");
     n.console(&id, "CREATE USER ann IDENTIFIED BY 'a long password of hers'").await;
     let mut all = tokio::task::JoinSet::new();
-    for _ in 0..1000 {
+    for _ in 0..600 {
         let (n, path) = (n.clone(), path.clone());
         all.spawn(async move { n.call("POST", &path, json!({ "sql": "SELECT SLEEP(29)" })).await });
     }

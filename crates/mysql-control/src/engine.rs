@@ -26,7 +26,8 @@ use tokio::sync::Semaphore;
 /// A database's connections on one node.
 const MAX_CONNECTIONS: u32 = 1000;
 /// And its queries over HTTP: one that nobody waits for any more goes on until its commit is stored, however long storage is away.
-const MAX_QUERIES: usize = MAX_CONNECTIONS as usize;
+/// (Of small ones that wait some 900 fill the memory that a database's statements have. Half of it stays for others.)
+const MAX_QUERIES: usize = 500;
 /// Places of roll's own ([`Query::own`]): whoever holds all the others can still be thrown out.
 const OWN_QUERIES: usize = 16;
 
