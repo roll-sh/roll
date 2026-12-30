@@ -51315,3 +51315,8 @@ refuses further duplicates (`building_unchecked`); REINDEX says which rows. Test
 
 `match_clause` took an operator's place in the key's order from its name: `>` was "after". In a class that has it as its first operator it is "before", and `WHERE a > 7` over partitions by such a class read the other end and lost its rows, at default settings (found by a369). An operator
 the class doesn't have prunes nothing now (`<` over text_pattern_ops either), as in 18.6. `Catalog::partition_class_operators`, `PartLevel::ops`. A made operator (`<<<`) isn't used to prune: more is read than in 18.6, nothing lost. Golden a371_partition_class.
+
+### A COLLATE over a domain is of the domain, a merged function of the type it returns (a371-112)
+
+`declared_domain_at` stopped at an explicit COLLATE: `CREATE TABLE n AS SELECT x::dom COLLATE ci` (also a view, a materialized view, SELECT INTO) made a text column and lost the domain's CHECK. An SQL function merged into the query showed its body's domain where it returns text (it is under a Relabel
+now), and with a371-107 its call's explicit COLLATE hid the one it returns (rv-a371-5, typ107.py). A column CREATE TABLE AS makes of a domain has the collation its value derived: "default" is stored where the domain's is another. Test locale a371_domain_type.
