@@ -29,7 +29,7 @@ pub enum Place {
     Trigger,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Steps {
     pub steps: Vec<Step>,
     pub groups: Vec<Group>,

@@ -5,7 +5,7 @@
 //! key onto disk, and grouped piece by piece after the rest.
 
 use super::spill::{Parts, Run};
-use super::work::{Budget, Charge, row_size};
+use super::work::{Budget, Charge, own_short};
 use super::{BATCH, one_key, row_key};
 use crate::plan::{Aggregate, Expr};
 use mysql_types::agg::State;
@@ -86,11 +86,12 @@ impl Grouping {
         Ok(())
     }
 
-    fn put(&mut self, level: usize, bytes: Vec<u8>, key: Row, args: Vec<Row>, aggregates: &[Aggregate], env: &mut Env) -> Result<()> {
+    fn put(&mut self, level: usize, bytes: Vec<u8>, mut key: Row, args: Vec<Row>, aggregates: &[Aggregate], env: &mut Env) -> Result<()> {
         let at = match self.by_key.get(&bytes) {
             Some(at) => *at,
             None => {
-                self.charge.add(bytes.len() + 64 + row_size(&key) + aggregates.len() * size_of::<Collected>())?;
+                self.charge.keep(&mut key)?;
+                self.charge.add(bytes.len() + 64 + aggregates.len() * size_of::<Collected>())?;
                 self.by_key.insert(bytes, self.groups.len());
                 self.groups.push((level, key, aggregates.iter().map(Collected::new).collect()));
                 self.groups.len() - 1
@@ -179,7 +180,8 @@ impl Collected {
         }
         if self.state.is_none() {
             if self.first.is_none() {
-                let v = row.swap_remove(0);
+                let mut v = row.swap_remove(0);
+                own_short(&mut v);
                 charge.add(v.heap_size())?;
                 self.first = Some(v);
             }
@@ -197,7 +199,7 @@ impl Collected {
             seen.insert(key);
         }
         if !a.order.is_empty() {
-            charge.row(&row)?;
+            charge.keep(&mut row)?;
             self.waiting.push(row);
             return Ok(());
         }
@@ -216,9 +218,13 @@ impl Collected {
             charge.add(args.iter().map(|v| v.heap_size() + each).sum())?;
         }
         // The value it holds on to, a MAX's, takes the place of the one before.
-        let before = if let State::One(v) = state { v.heap_size() } else { 0 };
+        let text = |v: &Value| if let Value::Bytes(b) = v { Some(b.as_ptr()) } else { None };
+        let (before, was) = if let State::One(v) = state { (v.heap_size(), text(v)) } else { (0, None) };
         state.add(&f.0, args, env)?;
         if let State::One(v) = state {
+            if text(v) != was {
+                own_short(v);
+            }
             charge.give(before);
             charge.add(v.heap_size())?;
         }

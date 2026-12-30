@@ -182,9 +182,9 @@ fn case(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
 fn extreme_type(c: &mut Call, env: &Env) -> Result<()> {
     unified(c, &(0..c.args.len()).collect::<Vec<_>>(), env)?;
     c.ty = c.ty.clone().counted();
-    // (A date's text: as a number it is that of its digits.)
+    // (A date's text: as a number it is that of its digits. But a TEXT is one like any other: the year.)
     let any = |of: fn(&Type) -> bool| (0..c.args.len()).any(|i| of(c.arg(i)));
-    c.ty.dated = c.ty.is_string() && (any(Type::has_date) || any(Type::is_temporal) && !any(Type::is_string));
+    c.ty.dated = c.ty.is_string() && !c.ty.is_blob() && (any(Type::has_date) || any(Type::is_temporal) && !any(Type::is_string));
     c.nullable = c.args.iter().any(|a| a.nullable);
     c.data = Some(Arc::new(Comparator::same(&c.ty)));
     Ok(())

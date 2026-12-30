@@ -2,6 +2,7 @@
 //! as JSON has them.
 
 use crate::sql::{Answer, Column, Params, Query, Rows, Statement, Value as Out, Warning, refused};
+use budget::cores::{Gate, Runs, Timed};
 use mysql_engine::{Access, Done, Engine, Login, Param, Session, Sink};
 use mysql_types::{Collation, Error, Kind, Type, Value, Zone};
 use std::future::Future;
@@ -18,7 +19,7 @@ const SETTLES: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 pub(crate) const MOVING: &str = "the database is moving to another node; try again";
 
 /// `moved`: resolves when the database can't stay here any longer.
-pub(crate) async fn run(engine: &Arc<Engine>, q: Query, moved: impl Future<Output = ()>) -> Result<Answer> {
+pub(crate) async fn run(engine: &Arc<Engine>, runs: Arc<Runs>, q: Query, moved: impl Future<Output = ()>) -> Result<Answer> {
     let began = Instant::now();
     let login = Login {
         connection_id: u32::from_le_bytes(roll_crypto::random_array()) >> 1 | 1,
@@ -39,12 +40,15 @@ pub(crate) async fn run(engine: &Arc<Engine>, q: Query, moved: impl Future<Outpu
         _ => refused(e.message.clone(), e.code, e.sqlstate(), 0),
     })?;
     let killer = session.killer();
-    let mut work = Box::pin(async {
+    // It shares the node's cores as a client's statements do.
+    killer.computes(runs.clone());
+    let work = Box::pin(async {
         let results = all(&mut session, &q).await;
         // Rolls back what an error left open.
         session.end().await;
         results
     });
+    let mut work = Timed::new(&runs, None, Gate::new(&runs, work));
     let (results, stopped) = tokio::select! {
         results = &mut work => (results, None),
         stopped = async {
@@ -135,7 +139,7 @@ async fn one(session: &mut Session, s: &Statement, left: &mut usize) -> mysql_ty
     };
     let (mut rows, warnings, stopped) = (to.rows, to.warnings, to.only_reads);
     if let Err(e) = ran
-        && !(rows.truncated && stopped)
+        && !(rows.truncated && stopped && e.code != 1053)
     {
         return Err(e);
     }
@@ -350,18 +354,20 @@ mod tests {
         Engine::create(&options, crate::SCHEMA, Duration::from_secs(60)).await.unwrap();
         let engine = Engine::open(options).await.unwrap();
         let query = |sql: &str| Query { statements: vec![Statement::new(sql)], read_only: false, accounts: false, schema: Some(crate::SCHEMA.into()) };
+        let cores = budget::cores::Cores::new(1);
+        let runs = || cores.runs(&budget::Who::new("o", "mysql/my-test"));
         let soon = || tokio::time::sleep(Duration::from_millis(300));
-        let rows = async || run(&engine, query("SELECT a FROM t"), std::future::pending()).await.unwrap().results.remove(0).rows.len();
-        run(&engine, query("CREATE TABLE t (a INT)"), std::future::pending()).await.unwrap();
+        let rows = async || run(&engine, runs(), query("SELECT a FROM t"), std::future::pending()).await.unwrap().results.remove(0).rows.len();
+        run(&engine, runs(), query("CREATE TABLE t (a INT)"), std::future::pending()).await.unwrap();
 
         // Stopped before it committed: nothing of it is there.
-        let r = run(&engine, query("INSERT INTO t SELECT SLEEP(30)"), soon()).await;
+        let r = run(&engine, runs(), query("INSERT INTO t SELECT SLEEP(30)"), soon()).await;
         assert!(matches!(r, Err(Busy(_))), "{:?}", r.err());
         assert_eq!(rows().await, 0);
 
         // Its commit is on its way: it is waited for.
         bucket.hold(Some(""));
-        let (r, ()) = tokio::join!(run(&engine, query("INSERT INTO t VALUES (1)"), soon()), async {
+        let (r, ()) = tokio::join!(run(&engine, runs(), query("INSERT INTO t VALUES (1)"), soon()), async {
             tokio::time::sleep(Duration::from_millis(900)).await;
             bucket.hold(None);
         });
@@ -370,7 +376,7 @@ mod tests {
 
         // Nobody can tell what became of it.
         bucket.hold(Some(""));
-        let r = run(&engine, query("INSERT INTO t VALUES (2)"), soon()).await;
+        let r = run(&engine, runs(), query("INSERT INTO t VALUES (2)"), soon()).await;
         assert!(matches!(r, Err(Uncertain(_))), "{:?}", r.err());
         bucket.hold(None);
     }

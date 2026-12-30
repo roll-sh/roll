@@ -14,7 +14,7 @@ use budget::{Full, Hold};
 use mysql_types::Result;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// So long a statement waits for one place, and for all it needs, to be parsed and to run; and one whose transaction has locks,
 /// for which others may wait who have the memory. In the middle of its work it waits a third of the first.
@@ -30,6 +30,9 @@ pub struct Place {
     has: AtomicUsize,
     /// What the store holds for its changes and locks. (It gives that back itself, when they go.)
     drawn: AtomicUsize,
+    /// What the programs take that it runs, and took when there was no room. They are counted for everybody.
+    uses: AtomicUsize,
+    used: AtomicUsize,
     /// A statement is in it.
     taken: AtomicBool,
     all: OnceLock<All>,
@@ -42,11 +45,31 @@ pub struct Place {
     /// ([`turns::place`]).
     long: AtomicBool,
     crowded: AtomicBool,
-    turn: Mutex<Option<Placed>>,
+    /// What found no room was a call of some milliseconds: to have no turn is no error then, and more of them may wait on a thread.
+    short: AtomicBool,
+    without: AtomicBool,
+    /// It has begun again for one.
+    began_again: AtomicBool,
+    /// It has begun again as often as it may, for whatever.
+    last: AtomicBool,
+    /// Taken before its functions are computed, and given back whenever it waits for anything ([`Killer::computes`]).
+    turn: Mutex<Turn>,
+    /// It has had one.
+    had_turn: AtomicBool,
     /// So many milliseconds the statement has waited for a larger place, in all: to be parsed, and to run, maybe more than once.
     waited: AtomicU64,
     /// And in the middle of its work.
     waited_midway: AtomicU64,
+}
+
+#[derive(Default)]
+enum Turn {
+    #[default]
+    No,
+    /// Since when.
+    Has(#[expect(dead_code, reason = "given back when it is dropped")] Placed, Instant),
+    /// It has waited for one for as long as it may.
+    InVain,
 }
 
 /// What a database's statements hold of the memory, and what is kept for them. The rest that is held stays however
@@ -104,8 +127,43 @@ impl Place {
         self.taken.store(false, Relaxed);
         self.end();
         self.long.store(false, Relaxed);
+        self.is_short(false);
+        self.last.store(false, Relaxed);
+        self.had_turn.store(false, Relaxed);
         self.waited.store(0, Relaxed);
         self.waited_midway.store(0, Relaxed);
+    }
+
+    /// Its calls that find no room are short from here on, or aren't.
+    pub fn is_short(&self, short: bool) {
+        self.short.store(short, Relaxed);
+        if !short {
+            self.without.store(false, Relaxed);
+            self.began_again.store(false, Relaxed);
+        }
+    }
+
+    /// (`last`: and not once more.)
+    pub fn begins_anew(&self, last: bool) {
+        self.last.store(last, Relaxed);
+        self.began_again.fetch_or(self.short.load(Relaxed), Relaxed);
+    }
+
+    /// It has waited for a turn in vain. Whether it goes on without one ([`turns::next`]).
+    pub fn goes_without(&self) -> bool {
+        let short = self.short.load(Relaxed);
+        self.without.fetch_or(short, Relaxed);
+        short
+    }
+
+    pub fn is_without(&self) -> bool {
+        self.without.load(Relaxed)
+    }
+
+    /// Whether it can begin again and then wait for a turn for long: its transaction has no locks. (For a short call only once: it may
+    /// only so many times.)
+    pub fn can_wait(&self) -> bool {
+        self.can_begin_again() && !self.brief.load(Relaxed) && !self.began_again.load(Relaxed) && !self.last.load(Relaxed)
     }
 
     pub fn is_taken(&self) -> bool {
@@ -124,7 +182,7 @@ impl Place {
     /// only a turn for its long calls.
     pub fn begins_again(&self) -> Option<usize> {
         let crowded = self.crowded.load(Relaxed).then_some(0);
-        self.wanted().or(crowded).filter(|_| self.can_begin_again())
+        self.wanted().map(|n| n + self.used.load(Relaxed)).or(crowded).filter(|_| self.can_begin_again())
     }
 
     /// It failed for want of what others have, in the middle of a statement that can't begin again: how much it lacks.
@@ -133,26 +191,52 @@ impl Place {
     }
 
     pub fn is_placed(&self) -> bool {
-        self.turn.lock().unwrap().is_some()
+        matches!(*self.turn.lock().unwrap(), Turn::Has(..))
     }
 
     pub fn is_long(&self) -> bool {
         self.long.load(Relaxed)
     }
 
-    /// It isn't about to call anything: it waits for its client, or a lock.
+    /// It doesn't compute: whatever it waits for, a lock, storage, memory, its client, somebody else has the turn meanwhile. So who
+    /// has one waits for nothing, and they come free.
     pub fn rest(&self) {
         if self.is_long() {
-            *self.turn.lock().unwrap() = None;
+            let turn = std::mem::take(&mut *self.turn.lock().unwrap());
+            drop(turn);
         }
     }
 
-    /// Before a batch of one that has long calls: a place among them. Without one it goes on as others do.
+    /// Before functions are computed of one that has long calls: a turn among them. Without one it goes on as others do, until it
+    /// next waits. But who has had one does that only while few others do: among many it might be told that there are too many (1041),
+    /// for nothing but having let others have theirs.
     #[cold]
     pub async fn take_turn(&self, database: &Turns, node: &Turns, killer: &Killer) -> Result<bool> {
-        if !self.is_placed() {
-            let placed = killer.wait("Waiting for its turn", std::pin::pin!(turns::place(database, node, self.patience()))).await?;
-            *self.turn.lock().unwrap() = placed;
+        // (Who has no share of the cores takes none: nothing would tell when to give it back.)
+        let Some(runs) = killer.runs() else { return Ok(true) };
+        // If somebody waits for one they have it between two of its calls, whatever computes them: a batch may be of 256 rows, and a
+        // program's loop has none. (It goes back with the pause. Without anybody a pause would only cost: afterwards its next call
+        // begins on one of the few threads that serve everybody.)
+        let wanted = database.wanted() || node.wanted();
+        if wanted && matches!(&*self.turn.lock().unwrap(), Turn::Has(_, since) if since.elapsed() >= super::SLICE) {
+            tokio::task::yield_now().await;
+        }
+        if matches!(*self.turn.lock().unwrap(), Turn::No) {
+            // (One wait, however many rounds it has: who queued anew would have everybody behind them who came meanwhile.)
+            let mut both = std::pin::pin!(turns::place(database, node, runs.who(), Duration::from_secs(86_400 * 365)));
+            let placed = loop {
+                let placed = killer.wait("Waiting for its turn", std::pin::pin!(tokio::time::timeout(self.patience(), both.as_mut()))).await?.ok().flatten();
+                if placed.is_some() || !self.had_turn.load(Relaxed) || database.has_room() && node.has_room() {
+                    break placed;
+                }
+            };
+            self.had_turn.fetch_or(placed.is_some(), Relaxed);
+            *self.turn.lock().unwrap() = placed.map_or(Turn::InVain, |p| Turn::Has(p, Instant::now()));
+            // Then there are many pauses, and it is back on such a thread after each: what else that has to do goes on on another one
+            // now, and not after the first 20 ms of its call.
+            if wanted {
+                turns::hand_on();
+            }
         }
         Ok(self.is_placed())
     }
@@ -230,7 +314,7 @@ impl Place {
         let wanted = self.holds() + n;
         // Nobody passes those who wait, or they would wait for ever.
         if kept.is_none() && self.can_begin_again() && hold.goes_past(wanted) {
-            self.wanted.store(wanted, Relaxed);
+            self.refused(wanted);
             return Err(Full::Database);
         }
         let part = kept.as_mut().map(|k| k.hold.split(n));
@@ -243,7 +327,7 @@ impl Place {
             if let (Some(k), Some(part)) = (&mut *kept, part) {
                 k.hold.join(part);
             }
-            self.wanted.store(wanted, Relaxed);
+            self.refused(wanted);
             return Err(full);
         }
         if let Some(part) = part {
@@ -251,6 +335,11 @@ impl Place {
         }
         self.wanted.store(0, Relaxed);
         Ok(())
+    }
+
+    fn refused(&self, wanted: usize) {
+        self.used.store(self.uses.load(Relaxed), Relaxed);
+        self.wanted.store(wanted, Relaxed);
     }
 
     /// `n` of `hold` aren't needed any more: they stay the statement's when a place was kept for it.
@@ -264,6 +353,22 @@ impl Place {
             }
         }
         self.has.fetch_sub(n, Relaxed);
+    }
+
+    /// `n` of what it holds is no statement's any more.
+    pub fn hands_on(&self, n: usize, all: &All) {
+        all.fetch_sub(n, Relaxed);
+        self.has.fetch_sub(n, Relaxed);
+    }
+
+    /// It runs a program that takes so much, which isn't counted as the statement's: it begins again only where there is room
+    /// for both.
+    pub fn uses(&self, n: usize) {
+        self.uses.fetch_add(n, Relaxed);
+    }
+
+    pub fn uses_no_more(&self, n: usize) {
+        self.uses.fetch_sub(n, Relaxed);
     }
 }
 

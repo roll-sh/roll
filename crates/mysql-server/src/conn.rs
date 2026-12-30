@@ -9,6 +9,7 @@ use crate::results::{Results, Stash};
 use crate::resume::{Resume, Rest};
 use crate::socket::Link;
 use budget::Full;
+use budget::cores::{Gate, Runs, Timed, waited};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use mysql_proto::auth;
@@ -52,6 +53,8 @@ const PARAM: usize = 80;
 struct Conn<E: Engine> {
     // Before `entry` and the lease in it: a session must go before its database.
     life: Life<E>,
+    /// What it computes, while its session is awake or it has a command.
+    runs: Option<Arc<Runs>>,
     node: Arc<Node<E>>,
     entry: Entry,
     db: String,
@@ -181,16 +184,22 @@ impl<E: Engine> Node<E> {
             let Some(mut conn) = made.await else { return End::Closed };
             // What a command needs is allocated for as long as it runs: a waiting connection is little
             // more than `conn`.
-            let mut next = Box::pin(conn.begin()).await;
+            let runs = conn.runs();
+            let mut next = Timed::new(&runs, None, Box::pin(conn.begin())).await;
+            drop(runs);
             loop {
                 if !matches!(next, Next::Go) {
                     return Box::pin(conn.over(next)).await;
                 }
                 conn.entry.handle.idle(Some(conn.used));
-                let came = conn.idle().await;
+                let mut since = None;
+                let came = conn.idle(&mut since).await;
                 conn.entry.handle.idle(None);
                 next = match came {
-                    Next::Go => Box::pin(conn.command()).await,
+                    Next::Go => {
+                        let runs = conn.runs();
+                        Timed::new(&runs, since, Box::pin(conn.command())).await
+                    }
                     over => over,
                 };
             }
@@ -239,11 +248,15 @@ impl<E: Engine> Node<E> {
             }
         };
         wire.input.get_mut().quiet = settings.net_read_timeout.max(Duration::from_secs(1));
-        Some(Box::new(Conn { life, node: self, entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, used: Instant::now() }))
+        Some(Box::new(Conn { life, runs: None, node: self, entry, db, user, peer, tls, host, account, most, max_connections, capabilities, zstd_level, wire, settings, statements: known, long: HashMap::new(), forgotten, first: command, stamp, used: Instant::now() }))
     }
 }
 
 impl<E: Engine> Conn<E> {
+    fn runs(&mut self) -> Arc<Runs> {
+        self.runs.get_or_insert_with(|| self.node.cfg.cores.runs(&self.entry.of.who())).clone()
+    }
+
     async fn begin(&mut self) -> Next {
         if matches!(self.life, Life::New { .. }) {
             match self.enter().await {
@@ -346,7 +359,8 @@ impl<E: Engine> Conn<E> {
     }
 
     /// Wait for the next command; the session goes to sleep if it takes long.
-    async fn idle(&mut self) -> Next {
+    /// `since`: when it began to wait, if it did.
+    async fn idle(&mut self, since: &mut Option<std::time::Instant>) -> Next {
         let (now, wait) = (Instant::now(), self.settings.wait_timeout);
         let (until, awake_until) = (now + wait, now + wait.min(self.node.cfg.max_wait));
         let input = self.wire.input.get_mut();
@@ -366,7 +380,7 @@ impl<E: Engine> Conn<E> {
             tokio::select! {
                 biased;
                 _ = killed => return Next::Close(None),
-                r = self.wire.input.get_mut().more(false) => return self.arrived(r),
+                r = waited(now.into_std(), since, self.wire.input.get_mut().more(false)) => return self.arrived(r),
                 // While a transaction is open, it says when that may last no longer.
                 _ = close.cancelled() => return Next::Close(None),
                 _ = tokio::time::sleep_until(awake_until) => return self.inactive(),
@@ -389,7 +403,7 @@ impl<E: Engine> Conn<E> {
         let (close, stopping) = (&self.entry.handle.close, &self.node.stopping);
         tokio::select! {
             biased;
-            r = self.wire.input.get_mut().more(true) => self.arrived(r),
+            r = waited(now.into_std(), since, self.wire.input.get_mut().more(true)) => self.arrived(r),
             _ = close.cancelled() => Next::Close(None),
             _ = tokio::time::sleep_until(until) => self.inactive(),
             _ = stopping.cancelled() => {
@@ -453,6 +467,7 @@ impl<E: Engine> Conn<E> {
                     let asleep = Arc::new(Asleep::new(state, types_size(&self.statements), &self.entry.of));
                     *self.entry.handle.asleep.lock() = Some((std::time::Instant::now(), asleep.clone()));
                     self.life = Life::Asleep(asleep);
+                    self.runs = None;
                     self.entry.handle.awake.store(false, Ordering::SeqCst);
                     drop(lease);
                     self.wire.output.tenure = None;
@@ -502,7 +517,8 @@ impl<E: Engine> Conn<E> {
         })?;
         // From here on it is the database that answers, also that there is no such schema.
         self.wire.output.tenure = lease.tenure();
-        let mut start = Start { connection_id: self.entry.handle.id, user: &self.user, host: &self.host, account: self.account, peer: self.peer, tls: self.tls.as_ref(), attributes: &[], capabilities: self.capabilities, link: &self.wire.output.link, charset: 0, schema: None };
+        let runs = self.runs();
+        let mut start = Start { connection_id: self.entry.handle.id, user: &self.user, host: &self.host, account: self.account, peer: self.peer, tls: self.tls.as_ref(), attributes: &[], capabilities: self.capabilities, link: &self.wire.output.link, runs: &runs, charset: 0, schema: None };
         let mut session = match &self.life {
             Life::Asleep(asleep) => lease.wake(start, asleep.state()).await?,
             Life::New { charset, schema, attributes } => {
@@ -557,7 +573,16 @@ impl<E: Engine> Conn<E> {
         let r = match Command::decode(&payload, self.capabilities) {
             Ok(command) => {
                 asks_nothing = matches!(command, Command::Ping) || matches!(command, Command::Query(sql) if is_select_1(sql));
-                self.answer(command, &payload).await
+                // The first three wait for a place on their own: who waits with a statement still listens. And who says goodbye
+                // holds locks that others may wait for. (Whatever else is added here needs a `Gate` of its own.)
+                let has_gate = matches!(command, Command::Query(_) | Command::Execute { .. } | Command::Prepare(_) | Command::Quit);
+                // (Not one future for both: it is large, and what is pinned is moved first.)
+                if has_gate {
+                    self.answer(command, &payload).await
+                } else {
+                    let runs = self.runs();
+                    Gate::new(&runs, std::pin::pin!(self.answer(command, &payload))).await
+                }
             }
             Err(_) => Err(Error::Malformed.into()),
         };
@@ -575,7 +600,8 @@ impl<E: Engine> Conn<E> {
         let went = &mut self.wire.output.went;
         match &mut self.life {
             Life::Awake { session, .. } => session.traffic(std::mem::take(&mut self.wire.input.get_mut().came), std::mem::take(went)),
-            _ => self.wire.output.tenure = None,
+            // (One that was answered asleep.)
+            _ => (self.wire.output.tenure, self.runs) = (None, None),
         }
         self.wire.shrink(false);
         if !asks_nothing {
@@ -701,6 +727,7 @@ impl<E: Engine> Conn<E> {
 
     /// Run a statement of a session that is awake, listening meanwhile whether the client leaves.
     async fn statement(&mut self, work: Work<'_>, sent: Sent) {
+        let runs = self.runs();
         let Life::Awake { session, .. } = &mut self.life else { return };
         let handle = self.entry.handle.clone();
         let interrupt = session.interrupt();
@@ -724,20 +751,24 @@ impl<E: Engine> Conn<E> {
                 Work::Execute { statement, params, .. } => session.execute(*statement, params, &sent, &mut results).await,
             }
         };
-        let r = tokio::select! {
-            biased;
-            r = run => r,
-            never = listen(input, &listener, &interrupt, &link) => match never {},
-            // The session ends its statement itself; here a client that takes no rows is let go of.
-            // It hears nothing more, as from MySQL.
-            never = async {
-                tokio::select! {
-                    _ = &mut killed => handle.shut(Why::Killed),
-                    // Once more: the first may have come just before the statement began.
-                    _ = handle.close.cancelled() => interrupt(),
-                }
-                std::future::pending::<Infallible>().await
-            } => match never {},
+        // (Whoever waits for a core still hears KILL, and that the client leaves.)
+        let r = {
+            let run = std::pin::pin!(run);
+            tokio::select! {
+                biased;
+                r = Gate::new(&runs, run) => r,
+                never = listen(input, &listener, &interrupt, &link) => match never {},
+                // The session ends its statement itself; here a client that takes no rows is let go of.
+                // It hears nothing more, as from MySQL.
+                never = async {
+                    tokio::select! {
+                        _ = &mut killed => handle.shut(Why::Killed),
+                        // Once more: the first may have come just before the statement began.
+                        _ = handle.close.cancelled() => interrupt(),
+                    }
+                    std::future::pending::<Infallible>().await
+                } => match never {},
+            }
         };
         let r = match (r, handle.why()) {
             (Err(e), Some(Why::Shutdown)) if e.code == 1317 || e.code == CONNECTION_KILLED => Err(shutdown()),
@@ -760,7 +791,8 @@ impl<E: Engine> Conn<E> {
         let Some(place) = Place::take(&self.entry.of) else {
             return Err(SqlError::new(1461, "42000", format!("Can't create more than max_prepared_stmt_count statements (current value: {MAX_STATEMENTS})")).into());
         };
-        let p = self.session().await?.prepare(sql).await?;
+        let runs = self.runs();
+        let p = Gate::new(&runs, Box::pin(self.session().await?.prepare(sql))).await?;
         let (Ok(params), Ok(columns)) = (u16::try_from(p.params.len()), u16::try_from(p.columns.len())) else {
             self.session().await?.close(p.id);
             return Err(SqlError::new(1390, "HY000", "Prepared statement contains too many placeholders").into());

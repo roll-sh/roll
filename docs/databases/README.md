@@ -260,8 +260,9 @@ is 503 `busy` with `Retry-After`, before anything runs; roll mysql's budgets and
   process with a thread for each statement, and the kernel shares the cores by threads: an owner with many statements at
   work would have nearly all of it. So rolld looks at a worker every 5 ms while it has statements for longer than that.
   - **Places.** One that works a quarter of the time or more needs places, of which the node has as many as cores: one for
-    each of its statements, at most all of them. When somebody waits who had less lately, first by owner for their plan, then
-    by database, it gives one back.
+    each of its statements, at most all of them. When somebody waits who had less since anybody waits, first by owner for
+    their plan, then by database, it gives one back. The places are the same for both products: an owner's work in
+    roll mysql counts here, and the other way round.
   - **How.** With fewer places than statements, or beside others of whom that is true, it's bound to as many cores. With none
     it stands still (`SIGSTOP`) until its next turn. rolld signals it by a handle of the process (a pidfd), so no signal can
     reach another. Nothing of this asks the worker anything: it holds for one that a tenant's code is in too.
@@ -526,7 +527,10 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   more beyond).
 - **A transaction over 8 MiB** spills to sorted files on the node. At commit they are merged into
   tables and uploaded, the manifest refers to them (`Tenant::advance_kept`), and then a small frame
-  names them.
+  names them. Its values from 32 KB on are in files beside those, packed as object storage gets them: merging leaves them
+  where they are, and the commit takes them up one at a time (`LargeWriter::bring`). A file is gone with the last who may
+  read it, and all of them count for `spill_bytes` and `spill_bytes_all`. A disk that is full is error 1021.
+  **These files aren't encrypted**, nor are those in which a statement keeps its rows: only rolld's own user can read them.
 - **Locks are InnoDB's**, in memory: `tests/locks/recorded.txt` is what a real 8.4.13 answered to
   84 scenarios, and the test compares. Known to differ: less is locked where InnoDB's locks come
   from deleted index entries (REPLACE, and gaps inherited from a rolled back insert).
@@ -538,7 +542,8 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   transaction's commit up to two tables and 32 MB. Each takes its most before it begins, and waits for it in
   turn; commits go on meanwhile. One that takes over 5 seconds, because its uploads hang, steps aside for the next, and
   such work may hold half of `work_bytes` more. Open transactions and locks count for the clients' budget
-  ([docs/mysql](../mysql/README.md#what-a-node-gives-away)), and the log has up to 64 MB on its way.
+  ([docs/mysql](../mysql/README.md#what-a-node-gives-away)), and so do large values that are read: the statement is
+  asked for the room before (`TxOptions::reads`), and the log has up to 64 MB on its way.
   rolld gives 2 × 166 MB and 250 MB on a node of 8 GB (`rolld/src/databases.rs`, `Room`).
 - **What one database can take from the others of its node** is bounded: 16 GiB of 64 for its large
   transactions on disk, 64 MiB for its locks, keys included, and 64 MiB of commits that aren't in

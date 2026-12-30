@@ -133,9 +133,9 @@ if [[ $docker == 1 ]]; then
     }
     start_dynamodb
     ROLL_CODE_TEST_DATABASE=$pg_url RUST_CLIPPY=0 rust_tests code-pg "${targets[@]}"
-    # A real rolld whose system database is slow to answer.
-    test_args() { [[ $1:$2 == rolld:system_database ]] && ARGS=(--ignored); }
-    ROLL_CODE_TEST_DATABASE=$pg_url RUST_CLIPPY=0 rust_tests code-node --test system_database
+    # A real rolld whose system database is slow to answer, and one that starts on a finished schema.
+    test_args() { [[ $1:$2 == rolld:system_database || $1:$2 == rolld:second_start ]] && ARGS=(--ignored); }
+    ROLL_CODE_TEST_DATABASE=$pg_url RUST_CLIPPY=0 rust_tests code-node --test system_database --test second_start
     # roll code's cluster with its leases on DynamoDB (data on Postgres).
     test_args() { [[ $1:$2 == code-control:cluster ]]; }
     ROLL_CODE_TEST_CLUSTER_BACKEND=dynamodb ROLL_CLUSTER_DYNAMODB_REQUIRED=1 ROLL_CODE_TEST_DATABASE=$pg_url RUST_CLIPPY=0 rust_tests code-ddb --test cluster
