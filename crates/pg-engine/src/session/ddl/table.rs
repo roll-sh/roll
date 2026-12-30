@@ -8947,6 +8947,10 @@ impl Ddl<'_, '_> {
                 self.check_set_namespace(from, new_schema)?;
                 self.type_name_free(new_schema, &tname, true)?;
                 let before = Arc::new(self.cat.clone());
+                // (A multirange type alone. It was left where it was, and went with that schema.)
+                if self.cat.ranges.values().any(|r| r.multi_oid == oid) {
+                    self.cat.multirange_schemas.insert(oid, new_schema);
+                }
                 if let Some(e) = self.cat.enums.get(&oid).cloned() {
                     let mut e = (*e).clone();
                     e.schema = new_schema;
