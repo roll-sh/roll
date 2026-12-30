@@ -688,7 +688,7 @@ impl Cluster {
         let q = owned.inner.clone();
         let reply = conn.clone();
         match req {
-            Req::Publish { wait, confirm, .. } => {
+            Req::Publish { wait, confirm, passed, .. } => {
                 let Some(mut b) = blobs.into_iter().next() else { return };
                 let Ok(msg) = Message::decode(&mut b) else {
                     conn.reply(rpc::err_frame(id, &AmqpError::command_invalid("bad message")));
@@ -701,7 +701,7 @@ impl Cluster {
                     })
                 });
                 let (rtx, rrx) = oneshot::channel();
-                if q.send(QueueCmd::Publish { msg: Arc::new(msg), confirm: ticket, reply: wait.then_some(rtx) }).await.is_err() {
+                if q.send(QueueCmd::Publish { msg: Arc::new(msg), confirm: ticket, reply: wait.then_some(rtx), passed: rpc::number_in(passed) }).await.is_err() {
                     conn.reply(rpc::moved_frame(id));
                     return;
                 }
@@ -870,7 +870,7 @@ impl Cluster {
                     reply.reply(rpc::ok_frame(id, serde_json::to_value(cs).unwrap_or(Value::Null), vec![]));
                 });
             }
-            Req::StreamPublish { writer, ids, .. } => {
+            Req::StreamPublish { writer, ids, passed, .. } => {
                 if ids.len() != blobs.len() {
                     conn.reply(rpc::err_frame(id, &AmqpError::command_invalid("bad stream publish")));
                     return;
@@ -880,7 +880,7 @@ impl Cluster {
                     let _ = ctx.send(ok);
                 });
                 let entries = ids.into_iter().zip(blobs).collect();
-                if q.stream_publish(NativePublish { writer: writer.map(Arc::from), entries, confirm }).await.is_err() {
+                if q.stream_publish(NativePublish { writer: writer.map(Arc::from), entries, confirm, passed: rpc::number_in(passed) }).await.is_err() {
                     conn.reply(rpc::moved_frame(id));
                     return;
                 }

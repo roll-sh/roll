@@ -17,6 +17,7 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use mq_core::AmqpError;
+use mq_core::queue::{Number, Passed};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -110,8 +111,14 @@ impl Frame {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Req {
-    /// blob 0: the message.
-    Publish { q: String, wait: bool, confirm: bool },
+    /// blob 0: the message. `passed`: its [`Number`], which a node that doesn't know it doesn't look at.
+    Publish {
+        q: String,
+        wait: bool,
+        confirm: bool,
+        #[serde(default)]
+        passed: Option<[u64; 3]>,
+    },
     /// blob 0: consumer arguments (field table).
     Consume { q: String, sub: u64, channel: u64, conn: u64, tag: String, no_ack: bool, exclusive: bool, priority: i32, credit: u32 },
     Credit { sub: u64, n: u32 },
@@ -133,7 +140,14 @@ pub enum Req {
     Consumers { q: String },
     Stats { qs: Vec<String> },
     /// A stream-protocol publish. blobs: the entries (as stored), one per id in `ids`.
-    StreamPublish { q: String, writer: Option<String>, ids: Vec<u64> },
+    /// `passed`: the first one's number.
+    StreamPublish {
+        q: String,
+        writer: Option<String>,
+        ids: Vec<u64>,
+        #[serde(default)]
+        passed: Option<[u64; 3]>,
+    },
     /// A stream-protocol subscription reading from `offset`, fed by credit (in chunks). blob 0:
     /// its properties (field table); with `filtered`, blobs 1.. are the filter values.
     StreamSubscribe { q: String, sub: u64, conn: u64, tag: String, offset: Offset, filtered: bool, match_unfiltered: bool, credit: u32, max_bytes: usize },
@@ -144,6 +158,15 @@ pub enum Req {
     /// Liveness (answered with an empty `ok`; a node that doesn't know it answers an error, which
     /// shows it's alive just as well).
     Ping,
+}
+
+/// A publish's number on the wire, and back.
+pub fn number_out(p: &Passed) -> [u64; 3] {
+    [p.number.from, p.number.n, p.number.open]
+}
+
+pub fn number_in(number: Option<[u64; 3]>) -> Option<Box<Passed>> {
+    number.map(|[from, n, open]| Box::new(Passed { number: Number { from, n, open }, held: None }))
 }
 
 /// A stream offset specification on the wire (`StreamOffset`).
