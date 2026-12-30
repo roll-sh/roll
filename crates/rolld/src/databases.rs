@@ -428,6 +428,16 @@ impl Databases {
         }
     }
 
+    /// Once this node has given its databases away, and before the edge closes what is left: roll mysql's clients go when nobody
+    /// waits for anything on their connection, and who waited for their database hears its next owner.
+    pub async fn close_clients(&self, most: Duration) {
+        if let Some(f) = self.mysql_front.clone() {
+            // (It runs on when the time is over: a database isn't to be left half closed.)
+            let ends = tokio::spawn(async move { f.shutdown_within(most).await });
+            let _ = tokio::time::timeout(most, ends).await;
+        }
+    }
+
     /// What whoever runs roll has to hear of (docs/databases/README.md, "What to watch"). Asks the catalog.
     pub fn signals(&self) -> impl Fn() -> crate::logs::DatabaseSignals + Send + Sync + 'static {
         let (log, controls) = (self.log.clone(), self.controls());
