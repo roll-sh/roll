@@ -195,6 +195,8 @@ pub struct VHost {
     reverse: Mutex<HashMap<Dest, HashSet<String>>>,
     /// Serialises topology changes (declares, deletes, binds) within the vhost.
     pub(crate) topo: tokio::sync::Mutex<()>,
+    /// Queues that were deleted here and whose rows are still there ([`VHost::topo_for`]).
+    deleting: tokio::sync::watch::Sender<HashSet<String>>,
     delayed: Mutex<HashMap<String, Arc<Delayed>>>,
     /// Exchange-level dedup caches (`x-message-deduplication` exchanges).
     dedup: Arc<Mutex<HashMap<String, DedupCache>>>,
@@ -280,13 +282,33 @@ impl QueueHost for Host {
         let removed = {
             let mut qs = vh.queues.write();
             match qs.get(&name) {
-                Some(q) if q.is_deleted() => qs.remove(&name),
+                Some(q) if q.is_deleted() => {
+                    vh.deleting.send_modify(|d| {
+                        d.insert(name.clone());
+                    });
+                    qs.remove(&name)
+                }
                 _ => None,
             }
         };
         if let Some(q) = removed {
-            tokio::spawn(async move { vh.after_queue_removed(&q).await });
+            let done = Deleted(vh.clone(), name);
+            tokio::spawn(async move {
+                vh.after_queue_removed(&q).await;
+                drop(done);
+            });
         }
+    }
+}
+
+/// Dropped once a deleted queue's row is settled.
+struct Deleted(Arc<VHost>, String);
+
+impl Drop for Deleted {
+    fn drop(&mut self) {
+        self.0.deleting.send_modify(|d| {
+            d.remove(&self.1);
+        });
     }
 }
 
@@ -373,6 +395,7 @@ impl VHost {
                 queues: RwLock::default(),
                 reverse: Mutex::default(),
                 topo: tokio::sync::Mutex::new(()),
+                deleting: Default::default(),
                 delayed: Mutex::default(),
                 dedup: Arc::default(),
                 // Idle since it loaded: a vhost woken by a connecting client must not look idle
@@ -775,7 +798,7 @@ impl VHost {
         if name.starts_with("amq.") && !d.name.is_empty() {
             return Err(AmqpError::new(ACCESS_REFUSED, format!("queue name '{name}' contains reserved prefix 'amq.*'")));
         }
-        let _g = self.topo.lock().await;
+        let _g = self.topo_for(&name).await;
         if let Some(q) = self.queue(&name) {
             return self.redeclare(q, &d, d.exclusive_owner).await;
         }
@@ -985,6 +1008,18 @@ impl VHost {
         let n = rx.await.map_err(|_| AmqpError::not_found(format!("queue '{name}' in vhost '{}'", self.name)))??;
         self.row_gone(&q).await?;
         Ok(n)
+    }
+
+    /// The topology's lock, for whoever declares or opens the queue `name`. One that was deleted here just now
+    /// still has its row for a moment: it isn't to be taken for a queue that's there.
+    pub(crate) async fn topo_for(&self, name: &str) -> tokio::sync::MutexGuard<'_, ()> {
+        loop {
+            let _ = self.deleting.subscribe().wait_for(|d| !d.contains(name)).await;
+            let topo = self.topo.lock().await;
+            if !self.deleting.borrow().contains(name) {
+                return topo;
+            }
+        }
     }
 
     /// A queue was deleted here: wait until its row is, too.
