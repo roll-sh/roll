@@ -859,12 +859,7 @@ impl Store {
                 return Err(not_found(format!("object {w}")));
             }
         }
-        let mut have_cs = Vec::new();
-        for h in haves {
-            if let Some(cs) = self.changeset_of_git(repo, h)? {
-                have_cs.push(cs);
-            }
-        }
+        let have_cs: Vec<ChangesetId> = self.changesets_of_git(repo, haves)?.into_values().collect();
         // Paint down in generation order. A node's color is final when it's popped (all its
         // descendants were popped before it). WANT-only nodes are sent; the walk stops once no
         // WANT-only node is queued.

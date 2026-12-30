@@ -78,12 +78,13 @@ pub async fn plan_fetch<B: GitBackend + ?Sized>(b: &B, repo: &str, req: &FetchRe
 
     // Haves the server knows, as commits.
     let mut haves = Vec::new();
+    let mut known = b.known(repo, &req.haves).await?;
     for &h in &req.haves {
-        if w.commit(h).await?.is_some() {
+        if known.remove(&h) && w.commit(h).await?.is_some() {
             haves.push(h);
         }
     }
-    let client_shallow: HashSet<ObjectId> = req.client_shallow.iter().copied().collect();
+    let client_shallow = b.known(repo, &req.client_shallow).await?;
 
     let mut flags: HashMap<ObjectId, u8> = HashMap::new();
     let mut plan = FetchPlan::default();
@@ -187,7 +188,7 @@ pub async fn plan_fetch<B: GitBackend + ?Sized>(b: &B, repo: &str, req: &FetchRe
         // `--deepen=<n>`: n more generations below the client's shallow boundary.
         if let Some(depth) = req.depth.filter(|d| *d > 0 && req.deepen_relative) {
             let mut queue: VecDeque<(ObjectId, u32)> = VecDeque::new();
-            for &c in &req.client_shallow {
+            for &c in req.client_shallow.iter().filter(|c| client_shallow.contains(c)) {
                 if w.commit(c).await?.is_some() {
                     queue.push_back((c, 0));
                 }

@@ -100,6 +100,13 @@ impl ServerConfig {
 /// [`ServerConfig::line_wait`], for whoever lets a read wait before it comes here.
 pub const LINE_WAIT: Duration = Duration::from_secs(10);
 
+/// Commits a client says it has that count, in one request. git says 16,384 of them at once, and a tenth more in each round after that.
+const HAVES: usize = 128 << 10;
+/// Commits at which a shallow client's history ends: it names all of them each time.
+const SHALLOWS: usize = 128 << 10;
+/// Objects asked for in one request: a partial clone asks for every file that a checkout lacks at once.
+const WANTS: usize = 512 << 10;
+
 struct Server {
     backend: Arc<dyn GitBackend>,
     packs: crate::pack_cache::Cache,
@@ -347,22 +354,25 @@ impl BodyReader {
 
     /// The whole body (bounded by `max`), charged.
     async fn read_all(&mut self) -> Result<(Bytes, Charge), BodyError> {
-        let mut chunks = Vec::new();
-        let mut charge = Charge::empty(&self.lease);
-        while let Some((b, c)) = self.next().await? {
-            chunks.push(b);
-            charge.absorb(c);
+        let Some((first, mut charge)) = self.next().await? else { return Ok((Bytes::new(), Charge::empty(&self.lease))) };
+        let Some(mut b) = self.next_raw().await? else { return Ok((first, charge)) };
+        // In one piece, however small the pieces are that it comes in; its room is charged before it's there.
+        let mut whole = BytesMut::from(first);
+        loop {
+            let len = whole.len() + b.len();
+            if len > whole.capacity() {
+                let room = (len * 2).max(8 << 10);
+                let more = Charge::new(&self.lease, room as u64).await.map_err(BodyError::Memory)?;
+                let mut larger = BytesMut::with_capacity(room);
+                larger.extend_from_slice(&whole);
+                (whole, charge) = (larger, more);
+            }
+            whole.extend_from_slice(&b);
+            match self.next_raw().await? {
+                Some(next) => b = next,
+                None => return Ok((whole.freeze(), charge)),
+            }
         }
-        if chunks.len() <= 1 {
-            return Ok((chunks.pop().unwrap_or_default(), charge));
-        }
-        let len: usize = chunks.iter().map(Bytes::len).sum();
-        let whole = Charge::new(&self.lease, len as u64).await.map_err(BodyError::Memory)?;
-        let mut buf = BytesMut::with_capacity(len);
-        for c in chunks {
-            buf.extend_from_slice(&c);
-        }
-        Ok((buf.freeze(), whole))
     }
 
     async fn next_raw(&mut self) -> Result<Option<Bytes>, BodyError> {
@@ -432,8 +442,9 @@ async fn post_handler(State(s): State<Arc<Server>>, Path(path): Path<String>, ex
             match result {
                 Ok(body) => git_response("application/x-git-upload-pack-result", body),
                 Err(UploadError::Protocol(m)) => {
+                    let m: String = one_line(&m).chars().take(300).collect();
                     let mut b = BytesMut::new();
-                    pktline::write(&mut b, format!("ERR {m}\n").as_bytes());
+                    pktline::write_line(&mut b, &format!("ERR {m}"));
                     git_response("application/x-git-upload-pack-result", Body::from(b.freeze()))
                 }
                 Err(UploadError::Git(e)) => error_response(e),
@@ -542,12 +553,31 @@ fn text(b: &[u8]) -> Result<&str, UploadError> {
 #[derive(Default)]
 struct FetchArgs {
     req: FetchRequest,
+    /// Each object it names counts once. (Until it's all read, this and `req` take less than what they were sent in, which is counted.)
+    named: [HashSet<ObjectId>; 3],
+    /// What `req` takes, once it's read.
+    held: Option<Charge>,
     done: bool,
     include_tag: bool,
     no_progress: bool,
     sideband: bool,
     deepen_requested: bool,
     sideband_all: bool,
+}
+
+/// One more object that a fetch names, unless it did before. `false`: there are `most` of them already.
+fn name(ids: &mut Vec<ObjectId>, named: &mut HashSet<ObjectId>, id: ObjectId, most: usize) -> bool {
+    if ids.len() >= most {
+        return named.contains(&id);
+    }
+    if named.insert(id) {
+        ids.push(id);
+    }
+    true
+}
+
+fn too_many(most: usize, what: &str) -> UploadError {
+    UploadError::Protocol(format!("this fetch names more than {most} {what}"))
 }
 
 impl FetchArgs {
@@ -563,9 +593,19 @@ impl FetchArgs {
     fn arg(&mut self, line: &str) -> Result<bool, UploadError> {
         let (k, v) = line.split_once(' ').unwrap_or((line, ""));
         match k {
-            "want" => self.req.wants.push(parse_oid(v.split(' ').next().unwrap_or("").as_bytes())?),
-            "have" => self.req.haves.push(parse_oid(v.as_bytes())?),
-            "shallow" => self.req.client_shallow.push(parse_oid(v.as_bytes())?),
+            "want" => {
+                if !name(&mut self.req.wants, &mut self.named[0], parse_oid(v.split(' ').next().unwrap_or("").as_bytes())?, WANTS) {
+                    return Err(too_many(WANTS, "objects it wants: fetch fewer at a time"));
+                }
+            }
+            // (Those past the limit are left out: the pack is larger then, and never wrong.)
+            "have" => drop(name(&mut self.req.haves, &mut self.named[1], parse_oid(v.as_bytes())?, HAVES)),
+            // (Never left out: it lacks what's before them.)
+            "shallow" => {
+                if !name(&mut self.req.client_shallow, &mut self.named[2], parse_oid(v.as_bytes())?, SHALLOWS) {
+                    return Err(too_many(SHALLOWS, "commits at which its history ends: clone it again"));
+                }
+            }
             "deepen" => {
                 let d: u32 = v.parse().map_err(|_| UploadError::Protocol(format!("invalid deepen {v}")))?;
                 self.req.depth = Some(d.max(1));
@@ -584,51 +624,55 @@ impl FetchArgs {
         }
         Ok(true)
     }
+
+    /// All of it is read: what it names is counted for as long as it's needed.
+    async fn read(&mut self, lease: &Arc<Lease>) -> Result<(), UploadError> {
+        self.named = Default::default();
+        let ids = [&self.req.wants, &self.req.haves, &self.req.client_shallow].iter().map(|ids| ids.capacity()).sum::<usize>();
+        self.held = Some(Charge::new(lease, (ids * size_of::<ObjectId>()) as u64).await.map_err(UploadError::Memory)?);
+        Ok(())
+    }
 }
 
 async fn upload_v2(s: &Arc<Server>, repo: String, body: &[u8], lease: &Arc<Lease>, turn: Turn) -> Result<Body, UploadError> {
     let mut r = Reader::new(body);
     let command = match r.next_pkt()? {
-        Some(p) => text(p.text().ok_or_else(|| UploadError::Protocol("expected a command".into()))?)?.to_string(),
+        Some(p) => text(p.text().ok_or_else(|| UploadError::Protocol("expected a command".into()))?)?,
         None => return Ok(Body::empty()),
     };
-    // capabilities until delim or flush, then arguments until flush
-    let mut args = Vec::new();
+    // Capabilities until delim or flush, then arguments until flush: each is read when its turn comes, and none is kept as text.
     let mut in_args = false;
-    loop {
+    let mut next_arg = || loop {
         match r.next_pkt()? {
-            None | Some(Pkt::Flush) => break,
+            None | Some(Pkt::Flush | Pkt::ResponseEnd) => return Ok::<_, UploadError>(None),
             Some(Pkt::Delim) => in_args = true,
-            Some(p @ Pkt::Data(_)) => {
-                if in_args {
-                    args.push(text(p.text().unwrap())?.to_string());
-                }
-            }
-            Some(Pkt::ResponseEnd) => break,
+            Some(p) if in_args => return p.text().map(text).transpose(),
+            Some(_) => {}
         }
-    }
-    match command.as_str() {
+    };
+    match command {
         "command=ls-refs" => {
+            let mut asked = AskedRefs::default();
+            while let Some(a) = next_arg()? {
+                asked.arg(a);
+            }
             let refs = s.backend.refs(&repo).await?;
-            Ok(Body::from(ls_refs(&refs, &args)))
+            Ok(Body::from(ls_refs(&refs, &asked)))
         }
         "command=fetch" => {
             let mut f = FetchArgs { sideband: true, ..Default::default() };
-            for a in &args {
+            while let Some(a) = next_arg()? {
                 if a == "sideband-all" {
                     f.sideband_all = true;
                 } else if !f.arg(a)? {
                     return Err(UploadError::Protocol(format!("unexpected fetch argument {a}")));
                 }
             }
+            f.read(lease).await?;
             let mut out = BytesMut::new();
             if !f.done {
-                let mut acks = Vec::new();
-                for h in &f.req.haves {
-                    if s.backend.has_object(&repo, h).await? {
-                        acks.push(*h);
-                    }
-                }
+                let mut known = s.backend.known(&repo, &f.req.haves).await?;
+                let acks: Vec<ObjectId> = f.req.haves.iter().copied().filter(|h| known.remove(h)).collect();
                 f.section(&mut out, "acknowledgments");
                 if acks.is_empty() {
                     f.section(&mut out, "NAK");
@@ -647,11 +691,28 @@ async fn upload_v2(s: &Arc<Server>, repo: String, body: &[u8], lease: &Arc<Lease
     }
 }
 
-fn ls_refs(refs: &RefList, args: &[String]) -> Bytes {
-    let symrefs = args.iter().any(|a| a == "symrefs");
-    let peel = args.iter().any(|a| a == "peel");
-    let unborn = args.iter().any(|a| a == "unborn");
-    let prefixes: Vec<&str> = args.iter().filter_map(|a| a.strip_prefix("ref-prefix ")).collect();
+/// What `ls-refs` asks for.
+#[derive(Default)]
+struct AskedRefs<'a> {
+    symrefs: bool,
+    peel: bool,
+    unborn: bool,
+    prefixes: Vec<&'a str>,
+}
+
+impl<'a> AskedRefs<'a> {
+    fn arg(&mut self, line: &'a str) {
+        match line {
+            "symrefs" => self.symrefs = true,
+            "peel" => self.peel = true,
+            "unborn" => self.unborn = true,
+            _ => self.prefixes.extend(line.strip_prefix("ref-prefix ")),
+        }
+    }
+}
+
+fn ls_refs(refs: &RefList, asked: &AskedRefs<'_>) -> Bytes {
+    let AskedRefs { symrefs, peel, unborn, ref prefixes } = *asked;
     let wanted = |name: &str| prefixes.is_empty() || prefixes.iter().any(|p| name.starts_with(p));
     let mut b = BytesMut::new();
     if wanted("HEAD")
@@ -756,6 +817,7 @@ async fn upload_v0(s: &Arc<Server>, repo: String, body: &[u8], lease: &Arc<Lease
     if f.req.wants.is_empty() {
         return Ok(Body::empty());
     }
+    f.read(lease).await?;
     let mut out = BytesMut::new();
     if !f.done {
         // Without multi_ack the client keeps sending haves until it says `done`; the plan then

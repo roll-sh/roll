@@ -18,6 +18,7 @@ use code_git::{
 };
 use code_store::{Asker, ChangesetId, Expect, Kind, Oid};
 use serde_json::json;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub(crate) async fn serve_read(
@@ -318,9 +319,10 @@ impl GitBackend for GitAdapter {
         Ok(oids.iter().zip(read).map(|(&id, o)| o.map(|(kind, data)| Object {id, kind: kind_to_git(kind), data})).collect())
     }
 
-    async fn has_object(&self, repo: &str, oid: &ObjectId) -> GitResult<bool> {
-        let r = self.repo(repo)?;
-        self.code.store.has_git_object(&r.id, &to_store(oid)).map_err(internal)
+    async fn known(&self, repo: &str, oids: &[ObjectId]) -> GitResult<HashSet<ObjectId>> {
+        let ids: Vec<Oid> = oids.iter().map(to_store).collect();
+        let known = code_sql::in_turn(&self.packs, async { self.code.store.known_objects(&self.repo(repo)?.id, &ids).map_err(internal) }).await?;
+        Ok(known.iter().map(to_git).collect())
     }
 
     async fn plan_fetch(&self, repo: &str, req: &FetchRequest) -> GitResult<FetchPlan> {

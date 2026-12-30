@@ -213,6 +213,41 @@ async fn shallow_partial_and_incremental_fetches() {
     r.git(&w, &["fsck", "--strict"]);
 }
 
+/// In either version of git's protocol: a fetch into a clone with 3,000 commits of its own, which takes many rounds to find what both have,
+/// a shallow clone, and a partial one with all its files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fetches_in_both_versions_of_the_protocol() {
+    let r = setup().await;
+    let own: String = (1..=3000)
+        .map(|i| {
+            let from = if i == 1 { "from refs/heads/main^0\n" } else { "" };
+            format!("commit refs/heads/own\ncommitter A <a@x.dev> {} +0000\ndata <<END\nown {i}\nEND\n{from}M 644 inline own.txt\ndata <<END\n{i}\nEND\n\n", 2_000_000_000 + i)
+        })
+        .collect();
+    std::fs::write(r.home.join("own"), own).unwrap();
+    for version in ["0", "2"] {
+        let v = format!("protocol.version={version}");
+        let dir = |name: &str| r.home.join(format!("{name}{version}"));
+        r.git(&r.home, &["-c", &v, "clone", "-q", &r.url, &format!("far{version}")]);
+        let far = dir("far");
+        let load = std::process::Command::new("git").args(["fast-import", "--quiet"]).current_dir(&far).stdin(std::fs::File::open(r.home.join("own")).unwrap()).status().unwrap();
+        assert!(load.success());
+        let name = format!("api{version}.txt");
+        r.a.ok("POST", "/v1/code/repos/acme/web/land", Some(json!({ "message": name, "files": { &name: { "content": "api\n" } } }))).await;
+        r.git(&far, &["-c", &v, "fetch", "-q", "origin"]);
+        assert_eq!(r.git(&far, &["log", "-1", "--format=%s", "origin/main"]).trim(), name);
+        assert_eq!(r.git(&far, &["rev-list", "--count", "own"]).trim().parse::<usize>().unwrap() - 3000, if version == "0" { 1 } else { 2 });
+        r.git(&far, &["fsck", "--strict"]);
+
+        for (kind, flag, commits) in [("short", "--depth=1", 1), ("partial", "--filter=blob:none", if version == "0" { 2 } else { 3 })] {
+            r.git(&r.home, &["-c", &v, "clone", "-q", flag, &r.url, &format!("{kind}{version}")]);
+            assert_eq!(std::fs::read_to_string(dir(kind).join(&name)).unwrap(), "api\n");
+            assert_eq!(std::fs::read_to_string(dir(kind).join("README.md")).unwrap(), "# web\n");
+            assert_eq!(r.git(&dir(kind), &["rev-list", "--count", "HEAD"]).trim(), commits.to_string());
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn git_auth_for_other_owners_and_anonymous() {
     let a = app(Some("admin"));
