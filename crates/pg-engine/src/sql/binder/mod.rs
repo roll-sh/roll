@@ -805,6 +805,48 @@ pub(crate) struct Level {
     pub reads: u32,
     pub on_reads: u32,
     pub written: Written,
+    /// The conditions of its WHERE clause, as `HashKey::of` has them.
+    pub hash_keys: Option<Vec<Option<HashKey>>>,
+}
+
+/// A condition `outer = inner` of a WHERE clause: what convert_EXISTS_to_ANY makes a hash table's column of.
+#[derive(Clone)]
+pub(crate) struct HashKey {
+    /// The side that reads the query around, and nothing here.
+    outer: Expr,
+    outer_left: bool,
+    op: Arc<crate::sql::func::FuncDef>,
+}
+
+impl HashKey {
+    /// Each condition `pred` has at its top, None for one that doesn't read the query around. None at all: not each of the others
+    /// is such a key, or there is none.
+    fn of(pred: &Expr, hashable: &dyn Fn(&DataType) -> bool) -> Option<Vec<Option<HashKey>>> {
+        let all = match pred {
+            Expr::And(all) => &all[..],
+            e => std::slice::from_ref(e),
+        };
+        let reads = |e: &Expr| {
+            let (mut out, mut sub) = (false, false);
+            e.walk(&mut |x| {
+                out |= matches!(x, Expr::Outer(1, ..));
+                sub |= matches!(x, Expr::Subquery(_));
+            });
+            (out, sub || !e.columns().is_empty())
+        };
+        let keys = all.iter().map(|e| {
+            if !reads(e).0 {
+                return Some(None);
+            }
+            let Expr::Call(d, args, _) = e else { return None };
+            let [l, r] = &args[..] else { return None };
+            let outer_left = reads(l).0;
+            let (outer, inner) = if outer_left { (l, r) } else { (r, l) };
+            let key = d.name == "=" && !reads(outer).1 && !reads(inner).0 && hashable(&l.ty()) && hashable(&r.ty());
+            key.then(|| Some(HashKey { outer: outer.clone(), outer_left, op: d.clone() }))
+        }).collect::<Option<Vec<_>>>()?;
+        keys.iter().any(Option::is_some).then_some(keys)
+    }
 }
 
 /// What pull_up_sublinks and pull_up_subqueries ask of a sub-select's query that its plan no longer tells.
@@ -899,6 +941,7 @@ impl Level {
             reads: 0,
             on_reads: 0,
             written: Written::default(),
+            hash_keys: None,
         }
     }
 
@@ -1293,6 +1336,7 @@ pub struct Binder<'b, 'a> {
     pub(crate) last_rt_flat: u32,
     /// `Level::written` of that level.
     pub(crate) last_written: Written,
+    last_hash_keys: Option<Vec<Option<HashKey>>>,
     /// The expression bound next is a WHERE or JOIN ... ON condition by itself, or an arm of one's ANDs, as written.
     pub(crate) qual_root: bool,
     /// The EXISTS sub-selects of `SelectState::as_written` levels still to be stripped, by id.
@@ -1605,6 +1649,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             cur_rtindex: 0,
             last_rt_flat: 0,
             last_written: Written::default(),
+            last_hash_keys: None,
             qual_root: false,
             late_exists: Vec::new(),
         }
@@ -1786,9 +1831,10 @@ impl<'b, 'a> Binder<'b, 'a> {
         let defer = std::mem::take(&mut self.defer_fold);
         let r = f(self);
         self.defer_fold = defer;
-        let lvl = self.levels.pop().unwrap();
+        let mut lvl = self.levels.pop().unwrap();
         self.last_rt_flat = lvl.rt_flat.max(lvl.rt_len);
         self.last_written = lvl.written;
+        self.last_hash_keys = lvl.hash_keys.take();
         if let Some(parent) = self.levels.last_mut()
             && matches!(parent.clause, Clause::Select | Clause::Having | Clause::OrderBy | Clause::DistinctOn)
             && !parent.st.in_agg
