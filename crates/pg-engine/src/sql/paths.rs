@@ -8948,7 +8948,7 @@ fn written_collation(ops: &[&Expr]) -> Option<String> {
     for e in ops {
         e.walk(&mut |x| {
             if let Expr::Collate(_, c, l) = x
-                && *l != crate::sql::binder::IMPLICIT_COLLATE
+                && *l > crate::sql::binder::IMPLICIT_COLLATE
                 && out.is_none()
             {
                 out = Some(c.clone());

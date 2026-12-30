@@ -51253,3 +51253,9 @@ Test locale a371_function_collation (63 sources, an index, partitions, views). A
 `f(x::name)` with x a text derives the default collation, and the parameter has that in the body, not name's own "C". `call_collation` says None for the default, which a call that runs apart took for the type's own: PL/pgSQL functions compared by "C" in
 every row, SQL functions in the calls that get a custom plan (the first five), so one value had two answers and an index could disagree with its table (rv-a371-5, first5.py). `passed_collation` names the default to such a parameter. Only where the default isn't "C" does
 an answer change; index key format 7 builds those indexes again (`results_recollated`: always there). Test locale a371_name_parameter.
+
+### A parameter's DEFAULT has no say in the call's collation (a371-103)
+
+18.6 gives a call its collation when it is parsed, from the arguments written; the planner puts the defaults in later. We put them in first, so `f(text, text DEFAULT ('b' COLLATE "C"))` compared by "C" inside, and gave a text under "C" (rv-a371-5; inside since a371-88). An omitted argument
+is marked now (`OMITTED_COLLATE`: under its parameter's own collation) and counts nowhere, not in the call's collation nor in its result's; where no argument with a collation is written, each parameter has its own. It changes answers indexes hold: index key format 7 builds those again (`asks_functions` counts a function with a DEFAULT in any language now). In a custom plan of PL/pgSQL a domain's mark on a value no longer hides the collation the value has from the call.
+A function in language internal compares by bytes whatever the call's collation is, declared by a user (`AS 'text_lt'`) or called by its own name (`text_lt(a, b)`): older, **open**. Test locale a371_default_collate.

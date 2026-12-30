@@ -1123,7 +1123,7 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>, coll: Option<&str>) -
         ctx.notice(w);
     }
     let stmts = stmts?;
-    let consts = crate::sql::binder::argument_values(&args, f.args.iter().map(|a| &a.1), coll);
+    let consts = crate::sql::binder::argument_values(&ctx.catalog(), f, &args, f.args.iter().map(|a| &a.1), coll);
     let mut last: (Vec<Row>, Vec<OutCol>) = (Vec::new(), Vec::new());
     let mut result = None;
     let caller = ctx;
