@@ -1,0 +1,722 @@
+> create schema a375kn1
+-- CREATE SCHEMA
+
+> create schema a375kn2
+-- CREATE SCHEMA
+
+> create type a375kn2.st as enum ('open', 'done')
+-- CREATE TYPE
+
+> create table a375kn2.k (v text, t text)
+-- CREATE TABLE
+
+> set search_path = a375kn1, a375kn2
+-- SET
+
+> prepare p1(st) as select $1
+-- PREPARE
+
+> prepare p2 as select 'open'::st as x
+-- PREPARE
+
+> prepare p3 as select 'done'::st > 'open'::st as x
+-- PREPARE
+
+> prepare p4 as select '{open}'::_st as x, '{done}'::st[] as y
+-- PREPARE
+
+> prepare p5 as select 'st'::regtype::oid::regtype::text as x
+-- PREPARE
+
+> prepare p7(text) as select $1::st as x, null::st is null as y
+-- PREPARE
+
+> create function f1(text) returns text language plpgsql as 'declare x st := $1::st; y _st; begin y := array[x]; return x::text || y::text; end'
+-- CREATE FUNCTION
+
+> create function f2(text) returns text language plpgsql as 'declare r text; begin insert into k values ($1::st::text); select pg_typeof(null::st)::oid::regtype::text into r; return r; end'
+-- CREATE FUNCTION
+
+> create function f3(text) returns text language plpgsql as 'declare r text; begin execute ''select pg_typeof(null::st)::oid::regtype::text'' into r; return r; end'
+-- CREATE FUNCTION
+
+> create function f5(text) returns text language sql volatile as 'insert into k values ($1::st::text); select ''done''::st::text'
+-- CREATE FUNCTION
+
+> create function f7(text) returns text language plpgsql as 'declare a text; b text; begin a := f3($1); b := f1($1); return a || b; end'
+-- CREATE FUNCTION
+
+> create function f8() returns trigger language plpgsql as 'declare x st := new.v::st; begin new.t := x::text || (null::st is null)::text; return new; end'
+-- CREATE FUNCTION
+
+> create trigger t before insert on k for each row when (new.t = 'trigger') execute function f8()
+-- CREATE TRIGGER
+
+> select f1('open'), f2('open'), f3('open'), f5('open'), f7('open')
+f1:text | f2:text | f3:text | f5:text | f7:text
+open{open} | st | st | done | stopen{open}
+-- SELECT 1
+
+> execute p1('open')
+?column?:user
+open
+-- SELECT 1
+
+> execute p2
+x:user
+open
+-- SELECT 1
+
+> insert into k values ('done', 'trigger') returning *
+v:text | t:text
+done | donetrue
+-- INSERT 0 1
+
+> create table a375kn1.st (z int)
+-- CREATE TABLE
+
+> execute p1('done')
+?column?:user
+done
+-- SELECT 1
+
+> execute p2
+x:user
+open
+-- SELECT 1
+
+> execute p3
+x:bool
+t
+-- SELECT 1
+
+> execute p4
+x:user | y:user
+{open} | {done}
+-- SELECT 1
+
+> execute p5
+x:text
+a375kn2.st
+-- SELECT 1
+
+> execute p7('open')
+x:user | y:bool
+open | t
+-- SELECT 1
+
+> select f1('done'), f2('done'), f3('done'), f5('done'), f7('done')
+f1:text | f2:text | f3:text | f5:text | f7:text
+done{done} | a375kn2.st | st | done | stdone{done}
+-- SELECT 1
+
+> insert into k values ('open', 'trigger') returning *
+v:text | t:text
+open | opentrue
+-- INSERT 0 1
+
+> select 'open'::st
+ERROR 22P02: malformed record literal: "open" (at 8)
+DETAIL: Missing left parenthesis.
+
+> drop table a375kn1.st
+-- DROP TABLE
+
+> create type a375kn1.st as enum ('done', 'open')
+-- CREATE TYPE
+
+> execute p1('done')
+?column?:user
+done
+-- SELECT 1
+
+> execute p2
+x:user
+open
+-- SELECT 1
+
+> execute p3
+x:bool
+t
+-- SELECT 1
+
+> execute p4
+x:user | y:user
+{open} | {done}
+-- SELECT 1
+
+> execute p5
+x:text
+a375kn2.st
+-- SELECT 1
+
+> execute p7('open')
+x:user | y:bool
+open | t
+-- SELECT 1
+
+> select f1('done'), f2('done'), f3('done'), f5('done'), f7('done')
+f1:text | f2:text | f3:text | f5:text | f7:text
+done{done} | a375kn2.st | st | done | stdone{done}
+-- SELECT 1
+
+> select 'done'::st > 'open'::st, pg_typeof('open'::st)::oid::regtype::text
+?column?:bool | pg_typeof:text
+f | st
+-- SELECT 1
+
+> set search_path = a375kn1
+-- SET
+
+> execute p3
+x:bool
+f
+-- SELECT 1
+
+> set search_path = a375kn1, a375kn2
+-- SET
+
+> create or replace function f1(text) returns text language plpgsql as 'declare x st := $1::st; begin return x::text || (x > ''open''::st)::text; end'
+-- CREATE FUNCTION
+
+> select f1('done')
+f1:text
+donefalse
+-- SELECT 1
+
+> do $$ declare x st := 'done'; begin raise notice '% %', x, x > 'open'::st; end $$
+NOTICE 00000: done f
+CONTEXT: PL/pgSQL function inline_code_block line 1 at RAISE
+-- DO
+
+> deallocate all
+-- DEALLOCATE ALL
+
+> reset search_path
+-- RESET
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a375kn1, a375kn2 cascade
+-- DROP SCHEMA
+
+> reset client_min_messages
+-- RESET
+
+> create schema a375kn1
+-- CREATE SCHEMA
+
+> create schema a375kn2
+-- CREATE SCHEMA
+
+> set search_path = a375kn1, a375kn2
+-- SET
+
+> create type a375kn2.st as enum ('open', 'done')
+-- CREATE TYPE
+
+> create table a375kn2.k (s a375kn2.st)
+-- CREATE TABLE
+
+> insert into k values ('open'), ('done')
+-- INSERT 0 2
+
+> prepare c1(text) as select $1::st > 'done'::st as x
+-- PREPARE
+
+> prepare c2(text) as select count(*) from k where s >= $1::st
+-- PREPARE
+
+> prepare c3(text) as select $1::regtype::oid::regtype::text as x
+-- PREPARE
+
+> create function d1() returns text language plpgsql as 'declare a st := ''open''; begin return pg_typeof(a)::oid::regtype::text || (a > ''done''); end'
+-- CREATE FUNCTION
+
+> create function d2() returns text language plpgsql as 'declare a st := ''open''; begin return pg_typeof(a)::oid::regtype::text || '' '' || pg_typeof(''open''::st)::oid::regtype::text; end'
+-- CREATE FUNCTION
+
+> create function d3() returns text language plpgsql as 'declare a st := ''open''; begin return pg_typeof(a)::oid::regtype::text || '' '' || pg_typeof(''open''::st)::oid::regtype::text; end'
+-- CREATE FUNCTION
+
+> select d3()
+d3:text
+st st
+-- SELECT 1
+
+> create function d4(n int) returns text language plpgsql as 'begin if n = 1 then return (''open''::st > ''done''::st)::text; else return (''open''::st >= ''done''::st)::text; end if; end'
+-- CREATE FUNCTION
+
+> select d4(1)
+d4:text
+false
+-- SELECT 1
+
+> create function d5(x anyelement) returns text language plpgsql as 'declare a st := ''open''; begin return pg_typeof(a)::oid::regtype::text; end'
+-- CREATE FUNCTION
+
+> select d5(1)
+d5:text
+st
+-- SELECT 1
+
+> create function d6() returns trigger language plpgsql as 'declare a st := ''open''; begin new.v := pg_typeof(a)::oid::regtype::text; return new; end'
+-- CREATE FUNCTION
+
+> create table a375kn2.t1 (v text)
+-- CREATE TABLE
+
+> create table a375kn2.t2 (v text)
+-- CREATE TABLE
+
+> create trigger g before insert on t1 for each row execute function d6()
+-- CREATE TRIGGER
+
+> create trigger g before insert on t2 for each row execute function d6()
+-- CREATE TRIGGER
+
+> insert into t1 values (null) returning v
+v:text
+st
+-- INSERT 0 1
+
+> create function d7(n int) returns text language sql volatile as 'select 1; select pg_typeof(''open''::st)::oid::regtype::text'
+-- CREATE FUNCTION
+
+> select d7(1)
+d7:text
+st
+-- SELECT 1
+
+> create type a375kn1.st as enum ('done', 'open')
+-- CREATE TYPE
+
+> execute c1('open')
+x:bool
+f
+-- SELECT 1
+
+> execute c1('open')
+x:bool
+f
+-- SELECT 1
+
+> execute c1('open')
+x:bool
+f
+-- SELECT 1
+
+> execute c1('open')
+x:bool
+f
+-- SELECT 1
+
+> execute c1('open')
+x:bool
+f
+-- SELECT 1
+
+> execute c1('open')
+x:bool
+f
+-- SELECT 1
+
+> execute c1('open')
+x:bool
+f
+-- SELECT 1
+
+> execute c2('done')
+count:int8
+1
+-- SELECT 1
+
+> execute c3('st')
+x:text
+st
+-- SELECT 1
+
+> select d1(), d2(), d3(), d4(1), d4(2), d5(1), d5('x'::text), d7(1)
+d1:text | d2:text | d3:text | d4:text | d4:text | d5:text | d5:text | d7:text
+a375kn2.stfalse | a375kn2.st st | a375kn2.st a375kn2.st | false | true | a375kn2.st | st | a375kn2.st
+-- SELECT 1
+
+> insert into t1 values (null) returning v
+v:text
+a375kn2.st
+-- INSERT 0 1
+
+> insert into t2 values (null) returning v
+v:text
+st
+-- INSERT 0 1
+
+> discard plans
+-- DISCARD PLANS
+
+> execute c1('open')
+x:bool
+t
+-- SELECT 1
+
+> select d2(), d3(), d7(1)
+d2:text | d3:text | d7:text
+a375kn2.st st | a375kn2.st st | st
+-- SELECT 1
+
+> alter function d3() cost 7
+-- ALTER FUNCTION
+
+> select d3()
+d3:text
+st st
+-- SELECT 1
+
+> create or replace function d7(n int) returns text language sql volatile as 'select 1; select pg_typeof(''open''::st)::oid::regtype::text'
+-- CREATE FUNCTION
+
+> select d7(1)
+d7:text
+st
+-- SELECT 1
+
+> deallocate all
+-- DEALLOCATE ALL
+
+> drop type a375kn1.st cascade
+-- DROP TYPE
+
+> prepare r1 as select pg_typeof('open'::st)::oid::regtype::text || ('open'::st > 'done'::st) as x
+-- PREPARE
+
+> prepare r2 as select pg_typeof('open'::a375kn2.st)::oid::regtype::text as x
+-- PREPARE
+
+> prepare r3(text) as select $1::st > 'done'::st as x
+-- PREPARE
+
+> prepare r4 as select 'st'::regtype::text as x
+-- PREPARE
+
+> prepare r5(text) as select count(*) from k where s = $1::st
+-- PREPARE
+
+> create domain a375kn2.dm as int check (value > 0)
+-- CREATE DOMAIN
+
+> prepare r6(int) as select $1::dm::int as x
+-- PREPARE
+
+> create function e1() returns text language plpgsql as 'declare a st := ''open''; begin return pg_typeof(a)::oid::regtype::text || '' '' || pg_typeof(''open''::st)::oid::regtype::text; end'
+-- CREATE FUNCTION
+
+> select e1()
+e1:text
+st st
+-- SELECT 1
+
+> create function e2() returns text language sql volatile as 'select 1; select pg_typeof(''open''::st)::oid::regtype::text'
+-- CREATE FUNCTION
+
+> select e2()
+e2:text
+st
+-- SELECT 1
+
+> create function e3() returns bigint language plpgsql as 'begin return (select count(*) from k where s = ''open''::st); end'
+-- CREATE FUNCTION
+
+> select e3()
+e3:int8
+1
+-- SELECT 1
+
+> create function e4() returns bigint language plpgsql as 'declare a st := ''open''; begin return (select count(*) from k where s = a); end'
+-- CREATE FUNCTION
+
+> select e4()
+e4:int8
+1
+-- SELECT 1
+
+> alter type st rename to st_old
+-- ALTER TYPE
+
+> alter domain dm rename to dm_old
+-- ALTER DOMAIN
+
+> execute r1
+x:text
+st_oldfalse
+-- SELECT 1
+
+> execute r2
+x:text
+st_old
+-- SELECT 1
+
+> execute r4
+x:text
+st_old
+-- SELECT 1
+
+> select e1(), e2(), e3()
+e1:text | e2:text | e3:int8
+st_old st_old | st_old | 1
+-- SELECT 1
+
+> create type a375kn2.st as enum ('done', 'open')
+-- CREATE TYPE
+
+> create domain a375kn2.dm as int
+-- CREATE DOMAIN
+
+> execute r1
+x:text
+st_oldfalse
+-- SELECT 1
+
+> execute r2
+x:text
+st_old
+-- SELECT 1
+
+> execute r3('open')
+x:bool
+f
+-- SELECT 1
+
+> execute r4
+x:text
+st_old
+-- SELECT 1
+
+> execute r5('open')
+count:int8
+1
+-- SELECT 1
+
+> execute r6(-1)
+ERROR 23514: value for domain dm_old violates check constraint "dm_check"
+OBJECTS: schema=a375kn2 datatype=dm_old constraint=dm_check
+
+> select e1(), e2(), e3(), e4()
+e1:text | e2:text | e3:int8 | e4:int8
+st_old st_old | st_old | 1 | 1
+-- SELECT 1
+
+> alter table k alter s type st using s::text::st
+-- ALTER TABLE
+
+> execute r5('open')
+count:int8
+1
+-- SELECT 1
+
+> select e3()
+e3:int8
+1
+-- SELECT 1
+
+> select e4()
+ERROR 42883: operator does not exist: st = st_old
+HINT: No operator matches the given name and argument types. You might need to add explicit type casts.
+QUERY: (select count(*) from k where s = a) (at 33)
+CONTEXT: PL/pgSQL function e4() line 1 at RETURN
+
+> execute r1
+x:text
+st_oldfalse
+-- SELECT 1
+
+> select e1()
+e1:text
+st_old st_old
+-- SELECT 1
+
+> create or replace function e4() returns bigint language plpgsql as 'declare a st := ''open''; begin return (select count(*) from k where s = a); end'
+-- CREATE FUNCTION
+
+> select e4()
+e4:int8
+1
+-- SELECT 1
+
+> deallocate all
+-- DEALLOCATE ALL
+
+> create table a375kn2.m (a int)
+-- CREATE TABLE
+
+> create view a375kn2.w as select 1 a
+-- CREATE VIEW
+
+> create function a375kn2.fn() returns int language plpgsql as 'begin return 1; end'
+-- CREATE FUNCTION
+
+> prepare a1 as select pg_typeof('open'::st)::oid::regtype::text as x
+-- PREPARE
+
+> prepare a2 as select pg_typeof('open'::st)::oid::regtype::text as x from (select 1) y left join m on true
+-- PREPARE
+
+> prepare a3 as select pg_typeof('open'::st)::oid::regtype::text as x from w
+-- PREPARE
+
+> prepare a4 as select pg_typeof('open'::st)::oid::regtype::text || fn() as x
+-- PREPARE
+
+> prepare a5 as select pg_typeof('open'::st)::oid::regtype::text as x from (select 1) y left join m on true
+-- PREPARE
+
+> create type a375kn1.st as enum ('x', 'open')
+-- CREATE TYPE
+
+> execute a1
+x:text
+a375kn2.st
+-- SELECT 1
+
+> execute a2
+x:text
+a375kn2.st
+-- SELECT 1
+
+> execute a3
+x:text
+a375kn2.st
+-- SELECT 1
+
+> execute a4
+x:text
+a375kn2.st1
+-- SELECT 1
+
+> alter table m add b int
+-- ALTER TABLE
+
+> execute a1
+x:text
+a375kn2.st
+-- SELECT 1
+
+> execute a2
+x:text
+st
+-- SELECT 1
+
+> execute a3
+x:text
+a375kn2.st
+-- SELECT 1
+
+> execute a4
+x:text
+a375kn2.st1
+-- SELECT 1
+
+> create or replace view w as select 2 a
+-- CREATE VIEW
+
+> execute a1
+x:text
+a375kn2.st
+-- SELECT 1
+
+> execute a3
+x:text
+a375kn2.st
+-- SELECT 1
+
+> execute a4
+x:text
+a375kn2.st1
+-- SELECT 1
+
+> alter function fn() cost 5
+-- ALTER FUNCTION
+
+> execute a1
+x:text
+a375kn2.st
+-- SELECT 1
+
+> execute a4
+x:text
+st1
+-- SELECT 1
+
+> create schema a375kn3
+-- CREATE SCHEMA
+
+> execute a1
+x:text
+st
+-- SELECT 1
+
+> deallocate all
+-- DEALLOCATE ALL
+
+> drop schema a375kn3
+-- DROP SCHEMA
+
+> drop type a375kn1.st
+-- DROP TYPE
+
+> prepare a1 as select pg_typeof('open'::st)::oid::regtype::text as x
+-- PREPARE
+
+> create type a375kn1.st as enum ('x', 'open')
+-- CREATE TYPE
+
+> execute a1
+x:text
+a375kn2.st
+-- SELECT 1
+
+> create operator a375kn2.=== (function = int4eq, leftarg = int, rightarg = int)
+-- CREATE OPERATOR
+
+> execute a1
+x:text
+st
+-- SELECT 1
+
+> deallocate all
+-- DEALLOCATE ALL
+
+> drop type a375kn1.st
+-- DROP TYPE
+
+> prepare a5 as select pg_typeof('open'::st)::oid::regtype::text as x from (select 1) y left join m on true
+-- PREPARE
+
+> create type a375kn1.st as enum ('x', 'open')
+-- CREATE TYPE
+
+> execute a5
+x:text
+a375kn2.st
+-- SELECT 1
+
+> create index on m (a)
+-- CREATE INDEX
+
+> execute a5
+x:text
+st
+-- SELECT 1
+
+> deallocate all
+-- DEALLOCATE ALL
+
+> reset search_path
+-- RESET
+
+> set client_min_messages = warning
+-- SET
+
+> drop schema a375kn1, a375kn2 cascade
+-- DROP SCHEMA
+

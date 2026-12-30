@@ -2466,6 +2466,40 @@ fn parameters_left_without_a_type() {
     s.engine.shutdown();
 }
 
+/// Statements parsed from one text, one of them before a type took the name of the one they mean: each keeps its own meaning, also the
+/// second of a text (which takes the first one's binding) and with values in place of the parameters (plans are kept by the text).
+#[test]
+fn statements_of_one_text_keep_what_their_names_meant() {
+    use tokio_postgres::types::Type;
+    let s = server(AuthMethod::Trust);
+    runtime().block_on(async {
+        let c = s.connect("postgres").await;
+        c.batch_execute("CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE TYPE s2.st AS ENUM ('open', 'done'); CREATE TABLE s2.k (s s2.st); INSERT INTO s2.k VALUES ('open'), ('done'); SET search_path = s1, s2")
+            .await
+            .unwrap();
+        let sql = "SELECT $1::st > 'done'::st, (SELECT count(*) FROM (VALUES ('open'::st), ('done')) v (x) WHERE x >= $1::st)";
+        let prepare = || c.prepare_typed(sql, &[Type::TEXT]);
+        let ask = async |p: &tokio_postgres::Statement| c.query_one(p, &[&"open"]).await.map(|r| (r.get::<_, bool>(0), r.get::<_, i64>(1))).unwrap();
+        let (old, new) = ((false, 2), (true, 1));
+        let first = prepare().await.unwrap();
+        let second = prepare().await.unwrap();
+        assert_eq!(ask(&second).await, old);
+        let third = prepare().await.unwrap();
+        c.batch_execute("CREATE TYPE s1.st AS ENUM ('done', 'open')").await.unwrap();
+        let after = prepare().await.unwrap();
+        // (Past the five custom plans.)
+        for i in 0..8 {
+            assert_eq!(ask(&after).await, new, "parsed after it, {i}");
+            for (p, which) in [(&first, "first"), (&second, "second"), (&third, "third")] {
+                assert_eq!(ask(p).await, old, "the {which}, parsed before it, {i}");
+            }
+            let now = prepare().await.unwrap();
+            assert_eq!(ask(&now).await, new, "parsed now, {i}");
+        }
+    });
+    s.engine.shutdown();
+}
+
 /// A failed transaction still parses and binds its end (a pipelining client's ROLLBACK), and
 /// nothing else.
 #[test]

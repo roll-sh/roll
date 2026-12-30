@@ -257,13 +257,17 @@ fn interval_typmod(mods: &[pb::Node]) -> Result<i32> {
     Ok((range << 16) | prec)
 }
 
-/// Resolve a (possibly qualified) type name without modifiers.
+/// Resolve a (possibly qualified) type name without modifiers. (In a statement that is kept, to what it first meant.)
 pub fn type_from_names(
     cat: &Catalog,
     search_path: &SearchPath,
     parts: &[String],
     loc: i32,
 ) -> Result<(DataType, Option<u32>)> {
+    crate::session::kept_names::meaning(cat, search_path, parts, || type_named(cat, search_path, parts, loc))
+}
+
+fn type_named(cat: &Catalog, search_path: &SearchPath, parts: &[String], loc: i32) -> Result<(DataType, Option<u32>)> {
     let not_found = |n: &str| {
         super::ast::with_pos(
             Error::new(

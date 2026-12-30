@@ -12,6 +12,7 @@ pub mod parse;
 use crate::catalog::{Function, Relation, Table};
 use crate::error::{Error, Frame, PlAt, Result, code};
 use crate::exec::{ExecCtx, Row, collect};
+use crate::session::kept_names::{self, Analysis, DECLARED, KeptNames};
 use crate::sql::binder::{Binder, VarConflict};
 use crate::sql::expr::{Expr, eval};
 use crate::sql::plan::{OutCol, Plan};
@@ -36,10 +37,10 @@ const PG_CALL_FRAME: usize = 2246;
 thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
     static PARSED: RefCell<HashMap<String, Rc<Block>>> = RefCell::new(HashMap::new());
-    static PLANS: RefCell<HashMap<String, Rc<Compiled>>> = RefCell::new(HashMap::new());
+    static PLANS: RefCell<HashMap<String, (Rc<Compiled>, Option<Arc<Analysis>>)>> = RefCell::new(HashMap::new());
     /// `Interp::compile_generic`'s plans of functions' expressions: by (database instance,
-    /// function, expression), with their `plan_fingerprint`.
-    static FN_PLANS: RefCell<HashMap<(u64, u32, usize), (u64, Rc<Compiled>)>> = RefCell::new(HashMap::new());
+    /// function, expression), with their `plan_fingerprint` and what the names of types in them meant.
+    static FN_PLANS: RefCell<HashMap<(u64, u32, usize), (u64, Rc<Compiled>, Option<Arc<Analysis>>)>> = RefCell::new(HashMap::new());
 }
 
 /// The first use of PL/pgSQL in a session loads it, which reserves the `plpgsql.` prefix:
@@ -77,7 +78,18 @@ pub fn validate_function(ctx: &ExecCtx, f: &Function, sql: &str) -> Result<()> {
             f.name
         )));
     }
-    compile_checked(ctx, &f.body, &spec, sql)?;
+    // (What the validator compiled is the function that a call finds, unless that compiles it for something else: a type, a collation or a
+    // trigger.)
+    let names = Arc::<KeptNames>::default();
+    let binding = names.begin(DECLARED, &ctx.catalog(), &ctx.search_path);
+    {
+        let _names = kept_names::keep(Some(binding.clone()));
+        compile_checked(ctx, &f.body, &spec, sql)?;
+    }
+    binding.done(&ctx.catalog(), None);
+    if !names.is_empty() && no_input_collation(f) && !f.args.iter().any(|(_, t)| t.is_polymorphic()) {
+        ctx.sess.pl_names.borrow_mut().insert(names_key(ctx, f, None, None), (Arc::new(f.clone()), names));
+    }
     // (The validator's compile is the one a call without an input collation reuses, its
     // signature with it; a polymorphic function's calls compile for their argument types.)
     if no_input_collation(f) && !f.args.iter().any(|(_, t)| t.is_polymorphic()) {
@@ -217,7 +229,7 @@ fn no_input_collation(f: &Function) -> bool {
 /// Compile a function on its first call (`plpgsql_compile`): an error has the body as its
 /// internal query and says how far compiling got. The scanner's warnings while compiling
 /// say so too.
-fn compile_for_call(ctx: &ExecCtx, f: &Function) -> Result<()> {
+fn compile_for_call(ctx: &ExecCtx, f: &Function, names: &Arc<KeptNames>) -> Result<()> {
     // A call passing an `anyarray` statistics column keeps that pseudo-type: compiled
     // apart (and failing), not from the validated or cached compile.
     if f.args.iter().any(|a| a.1 == DataType::AnyArray) {
@@ -260,11 +272,20 @@ fn compile_for_call(ctx: &ExecCtx, f: &Function) -> Result<()> {
         f.body
     );
     drop(cat);
-    if COMPILED_CLEAN.get(&clean).is_none() {
-        let warned = compile_spec_warned(ctx, f, false)?;
-        if !warned {
+    if let Some(declared) = COMPILED_CLEAN.get(&clean) {
+        names.adopt(DECLARED, &declared);
+    } else {
+        // (Not what this session has known before the others.)
+        let first = names.analysis(DECLARED).is_none();
+        let binding = names.begin(DECLARED, &ctx.catalog(), &ctx.search_path);
+        let warned = {
+            let _names = kept_names::keep(Some(binding.clone()));
+            compile_spec_warned(ctx, f, false)?
+        };
+        binding.done(&ctx.catalog(), None);
+        if !warned && first {
             let bytes = clean.len() + 64;
-            COMPILED_CLEAN.insert(clean, (), bytes);
+            COMPILED_CLEAN.insert(clean, names.analysis(DECLARED), bytes);
         }
     }
     {
@@ -285,8 +306,8 @@ fn compile_spec(ctx: &ExecCtx, f: &Function, pseudo_array: bool) -> Result<()> {
 
 /// Functions (database, catalog version, role, oid, search path, scanner settings, body) whose
 /// compile for a call succeeded without warnings, in any session: another session's first
-/// call of one would compile it alike, so it needn't (`compile_for_call`).
-static COMPILED_CLEAN: crate::lru::Shared<String, ()> =
+/// call of one would compile it alike, so it needn't (`compile_for_call`); with what the types it declares are.
+static COMPILED_CLEAN: crate::lru::Shared<String, Option<Arc<Analysis>>> =
     crate::lru::Shared::new("PL/pgSQL functions compiled", crate::lru::PLAN_CACHE_BYTES / 9);
 
 /// The footprint of `COMPILED_CLEAN` (`lru::footprints`).
@@ -672,6 +693,7 @@ pub fn run_do(ctx: &ExecCtx, body: &str, atomic: bool) -> Result<()> {
     let _g = DepthGuard::enter()?;
     let _own = crate::exec::NoTransitions::enter(ctx);
     let _caller = ctx.sess.still_uses();
+    let _names = kept_names::keep(None);
     let block = parsed(body, "inline_code_block")?;
     ctx.sess.framed(
         Frame::Pl {
@@ -990,6 +1012,38 @@ fn sql_fn_uncounted(ctx: &ExecCtx, f: &Function, stmt: usize, before: Option<f64
     }
 }
 
+/// What `f` is compiled for when it is called so: the types of its arguments, its input collation, the trigger (cached_function_compile).
+fn names_key(ctx: &ExecCtx, f: &Function, coll: Option<&str>, trigger: Option<(u32, &str)>) -> (u64, u32, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    f.args.iter().for_each(|(_, t)| t.oid().hash(&mut h));
+    (coll, trigger).hash(&mut h);
+    (ctx.sess.db.instance, f.oid, h.finish())
+}
+
+/// What the names of types in `f`'s own statements and declarations meant, in this session: until its row changes. `trigger`: what it is
+/// called by.
+fn routine_names(ctx: &ExecCtx, f: &Function, coll: Option<&str>, trigger: Option<(u32, &str)>) -> Arc<KeptNames> {
+    let Some(row) = ctx.with_catalog(|c| c.functions.get(&f.oid).cloned()) else { return Default::default() };
+    let key = names_key(ctx, f, coll, trigger);
+    let mut map = ctx.sess.pl_names.borrow_mut();
+    if let Some((was, names)) = map.get_mut(&key) {
+        // (An equal row in place of it says nothing new: `validate_function` looks at one that is being made.)
+        if Arc::ptr_eq(was, &row) || format!("{was:?}") == format!("{row:?}") {
+            *was = row;
+            return names.clone();
+        }
+    } else if map.len() >= 4096 {
+        map.retain(|_, (_, n)| !n.is_empty());
+        if map.len() >= 4096 {
+            map.clear();
+        }
+    }
+    let names = Arc::<KeptNames>::default();
+    map.insert(key, (row, names.clone()));
+    names
+}
+
 /// cached_plan_cost of a SQL function statement's plan, run over `args`.
 fn sql_fn_cost(ctx: &ExecCtx, args: &[Value], plan: &Arc<Plan>, rtes: usize, custom: bool) -> Result<f64> {
     ctx.with_outer(Rc::new(args.to_vec()), || {
@@ -1166,7 +1220,10 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>, coll: Option<&str>) -
                                 body_at: off,
                                 ..f.clone()
                             };
+                            let names = routine_names(ctx, f, coll, None);
                             let bind = |custom: bool| {
+                                let binding = names.begin(i, &ctx.catalog(), &ctx.search_path);
+                                let _names = kept_names::keep(Some(binding.clone()));
                                 let mut b = Binder::new(ctx, Vec::new());
                                 b.sql_fn_statement = true;
                                 // A custom plan: the arguments are constants, folded while
@@ -1174,6 +1231,7 @@ fn call_sql(ctx: &ExecCtx, f: &Function, args: Vec<Value>, coll: Option<&str>) -
                                 b.fold_args = custom;
                                 let (plan, cols) =
                                     crate::sql::scs::quietly(|| b.bind_sql_fn_statement(&one, &consts))?;
+                                binding.done(&ctx.catalog(), Some(&b.perms));
                                 let rtes = b.hidden_rtes;
                                 Ok((b, plan, cols, rtes))
                             };
@@ -1688,14 +1746,15 @@ fn call_routine(
     }
     let _g = DepthGuard::enter()?;
     let _d = DefinerGuard::enter(ctx, f);
-    compile_for_call(ctx, f)?;
+    let names = routine_names(ctx, f, coll, None);
+    compile_for_call(ctx, f, &names)?;
     let block = parsed(&f.body, &f.name)?;
     ctx.sess.framed(
         Frame::Pl {
             sig: pl_signature(ctx, f),
             at: PlAt::Function,
         },
-        |frame| run_routine(ctx, f, args, atomic, coll, &block, frame),
+        |frame| run_routine(ctx, f, args, atomic, coll, &block, frame, names),
     )
 }
 
@@ -1707,11 +1766,13 @@ fn run_routine(
     coll: Option<&str>,
     block: &Block,
     frame: usize,
+    names: Arc<KeptNames>,
 ) -> Result<Vec<Row>> {
     let mut it = Interp::new(ctx, &f.body, &f.name, f.ret.clone(), f.returns_set);
     it.fn_coll = coll.map(str::to_string);
     it.frame = frame;
     it.fn_oid = f.oid;
+    it.names = names;
     it.atomic = atomic;
     it.read_only = f.volatility != 'v';
     it.labels.push((f.name.clone(), 0, 0));
@@ -2018,14 +2079,15 @@ pub fn call_trigger(ctx: &ExecCtx, f: &Function, t: TriggerCall) -> Result<Optio
 fn call_trigger_in(ctx: &ExecCtx, f: &Function, t: TriggerCall) -> Result<Option<Row>> {
     let _g = DepthGuard::enter()?;
     let _d = DefinerGuard::enter(ctx, f);
-    compile_for_call(ctx, f)?;
+    let names = routine_names(ctx, f, None, Some((t.table.oid, t.name)));
+    compile_for_call(ctx, f, &names)?;
     let block = parsed(&f.body, &f.name)?;
     ctx.sess.framed(
         Frame::Pl {
             sig: pl_signature(ctx, f),
             at: PlAt::Function,
         },
-        |frame| run_trigger(ctx, f, t, &block, frame),
+        |frame| run_trigger(ctx, f, t, &block, frame, names),
     )
 }
 
@@ -2035,10 +2097,12 @@ fn run_trigger(
     t: TriggerCall,
     block: &Block,
     frame: usize,
+    names: Arc<KeptNames>,
 ) -> Result<Option<Row>> {
     let mut it = Interp::new(ctx, &f.body, &f.name, DataType::Trigger, false);
     it.frame = frame;
     it.fn_oid = f.oid;
+    it.names = names;
     it.read_only = f.volatility != 'v';
     it.labels.push((f.name.clone(), 0, 0));
     // NEW and OLD are of the table's own row type, which has no column that was dropped: a stored row
@@ -2189,7 +2253,8 @@ pub fn call_event_trigger(ctx: &ExecCtx, f: &Function, event: &str, tag: &str) -
     with_config(ctx, f, |ctx, f| {
         let _g = DepthGuard::enter()?;
         let _d = DefinerGuard::enter(ctx, f);
-        compile_for_call(ctx, f)?;
+        let names = routine_names(ctx, f, None, None);
+        compile_for_call(ctx, f, &names)?;
         let block = parsed(&f.body, &f.name)?;
         ctx.sess.framed(
             Frame::Pl {
@@ -2200,6 +2265,7 @@ pub fn call_event_trigger(ctx: &ExecCtx, f: &Function, event: &str, tag: &str) -
                 let mut it = Interp::new(ctx, &f.body, &f.name, f.ret.clone(), false);
                 it.frame = frame;
                 it.fn_oid = f.oid;
+                it.names = names;
                 it.read_only = f.volatility != 'v';
                 it.labels.push((f.name.clone(), 0, 0));
                 it.push_var("tg_event", DataType::Text, text(event));
@@ -2355,6 +2421,8 @@ struct Interp<'c, 'a> {
     body_key: String,
     /// A DO block's statements' plan counters (its plans live for its run).
     do_plans: RefCell<HashMap<(u32, u64, usize), crate::session::state::PlPlans>>,
+    /// What the names of types in its statements and declarations meant (`routine_names`; a DO block's are its own).
+    names: Arc<KeptNames>,
     /// This call's generic plans by expression, with the fingerprint of what they were
     /// planned under (`plan_fingerprint`): a loop's statements look theirs up here, not by
     /// formatting `compile_generic`'s key each time.
@@ -2544,6 +2612,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             synced: Cell::new(None),
             body_key,
             do_plans: RefCell::new(HashMap::new()),
+            names: Default::default(),
             memo: RefCell::new(HashMap::new()),
             fn_name: fn_name.to_string(),
             fn_oid: 0,
@@ -2749,7 +2818,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             #[cfg(debug_assertions)]
             if self.with_plans(e.id, |p| p.custom) == 1 {
                 let text = self.lexed(e.id, &e.text)?;
-                if let Compiled::Query { plan: own, .. } = self.bind_text_as(&text, targets, true, true)? {
+                if let Compiled::Query { plan: own, .. } = self.bind_text_as(&text, targets, e.id, true)? {
                     assert!(self.same_as_generic(&own, plan), "custom plan of {:?}", e.text);
                 }
             }
@@ -2762,7 +2831,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             format!("SELECT {}", e.text)
         };
         let text = self.lexed(e.id, &text)?;
-        let custom = self.bind_text_as(&text, targets, true, true)?;
+        let custom = self.bind_text_as(&text, targets, e.id, true)?;
         let mut before = None;
         if let Compiled::Query { plan: own, .. } = &custom {
             before = Some(count(self.plan_cost(own, true)));
@@ -2919,7 +2988,12 @@ impl<'c, 'a> Interp<'c, 'a> {
             return self.compile_generic_keyed(e, stmt, targets, false);
         }
         let hit = match shared {
-            Some(k) => FN_PLANS.with(|m| m.borrow().get(&k).filter(|(f, c)| *f == fp && c.reusable()).map(|(_, c)| c.clone())),
+            Some(k) => FN_PLANS.with(|m| {
+                m.borrow().get(&k).filter(|(f, c, _)| *f == fp && c.reusable()).map(|(_, c, names)| {
+                    self.names.adopt(e.id, names);
+                    c.clone()
+                })
+            }),
             None => self.memo.borrow().get(&e.id).filter(|(f, c)| *f == fp && c.reusable()).map(|(_, c)| c.clone()),
         };
         if let Some(c) = hit {
@@ -2932,7 +3006,7 @@ impl<'c, 'a> Interp<'c, 'a> {
                 if m.len() > 4096 {
                     m.clear();
                 }
-                m.insert(k, (fp, c.clone()));
+                m.insert(k, (fp, c.clone(), self.names.analysis(e.id)));
             }),
             None => {
                 self.memo.borrow_mut().insert(e.id, (fp, c.clone()));
@@ -2949,6 +3023,7 @@ impl<'c, 'a> Interp<'c, 'a> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         sync_key(self.ctx).hash(&mut h);
         self.cx().search_path.hash(&mut h);
+        self.names.fingerprint(&self.cx().catalog(), &self.cx().search_path).hash(&mut h);
         (id, stmt, targets).hash(&mut h);
         for v in &self.vars {
             (&v.ty, &v.coll, v.declared_domain()).hash(&mut h);
@@ -2986,7 +3061,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             .collect();
         let pl_vars: Vec<_> = self.vars.iter().map(|v| (&v.coll, v.declared_domain())).collect();
         let key = format!(
-            "{}#{:?}#{:?}#{}#{}#{}#{:?}#{:?}#{:?}#{:?}#{}#{:?}#{:?}#{:?}#{}",
+            "{}#{:?}#{:?}#{}#{}#{}#{:?}#{:?}#{:?}#{:?}#{}#{:?}#{:?}#{:?}#{}#{}",
             self.body_key,
             // (A DO block's expressions are scanned under the setting it runs with: see
             // `lexed`.)
@@ -3004,9 +3079,11 @@ impl<'c, 'a> Interp<'c, 'a> {
             row_security,
             enrs,
             pl_vars,
-            self.cx().sess.rls_unforced.get()
+            self.cx().sess.rls_unforced.get(),
+            self.names.fingerprint(&cat, &self.cx().search_path)
         );
-        if keep && let Some(c) = PLANS.with(|p| p.borrow().get(&key).filter(|c| c.reusable()).cloned()) {
+        if keep && let Some((c, names)) = PLANS.with(|p| p.borrow().get(&key).filter(|c| c.0.reusable()).cloned()) {
+            self.names.adopt(e.id, &names);
             return Ok(c);
         }
         let text = if stmt {
@@ -3015,7 +3092,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             format!("SELECT {}", e.text)
         };
         let text = self.lexed(e.id, &text)?;
-        let c = Rc::new(self.bind_text(&text, targets, true)?);
+        let c = Rc::new(self.bind_text(&text, targets, e.id)?);
         if !keep {
             return Ok(c);
         }
@@ -3024,7 +3101,7 @@ impl<'c, 'a> Interp<'c, 'a> {
             if p.len() > 1024 {
                 p.clear();
             }
-            p.insert(key, c.clone());
+            p.insert(key, (c.clone(), self.names.analysis(e.id)));
         });
         Ok(c)
     }
@@ -3064,18 +3141,18 @@ impl<'c, 'a> Interp<'c, 'a> {
         &self,
         text: &str,
         targets: Option<&[DataType]>,
-        with_vars: bool,
+        at: usize,
     ) -> Result<Compiled> {
-        self.bind_text_as(text, targets, with_vars, false)
+        self.bind_text_as(text, targets, at, false)
     }
 
-    /// `bind_text`; `consts`: the variables are their current values, as constants (a
+    /// `bind_text` of the expression numbered `at`; `consts`: the variables are their current values, as constants (a
     /// custom plan).
     fn bind_text_as(
         &self,
         text: &str,
         targets: Option<&[DataType]>,
-        with_vars: bool,
+        at: usize,
         consts: bool,
     ) -> Result<Compiled> {
         let stmts = crate::sql::parse::parse(text)?;
@@ -3087,17 +3164,17 @@ impl<'c, 'a> Interp<'c, 'a> {
         }
         let node = stmts.into_iter().next().unwrap().stmt.unwrap();
         let cx = self.cx();
-        let mut b = if with_vars {
-            self.binder(&cx)
-        } else {
-            Binder::new(&cx, Vec::new()).of_trigger()
-        };
+        let mut b = self.binder(&cx);
         if consts {
             let lvl = &mut b.levels[0];
             lvl.params = self.values_as_constants();
             lvl.inline_args = true;
         }
-        bind_node(&mut b, *node, targets)
+        let binding = self.names.begin(at, &cx.catalog(), &cx.search_path);
+        let _names = kept_names::keep(Some(binding.clone()));
+        let c = bind_node(&mut b, *node, targets)?;
+        binding.done(&cx.catalog(), Some(c.perms()));
+        Ok(c)
     }
 
     /// Run a bound query with the current variable values.
@@ -3410,7 +3487,14 @@ impl<'c, 'a> Interp<'c, 'a> {
         }
         // (Declarations are compiled with the function, before any statement of it runs: a
         // block's types don't follow a path its earlier statements set.)
-        resolve_spec(&self.ctx.catalog(), &self.ctx.search_path, t)
+        let cat = self.ctx.catalog();
+        let binding = self.names.begin(DECLARED, &cat, &self.ctx.search_path);
+        let r = {
+            let _names = kept_names::keep(Some(binding.clone()));
+            resolve_spec(&cat, &self.ctx.search_path, t)
+        };
+        binding.done(&cat, None);
+        r
     }
 
     fn declare(&mut self, d: &Decl) -> Result<()> {

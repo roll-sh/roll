@@ -11,6 +11,7 @@ use crate::catalog::{Catalog, ColStats, Function, Index, Operator, Policy, RelSt
 use crate::catalog::acl::ObjAcl;
 use crate::catalog::planepoch::Named;
 use crate::sql::binder::BoundQuery;
+use crate::sql::binder::perms::Perms;
 use crate::txn::locks::LockMode;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -72,36 +73,59 @@ impl Rel {
 }
 
 /// A plan's invalidation items at one catalog version.
-pub(super) struct Deps {
+pub(crate) struct Deps {
     rels: Vec<(u32, Rel)>,
     funcs: Vec<(u32, Option<Arc<Function>>)>,
+    every: Arc<Every>,
+}
+
+/// What every plan goes by.
+struct Every {
     schemas: BTreeMap<u32, Schema>,
     operators: Vec<Arc<Operator>>,
+}
+
+impl Every {
+    fn same(&self, cat: &Catalog) -> bool {
+        self.schemas == cat.schemas && self.operators.len() == cat.operators.len() && self.operators.iter().zip(cat.operators.values()).all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
+    /// `cat`'s: the ones asked for last, while they are the same.
+    fn of(cat: &Catalog) -> Arc<Every> {
+        thread_local!(static LAST: std::cell::RefCell<Option<Arc<Every>>> = const { std::cell::RefCell::new(None) });
+        LAST.with_borrow_mut(|l| match l {
+            Some(e) if e.same(cat) => e.clone(),
+            _ => l.insert(Arc::new(Every { schemas: cat.schemas.clone(), operators: cat.operators.values().cloned().collect() })).clone(),
+        })
+    }
 }
 
 impl Deps {
     /// `b`'s, in catalog `cat`: the relations it locks (its range table's, the views'
     /// included, and the indexes it scans), the functions it calls or planning ran.
     pub(super) fn of(cat: &Catalog, b: &BoundQuery) -> Deps {
-        let mut rels: Vec<u32> = b.perms.locks.iter().map(|(o, _)| *o).chain(b.perms.rels.iter().map(|r| r.oid)).collect();
+        Deps::of_perms(cat, &b.perms, b.procs.calls.iter().flat_map(|c| c.calls.iter().map(|(f, ..)| *f)))
+    }
+
+    /// `of` a plan with `perms`; `ran`: the functions planning ran.
+    pub(super) fn of_perms(cat: &Catalog, perms: &Perms, ran: impl IntoIterator<Item = u32>) -> Deps {
+        let mut rels: Vec<u32> = perms.locks.iter().map(|(o, _)| *o).chain(perms.rels.iter().map(|r| r.oid)).collect();
         rels.sort_unstable();
         rels.dedup();
-        let mut funcs: Vec<u32> = b.perms.funcs.clone();
-        funcs.extend(b.procs.calls.iter().flat_map(|c| c.calls.iter().map(|(f, ..)| *f)));
+        let mut funcs: Vec<u32> = perms.funcs.clone();
+        funcs.extend(ran);
         funcs.sort_unstable();
         funcs.dedup();
         Deps {
             rels: rels.into_iter().map(|o| (o, Rel::of(cat, o))).collect(),
             funcs: funcs.into_iter().map(|f| (f, cat.functions.get(&f).cloned())).collect(),
-            schemas: cat.schemas.clone(),
-            operators: cat.operators.values().cloned().collect(),
+            every: Every::of(cat),
         }
     }
 
     /// Whether a plan with these items is still valid in catalog `cat`.
     pub(super) fn hold(&self, cat: &Catalog) -> bool {
-        self.schemas == cat.schemas
-            && same_all(&self.operators, &cat.operators.values().cloned().collect::<Vec<_>>())
+        self.every.same(cat)
             && self.funcs.iter().all(|(f, d)| same(d, &cat.functions.get(f).cloned()))
             && self.rels.iter().all(|(o, r)| r.same(&Rel::of(cat, *o)))
     }
