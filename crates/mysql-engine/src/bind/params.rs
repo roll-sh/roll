@@ -138,8 +138,24 @@ impl Binder<'_> {
         self.described.insert(n, ty);
     }
 
-    /// Parameter `n`, now that its type is known.
+    /// Parameter `n`, now that its type is known. A new table's column isn't of the value that was sent, but of the type that a
+    /// parameter has which takes such a value, and may be NULL.
     pub(super) fn parameter(&mut self, at: ast::Span, n: u32, want: &Type, sits: Sits) -> Bound<Expr> {
+        let e = self.sent(at, n, want, sits)?;
+        if !self.makes_columns {
+            return Ok(e);
+        }
+        let ty = match e.ty.kind {
+            _ if want.is_temporal() => want.clone(),
+            _ if e.ty.is_integer() => whole(e.ty.unsigned && !matches!(self.params.get(n as usize), Some((Value::Int(_), _)))),
+            Kind::Decimal => exact(),
+            _ if e.ty.is_string() || e.ty.kind == Kind::Null => self.text_type(),
+            _ => e.ty.clone(),
+        };
+        Ok(Expr { ty, nullable: true, ..e })
+    }
+
+    fn sent(&mut self, at: ast::Span, n: u32, want: &Type, sits: Sits) -> Bound<Expr> {
         self.says(n, want);
         let Some((v, ty)) = self.params.get(n as usize) else {
             if self.settings.executes == PREPARE {

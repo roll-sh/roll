@@ -1,0 +1,50 @@
+-- What is wrong with a change whatever is sent for it is said when it's prepared; what may be right by then, when it runs.
+CREATE TABLE t (id INT PRIMARY KEY, g INT, z INT, d DATE, v VARCHAR(9));
+CREATE TABLE r (id INT, g INT);
+CREATE TABLE need (a INT, b INT NOT NULL);
+CREATE VIEW part AS SELECT a FROM need;
+CREATE VIEW sums AS SELECT g, SUM(z) s FROM t GROUP BY g;
+INSERT INTO t VALUES (1, 1, 1, '2024-01-01', 'a');
+SET @one = 1, @x = 'x';
+PREPARE p FROM 'INSERT INTO nosuch VALUES (?)';
+PREPARE p FROM 'INSERT INTO r (id, nosuch) VALUES (?, 1)';
+PREPARE p FROM 'INSERT INTO r VALUES (?)';
+PREPARE p FROM 'INSERT INTO r (id, id) VALUES (?, ?)';
+PREPARE p FROM 'INSERT INTO r SELECT COUNT(*), t.g FROM t WHERE t.g = ?';
+PREPARE p FROM 'INSERT INTO r SELECT z, COUNT(*) FROM t WHERE id > ? GROUP BY g';
+PREPARE p FROM 'INSERT INTO r VALUES (?, 1) ON DUPLICATE KEY UPDATE nosuch = 1';
+PREPARE p FROM 'REPLACE INTO nosuch SELECT * FROM t WHERE id = ?';
+PREPARE p FROM 'UPDATE t SET nosuch = 1 WHERE id = ?';
+PREPARE p FROM 'UPDATE t SET g = ? WHERE nosuch = 1';
+PREPARE p FROM 'UPDATE t SET g = NOSUCH(?)';
+PREPARE p FROM 'UPDATE t, r SET id = ?';
+PREPARE p FROM 'UPDATE sums SET s = ?';
+PREPARE p FROM 'UPDATE t SET g = (SELECT 1, 2) WHERE id = ?';
+PREPARE p FROM 'UPDATE t SET g = ? WHERE id = (SELECT MAX(id) FROM t)';
+PREPARE p FROM 'DELETE FROM nosuch WHERE id = ?';
+PREPARE p FROM 'DELETE FROM t WHERE SUM(g) > ?';
+PREPARE p FROM 'DELETE r FROM t WHERE id = ?';
+PREPARE p FROM 'CREATE TABLE made SELECT nosuch FROM t WHERE id = ?';
+-- Without a parameter as well.
+PREPARE p FROM 'DELETE FROM nosuch';
+PREPARE p FROM 'UPDATE t SET nosuch = 1';
+PREPARE p FROM 'INSERT INTO r VALUES (1)';
+-- Nothing is prepared then.
+EXECUTE p USING @one;
+-- These may run by then, or not: a variable's value, a lock, a row that isn't there.
+PREPARE p FROM 'UPDATE t SET z = 2 WHERE d <> @x';
+EXECUTE p;
+SET @x = '2023-01-01';
+EXECUTE p;
+PREPARE p FROM 'INSERT INTO part (a) VALUES (?)';
+EXECUTE p USING @one;
+PREPARE p FROM 'UPDATE t SET g = 1/0 WHERE id = ?';
+SET @none = 7;
+EXECUTE p USING @none;
+EXECUTE p USING @one;
+LOCK TABLES t READ;
+PREPARE p FROM 'UPDATE t SET z = ? WHERE id = 1';
+EXECUTE p USING @one;
+UNLOCK TABLES;
+EXECUTE p USING @one;
+SELECT * FROM t;

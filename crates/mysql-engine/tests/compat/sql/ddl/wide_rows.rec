@@ -1,0 +1,53 @@
+>>> ca83e921 s1 CREATE TABLE a (v VARBINARY(65533) NOT NULL)
+  ok 0
+>>> d4a7cc77 s1 CREATE TABLE b (v VARBINARY(65534) NOT NULL)
+  error 1118 42000 Row size too large. The maximum row size for the used table type, not counting BLOBs, is 65535. This includes storage overhead, check the manual. You have to change some columns to TEXT or BLOBs
+>>> 86ede550 s1 CREATE TABLE b (v VARBINARY(65533))
+  error 1118 42000 Row size too large. The maximum row size for the used table type, not counting BLOBs, is 65535. This includes storage overhead, check the manual. You have to change some columns to TEXT or BLOBs
+>>> d450a164 s1 CREATE TABLE b (v VARCHAR(16383) NOT NULL, w VARCHAR(10))
+  error 1118 42000 Row size too large. The maximum row size for the used table type, not counting BLOBs, is 65535. This includes storage overhead, check the manual. You have to change some columns to TEXT or BLOBs
+>>> b92d806e s1 CREATE TABLE n1 (a TINYINT NOT NULL, b SMALLINT NOT NULL, c MEDIUMINT NOT NULL, d INT NOT NULL, e BI
+  ok 0
+>>> 25658c32 s1 CREATE TABLE n2 (a TINYINT NOT NULL, b SMALLINT NOT NULL, c MEDIUMINT NOT NULL, d INT NOT NULL, e BI
+  error 1118 42000 Row size too large. The maximum row size for the used table type, not counting BLOBs, is 65535. This includes storage overhead, check the manual. You have to change some columns to TEXT or BLOBs
+>>> 6d9ad82b s1 CREATE TABLE t1 (a DATE NOT NULL, b TIME NOT NULL, c TIME(3) NOT NULL, d DATETIME NOT NULL, e DATETI
+  ok 0
+>>> 4fe222e5 s1 CREATE TABLE t2 (a DATE NOT NULL, b TIME NOT NULL, c TIME(3) NOT NULL, d DATETIME NOT NULL, e DATETI
+  error 1118 42000 Row size too large. The maximum row size for the used table type, not counting BLOBs, is 65535. This includes storage overhead, check the manual. You have to change some columns to TEXT or BLOBs
+>>> 3dc8fab4 s1 CREATE TABLE s1 (a CHAR(10) NOT NULL, b BINARY(16) NOT NULL, c VARCHAR(63) NOT NULL, d VARCHAR(64) N
+  ok 0
+>>> eda23bf0 s1 CREATE TABLE s2 (a CHAR(10) NOT NULL, b BINARY(16) NOT NULL, c VARCHAR(63) NOT NULL, d VARCHAR(64) N
+  error 1118 42000 Row size too large. The maximum row size for the used table type, not counting BLOBs, is 65535. This includes storage overhead, check the manual. You have to change some columns to TEXT or BLOBs
+>>> d936281a s1 CREATE TABLE x1 (a TINYTEXT NOT NULL, b TEXT NOT NULL, c MEDIUMTEXT NOT NULL, d LONGTEXT NOT NULL, e
+  ok 0
+>>> 7350f575 s1 CREATE TABLE x2 (a TINYTEXT NOT NULL, b TEXT NOT NULL, c MEDIUMTEXT NOT NULL, d LONGTEXT NOT NULL, e
+  error 1118 42000 Row size too large. The maximum row size for the used table type, not counting BLOBs, is 65535. This includes storage overhead, check the manual. You have to change some columns to TEXT or BLOBs
+>>> 71b37c9a s1 CREATE TABLE u1 (a INT, b INT, c INT, d INT, e INT, f INT, g INT, h INT, i INT AS (a) VIRTUAL, v VAR
+  ok 0
+>>> b216ed58 s1 CREATE TABLE u2 (a INT, b INT, c INT, d INT, e INT, f INT, g INT, h INT, i INT AS (a) VIRTUAL, v VAR
+  error 1118 42000 Row size too large. The maximum row size for the used table type, not counting BLOBs, is 65535. This includes storage overhead, check the manual. You have to change some columns to TEXT or BLOBs
+>>> 17734121 s1 CREATE TABLE z (id INT NOT NULL PRIMARY KEY, a VARCHAR(8000) NOT NULL, b VARCHAR(8000) NOT NULL)
+  ok 0
+>>> c7e59c5a s1 ALTER TABLE z ADD c VARCHAR(400) NOT NULL
+  error 1118 42000 Row size too large. The maximum row size for the used table type, not counting BLOBs, is 65535. This includes storage overhead, check the manual. You have to change some columns to TEXT or BLOBs
+>>> 06b6cdc3 s1 ALTER TABLE z ADD c VARCHAR(300) NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 7fe594c8 s1 ALTER TABLE z MODIFY a VARCHAR(16000) NOT NULL
+  error 1118 42000 Row size too large. The maximum row size for the used table type, not counting BLOBs, is 65535. This includes storage overhead, check the manual. You have to change some columns to TEXT or BLOBs
+>>> 8810ac9a s1 ALTER TABLE z MODIFY a TEXT NOT NULL, ADD d VARCHAR(7000) NOT NULL
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 04e11394 s1 CREATE TABLE q SELECT z.a, z.b, y.b c, y.d FROM z, z y
+  error 1118 42000 Row size too large. The maximum row size for the used table type, not counting BLOBs, is 65535. This includes storage overhead, check the manual. You have to change some columns to TEXT or BLOBs
+>>> ce06cdf1 s1 CREATE TEMPORARY TABLE tt (a VARCHAR(16383), b VARCHAR(16383))
+  error 1118 42000 Row size too large. The maximum row size for the used table type, not counting BLOBs, is 65535. This includes storage overhead, check the manual. You have to change some columns to TEXT or BLOBs
+>>> 7d9a78fe s1 SHOW TABLES
+# Tables_in_test var_string(256) charset 255 not_null binary no_default_value
+  = Tables_in_test
+  a
+  n1
+  s1
+  t1
+  u1
+  x1
+  z
+  rows 7

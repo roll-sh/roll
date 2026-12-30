@@ -1,0 +1,99 @@
+>>> cfd7c99c s1 CREATE TABLE t (id INT PRIMARY KEY, g INT, z INT, d DATE, v VARCHAR(9))
+  ok 0
+>>> 0209ff8d s1 CREATE TABLE r (id INT, g INT)
+  ok 0
+>>> 30691e4c s1 CREATE TABLE need (a INT, b INT NOT NULL)
+  ok 0
+>>> 6259b671 s1 CREATE VIEW part AS SELECT a FROM need
+  ok 0
+>>> d5e4ebbe s1 CREATE VIEW sums AS SELECT g, SUM(z) s FROM t GROUP BY g
+  ok 0
+>>> a3026c2c s1 INSERT INTO t VALUES (1, 1, 1, '2024-01-01', 'a')
+  ok 1
+>>> 81608037 s1 SET @one = 1, @x = 'x'
+  ok 0
+>>> 11843514 s1 PREPARE p FROM 'INSERT INTO nosuch VALUES (?)'
+  error 1146 42S02 Table 'test.nosuch' doesn't exist
+>>> aee5c1bd s1 PREPARE p FROM 'INSERT INTO r (id, nosuch) VALUES (?, 1)'
+  error 1054 42S22 Unknown column 'nosuch' in 'field list'
+>>> 11605f88 s1 PREPARE p FROM 'INSERT INTO r VALUES (?)'
+  error 1136 21S01 Column count doesn't match value count at row 1
+>>> 7d184132 s1 PREPARE p FROM 'INSERT INTO r (id, id) VALUES (?, ?)'
+  error 1110 42000 Column 'id' specified twice
+>>> 458b2785 s1 PREPARE p FROM 'INSERT INTO r SELECT COUNT(*), t.g FROM t WHERE t.g = ?'
+  error 1140 42000 In aggregated query without GROUP BY, expression #2 of SELECT list contains nonaggregated column 'test.t.g'; this is incompatible with sql_mode=only_full_group_by
+>>> f5e8d286 s1 PREPARE p FROM 'INSERT INTO r SELECT z, COUNT(*) FROM t WHERE id > ? GROUP BY g'
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.z' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> a4d7c7a3 s1 PREPARE p FROM 'INSERT INTO r VALUES (?, 1) ON DUPLICATE KEY UPDATE nosuch = 1'
+  error 1054 42S22 Unknown column 'nosuch' in 'field list'
+>>> 5e9fe4c7 s1 PREPARE p FROM 'REPLACE INTO nosuch SELECT * FROM t WHERE id = ?'
+  error 1146 42S02 Table 'test.nosuch' doesn't exist
+>>> be0f8190 s1 PREPARE p FROM 'UPDATE t SET nosuch = 1 WHERE id = ?'
+  error 1054 42S22 Unknown column 'nosuch' in 'field list'
+>>> ceb0d03c s1 PREPARE p FROM 'UPDATE t SET g = ? WHERE nosuch = 1'
+  error 1054 42S22 Unknown column 'nosuch' in 'where clause'
+>>> 2efe48d0 s1 PREPARE p FROM 'UPDATE t SET g = NOSUCH(?)'
+  error 1305 42000 FUNCTION test.NOSUCH does not exist
+>>> 62f77bed s1 PREPARE p FROM 'UPDATE t, r SET id = ?'
+  error 1052 23000 Column 'id' in field list is ambiguous
+>>> f088352d s1 PREPARE p FROM 'UPDATE sums SET s = ?'
+  error 1288 HY000 The target table sums of the UPDATE is not updatable
+>>> a7450ea6 s1 PREPARE p FROM 'UPDATE t SET g = (SELECT 1, 2) WHERE id = ?'
+  error 1241 21000 Operand should contain 1 column(s)
+>>> 18b6f7e9 s1 PREPARE p FROM 'UPDATE t SET g = ? WHERE id = (SELECT MAX(id) FROM t)'
+  error 1093 HY000 You can't specify target table 't' for update in FROM clause
+>>> 02c4d5b8 s1 PREPARE p FROM 'DELETE FROM nosuch WHERE id = ?'
+  error 1146 42S02 Table 'test.nosuch' doesn't exist
+>>> 3011e6ed s1 PREPARE p FROM 'DELETE FROM t WHERE SUM(g) > ?'
+  error 1111 HY000 Invalid use of group function
+>>> 6deedf3c s1 PREPARE p FROM 'DELETE r FROM t WHERE id = ?'
+  error 1109 42S02 Unknown table 'r' in MULTI DELETE
+>>> b6e03ac4 s1 PREPARE p FROM 'CREATE TABLE made SELECT nosuch FROM t WHERE id = ?'
+  error 1054 42S22 Unknown column 'nosuch' in 'field list'
+>>> 6d408468 s1 PREPARE p FROM 'DELETE FROM nosuch'
+  error 1146 42S02 Table 'test.nosuch' doesn't exist
+>>> 38208d10 s1 PREPARE p FROM 'UPDATE t SET nosuch = 1'
+  error 1054 42S22 Unknown column 'nosuch' in 'field list'
+>>> 14480ea6 s1 PREPARE p FROM 'INSERT INTO r VALUES (1)'
+  error 1136 21S01 Column count doesn't match value count at row 1
+>>> 1bbeb6f1 s1 EXECUTE p USING @one
+  error 1243 HY000 Unknown prepared statement handler (p) given to EXECUTE
+>>> 2aad8948 s1 PREPARE p FROM 'UPDATE t SET z = 2 WHERE d <> @x'
+  ok 0 Statement prepared
+>>> c852f0f3 s1 EXECUTE p
+  error 1292 22007 Incorrect date value: 'x' for column 'd' at row 1
+>>> 796c92c8 s1 SET @x = '2023-01-01'
+  ok 0
+>>> c752ef60 s1 EXECUTE p
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> b80b446b s1 PREPARE p FROM 'INSERT INTO part (a) VALUES (?)'
+  ok 0 Statement prepared
+>>> 1abeb55e s1 EXECUTE p USING @one
+  error 1423 HY000 Field of view 'test.part' underlying table doesn't have a default value
+>>> 27d89e5c s1 PREPARE p FROM 'UPDATE t SET g = 1/0 WHERE id = ?'
+  ok 0 Statement prepared
+>>> 3926f358 s1 SET @none = 7
+  ok 0
+>>> f091d1a5 s1 EXECUTE p USING @none
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 0
+>>> 19beb3cb s1 EXECUTE p USING @one
+  error 1365 22012 Division by 0
+>>> e34daf70 s1 LOCK TABLES t READ
+  ok 0
+>>> 0674dafc s1 PREPARE p FROM 'UPDATE t SET z = ? WHERE id = 1'
+  ok 0 Statement prepared
+>>> 18beb238 s1 EXECUTE p USING @one
+  error 1099 HY000 Table 't' was locked with a READ lock and can't be updated
+>>> 5170328d s1 UNLOCK TABLES
+  ok 0
+>>> 1fbebd3d s1 EXECUTE p USING @one
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a744bffe s1 SELECT * FROM t
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+# g long(11) charset 63 from test.t
+# z long(11) charset 63 from test.t
+# d date(10) charset 63 binary from test.t
+# v var_string(36) charset 255 from test.t
+  = id | g | z | d | v
+  1 | 1 | 1 | 2024-01-01 | a
+  rows 1
