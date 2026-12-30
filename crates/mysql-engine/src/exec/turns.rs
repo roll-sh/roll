@@ -516,7 +516,7 @@ mod tests {
     }
 
     /// Whoever is chosen is who would be if all were looked at; and with as many as a node has connections it's found at once. (When all of
-    /// them were looked at, each place given back took 10 ms.)
+    /// them were looked at, each place given back took a millisecond.)
     #[test]
     fn the_next_one_is_found_among_many() {
         // (Not as a task of tokio's, which is told to wait after so many answers, whatever is there.)

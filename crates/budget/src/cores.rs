@@ -2198,8 +2198,8 @@ mod tests {
         assert!(largest - least <= 30, "the large one had {} ms, the others {least} to {largest}", had[0]);
     }
 
-    /// As many may wait as a node has connections: who is next is found at once all the same. (When all of them were looked at, 2,000
-    /// choices took a debug build minutes.)
+    /// As many may wait as a node has connections: who is next is found at once all the same. (When all of them were looked at, one
+    /// choice among 50,000 took 8 to 13 ms.)
     #[test]
     fn who_is_next_is_found_among_many() {
         for each_a_customer in [true, false] {
