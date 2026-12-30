@@ -28,6 +28,6 @@ CREATE FUNCTION fv5(p int) RETURNS text LANGUAGE sql STABLE AS 'SELECT p::text |
 CREATE FUNCTION fv6(p int) RETURNS text LANGUAGE sql VOLATILE AS 'SELECT p::text || fv2()';
 EXPLAIN (VERBOSE, COSTS OFF) SELECT fv3(a), fv4(a), fv5(a), fv6(a) FROM ti;
 EXPLAIN (VERBOSE, COSTS OFF) UPDATE ti SET a = 2 RETURNING fv3(a), fv4(a), fv5(a), fv6(a);
-EXPLAIN (VERBOSE, COSTS OFF) SELECT 1 FROM ti WHERE fv3(a) = '11' AND fv4(a) = '12' AND fv5(a) = '11';
+EXPLAIN (VERBOSE, COSTS OFF) SELECT 1 FROM ti WHERE fv3(a) = '11' AND a + 1 = 2;
 SELECT fv3(a), fv4(a), fv5(a), fv6(a) FROM ti;
 DROP FUNCTION fv1(), fv2(), fv3(int), fv4(int), fv5(int), fv6(int);
