@@ -1856,7 +1856,10 @@ impl<'a> ExecCtx<'a> {
     /// Function `f` of a portal's plan as it is by now, if another session has replaced it since the Bind and the transaction has heard
     /// of that (`TxnState::heard_since`). None: `f`. (Whose rights and which settings it runs with: `Started::called_as`.)
     pub fn heard_function(&self, f: &Arc<crate::catalog::Function>) -> Result<Option<Arc<crate::catalog::Function>>> {
-        let Some(bound) = self.sess.bodies_anew.get() else { return Ok(None) };
+        if let Some(now) = self.function_changed_hands(f)? {
+            return Ok(Some(now));
+        }
+        let Some(bound) = self.calls_anew() else { return Ok(None) };
         let knew = self.sess.knew.borrow();
         let txn = self.txn.borrow();
         match &*knew {
@@ -1879,9 +1882,37 @@ impl<'a> ExecCtx<'a> {
         }
     }
 
+    /// Function `f`, called in a function's body or by a trigger, as that call runs it, if that is another (`Started::called_within`).
+    /// (Not what the transaction itself has made of it. Nor in a function that runs as its owner: the caller is that one there.)
+    pub fn called_within(&self, f: &Arc<crate::catalog::Function>) -> Option<Arc<crate::catalog::Function>> {
+        let plain = !f.security_definer && f.config.is_empty();
+        if plain || !self.sess.definer.borrow().is_empty() || self.txn.borrow().own_function(f.oid).is_some() {
+            return None;
+        }
+        self.sess.started.borrow().called_within(f)
+    }
+
+    /// Whether the plan's own calls run, of a portal's statement whose catalog has changed since its Bind.
+    pub fn calls_anew(&self) -> Option<u64> {
+        self.sess.bodies_anew.get().filter(|_| self.sess.within.get() == 0)
+    }
+
+    /// Function `f` of such a plan, or of a cursor's, as it is now, if it ran as its owner and has another now, or runs as the caller.
+    pub fn function_changed_hands(&self, f: &Arc<crate::catalog::Function>) -> Result<Option<Arc<crate::catalog::Function>>> {
+        let asks = || self.calls_anew().is_some() || self.sess.runs_on.get() == Some(self.sess.within.get());
+        if !f.security_definer || !asks() {
+            return Ok(None);
+        }
+        match self.txn.borrow().present_function(f.oid) {
+            Some(now) if now.security_definer && now.owner == f.owner => Ok(None),
+            Some(now) => Ok(Some(now)),
+            None => Err(crate::error::internal(format!("cache lookup failed for function {}", f.oid))),
+        }
+    }
+
     /// Function `f`, found for a call that is bound now, as the call runs it (`SessionState::functions_as`).
     pub fn function_to_call(&self, f: Arc<crate::catalog::Function>) -> Arc<crate::catalog::Function> {
-        match &*self.sess.functions_as.borrow() {
+        match self.sess.functions_as.borrow().as_ref().filter(|_| self.sess.within.get() == 0) {
             Some((was, started)) => was.functions.get(&f.oid).map_or_else(|| f.clone(), |was| started.called_as(was, &f)),
             None => f,
         }

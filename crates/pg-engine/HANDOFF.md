@@ -49942,8 +49942,10 @@ their calls (`SessionState::bodies_anew`). A function another session has replac
 at once: what was inlined or folded at the Bind stays, a call runs the new one, or fails if it is gone; only an aggregate's functions, inlined in our plan, make it anew
 (`aggregates_run_as_bound`). What a replaced function runs as is told by `plandeps::Started`, call by call as 18.6 sets them up. **Open:** 18.6 hears
 of others' changes in the middle of a run too (a first call of a PL/pgSQL function locks catalogs), we at the statement's own locks: another session's replacement can show one statement later. **On purpose otherwise:** as a statement that writes
-starts, 18.6 has heard of others' changes or not, as its caches and locks have it: what a replaced function runs as is what the transaction knew before (`Started`, `SessionState::functions_as`
-for a plan made anew); a function whose owner has changed runs as its present owner. The default of a column that the
+starts, 18.6 has heard of others' changes or not, as its caches and locks have it: what a replaced function runs as is what the transaction knew before (`Started`; `SessionState::functions_as`
+for a plan made anew). Where it had neither SECURITY DEFINER nor SET then, that is the caller, under the caller's settings, also for what a function's body calls (`ExecCtx::called_within`), but not there for a
+function the transaction changed itself, nor within a function that runs as its owner. (A caller may have more rights than the owner: 18.6 does so for a SELECT and an INSERT.) One that ran
+as its owner is looked up at each call, by its present definition (`ExecCtx::function_changed_hands`), a cursor's too: as its present owner, or no longer as one. The default of a column that the
 transaction itself changes or drops between Bind and Execute is the new one here, 18.6 uses the Bind's. The written table's
 CHECKs, generated columns and trigger conditions 18.6 plans as the statement starts to run: all that their functions read is left to the call then (`Binder::planned_as_run`).
 A stable expression in a one-row FROM item isn't folded (golden a364_stable_in_from). Also open, older:

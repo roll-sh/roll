@@ -10415,15 +10415,8 @@ impl Binder<'_, '_> {
             }) => {
                 // A body run when called (`PlCall`) plans itself; one without arguments always
                 // takes its generic plan (no ParamListInfo: choose_custom_plan).
-                fn runs_when_called(p: &Plan) -> bool {
-                    match p {
-                        Plan::PlCall { .. } => true,
-                        Plan::Project { input, .. } | Plan::Limit { input, .. } => runs_when_called(input),
-                        _ => false,
-                    }
-                }
                 let custom = place
-                    .filter(|_| f.language == "sql" && !runs_when_called(&plan))
+                    .filter(|_| f.language == "sql" && !plan.read_when_called())
                     .map(|(place, args)| {
                         Arc::new(crate::sql::plan::SqlFnCustom {
                             func: Arc::new(f.clone()),

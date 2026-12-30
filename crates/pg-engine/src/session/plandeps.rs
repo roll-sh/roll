@@ -197,7 +197,14 @@ pub(super) fn runs_as_bound(was: &Catalog, now: &Catalog, b: &BoundQuery, own: O
             && trigs.iter().all(|t| same(&was.functions.get(&t.function).cloned(), &now.functions.get(&t.function).cloned()))
             && was.referencing_fks(o).iter().map(|(t, c)| (t.oid, c.oid)).eq(now.referencing_fks(o).iter().map(|(t, c)| (t.oid, c.oid)))
     };
-    written.is_empty() || all_same(&was.domains, &now.domains, None) && (!b.procs.rules_call || was.functions.ptr_eq(&now.functions)) && written.iter().all(|o| starts_with(*o))
+    // (Of a column that is an array or a row, any may be in it.)
+    let domains = || {
+        let columns = || written.iter().filter_map(|o| was.tables.get(o)).flat_map(|t| t.columns.iter().filter(|c| !c.dropped));
+        let plain = columns().all(|c| c.ty.elem().is_none() && c.ty.row_oid().is_none());
+        let used = columns().filter_map(|c| c.domain).flat_map(|d| std::iter::successors(Some(d), |d| was.domains.get(d).and_then(|d| d.parent)));
+        plain && used.into_iter().all(|d| same(&was.domains.get(&d).cloned(), &now.domains.get(&d).cloned())) || all_same(&was.domains, &now.domains, None)
+    };
+    written.is_empty() || domains() && (!b.procs.rules_call || was.functions.ptr_eq(&now.functions)) && written.iter().all(|o| starts_with(*o))
 }
 
 /// Whether what the aggregates of a portal's plan `b` run is over `now` as it was. (It is in our plan, inlined too; 18.6 calls their functions,
@@ -212,26 +219,46 @@ pub(super) fn aggregates_run_as_bound(was: &Catalog, now: &Catalog, b: &BoundQue
 /// other sessions' changes or not, as its caches and the locks it holds have it: here it has what it knew before.
 #[derive(Clone, Default)]
 pub struct Started {
-    /// Of a statement that writes: the catalog the transaction knew as it began, if that is newer than the Bind's.
+    /// The Bind's catalog.
+    bound: Option<Arc<Catalog>>,
+    /// The one the transaction knew as the statement began to run, if that is newer.
     began: Option<Arc<Catalog>>,
+    writes: bool,
 }
 
 impl Started {
-    /// The start of a statement bound over the catalog of version `over`, which writes.
-    pub(super) fn of(over: u64, txn: &crate::txn::Txn) -> Started {
-        Started { began: txn.heard_since(over).cloned() }
+    /// The start of a statement bound over `was`.
+    pub(super) fn of(was: &Arc<Catalog>, writes: bool, txn: &crate::txn::Txn) -> Started {
+        Started { bound: Some(was.clone()), began: txn.heard_since(was.version).cloned(), writes }
     }
 
-    /// Function `now`, called where the plan has `f`. One that had SECURITY DEFINER or a SET clause as the call was set up is looked up
-    /// at the call, with its rights, owner and settings. Any other runs its body as it is by now, but as the caller and under the
-    /// caller's settings, whatever the function says by now.
+    /// The same where the catalog is still `was`.
+    pub(super) fn unmoved(was: &Arc<Catalog>, writes: bool) -> Started {
+        Started { bound: Some(was.clone()), began: None, writes }
+    }
+
+    /// Function `now`, called where the plan has `f`.
     pub fn called_as(&self, f: &Function, now: &Arc<Function>) -> Arc<Function> {
-        let then = self.began.as_ref().and_then(|c| c.functions.get(&f.oid)).map_or(f, |then| then);
-        let looked_up = then.security_definer || !then.config.is_empty();
-        match looked_up || !now.security_definer && now.config.is_empty() {
-            true => now.clone(),
-            false => Arc::new(Function { security_definer: false, config: Vec::new(), ..(**now).clone() }),
-        }
+        let began = self.began.as_ref().filter(|_| self.writes);
+        as_set_up(began.and_then(|c| c.functions.get(&f.oid)).map_or(f, |then| then), now)
+    }
+
+    /// Function `now`, called by what is bound while the statement runs (in a function's body, a partition's trigger), if that isn't it.
+    pub fn called_within(&self, now: &Arc<Function>) -> Option<Arc<Function>> {
+        let known = |c: &Option<Arc<Catalog>>| c.as_ref().and_then(|c| c.functions.get(&now.oid)).cloned();
+        let f = as_set_up(&*known(&self.began).or_else(|| known(&self.bound))?, now);
+        (!Arc::ptr_eq(&f, now)).then_some(f)
+    }
+}
+
+/// Function `now` by a call that was set up with `then`. One that had SECURITY DEFINER or a SET clause then is looked up at the call,
+/// with its rights, owner and settings. Any other runs its body as it is by now, but as the caller and under the caller's settings,
+/// whatever the function says by now.
+fn as_set_up(then: &Function, now: &Arc<Function>) -> Arc<Function> {
+    let looked_up = then.security_definer || !then.config.is_empty();
+    match looked_up || !now.security_definer && now.config.is_empty() {
+        true => now.clone(),
+        false => Arc::new(Function { security_definer: false, config: Vec::new(), ..(**now).clone() }),
     }
 }
 

@@ -2550,6 +2550,52 @@ s1: DROP AGGREGATE public.tot(int)
 s1: DROP FUNCTION public.fin
   s1 <- ok
 F1
+== a function that the statement's own transaction replaces while it runs is called as it is then: a migration's
+s1: CREATE TABLE kept(x text)
+  s1 <- ok
+s1: SET work_mem = '4MB'
+  s1 <- ok
+s1: CREATE FUNCTION public.who() RETURNS text LANGUAGE plpgsql AS 'BEGIN RETURN ''old '' || current_setting(''work_mem''); END'
+  s1 <- ok
+s1: CREATE FUNCTION public.migrates() RETURNS text LANGUAGE plpgsql AS $m$BEGIN CREATE OR REPLACE FUNCTION public.who() RETURNS text LANGUAGE plpgsql SET work_mem = '3MB' AS 'BEGIN RETURN ''new '' || current_setting(''work_mem''); END'; RETURN public.who(); END$m$
+  s1 <- ok
+s1: \parse a INSERT INTO kept VALUES (public.migrates()) RETURNING x
+  s1 <- ok
+s1: \parse b SELECT public.migrates()
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: \bind a pa
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s1: CREATE TABLE made(a int)
+  s1 <- ok
+s1: \execute pa
+  s1 <- new 3MB
+s1: \sync
+  s1 <- ok
+s1: ROLLBACK
+  s1 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: \bind b pb
+  s1 <- ok
+s1: \sync
+  s1 <- ok
+s2: CREATE TABLE theirs(a int)
+  s2 <- ok
+s1: \execute pb
+  s1 <- new 3MB
+s1: \sync
+  s1 <- ok
+s1: COMMIT
+  s1 <- ok
+s1: DROP TABLE kept, theirs
+  s1 <- ok
+s1: DROP FUNCTION public.who, public.migrates
+  s1 <- ok
+F1
 == a prepared statement's column of a domain is of another type once it is of the domain's base
 s1: CREATE DOMAIN whole AS int
   s1 <- ok

@@ -2219,6 +2219,15 @@ impl Plan {
         }
     }
 
+    /// Whether it is the call of a function whose body is read as it runs, an SQL function's `Context` around it aside.
+    pub fn read_when_called(&self) -> bool {
+        match self {
+            Plan::PlCall { .. } => true,
+            Plan::Project { input, .. } | Plan::Limit { input, .. } => input.read_when_called(),
+            _ => false,
+        }
+    }
+
     /// Whether running this plan writes.
     pub fn writes(&self) -> bool {
         self.any_write(&|_| true)

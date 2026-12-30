@@ -356,6 +356,22 @@ impl Cluster for SingleCluster {
     }
 }
 
+/// A function's body runs until this goes.
+pub struct Within<'a>(&'a Cell<u32>);
+
+impl<'a> Within<'a> {
+    pub fn enter(sess: &'a SessionState) -> Within<'a> {
+        sess.within.set(sess.within.get() + 1);
+        Within(&sess.within)
+    }
+}
+
+impl Drop for Within<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
 /// The catalog of a portal's Bind, and as what the functions run that were replaced since.
 pub type FunctionsAs = (Arc<crate::catalog::Catalog>, crate::session::plandeps::Started);
 
@@ -517,6 +533,10 @@ pub struct SessionState {
     pub knew: RefCell<Option<Option<Arc<crate::catalog::Catalog>>>>,
     /// With it: the portal's statement writes.
     pub anew_writes: Cell<bool>,
+    /// Above 0: a function's body runs, whose calls aren't the portal's statement's own (`Within`).
+    pub within: Cell<u32>,
+    /// `within` where a cursor's query runs on: its plan's calls are found by their present definitions too (`ExecCtx::function_changed_hands`).
+    pub runs_on: Cell<Option<u32>>,
     /// And as what the functions it calls run.
     pub started: RefCell<crate::session::plandeps::Started>,
     /// While a portal's statement is planned again at its Execute: that, and the catalog of its Bind.
@@ -708,6 +728,8 @@ impl SessionState {
             bodies_anew: Cell::new(None),
             knew: RefCell::new(None),
             anew_writes: Cell::new(false),
+            within: Cell::new(0),
+            runs_on: Cell::new(None),
             started: Default::default(),
             functions_as: RefCell::new(None),
             notice_hold: Cell::new(0),

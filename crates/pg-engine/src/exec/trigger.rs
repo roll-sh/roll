@@ -302,7 +302,7 @@ fn call_trigger_fn(
     let (old, new) = (hide(old, false), hide(new, before && row && event & tt::UPDATE != 0));
     crate::plpgsql::call_trigger(
         ctx,
-        &bt.func,
+        ctx.called_within(&bt.func).as_ref().unwrap_or(&bt.func),
         crate::plpgsql::TriggerCall {
             name: &bt.trig.name,
             when: if bt.trig.tgtype & tt::INSTEAD != 0 {

@@ -318,9 +318,11 @@ impl Lazy {
             fill: *fill,
             coerce: coerce.as_deref(),
         };
+        let runs_on = ctx.sess.runs_on.replace(Some(ctx.sess.within.get()));
         let r = child.with_snapshot(snap.clone(), || {
             child.with_outer(outer.clone(), || f(&mut ex, &child))
         });
+        ctx.sess.runs_on.set(runs_on);
         if r.is_err() {
             ex.node.take();
             *ex.done = true;

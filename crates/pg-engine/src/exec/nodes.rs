@@ -527,11 +527,14 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                 // (18.6 compiles a PL/pgSQL function at the call, and has looked it up by then where the statement writes, or the
                 // function has SET clauses or runs as its owner.)
                 let looks = || ctx.sess.knew.borrow().is_none() && (ctx.sess.anew_writes.get() || !func.config.is_empty() || func.security_definer);
-                let now = match func.language == "plpgsql" && ctx.sess.bodies_anew.get().is_some() && looks() {
-                    true => ctx.with_catalog(|cat| ctx.function_in(cat, func))?,
-                    false => ctx.heard_function(func)?,
+                let now = match ctx.function_changed_hands(func)? {
+                    Some(now) => Some(now),
+                    None if func.language == "plpgsql" && ctx.calls_anew().is_some() && looks() => ctx.with_catalog(|cat| ctx.function_in(cat, func))?,
+                    None => ctx.heard_function(func)?,
                 };
-                crate::plpgsql::call_function_coll(ctx, now.as_ref().unwrap_or(func), vals, coll.as_deref())?
+                let now = now.as_ref().unwrap_or(func);
+                let within = if ctx.sess.within.get() > 0 { ctx.called_within(now) } else { None };
+                crate::plpgsql::call_function_coll(ctx, within.as_ref().unwrap_or(now), vals, coll.as_deref())?
             };
             // (An empty row: a NULL result.)
             use crate::sql::plan::CallRow;
@@ -586,15 +589,23 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             // folded into the plan.)
             let anew = custom.as_deref().filter(|c| {
                 let folded = c.func.volatility == 'i' && !c.func.returns_set && c.arg_types.is_empty();
-                ctx.sess.bodies_anew.get().is_some() && !folded && perms.as_ref().is_none_or(|p| !p.over_this(ctx))
+                ctx.calls_anew().is_some() && !folded && perms.as_ref().is_none_or(|p| !p.over_this(ctx))
             });
             // (By the function as it is now, if the transaction has heard that it was replaced: with its rights and volatility.)
-            let heard = match anew {
-                Some(c) => ctx.heard_function(&c.func)?.map(|func| crate::sql::plan::SqlFnCustom { func, ..c.clone() }),
+            let inner = custom.is_none() && input.read_when_called();
+            let heard = match custom {
+                Some(c) => match ctx.function_changed_hands(&c.func)? {
+                    None if ctx.sess.within.get() > 0 => ctx.called_within(&c.func),
+                    None if anew.is_some() => ctx.heard_function(&c.func)?,
+                    now => now,
+                },
                 None => None,
             };
+            let heard = heard.zip(custom.as_ref()).map(|(func, c)| crate::sql::plan::SqlFnCustom { func, ..(**c).clone() });
             let (definer, volatile) = match &heard {
                 Some(c) => (c.func.security_definer.then_some(c.func.owner), c.func.volatility == 'v'),
+                // (A body that is read as it runs: that call says as whom.)
+                None if definer.is_some() && inner => (None, *volatile),
                 None => (*definer, *volatile),
             };
             // (The statement is planned, its relations locked and its privileges checked as its owner, the
@@ -615,6 +626,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
             let mut ran = None;
             let mut snap = None;
             let run = || {
+                let _within = (!inner).then(|| crate::session::state::Within::enter(ctx.sess));
                 ctx.sess.framed(frame.clone(), |_| {
                     let _frame = crate::stack::FnFrame::enter(pg_frame)?;
                     let again = |now: &ExecCtx, c: &crate::sql::plan::SqlFnCustom| -> Result<(Arc<Plan>, Arc<crate::sql::binder::perms::Perms>)> {
@@ -716,6 +728,7 @@ pub(super) fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) 
                 pg_frame,
                 explain,
                 definer,
+                inner,
                 whole,
                 rest: None,
                 failed: None,
@@ -12348,6 +12361,8 @@ struct ContextNode {
     /// auto_explain's nested statement, logged when its rows are done.
     explain: Option<Box<NestedExplain>>,
     definer: Option<u32>,
+    /// It is the call itself (`Plan::read_when_called`), which enters the function's body.
+    inner: bool,
     /// The statement runs to its end once its first row is asked for, its rows of these types kept: one that
     /// writes (init_execution_state's lazyEval is a SELECT's only), and any of a SETOF one in FROM
     /// (ExecMakeTableFunctionResult's tuplestore).
@@ -12442,6 +12457,7 @@ impl ContextNode {
     /// The next row of the function's statement, run as the function.
     fn step(&mut self, ctx: &ExecCtx) -> Result<Option<Row>> {
         let _as_owner = crate::plpgsql::DefinerGuard::of(ctx, self.definer);
+        let _within = (!self.inner).then(|| crate::session::state::Within::enter(ctx.sess));
         let input = &mut self.input;
         let frame = &self.frame;
         let pg_frame = self.pg_frame;

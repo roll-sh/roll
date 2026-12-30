@@ -1283,3 +1283,32 @@ fn a_catalog_without_the_same_partitions_has_the_same_version() {
     let versions: std::collections::HashSet<u64> = first.into_iter().chain([base.version, other.version]).collect();
     assert_eq!(versions.len(), 6);
 }
+
+/// A bound UPDATE is planned again at its Execute, for a partition that another session has attached since, and waits for that one's
+/// lock: a function that is given a SET clause meanwhile runs under the settings of the call, as the plan's other calls do.
+#[test]
+fn a_plan_made_anew_keeps_its_calls_while_it_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_engine, srv) = open(dir.path());
+    let (mut a, mut b, mut c) = (srv.connect("postgres"), srv.connect("postgres"), srv.connect("postgres"));
+    run(&mut c, "CREATE TABLE pt (k int, v text) PARTITION BY LIST (k); CREATE TABLE p1 PARTITION OF pt FOR VALUES IN (1); CREATE TABLE p2 (k int, v text); INSERT INTO pt VALUES (1, 'was')");
+    run(&mut c, "CREATE FUNCTION who() RETURNS text LANGUAGE plpgsql AS 'BEGIN RETURN current_setting(''work_mem''); END'");
+    run(&mut a, "SET work_mem = '4MB'");
+    let step = |a: &mut PgClient, s: &str| {
+        a.send_step(s).unwrap();
+        line(&a.results().unwrap())
+    };
+    assert_eq!(step(&mut a, "\\parse s UPDATE pt SET v = who() RETURNING v"), "");
+    run(&mut a, "BEGIN");
+    assert_eq!(step(&mut a, "\\bind s p"), "");
+    assert_eq!(step(&mut a, "\\sync"), "");
+    run(&mut b, "ALTER TABLE pt ATTACH PARTITION p2 FOR VALUES IN (2)");
+    run(&mut c, "BEGIN; LOCK TABLE p2 IN ACCESS EXCLUSIVE MODE; ALTER FUNCTION who() SET work_mem = '3MB'");
+    a.send_step("\\execute p").unwrap();
+    assert!(!a.readable_within(Duration::from_millis(300)).unwrap(), "the Execute waits for the new partition");
+    run(&mut c, "COMMIT");
+    assert_eq!(line(&a.results().unwrap()), "4MB");
+    assert_eq!(step(&mut a, "\\sync"), "");
+    run(&mut a, "COMMIT");
+    assert_eq!(ask(&mut a, "UPDATE pt SET v = who() RETURNING v"), "3MB");
+}

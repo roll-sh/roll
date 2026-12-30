@@ -5252,6 +5252,21 @@ impl TxnState {
         known.into_iter().flatten().find(|c| c.version == self.heard_at).filter(|_| self.heard_at > version)
     }
 
+    /// Function `oid` as it is now, whatever the transaction has heard: committed, or as it changed it itself.
+    pub fn present_function(&self, oid: u32) -> Option<Arc<crate::catalog::Function>> {
+        match self.own_function(oid) {
+            Some(own) => own,
+            None => self.db.with_catalog(|c| c.functions.get(&oid).cloned()),
+        }
+    }
+
+    /// Function `oid` in its own catalog, if it changed the function itself (None in that: it dropped it).
+    pub fn own_function(&self, oid: u32) -> Option<Option<Arc<crate::catalog::Function>>> {
+        let (own, base) = (self.catalog.as_ref()?.functions.get(&oid), self.catalog_base_cat.as_ref()?.functions.get(&oid));
+        let same = own.map(Arc::as_ptr) == base.map(Arc::as_ptr);
+        (!same).then(|| own.cloned())
+    }
+
     /// The version of the catalog as the transaction was last granted a lock.
     #[inline]
     pub fn locked_at(&self) -> u64 {

@@ -3039,6 +3039,10 @@ impl Session {
             let mut ran = None;
             let r = self.with_ctx(params, |ctx| {
                 let mut kept_over = None;
+                // (Of a plan made anew: `functions`.)
+                if let Some((_, started)) = &functions {
+                    ctx.sess.started.replace(started.clone());
+                }
                 if fused {
                     // Its own transaction changed the catalog since the Bind: it is bound again, or refused, where something it uses
                     // has changed. And what writes finds its relations as they are now, which 18.6 looks up as it starts, at the
@@ -3054,11 +3058,12 @@ impl Session {
                     }));
                     let bound = bound_over.as_ref().filter(|_| moved);
                     let writes = moved && bq.plan.writes();
-                    let started = bound.filter(|_| writes).map(|was| plandeps::Started::of(was.version, &ctx.txn.borrow())).unwrap_or_default();
-                    // (What a plan made anew calls runs as what this one's calls do.)
-                    functions = bound.filter(|was| ctx.with_catalog(|now| !was.functions.ptr_eq(&now.functions))).map(|was| (was.clone(), started.clone()));
+                    let started = bound.map(|was| plandeps::Started::of(was, writes, &ctx.txn.borrow())).unwrap_or_default();
+                    // (What a plan made anew calls runs as what this one's calls do, whatever changes while that waits for a lock.)
+                    let anew = || bound_over.as_ref().map(|was| (was.clone(), if moved { started.clone() } else { plandeps::Started::unmoved(was, bq.plan.writes()) }));
                     let aggregates = |was: &Arc<crate::catalog::Catalog>| ctx.with_catalog(|now| plandeps::aggregates_run_as_bound(was, now, &bq, writes && own || bq.plan.changes_rows()));
                     if bind_took.is_some() && read_otherwise || moved && !as_bound && (own || writes) || bound.is_some_and(|was| !aggregates(was)) {
+                        functions = anew();
                         return Ok(None);
                     }
                     // (An INSERT locks nothing between its Bind and the calls of its functions, wherever it stands: 18.6 finds them as they
@@ -3069,7 +3074,7 @@ impl Session {
                     let stays = as_bound;
                     ctx.sess.bodies_anew.set(bound.map(|c| c.version));
                     ctx.sess.anew_writes.set(writes);
-                    ctx.sess.started.replace(started);
+                    ctx.sess.started.replace(started.clone());
                     // (Over this catalog now: its own, for the plan may be a prepared statement's too, which looks its names up again.)
                     kept_over = stays.then(|| {
                         let p = (*bq.perms).clone();
@@ -3078,6 +3083,7 @@ impl Session {
                     });
                     // (A portal's plan is locked since its Bind, and no lock since has let in another catalog.)
                     if !stays && !(bind_took.is_some() && bq.perms.current(ctx)) && !crate::sql::binder::perms::lock(&bq.perms, ctx)? {
+                        functions = anew();
                         return Ok(None);
                     }
                     if timed {
@@ -4153,6 +4159,7 @@ impl Session {
         }
         self.portal_plan = pt.planned.take();
         self.portal_settings = pt.settings.take();
+        let bound = pt.catalog.clone();
         self.portal_catalog = pt.catalog.take();
         self.portal_snapshot = pt.snapshot.take();
         let ends = self.state.txn_ends.get();
@@ -4186,6 +4193,7 @@ impl Session {
         pt.lazy = self.suspended.take();
         if let (Some(_), Some(over), Some(t)) = (&pt.lazy, pt.over, &self.txn) {
             pt.knew = t.borrow().heard_since(over).cloned();
+            pt.catalog = bound;
         }
         let out = match out {
             Ok(o) => o,
@@ -4348,6 +4356,9 @@ impl Session {
         let mut sent = None;
         self.state.bodies_anew.set(pt.over);
         *self.state.knew.borrow_mut() = Some(pt.knew.clone());
+        if let (Some(was), Some(t)) = (&pt.catalog, &self.txn) {
+            self.state.started.replace(plandeps::Started::of(was, false, &t.borrow()));
+        }
         let r = self.with_ctx(&pt.params.clone(), |ctx| match sink.as_deref_mut() {
             Some(k) => {
                 let mut feed = sink::Feed::new(k, &cols);
@@ -4361,6 +4372,7 @@ impl Session {
         });
         self.state.bodies_anew.set(None);
         *self.state.knew.borrow_mut() = None;
+        self.state.started.take();
         self.row_sink = sink;
         self.sent = sent;
         // (The rows made before an error went out before it.)

@@ -782,6 +782,7 @@ pub fn call_function_coll(
     crate::sql::binder::may_compute_now()?;
     // (Its statements are its own, also where a stored definition's constants are folded.)
     let _open = crate::catalog::seal::seal(false);
+    let _within = crate::session::state::Within::enter(ctx.sess);
     let run = || ctx.in_function(f.volatility != 'v', || call_function_in(ctx, f, args, coll));
     let r = crate::types::cast::in_world(crate::types::cast::CastWorld::Catalog, run);
     // pgstat_end_function_usage (not for a call that failed).
@@ -2005,6 +2006,7 @@ impl Drop for TriggerDepth {
 pub fn call_trigger(ctx: &ExecCtx, f: &Function, t: TriggerCall) -> Result<Option<Row>> {
     mark_loaded(ctx);
     let _depth = TriggerDepth::enter();
+    let _within = crate::session::state::Within::enter(ctx.sess);
     let own = ctx.enrs.borrow().clone();
     ctx.in_function(f.volatility != 'v', || {
         // (SPI_register_trigger_data: this function's, which `in_function` keeps from every other.)
@@ -2180,6 +2182,7 @@ pub fn is_event_trigger_type(t: &DataType) -> bool {
 pub fn call_event_trigger(ctx: &ExecCtx, f: &Function, event: &str, tag: &str) -> Result<()> {
     mark_loaded(ctx);
     let _depth = TriggerDepth::enter();
+    let _within = crate::session::state::Within::enter(ctx.sess);
     let _own = crate::exec::NoTransitions::enter(ctx);
     with_config(ctx, f, |ctx, f| {
         let _g = DepthGuard::enter()?;
