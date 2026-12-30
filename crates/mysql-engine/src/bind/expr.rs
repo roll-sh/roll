@@ -856,7 +856,15 @@ impl Binder<'_> {
             true => left.into_iter().map(|e| self.types.text(e)).collect::<Result<_, _>>()?,
             false => left,
         };
-        if both || hashed {
+        // `(g, 1 / 3) IN (SELECT g, n / 3 …)`: all digits count beside a constant, as MySQL answers it (it finds 1 / 3, and not 0.3333).
+        let is_constant = |e: &Expr| e.ty.kind == Kind::Decimal && e.slots().is_empty() && !e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..)));
+        let by_constant = is_found && !is_union && left.len() > 1 && left.iter().any(is_constant);
+        if by_constant && calculated {
+            let its = &mut self.block().subqueries[query];
+            its.shown = false;
+            crate::digits::with_all(Arc::make_mut(&mut its.query), false);
+        }
+        if (both || hashed) && !by_constant {
             for (e, c) in left.iter_mut().zip(&columns) {
                 self.shows_of_derived(e);
                 crate::digits::as_shown_beside(e, &c.ty);
