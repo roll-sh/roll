@@ -8,8 +8,8 @@
 // Under `rolld supervise dashboard` (deploy/cloud/README.md, "Swaps") the port is the
 // supervisor's: it hands the socket over as `ROLL_LISTEN_FDS=<address>=<fd>`, so the next build's
 // server shares its accept queue with this one. Started beside the one serving (`ROLL_SWAP_HOLD`),
-// it loads, writes `ROLL_READY_FILE` and takes no connection until SIGHUP (SIGUSR1 would start
-// Node's inspector); then it listens and writes `ROLL_SERVING_FILE`. On SIGUSR2 (the next build
+// it loads, renders the pages most visits begin with once (`FIRST`, below), writes `ROLL_READY_FILE`
+// and takes no connection until SIGHUP (SIGUSR1 would start Node's inspector); then it listens and writes `ROLL_SERVING_FILE`. On SIGUSR2 (the next build
 // serves) it stops accepting, lets its connections end and exits (below).
 import { writeFileSync } from "node:fs";
 import net from "node:net";
@@ -95,7 +95,24 @@ const go = held
       process.once("SIGHUP", () => resolve(clearInterval(alive)));
     })
   : Promise.resolve();
-if (held) say("ROLL_READY_FILE", "ready\n");
+// A page's code is loaded when the first visitor asks for it, and everybody else waits meanwhile: Node
+// has one thread. Held, there is nobody yet. What a page answers doesn't matter here, nor whether it
+// does: nobody is signed in, and roll's API may be slow. Then its first visitor waits, as before.
+const FIRST = ["/signin", "/dashboard", "/dashboard/agents"];
+const FIRST_WITHIN = 20_000;
+if (held) {
+  const signal = AbortSignal.timeout(FIRST_WITHIN);
+  const late = new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+  const render = async () => {
+    for (const path of FIRST) {
+      if (signal.aborted) return;
+      const page = new Request(`http://127.0.0.1${path}`, { headers: { accept: "text/html" }, signal });
+      await Promise.resolve(app.fetch(page)).then((r) => r.arrayBuffer()).catch(() => {});
+    }
+  };
+  await Promise.race([render(), late]);
+  say("ROLL_READY_FILE", "ready\n");
+}
 await go;
 await server.serve();
 await server.ready();
