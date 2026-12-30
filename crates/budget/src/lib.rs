@@ -470,8 +470,8 @@ impl Budget {
     fn bounds(&self, who: &Who) -> (usize, usize) {
         let part = |n: usize| (n as u128 * who.percent as u128 / 100) as usize;
         let database = part(self.share.database).max(self.least);
-        // (But no more than the node has: they would wait for what never comes.)
-        let beyond = |n: usize| n.saturating_add(who.beyond).min(self.share.node).max(n);
+        // (But no more than an owner who holds much may fill of the node: they would wait for what never comes.)
+        let beyond = |n: usize| n.saturating_add(who.beyond).min(self.part(usize::MAX)).max(n);
         (beyond(database), beyond(part(self.share.owner).max(database.min(self.share.owner))))
     }
 
@@ -1068,7 +1068,11 @@ mod tests {
         assert!(b.take(&more, 1).is_err() && theirs.of_database() == (108, 108));
         drop((full, theirs));
         assert!(nothing_is_left(&b));
-        assert_eq!(Budget::new(Share { node: 100, owner: 100, database: 100 }).left(&more), 100);
+        // (Alone on the node they get no more than what is promised.)
+        for (node, owner, most) in [(100, 100, 100), (24, 12, 12), (30, 12, 15)] {
+            let hold = Budget::new(Share { node, owner, database: owner }).nothing(&more);
+            assert_eq!(hold.of_database().0, most, "{node} {owner}");
+        }
     }
 
     /// One owner can't have the whole queue.
