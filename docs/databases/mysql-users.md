@@ -163,7 +163,7 @@ Users of the API are safe from that.
 - **What is kept for administrators.** MySQL lets one more in for `CONNECTION_ADMIN` when all connections are taken. Here the last
   hundredth of a database's connections (10 of 1,000) and 8 MB of memory beyond its own are for the users the API made, whatever
   those may do. So whoever fills the database with a user made in SQL doesn't keep its owner out (1040, 1041): they log in, see
-  who it is (`SHOW PROCESSLIST`), and drop them. A user of the API that takes all there is does; then the way is the API, the
+  who it is (`SHOW PROCESSLIST`), and drop them. A user of the API can still take all there is. Then the way is the API, the
   dashboard or `roll mysql` ([http-api.md](../mysql/http-api.md), "Users"), which need no connection.
 - Changes count at once, and dropping or locking ends connections (above).
 - Who granted what and when isn't kept: `Grantor` is empty, `Timestamp` is 1970.
