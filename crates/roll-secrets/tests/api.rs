@@ -14889,6 +14889,10 @@ async fn a_deleted_environment_reads_as_gone_comes_back_within_its_window_and_is
     api.ok(Method::PUT, "/environments/staging/imports?path=/", Some(json!([{ "environment": "development", "path": "/" }]))).await;
     let p = api.project.clone();
     let id: String = api.db.read(move |c| c.query_row("SELECT id FROM environments WHERE project_id = ? AND slug = 'staging'", [p.as_str()], |r| r.get(0))).unwrap();
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/assets", api.project), Some(json!({ "x": 0, "y": 0 }))).await;
+    api.ok(Method::PUT, "/environments/staging/secrets/TEMP_KEY", Some(json!({ "link": { "kind": "bucket", "ref": "assets", "field": "access_key_id", "mode": "dynamic" } }))).await;
+    let lease = api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "app:web" }))).await["leases"][0].as_str().unwrap().to_string();
+    api.ok(Method::DELETE, &format!("/leases/{lease}"), None).await;
     api.ok(Method::DELETE, "/environments/staging?confirm=staging", None).await;
     let sweep = || {
         let s = api.secrets.clone();
@@ -14899,7 +14903,8 @@ async fn a_deleted_environment_reads_as_gone_comes_back_within_its_window_and_is
         api.db.read(move |c| c.query_row(&sql, [e.as_str()], |r| r.get::<_, i64>(0))).unwrap()
     };
     sweep().await;
-    assert_eq!((count("secrets"), count("environments")), (1, 1), "nothing goes within the window");
+    assert_eq!((count("secrets"), count("environments"), count("leases")), (2, 1, 1), "nothing goes within the window");
+    assert_eq!(api.ok(Method::GET, "/leases", None).await, json!([]), "nor is what ended with it shown");
     let e = id.clone();
     api.db.write(move |c| c.execute("UPDATE environments SET purge_at = 0 WHERE id = ?", [e.as_str()])).unwrap();
     sweep().await;

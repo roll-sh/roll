@@ -348,7 +348,7 @@ impl Secrets {
         self.project(project)?;
         self.db.read(|c| {
             let rows = c.query(
-                &format!("{LEASE_SELECT} WHERE l.project_id = ? ORDER BY l.issued_at DESC LIMIT 500"),
+                &format!("{LEASE_SELECT} WHERE l.project_id = ? AND (l.revoked_at IS NULL OR e.forgotten_at IS NULL) ORDER BY l.issued_at DESC LIMIT 500"),
                 [project],
                 lease_row,
             )?;
