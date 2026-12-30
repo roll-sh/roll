@@ -1755,7 +1755,9 @@ fn implies(q: &Expr, p: &Expr) -> bool {
     if pv.is_null() || qv.is_null() {
         return false;
     }
-    let o = crate::exec::agg::cmp_rows(std::slice::from_ref(qv), std::slice::from_ref(pv));
+    let Some(o) = proof_order(q, p, qv, pv) else {
+        return false;
+    };
     use Ordering::*;
     // q: x qop qv; p: x pop pv. Does every x satisfying q satisfy p?
     match (qop, pop) {
@@ -1774,6 +1776,72 @@ fn implies(q: &Expr, p: &Expr) -> bool {
         (">", "<>") => o != Less,
         (">=", "<>") => o == Greater,
         _ => false,
+    }
+}
+
+/// How the constant `qv` of clause `q` compares to `pv` of predicate `p` as their operators compare them (operator_predicate_proof runs one
+/// of the family on the two): under the collation, which is the same for both or nothing is proved, an enum's labels by their places, a
+/// bpchar without its trailing spaces. None: not known, of an operator or a type that is made, or of values of two kinds.
+fn proof_order(q: &Expr, p: &Expr, qv: &Value, pv: &Value) -> Option<Ordering> {
+    use crate::sql::binder::refute::blank_padded;
+    let (Expr::Call(qd, qa, _), Expr::Call(pd, pa, _)) = (q, p) else {
+        return None;
+    };
+    let made = |d: &FuncDef, args: &[Expr]| {
+        d.oid >= crate::catalog::FIRST_USER_OID || args.iter().any(|a| matches!(a, Expr::Const(Value::Text(_), t) if !t.is_string() && !matches!(t, DataType::Enum(..))))
+    };
+    if made(qd, qa) || made(pd, pa) {
+        return None;
+    }
+    if let Some(o) = date_and_timestamp(qv, pv) {
+        return Some(o);
+    }
+    if !one_order(qv, pv) {
+        return None;
+    }
+    let coll = match (&qd.coll, &pd.coll) {
+        (None, None) => None,
+        (Some(a), Some(b)) if a.oid == b.oid && a.name == b.name => Some(a),
+        _ => return None,
+    };
+    let trimmed = |v: &Value| match v {
+        Value::Text(t) => Value::text(crate::types::text::bpchar_trim(t)),
+        v => v.clone(),
+    };
+    let order = |a: &Value, b: &Value| match coll {
+        Some(c) => crate::types::collation::cmp_values(c, a, b),
+        None => a.cmp_total(b),
+    };
+    Some(if blank_padded(q) || blank_padded(p) { order(&trimmed(qv), &trimmed(pv)) } else { order(qv, pv) })
+}
+
+/// A date beside a timestamp: by the instant it begins at (date_cmp_timestamp_internal). An infinity is past every date, those a timestamp can't hold
+/// too, and each kind's is the other's. A timestamptz compares with either by the session's time zone, which proves nothing (18.6's operators for that
+/// aren't immutable).
+fn date_and_timestamp(a: &Value, b: &Value) -> Option<Ordering> {
+    let instant = |v: &Value| match *v {
+        Value::Date(i32::MIN) | Value::Timestamp(i64::MIN) => Some(i128::MIN),
+        Value::Date(i32::MAX) | Value::Timestamp(i64::MAX) => Some(i128::MAX),
+        Value::Date(d) => Some(i128::from(d) * 86_400_000_000),
+        Value::Timestamp(t) => Some(i128::from(t)),
+        _ => None,
+    };
+    match (a, b) {
+        (Value::Date(_), Value::Timestamp(_)) | (Value::Timestamp(_), Value::Date(_)) => Some(instant(a)?.cmp(&instant(b)?)),
+        _ => None,
+    }
+}
+
+/// Whether `Value::cmp_total` orders `a` and `b` as SQL's operators do: values of one kind, and integers and numerics among each other. No geometric
+/// values, whose operators compare areas and lengths.
+fn one_order(a: &Value, b: &Value) -> bool {
+    let exact = |v: &Value| matches!(v, Value::Int2(_) | Value::Int4(_) | Value::Int8(_) | Value::Numeric(_));
+    let float = |v: &Value| matches!(v, Value::Float4(_) | Value::Float8(_));
+    match (a, b) {
+        (Value::Geo(_), _) | (_, Value::Geo(_)) => false,
+        (Value::Record(x), Value::Record(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(x, y)| x.is_null() || y.is_null() || one_order(x, y)),
+        (Value::Array(x), Value::Array(y)) => x.elem.same_base(&y.elem),
+        _ => (exact(a) && exact(b)) || (float(a) && float(b)) || std::mem::discriminant(a) == std::mem::discriminant(b),
     }
 }
 
