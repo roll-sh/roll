@@ -991,11 +991,11 @@ impl Session {
         if self.programs.nested.is_some() {
             return Err(crate::programs::ends_transaction());
         }
-        let t = self.end_transaction();
-        let Some(tx) = t.tx else { return Ok(()) };
+        let mut t = self.end_transaction();
+        let Some(tx) = t.tx.take() else { return Ok(()) };
         let tx = Arc::into_inner(tx).ok_or_else(|| Error::new(1105, "Unknown error: a statement of the transaction is still at work"))?;
-        // The names stay locked until the commit is stored: DDL waits for it.
-        let out = tx.commit().await.map(|_| ()).map_err(crate::error::of_commit);
+        // The names stay locked until the commit is stored: DDL waits for it. (Also if nobody waits for this any more.)
+        let out = tx.commit_holding(t).await.map(|_| ()).map_err(crate::error::of_commit);
         self.engine.watched.ended(self.login.connection_id);
         out
     }

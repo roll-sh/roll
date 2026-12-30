@@ -1,7 +1,7 @@
 //! Transactions: plain reads of a snapshot, locking reads of the newest rows, changes.
 
 use crate::codec::{Large, Pieces, Value};
-use crate::db::DbInner;
+use crate::db::{DbInner, Held};
 use crate::locks::{Answer, Ask, Cut, Free, TxId, Verdict};
 use crate::mem::Row;
 use crate::merge::{Head, Merge, NEWEST, Step};
@@ -9,12 +9,13 @@ use crate::room::{Aside, Counted, Ends, Grow, Reads, Wanted};
 use crate::tree::{Commit, read_large};
 use crate::writes::{self, Copied, Writes};
 use crate::*;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use futures::future::BoxFuture;
 use futures::stream::FuturesOrdered;
 use hashbrown::HashSet;
 use parking_lot::{Mutex, MutexGuard};
 use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::Instant;
@@ -281,10 +282,10 @@ impl TxInner {
     }
 
     /// Its commit is `lsn`. Not to be dropped before it was polled, or it would end as if it had none.
-    async fn committed(self: &Arc<Self>, lsn: u64) -> Result<Version> {
+    async fn committed(self: &Arc<Self>, lsn: u64, held: Option<Held>) -> Result<Version> {
         // Others may go on with what it changed: their commits come after this one in the log. And both begin at once:
         // that it becomes visible doesn't depend on whether anybody waits here.
-        let ((), stored) = tokio::join!(biased; self.finish(), self.db.stored(lsn));
+        let ((), stored) = tokio::join!(biased; self.finish(), self.db.stored_holding(lsn, held));
         stored?;
         self.db.count(Used { commits: 1, ..Used::default() });
         Ok(lsn)
@@ -1055,8 +1056,15 @@ impl Tx {
     /// Returns when the changes are in object storage. On an error but [`Error::Gone`], nothing
     /// was committed and the transaction is rolled back.
     pub async fn commit(self) -> Result<Version> {
+        self.commit_holding(()).await
+    }
+
+    /// The same, and `held` is there until that's decided: also if nobody waits for this any more, while the commit goes on. For
+    /// what keeps those away who would take a snapshot without it (the names of its tables).
+    pub async fn commit_holding(self, held: impl Send + 'static) -> Result<Version> {
         let tx = self.0.clone();
-        match self.commit_it().await {
+        let mut held: Option<Held> = Some(Box::new(held));
+        match self.commit_it(&mut held).await {
             // That it failed, or that there was nothing to commit any more, is an answer too.
             // (If what it saw is lost, `Gone` takes the error's place, which leaves open whether this commit is stored. It isn't:
             // that is too careful then, and never wrong.)
@@ -1069,7 +1077,7 @@ impl Tx {
         }
     }
 
-    async fn commit_it(self) -> Result<Version> {
+    async fn commit_it(self, held: &mut Option<Held>) -> Result<Version> {
         let tx = self.0.clone();
         let call = tx.call()?;
         let db = tx.db.clone();
@@ -1105,52 +1113,39 @@ impl Tx {
         };
         let ranges = drops.iter().map(|d| (d.1.clone(), d.2.clone())).collect();
         if many && let Some(room) = room {
-            // As below, but not here: it would hold everybody up. It finishes, also if nobody waits for it any more.
-            let (me, tx) = (self, tx.clone());
-            tx.commits.store(true, Release);
-            return tokio::spawn(async move {
-                let (call, all) = (tx.call()?, tx.clone());
+            // As below, but not here: it would hold everybody up.
+            let all = tx.clone();
+            return self.commit_by_itself(held, async move {
+                let _call = all.call()?;
+                let from = all.clone();
                 let append = move || {
                     // (They stay in the transaction too until it is over, for who reads what isn't committed.)
-                    let rows = all.copied(Copied::for_the_log()).1.into_iter();
+                    let rows = from.copied(Copied::for_the_log()).1.into_iter();
                     let rows = rows.filter(|(k, n, _)| !writes::dropped(&drops, k, *n)).map(|(k, _, v)| (k, v)).collect();
                     let commit = Commit { rows, drops: ranges, tables: Vec::new() };
-                    all.db.append(&commit.pieces()?, commit.rows, commit.drops, &counters, room)
+                    from.db.append(&commit.pieces()?, commit.rows, commit.drops, &counters, room)
                 };
-                // (Should it panic, nobody knows how far it got: so does this, then.)
-                let lsn = tx.aside(append).await.expect("a commit broke off")?;
-                let _counted = std::mem::take(&mut tx.state.lock().counted);
-                drop(call);
-                let r = tx.committed(lsn).await;
-                drop(me);
-                r
+                let lsn = all.aside(append).await.expect("a commit broke off")?;
+                let counted = std::mem::take(&mut all.state.lock().counted);
+                Ok((lsn, counted))
             })
-            .await
-            .unwrap_or_else(|e| Err(db.fail(&format!("a commit: {e}"))));
+            .await;
         }
         let Some(rows) = rows else {
-            // It finishes, also if nobody waits for it any more.
-            let (me, tx) = (self, tx.clone());
-            tx.commits.store(true, Release);
-            return tokio::spawn(async move {
-                let call = tx.call()?;
+            let all = tx.clone();
+            return self.commit_by_itself(held, async move {
+                let _call = all.call()?;
                 let heads = {
-                    let end = tx.state.lock().writes.end();
+                    let end = all.state.lock().writes.end();
                     let mut heads = Vec::new();
-                    tx.own_heads(&Bytes::new(), &end, false, 1024, 64, &mut heads);
+                    all.own_heads(&Bytes::new(), &end, false, 1024, 64, &mut heads);
                     heads
                 };
-                let (bytes, largest) = tx.state.lock().writes.table_bytes();
-                let tables = tx.db.write_unversioned(heads, bytes, largest, &drops).await?;
-                let lsn = tx.db.commit_tables(tables, ranges, &counters).await?;
-                drop(call);
-                let r = tx.committed(lsn).await;
-                drop(me);
-                r
+                let (bytes, largest) = all.state.lock().writes.table_bytes();
+                let tables = all.db.write_unversioned(heads, bytes, largest, &drops).await?;
+                Ok((all.db.commit_tables(tables, ranges, &counters).await?, Counted::default()))
             })
-            .await
-            // It broke off, nobody knows where.
-            .unwrap_or_else(|e| Err(db.fail(&format!("a large commit: {e}"))));
+            .await;
         };
         let lsn = {
             // Its encoding goes before the wait for storage.
@@ -1161,7 +1156,26 @@ impl Tx {
         // The log has them in memory until they are stored.
         let _counted = std::mem::take(&mut tx.state.lock().counted);
         drop(call);
-        tx.committed(lsn).await
+        tx.committed(lsn, held.take()).await
+    }
+
+    /// Commit with `how`, in a task: it goes on also if nobody waits for it any more. `held` stays until it's over.
+    async fn commit_by_itself(self, held: &mut Option<Held>, how: impl Future<Output = Result<(u64, Counted)>> + Send + 'static) -> Result<Version> {
+        let (tx, mut held) = (self.0.clone(), held.take());
+        let db = tx.db.clone();
+        tx.commits.store(true, Release);
+        let task = tokio::spawn(async move {
+            let done = AssertUnwindSafe(async {
+                let (lsn, _counted) = how.await?;
+                tx.committed(lsn, held.take()).await
+            });
+            // It broke off, nobody knows where: then so does the database, before anybody has the locks.
+            let r = done.catch_unwind().await.unwrap_or_else(|_| Err(tx.db.fail("a large commit broke off")));
+            drop(self);
+            drop(held);
+            r
+        });
+        task.await.unwrap_or_else(|e| Err(db.fail(&format!("a large commit: {e}"))))
     }
 
     /// Undone, and its locks gone, at once, also if this isn't waited for. Returns when what the

@@ -257,6 +257,9 @@ impl Store {
 #[derive(Clone)]
 pub struct Db(pub(crate) Arc<DbInner>);
 
+/// What stays until a commit is over ([`crate::Tx::commit_holding`]).
+pub type Held = Box<dyn Send>;
+
 pub(crate) struct DbInner {
     id: String,
     pub store: Arc<Store>,
@@ -739,16 +742,24 @@ impl DbInner {
 
     /// Returns once commit `lsn` is in object storage, and plain reads see it.
     pub async fn stored(self: &Arc<Self>, lsn: u64) -> Result<()> {
+        self.stored_holding(lsn, None).await
+    }
+
+    /// `held` is there until then, whether or not somebody waits.
+    pub async fn stored_holding(self: &Arc<Self>, lsn: u64, held: Option<Held>) -> Result<()> {
         /// Whoever committed may be gone; the commit isn't, and has to become visible.
-        struct Ack(Option<(Arc<DbInner>, u64)>);
+        struct Ack(Option<(Arc<DbInner>, u64, Option<Held>)>);
         impl Drop for Ack {
             fn drop(&mut self) {
-                if let (Some((db, lsn)), Ok(rt)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
-                    rt.spawn(async move { db.stored_here(lsn).await.map(drop) });
+                if let (Some((db, lsn, held)), Ok(rt)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
+                    rt.spawn(async move {
+                        let _ = db.stored_here(lsn).await;
+                        drop(held);
+                    });
                 }
             }
         }
-        let mut ack = Ack(Some((self.clone(), lsn)));
+        let mut ack = Ack(Some((self.clone(), lsn, held)));
         let r = self.stored_here(lsn).await;
         ack.0 = None;
         r

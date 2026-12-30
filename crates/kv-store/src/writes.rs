@@ -168,7 +168,7 @@ impl Writes {
 
     /// So many that whatever is done with each isn't done between two turns.
     pub fn are_many(&self) -> bool {
-        self.map.len() > PART
+        self.map.len().max(self.undo.len()) > PART
     }
 
     /// The next [`PART`] of what is in memory. False: that was all.
