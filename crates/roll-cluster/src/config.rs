@@ -52,6 +52,10 @@ pub struct ClusterConfig {
     /// an answer, which another would be sent again for. Storage has a room of its own beside this one
     /// (`s3_server`'s `NodeConfig::keep`), so a node may hold both amounts.
     pub keep: usize,
+    /// How many requests may wait on this node for their keys' next owners ([`crate::Cluster::dispatch_waiting`]) at once (2,000), and
+    /// how many of them for one key (500). More are told to come back: while the backend can't be reached, all would wait.
+    pub waits: usize,
+    pub waits_for_one: usize,
     /// Connect timeout for forwarded requests (2 s).
     pub connect_timeout: Duration,
     /// The longest a forwarder waits before its one retry (1 s).
@@ -82,6 +86,8 @@ impl std::fmt::Debug for ClusterConfig {
             .field("remote_cache_ttl", &self.remote_cache_ttl)
             .field("forward_buffer", &self.forward_buffer)
             .field("keep", &self.keep)
+            .field("waits", &self.waits)
+            .field("waits_for_one", &self.waits_for_one)
             .field("connect_timeout", &self.connect_timeout)
             .field("max_retry_wait", &self.max_retry_wait)
             .field("held", &self.held)
@@ -114,6 +120,8 @@ impl ClusterConfig {
             remote_cache_ttl: ms(1000),
             forward_buffer: 4 << 20,
             keep: 48 << 20,
+            waits: 2000,
+            waits_for_one: 500,
             connect_timeout: ms(2000),
             max_retry_wait: ms(1000),
             held: false,

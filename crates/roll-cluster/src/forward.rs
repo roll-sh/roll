@@ -2,7 +2,7 @@
 
 use crate::cluster::{Ask, Cluster, Guard, Node, Route, Said};
 use crate::hop::answer;
-use crate::keep::{Counted, Filled, Keep, Passed, Place, fill, read_off};
+use crate::keep::{Counted, Filled, Keep, Passed, Place, Visitor, fill, read_off};
 use crate::sign::{self, ACTING_HEADER, CLIENT_HEADER, Carried, DECIDED_HEADER, HEADERS, HOP_HEADER, INDEXING_HEADER, MARK_HEADER, MCP_HEADER, PIN_HEADER, UNAVAILABLE_HEADER, VerifyError};
 use crate::{Error, Result};
 use axum::body::{Body, HttpBody};
@@ -166,6 +166,44 @@ pub fn hops(req: &Request) -> u8 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Indexing;
 
+/// Requests that wait for the next owner of their key ([`Cluster::dispatch_waiting`]), by key.
+#[derive(Default)]
+pub(crate) struct Waits(parking_lot::Mutex<(usize, std::collections::HashMap<String, usize>)>);
+
+impl Waits {
+    /// A place among them, unless as many wait as may, on this node or for this key.
+    fn enter<'a>(&'a self, key: &str, cfg: &crate::ClusterConfig) -> Option<Waiting<'a>> {
+        let mut w = self.0.lock();
+        let (all, keys) = &mut *w;
+        let its = keys.get(key).copied().unwrap_or(0);
+        if *all >= cfg.waits || its >= cfg.waits_for_one {
+            return None;
+        }
+        *all += 1;
+        keys.insert(key.to_string(), its + 1);
+        Some(Waiting(self, key.to_string()))
+    }
+}
+
+struct Waiting<'a>(&'a Waits, String);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut w = self.0.0.lock();
+        let (all, keys) = &mut *w;
+        *all -= 1;
+        if let Some(n) = keys.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                keys.remove(&self.1);
+            }
+        }
+        if keys.is_empty() {
+            *keys = Default::default();
+        }
+    }
+}
+
 /// Request bodies up to this size are kept so a request can be routed again.
 const RETRY_BODY: usize = 4 << 20;
 
@@ -265,10 +303,10 @@ impl Cluster {
             }
             return unavailable(self.inner.cfg.sweep_every);
         }
-        let counted = parts.extensions.get::<Counted>().is_some();
+        let (counted, visitor) = (parts.extensions.get::<Counted>().is_some(), parts.extensions.get::<Visitor>().is_some());
         let mut body = Body2::Fresh(body);
         for attempt in 0..2 {
-            let (rb, replayable) = match self.body_for_send(&mut body, counted).await {
+            let (rb, replayable) = match self.body_for_send(&mut body, counted, visitor).await {
                 Ok(b) => b,
                 Err(r) => return *r,
             };
@@ -304,7 +342,7 @@ impl Cluster {
         let from = req.extensions().get::<Forwarded>().map(|f| f.node.clone());
         let (parts, body) = req.into_parts();
         let pq = path_and_query(&parts.uri, &parts.extensions);
-        let counted = parts.extensions.get::<Counted>().is_some();
+        let (counted, visitor) = (parts.extensions.get::<Counted>().is_some(), parts.extensions.get::<Visitor>().is_some());
         // (Who expects to be told to go on sends nothing until it's asked for.)
         let waits = parts.headers.contains_key(header::EXPECT);
         let mut body = Body2::Fresh(body);
@@ -382,7 +420,7 @@ impl Cluster {
                                 }
                             }
                         }
-                        let (rb, replayable) = match self.body_for_send(&mut body, counted).await {
+                        let (rb, replayable) = match self.body_for_send(&mut body, counted, visitor).await {
                             Ok(b) => b,
                             Err(r) => return *r,
                         };
@@ -463,18 +501,26 @@ impl Cluster {
             return Box::pin(self.dispatch(key, req, local)).await;
         }
         let (parts, body) = req.into_parts();
-        let kept = match self.keep(body, RETRY_BODY).await {
+        let kept = match self.keep_of(body, RETRY_BODY, parts.extensions.get::<Visitor>().is_some()).await {
             Ok(Keep::Whole(kept)) => kept,
             Ok(Keep::Once(body)) => return Box::pin(self.dispatch(key, Request::from_parts(parts, body), local)).await,
             Err(e) => return plain(StatusCode::BAD_REQUEST, format!("reading the request body: {e}")),
         };
         let deadline = tokio::time::Instant::now() + self.ride_out();
+        let mut waits = None;
         loop {
             // Boxed: what runs here is a deep future already, and a debug build's stack is small.
             let resp = Box::pin(self.dispatch(key, kept.request(&parts), local.clone())).await;
             let Some(wait) = unavailable_for(&resp) else { return resp };
             if tokio::time::Instant::now() + wait >= deadline {
                 return resp;
+            }
+            // (As many as may wait do already: whoever comes now is told at once to come back.)
+            if waits.is_none() {
+                waits = self.inner.waits.enter(key, self.config());
+                if waits.is_none() {
+                    return resp;
+                }
             }
             tokio::time::sleep(wait.min(self.config().max_retry_wait).max(Duration::from_millis(20))).await;
         }
@@ -508,7 +554,7 @@ impl Cluster {
 
     /// The body to send this attempt, and whether it can be sent again.
     /// `counted`: who sends the request keeps its body, and has room for it ([`Counted`]).
-    async fn body_for_send(&self, body: &mut Body2, counted: bool) -> std::result::Result<(reqwest::Body, bool), Box<Response>> {
+    async fn body_for_send(&self, body: &mut Body2, counted: bool, visitor: bool) -> std::result::Result<(reqwest::Body, bool), Box<Response>> {
         // Streamed, and not again.
         let once = |b: Body| (reqwest::Body::wrap_stream(Passed::on(b).into_data_stream()), false);
         match std::mem::replace(body, Body2::Spent) {
@@ -517,7 +563,7 @@ impl Cluster {
                 Ok((reqwest::Body::from(b), true))
             }
             Body2::Fresh(b) => match b.size_hint().exact().filter(|n| *n <= self.inner.cfg.forward_buffer as u64).and_then(|n| {
-                let place = if counted { None } else { Some(self.inner.room.take(n as usize)?) };
+                let place = if counted { None } else { Some(self.inner.room.take(n as usize, visitor)?) };
                 Some((place, n as usize))
             }) {
                 Some((place, n)) => match fill(b, n).await {

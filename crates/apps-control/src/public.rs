@@ -565,12 +565,13 @@ pub async fn serve(apps: Arc<Apps>, service: String, env: String, deployment: Op
 }
 
 async fn serve_once(apps: Arc<Apps>, service: String, env: String, deployment: Option<String>, req: Request) -> Response {
-    let req = match to_internal(req, &service, &env, deployment.as_deref()) {
+    let mut req = match to_internal(req, &service, &env, deployment.as_deref()) {
         Ok(r) => r,
         Err(r) => return *r,
     };
     let cluster = apps.deps.cluster.clone();
     let first = roll_cluster::hops(&req) == 0;
+    req.extensions_mut().insert(roll_cluster::Visitor);
     // While the service has no owner (it moves, or its node died), the visitor waits for the next.
     let mut r = cluster
         .dispatch_waiting_with(&lease_key(&service), req, move |req, guard| {

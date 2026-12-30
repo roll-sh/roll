@@ -235,6 +235,7 @@ pub(crate) struct Inner {
     pub(crate) http: reqwest::Client,
     pub(crate) looked: crate::hop::Looked,
     pub(crate) room: crate::keep::Room,
+    pub(crate) waits: crate::forward::Waits,
     /// Answers still being sent, whose keys may move ([`Stay`]).
     staying: AtomicUsize,
 }
@@ -1088,6 +1089,7 @@ impl Cluster {
             http,
             looked: Default::default(),
             room,
+            waits: Default::default(),
             staying: AtomicUsize::new(0),
         });
         let cluster = Cluster { inner: inner.clone(), threads: Mutex::new(Vec::new()) };

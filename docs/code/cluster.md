@@ -188,6 +188,10 @@ the node item, above).
   try and may answer `503` with `Retry-After`. Only "unavailable" answers (nothing ran) are
   retried, also those of nodes that disagree for a moment about who the owner is: a node never
   forwards a request back to the node it came from, nor further than three times.
+  roll apps' visitors, roll postgres' and roll nosql's requests wait the same way
+  (`Cluster::dispatch_waiting`), at most 2,000 of them on a node and 500 for one key
+  (`ClusterConfig::waits`, `waits_for_one`): more get the `503` at once. Bodies that apps' visitors
+  send take at most a quarter of the 48 MiB (`roll_cluster::Visitor`).
 - **Losing it.** A node only acts as an owner while its last successful renewal is younger than
   the lease minus a safety margin, on its own monotonic clock. A node cut off from its backend
   stops serving its repos (503 with `Retry-After`) before anyone else can take them. Work in
