@@ -392,6 +392,8 @@ pub(crate) struct Ddl<'c, 'a> {
     pub seq_oids: std::collections::VecDeque<u32>,
     /// ALTER TABLE ONLY: subcommands don't recurse to inheriting children.
     pub only: bool,
+    /// The ALTER TABLE whose passes run now.
+    passes: Option<table::Passes>,
     /// Tables the ALTER TABLE rewrites into a new heap, which happens at its end
     /// (ATRewriteTables).
     pub rewrites: Vec<u32>,
@@ -474,6 +476,7 @@ macro_rules! moved {
             altering_attributes: std::mem::take(&mut $from.altering_attributes),
             seq_oids: std::mem::take(&mut $from.seq_oids),
             only: std::mem::take(&mut $from.only),
+            passes: std::mem::take(&mut $from.passes),
             rewrites: std::mem::take(&mut $from.rewrites),
             retyped: std::mem::take(&mut $from.retyped),
             rewrite_why: std::mem::take(&mut $from.rewrite_why),
@@ -512,6 +515,7 @@ impl<'c, 'a> Ddl<'c, 'a> {
             altering_attributes: None,
             seq_oids: Default::default(),
             only: false,
+            passes: None,
             rewrites: Vec::new(),
             retyped: Vec::new(),
             rewrite_why: Vec::new(),
