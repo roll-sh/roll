@@ -196,7 +196,7 @@ struct Through {
     /// This node stops: each ends once nobody waits for anything on it.
     leaving: CancellationToken,
     /// Its time is nearly over: each ends as soon as nobody waits for an answer, though its client never pauses for long. (It may
-    /// be in a transaction, which is undone. But nobody is left not knowing whether a commit was made.)
+    /// be in a transaction, which is undone. But hardly anybody is left not knowing whether a commit was made.)
     soon: CancellationToken,
     /// And now, whatever goes on.
     over: CancellationToken,
@@ -458,7 +458,10 @@ impl Front {
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            t.over.cancel();
+            // (If all have ended, somebody whose login was still going on may come yet, and is to have an answer.)
+            if t.count.load(SeqCst) > 0 {
+                t.over.cancel();
+            }
         };
         tokio::join!(self.node.shutdown(), passing);
     }
@@ -546,7 +549,9 @@ impl Talk {
             let (waits, since) = *self.last.lock();
             let waits = waits || client.heard() == Heard::Waiting;
             if waits || since.elapsed() < silent {
-                tokio::time::sleep(if waits { Duration::from_millis(50) } else { silent.saturating_sub(since.elapsed()) }).await;
+                // (Who has no time left for silence has to hit the moment between an answer and the next command.)
+                let look = Duration::from_millis(if silent.is_zero() { 1 } else { 50 });
+                tokio::time::sleep(if waits { look } else { silent.saturating_sub(since.elapsed()) }).await;
                 continue;
             }
             tokio::time::sleep(spread.mul_f64(f64::from(u16::from_le_bytes(roll_crypto::random_array())) / f64::from(u16::MAX))).await;
