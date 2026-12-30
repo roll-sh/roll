@@ -56,6 +56,17 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
+/// What the container sees, each at its own path: the checkout, and pnpm's store. The packages are there, beside every
+/// checkout (`enableGlobalVirtualStore` in pnpm-workspace.yaml), and `node_modules` only links to them.
+fn mounts(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let package = root.join("apps/cdn-worker/node_modules/miniflare").canonicalize().unwrap();
+    if package.starts_with(root) {
+        return vec![root.into()];
+    }
+    let store = package.ancestors().find(|d| d.ends_with("links")).unwrap_or_else(|| panic!("{} isn't in a store of pnpm's", package.display()));
+    vec![root.into(), store.into()]
+}
+
 /// The Worker in a container; removed on drop.
 struct Worker {
     name: String,
@@ -75,11 +86,11 @@ fn start_worker(port: u16, env: &[(String, String)]) -> Worker {
     let dir = root.join("apps/cdn-worker");
     let name = format!("roll-cdn-worker-api-{}-{port}", std::process::id());
     let mut cmd = Command::new("docker");
-    cmd.args(["run", "--rm", "--name", &name, "--network", "host", "-v"])
-        .arg(format!("{}:{}:ro", root.display(), root.display()))
-        .arg("-w")
-        .arg(dir.display().to_string())
-        .args(["-e", &format!("PORT={port}")]);
+    cmd.args(["run", "--rm", "--name", &name, "--network", "host"]);
+    for m in mounts(&root) {
+        cmd.arg("-v").arg(format!("{}:{}:ro", m.display(), m.display()));
+    }
+    cmd.arg("-w").arg(dir.display().to_string()).args(["-e", &format!("PORT={port}")]);
     for (k, v) in env {
         cmd.arg("-e").arg(format!("{k}={v}"));
     }
