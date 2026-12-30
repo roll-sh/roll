@@ -184,7 +184,7 @@ fn unavailable_for(resp: &Response) -> Option<Duration> {
 pub fn unavailable(retry_after: Duration) -> Response {
     let ms = retry_after.as_millis().max(1) as u64;
     let secs = ms.div_ceil(1000);
-    let mut r = (StatusCode::SERVICE_UNAVAILABLE, "this repository is moving between nodes; retry shortly\n").into_response();
+    let mut r = (StatusCode::SERVICE_UNAVAILABLE, "what this is for is moving between nodes; retry shortly\n").into_response();
     r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(secs));
     r.headers_mut().insert(UNAVAILABLE_HEADER, HeaderValue::from(ms));
     r
@@ -434,6 +434,20 @@ impl Cluster {
         F: FnOnce(Request) -> Fut + Clone,
         Fut: Future<Output = Response>,
     {
+        let held = |req, guard: Guard| async move {
+            let resp = local(req).await;
+            drop(guard);
+            resp
+        };
+        self.dispatch_waiting_with(key, req, held).await
+    }
+
+    /// The same for a `local` that decides itself how long it needs the key ([`Guard::let_go`]).
+    pub async fn dispatch_waiting_with<F, Fut>(&self, key: &str, req: Request, local: F) -> Response
+    where
+        F: FnOnce(Request, Guard) -> Fut + Clone,
+        Fut: Future<Output = Response>,
+    {
         if let Some(from) = req.extensions().get::<Forwarded>().map(|f| f.node.clone()) {
             // Never back to where it came from: the two nodes disagree for a moment.
             if let Ok(Route::Forward(n)) = self.route_async(key).await
@@ -444,26 +458,20 @@ impl Cluster {
                 return unavailable(Duration::from_millis(50));
             }
         }
-        let run = |local: F| {
-            move |req: Request, guard: Guard| async move {
-                let resp = local(req).await;
-                drop(guard);
-                resp
-            }
-        };
         let small = req.body().size_hint().exact().is_some_and(|n| n <= RETRY_BODY as u64);
         if hops(&req) > 0 || !small {
-            return self.dispatch(key, req, run(local)).await;
+            return Box::pin(self.dispatch(key, req, local)).await;
         }
         let (parts, body) = req.into_parts();
         let kept = match self.keep(body, RETRY_BODY).await {
             Ok(Keep::Whole(kept)) => kept,
-            Ok(Keep::Once(body)) => return self.dispatch(key, Request::from_parts(parts, body), run(local)).await,
+            Ok(Keep::Once(body)) => return Box::pin(self.dispatch(key, Request::from_parts(parts, body), local)).await,
             Err(e) => return plain(StatusCode::BAD_REQUEST, format!("reading the request body: {e}")),
         };
         let deadline = tokio::time::Instant::now() + self.ride_out();
         loop {
-            let resp = self.dispatch(key, kept.request(&parts), run(local.clone())).await;
+            // Boxed: what runs here is a deep future already, and a debug build's stack is small.
+            let resp = Box::pin(self.dispatch(key, kept.request(&parts), local.clone())).await;
             let Some(wait) = unavailable_for(&resp) else { return resp };
             if tokio::time::Instant::now() + wait >= deadline {
                 return resp;

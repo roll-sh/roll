@@ -137,7 +137,7 @@ async fn hold_awake(apps: Arc<Apps>, req: Request) -> Response {
     };
     let (cluster, key, svc, env) = (apps.deps.cluster.clone(), lease_key(id), id.clone(), env.clone());
     cluster
-        .dispatch(&key, req, |_req, _guard| async move {
+        .dispatch(&key, req, |_req, guard| answered(guard, async move {
             let Some(live) = apps.lives.lock().get(&crate::env_key(&svc, &env)).cloned() else { return (StatusCode::NOT_FOUND, "").into_response() };
             match live.hold_awake(&instance, std::time::Duration::from_secs(secs)) {
                 Some(until) => {
@@ -146,7 +146,7 @@ async fn hold_awake(apps: Arc<Apps>, req: Request) -> Response {
                 }
                 None => (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({ "error": format!("{instance} isn't one of {env}'s awake instances") }))).into_response(),
             }
-        })
+        }))
         .await
 }
 
@@ -410,7 +410,7 @@ async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
     let cluster = apps.deps.cluster.clone();
     let key = lease_key(&id);
     cluster
-        .dispatch(&key, req, |req, _guard| async move {
+        .dispatch(&key, req, |req, guard| answered(guard, async move {
             let json = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("application/json"));
             let gzip = req.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|c| c.eq_ignore_ascii_case("gzip"));
             let too_large = || (StatusCode::PAYLOAD_TOO_LARGE, "an export is at most 8 MiB").into_response();
@@ -436,7 +436,7 @@ async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
                 Ok(_) => (StatusCode::OK, [(header::CONTENT_TYPE, "application/x-protobuf")], bytes::Bytes::new()).into_response(),
                 Err(e) => e.into_response(),
             }
-        })
+        }))
         .await
 }
 
@@ -573,9 +573,11 @@ async fn serve_once(apps: Arc<Apps>, service: String, env: String, deployment: O
     let first = roll_cluster::hops(&req) == 0;
     // While the service has no owner (it moves, or its node died), the visitor waits for the next.
     let mut r = cluster
-        .dispatch_waiting(&lease_key(&service), req, move |req| async move {
-            let req = from_internal(req);
-            answered(proxy(apps, &service, &env, deployment.as_deref(), req).await)
+        .dispatch_waiting_with(&lease_key(&service), req, move |req, guard| {
+            answered(guard, async move {
+                let req = from_internal(req);
+                proxy(apps, &service, &env, deployment.as_deref(), req).await
+            })
         })
         .await;
     if first && r.headers().contains_key(NODES_OWN[0]) {
@@ -588,13 +590,20 @@ async fn serve_once(apps: Arc<Apps>, service: String, env: String, deployment: O
 /// the request may go again, that nobody knows whether it ran, that an index is still being built.
 const NODES_OWN: [&str; 3] = ["x-roll-code-unavailable", roll_cluster::FORWARD_FAILED, "x-roll-code-indexing"];
 
-/// The owner's answer, whatever it is: the request ran. What nodes tell each other is theirs to
-/// say, never an app's or a handler's, or the request would be sent again.
-pub(crate) fn answered(mut r: Response) -> Response {
+/// The owner's answer to a request. The service may move while it's under way: what runs here runs
+/// on, and nobody waits for it. But a node that stops stays in the cluster until the answer is
+/// sent, for as long as a handoff may take: the node that passes on the request's body and its
+/// answer ends both once this one is gone.
+///
+/// Whatever the answer is, the request ran. What nodes tell each other is theirs to say, never an
+/// app's or a handler's, or it would be sent again.
+pub(crate) async fn answered(guard: roll_cluster::Guard, answer: impl Future<Output = Response>) -> Response {
+    let stay = guard.let_go();
+    let mut r = Box::pin(answer).await;
     for h in NODES_OWN {
         r.headers_mut().remove(h);
     }
-    r
+    stay.until_sent(r)
 }
 
 /// A request roll makes itself on a schedule (`run.schedules`' `path`, Vercel's crons): an
