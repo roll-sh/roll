@@ -9,6 +9,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tenant_control::Result;
+use tokio::sync::oneshot;
 
 /// The rows of all of a query's results together; those after it are left out.
 pub const ANSWER_BYTES: usize = 8 << 20;
@@ -18,8 +19,22 @@ pub const TIME: Duration = Duration::from_secs(30);
 const SETTLES: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 pub(crate) const MOVING: &str = "the database is moving to another node; try again";
 
-/// `moved`: resolves when the database can't stay here any longer.
-pub(crate) async fn run(engine: &Arc<Engine>, runs: Arc<Runs>, q: Query, moved: impl Future<Output = ()>) -> Result<Answer> {
+/// `moved`: resolves when the database can't stay here any longer. `kept`: what keeps it open.
+///
+/// The session has a task of its own, which nobody drops: a request is dropped wherever it is when its client goes, and a
+/// statement may only end where it looks whether it is to. (An ALTER TABLE that is stored corrects what this node knows of the
+/// table after that, and until then nobody else may use it.) When nobody waits any more it's killed, as a client's is.
+pub(crate) async fn run(engine: Arc<Engine>, runs: Arc<Runs>, q: Query, kept: impl Send + 'static, moved: impl Future<Output = ()> + Send + 'static) -> Result<Answer> {
+    let (asks, answer) = oneshot::channel();
+    tokio::spawn(async move {
+        session(&engine, runs, q, moved, asks).await;
+        drop(kept);
+    });
+    // (It panicked, nobody knows where.)
+    answer.await.unwrap_or_else(|_| Err(tenant_control::Error::Uncertain(BROKE_OFF.into())))
+}
+
+async fn session(engine: &Arc<Engine>, runs: Arc<Runs>, q: Query, moved: impl Future<Output = ()>, mut asks: oneshot::Sender<Result<Answer>>) {
     let began = Instant::now();
     let login = Login {
         connection_id: u32::from_le_bytes(roll_crypto::random_array()) >> 1 | 1,
@@ -34,11 +49,17 @@ pub(crate) async fn run(engine: &Arc<Engine>, runs: Arc<Runs>, q: Query, moved: 
         collation: Collation::DEFAULT.id(),
         ..Default::default()
     };
-    let mut session = engine.connect(login).await.map_err(|e| match e.code {
-        // (Nothing ran.)
-        1053 => tenant_control::Error::Busy(MOVING.into()),
-        _ => refused(e.message.clone(), e.code, e.sqlstate(), 0),
-    })?;
+    let mut session = match engine.connect(login).await {
+        Ok(s) => s,
+        Err(e) => {
+            // (Nothing ran.)
+            let _ = asks.send(Err(match e.code {
+                1053 => tenant_control::Error::Busy(MOVING.into()),
+                _ => refused(e.message.clone(), e.code, e.sqlstate(), 0),
+            }));
+            return;
+        }
+    };
     let killer = session.killer();
     // It shares the node's cores as a client's statements do.
     killer.computes(runs.clone());
@@ -50,21 +71,26 @@ pub(crate) async fn run(engine: &Arc<Engine>, runs: Arc<Runs>, q: Query, moved: 
     });
     let mut work = Timed::new(&runs, None, Gate::new(&runs, work));
     let (results, stopped) = tokio::select! {
-        results = &mut work => (results, None),
+        results = &mut work => (Some(results), None),
         stopped = async {
             tokio::select! {
                 () = tokio::time::sleep(TIME) => Stopped::Late,
                 () = moved => Stopped::Moved,
+                () = asks.closed() => Stopped::Gone,
             }
         } => {
-            // Not dropped: a commit may have begun, and then its outcome is the answer. No other begins.
+            // A commit may have begun, and then its outcome is the answer. No other begins.
             killer.kill_connection();
-            let results = tokio::time::timeout(SETTLES, &mut work).await;
-            (results.unwrap_or_else(|_| Err(Failed(0, Error::new(1053, UNSURE)))), Some(stopped))
+            (tokio::time::timeout(SETTLES, &mut work).await.ok(), Some(stopped))
         }
     };
-    let results = results.map_err(|e| failed(&q, e, stopped))?;
-    Ok(Answer { results, ms: began.elapsed().as_secs_f64() * 1e3 })
+    let whole = results.is_some();
+    let results = results.unwrap_or_else(|| Err(Failed(0, Error::new(1053, UNSURE)))).map_err(|e| failed(&q, e, stopped));
+    let _ = asks.send(results.map(|results| Answer { results, ms: began.elapsed().as_secs_f64() * 1e3 }));
+    if !whole {
+        // Nobody hears of it any more, and it goes on to its end all the same.
+        let _ = work.await;
+    }
 }
 
 /// Why a query was stopped.
@@ -72,11 +98,14 @@ pub(crate) async fn run(engine: &Arc<Engine>, runs: Arc<Runs>, q: Query, moved: 
 enum Stopped {
     Late,
     Moved,
+    /// Nobody waits for the answer.
+    Gone,
 }
 
 /// The statement that failed, and how.
 struct Failed(usize, Error);
 
+const BROKE_OFF: &str = "the query broke off, and what it changed may or may not be stored: look before you send it again";
 const UNSURE: &str = "the database moved to another node or its storage didn't answer, and what was just being committed may or may not be stored: look before you send it again";
 
 fn failed(q: &Query, Failed(statement, e): Failed, stopped: Option<Stopped>) -> tenant_control::Error {
@@ -357,17 +386,17 @@ mod tests {
         let cores = budget::cores::Cores::new(1);
         let runs = || cores.runs(&budget::Who::new("o", "mysql/my-test"));
         let soon = || tokio::time::sleep(Duration::from_millis(300));
-        let rows = async || run(&engine, runs(), query("SELECT a FROM t"), std::future::pending()).await.unwrap().results.remove(0).rows.len();
-        run(&engine, runs(), query("CREATE TABLE t (a INT)"), std::future::pending()).await.unwrap();
+        let rows = async || run(engine.clone(), runs(), query("SELECT a FROM t"), (), std::future::pending()).await.unwrap().results.remove(0).rows.len();
+        run(engine.clone(), runs(), query("CREATE TABLE t (a INT)"), (), std::future::pending()).await.unwrap();
 
         // Stopped before it committed: nothing of it is there.
-        let r = run(&engine, runs(), query("INSERT INTO t SELECT SLEEP(30)"), soon()).await;
+        let r = run(engine.clone(), runs(), query("INSERT INTO t SELECT SLEEP(30)"), (), soon()).await;
         assert!(matches!(r, Err(Busy(_))), "{:?}", r.err());
         assert_eq!(rows().await, 0);
 
         // Its commit is on its way: it is waited for.
         bucket.hold(Some(""));
-        let (r, ()) = tokio::join!(run(&engine, runs(), query("INSERT INTO t VALUES (1)"), soon()), async {
+        let (r, ()) = tokio::join!(run(engine.clone(), runs(), query("INSERT INTO t VALUES (1)"), (), soon()), async {
             tokio::time::sleep(Duration::from_millis(900)).await;
             bucket.hold(None);
         });
@@ -376,8 +405,68 @@ mod tests {
 
         // Nobody can tell what became of it.
         bucket.hold(Some(""));
-        let r = run(&engine, runs(), query("INSERT INTO t VALUES (2)"), soon()).await;
+        let r = run(engine.clone(), runs(), query("INSERT INTO t VALUES (2)"), (), soon()).await;
         assert!(matches!(r, Err(Uncertain(_))), "{:?}", r.err());
         bucket.hold(None);
+    }
+
+    /// The request goes while the last commit of an ALTER TABLE is on its way to storage. Whatever becomes of that, this node goes on
+    /// with the table as it is: what is written then is there, by each index, for whoever opens the database next.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_of_a_table_that_nobody_waits_for_ends_whole() {
+        let bucket = bucket::Bucket::new(1, Default::default());
+        let log = tenant_log::Log::start("test", bucket.objects(), bucket::quick()).await.unwrap();
+        let store = kv_store::Store::new(log, Default::default()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let work = mysql_engine::Work::new(mysql_engine::WorkOptions::new(dir.path())).unwrap();
+        let options = || mysql_engine::Options { store: store.clone(), tenant: "mysql/my-test".into(), work: work.clone(), directory: None, sleepers: None, room: None };
+        Engine::create(&options(), crate::SCHEMA, Duration::from_secs(60)).await.unwrap();
+        let cores = budget::cores::Cores::new(2);
+        let ask = |engine: &Arc<Engine>, sql: String| {
+            let q = Query { statements: vec![Statement::new(sql)], read_only: false, accounts: false, schema: Some(crate::SCHEMA.into()) };
+            run(engine.clone(), cores.runs(&budget::Who::new("o", "mysql/my-test")), q, (), std::future::pending())
+        };
+        let engine = Engine::open(options()).await.unwrap();
+        bucket.faults.lock().latency = Duration::from_millis(40);
+        let mut made = Vec::new();
+        for (kind, change) in ["ADD INDEX (k)", "MODIFY k BIGINT, ADD INDEX (k)"].into_iter().enumerate() {
+            let table = async |name: &str| {
+                ask(&engine, format!("CREATE TABLE {name} (id INT PRIMARY KEY, k INT)")).await.unwrap();
+                ask(&engine, format!("INSERT INTO {name} VALUES (1, 1), (2, 2), (3, 3)")).await.unwrap();
+            };
+            // How long all of it takes, to go shortly before that.
+            table(&format!("whole{kind}")).await;
+            let began = Instant::now();
+            ask(&engine, format!("ALTER TABLE whole{kind} {change}")).await.unwrap();
+            let whole = began.elapsed();
+            for n in 0..8 {
+                let name = format!("t{kind}{n}");
+                table(&name).await;
+                let before = whole.saturating_sub(Duration::from_millis(10 * n));
+                let done = tokio::time::timeout(before, ask(&engine, format!("ALTER TABLE {name} {change}"))).await.is_ok();
+                ask(&engine, format!("INSERT INTO {name} VALUES (4, 4)")).await.unwrap();
+                made.push((name, done, before));
+            }
+        }
+        bucket.faults.lock().latency = Duration::ZERO;
+        engine.close().await.unwrap();
+        let engine = Engine::open(options()).await.unwrap();
+        let mut wrong = Vec::new();
+        for (name, done, before) in made {
+            for (index, column) in [("PRIMARY", "id"), ("k", "k")] {
+                match ask(&engine, format!("SELECT COUNT(*) FROM {name} FORCE INDEX ({index}) WHERE {column} > 0")).await {
+                    Ok(a) => {
+                        let rows = a.results[0].rows[0][0].clone();
+                        if rows != Out::Integer(4) {
+                            wrong.push(format!("{name}: {rows:?} of 4 rows by {index}; the request went after {before:?}, answered: {done}"));
+                        }
+                    }
+                    // It wasn't changed.
+                    Err(tenant_control::Error::Sql { extra, .. }) if extra["errno"] == 1176 && !done => {}
+                    Err(e) => panic!("{name}: {e}"),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
