@@ -5,7 +5,8 @@ import { Installer } from "@/components/marketing/download/installer";
 import { CHIPS, EveryVersion } from "@/components/marketing/download/versions";
 import { InstallCommand } from "@/components/marketing/install";
 import { WRAP } from "@/components/marketing/layout";
-import { desktopChip, desktopDownloads, desktopOs, linuxKind, pickDownload, type DesktopChip, type DesktopOs, type LinuxKind } from "@/lib/desktop-release";
+import type { DesktopOs } from "@/lib/desktop-os";
+import { desktopChip, desktopDownloads, linuxKind, pickDownload, type DesktopChip, type LinuxKind } from "@/lib/desktop-release";
 import { pageHead } from "@/lib/head";
 
 export const Route = createFileRoute("/download")({
@@ -26,12 +27,14 @@ function Download() {
   const [chip, setChip] = useState<DesktopChip | null>(null);
   const [linux, setLinux] = useState<LinuxKind>("any");
   useEffect(() => {
-    const mine = desktopOs(navigator.userAgent, navigator.maxTouchPoints);
+    // The head has marked it already (`osMark`); in the app itself, with the app's own mark (`DESKTOP_MARK`).
+    const { os: told, desktop } = document.documentElement.dataset;
+    const mine = (told ?? desktop?.replace("win32", "win")) as DesktopOs | undefined;
     setPhone(!mine);
     if (!mine) return;
     setOs((was) => was ?? mine);
     if (mine === "linux") setLinux(linuxKind(navigator.userAgent));
-    void desktopChip(navigator).then((told) => told && setChip((was) => was ?? told));
+    void desktopChip(navigator).then((said) => said && setChip((was) => was ?? said));
   }, []);
   const shown = os ?? "mac";
   const file = pickDownload(downloads, shown, chip ?? CHIPS[shown][0].chip, linux);
