@@ -54,6 +54,23 @@ pub struct Writes {
 
 pub type OwnDrop = (u64, Bytes, Bytes);
 
+/// What was in memory until a file had it, only to be let go of. That takes as long as making it did.
+pub struct Old {
+    _map: BTreeMap<Bytes, Slot>,
+    _undo: Vec<Undo>,
+}
+
+/// How far [`Writes::copy`] got.
+pub struct Copied {
+    rows: Vec<Row>,
+    map_done: bool,
+    /// How many of these, if any are wanted.
+    undo: Option<usize>,
+}
+
+/// So many rows at a time are done while others can't have the lock they are behind: well under a millisecond's work.
+pub const PART: usize = 500;
+
 /// Whether change `n` of `key` was dropped by the same transaction.
 pub fn dropped(drops: &[OwnDrop], key: &[u8], n: u64) -> bool {
     drops.iter().any(|(at, from, to)| n < *at && from <= key && key < &to[..])
@@ -144,13 +161,33 @@ impl Writes {
         rows.filter(|(k, s)| !dropped(&self.drops, k, s.n)).map(|(k, s)| (k, s.value)).collect()
     }
 
-    /// Everything in memory as a file has it: with the values a savepoint may bring back.
-    pub fn sorted(&self) -> Vec<Row> {
-        let mut rows: Vec<Row> = self.map.iter().map(|(k, s)| (k.clone(), s.n, s.value.clone())).collect();
-        rows.extend(self.undo.iter().filter_map(|u| u.before.as_ref().map(|b| (u.key.clone(), b.n, b.value.clone()))));
-        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-        rows.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-        rows
+    /// Changes with every change, also one that is taken back.
+    pub fn at(&self) -> (u64, u64) {
+        (self.n, self.moves)
+    }
+
+    /// So many that whatever is done with each isn't done between two turns.
+    pub fn are_many(&self) -> bool {
+        self.map.len() > PART
+    }
+
+    /// The next [`PART`] of what is in memory. False: that was all.
+    pub fn copy(&self, to: &mut Copied) -> bool {
+        if !to.map_done {
+            let from = to.rows.last().map_or(Bound::Unbounded, |r| Bound::Excluded(r.0.clone()));
+            let was = to.rows.len();
+            if was == 0 {
+                to.rows.reserve_exact(self.map.len() + to.undo.map_or(0, |_| self.undo.len()));
+            }
+            to.rows.extend(self.map.range((from, Bound::Unbounded)).take(PART).map(|(k, s)| (k.clone(), s.n, s.value.clone())));
+            to.map_done = to.rows.len() < was + PART;
+            return !to.map_done || to.undo.is_some();
+        }
+        let Some(from) = to.undo else { return false };
+        let part = self.undo.iter().skip(from).take(PART);
+        to.rows.extend(part.filter_map(|u| u.before.as_ref().map(|b| (u.key.clone(), b.n, b.value.clone()))));
+        to.undo = Some(from + PART);
+        from + PART < self.undo.len()
     }
 
     /// Just after the last key.
@@ -177,13 +214,32 @@ impl Writes {
     }
 
     /// Its keys in memory are in `run` now.
-    pub fn spilled(&mut self, run: Run) {
+    pub fn spilled(&mut self, run: Run) -> Old {
         self.runs.push((0, run));
-        self.map.clear();
-        self.undo.clear();
         self.bytes = 0;
         self.beside = 0;
         self.moves += 1;
+        Old { _map: std::mem::take(&mut self.map), _undo: std::mem::take(&mut self.undo) }
+    }
+}
+
+impl Copied {
+    /// With the values that a savepoint may bring back.
+    pub fn for_a_file() -> Self {
+        Self { rows: Vec::new(), map_done: false, undo: Some(0) }
+    }
+
+    /// Only what is there now.
+    pub fn for_the_log() -> Self {
+        Self { undo: None, ..Self::for_a_file() }
+    }
+
+    /// In a table's order.
+    pub fn sorted(self) -> Vec<Row> {
+        let mut rows = self.rows;
+        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        rows.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        rows
     }
 }
 
@@ -214,28 +270,25 @@ pub async fn on_disk_between(runs: &[(u32, Run)], from: &Bytes, to: &Bytes, last
     Ok(merge.next_all(&mut key, &mut Vec::new()).await?.then(|| key.into()))
 }
 
-/// Write [`Writes::sorted`] to files: a table, and one of the large values that it names.
-pub async fn spill(store: Arc<Store>, rows: Vec<Row>) -> Result<Run> {
-    let table = tokio::task::spawn_blocking(move || {
-        let is_large = |v: &Value| matches!(v, Value::Put(b) if b.len() >= store.options.large_value);
-        let bytes = rows.iter().map(|r| r.0.len() + 40 + if is_large(&r.2) { 0 } else { r.2.size() }).sum();
-        let (mut w, mut values) = (TableWriter::new(store.options.block_bytes, bytes), None);
-        for (key, n, value) in &rows {
-            match value {
-                Value::Put(b) if is_large(value) => {
-                    let to = match &mut values {
-                        Some(v) => v,
-                        none => none.insert(Values::new(&store)?),
-                    };
-                    w.add(key, *n, &Value::Large(to.add(std::slice::from_ref(b))?))?;
-                }
-                v => w.add(key, *n, v)?,
+/// Write [`Copied::sorted`] to files: a table, and one of the large values that it names. Blocks.
+pub fn spill(store: &Arc<Store>, rows: &[Row]) -> Result<Run> {
+    let is_large = |v: &Value| matches!(v, Value::Put(b) if b.len() >= store.options.large_value);
+    let bytes = rows.iter().map(|r| r.0.len() + 40 + if is_large(&r.2) { 0 } else { r.2.size() }).sum();
+    let (mut w, mut values) = (TableWriter::new(store.options.block_bytes, bytes), None);
+    for (key, n, value) in rows {
+        match value {
+            Value::Put(b) if is_large(value) => {
+                let to = match &mut values {
+                    Some(v) => v,
+                    none => none.insert(Values::new(store)?),
+                };
+                w.add(key, *n, &Value::Large(to.add(std::slice::from_ref(b))?))?;
             }
+            v => w.add(key, *n, v)?,
         }
-        let files = rows.iter().filter_map(|r| local(&r.2).cloned()).chain(values.map(|v| Arc::new(v.local)));
-        to_file(&store, w, files.collect())
-    });
-    Ok(Arc::new(vec![table.await.map_err(anyhow::Error::from)??]))
+    }
+    let files = rows.iter().filter_map(|r| local(&r.2).cloned()).chain(values.map(|v| Arc::new(v.local)));
+    Ok(Arc::new(vec![to_file(store, w, files.collect())?]))
 }
 
 /// Write one value to a file of its own.

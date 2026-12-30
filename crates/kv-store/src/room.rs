@@ -4,6 +4,7 @@
 use budget::{Full, Hold};
 use futures::future::BoxFuture;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// An empty hold of the database's part: whoever opened it knows whose it is.
 pub type Room = Arc<dyn Fn() -> Hold + Send + Sync>;
@@ -49,6 +50,16 @@ pub struct Wanted(pub Arc<dyn Fn() -> bool + Send + Sync>);
 impl std::fmt::Debug for Wanted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Wanted")
+    }
+}
+
+/// Told how long the transaction worked on a thread beside its statement's: that is its owner's time too.
+#[derive(Clone)]
+pub struct Worked(pub Arc<dyn Fn(Duration) + Send + Sync>);
+
+impl std::fmt::Debug for Worked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Worked")
     }
 }
 

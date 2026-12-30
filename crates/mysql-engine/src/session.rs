@@ -19,7 +19,7 @@ use crate::userlocks::UserLocks;
 use crate::vars::Vars;
 use bytes::Bytes;
 use mysql_parser::ast;
-use kv_store::{InUse, Isolation, Savepoint, Tally, Tx, TxOptions, Used};
+use kv_store::{InUse, Isolation, Savepoint, Tally, Tx, TxOptions, Used, Worked};
 use mysql_types::error::{Level, Warning};
 use mysql_types::{Charset, Collation, Decimal, Env, Error, Kind, Result, Type, Value, Warnings, cast};
 use std::borrow::Cow;
@@ -956,6 +956,7 @@ impl Session {
             reads: Some(crate::exec::work::Budget::reads(&self.engine, &self.killer)),
             ends: Some(self.ends()),
             wanted: Some(self.wanted()),
+            worked: self.killer.runs().cloned().map(|runs| Worked(Arc::new(move |t| runs.had(t)))),
         };
         let tx = self.engine.db.begin(options).map_err(from_store)?;
         self.transaction.in_use = Some(tx.in_use().map_err(from_store)?);

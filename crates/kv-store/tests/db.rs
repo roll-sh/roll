@@ -4,7 +4,8 @@ mod common;
 use budget::{Budget, Share, Who};
 use common::*;
 use kv_store::*;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::{Relaxed, SeqCst}};
 use std::time::Duration;
 use tenant_log::{Log, LogConfig};
 use tokio::time::Instant;
@@ -1079,4 +1080,74 @@ async fn backwards_nothing_below_the_range_is_locked() {
             }
         }
     }
+}
+
+const MANY: u32 = 8_000;
+
+/// The commit of many rows is made on another thread. Until the end of that, who reads what isn't committed finds them where
+/// they were, and from then on where they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_commit_is_seen_all_along() {
+    let (_b, _s, db) = database(StoreOptions::default()).await;
+    let over = Arc::new(AtomicBool::new(false));
+    for how in ["commit", "rollback"] {
+        let tx = db.begin(TxOptions::default()).unwrap();
+        for n in 0..MANY {
+            tx.update(key(n), how.into()).await.unwrap();
+        }
+        over.store(false, SeqCst);
+        let readers: Vec<_> = (0..3).map(|i| {
+            let (db, over) = (db.clone(), over.clone());
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                for n in (i..).step_by(7) {
+                    let last = over.load(SeqCst);
+                    let dirty = db.begin(TxOptions { isolation: Isolation::ReadUncommitted, ..TxOptions::default() }).unwrap();
+                    seen.push(dirty.get(&key(n % MANY)).await.unwrap());
+                    if last {
+                        return seen;
+                    }
+                }
+                unreachable!()
+            })
+        }).collect();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        match how {
+            "commit" => assert!(tx.commit().await.unwrap() > 0),
+            _ => tx.rollback().await.unwrap(),
+        }
+        over.store(true, SeqCst);
+        for r in readers {
+            let mut seen = r.await.unwrap();
+            assert_eq!(seen.pop().unwrap().unwrap(), "commit", "after the {how}");
+            // Before a commit and after it: the same. A rollback is seen once, and stays.
+            seen.dedup();
+            let seen: Vec<_> = seen.iter().map(|v| std::str::from_utf8(v.as_ref().expect("a row")).unwrap()).collect();
+            let expected = if how == "commit" { vec!["commit"] } else { vec!["rollback", "commit"] };
+            assert!(expected.starts_with(&seen) || expected.ends_with(&seen), "{how}: {:?}", &seen[..seen.len().min(9)]);
+        }
+    }
+}
+
+/// Whoever commits may be gone at any moment. Then all of it is stored and seen, or nothing, its locks go, and the database
+/// closes as always.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_commit_nobody_waits_for() {
+    let mut whole = 0;
+    for wait in [0, 1_000, 5_000, 20_000, 100_000] {
+        let (_b, store, db) = database(StoreOptions::default()).await;
+        let tx = db.begin(TxOptions::default()).unwrap();
+        for n in 0..MANY {
+            tx.update(key(n), "new".into()).await.unwrap();
+        }
+        let done = tokio::time::timeout(Duration::from_micros(wait), tx.commit()).await;
+        db.close().await.unwrap();
+        let db = store.open("mysql/a").await.unwrap();
+        let tx = db.begin(TxOptions::default()).unwrap();
+        let rows = all(&tx).await.len();
+        assert!(rows == MANY as usize || rows == 0 && done.is_err(), "{rows} rows, after {wait} us, {done:?}");
+        whole += usize::from(rows > 0);
+        assert!(tx.get_locked(&index(), &key(5), LockMode::Exclusive, OnLocked::NoWait).await.is_ok());
+    }
+    assert!(whole > 0);
 }

@@ -527,7 +527,9 @@ levels (`level 0` a run a flush, then one run a level, ten times as large each).
   more beyond).
 - **A transaction over 8 MiB** spills to sorted files on the node. At commit they are merged into
   tables and uploaded, the manifest refers to them (`Tenant::advance_kept`), and then a small frame
-  names them. Its values from 32 KB on are in files beside those, packed as object storage gets them: merging leaves them
+  names them. What takes as long as there are rows (packing those files, letting go of locks, the commit or rollback of more
+  than 500) is done on a thread beside the statements', and the locks 500 at a time: a large `UPDATE` holds nobody else up
+  for it, and its owner's share of the cores has that time counted. Its values from 32 KB on are in files beside those, packed as object storage gets them: merging leaves them
   where they are, and the commit takes them up one at a time (`LargeWriter::bring`). A file is gone with the last who may
   read it, and all of them count for `spill_bytes` and `spill_bytes_all`. A disk that is full is error 1021.
   **These files aren't encrypted**, nor are those in which a statement keeps its rows: only rolld's own user can read them.

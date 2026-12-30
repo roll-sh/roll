@@ -486,6 +486,10 @@ impl Db {
         while matches!(db.drops_due(), Due::Merge) && db.merging.lock().running && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        // A large one that nobody waited for may be about to commit yet, or to let go of its locks.
+        while db.open_txs().iter().any(|t| t.is_ending()) && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         {
             let txs = db.txs.lock();
             if !txs.is_empty() {
