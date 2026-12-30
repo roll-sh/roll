@@ -123,6 +123,8 @@ fn answered(o: &Output, id: u32, no_zero_date: bool) -> Column {
         Kind::Null => ty = Type::varchar(0, Collation::BINARY),
         // (A column's length, not a calculated one's: how its text is written depends on that.)
         Kind::Float | Kind::Double if ty.scale == NOT_FIXED => ty.length = Type::new(ty.kind).length,
+        // (It takes what its name says, however little the query's own values may have.)
+        Kind::TinyText | Kind::Text | Kind::MediumText | Kind::LongText => ty.length = Type::new(ty.kind).length,
         // What is no longer than an INT is one.
         Kind::BigInt => {
             let most = match o.origin {
