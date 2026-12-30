@@ -1,4 +1,4 @@
-# Changes, what 8.4.13 answered, and how their constants were given: written, or each sent over the protocol, numbers as numbers or as texts
+# Changes and queries, what 8.4.13 answered, and how their constants were given: written, or each sent over the protocol, numbers as numbers or as texts
 # (a number with a fraction always as a text). Tables: sent_changes.sql, with statistics. `record` keeps only what is written, so these are here.
 # "cut": MySQL makes a whole number of the sent quotient beside a whole-number column, 0 here. That isn't copied (docs/mysql, "What a parameter is").
 written | ok 0 | DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) NOT IN (SELECT r.n / r.k FROM r)
@@ -144,3 +144,17 @@ numbers | ok 201 Records: 201 Duplicates: 0 | INSERT INTO took (id) SELECT CHAR_
 texts | ok 201 Records: 201 Duplicates: 0 | INSERT INTO took (id) SELECT CHAR_LENGTH(x) FROM (SELECT r.id * 100000067 / 7 x FROM r UNION ALL SELECT 'none') y
 numbers | ok 100 | DELETE FROM t WHERE '14285723.857142857' IN (SELECT r.id * 100000067 / 7 FROM r UNION SELECT 'none')
 texts | ok 100 | DELETE FROM t WHERE '14285723.857142857' IN (SELECT r.id * 100000067 / 7 FROM r UNION SELECT 'none')
+numbers | ? | SELECT id, IF(id = 2, 'n/a', c4) x FROM r WHERE id < 4 ORDER BY id
+numbers | ? | SELECT id, CASE id WHEN 2 THEN 'n/a' ELSE c4 END x FROM r WHERE id < 4 ORDER BY x DESC
+numbers | ? | SELECT id, IF(id = 2, IF(g > 0, '', c4), c4) x FROM r WHERE id < 4 ORDER BY 2
+numbers | ? | SELECT id, IF(id = 2, '1.5', c4) + 1 x FROM r WHERE id < 4 ORDER BY id
+numbers | ? | SELECT id, IF(id = 2, 'n/a', c4) x, ROW_NUMBER() OVER (ORDER BY id) n FROM r WHERE id < 4 ORDER BY id
+numbers | ? | SELECT r.id, IF(r.id = 2, 'n/a', r.c4) x FROM r JOIN t USING (id) WHERE r.id < 4 ORDER BY t.n, r.id
+numbers | ? | SELECT SUM(IF(id = 2, '0', c4)) x FROM r WHERE id < 4
+texts | ? | SELECT id, IF(id = 2, 'n/a', c4) x FROM r WHERE id < 4 ORDER BY id
+texts | ? | SELECT id, CASE id WHEN 2 THEN 'n/a' ELSE c4 END x FROM r WHERE id < 4 ORDER BY x DESC
+texts | ? | SELECT id, IF(id = 2, IF(g > 0, '', c4), c4) x FROM r WHERE id < 4 ORDER BY 2
+texts | ? | SELECT id, IF(id = 2, '1.5', c4) + 1 x FROM r WHERE id < 4 ORDER BY id
+texts | ? | SELECT id, IF(id = 2, 'n/a', c4) x, ROW_NUMBER() OVER (ORDER BY id) n FROM r WHERE id < 4 ORDER BY id
+texts | ? | SELECT r.id, IF(r.id = 2, 'n/a', r.c4) x FROM r JOIN t USING (id) WHERE r.id < 4 ORDER BY t.n, r.id
+texts | ? | SELECT SUM(IF(id = 2, '0', c4)) x FROM r WHERE id < 4
