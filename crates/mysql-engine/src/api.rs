@@ -574,6 +574,12 @@ impl Asleep {
         self.database.as_deref()
     }
 
+    /// An error if it can't go on here with all it had: a newer release may have put it to sleep, on another node. For
+    /// whoever may still leave it there.
+    pub fn fits(&self) -> Result<()> {
+        crate::vars::Vars::from_stored(self.variables.clone()).map(drop)
+    }
+
     /// About how much memory it takes: a server with a limit for sleepers reads it.
     pub fn size(&self) -> usize {
         let text = |s: &Option<String>| s.as_ref().map_or(0, |s| s.len());
