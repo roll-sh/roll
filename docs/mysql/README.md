@@ -674,6 +674,11 @@ Laravel, Metabase, WordPress, phpMyAdmin, Connector/J and others, on small table
 `information_schema.COLUMNS`. (It was 9.3 ms before the rows of tables nobody asked about were left out.) What would
 reopen it: real statements whose planning alone takes over about 5 ms.
 
+**Joins beside MySQL's** (30 December 2026, medians of three, release build; tables of 1,000, 20,000 and 40,000 rows): SELECT and UPDATE with joins take
+0.6 to 1.3 times as long as 8.4.13, a DELETE with joins 0.8 to 3.6 times, most over three tables. A join of a dozen tables or more without any condition
+is about 20 times slower, for each row outside opens the next table anew: a DELETE over 18 tables of two rows took 17 s here and 1 s there. Neither
+gets through 60 of them (MySQL's time about doubles with every table). KILL ends that here within 0.1 s, `max_execution_time` ends a SELECT.
+
 ### What a parameter is
 
 As in MySQL a `?` has the type of what stands beside it, and the value that arrives is made one of that type, whatever a
@@ -759,11 +764,9 @@ digits its column shows, and everything else has all of them; so has it here (`d
     with an ORDER BY or a LIMIT.
   - `SET z = IF(id > ?, ? / ?, ?) IN (SELECT …)`, sent 1, 3 and '5.5': a quotient that has more digits than it shows is nowhere among numbers, where IF or
     CASE hands it on beside a text, as a value and over a subquery that doesn't read the row around it. 1/2 is found, and 1/3 isn't.
-    (Here not with an IF or a CASE in it that has two quotients and no text of its own, `IF(id > ?, IF(id > ?, ? / ?, ? / ?), ?)`: a change stores 1 for
-    it where MySQL stores 0. Still to be repaired.)
-  - Not so here, and still to be repaired: a subquery that is a UNION with a branch that was itself sent. `DELETE FROM t WHERE ? / ? = ANY (SELECT DISTINCT
-    a / b FROM r WHERE id < ? UNION SELECT ?)`, sent 1, 3, 6 and 0.5, deletes every row in MySQL, which keeps all digits of `a / b`, and none here;
-    the same with IN, `<> ALL`, `>= ANY` and `< ANY`. With its values written out it's right.
+    The text may stand further out, `IF(id > ?, IF(id > ?, ? / ?, ? / ?), ?)`.
+  - A UNION with a branch that was itself sent, `? / ? <= ALL (SELECT DISTINCT a / b FROM r UNION SELECT ?)`: with a text, a decimal or a double for it an
+    ordering compares all digits too, and with a whole number the shown ones, as if it were written.
   - `IF(id > 0, 1 / 3, 5.5) NOT IN (SELECT …)` of an UPDATE or DELETE without ORDER BY and LIMIT: a constant that IF, CASE, COALESCE or GREATEST hands
     on has the digits the choice shows, 0.3333.
 
