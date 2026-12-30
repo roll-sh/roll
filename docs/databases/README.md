@@ -462,6 +462,9 @@ rolld writes these metrics once a minute (namespace `RollCloud`, dimension `serv
   of what commits may take until they are in tables. While the second stays at 100, commits wait for storage.
 - **`MysqlOpen`**: databases that are loaded. Without use it's 0.
 
+All of these come from each node and have no dimension that says which: look at the `Maximum` of a wait or a percentage, as an average
+hides one full node. The line in the log has the `node`.
+
 **Pauses** of roll mysql are lines of the log, with `db` and `ms`: `mysql: a move held a database's clients up`, for a move to another
 node that nobody could begin anything in for over 100 ms (the next node's part isn't in it), and `mysql: database loaded`, for what
 the first to come to a sleeping database waited.

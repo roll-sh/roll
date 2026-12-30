@@ -1878,10 +1878,12 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         flushes.push(("apps", async move { a.shutdown().await }.map(Ok).boxed()));
     }
     let mut unstored = last_flush::all(flushes, limit).await;
-    if let Some(m) = database_metrics {
-        // (What the last minute's clients were told.)
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), tokio::task::spawn_blocking(move || m.flush())).await;
-    }
+    // What the last minute's clients were told.
+    let told = async {
+        if let Some(m) = database_metrics {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), tokio::task::spawn_blocking(move || m.flush())).await;
+        }
+    };
     // Audit rows still queued are written before the process goes (a rolling restart keeps them).
     let a = access.clone();
     let access_rows = tokio::task::spawn_blocking(move || a.store.flush_audit(last_flush::LAST_STEP));
@@ -1890,7 +1892,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         let c = c.code.clone();
         tokio::task::spawn_blocking(move || c.flush_mcp_audit(last_flush::LAST_STEP)).await.unwrap_or(false)
     };
-    let (access_rows, code_rows, late) = tokio::join!(access_rows, code_rows, last_flush::all(again, std::time::Duration::from_secs(3)));
+    let (access_rows, code_rows, late, ()) = tokio::join!(access_rows, code_rows, last_flush::all(again, std::time::Duration::from_secs(3)), told);
     unstored = unstored.or(late);
     if !access_rows.unwrap_or(false) {
         tracing::error!("some audit rows weren't written before shutdown");

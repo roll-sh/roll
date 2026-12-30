@@ -493,8 +493,9 @@ impl DatabaseMetrics {
             return;
         }
         let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
-        let signals = (self.read)();
+        // (Before it's read: the minute's line and the last one may come at once, and what is read later is never less.)
         let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+        let signals = (self.read)();
         write_line(line("INFO", "metrics", "databases", signals.fields(&self.node, now_ms, *told)));
         *told = signals.mysql.map_or_else(Default::default, |m| m.told);
     }
