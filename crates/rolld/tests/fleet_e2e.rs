@@ -2218,6 +2218,8 @@ async fn every_product_keeps_every_acknowledged_write_through_kill_rolling_resta
         eprintln!("skipped: set ROLL_E2E=1 and bring the local fleet up (scripts/test-fleet.sh does both)");
         return;
     }
+    // (The MySQL driver takes the process's, and with two built in there is none by itself.)
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let certs = PathBuf::from(std::env::var("ROLL_E2E_CERTS").expect("ROLL_E2E_CERTS: the directory deploy/cloud/local/gen-certs.sh wrote"));
     let ca_pem = std::fs::read_to_string(certs.join("ca.crt")).expect("ca.crt");
     let mut roots = rustls::RootCertStore::empty();
