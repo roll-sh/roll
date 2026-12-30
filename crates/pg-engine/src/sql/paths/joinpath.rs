@@ -8374,11 +8374,10 @@ impl Search<'_, '_, '_> {
                             }
                             cond.retain(|e| !drop.iter().any(|d| d.same_as(e)));
                             let r = std::mem::replace(&mut rp, Plan::One);
-                            rp = crate::sql::binder::optimize::add_filter(
-                                &self.pl.cat,
-                                r,
-                                Expr::And(moved),
-                            );
+                            // (Its Subquery Scan's clauses, not the sub-select's own: PostgreSQL pushes no join clause into one.)
+                            crate::sql::binder::optimize::lateral_push(&ps);
+                            rp = crate::sql::binder::optimize::add_filter(&self.pl.cat, r, Expr::And(moved));
+                            crate::sql::binder::optimize::lateral_pop();
                             lateral_params = Some(ps);
                             moved_clauses = movable;
                         }

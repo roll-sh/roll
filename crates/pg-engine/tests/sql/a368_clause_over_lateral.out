@@ -1,0 +1,90 @@
+> CREATE TABLE a368c_a (id int PRIMARY KEY, y int)
+-- CREATE TABLE
+
+> INSERT INTO a368c_a SELECT i, i % 7 FROM generate_series(1, 300) i
+-- INSERT 0 300
+
+> CREATE TABLE a368c_b (id int PRIMARY KEY, x int)
+-- CREATE TABLE
+
+> INSERT INTO a368c_b SELECT i, nullif(i * 7 % 300, 0) FROM generate_series(1, 2000) i
+-- INSERT 0 2000
+
+> CREATE TABLE a368c_e (id int PRIMARY KEY, x int, y int)
+-- CREATE TABLE
+
+> INSERT INTO a368c_e SELECT i, i % 3, i * 2 FROM generate_series(1, 5) i
+-- INSERT 0 5
+
+> ANALYZE a368c_a, a368c_b, a368c_e
+-- ANALYZE
+
+> SET max_parallel_workers_per_gather = 0
+-- SET
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a368c_a a JOIN a368c_b b ON b.x = a.id JOIN LATERAL (SELECT DISTINCT e.id FROM a368c_e e WHERE e.x = b.id) l ON l.id = a.id
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        ->  Nested Loop
+              ->  Seq Scan on a368c_b b
+              ->  Subquery Scan on l
+                    Filter: (b.x = l.id)
+                    ->  Unique
+                          ->  Sort
+                                Sort Key: e.id
+                                ->  Seq Scan on a368c_e e
+                                      Filter: (x = b.id)
+        ->  Index Only Scan using a368c_a_pkey on a368c_a a
+              Index Cond: (id = b.x)
+-- EXPLAIN
+
+> SELECT a.id, b.id, l.id, l.n FROM a368c_a a JOIN a368c_b b ON b.x = a.id JOIN LATERAL (SELECT e.id + 6 AS id, count(*) AS n FROM a368c_e e WHERE e.x >= b.id - 1 GROUP BY e.id) l ON l.id = a.id ORDER BY 1, 2, 3
+id:int4 | id:int4 | id:int4 | n:int8
+7 | 1 | 7 | 1
+-- SELECT 1
+
+> EXPLAIN (COSTS OFF) SELECT sum(l.n) FROM a368c_a a JOIN a368c_b b ON b.x = a.id JOIN LATERAL (SELECT e.id, count(*) AS n FROM a368c_e e WHERE e.x = b.id GROUP BY e.id) l ON l.id = a.id
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        ->  Nested Loop
+              ->  Seq Scan on a368c_b b
+              ->  Subquery Scan on l
+                    Filter: (b.x = l.id)
+                    ->  HashAggregate
+                          Group Key: e.id
+                          ->  Seq Scan on a368c_e e
+                                Filter: (x = b.id)
+        ->  Index Only Scan using a368c_a_pkey on a368c_a a
+              Index Cond: (id = b.x)
+-- EXPLAIN
+
+> EXPLAIN (COSTS OFF) SELECT count(*) FROM a368c_a a JOIN a368c_b b ON b.x = a.id JOIN LATERAL (SELECT DISTINCT e.y FROM a368c_e e WHERE e.id = b.id) l ON l.y = a.id
+QUERY PLAN:text
+Aggregate
+  ->  Nested Loop
+        ->  Nested Loop
+              ->  Seq Scan on a368c_b b
+              ->  Subquery Scan on l
+                    Filter: (b.x = l.y)
+                    ->  Unique
+                          ->  Sort
+                                Sort Key: e.y
+                                ->  Seq Scan on a368c_e e
+                                      Filter: (id = b.id)
+        ->  Index Only Scan using a368c_a_pkey on a368c_a a
+              Index Cond: (id = b.x)
+-- EXPLAIN
+
+> SELECT a.id, b.id, l.y FROM a368c_a a JOIN a368c_b b ON b.x = a.id JOIN LATERAL (SELECT DISTINCT e.y + 5 AS y FROM a368c_e e WHERE e.x = b.id) l ON l.y = a.id ORDER BY 1, 2
+id:int4 | id:int4 | y:int4
+7 | 1 | 7
+-- SELECT 1
+
+> DROP TABLE a368c_a, a368c_b, a368c_e
+-- DROP TABLE
+
+> RESET max_parallel_workers_per_gather
+-- RESET
+
