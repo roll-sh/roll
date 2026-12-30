@@ -67,4 +67,16 @@ select count(*) from a375rt where k > 0;
 reset enable_seqscan;
 select conrelid::regclass, conname from pg_constraint where contype = 'u' and conrelid::regclass::text like 'a375rt%' order by 1;
 drop table a375rt, a375rt_once;
-drop function a375rt_f, a375rt_t, a375rt_a;
+drop function a375rt_t, a375rt_a;
+-- a loop over a query that changes the table: it has run to its end, and the body may do what it likes; over one that reads it, not
+create table a375rl (a int, b text); create table a375rl2 (a int);
+create function a375rl_go(q text, body text, dyn bool default false) returns text language plpgsql as $$ declare n int := 0; begin truncate a375rl; insert into a375rl select g, 'x' from generate_series(1, 3) g;
+  execute format('do $d$ declare r record; begin for r in %s loop if r.a = 2 then %s; end if; end loop; end $d$', case when dyn then format('execute %L', q) else q end, body); select count(*) into n from a375rl; return 'rows ' || n; exception when object_in_use then return sqlerrm; end $$;
+select q, d, a375rl_go(q, 'truncate a375rl', d) as truncated, a375rl_go(q, 'alter table a375rl add c int; alter table a375rl drop c', d) as altered, a375rl_go(q, 'create index a375rl_i on a375rl (a); drop index a375rl_i', d) as indexed
+  from unnest(array['insert into a375rl select g, ''n'' from generate_series(1, 3) g returning a', 'update a375rl set b = ''u'' returning a', 'delete from a375rl returning a', 'merge into a375rl t using generate_series(1, 3) g on g = t.a when matched then update set b = ''m'' returning t.a',
+    'with w as (delete from a375rl returning a) select a from w', 'with w as (insert into a375rl2 values (1) returning a) select t.a from a375rl t, w', 'select a from a375rl', 'select a from a375rl for update', 'with w as (select a from a375rl) select a from w']) with ordinality q(q, n), unnest(array[false, true]) d order by n, d;
+do $$ declare c cursor for select a from a375rl2; k int; begin insert into a375rl2 values (1), (2); open c; fetch c into k; truncate a375rl2; end $$;
+-- the caller's statement is still writing it
+create function a375rl_in(v int) returns int language plpgsql as $$ declare r record; begin for r in delete from a375rl where a = 100 returning a loop null; end loop; for r in with w as (insert into a375rl2 values (1) returning a) select a from w loop if v = 2 then truncate a375rl; end if; end loop; return v; end $$;
+insert into a375rl select a375rl_in(g), 'x' from generate_series(1, 3) g;
+drop table a375rl, a375rl2; drop function a375rl_go, a375rl_in, a375rt_f;

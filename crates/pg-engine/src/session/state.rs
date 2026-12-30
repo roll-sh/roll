@@ -765,6 +765,15 @@ impl SessionState {
         }
     }
 
+    /// The query of a loop or a cursor has run. One that changes anything has run to its end and has nothing open: its rows are kept
+    /// (PORTAL_ONE_RETURNING, PORTAL_ONE_MOD_WITH). Another's portal is open until the loop ends.
+    pub fn portal_ran(&self) {
+        let (mut u, from) = (self.in_use.borrow_mut(), self.in_use_from.get());
+        if u.get(from..).is_some_and(|u| u.iter().any(|x| x.1 != Use::Reads)) {
+            u.truncate(from);
+        }
+    }
+
     /// The transaction ends in the middle of what runs: a loop's portal has its rows by now, and nothing is open any more
     /// (HoldPinnedPortals).
     pub fn uses_nothing(&self) {
