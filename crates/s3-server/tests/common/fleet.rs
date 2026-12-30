@@ -31,6 +31,7 @@ pub struct Node {
     /// Whether it answers other nodes as one from before `/internal/storage/*/known` does.
     pub before: Arc<Before>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    stops: tokio::sync::watch::Sender<bool>,
 }
 
 impl Node {
@@ -40,6 +41,13 @@ impl Node {
 
     pub fn owns(&self) -> bool {
         self.storage.status().owner
+    }
+
+    /// Stop as rolld does: hand everything over, leave the cluster, then take no connection any more and close those on which
+    /// nothing is being answered (or the other nodes would still reach it through one they kept).
+    pub async fn stop(&self) {
+        self.cluster.drain(Duration::from_secs(60)).await;
+        self.stops.send_replace(true);
     }
 
     /// Die as a killed process: no handoff, no clean-up. Its leases run out on their own.
@@ -239,11 +247,21 @@ impl Fleet {
         let s3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = s3.local_addr().unwrap().port();
         let front = storage.router(Surface::S3).layer(axum::middleware::from_fn(mcp_mark));
+        let stops = tokio::sync::watch::Sender::new(false);
+        let stopped = || {
+            let mut stops = stops.subscribe();
+            async move {
+                if stops.wait_for(|s| *s).await.is_err() {
+                    std::future::pending().await
+                }
+            }
+        };
+        let (api_stops, s3_stops) = (stopped(), stopped());
         let tasks = vec![
-            tokio::spawn(async move { axum::serve(api, internal.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() }),
-            tokio::spawn(async move { axum::serve(s3, front.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() }),
+            tokio::spawn(async move { axum::serve(api, internal.into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(api_stops).await.unwrap() }),
+            tokio::spawn(async move { axum::serve(s3, front.into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(s3_stops).await.unwrap() }),
         ];
-        self.nodes.push(Node { id, cluster, storage, endpoint: format!("http://127.0.0.1:{port}"), port, before, tasks });
+        self.nodes.push(Node { id, cluster, storage, endpoint: format!("http://127.0.0.1:{port}"), port, before, tasks, stops });
         self.nodes.last().unwrap()
     }
 

@@ -115,7 +115,7 @@ impl ControlConfig {
 
 /// The control plane's own key, for presigned URLs. Never listed, never deletable through the
 /// API.
-pub const CONTROL_KEY_ID: &str = "RKROLLCONTROLPLANE00";
+pub use s3_server::CONTROL_KEY_ID;
 const CONTROL_KEY_NAME: &str = "roll control plane (presigned URLs)";
 
 const DAY_MS: i64 = 86_400_000;

@@ -106,9 +106,10 @@ fn put(c: &Connection, row: &str, ties: &Ties) -> Result<()> {
     Ok(())
 }
 
-/// The id of the bucket that has the name now.
+/// The id of the bucket that has the name now, if it's this request's by that name ([`crate::named`]).
 fn bucket_id(c: &Connection, name: &str) -> Result<Option<String>> {
-    Ok(c.prepare_cached("SELECT id FROM buckets WHERE name = ?1")?.query_row([name], |r| r.get(0)).optional()?)
+    let id: Option<String> = c.prepare_cached("SELECT id FROM buckets WHERE name = ?1")?.query_row([name], |r| r.get(0)).optional()?;
+    Ok(id.filter(|id| crate::named::is(name, id)))
 }
 
 fn ties(c: &Connection, row: &str) -> Result<Ties> {

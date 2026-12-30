@@ -1,0 +1,44 @@
+-- A quotient with more digits than it shows beside a text in a UNION. The column has room for what the quotient shows: more is cut off where it's given out
+-- or stored, and a change is not refused for it; IN and NOT IN look among the uncut ones. (Beside a text that is sent there is room for all of them: `sent_changes.txt`. No row of `t` has the text with all digits: the
+-- real server refuses an UPDATE then, docs/mysql.)
+CREATE TABLE r (id INT PRIMARY KEY, n INT, k INT, g INT, v VARCHAR(40));
+CREATE TABLE t (id INT PRIMARY KEY, g INT, z INT DEFAULT 0, v VARCHAR(40));
+CREATE TABLE s (v VARCHAR(40));
+INSERT INTO r VALUES (1, 1, 3, 0, 'a'), (2, 2, 3, 1, 'b'), (3, 100000067, 7, 1, 'c'), (4, -100000067, 7, 2, 'd'), (5, 2147483647, 7, 3, 'e');
+INSERT INTO t (id, g, v) WITH RECURSIVE q AS (SELECT 1 x UNION ALL SELECT x + 1 FROM q WHERE x < 80) SELECT x, x % 5, ELT(1 + x % 4, '0.333333333', '14285723.8571428', '14285723.8571', 'none') FROM q;
+ANALYZE TABLE r, t;
+SELECT id, n / k FROM r ORDER BY id;
+SELECT n / k x FROM r UNION SELECT 'none' ORDER BY x;
+SELECT 'none' x UNION ALL SELECT n / k FROM r ORDER BY x;
+SELECT n / k x FROM r UNION SELECT 'a longer one than a quotient' ORDER BY x;
+SELECT n / k x FROM r UNION SELECT v FROM r ORDER BY x;
+SELECT DISTINCT n / k x FROM r UNION SELECT 'none' ORDER BY x;
+SELECT n * 1.5 / k x FROM r UNION SELECT 'none' ORDER BY x;
+SELECT 100000067 / 7 x UNION SELECT 'none' ORDER BY x;
+SELECT -n / k x FROM r UNION SELECT 'none' ORDER BY x;
+SELECT SUM(n) / 7 x FROM r GROUP BY g UNION SELECT 'none' ORDER BY x;
+SELECT x, LENGTH(x) FROM (SELECT n / k x FROM r UNION SELECT 'none') q ORDER BY x;
+INSERT INTO s (v) SELECT n / k FROM r UNION SELECT 'none';
+SELECT v, COUNT(*) FROM s GROUP BY v ORDER BY v;
+INSERT INTO s (v) SELECT 'none' UNION ALL SELECT n / k FROM r;
+SELECT v, COUNT(*) FROM s GROUP BY v ORDER BY v;
+SELECT COUNT(*) FROM t WHERE v IN (SELECT n / k FROM r UNION SELECT 'none');
+SELECT COUNT(*) FROM t WHERE v NOT IN (SELECT n / k FROM r UNION SELECT 'none');
+UPDATE t SET z = z + 1 WHERE v IN (SELECT n / k FROM r UNION SELECT 'none');
+UPDATE t SET z = z + 1 WHERE v IN (SELECT n / k FROM r WHERE r.g = t.g UNION SELECT 'none');
+UPDATE t SET z = z + 10 WHERE v NOT IN (SELECT n / k FROM r WHERE r.g = t.g UNION SELECT 'none');
+UPDATE t SET z = z + 100 WHERE v NOT IN (SELECT n / k FROM r WHERE r.g = t.g AND r.id < 5 UNION ALL SELECT 'none');
+SELECT z, COUNT(*), SUM(id) FROM t GROUP BY z ORDER BY z;
+DELETE FROM t WHERE v IN (SELECT n / k FROM r WHERE r.g = t.g UNION ALL SELECT 'none');
+SELECT COUNT(*), SUM(id) FROM t;
+SET @t = 'none';
+PREPARE p FROM 'SELECT n / k x FROM r UNION SELECT ? ORDER BY x';
+EXECUTE p USING @t;
+PREPARE p FROM 'INSERT INTO s (v) SELECT n / k FROM r UNION SELECT ?';
+EXECUTE p USING @t;
+SELECT v, COUNT(*) FROM s GROUP BY v ORDER BY v;
+UPDATE t SET v = '14285723.857142857' WHERE id = 7;
+SELECT COUNT(*), SUM(id = 7) FROM t WHERE v IN (SELECT n / k FROM r UNION SELECT 'none');
+DELETE FROM t WHERE v IN (SELECT n / k FROM r UNION SELECT 'none');
+SELECT COUNT(*), SUM(id = 7) FROM t;
+DROP TABLE r, t, s;

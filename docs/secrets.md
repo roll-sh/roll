@@ -3384,7 +3384,9 @@ A link is `{kind, ref, field, mode, options}`:
 - **When a secret, an environment or the project goes**, what it issued is revoked first, while
   the project's key and registries (rotators…) can still reach it. A revocation that fails (the
   product or the customer's endpoint is down) stays as a lease that's already due, and the sweeper
-  retries it; a purged project keeps its key and registries until its last lease is revoked, then
+  retries it: after a minute, then twice as long each time, up to an hour. At the fifth failure in a row, some quarter of an
+  hour after the first, the feed has one `rotation.failed` (`via: revoke`) and the audit log a `lease.revoke_failed`; health says
+  `revoke_failing` from the first on. Ending it by hand (`DELETE …/leases/{id}`) tries at once. A purged project keeps its key and registries until its last lease is revoked, then
   they go too. Nothing it issued outlives it unrevoked. A key's delete makes a tombstone version.
 - **Deleting a standard environment** keeps it for the same recovery window as a project
   (`ROLL_SECRETS_DELETE_WINDOW_DAYS`, 7 days unless set), as Google Secret Manager's delayed

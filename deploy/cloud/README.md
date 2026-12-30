@@ -223,6 +223,12 @@
   between were superseded. Now each of those calls, and the dashboard assets' export, has its own
   limit (`bounded`: 2 to 10 minutes, then it's stopped and named in the log): a stuck release
   costs minutes, and the push goes on, since the deploy makes a missing release itself (#2343).
+- **One broken push ended a deploy** (2026-12-30, d6f1f2dea). The fleet's image was pushed; then the push
+  of `roll-cloud-cache:dashboard-assets`, a second or two as a rule, took 201 s and ended with "The
+  upload with id … does not exist" from ECR. It had one try and no limit. Now each push of an image
+  has a limit and three tries in all, from BuildKit's cache (`build_image`, `BUILD_SECONDS`), and the
+  sign-in to ECR and the upload of the assets to S3 are tried again too. One that fails for good
+  still fails the deploy: the next images carry this build's assets from there.
 - **A deploy and a stack update at once** (2026-12-10, 31692c858, issue #2309). The stack update
   for #2302 (agent37 removed) ran while 31692c858 swapped: it took the agent37 secret out of the
   task execution role and began rolling `rolld` onto its new revision (08:38 UTC). The swap's watch

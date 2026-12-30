@@ -194,12 +194,11 @@ async fn empty(r: &Req, id: &str) -> ApiResult<Response> {
     let caller = auth::required(r).await?;
     let b = service_bucket(r, &caller, id)?;
     let store = r.store().clone();
-    let name = b.name.clone();
-    let task = tokio::spawn(async move {
-        if let Err(e) = store.delete_prefix(&name, "").await {
-            tracing::warn!(bucket = name, error = %e, "emptying a bucket failed");
+    let task = tokio::spawn(s3_store::named::carried(async move {
+        if let Err(e) = store.delete_prefix(&b.name, "").await {
+            tracing::warn!(bucket = b.name, error = %e, "emptying a bucket failed");
         }
-    });
+    }));
     let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
     Ok(message("Successfully emptied"))
 }

@@ -129,6 +129,12 @@ pub struct Issued {
     pub expires_at: Option<i64>,
 }
 
+/// What `handle` names as `field`: which credential of `of` (a kind and its resource) is to be ended. An
+/// error if it names none, never "done": the credential may still work, and nobody would look for it again.
+pub fn named<'a>(handle: &'a Json, field: &str, of: &str) -> Result<&'a str> {
+    handle[field].as_str().filter(|n| !n.is_empty()).ok_or_else(|| Error::Internal(format!("what roll kept of a credential of {of} doesn't say which it is: end it at the product")))
+}
+
 /// A decoy credential a product made ([`LinkProvider::plant_decoy`]).
 pub struct Planted {
     /// Shaped like the resource's own credential (a connection string).
