@@ -51278,4 +51278,9 @@ index over a function with such a query held other rows (rv-a371-5, rest102.py, 
 derives the collation from the arms' plans, where the subquery isn't seen any more, and compared by ci: 8 rows for 0 with hashed grouping off (rv-a371-5, dup95.py). `SetOp::nondet` names the collation there too now, and EXPLAIN's Sort Key follows it.
 Test locale a371_setop_inner_collate.
 
+### A partial index is read only where its predicate follows as the operators compare (a371-111)
 
+`implies` (paths.rs: predicate_implied_by's constant proofs) compared the two constants by their bytes and the operators by their names: `d = 'A7'` "implied" `d < 'a'` in an ICU database, so a partial index was read that lacks the rows (rv-a371-5, impl2.py). Enums (by label), char(n) (with
+the trailing spaces) and text ranges were wrong in a "C" database too, and a date beside a timestamp: `at >= DATE '..'` gave 6,153 rows for 11,289 (rv-a371-5, real111.py); `ON CONFLICT .. WHERE` took or refused the wrong index. Since the first commit. `proof_order` compares under the
+operators' collation, the same for both, and a date with a timestamp by the instant; it proves nothing of a made operator or type, between other values of two kinds (a timestamptz beside either: the time zone's), or of geometric ones, whose operators compare areas and lengths (`one_order`). Test
+a371_partial_proof.
