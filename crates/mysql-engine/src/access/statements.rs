@@ -300,7 +300,7 @@ impl Session {
         }
         let engine = self.engine.clone();
         let kept = engine.accounts.directory().is_some();
-        let mut d = engine.accounts.change().await?;
+        let mut d = engine.accounts.change(&self.killer).await?;
         match s {
             S::CreateUser(c) => {
                 check_options(&c.options)?;
@@ -720,7 +720,7 @@ impl Session {
             return Ok(());
         }
         let engine = self.engine.clone();
-        let mut d = engine.accounts.change().await?;
+        let mut d = engine.accounts.change(&self.killer).await?;
         if let Some(a) = d.get(&self.rights.who) {
             let privileges = a.grants.on_routine(&n.schema, function, &n.name) | P::OF_ROUTINE;
             a.grants.routines.replace(RoutineGrant { schema: n.schema.clone(), function, name: n.name.to_lowercase(), privileges });
@@ -736,7 +736,7 @@ impl Session {
         if of.is_empty() {
             return Ok(());
         }
-        let mut d = engine.accounts.change().await?;
+        let mut d = engine.accounts.change(&self.killer).await?;
         for who in of {
             if let Some(a) = d.get(&who) {
                 a.grants.routines.retain(|r| r.schema != n.schema || r.function != function || !r.name.eq_ignore_ascii_case(&n.name));
@@ -749,7 +749,7 @@ impl Session {
     pub(crate) async fn set_account_setting(&mut self, name: &str, value: Option<&str>) -> Result<()> {
         self.may_change_accounts()?;
         let engine = self.engine.clone();
-        let mut d = engine.accounts.change().await?;
+        let mut d = engine.accounts.change(&self.killer).await?;
         let on = || match value.map(str::to_ascii_uppercase).as_deref() {
             None | Some("OFF" | "0" | "FALSE") => Ok(false),
             Some("ON" | "1" | "TRUE") => Ok(true),

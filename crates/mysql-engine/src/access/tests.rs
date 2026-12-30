@@ -53,7 +53,7 @@ impl Directory for Records {
 /// A server whose `root@localhost` has what a real one's has.
 async fn with_root(records: &Arc<Records>) -> Server {
     let s = Server::start_with(Some(records.clone())).await;
-    let mut d = s.engine.accounts.change().await.unwrap();
+    let mut d = s.engine.accounts.change(&Default::default()).await.unwrap();
     let who = Who::new("root", "localhost");
     d.new.accounts.insert(who.clone(), Account { who, id: 1, grants: root(), ..Account::default() }.into());
     d.commit().await.unwrap();

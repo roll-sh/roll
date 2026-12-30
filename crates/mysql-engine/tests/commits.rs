@@ -140,6 +140,28 @@ async fn a_commit_that_is_killed_while_it_waits_leaves_nothing_and_says_so() {
 }
 
 /// Its rows are on their way to storage: KILL doesn't end that, or a client would write them again that are there.
+/// Dropping a user is a commit too, and only one change of users is made at a time: KILL ends the one that waits for storage, and
+/// one that waits for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_of_users_that_waits_can_be_killed() {
+    let n = Node::full().await;
+    let mut s = n.session().await;
+    assert_eq!(run(&mut s, "USE test; CREATE USER ann IDENTIFIED BY 'Tr1cky-enough-words'").await, "");
+    // Now there is so little room that whoever is about to write waits.
+    assert_eq!(run(&mut s, &format!("INSERT INTO t VALUES (9, '{}')", noise(350_000))).await, "");
+    let (first, drops) = n.waits("DO 1", "DROP USER ann").await;
+    let (second, grants) = n.waits("DO 1", "GRANT SELECT ON test.* TO ann").await;
+    for (killer, waits) in [(second, grants), (first, drops)] {
+        let began = Instant::now();
+        killer.kill_query();
+        let (_, said, _) = waits.await.unwrap();
+        assert!(said.starts_with("1317 "), "{said}");
+        assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
+    }
+    n.bucket.hold(None);
+    assert_eq!(run(&mut s, "SELECT COUNT(*) FROM mysql.user WHERE user = 'ann'; DROP USER ann; SELECT COUNT(*) FROM mysql.user WHERE user = 'ann'").await, "Int(1)\nInt(0)\n");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_that_may_be_stored_already_never_says_that_it_was_rolled_back() {
     let n = Node::full().await;
