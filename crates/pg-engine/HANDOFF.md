@@ -51298,3 +51298,9 @@ Golden a371_class_order.
 An index by text_pattern_ops (or by a made class over the same comparison function) is in the order of bytes. A join read from it was taken for sorted by the column's collation: `ORDER BY a.d, a.id LIMIT 6` over it gave other rows in a database whose default isn't "C" (rv-a371-5, tpo.py), older than
 this branch. Two faults: the join search named the index's order by the column's collation alone (`PathKey::op`, `GKey::op` name the operator now, a merge join still goes by it), and `order_of` believed a merge join that compares under a collation to give its rows in that one's order, also where
 its outer side came from an index as it was. EXPLAIN names a descending `USING ~>~`. Test locale a371_pattern_order.
+
+### A built-in called by its function's name has the call's collation (a371-109)
+
+`text_lt(a, b)`, `texteq`, `texticlike` and the like, called by name, a user's `LANGUAGE internal` function over any built-in, and a user's operator over either ignored it: they compared by the database's default order (by bytes since 7cb7ee5f08, 27 December, also in an ICU
+database), and never failed for want of a collation (42P22). `Binder::input_collation_def` takes an operator's function for the operator (`opfuncs::operator_of`) and a user's operator for the built-in behind it (`behind_operator`); `internal_call` asks it, `call_internal` (a call in FROM,
+SECURITY DEFINER) hands the collation on. An index over such a call holds other values than before: the upgrade to index key format 7 builds it again (`Engine::asks_function`, for one expression; rows under a CHECK or a key are a367-86's to ask it for). Test locale a371_function_by_name.

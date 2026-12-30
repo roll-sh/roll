@@ -2093,26 +2093,36 @@ impl Engine {
         keys.chain(&ix.predicate)
     }
 
-    /// Whether an expression or the predicate of `ix` calls a function whose result's collation counts: one that returns a domain with
-    /// a collation of its own, or one in SQL or PL/pgSQL, whose body may call such a one. (C code compares as it always did.) Or one with
-    /// a DEFAULT, in any language: that had a say in the call's collation where the call leaves it out. Yes, where what is called isn't
-    /// known.
+    /// Whether an expression or the predicate of `ix` compares otherwise since format 7 where `results_recollated` says some do.
     fn asks_functions(cat: &Catalog, ix: &crate::catalog::Index) -> bool {
+        Self::computes(ix).any(|d| Self::asks_function(cat, d))
+    }
+
+    /// Whether `d` calls a function whose result's collation counts: one that returns a domain with a collation of its own, or one in
+    /// SQL or PL/pgSQL, whose body may call such a one. (C code compares as it always did.) Or one with a DEFAULT, in any language: that
+    /// had a say in the call's collation where the call leaves it out. Or a built-in that compares and didn't take the call's collation:
+    /// an operator's function by its name (`text_lt`), or a user's LANGUAGE internal one. Yes, where what is called isn't known.
+    pub(crate) fn asks_function(cat: &Catalog, d: &crate::catalog::Def) -> bool {
         use crate::catalog::depend;
         let counts = |oid: u32| {
             cat.functions.get(&oid).is_none_or(|f| {
-                matches!(f.language.as_str(), "sql" | "plpgsql") || f.ret_domain.is_some_and(|d| cat.typcollation(d).is_some()) || f.defaults.iter().any(Option::is_some)
+                matches!(f.language.as_str(), "sql" | "plpgsql" | "internal") || f.ret_domain.is_some_and(|d| cat.typcollation(d).is_some()) || f.defaults.iter().any(Option::is_some)
             })
         };
-        Self::computes(ix).any(|d| {
-            !d.uses.is_made()
-                || d.uses.is_broken()
-                || d.uses.objects().any(|(class, oid)| match class {
-                    depend::PROC => counts(oid),
-                    depend::OPERATOR => cat.operators.get(&oid).is_none_or(|o| o.func >= crate::catalog::FIRST_USER_OID && counts(o.func)),
-                    _ => false,
-                })
-        })
+        let by_name = || {
+            let mut words = Vec::new();
+            crate::catalog::relindex::words_in(d.text(), &mut words);
+            words.iter().any(|w| crate::sql::func::opfuncs::operator_of(w).is_some())
+        };
+        !d.uses.is_made()
+            || d.uses.is_broken()
+            || d.uses.objects().any(|(class, oid)| match class {
+                depend::PROC => counts(oid),
+                // (A user's operator over a built-in function calls that by its name.)
+                depend::OPERATOR => cat.operators.get(&oid).is_none_or(|o| o.func < crate::catalog::FIRST_USER_OID || counts(o.func)),
+                _ => false,
+            })
+            || by_name()
     }
 
     /// Stored generated columns whose own expression compares under a collation as `recollated` ones do now (a simple CASE,
