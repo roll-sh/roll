@@ -143,36 +143,40 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref TopicArn]
       OKActions: [!Ref TopicArn]
+  # At 40, as from 50 on whoever holds much of it is refused, and from 75 all but those who hold next to nothing
+  # (crates/budget). One account alone gets to about 25, so it takes two that are busy.
   MysqlMemoryAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: HasDatabases
     Properties:
       AlarmName: !Sub ${Cloud}-mysql-memory
-      AlarmDescription: For five minutes roll mysql's clients held nearly all that they may of a node's memory, so statements are refused there (1041), whoever asks.
+      AlarmDescription: For three minutes roll mysql's clients held over 40 % of what they may of a node's memory. From 50 % on large statements are refused there (1041), and from 75 % nearly all.
       Namespace: RollCloud
       MetricName: MysqlMemory
       Dimensions: [{ Name: service, Value: rolld }]
       Statistic: Maximum
       Period: 60
-      EvaluationPeriods: 5
-      Threshold: 90
+      EvaluationPeriods: 3
+      Threshold: 40
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref TopicArn]
       OKActions: [!Ref TopicArn]
+  # At 60, as from 75 on commits wait, and are refused after 30 s (crates/kv-store/src/unflushed.rs). Up to 50 is ordinary: only
+  # then a node begins to write out more than it has to.
   MysqlUnflushedAlarm:
     Type: AWS::CloudWatch::Alarm
     Condition: HasDatabases
     Properties:
       AlarmName: !Sub ${Cloud}-mysql-unflushed
-      AlarmDescription: For five minutes the room for roll mysql's commits that aren't in tables yet was nearly full on a node. Commits wait there, and are refused after 30 s. S3 is slow, or somebody writes faster than it takes.
+      AlarmDescription: For three minutes over 60 % of the room for roll mysql's commits that aren't in tables yet was taken on a node. From 75 % on commits wait there, and are refused after 30 s. S3 is slow, or somebody writes faster than it takes.
       Namespace: RollCloud
       MetricName: MysqlUnflushed
       Dimensions: [{ Name: service, Value: rolld }]
       Statistic: Maximum
       Period: 60
-      EvaluationPeriods: 5
-      Threshold: 95
+      EvaluationPeriods: 3
+      Threshold: 60
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref TopicArn]
@@ -182,7 +186,7 @@ Resources:
     Condition: HasDatabases
     Properties:
       AlarmName: !Sub ${Cloud}-mysql-failed
-      AlarmDescription: roll mysql told clients more than ten times a minute that a database or its users couldn't be read (1105). The system database, or S3.
+      AlarmDescription: roll mysql told clients more than ten times a minute that a database or its users couldn't be read (1105), or that storage failed under a statement (1030). The system database, or S3.
       Namespace: RollCloud
       MetricName: MysqlFailed
       Dimensions: [{ Name: service, Value: rolld }]
