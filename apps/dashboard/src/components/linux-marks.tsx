@@ -1,4 +1,4 @@
-import type { LinuxDistro } from "@/lib/desktop-os";
+import type { LinuxDistro } from "@/lib/linux-distro";
 
 /** The Linux distributions' logos in their own colours. Paths from simple-icons (CC0), Arch's without its trademark sign. */
 const PATHS: Record<LinuxDistro, string> = {
