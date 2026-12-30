@@ -1248,7 +1248,7 @@ fn int_sum(a: &[Value], _: &FnCtx) -> Result<Value> {
 
 /// text_larger / text_smaller & co. under a collation: the first if it sorts after (before)
 /// the second, else the second.
-/// The larger or smaller of two values. Of two equal ones text's and bpchar's functions give
+/// The larger or smaller of two values. Of two equal ones bpchar's and tid's functions give
 /// the first (`cmp >= 0 ? arg1 : arg2`), the others the second (`cmp > 0`).
 fn pick(a: &[Value], c: &FnCtx, better: std::cmp::Ordering) -> Value {
     use std::cmp::Ordering;
@@ -1268,7 +1268,7 @@ fn pick(a: &[Value], c: &FnCtx, better: std::cmp::Ordering) -> Value {
             None => x.cmp_total(y),
         },
     };
-    let first = o == better || (o == Ordering::Equal && matches!(ty, T::Text | T::Bpchar(_) | T::Tid));
+    let first = o == better || (o == Ordering::Equal && matches!(ty, T::Bpchar(_) | T::Tid));
     if first { a[0].clone() } else { a[1].clone() }
 }
 

@@ -17,11 +17,6 @@ pub fn keeps_old_places(cat: &super::Catalog, t: &super::Table) -> bool {
     cat.partition_old_order.contains(&t.oid) || key_collations(cat, t).iter().flatten().any(|c| c.legacy_hash)
 }
 
-/// Whether key column `k` is by a built-in pattern operator class (`text_pattern_ops` and its kin).
-fn pattern_class(k: &PartKeyCol) -> bool {
-    k.opclass.as_ref().is_some_and(|c| c.ends_with("_pattern_ops"))
-}
-
 /// The partitioned tables whose key an operator class orders other than builds before index key format 7 took it (a371-110): a pattern
 /// class under a collation that isn't its bytes', a made one whose function runs under another than the database's.
 pub fn reordered_by_class(cat: &super::Catalog) -> Vec<u32> {
@@ -29,7 +24,7 @@ pub fn reordered_by_class(cat: &super::Catalog) -> Vec<u32> {
         let name = k.collation.as_deref().or_else(|| t.columns.get(k.col?)?.collation.as_deref()).unwrap_or("default");
         match cat.btree_support_function(t, i) {
             Some(_) => k.ty.collatable() && name != "default",
-            None => pattern_class(k) && crate::types::collation::by_name(cat, name).is_some_and(|c| !c.bytewise() || !c.deterministic),
+            None => cat.partition_class_is_bytewise(k) && crate::types::collation::by_name(cat, name).is_some_and(|c| !c.bytewise() || !c.deterministic),
         }
     };
     let asked = |t: &super::Table| {
@@ -61,7 +56,7 @@ pub fn key_collations(cat: &super::Catalog, t: &super::Table) -> Vec<Option<Arc<
             return (!old_order).then(|| crate::types::collation::for_type(cat, &k.ty)).flatten();
         }
         // (A pattern class's order: the bytes, a bpchar's without its trailing spaces. Not in a table of the order before.)
-        if !old_order && key.strategy != PartStrategy::Hash && pattern_class(k) {
+        if !old_order && key.strategy != PartStrategy::Hash && cat.partition_class_is_bytewise(k) {
             let c = matches!(k.ty, DataType::Bpchar(_)).then(|| crate::types::collation::by_name(cat, "C")).flatten()?;
             return crate::types::collation::for_strings(c, &k.ty);
         }

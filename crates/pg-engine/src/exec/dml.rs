@@ -1508,7 +1508,7 @@ fn exclusion_id(bix: &BoundIndex) -> u32 {
 }
 
 /// Two keys of a unique index by made operator classes (`BoundIndex::by_class`) compared: a class's column by its
-/// function, another by the bytes its entries have. None where a NULL keeps them apart.
+/// function (a built-in one: under the column's collation), another by the bytes its entries have. None where a NULL keeps them apart.
 pub(crate) fn class_cmp(
     bix: &BoundIndex,
     by: &[Option<Arc<crate::types::collation::Collation>>],
@@ -1527,7 +1527,11 @@ pub(crate) fn class_cmp(
             (false, true) => Ordering::Less,
             (false, false) => match by.get(i).and_then(Option::as_ref) {
                 Some(c) => {
-                    let o = crate::catalog::partition::comparator_cmp(c, x, y);
+                    // (By a built-in function: as values compare under the collation.)
+                    let o = match crate::catalog::partition::comparator_fn(c) {
+                        Some(_) => crate::catalog::partition::comparator_cmp(c, x, y),
+                        None => Some(crate::types::collation::cmp_values(c, x, y)),
+                    };
                     crate::catalog::partition::compared(Ok(o))?.unwrap_or_else(|| x.cmp_total(y))
                 }
                 None => {

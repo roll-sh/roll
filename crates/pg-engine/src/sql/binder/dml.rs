@@ -226,7 +226,9 @@ impl Binder<'_, '_> {
                     .iter()
                     .zip(&keys)
                     .map(|(c, k)| {
-                        let f = self.cat.index_made_order(c, &k.ty())?;
+                        let Some(f) = self.cat.index_made_order(c, &k.ty()) else {
+                            return builtin_class_order(&self.cat, t, c, k);
+                        };
                         let under = k.ty().collatable().then(|| key_collation(t, c, k));
                         crate::catalog::partition::comparator(f, under.as_deref())
                     })
@@ -4073,6 +4075,24 @@ fn exclusion_collation(t: &Table, ix: &crate::catalog::Index, c: &crate::catalog
     match ix.method.as_str() {
         "spgist" => "C".into(),
         _ => key_collation(t, c, k),
+    }
+}
+
+/// How a unique index tells equal values of column `c` (key `k`) whose made operator class runs a built-in comparison function: under the
+/// key's collation, as an index by the type's own class does. None: values it finds equal have one key, which is their bytes
+/// (`key_colls`).
+fn builtin_class_order(cat: &crate::catalog::Catalog, t: &Table, c: &crate::catalog::IndexColumn, k: &Expr) -> Option<Arc<crate::types::collation::Collation>> {
+    use crate::types::collation;
+    // (A type's own default class is keyed as it compares.)
+    let f = cat.opclass_info(c.opclass).filter(|o| o.oid >= crate::catalog::FIRST_USER_OID && !o.default).and_then(|o| cat.builtin_order(o.oid))?;
+    let ty = k.ty();
+    match f {
+        // (bttext_pattern_cmp, btbpchar_pattern_cmp: the bytes, without a bpchar's trailing spaces.)
+        2166 => None,
+        2180 => collation::for_strings(collation::by_name(cat, "C")?, &ty),
+        _ if equal_by_bytes(cat, t, c, k) => None,
+        _ if ty.collatable() => collation::for_strings(collation::by_name(cat, &key_collation(t, c, k))?, &ty),
+        _ => collation::for_type(cat, &ty),
     }
 }
 

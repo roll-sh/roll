@@ -51337,3 +51337,15 @@ over the whole table with default settings, 98 ms for 1.4, and the LIMIT took ot
 
 A sort of strings under an ICU collation compared them anew each time; since a371-81 more sorts run under one. `fastsort` takes such a key now as the bytes an index has for it (`Collation::index_key`: ICU's sort key, then the string), so a sort
 of rows in memory, or of one run, compares bytes. From 8 rows on, up to 50 bytes a string on average (comparing stops where two strings differ, a key is made of all of one: at 1 kB it took four times as long, and the memory) and up to 64 MB of keys; past that, for enums and for made operator classes, as before. A cancel or a timeout is seen while the keys are made. Test locale a371_icu_sort. Merging spilled runs still compares strings.
+
+### A made operator class is known by its comparison function, not by its name (a371-118)
+
+Found by a371-110's reviewer. A partition key's class counted as a built-in pattern class when its name ended in `_pattern_ops`: a user's `my_pattern_ops` over `bttextcmp` put rows by their bytes (new with a371-110), and a class over `bttext_pattern_cmp` with another name by the collation (older).
+`Catalog::partition_class_is_bytewise` asks for the function; only a class nobody made is told by its name.
+An index by a made class that isn't its type's default is keyed by bytes (`key_colls`). A unique one whose class runs a made function in SQL or PL/pgSQL looks for equal keys by that function (`BoundIndex::by_class`), but one over a built-in function, or a user's LANGUAGE internal one, told them by the bytes: under a
+nondeterministic collation 'a' and 'A' both went in. `builtin_class_order` gives such a column the order its collation has, where equal isn't equal bytes (`equal_by_bytes`); no key changes. The upgrade to index key format 7 builds unique indexes by made classes over strings again (`Engine::unique_by_class`): INVALID, with a warning,
+where two rows are one now.
+`text_larger` and `text_smaller` give the second of two equal strings (`cmp > 0 ? arg1 : arg2`; only bpchar's and tid's give the first). `bpchar_larger`, `bpchar_smaller`, `array_larger`, `array_smaller` and `btarraycmp` called by name didn't take the call's collation, nor an ICU database's default; an index over
+such a call is built again (`opfuncs::recollated_by_name`). Nor did any built-in function as a made aggregate's (`sfunc = text_larger`).
+Open: a partition key keeps its class's bare name, so of two made classes with one name in two schemas the older is meant. EXPLAIN shows an Append in the partitions' order where 18.6 merges, for a key by another class or collation than the ORDER BY's (`mergeappend::level_order` asks neither); the rows are sorted
+all the same. Tests locale a371_class_by_function, index_key_format.

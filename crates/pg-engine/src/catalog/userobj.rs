@@ -882,6 +882,27 @@ impl Catalog {
         self.functions.contains_key(&m.object).then_some(m.object)
     }
 
+    /// Whether btree operator class `class` orders strings by their bytes, whatever its collation: a built-in pattern class, or a made one
+    /// whose comparison function is theirs. (What a made one is called says nothing: `my_pattern_ops`.)
+    pub fn class_is_bytewise(&self, class: u32) -> bool {
+        // (text_pattern_ops, varchar_pattern_ops, bpchar_pattern_ops; bttext_pattern_cmp, btbpchar_pattern_cmp.)
+        matches!(class, 4217..=4219)
+            || self.opclasses.get(&class).filter(|c| c.method == 403).is_some_and(|c| {
+                self.opmembers.values().any(|m| {
+                    m.func && m.family == c.family && m.number == 1 && m.left == c.intype && m.right == c.intype && matches!(m.object, 2166 | 2180)
+                })
+            })
+    }
+
+    /// `class_is_bytewise` of the operator class of range or list partition key column `k`.
+    pub fn partition_class_is_bytewise(&self, k: &super::partition::PartKeyCol) -> bool {
+        let Some(name) = &k.opclass else { return false };
+        match self.opclasses.values().find(|c| c.method == 403 && &c.name == name) {
+            Some(c) => self.class_is_bytewise(c.oid),
+            None => matches!(name.as_str(), "text_pattern_ops" | "varchar_pattern_ops" | "bpchar_pattern_ops"),
+        }
+    }
+
     /// The type's own operators that the operator class of range or list partition key column `k` has, by name, each with its
     /// strategy there: in a class in reversed order `>` is the first. None: the type's default class, where a name says it. (A made
     /// operator isn't among them.)
@@ -912,6 +933,19 @@ impl Catalog {
         self.functions.get(&m.object).filter(|f| !matches!(f.language.as_str(), "c" | "internal")).map(|_| m.object)
     }
 
+    /// The built-in comparison function behind made btree operator class `class`: one it names, or that of a user's LANGUAGE internal one.
+    pub fn builtin_order(&self, class: u32) -> Option<u32> {
+        let c = self.opclasses.get(&class).filter(|c| c.method == 403)?;
+        let m = self.opmembers.values().find(|m| {
+            m.func && m.family == c.family && m.number == 1 && m.left == c.intype && m.right == c.intype
+        })?;
+        match self.functions.get(&m.object) {
+            Some(f) if f.language == "internal" => super::system::builtin_by_prosrc(f.body.trim()),
+            Some(_) => None,
+            None => Some(m.object),
+        }
+    }
+
     /// `made_order` of an index column of type `ty`. (A key made before its class was written down, on a type
     /// without a class of its own, has the type's default one.)
     pub fn index_made_order(&self, c: &super::IndexColumn, ty: &crate::types::DataType) -> Option<u32> {
@@ -929,8 +963,10 @@ impl Catalog {
         let by_class = move |ix: &super::Index| {
             (ix.unique || ix.primary)
                 && ix.columns.iter().any(|c| match (&c.key, t) {
-                    (super::IndexKey::Column(i), Some(t)) => t.columns.get(*i).is_some_and(|x| self.index_made_order(c, &x.ty).is_some()),
-                    _ => c.opclass == 0 || self.made_order(c.opclass).is_some(),
+                    (super::IndexKey::Column(i), Some(t)) if self.builtin_order(c.opclass).is_none() => {
+                        t.columns.get(*i).is_some_and(|x| self.index_made_order(c, &x.ty).is_some())
+                    }
+                    _ => c.opclass == 0 || self.made_order(c.opclass).is_some() || self.builtin_order(c.opclass).is_some(),
                 })
         };
         t.into_iter().flat_map(|t| t.indexes.iter().chain(&t.pkey_index)).filter_map(|o| self.indexes.get(o)).filter(move |ix| by_class(ix)).map(|ix| ix.oid)

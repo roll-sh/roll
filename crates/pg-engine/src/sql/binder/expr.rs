@@ -2375,10 +2375,11 @@ impl Binder<'_, '_> {
             return Ok(Some(Expr::Const(Value::Bool(false), DataType::Bool)));
         }
         // The range's btree opfamily's operators (a pattern_ops class's are ~op~).
-        let pattern = rt
-            .subtype_opclass
-            .as_deref()
-            .is_some_and(|c| c.ends_with("_pattern_ops"));
+        let pattern = self.cat.ranges.get(&rt.oid).is_some_and(|r| match r.subtype_opc {
+            // (A type made before its class's oid was kept.)
+            0 => matches!(r.subtype_opclass.as_deref(), Some("text_pattern_ops" | "varchar_pattern_ops" | "bpchar_pattern_ops")),
+            class => self.cat.class_is_bytewise(class),
+        });
         let op = |o: &'static str| -> &'static str {
             match (pattern, o) {
                 (true, ">=") => "~>=~",
@@ -7537,7 +7538,10 @@ impl Binder<'_, '_> {
             func::Ret::Fixed(t) => t.clone(),
             _ => ret.clone(),
         };
-        Ok((Expr::Call(def.clone(), args, ty), def.strict))
+        // (fcinfo's collation, as the function called by its name gets it: `text_larger`.)
+        let def = self.input_collation_def(def.clone(), &args);
+        let strict = def.strict;
+        Ok((Expr::Call(def, args, ty), strict))
     }
 
     /// `ORDER BY x USING op` with a made operator `op` over x's type: whether it sorts
@@ -11240,8 +11244,11 @@ fn needs_collation(def: &func::FuncDef, args: &[Expr]) -> Option<func::FnImpl> {
         "<=" if arrays => indeterminate::<14>,
         ">" if arrays => indeterminate::<15>,
         ">=" if arrays => indeterminate::<16>,
+        "btarraycmp" if arrays => indeterminate_array::<0>,
+        "array_larger" if arrays => indeterminate_array::<1>,
+        "array_smaller" if arrays => indeterminate_array::<2>,
         "=" | "<>" | "<" | "<=" | ">" | ">=" | "^@" | "strpos" | "position" | "replace"
-        | "split_part" | "starts_with" | "text_larger" | "text_smaller" | "bttextcmp"
+        | "split_part" | "starts_with" | "text_larger" | "text_smaller" | "bpchar_larger" | "bpchar_smaller" | "bttextcmp"
         | "btnamecmp" | "btnametextcmp" | "bttextnamecmp" | "bpcharcmp" => indeterminate::<0>,
         "upper" => indeterminate::<1>,
         "lower" | "casefold" => indeterminate::<2>,
@@ -11324,6 +11331,21 @@ fn indeterminate<const K: u8>(args: &[Value], _: &func::FnCtx) -> Result<Value> 
         format!("could not determine which collation to use for {what}"),
     )
     .hint("Use the COLLATE clause to set the collation explicitly."))
+}
+
+/// `indeterminate` for btarraycmp (`K` 0), array_larger (1) and array_smaller (2): what they give for arrays that differ, or don't,
+/// before two elements are compared.
+fn indeterminate_array<const K: u8>(args: &[Value], c: &func::FnCtx) -> Result<Value> {
+    let is = |k| match args {
+        [Value::Array(a), Value::Array(b)] => undecided(k, a, b),
+        _ => None,
+    };
+    let (Some(lt), Some(gt)) = (is(13), is(15)) else { return indeterminate::<0>(args, c) };
+    Ok(match K {
+        0 => Value::Int4(i32::from(gt) - i32::from(lt)),
+        1 => args[usize::from(!gt)].clone(),
+        _ => args[usize::from(!lt)].clone(),
+    })
 }
 
 /// `eq` (an `=` over JOIN USING's columns, bound before their scopes are visible) as it

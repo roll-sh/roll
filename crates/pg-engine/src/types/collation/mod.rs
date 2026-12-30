@@ -999,6 +999,9 @@ pub fn sensitive(def: &crate::sql::func::FuncDef) -> bool {
             | "arraycontained"
             | "arrayoverlap"
             | "width_bucket"
+            | "btarraycmp"
+            | "array_larger"
+            | "array_smaller"
     ) || (matches!(def.name, "@>" | "<@" | "&&")
         && matches!(def.args.first(), Some(crate::types::DataType::AnyArray)))
 }

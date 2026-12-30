@@ -2031,6 +2031,7 @@ impl Engine {
             if (from < 5 && computed)
                 || (computed && Self::recollated(cat, from))
                 || (computed && results && Self::asks_functions(cat, ix))
+                || (from < 7 && Self::unique_by_class(cat, &t, ix))
                 || Self::rekeyed(cat, &t, ix, from)
                 || cat.recollated.contains_key(&ix.oid)
             {
@@ -2084,6 +2085,22 @@ impl Engine {
                 || cat.indexes.values().any(|ix| Self::computes(ix).any(|d| named(d.text()))))
     }
 
+    /// Whether `ix` is a unique index of `t` by a made operator class over strings, or what holds some: builds before format 7 (a371-110)
+    /// told equal keys by their bytes, or by the class's function under the database's collation instead of the key's, and may have let
+    /// two in that are one.
+    fn unique_by_class(cat: &Catalog, t: &crate::catalog::Table, ix: &crate::catalog::Index) -> bool {
+        let strings = |ty: &crate::types::DataType| ty.collatable() || crate::types::collation::for_type(cat, ty).is_some();
+        (ix.unique || ix.primary)
+            && ix.method == "btree"
+            && ix.columns.iter().any(|c| {
+                cat.opclasses.contains_key(&c.opclass)
+                    && match c.key {
+                        crate::catalog::IndexKey::Column(i) => t.columns.get(i).is_none_or(|c| strings(&c.ty)),
+                        crate::catalog::IndexKey::Expr(_) => true,
+                    }
+            })
+    }
+
     /// The expressions of index `ix`, and its predicate.
     fn computes(ix: &crate::catalog::Index) -> impl Iterator<Item = &crate::catalog::Def> {
         let keys = ix.columns.iter().filter_map(|c| match &c.key {
@@ -2112,7 +2129,7 @@ impl Engine {
         let by_name = || {
             let mut words = Vec::new();
             crate::catalog::relindex::words_in(d.text(), &mut words);
-            words.iter().any(|w| crate::sql::func::opfuncs::operator_of(w).is_some())
+            words.iter().any(|w| crate::sql::func::opfuncs::recollated_by_name(w))
         };
         !d.uses.is_made()
             || d.uses.is_broken()
