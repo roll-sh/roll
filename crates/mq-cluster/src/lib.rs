@@ -1008,9 +1008,7 @@ impl Placement for ClusterPlacement {
         let old = c.routers.read().get(&key).cloned();
         if let Some(old) = old {
             let _ = old.ctl.send(Ctl::Forget { deleted: false });
-            if let Some(q) = old.handle.upgrade() {
-                q.shared.give_up();
-            }
+            old.shared.give_up();
             // One actor at a time: under one lease none is fenced by the other.
             let mut ended = old.ended.subscribe();
             if tokio::time::timeout(REPLACED_WITHIN, ended.wait_for(|e| *e)).await.is_err() {
@@ -1038,6 +1036,8 @@ impl Placement for ClusterPlacement {
         };
         for r in gone {
             let _ = r.ctl.send(Ctl::Forget { deleted: true });
+            // One that looks for the queue's owner stops, and hears of it.
+            r.shared.give_up();
         }
     }
 
