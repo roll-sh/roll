@@ -342,16 +342,16 @@ async fn a_statement_that_needs_too_much_fails_alone() {
 async fn nothing_stays_of_a_statement_that_has_ended() {
     let s = Server::start().await;
     let mut c = s.connect(Some("test")).await;
-    let rows = "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 10000)";
-    c.run(&format!("SET cte_max_recursion_depth = 10000; CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(40)); INSERT INTO t {rows} SELECT n, CONCAT('text ', n) FROM r")).await;
+    let rows = "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 40000)";
+    c.run(&format!("SET cte_max_recursion_depth = 40000; CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(40)); INSERT INTO t {rows} SELECT n, CONCAT('text ', n) FROM r")).await;
     for (sql, says) in [
-        ("SELECT COUNT(DISTINCT s) FROM t", "10000"),
+        ("SELECT COUNT(DISTINCT s) FROM t", "40000"),
         ("SELECT DISTINCT LEFT(s, 4) FROM (SELECT DISTINCT s FROM t) x LIMIT 1", "text"),
         ("SELECT (SELECT DISTINCT s FROM t)", "1242 "),
-        ("CREATE TABLE a SELECT DISTINCT s FROM t", "ok 10000"),
+        ("CREATE TABLE a SELECT DISTINCT s FROM t", "ok 40000"),
         ("CREATE TABLE b SELECT x.id FROM t x JOIN t y ON x.s = y.s LIMIT 5", "ok 5"),
         ("CREATE TABLE c (n INT NOT NULL) SELECT NULLIF(COUNT(*), 1) AS n FROM t GROUP BY s", "1048 "),
-        ("DELETE FROM a WHERE s IN (SELECT s FROM t)", "ok 10000"),
+        ("DELETE FROM a WHERE s IN (SELECT s FROM t)", "ok 40000"),
     ] {
         let said = c.run(sql).await;
         assert!(said.starts_with(says), "{sql}: {said}");
