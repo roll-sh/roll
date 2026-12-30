@@ -7,7 +7,7 @@
 use super::many::{Held, Many, Pace};
 use super::spill::{Parts, Run};
 use super::work::{Budget, Charge, own_short};
-use super::{BATCH, one_key, row_key};
+use super::{BATCH, Cx, one_key, row_key};
 use crate::plan::{Aggregate, Expr};
 use mysql_types::agg::State;
 use mysql_types::compare::order;
@@ -105,19 +105,21 @@ impl Grouping {
     }
 
     /// After the last row: rows of the keys, then the aggregates; `None` when that is all.
-    pub async fn batch(&mut self, aggregates: &[Aggregate], env: &mut Env) -> Result<Option<Vec<Row>>> {
+    pub async fn batch(&mut self, aggregates: &[Aggregate], cx: &mut Cx<'_>) -> Result<Option<Vec<Row>>> {
         loop {
             if let Some((given, out)) = &mut self.out {
                 let mut rows = Vec::new();
                 for (level, mut row, collected) in out.by_ref().take(BATCH) {
                     *given += 1;
-                    env.row = *given;
+                    // (Each of these may be a long call by itself: a large GROUP_CONCAT or JSON_ARRAYAGG is made here.)
+                    cx.turn().await?;
+                    cx.env.row = *given;
                     for (mut c, a) in collected.into_iter().zip(aggregates) {
                         if let Some(seen) = c.seen.take() {
                             seen.let_go().await;
                         }
                         row.push(match &a.grouping[..] {
-                            [] => c.finish(a, env)?,
+                            [] => c.finish(a, cx.env)?,
                             keys => Value::Int(keys.iter().fold(0, |bits, k| bits << 1 | (*k >= level) as i64)),
                         });
                     }
@@ -139,11 +141,12 @@ impl Grouping {
                     pace.row().await;
                     let mut rest = key.split_off(self.keys.len()).into_iter();
                     let args = aggregates.iter().map(|a| rest.by_ref().take(a.args.len() + a.order.len()).collect()).collect();
-                    self.add(key, args, aggregates, env).await?;
+                    self.add(key, args, aggregates, cx.env).await?;
                 }
             }
             self.by_key.empty().await;
-            self.out = Some((0, self.finish(env)?.into_iter()));
+            cx.turn().await?;
+            self.out = Some((0, self.finish(cx.env)?.into_iter()));
         }
     }
 

@@ -631,9 +631,7 @@ impl Cursor {
             }
             (State::Sorted(rows), Op::Sort { by, .. }) => rows.batch(by).await,
             (State::Groups(g), Op::Aggregate { aggregates, .. }) => {
-                // (A large GROUP_CONCAT or JSON_ARRAYAGG is made at its group's end.)
-                cx.turn().await?;
-                g.batch(aggregates, cx.env).await
+                g.batch(aggregates, cx).await
             }
             (State::Scan(s), _) => {
                 s.enough = usize::try_from(self.enough).unwrap_or(usize::MAX);
