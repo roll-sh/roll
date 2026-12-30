@@ -455,6 +455,27 @@ async fn a_database_that_is_lost_is_let_go_at_once_and_nothing_written() {
     }
 }
 
+/// Its move waits, the others go on, and then it is lost: whoever has held it since before the move hears of that by their lease,
+/// as a console's query does, which has no connection that is closed.
+#[tokio::test]
+async fn whoever_holds_a_database_that_is_lost_while_it_moves_hears_of_it() {
+    let ms = Duration::from_millis;
+    for by_storage in [false, true] {
+        let s = server(Config { grace: ms(10_000), ..quick() }, None).await;
+        let owner = Until::default();
+        s.node.set_owner(Arc::new(owner.clone()));
+        let held = s.node.open("my-1").await.unwrap();
+        owner.ending.cancel();
+        // The first moment is over once somebody else may have it.
+        drop(tokio::time::timeout(ms(5000), async {
+            tokio::time::sleep(ms(50)).await;
+            s.node.open("my-1").await.unwrap()
+        }).await.expect("others go on"));
+        if by_storage { s.counts.lost.cancel() } else { owner.lost.store(true, SeqCst) }
+        tokio::time::timeout(ms(3000), held.over()).await.unwrap_or_else(|_| panic!("it isn't told; by storage: {by_storage}"));
+    }
+}
+
 /// While a database is being handed over, everybody who wants it waits for those who hold something. A
 /// client that says nothing holds them up for less long than one that works.
 #[tokio::test]
@@ -485,6 +506,79 @@ async fn a_silent_transaction_holds_a_move_up_for_less_long() {
     assert!(silent > Duration::from_millis(500) && silent < Duration::from_millis(1400), "{silent:?}");
     assert_eq!(runs.unwrap()[0], 0, "the statement ends well");
     until("it is unloaded", || s.node.loaded() == 0).await;
+}
+
+/// One node, and what ends its databases' stays: a database that left it is opened there anew.
+async fn alone(cfg: Config) -> (Server, Cluster) {
+    let s = server(cfg, None).await;
+    let cluster = Cluster { places: Places::default(), ending: Arc::default() };
+    cluster.places.lock().insert("my-1".into(), "a".into());
+    s.node.set_owner(Arc::new(Member("a".into(), cluster.clone())));
+    (s, cluster)
+}
+
+/// Asks until `over`: how long the longest answer took.
+async fn asks_on(c: &mut Client, over: impl Fn() -> bool) -> Duration {
+    let mut longest = Duration::ZERO;
+    while !over() {
+        let asked = std::time::Instant::now();
+        c.query("get").await.unwrap();
+        longest = longest.max(asked.elapsed());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    longest
+}
+
+/// A database can't move while a transaction is open. The others wait for a moment at the beginning and at the end, and
+/// between those it's a day like any other, also for who logs in, or says nothing for a while.
+#[tokio::test]
+async fn others_go_on_while_a_transaction_holds_a_move_up() {
+    let ms = Duration::from_millis;
+    let (s, cluster) = alone(Config { grace: ms(5000), idle_grace: ms(500), sleep_after: ms(10_000), ..quick() }).await;
+    let (mut long, mut busy, mut quiet) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    long.query("begin").await.unwrap();
+    let opened = || s.counts.opened.load(SeqCst);
+    let began = std::time::Instant::now();
+    cluster.ending.lock()["my-1"].cancel();
+    let transaction = async {
+        while began.elapsed() < ms(4500) {
+            long.query("select 5").await.unwrap();
+            tokio::time::sleep(ms(50)).await;
+        }
+        assert_eq!(opened(), 1);
+        long.query("commit").await.unwrap();
+    };
+    let others = async {
+        tokio::time::sleep(ms(1000)).await;
+        let asked = std::time::Instant::now();
+        quiet.query("get").await.unwrap();
+        Client::connect(s.addr, "app.my-1").await.query("get").await.unwrap();
+        assert!(asked.elapsed() < ms(1000) && opened() == 1, "they waited {:?}", asked.elapsed());
+    };
+    let (longest, (), ()) = tokio::join!(asks_on(&mut busy, || opened() > 1), transaction, others);
+    assert!(longest < ms(2500), "somebody waited {longest:?} for a transaction of 4.5 s");
+    assert!(began.elapsed() < ms(6500), "{:?}", began.elapsed());
+    // It said nothing for 3 s, and had nothing open.
+    quiet.query("get").await.unwrap();
+}
+
+/// What was in the way is over, and nothing else is: the database moves then, however busy it is.
+#[tokio::test]
+async fn a_move_is_made_as_soon_as_the_transaction_in_its_way_is_over() {
+    let ms = Duration::from_millis;
+    let (s, cluster) = alone(Config { grace: ms(10_000), sleep_after: ms(10_000), ..quick() }).await;
+    let (mut long, mut busy) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-1").await);
+    long.query("begin").await.unwrap();
+    let opened = || s.counts.opened.load(SeqCst);
+    let began = std::time::Instant::now();
+    cluster.ending.lock()["my-1"].cancel();
+    let transaction = async {
+        tokio::time::sleep(ms(2000)).await;
+        assert_eq!(opened(), 1);
+        long.query("commit").await.unwrap();
+    };
+    let (longest, ()) = tokio::join!(asks_on(&mut busy, || opened() > 1), transaction);
+    assert!(began.elapsed() < ms(5000) && longest < ms(2000), "after {:?}; somebody waited {longest:?}", began.elapsed());
 }
 
 /// Another node may have newer commits: nothing more is said of the database, not even the end of what

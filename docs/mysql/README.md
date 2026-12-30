@@ -59,9 +59,17 @@ What `mysql-control` decides:
 - **In a cluster** any node greets a client and checks its password; the connection then goes on at the
   database's owner, the holder of the lease `mysql:db:<id>`. When a database moves, its connections
   follow at their next command, and the client sees one connection.
-  - A move waits up to 10 seconds for statements and transactions, then ends them; new commands of that
-    database wait as long. A client that is silent inside a transaction for 3 seconds of it loses its connection
-    (and the transaction), so that it doesn't hold up the others longer (`mysql_server::Config`, `idle_grace`).
+  - A move takes milliseconds when nobody is in the middle of something. Otherwise it waits up to 10 seconds for
+    statements and transactions, then ends them.
+    - **The database's other clients don't wait for all of that.** New commands wait for the first second. If something is
+      still going on then, everybody works on where the database is, new logins too, until 8 seconds are over. From then on new
+      commands wait again, for the 2 seconds that are left. So nobody waits much longer than 3 seconds for somebody else's
+      transaction. (`mysql_server::Config`, `grace`, of which all of these are parts.)
+    - Once what was in the way in the first second is over, the move is tried again, for a quarter of a second. It succeeds if
+      nobody else has a transaction open.
+    - What was in the way from the beginning is ended first, and whoever waited for its locks has another second.
+    - A client that is silent inside a transaction for 3 seconds of a move loses its connection and the transaction
+      (`idle_grace`).
   - A command goes to one node or none: the old one lets go of it only once the new one has said it takes it,
     and the new one begins only when told so. If that breaks off in between, the client's connection ends.
   - A node that stops lets connections that only pass through it end like its own: a statement has the same
@@ -71,6 +79,9 @@ What `mysql-control` decides:
     own client, busy, idle and in a transaction: the process that hands over ends after 9.4 to 11.5 s where it has the databases,
     after 7.1 to 7.5 s where connections only pass through it, and after 0.2 s with no client. Every answered commit was
     there. The databases themselves had moved at once, and a busy client waited 0.2 to 1.6 s at most for an answer meanwhile.
+    With a transaction open on every database the two come one after the other: first the databases move, for which it waits 10
+    seconds, then the clients that followed theirs through the old node are at rest. On the fleet test's stack a node's swap took
+    1.9 to 17.5 s then (2026-12-30, six of them), and a client waited 2.1 to 2.6 s for its database's move.
   - When a node dies, its clients' connections end, and the database is served elsewhere once the lease has
     run out. If it only stands still, or its network is cut, those who wait for its answer hear of it about then
     (a `LOOK` every 2 seconds at the list of members, only while an answer is awaited). A commit nobody answered may be stored or not, as with any lost connection.

@@ -148,6 +148,11 @@ pub const RULES: &[Rule] = &[
     Rule { route: "/v1/billing/me", access: Access::User("billing: a signed-in person's own account (their personal org)") },
     Rule { route: "/v1/billing/plans", access: Access::Public("billing: roll's plans and list prices") },
     Rule { route: "/v1/billing/stripe/webhook", access: Access::Public("Stripe's webhook: its signature (ROLL_STRIPE_WEBHOOK_SECRET, 5 minutes' tolerance) is the credential") },
+    // Notifications (docs/notifications.md): an org's are under `/v1/orgs/{org}/notifications`,
+    // decided by the person's org role; a person's own are theirs. A mail's one-click link carries
+    // a token signed for one person and account (HMAC, 90 days).
+    Rule { route: "/v1/notifications/me", access: Access::User("notifications: a signed-in person's own (their personal account's)") },
+    Rule { route: "/v1/notifications/unsubscribe", access: Access::Public("notifications' one-click unsubscribe links: the signed token in the URL is the credential") },
     Rule { route: "/v1/previews", access: Access::User("previews: the projects a person is a member of, each route as their role there allows (docs/members.md)") },
     // roll search's control plane: the operator and every signed-in person, each reaching their own
     // clusters and their projects' as their role there allows (docs/members.md); anything else
@@ -487,8 +492,8 @@ mod tests {
             .filter(|r| matches!(r.access, Access::User(_) | Access::UserOrCredential(_)))
             .filter_map(|r| r.route.strip_prefix("/v1/").and_then(|p| p.split('/').next()))
             // Orgs and their invites are the workspace product's routes (docs/orgs.md), and a
-            // person's own billing account is theirs, no product's.
-            .filter(|p| !matches!(*p, "access" | "orgs" | "org-invites" | "billing"))
+            // person's own billing account and notifications are theirs, no product's.
+            .filter(|p| !matches!(*p, "access" | "orgs" | "org-invites" | "billing" | "notifications"))
             // Postgres' routes are `/v1/projects` and `/v1/endpoints`: the product they're served for.
             .map(|p| match p {
                 "projects" | "endpoints" => "postgres",

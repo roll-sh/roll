@@ -61,6 +61,7 @@ pg-storage.workspace = true
 roll-auth.workspace = true
 # Sandboxes on roll's machines: their account, spend cap and list prices (docs/billing.md).
 roll-billing.workspace = true
+roll-notify.workspace = true
 roll-net.workspace = true
 # `roll_workspace::Namespace`: whose account a sandbox bills (docs/orgs.md, "The billing seam").
 roll-workspace.workspace = true

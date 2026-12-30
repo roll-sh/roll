@@ -532,6 +532,13 @@ The product should feel alive: dots react to the cursor and the marks "think". E
   `Operator`). A product that serves users reads `SignedIn`; everything else stays operator-only
   (403 for users). Never log or echo a code, token or seed. Tests: `roll-accounts/tests/flows.rs`
   (fake providers, file outbox) and `rolld/tests/auth.rs`.
+- **Notifications (docs/notifications.md):** `crates/roll-notify`, mounted by `crates/rolld/src/notify.rs`,
+  tells an org or a person what's wrong, where they chose. A product hands over everything of its own
+  that's wrong now (`Notify::sync`, a topic in `TOPICS`) and never sends anything itself; only what
+  somebody has to act on is a problem. Email goes only to people of the account at their own
+  address. A place's address, key and secret are sealed and never returned. The API is
+  `apps/dashboard/src/lib/notifications-api.ts`'s contract: change both together. Projects' own
+  notifications stay roll apps' (`apps-control/src/notify.rs`). Tests: `roll-notify/tests/notify.rs`.
 - **Secrets (roll secrets: a project's secrets and environment variables):**
   - The design and the HTTP contract are `docs/secrets.md`; `apps/dashboard/src/lib/secrets-api.ts`
     is its client (change both together). The guides (getting started, moving from another manager,

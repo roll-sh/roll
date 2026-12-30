@@ -242,6 +242,15 @@ const SIGNIN_NAMES: Record<SubscriptionProvider, string> = {
 
 export const signinName = (provider: SubscriptionProvider) => SIGNIN_NAMES[provider] ?? provider;
 
+/** Why a gateway's account isn't working, for its row and in a word; null when nothing is wrong with it. */
+export function accountTrouble(a: GatewayAccount): { says: string; word: string } | null {
+  if (a.state === "failed") return { says: a.error ?? "It stopped working: sign in again", word: "failed" };
+  if (a.state === "signed_out") return { says: a.error ?? "Signed out: sign in again", word: "signed out" };
+  // A plan that ended still signs in.
+  if (a.refused_since && a.state !== "paused") return { says: `${signinName(a.provider)} turns down every request. Its plan may have ended`, word: "refused" };
+  return null;
+}
+
 /** The subscriptions `host` can sign in to; `null`: a host that takes API keys only (a roll from before sign-ins). */
 export function hostSignins(host: Machine | undefined): SubscriptionProvider[] | null {
   const s = host?.info?.settings?.gateway?.signins;

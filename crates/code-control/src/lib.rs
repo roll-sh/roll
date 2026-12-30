@@ -687,6 +687,8 @@ pub struct Code {
     pub(crate) profile_secrets: parking_lot::RwLock<Option<Arc<dyn ProfileSecrets>>>,
     /// Email to people (roll-accounts' mailer), once rolld plugged it in ([`Code::set_mailbox`]).
     pub(crate) mailbox: std::sync::OnceLock<Arc<dyn mail::Mailbox>>,
+    /// Where notifications go (`set_notify`).
+    pub(crate) notify: std::sync::OnceLock<Arc<roll_notify::Notify>>,
     /// roll-access's answer to "may this grant read that repo" ([`Code::set_grant_reach`]).
     pub(crate) grant_reach: std::sync::OnceLock<Arc<dyn GrantReach>>,
     /// The addresses people's accounts have, once rolld plugged them in ([`Code::set_addresses`]).
@@ -912,6 +914,7 @@ impl Code {
             secret_env: std::sync::OnceLock::new(),
             profile_secrets: parking_lot::RwLock::new(None),
             mailbox: std::sync::OnceLock::new(),
+            notify: std::sync::OnceLock::new(),
             grant_reach: std::sync::OnceLock::new(),
             addresses: std::sync::OnceLock::new(),
             flow_policy: std::sync::OnceLock::new(),

@@ -15,6 +15,7 @@ pub mod lookup;
 pub mod docs;
 pub mod endpoints;
 pub mod gateway;
+mod gateway_alerts;
 pub(crate) mod gateway_links;
 pub mod gateway_me;
 pub(crate) mod gateway_people;
