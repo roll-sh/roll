@@ -225,6 +225,8 @@ It costs about 20 uploads a second while it runs: some $0.36 an hour. Run it for
    of up to about 3 seconds. On the fleet test's stack a node's swap took 1.9 to 17.5 s.
 2. The system database's connections, as in [sqlite-on.md](sqlite-on.md), step 4.3. roll mysql looks a password up at each login and each time a session wakes,
    and not for each statement.
+   Measure what many sleeping connections of **one** database do that all ask at once, 1,000 say: they are looked up one after the other, some five questions each
+   (reckoned: 5 s at 1 ms a question). Whoever waits 10 s is told to try again (1105). If that comes near, who pays is to be asked once for all of them, or they may wait longer.
 3. A node taken out while the client writes (`aws ecs stop-task` for one task): the pause, and the counts of both tables.
 4. The nodes' memory and the bill of the bucket after a week.
 
