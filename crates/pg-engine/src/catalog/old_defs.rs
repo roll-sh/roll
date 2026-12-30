@@ -297,6 +297,9 @@ pub fn keys_partitions_lack(cat: &Catalog) -> Vec<(String, String, String)> {
 /// What happens until a table is mended whose rows no dump brings back.
 pub const NONE_OF_ITS_ROWS: &str = "whatever uses it fails, and a restored dump has none of the table's rows. pg_dump stops at the table and says so, with --inserts too; another client that reads the rows for a dump isn't stopped";
 
+/// The same where the table goes on as before (`by_a_setting`).
+pub const NONE_OF_ITS_ROWS_BY_A_SETTING: &str = "a restored dump has none of the table's rows. pg_dump stops at the table and says so, with --inserts too; another client that reads the rows for a dump isn't stopped";
+
 /// The error of dumping table `t`.
 pub fn lost_in_a_dump(cat: &Catalog, t: &Table, why: String, mend: &str) -> Error {
     let name = format!("{}.{}", super::quote_ident(cat.schema_name(t.schema)), super::quote_ident(&t.name));
@@ -348,6 +351,35 @@ pub fn not_restored(cat: &Catalog, t: &Table) -> Option<Error> {
         at = x.partbound.as_ref().and_then(|_| x.inherits.first()).and_then(|p| cat.tables.get(p)).map(|p| &**p);
     }
     None
+}
+
+/// The generated column of table `t`, or the partition key it is under, that converts a constant by a setting
+/// (`Expr::converts_by_a_setting`), and what mends it: no restore makes such a table, so a dump would lose its rows.
+pub fn by_a_setting(cat: &Catalog, t: &Arc<Table>, ctx: &ExecCtx) -> Option<(String, String)> {
+    let computed = |x: &Table| x.partkey.iter().any(|k| k.cols.iter().any(|k| k.expr.is_some()));
+    if t.partbound.is_none() && !computed(t) && !t.columns.iter().any(|c| c.generated.is_some()) {
+        return None;
+    }
+    let name = |t: &Table| format!("{}.{}", super::quote_ident(cat.schema_name(t.schema)), super::quote_ident(&t.name));
+    crate::sql::binder::only_looking(|| {
+        let mut b = Binder::new(ctx, Vec::new());
+        let mut found = |place: Place, d: &Def| b.bind_def_at(place, d).is_ok_and(|e| e.converts_by_a_setting());
+        for (_, c) in t.live_columns() {
+            if c.generated.as_ref().is_some_and(|d| found(Place::Generated(t, &c.ty, &c.name), d)) {
+                let alter = format!("ALTER TABLE {} ALTER COLUMN {}", name(t), super::quote_ident(&c.name));
+                let or = if c.virtual_gen { "drop the column, which holds no values".into() } else { format!("{alter} DROP EXPRESSION, which keeps the values") };
+                return Some((format!("generated column \"{}\"", c.name), format!("{alter} SET EXPRESSION AS (...) with the converted value itself, or {or}")));
+            }
+        }
+        let mut at = Some(t.clone());
+        while let Some(x) = at {
+            if x.partkey.iter().flat_map(|k| &k.cols).any(|k| k.expr.as_ref().is_some_and(|d| found(Place::Key(&x), d))) {
+                return Some((format!("the partition key of table \"{}\"", x.name), format!("make table {} again with the converted value itself in its key, and move the rows there", name(&x))));
+            }
+            at = x.partbound.as_ref().and_then(|_| x.inherits.first()).and_then(|p| cat.tables.get(p)).cloned();
+        }
+        None
+    })
 }
 
 /// Whether `cat` has an index or a partition key that is computed: a rebuild may follow (`Upgrade::doubted`).

@@ -4068,6 +4068,15 @@ impl<'b, 'a> Binder<'b, 'a> {
             self.kept_casts = true;
             return Ok(Expr::Cast(Box::new(e), from, to, explicit));
         }
+        // (Nor does it fold one in what has to be immutable, which is refused for it: `('2024-01-06'::date)::text` goes by DateStyle.)
+        if matches!(self.clause(), Clause::IndexExpr | Clause::IndexPredicate | Clause::Generated | Clause::PartitionKey)
+            && !self.deparse
+            && matches!(e, Expr::Const(ref v, _) if !v.is_null())
+            && !matches!(from, DataType::Unknown)
+            && !crate::sql::expr::cast_immutable(&from, &to)
+        {
+            return Ok(Expr::Cast(Box::new(e), from, to, explicit));
+        }
         if let Expr::Const(v, _) = &e
             && !self.deparse
         {

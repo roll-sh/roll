@@ -2499,12 +2499,48 @@ impl Engine {
             info!(database = %db.name, indexes = names.len() - left - kept, kept, invalid = left, "rebuilt indexes for the current key format");
         }
         self.validate_again(db)?;
+        self.tell_of_settings(db)?;
         self.check_partition_order(db, from)?;
         Self::warn_of_generated(db, from);
         if from < 6 {
             Self::warn_of_unchecked(db);
         }
         Self::set_index_key_format(db, crate::storage::keys::INDEX_KEY_FORMAT)
+    }
+
+    /// What converts a constant by a setting and was taken for immutable (`old_defs::by_a_setting`): tables that no dump saves, and
+    /// indexes that no query uses any more.
+    fn tell_of_settings(&self, db: &Arc<Database>) -> Result<()> {
+        use crate::sql::binder::{Binder, only_looking, place::Place};
+        let cat = db.catalog();
+        let kept = |t: &crate::catalog::Table| !cat.schema_name(t.schema).starts_with("pg_temp");
+        let tables: Vec<_> = cat.tables.values().filter(|t| kept(t)).filter(|t| t.partkey.is_some() || t.columns.iter().any(|c| c.generated.is_some())).cloned().collect();
+        let indexes: Vec<_> = cat.indexes.values().filter(|ix| Self::computes(ix).next().is_some()).filter_map(|ix| Some((ix.clone(), cat.index_table(ix.table).filter(|t| kept(t))?))).collect();
+        if tables.is_empty() && indexes.is_empty() {
+            return Ok(());
+        }
+        let mut s = self.upgrade_session(db)?;
+        s.apply_begin();
+        let found = s.apply_step(|ctx| {
+            let of: Vec<_> = tables.iter().filter_map(|t| crate::catalog::old_defs::by_a_setting(&cat, t, ctx).map(|f| (t.clone(), f))).collect();
+            let by = only_looking(|| {
+                let mut b = Binder::new(ctx, Vec::new());
+                let mut any = |t: &Arc<crate::catalog::Table>, ix: &crate::catalog::Index| Self::computes(ix).any(|d| b.bind_def_at(Place::Key(t), d).is_ok_and(|e| e.converts_by_a_setting()));
+                indexes.iter().filter(|(ix, t)| any(t, ix)).map(|(ix, _)| ix.clone()).collect::<Vec<_>>()
+            });
+            Ok((of, by))
+        });
+        s.apply_commit()?;
+        let (of, by) = found?;
+        let name = |schema: u32, name: &str| format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(schema)), crate::catalog::quote_ident(name));
+        for (t, (what, mend)) in of {
+            Self::tell(db, Class::Unenforced, format!("table {}", name(t.schema, &t.name)), format!("{what} converts a constant by a setting, which isn't immutable"), crate::catalog::old_defs::NONE_OF_ITS_ROWS_BY_A_SETTING, mend)?;
+        }
+        for ix in by {
+            let t = cat.index_table(ix.table).map_or(0, |t| t.schema);
+            Self::tell(db, Class::Known, format!("index {}", name(t, &ix.name)), "it converts a constant by a setting, which isn't immutable: no query uses it, and a restored dump doesn't have it".into(), "", "make it again with the converted value itself, or drop it".into())?;
+        }
+        Ok(())
     }
 
     /// `results_recollated` for a catalog of a build before (`old_defs::settled`): or where a definition whose rows are looked at

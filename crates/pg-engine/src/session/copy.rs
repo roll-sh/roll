@@ -574,7 +574,11 @@ impl Session {
     /// for a generated column fails for one now (`Catalog::unsaved`: tried again, for it may be mended).
     pub(crate) fn refuse_lost(&mut self, cat: &crate::catalog::Catalog, t: &Arc<crate::catalog::Table>, may: impl FnOnce(&ExecCtx) -> Result<()>) -> Result<()> {
         use crate::catalog::old_defs;
-        let lost = old_defs::not_restored(cat, t);
+        let mut lost = old_defs::not_restored(cat, t);
+        if lost.is_none() && let Some((what, mend)) = self.with_ctx(&[], |ctx| Ok(old_defs::by_a_setting(cat, t, ctx)))? {
+            let why = format!("A restore refuses {what}: it converts a constant by a setting (DateStyle, TimeZone), so it isn't immutable.");
+            lost = Some(old_defs::lost_in_a_dump(cat, t, why, &format!("Before the dump, {mend}.")));
+        }
         if lost.is_none() && !cat.unsaved.contains(&t.oid) {
             return Ok(());
         }

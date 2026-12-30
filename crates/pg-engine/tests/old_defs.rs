@@ -427,6 +427,27 @@ fn what_a_restore_would_refuse_is_not_valid_or_not_dumped() {
     s.query("ALTER TABLE calls_stored ALTER COLUMN g DROP EXPRESSION; COPY calls_stored TO STDOUT").unwrap();
 }
 
+/// A constant converted by a setting was immutable to builds before. No restore makes a table with a generated column or a partition
+/// key over one, so its rows aren't dumped in silence; it goes on working, and says how it is mended.
+#[test]
+fn a_table_that_no_restore_makes_is_not_dumped() {
+    let dir = unpack("old_converts");
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    for (table, hint) in [("conv_stored", "DROP EXPRESSION, which keeps the values"), ("conv_virtual", "drop the column"), ("conv_key1", "make table public.conv_key again")] {
+        let e = s.query(&format!("COPY {table} (a) TO STDOUT")).unwrap_err();
+        assert_eq!(e.message, format!("cannot copy table \"{table}\": a restored dump would have none of its rows"));
+        assert!(e.hint.as_ref().is_some_and(|h| h.contains(hint)), "{table}: {:?}", e.hint);
+    }
+    assert_eq!(ask(&mut s, "SELECT v FROM conv_stored"), "2024-01-061");
+    s.query("COPY conv_fine (a, d) TO STDOUT; COPY conv_index TO STDOUT").unwrap();
+    s.query("ALTER TABLE conv_stored ALTER COLUMN v DROP EXPRESSION; COPY conv_stored TO STDOUT").unwrap();
+    s.query("ALTER TABLE conv_virtual ALTER COLUMN v SET EXPRESSION AS ('2024-01-06' || a); COPY conv_virtual (a) TO STDOUT").unwrap();
+    // No query takes the index for its own under another setting.
+    s.query("SET datestyle = 'SQL, DMY'; SET enable_seqscan = off").unwrap();
+    assert_eq!(ask(&mut s, "SELECT count(*) FROM conv_index WHERE (('2024-01-06'::date)::text || a) = '06/01/2024x'"), "1");
+}
+
 /// What builds before compared under another collation (index key formats 5 and 6; the latter had its definitions settled already):
 /// a CHECK that a row breaks now is NOT VALID, one that holds stays valid, and a query by the partition key finds every row.
 #[test]

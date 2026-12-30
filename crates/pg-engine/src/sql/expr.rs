@@ -1026,6 +1026,13 @@ impl Expr {
         ok
     }
 
+    /// Whether a constant in it is converted by a setting (`('2024-01-06'::date)::text`): builds before took that for immutable.
+    pub fn converts_by_a_setting(&self) -> bool {
+        let mut any = false;
+        self.walk(&mut |e| any |= matches!(e, Expr::Cast(x, from, to, _) if x.is_const() && !cast_immutable(from, to)));
+        any
+    }
+
     /// contain_mutable_functions_after_planning: as `is_immutable`, but a SQL function call
     /// the planner inlines counts as its body, not its declared volatility.
     pub fn is_immutable_after_planning(&self) -> bool {
