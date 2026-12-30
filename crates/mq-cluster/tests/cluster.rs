@@ -18,7 +18,7 @@ use mq_core::queue::{ConsumerSink, ConsumerSpec};
 use mq_core::{Broker, BrokerConfig};
 use roll_cluster::backend::{Confirmed, Holder, Member, Registration, Timing};
 use roll_cluster::{Backend, DynamoDb, DynamoDbConfig, Memory, MemoryStore};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -963,10 +963,12 @@ fn a_deleted_user_is_disconnected_on_every_node() {
     });
 }
 
-/// The nodes' metadata over one connection: a row's history takes a moment, one after the other.
+/// The nodes' metadata over one connection: a question for rows' histories takes a moment, one after
+/// the other.
 struct OneAtATime {
     all: Arc<dyn MetaStore>,
     turn: tokio::sync::Mutex<()>,
+    questions: AtomicUsize,
     answered: parking_lot::Mutex<HashSet<String>>,
     silent: AtomicBool,
 }
@@ -995,10 +997,14 @@ impl MetaStore for OneAtATime {
         self.all.changes_since(version).await
     }
     async fn history(&self, kind: &str, key: &str) -> anyhow::Result<Vec<Option<serde_json::Value>>> {
+        Ok(self.histories(kind, &[key.to_string()]).await?.remove(key).unwrap_or_default())
+    }
+    async fn histories(&self, kind: &str, keys: &[String]) -> anyhow::Result<HashMap<String, Vec<Option<serde_json::Value>>>> {
         let _turn = self.turn.lock().await;
+        self.questions.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(if self.silent.load(Ordering::SeqCst) { 60_000 } else { 50 })).await;
-        self.answered.lock().insert(key.to_string());
-        self.all.history(kind, key).await
+        self.answered.lock().extend(keys.iter().cloned());
+        self.all.histories(kind, keys).await
     }
     fn describe(&self) -> String {
         "one at a time".into()
@@ -1013,7 +1019,7 @@ fn many_queues_that_move_at_once_are_all_asked_for() {
         let mut env = Env::memory();
         let many = if silent { 20 } else { 200 };
         let mut a = Node::start(&env, "a");
-        let meta = Arc::new(OneAtATime { all: env.meta.clone(), turn: Default::default(), answered: Default::default(), silent: AtomicBool::new(silent) });
+        let meta = Arc::new(OneAtATime { all: env.meta.clone(), turn: Default::default(), questions: Default::default(), answered: Default::default(), silent: AtomicBool::new(silent) });
         env.meta = meta.clone();
         let client = Runtime::new().unwrap();
         client.block_on(async {
@@ -1025,16 +1031,19 @@ fn many_queues_that_move_at_once_are_all_asked_for() {
         let b = Node::start(&env, "b");
         client.block_on(known_on(&b, &format!("q{}", many - 1)));
         let before = b.cluster.owned_count();
+        let asked = meta.questions.load(Ordering::SeqCst);
         let began = Instant::now();
         a.kill();
         client.block_on(wait_until("b runs them all", Duration::from_secs(40), async || b.cluster.owned_count() == many));
         let (took, moved, answered) = (began.elapsed(), many - before, meta.answered.lock().len());
-        println!("{moved} queues moved in {took:?}, {answered} answered, silent: {silent}");
+        let questions = meta.questions.load(Ordering::SeqCst) - asked;
+        println!("{moved} queues moved in {took:?}, {answered} answered to {questions} questions, silent: {silent}");
         if silent {
             assert!(took < Duration::from_secs(12), "{took:?}");
         } else {
             // Those it took when it joined have asked, too.
             assert_eq!(answered, many);
+            assert!(questions < moved / 4, "{questions} questions for {moved} queues");
         }
     }
 }
