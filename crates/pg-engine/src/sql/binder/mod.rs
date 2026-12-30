@@ -4221,6 +4221,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             if relabel || coerced {
                 let Expr::Cast(inner, a, ..) = e else { unreachable!("matched above") };
                 return Ok(match () {
+                    // (A domain's value stays relabelled: `d::varchar::text` is of type text.)
+                    _ if relabel && a == to && self.declared_domain(&inner).is_some() => Expr::Relabel(inner, to),
                     _ if relabel && a == to => *inner,
                     _ if relabel => Expr::Cast(inner, a, to, explicit),
                     _ => Expr::Cast(inner, a.without_typmod(), to, explicit),

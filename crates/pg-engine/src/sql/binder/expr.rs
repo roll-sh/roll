@@ -296,6 +296,7 @@ impl Binder<'_, '_> {
                 // (Of the domain they all are of, those that go too: else of its base type, select_common_type. An array of a domain is no
                 // domain: it stays one beside an untyped NULL.)
                 let whole = Expr::Coalesce(args, ty.clone());
+                let coll = if ty.collatable() { self.collation_of(&whole).ok() } else { None };
                 let domain = self.declared_domain(&whole);
                 let Expr::Coalesce(args, _) = whole else { unreachable!() };
                 let of_all = |b: &Self, e: Expr| match b.declared_domain(&e) {
@@ -315,13 +316,33 @@ impl Binder<'_, '_> {
                             kept.push(a);
                             break;
                         }
+                        // (A merged call's that gives a constant: the result, under the collation of them all.)
+                        a if const_under_collate(a).is_some_and(|v| !v.is_null()) => {
+                            kept.push(a.clone());
+                            break;
+                        }
                         _ => kept.push(a),
                     }
                 }
                 Ok(if kept.is_empty() {
                     Expr::Const(Value::Null, ty)
                 } else {
-                    of_all(self, Expr::Coalesce(kept, ty.clone()))
+                    let one = kept.len() == 1 && const_under_collate(&kept[0]).is_some();
+                    let e = if one { kept.remove(0) } else { Expr::Coalesce(kept, ty.clone()) };
+                    // (assign_collations runs before any argument goes.)
+                    let e = match coll {
+                        Some(super::Coll::Implicit(c)) if self.collation_of(&e).ok() != Some(super::Coll::Implicit(c.clone())) => Expr::Collate(Box::new(e), c, super::IMPLICIT_COLLATE),
+                        Some(super::Coll::Conflict(a, b)) if !matches!(self.collation_of(&e), Ok(super::Coll::Conflict(..))) => {
+                            let own = match self.collation_of(&e) {
+                                Ok(super::Coll::Implicit(c) | super::Coll::Explicit(c, _)) => c,
+                                _ => "default".to_string(),
+                            };
+                            Expr::Collate(Box::new(e), conflicting(&a, &b, &own), super::IMPLICIT_COLLATE)
+                        }
+                        Some(super::Coll::Explicit(c, at)) if self.collation_of(&e).ok() != Some(super::Coll::Explicit(c.clone(), at)) => super::from_within(Expr::Collate(Box::new(e), c, at)),
+                        _ => e,
+                    };
+                    of_all(self, e)
                 })
             }
             NodeEnum::MinMaxExpr(m) => {
@@ -3133,9 +3154,13 @@ impl Binder<'_, '_> {
             && !self.unplanned
             && def.strict
             && !def.is_srf()
-            && args.iter().any(|a| matches!(a, Expr::Const(v, _) if v.is_null()))
+            // (One under a COLLATE is one, as below.)
+            && args.iter().any(|a| matches!(const_under_collate(a), Some(v) if v.is_null()) && (a.is_const() || !ty.collatable()))
             && !(self.folds_failed() && args.iter().any(|a| super::fold::fails(a, self.ctx, self.fold_err.as_deref().unwrap_or(&[]))))
         {
+            if args.iter().any(|a| matches!(a, Expr::Collate(..))) {
+                self.collation_of(&e)?;
+            }
             return Ok(Expr::Const(crate::types::Value::Null, ty.clone()));
         }
         if let Expr::Call(def, args, ty) = &e
@@ -4407,7 +4432,7 @@ impl Binder<'_, '_> {
                 if d.name == "="
                     && d.strict
                     && args.len() == 2
-                    && args[0].same_as(&args[1])
+                    && unmarked_body(&args[0]).same_as(unmarked_body(&args[1]))
                     && !args[0].is_volatile()
                     // (A pseudoconstant clause is no equivalence class's: it gates the plan.)
                     && !args[0].columns().is_empty()
@@ -10155,7 +10180,11 @@ impl Binder<'_, '_> {
             // it: `fold_failed`.)
             self.ran_body = true;
             match crate::sql::expr::eval_now(&sub, &[], self.ctx) {
-                Ok(v) => return Ok(Expr::Const(v, ret)),
+                Ok(v) => {
+                    let folded = Expr::Const(v, ret);
+                    self.note_const_coll(&sub, &folded);
+                    return Ok(folded);
+                }
                 Err(err) if self.fold_err.is_some() => self.fold_failed(&sub, err)?,
                 Err(_) => {}
             }
@@ -10183,7 +10212,9 @@ impl Binder<'_, '_> {
                 let oid = fdef.oid;
                 if let Some(v) = self.proc_memo.as_ref().and_then(|m| m.value(oid, self.definer, &args().collect::<Vec<_>>()).cloned()) {
                     self.note_proc_call(oid, args().collect(), v.clone());
-                    return Ok(Expr::Const(v, ret));
+                    let folded = Expr::Const(v, ret);
+                    self.note_const_coll(&sub, &folded);
+                    return Ok(folded);
                 }
                 let failed = self.known_folds.iter().find(|(x, _)| x.same_as(&sub)).cloned();
                 match (failed, &mut self.fold_err) {
@@ -10192,7 +10223,9 @@ impl Binder<'_, '_> {
                     _ => match crate::sql::expr::eval_now(&sub, &[], self.ctx) {
                         Ok(v) => {
                             self.note_proc_call(oid, args().collect(), v.clone());
-                            return Ok(Expr::Const(v, ret));
+                            let folded = Expr::Const(v, ret);
+                            self.note_const_coll(&sub, &folded);
+                            return Ok(folded);
                         }
                         Err(err) => self.fold_failed(&sub, err)?,
                     },
@@ -11826,6 +11859,15 @@ pub(crate) fn unhashable_key(key: Expr) -> Expr {
 /// (process_equivalence's InvalidOid): no collation's name.
 pub(crate) const NO_COLLATION: &str = "\u{1}none";
 
+/// The value of `e` where that is a constant, under a COLLATE or not: a Const of that collation (eval_const_expressions).
+fn const_under_collate(e: &Expr) -> Option<&Value> {
+    match e {
+        Expr::Const(v, _) => Some(v),
+        Expr::Collate(x, ..) => const_under_collate(x),
+        _ => None,
+    }
+}
+
 /// The name a merged function's body goes under where the implicit collations of the call's arguments conflict, `a` and `b` first: no
 /// collation's. `conflict_of` reads it, and `body_of` the body's own.
 fn conflicting(a: &str, b: &str, body: &str) -> String {
@@ -11833,6 +11875,16 @@ fn conflicting(a: &str, b: &str, body: &str) -> String {
 }
 
 const CONFLICT: &str = "\u{1}conflict\u{1}";
+
+/// `e` without the mark a merged body is under where the call's arguments' collations conflict: 18.6 puts the body there as it is.
+fn unmarked_body(mut e: &Expr) -> &Expr {
+    while let Expr::Collate(x, c, super::IMPLICIT_COLLATE) = e
+        && conflict_of(c).is_some()
+    {
+        e = x;
+    }
+    e
+}
 
 /// The collations that conflict where a merged body goes under `c` (`conflicting`).
 pub(crate) fn conflict_of(c: &str) -> Option<(&str, &str)> {
