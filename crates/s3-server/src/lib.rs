@@ -57,6 +57,7 @@ mod sts;
 mod temporary;
 mod torrent;
 mod upload;
+mod uploads;
 mod versioning;
 mod website;
 

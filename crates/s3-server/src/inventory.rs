@@ -134,7 +134,6 @@ impl Report<'_> {
         let headers = ObjectHeaders { content_type: Some(content_type.into()), ..Default::default() };
         crate::put_object(store, &self.dest, key, headers, s3_store::bytes_body(bytes::Bytes::from(body)), len, &WriteCondition::none()).await.map_err(|e| e.to_string())?;
         store.meter.request(&self.dest.id, Class::A);
-        store.meter.bytes_in(&self.dest.id, len);
         Ok(())
     }
 

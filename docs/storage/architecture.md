@@ -1822,7 +1822,15 @@ One node at a time owns the deployment's metadata; every node serves the APIs.
   timeout), `Store::hand_off` flushes the meter, commits everything and writes a `handoff`
   entry, then the guard goes, the lease is released and the next node takes it over from its
   copy. Only the tenure holds a guard, not each request, so one that runs on after the store
-  closed doesn't keep the lease from moving. What is left of it is its answer: a node that stops stays a member of the
+  closed doesn't keep the lease from moving. An upload gives its place back while its body arrives (`s3-server/src/uploads.rs`):
+  the bytes go to object storage and need no metadata, so a move doesn't wait for them. If the store has closed when they are
+  there, the commit goes to the next owner in a signed call (`/internal/storage/commit`, `s3_store::handed`), and the client gets
+  that owner's answer once its log has it. The next owner decides everything: the bucket's id, conditions, limits, Object Lock,
+  the version. It takes the commit only while the key, or the part, is what the last owner knew, so nothing newer is replaced; and
+  it keeps the answer in the same write (a `state` row, for a day), so asking again never commits twice. Nobody hands over a write
+  that the closing store may have taken. A single node's uploads keep their places. Not handed over: appends, copies,
+  CompleteMultipartUpload, resumable uploads' parts, the developer API's uploads without a length while they're spooled, and
+  replicas from other deployments. What is left of the rest is its answer: a node that stops stays a member of the
   cluster until the last of those is handed over to be sent (some MB of it may still be on their way), for up to
   `handoff_timeout` (30 s), as other nodes end what they pass on from one that is gone. An answer that takes longer is cut (through the edge 30 s after a swap began, about 70 s after a stop did): its
   client sees the connection end before `Content-Length` bytes came, and goes on from there with `Range`, and `If-Match` with

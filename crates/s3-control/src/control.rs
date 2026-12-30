@@ -513,7 +513,6 @@ impl Control {
         let b = self.store.bucket(bucket)?;
         self.store.meter.request(&b.id, s3_store::Class::A);
         let meta = s3_server::put_object(&self.store, &b, key, headers, body, len, &WriteCondition::none()).await?;
-        self.store.meter.bytes_in(&b.id, len);
         Ok(meta)
     }
 

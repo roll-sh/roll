@@ -117,6 +117,21 @@ pub async fn refused_unwritten<F: Future>(run: F) -> (F::Output, bool) {
         .await
 }
 
+/// The request that runs has sent a write elsewhere, whose outcome it may never hear: it isn't run again.
+pub fn may_be_written() {
+    trail(|t| {
+        t.written.fetch_add(1, Ordering::SeqCst);
+    });
+}
+
+/// What [`may_be_written`] was said of surely isn't written: the next owner can run the request.
+pub fn turned_away() {
+    trail(|t| {
+        t.written.fetch_sub(1, Ordering::SeqCst);
+        t.refused.store(true, Ordering::SeqCst);
+    });
+}
+
 fn trail(note: impl FnOnce(&Trail)) {
     let _ = TRAIL.try_with(note);
 }
