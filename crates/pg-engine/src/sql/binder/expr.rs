@@ -2910,7 +2910,7 @@ impl Binder<'_, '_> {
                 o.name
             ))
         };
-        if let Some(f) = self.cat.functions.get(&o.func).cloned() {
+        if let Some(f) = self.cat.functions.get(&o.func).cloned().map(|f| self.ctx.function_to_call(f)) {
             if self.deparse {
                 return Ok(Expr::Call(
                     Arc::new(FuncDef {
@@ -7501,7 +7501,7 @@ impl Binder<'_, '_> {
         ret: &DataType,
         loc: i32,
     ) -> Result<(Expr, bool)> {
-        if let Some(f) = self.cat.functions.get(&oid).cloned() {
+        if let Some(f) = self.cat.functions.get(&oid).cloned().map(|f| self.ctx.function_to_call(f)) {
             let params: Vec<(Option<String>, DataType, Option<crate::catalog::Def>)> = f
                 .args
                 .iter()
@@ -8920,7 +8920,7 @@ impl Binder<'_, '_> {
             };
             out.push(e);
         }
-        Ok(Some((resolve_polymorphic(fdef, &ps, &out, &written)?, out)))
+        Ok(Some((resolve_polymorphic(self.ctx.function_to_call(fdef), &ps, &out, &written)?, out)))
     }
 
     /// The input collation (`fn_input_collation`) of a call with `args`: what its collatable

@@ -1922,6 +1922,13 @@ pub struct AggSpec {
     pub minitval: Option<String>,
 }
 
+impl AggSpec {
+    /// The functions it runs (0: none in that place).
+    pub fn functions(&self) -> [u32; 8] {
+        [self.transfn, self.finalfn, self.combinefn, self.serialfn, self.deserialfn, self.mtransfn, self.minvtransfn, self.mfinalfn]
+    }
+}
+
 /// Trigger functions built into Postgres (in C): (oid, name).
 const BUILTIN_TRIGGERS: &[(u32, &str)] = &[
     (1291, "suppress_redundant_updates_trigger"),

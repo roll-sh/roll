@@ -2202,9 +2202,23 @@ impl Plan {
 
     /// Whether running this plan writes.
     pub fn writes(&self) -> bool {
+        self.any_write(&|_| true)
+    }
+
+    /// Whether running it writes to rows that are there, or looks for one a new row conflicts with.
+    pub fn changes_rows(&self) -> bool {
+        self.any_write(&|p| match p {
+            Plan::Insert(i) => i.on_conflict.is_some(),
+            Plan::Merge(m) => m.actions.iter().any(|a| matches!(a.cmd, MergeCmd::Update { .. } | MergeCmd::Delete { .. })),
+            _ => true,
+        })
+    }
+
+    /// Whether one of the INSERTs, UPDATEs, DELETEs and MERGEs it runs is one that `which` asks for.
+    fn any_write(&self, which: &dyn Fn(&Plan) -> bool) -> bool {
         match self {
-            Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_) => true,
-            Plan::With { ctes, body, .. } => ctes.iter().any(|(_, p)| p.writes()) || body.writes(),
+            Plan::Insert(_) | Plan::Update(_) | Plan::Delete(_) | Plan::Merge(_) => which(self),
+            Plan::With { ctes, body, .. } => ctes.iter().any(|(_, p)| p.any_write(which)) || body.any_write(which),
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
             | Plan::ProjectSet { input, .. }
@@ -2214,14 +2228,14 @@ impl Plan {
             | Plan::Limit { input, .. }
             | Plan::Distinct { input, .. }
             | Plan::LockRows { input, .. }
-            | Plan::Barrier { input, .. } | Plan::Context { input, .. } => input.writes(),
+            | Plan::Barrier { input, .. } | Plan::Context { input, .. } => input.any_write(which),
             Plan::SetOp { left, right, .. } | Plan::Join { left, right, .. } => {
-                left.writes() || right.writes()
+                left.any_write(which) || right.any_write(which)
             }
-            Plan::Append { inputs, .. } => inputs.iter().any(|p| p.writes()),
+            Plan::Append { inputs, .. } => inputs.iter().any(|p| p.any_write(which)),
             Plan::Recursive {
                 base, recursive, ..
-            } => base.writes() || recursive.writes(),
+            } => base.any_write(which) || recursive.any_write(which),
             _ => false,
         }
     }

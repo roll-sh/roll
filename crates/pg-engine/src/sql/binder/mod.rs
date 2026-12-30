@@ -3291,7 +3291,7 @@ impl<'b, 'a> Binder<'b, 'a> {
     ) -> Result<Expr> {
         match c.method {
             'f' => {
-                let Some(f) = self.cat.functions.get(&c.func).cloned() else {
+                let Some(f) = self.cat.functions.get(&c.func).cloned().map(|f| self.ctx.function_to_call(f)) else {
                     return Err(crate::error::unsupported(format!(
                         "a cast by built-in function {}",
                         c.func

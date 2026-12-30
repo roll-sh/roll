@@ -166,7 +166,8 @@ impl Read {
 /// Whether portal's plan `b`, bound over `was`, runs as it is over `now`: nothing it reads or writes has changed. (18.6 runs the
 /// plan of the Bind whatever happened since, and looks again only for what the executor starts with: a written table's
 /// partitions, indexes, triggers and domains. A name that would find something else now is no matter, nor a function replaced or
-/// dropped: what was inlined or folded of it stays, and what is called is found then, `ExecCtx::heard_function`.) `own`: the
+/// dropped: what was inlined or folded of it stays, and what is called is found then, `ExecCtx::heard_function`; but see
+/// `aggregates_run_as_bound`.) `own`: the
 /// transaction changed the catalog itself (it holds no lock against that), and this is what the others have.
 pub(super) fn runs_as_bound(was: &Catalog, now: &Catalog, b: &BoundQuery, own: Option<&Catalog>) -> bool {
     // Whether those there were are the same now, or as `others` have them. (Of new ones the plan has none.)
@@ -188,19 +189,6 @@ pub(super) fn runs_as_bound(was: &Catalog, now: &Catalog, b: &BoundQuery, own: O
     {
         return false;
     }
-    // (What an aggregate runs is in our plan, inlined too; 18.6 calls its functions, and looks the aggregate up as the executor starts.)
-    if own.is_some() || !written.is_empty() && p.command != Some("INSERT") {
-        let kept = |f: &u32| same(&was.functions.get(f).cloned(), &now.functions.get(f).cloned());
-        let runs = |f: &u32| {
-            was.functions.get(f).and_then(|a| a.agg.as_deref()).is_none_or(|a| {
-                (written.is_empty() || kept(f))
-                    && [a.transfn, a.finalfn, a.combinefn, a.serialfn, a.deserialfn, a.mtransfn, a.minvtransfn, a.mfinalfn].iter().all(kept)
-            })
-        };
-        if !p.funcs.iter().all(runs) {
-            return false;
-        }
-    }
     let triggers = |cat: &Catalog, o: u32| -> Vec<Arc<Trigger>> { cat.triggers.values().filter(|t| t.table == o).cloned().collect() };
     let starts_with = |o: u32| {
         let trigs = triggers(now, o);
@@ -210,6 +198,41 @@ pub(super) fn runs_as_bound(was: &Catalog, now: &Catalog, b: &BoundQuery, own: O
             && was.referencing_fks(o).iter().map(|(t, c)| (t.oid, c.oid)).eq(now.referencing_fks(o).iter().map(|(t, c)| (t.oid, c.oid)))
     };
     written.is_empty() || all_same(&was.domains, &now.domains, None) && (!b.procs.rules_call || was.functions.ptr_eq(&now.functions)) && written.iter().all(|o| starts_with(*o))
+}
+
+/// Whether what the aggregates of a portal's plan `b` run is over `now` as it was. (It is in our plan, inlined too; 18.6 calls their functions,
+/// and looks the aggregate up as the executor starts.) `at_start`: the statement knows of the change by then.
+pub(super) fn aggregates_run_as_bound(was: &Catalog, now: &Catalog, b: &BoundQuery, at_start: bool) -> bool {
+    let kept = |f: &u32| same(&was.functions.get(f).cloned(), &now.functions.get(f).cloned());
+    b.perms.funcs.iter().all(|f| was.functions.get(f).and_then(|a| a.agg.as_deref()).is_none_or(|a| (!at_start || kept(f)) && a.functions().iter().all(kept)))
+}
+
+/// As what a function that has been replaced since a portal's Bind runs: with the rights and settings it has now, or as the caller. 18.6
+/// decides that for each call as the executor is set up: at the Bind, or at the Execute of what writes. By then it may have heard of
+/// other sessions' changes or not, as its caches and the locks it holds have it: here it has what it knew before.
+#[derive(Clone, Default)]
+pub struct Started {
+    /// Of a statement that writes: the catalog the transaction knew as it began, if that is newer than the Bind's.
+    began: Option<Arc<Catalog>>,
+}
+
+impl Started {
+    /// The start of a statement bound over the catalog of version `over`, which writes.
+    pub(super) fn of(over: u64, txn: &crate::txn::Txn) -> Started {
+        Started { began: txn.heard_since(over).cloned() }
+    }
+
+    /// Function `now`, called where the plan has `f`. One that had SECURITY DEFINER or a SET clause as the call was set up is looked up
+    /// at the call, with its rights, owner and settings. Any other runs its body as it is by now, but as the caller and under the
+    /// caller's settings, whatever the function says by now.
+    pub fn called_as(&self, f: &Function, now: &Arc<Function>) -> Arc<Function> {
+        let then = self.began.as_ref().and_then(|c| c.functions.get(&f.oid)).map_or(f, |then| then);
+        let looked_up = then.security_definer || !then.config.is_empty();
+        match looked_up || !now.security_definer && now.config.is_empty() {
+            true => now.clone(),
+            false => Arc::new(Function { security_definer: false, config: Vec::new(), ..(**now).clone() }),
+        }
+    }
 }
 
 impl Reads {

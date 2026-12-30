@@ -1854,42 +1854,36 @@ impl<'a> ExecCtx<'a> {
     }
 
     /// Function `f` of a portal's plan as it is by now, if another session has replaced it since the Bind and the transaction has heard
-    /// of that (`TxnState::heard_since`). None: `f`. (Whose rights and which settings it runs with: `called_as`.)
+    /// of that (`TxnState::heard_since`). None: `f`. (Whose rights and which settings it runs with: `Started::called_as`.)
     pub fn heard_function(&self, f: &Arc<crate::catalog::Function>) -> Result<Option<Arc<crate::catalog::Function>>> {
         let Some(bound) = self.sess.bodies_anew.get() else { return Ok(None) };
         let knew = self.sess.knew.borrow();
         let txn = self.txn.borrow();
-        let Some(cat) = (match &*knew {
+        match &*knew {
             // (What it changed itself since then it knows.)
-            Some(knew) if !txn.own_since(knew.as_ref().map_or(bound, |c| c.version)) => knew.as_ref(),
-            // (Nor does a statement in a function's body, planned since, go back to an older one.)
-            _ => txn.heard_since(bound).filter(|_| !txn.with_catalog(|now| now.functions.get(&f.oid).is_some_and(|now| Arc::ptr_eq(now, f)))),
-        }) else {
-            return Ok(None);
-        };
-        self.function_in(cat, f)
+            Some(knew) if !txn.own_since(knew.as_ref().map_or(bound, |c| c.version)) => knew.as_ref().map_or(Ok(None), |cat| self.function_in(cat, f)),
+            // (Once it has heard that `f` is another, it reads the one there is. A statement in a function's body, planned since, has that.)
+            _ => match txn.heard_since(bound) {
+                Some(cat) if !cat.functions.get(&f.oid).is_some_and(|now| Arc::ptr_eq(now, f)) => txn.with_catalog(|now| self.function_in(now, f)),
+                _ => Ok(None),
+            },
+        }
     }
 
     /// `f` as `cat` has it, if that is another. An error if it has none.
     pub fn function_in(&self, cat: &Catalog, f: &Arc<crate::catalog::Function>) -> Result<Option<Arc<crate::catalog::Function>>> {
         match cat.functions.get(&f.oid) {
-            Some(now) => Ok(Some(now).filter(|now| !Arc::ptr_eq(now, f)).map(|now| self.called_as(f, now))),
+            Some(now) => Ok(Some(now).filter(|now| !Arc::ptr_eq(now, f)).map(|now| self.sess.started.borrow().called_as(f, now))),
             None if f.oid >= crate::catalog::FIRST_USER_OID => Err(crate::error::internal(format!("cache lookup failed for function {}", f.oid))),
             None => Ok(None),
         }
     }
 
-    /// Function `now`, called where the plan has `f`. 18.6 decides as the executor is set up whether a call goes through
-    /// fmgr_security_definer, for SECURITY DEFINER or a SET clause: at the Bind, or at the Execute of what writes (`SessionState::started`).
-    /// That looks the function up at the call, and takes its rights, owner and settings from there. Any other runs its body as it is
-    /// by now, but as the caller and under the caller's settings, whatever the function says by now.
-    pub fn called_as(&self, f: &crate::catalog::Function, now: &Arc<crate::catalog::Function>) -> Arc<crate::catalog::Function> {
-        let started = self.sess.started.borrow();
-        let then = started.as_ref().and_then(|c| c.functions.get(&f.oid)).map_or(f, |then| then);
-        let looked_up = then.security_definer || !then.config.is_empty();
-        match looked_up || !now.security_definer && now.config.is_empty() {
-            true => now.clone(),
-            false => Arc::new(crate::catalog::Function { security_definer: false, config: Vec::new(), ..(**now).clone() }),
+    /// Function `f`, found for a call that is bound now, as the call runs it (`SessionState::functions_as`).
+    pub fn function_to_call(&self, f: Arc<crate::catalog::Function>) -> Arc<crate::catalog::Function> {
+        match &*self.sess.functions_as.borrow() {
+            Some((was, started)) => was.functions.get(&f.oid).map_or_else(|| f.clone(), |was| started.called_as(was, &f)),
+            None => f,
         }
     }
 
