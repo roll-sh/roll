@@ -2786,8 +2786,13 @@ pub(crate) fn ri_row_visible(t: &Arc<Table>, columns: &[usize], row: &Row, ctx: 
         e.walk(&mut |x| plain &= !matches!(x, Expr::Subquery(_)));
         plain
     };
+    // (`row` has no system columns: a policy that reads one, by a virtual column too, has nothing true to go by.)
+    if b.policies_read_sys(t) || b.virtual_reads_tableoid(t) {
+        return false;
+    }
     match b.rls_using(t, 'r', None, None) {
-        Ok(Some(quals)) => quals.iter().all(|q| plain(q) && crate::sql::expr::eval_bool(q, row, ctx).unwrap_or(false)),
+        // (A policy's function that they may not run ends their own SELECT. After the sub-selects, whose tables aren't locked here.)
+        Ok(Some(quals)) => quals.iter().all(plain) && b.check_perms().is_ok() && quals.iter().all(|q| crate::sql::expr::eval_bool(q, row, ctx).unwrap_or(false)),
         _ => false,
     }
 }
