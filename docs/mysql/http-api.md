@@ -25,6 +25,9 @@ both databases share is [docs/databases/README.md](../databases/README.md). It f
   `X-Roll-Next-After: <cursor>`. Page by the header, never by counting rows.
 - **Nothing here wakes a database** except `query` and `schema`. There is no on or off to show: an
   unused database has nothing running, and `last_used_ms` says when it last had.
+- **A `query` whose client goes away is stopped**, as a statement of a MySQL connection is: what
+  it hasn't committed is rolled back. A commit that is on its way goes on, so a client that lost its
+  connection has to look before it sends a change again.
 
 | Code | Status | Meaning |
 | --- | --- | --- |
