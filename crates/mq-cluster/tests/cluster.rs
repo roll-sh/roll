@@ -261,8 +261,14 @@ impl Drop for Node {
 struct Cut {
     /// Nothing passes in either direction any more, and nothing closes (no FIN, no RST).
     silent: AtomicBool,
+    /// It hears the others, and they don't hear it.
+    mute: AtomicBool,
+    /// Every connection breaks.
+    sever: tokio::sync::Notify,
     /// Connections the other nodes still have to it.
     open: AtomicUsize,
+    /// How often something came from them.
+    came: AtomicUsize,
 }
 
 /// A TCP proxy to `to` that `cut` can silence.
@@ -272,10 +278,16 @@ async fn cuttable(to: std::net::SocketAddr, cut: Arc<Cut>) -> std::net::SocketAd
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut buf = vec![0u8; 64 << 10];
         loop {
-            let n = r.read(&mut buf).await.unwrap_or(0);
-            let silent = cut.silent.load(Ordering::SeqCst);
+            let n = tokio::select! {
+                n = r.read(&mut buf) => n.unwrap_or(0),
+                _ = cut.sever.notified() => return,
+            };
+            let silent = cut.silent.load(Ordering::SeqCst) || !counted && cut.mute.load(Ordering::SeqCst);
             if n == 0 && counted {
                 cut.open.fetch_sub(1, Ordering::SeqCst);
+            }
+            if counted {
+                cut.came.fetch_add(1, Ordering::SeqCst);
             }
             if silent && n > 0 {
                 continue;
@@ -625,6 +637,114 @@ fn an_owner_that_loses_its_lease_says_so() {
         chc.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
         assert_eq!(publish_confirmed(&chc, &q, 0..1).await.len(), 1);
         tokio::time::timeout(Duration::from_secs(2), reads.next()).await.expect("a's reader has found c").unwrap().unwrap();
+    });
+}
+
+/// The connection to a queue's owner breaks while a thousand messages wait for their answer. The owner is
+/// looked for once, not once for each of them.
+#[test]
+fn after_a_broken_connection_the_owner_is_looked_for_once() {
+    let env = Env::memory();
+    let client = Runtime::new().unwrap();
+    let cut = Arc::new(Cut::default());
+    let (a, b) = (Node::start(&env, "a"), Node::start_with(&env, "b", Some((&client, cut.clone()))));
+    client.block_on(async {
+        let (_ca, ch) = channel(&a.url).await;
+        wait_until("they see each other", Duration::from_secs(5), async || a.nodes.nodes().len() == 2 && b.nodes.nodes().len() == 2).await;
+        let q = (0..).map(|i| format!("q{i}")).find(|q| a.nodes.preferred(&mq_cluster::queue_key("/", q, 0)).is_some_and(|p| p.id == "b")).unwrap();
+        declare(&ch, &q).await;
+        wait_until("it runs on b", Duration::from_secs(10), async || b.owns(&q)).await;
+        ch.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        assert_eq!(publish_confirmed(&ch, &q, 0..1).await.len(), 1);
+        cut.mute.store(true, Ordering::SeqCst);
+        let mut sent = Vec::new();
+        for i in 1..1000 {
+            sent.push(ch.basic_publish("".into(), q.as_str().into(), BasicPublishOptions::default(), i.to_string().as_bytes(), BasicProperties::default()).await.unwrap());
+        }
+        let there = b.broker.vhost("/").unwrap().queue(&q).unwrap();
+        wait_until("b has them all", Duration::from_secs(5), async || there.shared.published.load(Ordering::SeqCst) == 1000).await;
+        cut.mute.store(false, Ordering::SeqCst);
+        cut.sever.notify_waiters();
+        let broke = Instant::now();
+        for s in sent {
+            assert!(tokio::time::timeout(Duration::from_secs(60), s).await.expect("a confirm").unwrap().is_ack());
+        }
+        println!("all confirmed {:?} after the break", broke.elapsed());
+        assert!(broke.elapsed() < Duration::from_secs(6), "{:?}", broke.elapsed());
+    });
+}
+
+/// Logs in memory that take a second to close.
+struct Closing(Arc<mq_core::log::MemStore>);
+
+#[async_trait::async_trait]
+impl LogStore for Closing {
+    async fn open(&self, key: &str, epoch: u64) -> anyhow::Result<Arc<dyn Log>> {
+        self.0.open(key, epoch).await
+    }
+    fn describe(&self) -> String {
+        "closing".into()
+    }
+    async fn released(&self, _: &str) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// A queue moves, and its owner has let go of it but still closes its log: the lease store names it until
+/// that's done. The nodes whose clients use the queue ask it again now and then, however many messages
+/// were on their way to it, and go on with the next owner at once.
+#[test]
+fn an_owner_that_let_go_of_a_queue_is_left_alone() {
+    let env = Env { logs: Some(Arc::new(Closing(mq_core::log::MemStore::new()))), ..Env::memory() };
+    let client = Runtime::new().unwrap();
+    let cut = Arc::new(Cut::default());
+    let (a, b) = (Node::start(&env, "a"), Node::start_with(&env, "b", Some((&client, cut.clone()))));
+    // One that runs on b, and on c once there's c.
+    let key = |q: &str| mq_cluster::queue_key("/", q, 0);
+    let q = (0..).map(|i| format!("q{i}")).find(|q| {
+        let first = |of: &[&str]| roll_cluster::placement::rendezvous(&key(q), of.iter().copied()).map(String::from);
+        first(&["a", "b"]).as_deref() == Some("b") && first(&["a", "b", "c"]).as_deref() == Some("c")
+    });
+    let q = q.unwrap();
+    let (_ca, cha) = client.block_on(channel(&a.url));
+    let (_cp, chp) = client.block_on(channel(&a.url));
+    let mut reads = client.block_on(async {
+        wait_until("they see each other", Duration::from_secs(5), async || a.nodes.nodes().len() == 2 && b.nodes.nodes().len() == 2).await;
+        declare(&cha, &q).await;
+        wait_until("it runs on b", Duration::from_secs(10), async || b.owns(&q)).await;
+        chp.confirm_select(ConfirmSelectOptions::default()).await.unwrap();
+        assert_eq!(publish_confirmed(&chp, &q, 0..1).await.len(), 1);
+        cha.basic_consume(q.as_str().into(), "".into(), BasicConsumeOptions { no_ack: true, ..Default::default() }, FieldTable::default()).await.unwrap()
+    });
+    let c = Node::start(&env, "c");
+    client.block_on(async {
+        while b.owns(&q) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let (came, began) = (cut.came.load(Ordering::SeqCst), Instant::now());
+        let publishes = async {
+            let mut sent = Vec::new();
+            for i in 1..201 {
+                sent.push(chp.basic_publish("".into(), q.as_str().into(), BasicPublishOptions::default(), i.to_string().as_bytes(), BasicProperties::default()).await.unwrap());
+            }
+            for s in sent {
+                assert!(tokio::time::timeout(Duration::from_secs(20), s).await.expect("a confirm").unwrap().is_ack());
+            }
+            began.elapsed()
+        };
+        let runs = async {
+            wait_until("it runs on c", Duration::from_secs(10), async || c.owns(&q)).await;
+            (cut.came.load(Ordering::SeqCst) - came, began.elapsed())
+        };
+        let (done, (came, away)) = tokio::join!(publishes, runs);
+        let mut got = HashSet::new();
+        while got.len() < 201 {
+            let d = tokio::time::timeout(Duration::from_secs(5), reads.next()).await.expect("a's reader has found c").unwrap().unwrap();
+            got.insert(d.data);
+        }
+        println!("away for {away:?}: b was spoken to {came} times; all confirmed after {done:?}, read after {:?}", began.elapsed());
+        assert!(came < 60, "b was spoken to {came} times");
+        assert!(done < away + Duration::from_secs(1), "all confirmed after {done:?}");
     });
 }
 

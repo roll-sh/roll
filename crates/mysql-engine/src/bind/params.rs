@@ -345,6 +345,17 @@ impl Binder<'_> {
         bound
     }
 
+    /// IF and CASE, one in another too, hand on a text that was sent.
+    pub(super) fn hands_on_text(&self, e: &ast::Expr) -> bool {
+        use ast::ExprKind as A;
+        crate::walk::deeper(|| match &e.kind {
+            A::Param(n) => self.params.get(*n as usize).is_some_and(|(v, ty)| matches!(v, Value::Bytes(_)) && ty.is_string() && !ty.literal_bits),
+            A::Case { whens, otherwise, .. } => whens.iter().any(|(_, r)| self.hands_on_text(r)) || otherwise.iter().any(|e| self.hands_on_text(e)),
+            A::Func { args, .. } if expr::is_choice(e) => args.iter().skip(1).any(|e| self.hands_on_text(e)),
+            _ => false,
+        })
+    }
+
     /// It compares two parameters, and a number was sent for one: MySQL took both for texts and prepares the statement anew, by what was sent.
     pub(super) fn is_prepared_anew(&self, e: &ast::Expr) -> bool {
         use ast::{BinaryOp::*, ExprKind as A};
@@ -449,8 +460,8 @@ impl Binder<'_> {
             ("greatest" | "least" | "nullif", _) => self.open_operands(&all, wanted, text, By::Together),
             ("if", [c, a, b]) => {
                 let mut two = self.looking_later(|s| { s.sits = s.judged(Sits::Among); s.open_operands(&[a, b], wanted, text, By::Together) })?;
-                if std::mem::take(&mut self.looks_up) {
-                    looked_up(two.iter_mut(), self.types.env.collation);
+                if let Some(beside_text) = self.looks_up.take() {
+                    looked_up(two.iter_mut(), beside_text, self.types.env.collation);
                 }
                 two.insert(0, self.keeping(false, |s| s.truth(c))?);
                 Ok(two)
@@ -558,9 +569,10 @@ impl Binder<'_> {
 
 /// `SET z = IF(id > ?, ? / ?, ?) IN (SELECT …)`, where a text was sent for the last one: MySQL looks for the number with all its digits, and then
 /// compares its text. So a quotient that has more digits than it shows is nowhere among numbers, and here it becomes a text that isn't either.
-pub(super) fn looked_up<'e>(answers: impl Iterator<Item = &'e mut Expr>, collation: mysql_types::Collation) {
+/// (But for a DOUBLE column that holds just the next number after the shown one, which no quotient is.) `beside_text`: there is one further out.
+pub(super) fn looked_up<'e>(answers: impl Iterator<Item = &'e mut Expr>, beside_text: bool, collation: mysql_types::Collation) {
     let mut answers: Vec<_> = answers.collect();
-    if !answers.iter().any(|e| e.ty.is_string()) {
+    if !beside_text && !answers.iter().any(|e| e.ty.is_string()) {
         return;
     }
     for e in &mut answers {

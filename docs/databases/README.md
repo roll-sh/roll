@@ -812,8 +812,14 @@ two products only once there are prices.
 - **Working time is counted and has no price**, as nothing has one yet. It is the processor time that a database's statements had on
   roll's nodes: from the command as it was read to the answer's rows, also of a statement that failed, was stopped, or whose
   client left. No waiting is in it (for a lock, storage, the client, a turn), and nothing roll does by itself: opening and closing,
-  merges, uploads. Both products mean the same by it, but roll mysql doesn't count it yet and says 0. TLS, the login, and for roll sqlite what rolld does beside SQLite's process
-  aren't in it.
+  merges, uploads. Both products mean the same by it. TLS, the login, and for roll sqlite what rolld does beside SQLite's process
+  aren't in it. For roll mysql neither are rolling back what a connection leaves open when it ends, and compressing an answer.
+- **To be settled before working time gets a price:** roll mysql bills the first piece of a command, until it first gives its
+  thread back, by the clock on the wall, and what comes after by the processor's. On a node with more to do than processors a
+  piece may wait in the middle, and that wait is billed: commands of 4 ms were told as five to six times what they had beside three
+  times as many busy threads as processors, and commands of 40 ms in eight pieces as about twice (debug build, one machine, a clock of
+  10 ms). To read the processor's clock from the start would cost point reads 2 to 3% (28
+  December 2026, x86-64 and arm64).
 - **Once rows have a price, working time needs one too.** A long function over few rows reads next to nothing and works for half a
   minute. And where roll can't learn how many rows a request read (roll sqlite's, whose process had to be ended), its working time is
   all there is.
