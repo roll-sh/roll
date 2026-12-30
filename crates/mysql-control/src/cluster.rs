@@ -188,12 +188,16 @@ pub struct Front {
     through: Through,
 }
 
-/// The connections that only pass through this node, on their way to another one's database.
+/// The connections on this node, and those that only pass through it, on their way to another one's database.
 #[derive(Default)]
 struct Through {
+    /// All of them: one may begin to pass through at any moment.
     count: AtomicUsize,
     /// This node stops: each ends once nobody waits for anything on it.
     leaving: CancellationToken,
+    /// Its time is nearly over: each ends as soon as nobody waits for an answer, though its client never pauses for long. (It may
+    /// be in a transaction, which is undone. But hardly anybody is left not knowing whether a commit was made.)
+    soon: CancellationToken,
     /// And now, whatever goes on.
     over: CancellationToken,
 }
@@ -376,6 +380,8 @@ impl Front {
 
     /// `link`: to the client, if it is this node's.
     async fn serve(&self, mut io: Io, mut resume: Resume, link: Link, hops: u8) {
+        self.through.count.fetch_add(1, SeqCst);
+        let _count = Uncount(&self.through.count);
         let (mut ownerless, mut tries): (Option<Instant>, _) = (None, 0);
         while let End::Elsewhere { node, io: client, resume: rest } = self.node.serve(io, resume, link.clone()).await {
             let Some(m) = self.cluster.as_ref().filter(|_| hops < MAX_HOPS) else {
@@ -411,8 +417,6 @@ impl Front {
     /// is, or this one stops.
     async fn pass(&self, client: impl AsyncRead + AsyncWrite, link: &Link, owner: impl AsyncRead + AsyncWrite, url: &str, cluster: &Cluster) {
         let (cfg, t) = (&self.node.cfg, &self.through);
-        t.count.fetch_add(1, SeqCst);
-        let _count = Uncount(&t.count);
         let talk = Talk::new();
         tokio::select! {
             () = between(client, owner, &talk) => {}
@@ -423,22 +427,43 @@ impl Front {
             },
             () = async {
                 t.leaving.cancelled().await;
-                talk.rests(cfg.idle_grace, cfg.spread, link).await
+                let soon = async {
+                    t.soon.cancelled().await;
+                    // (It has to hit the moment between an answer and the next command. The more there are the less often each looks.)
+                    let look = Duration::from_millis(1 + t.count.load(SeqCst) as u64 / 200);
+                    talk.rests(Duration::ZERO, Duration::ZERO, look, link).await
+                };
+                tokio::select! {
+                    () = talk.rests(cfg.idle_grace, cfg.spread, LOOK_IN, link) => {}
+                    () = soon => {}
+                }
             } => {}
             () = t.over.cancelled() => {}
         }
     }
 
-    /// Before the process ends. Connections that pass through it have as long as its own.
+    /// Before the process ends. Who waited for a database that has just left hears its next owner, by this node; and connections
+    /// that pass through it have as long as its own.
     pub async fn shutdown(&self) {
+        self.shutdown_within(self.node.cfg.grace).await
+    }
+
+    /// The same, if there is less time than that.
+    pub async fn shutdown_within(&self, most: Duration) {
         let t = &self.through;
         t.leaving.cancel();
         let passing = async {
-            let until = Instant::now() + self.node.cfg.grace;
-            while t.count.load(SeqCst) > 0 && Instant::now() < until {
+            let (began, all) = (Instant::now(), self.node.cfg.grace.min(most));
+            while t.count.load(SeqCst) > 0 && began.elapsed() < all {
+                if began.elapsed() >= all * 4 / 5 {
+                    t.soon.cancel();
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            t.over.cancel();
+            // (If all have ended, somebody whose login was still going on may come yet, and is to have an answer.)
+            if t.count.load(SeqCst) > 0 {
+                t.over.cancel();
+            }
         };
         tokio::join!(self.node.shutdown(), passing);
     }
@@ -460,6 +485,8 @@ fn some_of(long: Duration) -> Duration {
 /// How often it's looked whether somebody is still there: a node that owes an answer, a client that hasn't
 /// acknowledged its own, a node that clients came by. That asks nobody.
 const LOOK: Duration = Duration::from_secs(2);
+/// How often it's looked whether somebody still waits for an answer, on a connection of a node that stops.
+const LOOK_IN: Duration = Duration::from_millis(50);
 /// So long after an owner's last byte its answer counts as whole. (What passes isn't read: its next part
 /// may be on its way.)
 const WHOLE: Duration = Duration::from_secs(30);
@@ -521,12 +548,13 @@ impl Talk {
     /// its answer), and nothing was said for `silent` (it may be in a transaction), and then some time of `spread`, so that not
     /// all come back at once. An owner that pauses for longer than that in the middle of an answer can't be told from one that
     /// is done: what passes isn't read.
-    async fn rests(&self, silent: Duration, spread: Duration, client: &Link) {
+    /// `look`: so often while somebody waits.
+    async fn rests(&self, silent: Duration, spread: Duration, look: Duration, client: &Link) {
         loop {
             let (waits, since) = *self.last.lock();
             let waits = waits || client.heard() == Heard::Waiting;
             if waits || since.elapsed() < silent {
-                tokio::time::sleep(if waits { Duration::from_millis(50) } else { silent.saturating_sub(since.elapsed()) }).await;
+                tokio::time::sleep(if waits { look } else { silent.saturating_sub(since.elapsed()) }).await;
                 continue;
             }
             tokio::time::sleep(spread.mul_f64(f64::from(u16::from_le_bytes(roll_crypto::random_array())) / f64::from(u16::MAX))).await;
@@ -625,11 +653,11 @@ mod tests {
         let has = Arc::new(Mutex::new(Heard::Waiting));
         let (talk, link) = (Talk::new(), Link::new({ let has = has.clone(); move || *has.lock() }, || false));
         let silent = Duration::from_millis(50);
-        assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, &link)).await.is_err(), "it asked, and hasn't been answered");
+        assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, LOOK_IN, &link)).await.is_err(), "it asked, and hasn't been answered");
         talk.says(false);
-        assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, &link)).await.is_err(), "the answer is on its way");
+        assert!(tokio::time::timeout(4 * silent, talk.rests(silent, Duration::ZERO, LOOK_IN, &link)).await.is_err(), "the answer is on its way");
         *has.lock() = Heard::All;
-        tokio::time::timeout(Duration::from_secs(5), talk.rests(silent, Duration::ZERO, &link)).await.expect("it has all of it");
+        tokio::time::timeout(Duration::from_secs(5), talk.rests(silent, Duration::ZERO, LOOK_IN, &link)).await.expect("it has all of it");
     }
 
     /// An idle client whose database's node is gone hears of it then, not at its next command. And an
