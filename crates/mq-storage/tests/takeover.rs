@@ -52,6 +52,10 @@ struct Wire {
     broken: Arc<Mutex<String>>,
     /// Puts, gets, deletes (a bulk delete is one) and lists.
     made: Arc<[AtomicUsize; 4]>,
+    /// Gets under way, and the most there were.
+    getting: Arc<[AtomicUsize; 2]>,
+    /// Gets of keys that contain this never come back.
+    hangs: Arc<Mutex<&'static str>>,
 }
 
 impl std::fmt::Debug for Wire {
@@ -79,6 +83,8 @@ impl Wire {
             unheard: Arc::default(),
             broken: Arc::default(),
             made: Arc::default(),
+            getting: Arc::default(),
+            hangs: Arc::default(),
         }
     }
 
@@ -158,7 +164,14 @@ impl ObjectStore for Wire {
         unimplemented!()
     }
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        let now = self.getting[0].fetch_add(1, Relaxed) + 1;
+        self.getting[1].fetch_max(now, Relaxed);
         self.request(Op::Get, location.as_ref()).await;
+        let hangs = *self.hangs.lock();
+        if !hangs.is_empty() && location.as_ref().contains(hangs) {
+            std::future::pending::<()>().await;
+        }
+        self.getting[0].fetch_sub(1, Relaxed);
         let broken = self.broken.lock().clone();
         if !broken.is_empty() && location.as_ref().contains("_streams") && location.as_ref().ends_with(&broken) {
             return Err(Error::Generic { store: "wire", source: "a bad sector".into() });
@@ -289,6 +302,107 @@ impl OpenOwned for Arc<S3ExpressStore> {
     async fn open_owned(&self, l: usize, lease: u64) -> Arc<dyn Log> {
         self.open(&format!("log{l}"), lease).await.unwrap()
     }
+}
+
+/// A log whose appends were never merged has an object for each. Whoever takes it over reads them side by
+/// side, however many there are, and many logs at once don't ask for more than a node has room for.
+#[tokio::test(start_paused = true)]
+async fn many_small_objects_are_read_in_few_steps() {
+    for (logs, n) in [(1, 2000), (40, 200)] {
+        let bucket = Arc::new(InMemory::new());
+        left_behind(&bucket, logs, n).await;
+        let wire = Wire::new(&bucket, 10);
+        let store = S3ExpressStore::new(config(&wire));
+        let open = futures::future::join_all((0..logs).map(|l| store.open_owned(l, 2))).await;
+        let (began, made) = (Instant::now(), wire.made(Op::Get));
+        wire.getting[1].store(0, Relaxed);
+        let read = futures::future::join_all(open.iter().map(|log| read_all(log.as_ref()))).await;
+        let (steps, most) = (began.elapsed().as_millis() / 10, wire.getting[1].load(Relaxed));
+        println!("{logs} logs of {n}: read in {steps} steps, {} gets, at most {most} at once", wire.made(Op::Get) - made);
+        for (l, read) in read.iter().enumerate() {
+            assert_eq!(*read, entries(l, n));
+        }
+        // 32 at a time for one log, and one for each besides 256 for all of them.
+        assert!(most <= if logs > 1 { 256 + logs } else { 32 }, "{most} at once");
+        assert!(steps <= (logs * n) as u128 / if logs > 1 { 128 } else { 32 } + 10, "{steps} steps");
+    }
+}
+
+/// An object in the middle of a log is gone, or isn't what it was. What's before it is read, and nothing
+/// that's behind it is taken for the next.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_read_past_an_object_that_is_missing() {
+    for damaged in [false, true] {
+        let bucket = Arc::new(InMemory::new());
+        left_behind(&bucket, 1, 100).await;
+        let store = S3ExpressStore::new(config(&Wire::new(&bucket, 10)));
+        let at: Vec<u64> = store.open_owned(0, 2).await.read(0, 100, 32 << 20).await.unwrap().iter().map(|(i, _)| *i).collect();
+        // (That one has them in its cache now.)
+        let log = S3ExpressStore::new(config(&Wire::new(&bucket, 10))).open_owned(0, 3).await;
+        let path = Path::from(format!("logs/log0/{:020}", at[40]));
+        bucket.head(&path).await.unwrap();
+        if damaged {
+            bucket.put(&path, "not a batch".into()).await.unwrap();
+        } else {
+            bucket.delete(&path).await.unwrap();
+        }
+        let read = async |from: u64, max: usize| log.read(from, max, 32 << 20).await.map(|all| all.iter().map(|(i, _)| *i).collect::<Vec<_>>());
+        assert_eq!(read(0, 40).await.unwrap(), at[..40]);
+        for (from, max) in [(0, 41), (0, 100), (at[40], 10)] {
+            let e = read(from, max).await.unwrap_err();
+            println!("{e:#}");
+        }
+        assert_eq!(read(at[41], 5).await.unwrap(), at[41..46]);
+    }
+}
+
+/// The bucket doesn't answer for some logs, and they've taken all the room there is. Another one is read
+/// all the same, an object at a time.
+#[tokio::test(start_paused = true)]
+async fn reads_that_hang_hold_up_no_other_log() {
+    let bucket = Arc::new(InMemory::new());
+    left_behind(&bucket, 20, 100).await;
+    let wire = Wire::new(&bucket, 10);
+    let store = S3ExpressStore::new(config(&wire));
+    let logs = futures::future::join_all((0..20).map(|l| store.open_owned(l, 2))).await;
+    // log10 to log19.
+    *wire.hangs.lock() = "log1";
+    let hang: Vec<_> = logs[10..].iter().cloned().map(|log| tokio::spawn(async move { read_all(log.as_ref()).await })).collect();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(wire.getting[0].load(Relaxed) >= 256);
+    let began = Instant::now();
+    assert_eq!(read_all(logs[0].as_ref()).await, entries(0, 100));
+    println!("read beside them in {} steps", began.elapsed().as_millis() / 10);
+    assert!(began.elapsed() <= Duration::from_millis(1100));
+    assert!(hang.iter().all(|h| !h.is_finished()));
+}
+
+/// Large objects are read a few at a time.
+#[tokio::test(start_paused = true)]
+async fn large_objects_are_not_read_all_at_once() {
+    let bucket = Arc::new(InMemory::new());
+    let first = S3ExpressStore::new(config(&Wire::new(&bucket, 0)));
+    let log = first.open_owned(0, 1).await;
+    for i in 0..8u8 {
+        log.append(vec![vec![i; 3 << 20].into()]).await.unwrap();
+    }
+    drop(log);
+    first.released("log0").await;
+    let wire = Wire::new(&bucket, 10);
+    let store = S3ExpressStore::new(config(&wire));
+    let log = store.open_owned(0, 2).await;
+    wire.getting[1].store(0, Relaxed);
+    let (mut at, next) = log.bounds();
+    let mut got = Vec::new();
+    while at < next {
+        let b = log.read(at, 4096, 32 << 20).await.unwrap();
+        let Some((last, _)) = b.last() else { break };
+        at = last + 1;
+        got.extend(b.iter().map(|(_, e)| (e[0], e.len())));
+    }
+    assert_eq!(got, (0..8).map(|i| (i, 3 << 20)).collect::<Vec<_>>());
+    println!("{} at once", wire.getting[1].load(Relaxed));
+    assert!(wire.getting[1].load(Relaxed) <= 2);
 }
 
 /// An object with one entry of eight bytes is as long as a link. Within a larger object it isn't taken
