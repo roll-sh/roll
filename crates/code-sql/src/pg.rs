@@ -1031,6 +1031,9 @@ struct Cap {
     pools: Mutex<Vec<std::sync::Weak<PoolInner>>>,
 }
 
+/// How long a connection that was closed for somebody may take to be gone.
+const CLOSES_WITHIN: Duration = Duration::from_millis(100);
+
 /// One connection's place under a [`Cap`]; given back when the connection closes.
 struct Slot(Arc<Cap>);
 
@@ -1159,13 +1162,16 @@ impl Cap {
             pools.retain(|p| p.strong_count() > 0);
             pools.iter().filter_map(std::sync::Weak::upgrade).collect()
         };
-        pools.iter().any(|p| p.close_idle())
+        // The one that has been idle for longest, whichever pool has it: a pool that's asked all the time keeps its own.
+        let oldest = pools.iter().filter_map(|p| Some((p.state.try_lock()?.idle.first()?.idle_since.get(), p))).min_by_key(|(since, _)| *since);
+        oldest.is_some_and(|(_, p)| p.close_idle())
     }
 
     /// `server`: it isn't waited for while that is away.
     fn slot(self: &Arc<Self>, timeout: Duration, server: Option<&Arc<Server>>) -> Result<Slot> {
         let deadline = Instant::now() + timeout;
         let mut wonders: Option<Wonders> = server.map(|s| s.wonders());
+        let mut closed: Option<Instant> = None;
         loop {
             if let (Some(s), Some(w)) = (server, &mut wonders) {
                 s.here()?;
@@ -1179,8 +1185,11 @@ impl Cap {
                 }
             }
             // Full: close another pool's idle connection. No lock held: closing one gives its
-            // slot back, and a pool dropped here closes all of its own.
-            let closed = self.close_idle();
+            // slot back, and a pool dropped here closes all of its own. It takes a moment until the
+            // socket has closed: no second one is closed for the same caller meanwhile.
+            if closed.is_none_or(|at| at.elapsed() > CLOSES_WITHIN) {
+                closed = self.close_idle().then(Instant::now);
+            }
             let mut state = self.state.lock();
             if state.open < state.limit {
                 continue;
@@ -1191,7 +1200,7 @@ impl Cap {
             }
             // Woken when a slot frees or a connection goes idle; and look again now and then,
             // in case one went idle while nothing was waiting.
-            let retry = if closed { Duration::from_millis(5) } else { LOOK_UP };
+            let retry = if closed.is_some() { Duration::from_millis(5) } else { LOOK_UP };
             self.freed.wait_until(&mut state, deadline.min(now + retry));
         }
     }
@@ -1301,6 +1310,7 @@ impl Drop for Lease<'_> {
         }) {
             st.open -= 1;
         } else {
+            c.idle_since.set(Instant::now());
             st.idle.push(c);
         }
         drop(st);
@@ -1327,6 +1337,7 @@ pub(crate) struct PgConn {
     /// A serialization failure or deadlock: the transaction can be re-run.
     conflict: Cell<bool>,
     in_tx: Cell<bool>,
+    idle_since: Cell<Instant>,
     /// The first statement that failed in the current transaction.
     failed: RefCell<Option<String>>,
     /// What [`PgConn::claim`] hashes keys with: the schema's, so two schemas' claims (or a claim
@@ -1354,6 +1365,7 @@ impl PgConn {
             cut,
             conflict: Cell::new(false),
             in_tx: Cell::new(false),
+            idle_since: Cell::new(Instant::now()),
             failed: RefCell::new(None),
             salt: fnv1a(fnv1a(fnv1a(FNV_OFFSET, b"roll-code-claim:"), schema.as_bytes()), b"\0"),
             read_committed: Cell::new(false),
