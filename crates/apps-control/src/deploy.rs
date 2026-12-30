@@ -23,6 +23,10 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+/// What a deploy that isn't over is stored as. The service's owner begins it from any of them: a
+/// node that lost the service may have moved it on just before.
+const UNDER_WAY: [DeployStatus; 3] = [DeployStatus::Queued, DeployStatus::Building, DeployStatus::Deploying];
+
 impl Apps {
     fn queue(&self, service: &str, env: &str) -> (Arc<Notify>, bool) {
         let mut q = self.queues.lock();
@@ -1255,15 +1259,35 @@ impl Apps {
         self.changed(service);
     }
 
+    /// Whether a deploy that stopped here goes on: the service left this node meanwhile (another
+    /// has it, or this one again), and its owner's worker runs the deploy from the store. Then
+    /// nothing is stored or said about an end here. One a person or a newer push ended says so in
+    /// the store, and stays ended.
+    async fn goes_on(self: &Arc<Self>, d: &Deployment, stay: Option<u64>, cancel: &CancellationToken) -> bool {
+        let here = self.still_here(&d.service, stay);
+        if here && !cancel.is_cancelled() {
+            return false;
+        }
+        let id = d.id.clone();
+        match self.db(move |s| Ok(s.deployment(&id)?.status)).await {
+            Ok(st) if here => st.pending(),
+            Ok(st) => !matches!(st, DeployStatus::Canceled | DeployStatus::Superseded | DeployStatus::Removed),
+            Err(Error::NotFound(_)) => false,
+            Err(_) => true,
+        }
+    }
+
     async fn run(self: &Arc<Self>, d: Deployment) {
+        let stay = self.stay(&d.service);
         let cancel = CancellationToken::new();
         self.cancels.lock().insert(d.id.clone(), cancel.clone());
         let log = self.deploy_log(&d.id);
         let began = Instant::now();
         self.report(&d, "pending", "deploying").await;
         self.provisioning(&d, None, true).await;
-        let result = self.run_inner(&d, &log, cancel.clone()).await;
+        let result = self.run_inner(&d, &log, cancel.clone(), stay).await;
         self.cancels.lock().remove(&d.id);
+        let goes_on = result.is_err() && self.goes_on(&d, stay, &cancel).await;
         let id = d.id.clone();
         match result {
             Ok(()) => {
@@ -1282,6 +1306,9 @@ impl Apps {
                     }
                 }
             }
+            Err(e) if goes_on => {
+                info!(service = %d.service, env = %d.environment, deployment = %d.id, error = %e, "apps: a deploy stopped here as its service moved; the service's owner goes on with it");
+            }
             Err(e) if cancel.is_cancelled() => {
                 let _ = e;
                 self.report(&d, "failure", "canceled").await;
@@ -1294,14 +1321,17 @@ impl Apps {
                 // (A database failure's own words stay in roll's log.)
                 let msg = crate::outward(&e);
                 self.report(&d, "failure", &msg).await;
-                self.step(&d.service, &d.id, "failed").await;
-                log.stream(Stream::System).line(format!("failed: {msg}"));
-                if let Some(x) = &detail {
-                    log.stream(Stream::System).line(x.clone());
+                // The post takes its time: moved meanwhile, it's the new owner's to run.
+                if self.still_here(&d.service, stay) {
+                    self.step(&d.service, &d.id, "failed").await;
+                    log.stream(Stream::System).line(format!("failed: {msg}"));
+                    if let Some(x) = &detail {
+                        log.stream(Stream::System).line(x.clone());
+                    }
+                    let m = msg.clone();
+                    let _ = self.db(move |s| s.fail_deployment(&id, &m, detail.as_deref())).await;
+                    self.provisioning(&d, Some(&msg), false).await;
                 }
-                let m = msg.clone();
-                let _ = self.db(move |s| s.fail_deployment(&id, &m, detail.as_deref())).await;
-                self.provisioning(&d, Some(&msg), false).await;
                 warn!(service = %d.service, env = %d.environment, deployment = %d.id, error = %e, "apps: a deploy failed");
             }
         }
@@ -1472,7 +1502,10 @@ impl Apps {
         Some(guard)
     }
 
-    async fn run_inner(self: &Arc<Self>, d: &Deployment, log: &LogSink, cancel: CancellationToken) -> anyhow::Result<()> {
+    async fn run_inner(self: &Arc<Self>, d: &Deployment, log: &LogSink, cancel: CancellationToken, stay: Option<u64>) -> anyhow::Result<()> {
+        // The service may have left while the deploy's begin was reported: its status is the next
+        // owner's to move from then on.
+        anyhow::ensure!(self.still_here(&d.service, stay), "canceled");
         // Queued before its project reached its spend limit: it doesn't build or start now.
         anyhow::ensure!(!self.capped(&d.service), "the project reached its spending limit for the month");
         let (sid, e) = (d.service.clone(), d.environment.clone());
@@ -1487,25 +1520,34 @@ impl Apps {
         let did = d.id.clone();
         let released = self.db(move |s| s.release_wait(&did)).await?.filter(|r| r.state == ReleaseState::Released);
         self.step(&d.service, &d.id, "build").await;
+        let again = matches!(d.trigger, Trigger::Rollback | Trigger::Settings | Trigger::Promote);
+        // Built by a node that has lost the service since: only a build stores a plan with the
+        // image, and only an upload's brings an image of its own. (Any other image was named by
+        // whoever deployed it, on a service with any source: it's checked and pulled below.)
+        let built = !again && (d.plan.is_some() || d.trigger == Trigger::Upload);
         let (image, run) = match &d.image {
             // A rollback, a redeploy or a promotion: an image roll already has, nothing to build
             // or pull.
-            Some(img) if released.is_some() || matches!(d.trigger, Trigger::Rollback | Trigger::Settings | Trigger::Promote) => {
-                self.db(move |s| s.set_status(&id, &[DeployStatus::Queued, DeployStatus::Building], DeployStatus::Deploying, None)).await?;
+            Some(img) if released.is_some() || again || built => {
+                if built {
+                    self.settle_upload(&d.id, true).await;
+                }
+                self.db(move |s| s.set_status(&id, &UNDER_WAY, DeployStatus::Deploying, None)).await?;
                 match &released {
+                    None if built => log.line("its image is built already: going on with it"),
                     Some(r) => log.line(format!("{}'s release is live ({}): going live with the build made before", r.leader_name, r.leader)),
                     None => log.line(format!("using the image of {}", d.rollback_of.as_deref().unwrap_or("the deployment it redeploys"))),
                 }
                 // An image service's image meets the signing rule as it stands now (it may have
                 // been turned on since that image went live).
-                if matches!(svc.source, Source::Image { .. }) {
+                if !built && matches!(svc.source, Source::Image { .. }) {
                     let login = self.pull_login(&svc.id, img).await?;
                     self.check_signed(&svc.project, img, login.as_ref(), log).await?;
                 }
                 (img.clone(), d.run.clone())
             }
             Some(img) => {
-                self.db(move |s| s.set_status(&id, &[DeployStatus::Queued], DeployStatus::Building, None)).await?;
+                self.db(move |s| s.set_status(&id, &UNDER_WAY, DeployStatus::Building, None)).await?;
                 let sid = svc.id.clone();
                 self.check_registry(img).await?;
                 // The login goes only to the registry it's for, whatever the image names now; an
@@ -1564,14 +1606,15 @@ impl Apps {
                 (pinned, run)
             }
             None => {
-                if !self.db(move |s| s.set_status(&id, &[DeployStatus::Queued], DeployStatus::Building, None)).await? {
+                if !self.db(move |s| s.set_status(&id, &UNDER_WAY, DeployStatus::Building, None)).await? {
                     anyhow::bail!("the deployment was canceled");
                 }
                 let _watch = self.supersede_on_newer_push(d, cancel.clone());
-                self.build(&svc, d, log, cancel.clone()).await?
+                self.build(&svc, d, log, cancel.clone(), stay).await?
             }
         };
-        if cancel.is_cancelled() {
+        // Canceled, or the service left this node: the deployment's status is its owner's to move.
+        if cancel.is_cancelled() || !self.still_here(&svc.id, stay) {
             anyhow::bail!("canceled");
         }
         // Canceled or superseded while it built (the status is the truth, whoever changed it).
@@ -1720,6 +1763,8 @@ impl Apps {
             match &shared {
                 Some(r) => log.stream(Stream::System).line(format!("pre-deploy: {}'s release ran the same command ({}): not run again", r.leader_name, r.leader)),
                 None => {
+                    // It can write to the shared database: never begun beside the next owner's.
+                    anyhow::ensure!(!cancel.is_cancelled() && self.still_here(&svc.id, stay), "canceled");
                     self.step(&d.service, &d.id, "pre_deploy").await;
                     self.pre_deploy(&tpl, &cmd, log, &cancel).await?;
                 }
@@ -1747,6 +1792,7 @@ impl Apps {
         // Waiting for approvals (GitHub's environments withhold their secrets until then): built
         // and ready, but nothing of it starts with the environment's values before it's approved.
         if no_traffic && env.approvals > 0 {
+            anyhow::ensure!(self.still_here(&svc.id, stay), "canceled");
             let (sid, en, did, data) = (svc.id.clone(), env.name.clone(), d.id.clone(), serde_json::json!({ "revision": d.revision, "approvals": env.approvals }));
             self.db(move |s| s.set_ready(&did, &sid, &en, &data)).await?;
             log.stream(Stream::System).line(format!("built, waiting for {} approval(s): it starts once approved, never before", env.approvals));
@@ -1774,7 +1820,7 @@ impl Apps {
         let (made, took) = (prepared.made.clone(), prepared.took);
         // Canceled meanwhile, or the service moved to another node (its lease lost): nothing
         // of this rollout may stay.
-        if cancel.is_cancelled() || !self.owns(&svc.id) {
+        if cancel.is_cancelled() || !self.still_here(&svc.id, stay) {
             for i in &made {
                 self.deps.runtime.remove(&i.name).await;
             }
@@ -2234,29 +2280,36 @@ impl Apps {
         Ok(())
     }
 
-    async fn build(self: &Arc<Self>, svc: &ServiceRow, d: &Deployment, log: &LogSink, cancel: CancellationToken) -> anyhow::Result<(String, Run)> {
+    async fn build(self: &Arc<Self>, svc: &ServiceRow, d: &Deployment, log: &LogSink, cancel: CancellationToken, stay: Option<u64>) -> anyhow::Result<(String, Run)> {
         let began = Instant::now();
         let dir = self.cfg.home.join("apps").join("builds").join(&d.id);
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::create_dir_all(&dir).await?;
         let result = self.build_in(svc, d, log, cancel, &dir).await;
         let _ = tokio::fs::remove_dir_all(&dir).await;
-        // The image is the deployment's from here (a rollback never rebuilds). A folder upload's
-        // bundle that built is kept as its source (Vercel's Source tab) until it's pruned; any
-        // other upload goes.
-        let id = d.id.clone();
-        if let Ok(Some(key)) = self.db(move |s| s.deployment_upload(&id)).await {
-            if result.is_ok() && key.ends_with(".tgz") {
-                let (id, k) = (d.id.clone(), key.clone());
-                let _ = self.db(move |s| s.keep_source(&id, &k)).await;
-            } else {
-                self.drop_upload(&d.id, &key).await;
-            }
+        // The service left meanwhile: its next owner builds from the upload, or goes on with the
+        // image, and settles it then.
+        if self.still_here(&d.service, stay) {
+            self.settle_upload(&d.id, result.is_ok()).await;
         }
         // Metered by its builder's size where the builder gives it one.
         let factor = if self.deps.builder.sizes_builds() { svc.build.size.unwrap_or_default().factor() } else { 1.0 };
         self.live(&svc.id, &d.environment).meter.lock().build(code_sql::now_ms(), began.elapsed().as_secs_f64() * factor);
         result
+    }
+
+    /// What becomes of a deployment's upload once no build reads it any more. The image is the
+    /// deployment's from here (a rollback never rebuilds). A folder upload's bundle that built is
+    /// kept as its source (Vercel's Source tab) until it's pruned; any other upload goes.
+    async fn settle_upload(self: &Arc<Self>, dep: &str, built: bool) {
+        let id = dep.to_string();
+        let Ok(Some(key)) = self.db(move |s| s.deployment_upload(&id)).await else { return };
+        if built && key.ends_with(".tgz") {
+            let id = dep.to_string();
+            let _ = self.db(move |s| s.keep_source(&id, &key)).await;
+        } else {
+            self.drop_upload(dep, &key).await;
+        }
     }
 
     async fn build_in(self: &Arc<Self>, svc: &ServiceRow, d: &Deployment, log: &LogSink, cancel: CancellationToken, dir: &Path) -> anyhow::Result<(String, Run)> {
@@ -3317,8 +3370,9 @@ impl Apps {
         }
     }
 
-    /// Uploads of owned services that no build will read: superseded or canceled before they
-    /// built, or left by a process that stopped mid-build.
+    /// Uploads of owned services that no build will read: of deploys that ended (canceled,
+    /// replaced or failed, their environment removed) with nobody left who built from them. Each
+    /// minute, on the service's owner; a deleted service's go with it.
     async fn sweep_uploads(self: &Arc<Self>) {
         let Ok(spent) = self.db(|s| s.spent_uploads(100)).await else { return };
         for (_, id, key) in spent.into_iter().filter(|(service, _, _)| self.owns(service)) {
@@ -4721,7 +4775,7 @@ impl Apps {
                 return Err(err);
             }
         };
-        let (this, id, sid, run_dep) = (self.clone(), run.id.clone(), service.to_string(), run.deployment.clone());
+        let (this, id, sid, run_dep, stay) = (self.clone(), run.id.clone(), service.to_string(), run.deployment.clone(), self.stay(service));
         let retries = svc.run.retries.unwrap_or(0) as u32;
         tokio::spawn(async move {
             // Its output stays in the environment's log (drains read it there); its container's
@@ -4738,6 +4792,7 @@ impl Apps {
                 }
             };
             this.cancels.lock().remove(&id);
+            this.running_runs.lock().remove(&id);
             // Tried again while retries allow (never a canceled one): only the last try's failure
             // is an incident.
             let retry = matches!(status, RunStatus::Failed | RunStatus::TimedOut) && attempt <= retries;
@@ -4745,8 +4800,10 @@ impl Apps {
             // in the same transaction, and only if it was still running (a takeover may have
             // failed it already).
             let id2 = id.clone();
-            let still = this.db(move |s| s.finish_run(&id2, status, code, retry)).await.unwrap_or(false);
-            this.running_runs.lock().remove(&id);
+            let still = match this.end_of(&sid, stay, status) {
+                Some(status) => this.db(move |s| s.finish_run(&id2, status, code, retry)).await.unwrap_or(false),
+                None => false,
+            };
             this.changed(&sid);
             if retry && still {
                 let wait = this.cfg.cron_retry_after.saturating_mul(1 << (attempt - 1).min(10)).min(Duration::from_secs(600));
