@@ -39,10 +39,11 @@ impl Binder<'_> {
         }
         self.work.step(EXPRESSION)?;
         // What goes on with a text, a truth or a query of its own doesn't hand digits on.
-        let kept = self.types.kept;
+        let (kept, valued) = (self.types.kept, self.valued);
         self.types.kept = kept && params::hands_on(e);
+        self.valued = valued || !is_condition(e);
         let bound = walk::deeper(|| self.expr_here(e));
-        self.types.kept = kept;
+        (self.types.kept, self.valued) = (kept, valued);
         bound
     }
 
@@ -479,6 +480,9 @@ impl Binder<'_> {
         let answers: Vec<&ast::Expr> = whens.iter().map(|(_, b)| b).chain(otherwise).collect();
         self.sits = self.judged(Sits::Among);
         let mut answers = self.open_operands(&answers, wanted, text.clone(), By::Together)?;
+        if std::mem::take(&mut self.looks_up) {
+            params::looked_up(answers.iter_mut(), self.types.env.collation);
+        }
         let last = if otherwise.is_some() { answers.pop() } else { None };
         let (of, asked) = match operand {
             None => (None, whens.iter().map(|(a, _)| self.keeping(false, |s| s.truth(a))).collect::<Bound<Vec<_>>>()?),
@@ -759,13 +763,17 @@ impl Binder<'_> {
         // (A table of its own is made of one.)
         let is_union = !matches!(query.body, ast::QueryBody::Select(_));
         // Of `= ANY` and `<> ALL`: see `digits`.
-        // (What reads no row MySQL takes into the subquery, but not in the select list of a table. A parameter that has no type yet is one
-        // of these.)
+        // (What reads no row MySQL takes into the subquery, but not in the select list of a table.)
         let b = self.block();
-        let is_fixed = (b.clause != "field list" || b.tables.is_empty()) && left.iter().flatten().all(|e| e.slots().is_empty() && !e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..))));
+        let reads = |e: &ast::Expr| walk::any(e, &mut |e| matches!(e.kind, ast::ExprKind::Column(_)));
+        let is_open_and_reads = left.iter().zip(&written).any(|(e, w)| e.is_none() && reads(w));
+        let is_fixed = (b.clause != "field list" || b.tables.is_empty()) && !is_open_and_reads && left.iter().flatten().all(|e| e.slots().is_empty() && !e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..))));
         let (is_found, anew) = (op == Compare::Eq && !all, is_union || is_fixed || self.asks_anew());
         self.unwritten = is_found && anew;
+        let valued = self.valued;
         let (query, columns) = self.subquery(query)?;
+        // An ordering in a condition, over a subquery that reads no row of this statement: MySQL compares with the greatest or the least it finds.
+        let by_extreme = !matches!(op, Compare::Eq | Compare::Ne) && !valued && self.block().subqueries[query].free && self.block().clause != "field list";
         let (reads_only, row_by_row) = (self.only_reads(), self.asks_anew());
         let its = &mut self.block().subqueries[query];
         // (A row by its key: that is a join.)
@@ -776,23 +784,41 @@ impl Binder<'_> {
         if is_found && !its.shown && columns.iter().any(|c| c.ty.kind == Kind::Decimal) {
             crate::digits::with_all(Arc::make_mut(&mut its.query), is_fixed && itself && !row_by_row);
         }
+        // (Nothing is written down for a DISTINCT or groups under `= ALL`, `> ANY` and the like either, but for a UNION's extreme.)
+        if !is_found && !(is_union && by_extreme) && columns.iter().any(|c| c.ty.kind == Kind::Decimal) {
+            crate::digits::with_all(Arc::make_mut(&mut its.query), false);
+        }
         let as_text = is_found && !its.shown && !joins;
         let both = its.shown && itself && !crate::digits::is_from_apart(&its.query) && reads_only;
-        // `? / ? IN (…)` that is a join is compared as `column = ? / ?` is, and so are `> ALL` and its like in a condition. Everywhere else it
-        // is calculated with what was sent, a text as a double.
+        // `? / ? IN (…)` that is a join is compared as `column = ? / ?` is, and so are `> ALL` and its like, over a subquery that reads no row
+        // of this statement and under AND, OR, NOT and IF alone. Everywhere else it is calculated with what was sent, a text as a double.
         let by_column = match op {
             Compare::Eq | Compare::Ne => is_found && itself && !is_union && !row_by_row,
-            _ => self.block().clause != "field list",
+            _ => by_extreme,
         };
+        // (A value of each row beside what is found once.)
+        let b = self.block();
+        let is_looked_up = is_found && !is_union && b.clause == "field list" && !b.tables.is_empty() && b.subqueries[query].free;
+        let exact = Type::decimal(65, 30);
         let mut types = columns.iter().map(|c| &c.ty);
-        let left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
+        let mut left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
             (Some(e), _) => Ok(e),
-            (None, Some(ty)) if by_column => self.expr_as(w, ty),
-            (None, Some(ty)) => self.expr_as_sent(w, ty),
+            // (Prepared anew it is a DECIMAL beside any number.)
+            (None, Some(ty)) if by_column => self.expr_as(w, if ty.is_numeric() && self.is_prepared_anew(w) { &exact } else { ty }),
+            (None, Some(ty)) => {
+                self.looks_up = is_looked_up && ty.is_numeric() && is_choice(w);
+                let bound = self.expr_as_sent(w, ty);
+                self.looks_up = false;
+                bound
+            }
             (None, None) => self.expr(w),
         }).collect::<Bound<Vec<_>>>()?;
         if columns.len() != left.len() {
             return Err(Error::new(1241, format!("Operand should contain {} column(s)", left.len())).into());
+        }
+        // `IF(id > 0, 1 / 3, 5.5) NOT IN (SELECT …)` of a change: what a choice hands on of constants has the digits the choice shows.
+        if stands == Stands::Not && is_found && !is_fixed && !anew && !reads_only && self.block().subqueries[query].free && let [e] = &mut left[..] {
+            crate::digits::as_chosen(e);
         }
         // (An ENUM is the number of its member beside what is kept.)
         let is_member = as_text && matches!((&left[..], &columns[..]), ([e], [c]) if matches!(e.ty.kind, Kind::Enum | Kind::Set) && c.ty.is_numeric());
@@ -860,7 +886,9 @@ impl Binder<'_> {
     fn subquery(&mut self, q: &ast::Query) -> Bound<(usize, Vec<plan::Output>)> {
         let before = self.varying;
         self.asked += 1;
+        let through = std::mem::take(&mut self.through);
         let made = self.nested(q);
+        self.through = through;
         self.asked -= 1;
         let (query, reads) = made?;
         let columns = query.columns.clone();
@@ -1027,6 +1055,25 @@ impl Binder<'_> {
             Some(ty) => typing::weighing(Expr { nullable, ..self.types.cast(found, ty)? }, weight),
             None => found,
         })
+    }
+}
+
+fn is_choice(e: &ast::Expr) -> bool {
+    use ast::ExprKind as A;
+    match &e.kind {
+        A::Case { .. } => true,
+        A::Func { name, .. } => name.schema.is_none() && name.name.name.eq_ignore_ascii_case("if"),
+        _ => false,
+    }
+}
+
+/// It stands in a condition as a part of it, or is one that hands on whether it does: whatever else is made of a truth makes a value of it.
+fn is_condition(e: &ast::Expr) -> bool {
+    use ast::ExprKind as A;
+    match &e.kind {
+        A::And(_) | A::Or(_) | A::Not(_) | A::Quantified { .. } => true,
+        A::Func { name, .. } => name.schema.is_none() && name.name.name.eq_ignore_ascii_case("if"),
+        _ => false,
     }
 }
 

@@ -131,8 +131,9 @@ impl Binder<'_> {
                 if at_once || matches!(q.body, ast::QueryBody::SetOperation(_)) {
                     self.goes_into = GoesInto { types: columns.iter().map(|c| table.columns[*c].ty.to_type()).collect::<Result<_, _>>()?, at_once };
                 }
+                self.through = at_once;
                 let q = self.query(&q);
-                self.goes_into = GoesInto::default();
+                (self.goes_into, self.through) = (GoesInto::default(), false);
                 let mut q = q?;
                 if q.counts.is_some() {
                     return Err(Error::unsupported("SQL_CALC_FOUND_ROWS in INSERT ... SELECT").into());

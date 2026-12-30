@@ -463,6 +463,56 @@ async fn answers_are_the_real_servers() {
     assert!(right.is_empty(), "right now, take them out of pending.txt (ROLL_COMPAT=accept): {right:?}");
 }
 
+/// Changes whose constants are sent (`sent_changes.txt`): which rows they take isn't in a script's record. `ROLL_COMPAT=record` asks MySQL and
+/// writes the file anew.
+#[tokio::test(flavor = "multi_thread")]
+async fn sent_changes_take_the_real_servers_rows() {
+    let read = |name: &str| std::fs::read_to_string(root().join(name)).unwrap();
+    let (tables, text) = (read("sent_changes.sql"), read("sent_changes.txt"));
+    let changes: Vec<Vec<String>> = text.lines().filter(|l| !l.starts_with('#')).map(|l| l.splitn(3, " | ").map(str::to_string).collect()).collect();
+    let real = std::env::var("ROLL_COMPAT_URL").ok().filter(|_| std::env::var("ROLL_COMPAT").is_ok_and(|m| m == "record"));
+    let each = changes.len().div_ceil(if real.is_some() { 1 } else { 4 });
+    let parts: Vec<_> = changes.chunks(each).map(|part| tokio::spawn(took(real.clone(), tables.clone(), part.to_vec()))).collect();
+    let mut said = Vec::new();
+    for p in parts {
+        said.extend(p.await.unwrap());
+    }
+    assert_eq!(said.len(), changes.len());
+    if real.is_some() {
+        let head = text.lines().filter(|l| l.starts_with('#')).map(|l| format!("{l}\n"));
+        let lines = changes.iter().zip(&said).map(|(c, said)| format!("{} | {said} | {}\n", c[0], c[2]));
+        return std::fs::write(root().join("sent_changes.txt"), head.chain(lines).collect::<String>()).unwrap();
+    }
+    let wrong: Vec<String> = changes.iter().zip(&said).filter(|(c, said)| (c[1] == **said) == c[0].ends_with(", cut")).map(|(c, said)| format!("{}: {}\n  MySQL {}\n  here  {said}", c[0], c[2], c[1])).collect();
+    assert!(wrong.is_empty(), "{} of {}:\n{}", wrong.len(), changes.len(), wrong.join("\n"));
+}
+
+/// How many rows each of these changes takes, on a server of its own or the one at `real`.
+async fn took(real: Option<String>, tables: String, changes: Vec<Vec<String>>) -> Vec<String> {
+    let ours = if real.is_none() { Some(ours::Server::start().await) } else { None };
+    let url = real.clone().unwrap_or_else(|| ours.as_ref().unwrap().url.clone());
+    if real.is_some() {
+        target::reset(&url).await.expect("an empty server");
+    }
+    let made = play(&url, &script::parse(&tables), None).await;
+    assert!(made.iter().all(|r| !r.text.contains("error")), "{}", made.iter().map(|r| r.text.as_str()).collect::<String>());
+    let mut out = Vec::new();
+    for c in &changes {
+        let numbers = match c[0].trim_end_matches(", cut") {
+            "written" => None,
+            "numbers" => Some(Numbers::Typed),
+            "texts" => Some(Numbers::Texts),
+            how => panic!("{how}"),
+        };
+        // (MySQL counts a DELETE's rows down, and not up again on ROLLBACK: it would plan the next for fewer.)
+        let sql = format!("START TRANSACTION;\n{};\nROLLBACK;\nANALYZE TABLE t;\n", c[2]);
+        let said = play(&url, &script::parse(&sql), numbers).await;
+        let its = said[1].text.lines().next().unwrap_or_default().split("  Warnings").next().unwrap();
+        out.push(its.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    out
+}
+
 /// The scripts again, prepared and with parameters, on both servers: nothing is recorded, what differs is printed.
 async fn as_parameters(url: &str) {
     let numbers = std::env::var("ROLL_COMPAT_NUMBERS").unwrap_or("typed".into());
