@@ -517,8 +517,9 @@ mod tests {
 
     /// Whoever is chosen is who would be if all were looked at; and with as many as a node has connections it's found at once. (When all of
     /// them were looked at, each place given back took 10 ms.)
-    #[tokio::test]
-    async fn the_next_one_is_found_among_many() {
+    #[test]
+    fn the_next_one_is_found_among_many() {
+        // (Not as a task of tokio's, which is told to wait after so many answers, whatever is there.)
         let places = Places::new(6, 2);
         let mut seed = 7u64;
         let mut any = |n: usize| {
@@ -555,7 +556,7 @@ mod tests {
         assert_eq!(places.0.lock().unwrap().owners.len(), 0);
 
         let places = Places::new(1, 0);
-        let mut has = Some(places.one(&whos[0]).await);
+        let mut has = futures::FutureExt::now_or_never(places.one(&whos[0]));
         let many: Vec<Who> = (0..20_000).map(|i| Who::new(&format!("o{i}"), "d")).collect();
         let mut waits: Vec<_> = many.iter().map(|w| Box::pin(places.one(w))).collect();
         assert!(waits.iter_mut().all(|w| futures::FutureExt::now_or_never(w.as_mut()).is_none()));
