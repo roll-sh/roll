@@ -714,7 +714,8 @@ fn export_set(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     if too_long(c, on.len().max(off.len()) * n as usize + sep.len() * (n as usize).saturating_sub(1), env)? {
         return Ok(Value::Null);
     }
-    join(c, &(0..n).map(|i| if bits >> i & 1 == 1 { on.clone() } else { off.clone() }).collect::<Vec<_>>(), &sep, env)
+    let pieces: Vec<&[u8]> = (0..n).map(|i| if bits >> i & 1 == 1 { &on[..] } else { &off[..] }).collect();
+    Ok(Value::bytes(pieces.join(&sep[..])))
 }
 
 fn quote(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
