@@ -117,6 +117,7 @@ jobs:
       - run: >-
           cargo test --locked --lib -p code-git -p code-review -p redis-proto -p s3-proto -p roll-secrets
           -p roll-debug-scan -p roll-tls -p search-codec -p roll-auth
+      - run: cargo clippy --locked -p agent-proto --all-targets -- -D warnings
 
   # The server, which the smoke tests above don't build: code-control, rolld and the crates
   # around them, so a change there lands with no local compile. Three runners, each one cargo
