@@ -685,7 +685,8 @@ impl State {
 
     /// Whose turn it is of those who wait: the owner and the database.
     fn first(&mut self, now: Instant) -> Option<(Arc<str>, Arc<str>)> {
-        // (Never less than before: the clock was looked at before the lock was taken.)
+        // (Never less than before: the clock was looked at before the lock was taken, and with many threads that may be 70 ms ago. Then
+        // whoever has a place would stand further in front than what is kept in order says.)
         let keeps = |asks: &mut Option<(At, u64)>, at: f64| {
             let asks = asks.as_mut().expect("who is in `asking` knows where");
             asks.0 = asks.0.max(At(at));
