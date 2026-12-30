@@ -351,6 +351,12 @@ pub struct Manifest {
 /// itself and whatever it leads to: segments, indexes, lists and bases. So who doesn't know it refuses before it takes the tenant over,
 /// and not in the middle. An index and the book of the garbage collection have it too, as they are read without a manifest.
 ///
+/// Whoever writes a newer log raises it in the manifest of every tenant whose frames are in there, and of every tenant that lets go of
+/// keys which are noted there: one that only stored a state has a note and no frame, and so may one that is deleted
+/// ([`crate::Log::delete`] makes a new manifest). A note doesn't only say what may go. It also says since when, and the later of two
+/// notes counts. A collection that can't read the later one would delete a key too early, and only that manifest stops it. And
+/// whoever changes the manifest of a tenant that somebody else owns leaves the number as it is.
+///
 /// Nothing writes a number yet: none is 1. A release that raises this reads the new version, and a later one writes it
 /// (docs/databases/README.md, "What a release may write").
 pub const KNOWS: u32 = 1;

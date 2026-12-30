@@ -164,7 +164,7 @@ async fn what_the_log_keeps_for_itself_is_refused_too() {
     objects.put("dblog/gc/book.zst", zstd::encode_all(&br#"{"v":2}"#[..], 3).unwrap().into()).await.unwrap();
     let before = b.all().await;
     let done = collect(&log).await;
-    assert!(done.held.is_empty() && done.newer.len() == 1 && done.next_ms.is_some(), "{done:?}");
+    assert!(done.held.is_empty() && done.newer.len() == 1 && done.blind && done.next_ms.is_some(), "{done:?}");
     assert!(b.all().await == before);
 }
 
@@ -227,4 +227,38 @@ async fn an_owner_goes_on_when_storage_fails_where_it_would_have_heard_of_anothe
         let said = texts(&mut other.open(id).await.unwrap()).await;
         assert_eq!(said, if opened { vec!["two", "three", "four"] } else { vec!["four"] });
     }
+}
+
+/// A key that a tenant lets go of may be a branch's still. If a newer release wrote the branch, it can't be told here: what it noted of
+/// the key, and when, is in a log that this one may not be able to read. The branch's own manifest is what keeps the key then.
+#[tokio::test]
+async fn a_key_stays_while_a_newer_release_has_a_branch_that_may_need_it() {
+    let b = Bucket::new(6, Faults::default());
+    let log = node("one", &b).await;
+    log.create("kv/a", state(0, &[]), Duration::ZERO).await.unwrap();
+    let t = log.open("kv/a").await.unwrap().tenant;
+    let objects = b.objects();
+    let mut keys = Vec::new();
+    for n in 1..=2 {
+        say(&t, &n.to_string()).await.unwrap();
+        keys.push(t.new_key("table"));
+        objects.put(&keys[n - 1], bytes("rows")).await.unwrap();
+        if n == 2 {
+            log.branch("kv/a", "kv/b", At::Now, Duration::ZERO).await.unwrap();
+        }
+        t.advance(state(n as u64, &[&keys[n - 1]])).await.unwrap();
+    }
+    t.close().await.unwrap();
+    log.flush().await.unwrap();
+    let known = objects.get(&manifest_of("kv/b")).await.unwrap().unwrap();
+    rewrite(&b, "kv/b", newer).await;
+    let done = collect(&log).await;
+    assert!(done.held.is_empty() && done.newer.iter().any(|n| n.starts_with("kv/b: ")), "{done:?}");
+    assert!(objects.get(&keys[0]).await.unwrap().is_some(), "nobody who can be read needs it, but the branch may");
+    // And it goes once it is known that nobody does.
+    objects.put(&manifest_of("kv/b"), known).await.unwrap();
+    log.delete("kv/b").await.unwrap();
+    log.flush().await.unwrap();
+    collect(&log).await;
+    assert!(objects.get(&keys[0]).await.unwrap().is_none() && objects.get(&keys[1]).await.unwrap().is_some());
 }

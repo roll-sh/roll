@@ -1014,3 +1014,25 @@ async fn what_a_newer_release_wrote_is_told_as_something_that_passes() {
         assert!(v["error"].as_str().unwrap().contains("try again"), "{path}: {v}");
     }
 }
+
+/// A pass that couldn't look at anything, because a newer release wrote the collection's book, doesn't say that all is well.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collection_that_looked_at_nothing_ends_no_alarm() {
+    let n = Node::start().await;
+    let (control, book) = (&n.sqlite.control, "dblog/gc/book.zst");
+    let objects = control.log.objects();
+    let sql = |q: &str| control.catalog.sql().execute(q, ()).unwrap();
+    let due = "INSERT INTO jobs (name, at_ms) VALUES ('garbage_next', 1) ON CONFLICT (name) DO UPDATE SET at_ms = 1";
+    sql("INSERT INTO jobs (name, at_ms) VALUES ('garbage_stopped', 5)");
+    // `{"v":2}`, in one block of zstd's that isn't packed.
+    let newer = [&[0x28, 0xb5, 0x2f, 0xfd, 0x20, 7, 7 << 3 | 1, 0, 0][..], br#"{"v":2}"#].concat();
+    objects.put(book, newer.into()).await.unwrap();
+    sql(due);
+    control.housekeeping().await.unwrap();
+    assert_eq!(control.catalog.garbage_stopped_ms().unwrap(), Some(5));
+    // One that did look ends it.
+    objects.delete(book).await.unwrap();
+    sql(due);
+    control.housekeeping().await.unwrap();
+    assert_eq!(control.catalog.garbage_stopped_ms().unwrap(), None);
+}

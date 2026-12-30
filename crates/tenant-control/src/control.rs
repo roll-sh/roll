@@ -595,7 +595,7 @@ impl Control {
             // (If it can't be written, the collection isn't over, and is done again in an hour.)
             let found = Found { kept: c.kept, shorter: c.shorter, began_ms: began };
             self.catalog.found(&found)?;
-            self.catalog.collected(began, c.next_ms, c.held.is_empty())?;
+            self.catalog.collected(began, c.next_ms, c.held.is_empty() && !c.blind)?;
             tracing::info!(product = self.product().name, objects = c.gone, held = c.held.len(), "garbage collected");
             return Ok(found);
         }

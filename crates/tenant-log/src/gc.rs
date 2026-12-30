@@ -527,7 +527,9 @@ impl Reader<'_> {
             let (b, index) = r?;
             let index = match index {
                 Ok(index) => index,
-                // What it says of this log can't be told here. The others' garbage goes all the same.
+                // What it says of this log can't be told here. The others' garbage goes all the same. (Its notes may say that a key was
+                // let go of later than is known here. Whoever let go of it has a newer manifest too, and that keeps the key:
+                // `manifest::KNOWS`.)
                 Err(e) if is_newer(&e) => {
                     self.held.log(log, e);
                     book.logs.insert(log.into(), mine);
@@ -632,7 +634,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
             // It says what may go and since when. Without it nothing goes, until a node that knows it has the turn.
             Err(e) if is_newer(&e) => {
                 tracing::info!(why = format!("{e:#}"), "no garbage is collected here");
-                return Ok(Collected { newer: vec![format!("{e:#}")], next_ms: Some(now), ..Default::default() });
+                return Ok(Collected { newer: vec![format!("{e:#}")], next_ms: Some(now), blind: true, ..Default::default() });
             }
             Err(e) => return Err(e.context("the book of garbage collection").into()),
         },
@@ -878,7 +880,7 @@ pub async fn collect(objects: &Objects, quarantine: Duration) -> Result<Collecte
         objects.delete_all(rest.into_iter()).await?;
         objects.delete(&manifest).await?;
     }
-    Ok(Collected { gone, next_ms, held, newer, kept: paid, shorter: stores })
+    Ok(Collected { gone, next_ms, held, newer, blind: false, kept: paid, shorter: stores })
 }
 
 impl Doomed {

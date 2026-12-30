@@ -341,6 +341,8 @@ pub struct Collected {
     /// What it left alone because a newer release wrote it, each with why: nothing has to be done about that. Its garbage goes
     /// once a node that knows it has the turn.
     pub newer: Vec<String>,
+    /// It didn't look at anything, as a newer release wrote what the passes know. Then an empty [`Collected::held`] says nothing.
+    pub blind: bool,
     /// Who pays for what a tenant doesn't need itself any more: news of those this pass looked at, and once
     /// more of those the last one did, in case nobody heard it. What was said of others still holds.
     pub kept: Vec<Kept>,
