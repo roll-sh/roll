@@ -6089,6 +6089,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "budget",
  "bytes",
  "futures",
  "lapin",

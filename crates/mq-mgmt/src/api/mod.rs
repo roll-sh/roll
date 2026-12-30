@@ -16,8 +16,30 @@ use axum::response::{IntoResponse, Response};
 use mq_core::auth::User;
 use mq_core::vhost::VHost;
 use serde_json::{Value, json};
+use budget::{Hold, Share, Who};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// The most bytes of a request, but for definitions and a published message.
+const SMALL: usize = 1 << 20;
+/// What requests with a body take of a node, all of them and one user's: their bytes, and what they are decoded to.
+pub(crate) const ROOM: Share = Share { node: 768 << 20, owner: 256 << 20, database: 256 << 20 };
+/// So long one waits for that.
+const WAITS: Duration = Duration::from_secs(5);
+
+async fn room(m: &Mgmt, user: &User, body: &[u8]) -> ApiResult<Hold> {
+    let takes = if body.is_empty() { 0 } else { body.len() + budget::json::takes(body) };
+    if takes > ROOM.database {
+        return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "bad_request", "request body has too many values: send it in parts"));
+    }
+    let who = Who::new(&user.name, &user.name);
+    if takes == 0 {
+        return Ok(m.room.nothing(&who));
+    }
+    let busy = |_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable", "too many large requests at once: try again in a moment");
+    m.room.wait(&who, takes, tokio::time::Instant::now() + WAITS).await.map_err(busy)
+}
 
 pub(crate) async fn handle(State(m): State<Arc<Mgmt>>, req: Request) -> Response {
     m.touch();
@@ -38,9 +60,15 @@ pub(crate) async fn handle(State(m): State<Arc<Mgmt>>, req: Request) -> Response
         Ok(u) => u,
         Err(e) => return e.into_response(),
     };
-    let body = match axum::body::to_bytes(body, m.config.max_body_bytes).await {
+    let large = matches!(segs.iter().map(|s| &**s).collect::<Vec<_>>()[..], ["definitions"] | ["definitions", _] | ["exchanges", _, _, "publish"]);
+    let body = match axum::body::to_bytes(body, if large { m.config.max_body_bytes } else { SMALL.min(m.config.max_body_bytes) }).await {
         Ok(b) => b,
         Err(_) => return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "bad_request", "request body is too large").into_response(),
+    };
+    // Held until the request is answered.
+    let _room = match room(&m, &user, &body).await {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
     };
     let req = Req { method, segs, query: parse_query(parts.uri.query()), headers: parts.headers, body, user };
     match dispatch(&m, &req).await {
