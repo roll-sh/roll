@@ -87,7 +87,8 @@ fn large_rows() {
                 let times = usize::from(size < 8 * MB);
                 most("write, beside the row", size, times, tx.load_pieces(key(n as u32), Some(pieces))).await.unwrap();
             }
-            most("commit", size, if size >= 8 * MB { 1 } else { 3 }, tx.commit()).await.unwrap();
+            // (One of several MB is most of what this database may have in memory: a flush begins beside it, which takes it twice.)
+            most("commit", size, if size >= 8 * MB { 1 } else { 5 }, tx.commit()).await.unwrap();
             most("flush", size, 2, db.flush()).await.unwrap();
             let tx = db.begin(TxOptions::default()).unwrap();
             let v = most("read", size, 2, tx.get(&key(0))).await.unwrap().unwrap();

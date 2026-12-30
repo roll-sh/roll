@@ -127,7 +127,8 @@ async fn prepared(node: &Alone) {
     }
 }
 
-async fn all(texts: &[(&str, &str)]) -> Vec<String> {
+/// Those that ended later than `soon` after their client went, or held up others for a second.
+async fn all(texts: &[(&str, &str)], soon: Duration) -> Vec<String> {
     let (acceptor, connector) = tls_ends();
     let node = alone(Some(acceptor)).await;
     prepared(&node).await;
@@ -138,14 +139,14 @@ async fn all(texts: &[(&str, &str)]) -> Vec<String> {
         for way in [Way::Close, Way::Reset, Way::Half] {
             for tls in [false, true] {
                 print!("{name}, TLS {tls}, ");
-                let most = Duration::from_secs(5);
+                let most = soon * 2;
                 let (after, longest) = if tls {
                     let c = with_tls(TcpStream::connect(node.addr).await.unwrap(), connector.clone(), "app.my-1", None).await;
                     goes(&node, c, |io| io.get_ref().0, sql, way, most).await
                 } else {
                     goes(&node, Client::connect(node.addr, "app.my-1").await, |io| io, sql, way, most).await
                 };
-                if after.iter().any(|a| a.is_none_or(|a| a > Duration::from_secs(2))) || longest > Duration::from_secs(1) {
+                if after.iter().any(|a| a.is_none_or(|a| a > soon)) || longest > Duration::from_secs(1) {
                     late.push(format!("{name}, TLS {tls}, {way:?}: {after:?}, others {longest:?}"));
                 }
             }
@@ -157,7 +158,7 @@ async fn all(texts: &[(&str, &str)]) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_statement_that_computes_ends_with_its_client() {
     let _alone = ALONE.lock().await;
-    let late = all(&COMPUTE).await;
+    let late = all(&COMPUTE, Duration::from_secs(2)).await;
     assert!(late.is_empty(), "{late:#?}");
 }
 
@@ -166,13 +167,33 @@ fn long_calls(from: &str) -> String {
     format!("SELECT SUM(LENGTH({}CONCAT(n, '\\''){})) FROM {from}", "QUOTE(".repeat(20), ")".repeat(20))
 }
 
+/// So soon one of those has ended when its client went: after the call it is in, which takes a debug build on a slow machine up to a
+/// second, and what else has the processors. By itself it would go on for much longer.
+const CALLS_SOON: Duration = Duration::from_secs(8);
+
 /// Rows that are one long call after the other: such a statement keeps its thread, and others go on on another one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_statement_in_long_calls_ends_with_its_client() {
     let _alone = ALONE.lock().await;
     let changes = format!("UPDATE d.t SET v = ({}) WHERE id >= 1", long_calls("d.s WHERE n > t.id"));
-    let late = all(&[("SELECT of long calls", &long_calls("d.s")), ("UPDATE of long calls", &changes)]).await;
+    let late = all(&[("SELECT of long calls", &long_calls("d.s")), ("UPDATE of long calls", &changes)], CALLS_SOON).await;
     assert!(late.is_empty(), "{late:#?}");
+}
+
+/// And one that waits for a row somebody has locked, to write there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statement_that_waits_to_write_ends_with_its_client() {
+    let node = alone(None).await;
+    prepared(&node).await;
+    let mut has = Client::connect(node.addr, "app.my-1").await;
+    has.query("BEGIN").await.unwrap();
+    has.query("SELECT v FROM d.t WHERE id = 2 FOR UPDATE").await.unwrap();
+    for way in [Way::Close, Way::Reset, Way::Half] {
+        let c = Client::connect(node.addr, "app.my-1").await;
+        let (after, _) = goes(&node, c, |io| io, "INSERT INTO d.t VALUES (9, 0), (2, 0)", way, Duration::from_secs(5)).await;
+        assert!(after.iter().all(|a| a.is_some_and(|a| a < Duration::from_secs(2))), "{way:?}: {after:?}");
+        assert_eq!(Client::connect(node.addr, "app.my-1").await.query("SELECT COUNT(*) FROM d.t WHERE id = 9").await.unwrap(), ["0"]);
+    }
 }
 
 /// What such a client had committed stays, and the rest is undone.

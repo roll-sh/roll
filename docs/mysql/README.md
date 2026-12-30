@@ -43,6 +43,11 @@ What `mysql-control` decides:
   ([mysql-users.md](../databases/mysql-users.md)).
 - **Passwords are roll's own**, 170 random bits. Only `SHA256(SHA256(password))` is kept, what
   `caching_sha2_password` checks a login with, so a lost one is replaced, never read.
+- **A login that finds the catalog or the database out of reach** gets 1105 with SQLSTATE 08S01 and "try again". Connector/J
+  goes on to its next server then (with HY000 its `loadbalance` gave the error to the application in 13 to 18 of 30 connections);
+  mysql2, Go's driver and HikariCP do the same with either. A session that can't wake gets HY000 and keeps its connection.
+  HikariCP throws that away all the same, as after any 1105, and Go's driver closes one after any class 08 since its version 1.11.0. If
+  all of several servers say 08S01, Connector/J goes round for about 30 s before the application hears of it (`retriesAllDown`).
 - A branch starts with a user and password of its own and none of its parent's; a restore keeps
   today's users.
 - **Error 1030** ("Got error 168 … from storage engine") may end one query on a branch that keeps no history and whose
@@ -587,6 +592,12 @@ first place that somebody waits for, stays, and sleeps without a timer while non
 long as they compute, and also while their own task waits behind something else on a thread that is busy.) Every command counts, not
 only statements.
 
+Those who wait are kept in order, so that who is next is found in the same time however many they are: 0.7 µs with 50,000
+waiting on arm64 and 0.8 on x86-64, where a look at each of them took 13 and 8 ms under the node's one lock (optimised, GitHub's
+machines, 30 December 2026). Where an owner stands goes back while they wait if their other connections work, and comes forward when a
+piece turns out to be less than it looked: whoever would be next is looked at anew before they are. It's the same for turns in long
+calls (1 µs instead of 1 ms).
+
 What no place covers: reading what clients send and sending them answers, which grows with their connections, of which an
 owner has a bounded number; logging in, and opening a database; and what a node does by itself with what was written,
 writing it out and merging its tables.
@@ -755,12 +766,10 @@ in both.
   UNION stores thirty places here and those of `n` there. The number is the same.
 - **MAX over a CASE that hands on a sent text**, `INSERT INTO s (i) SELECT MAX(CASE WHEN t.id > ? THEN ? / ? ELSE ? END) FROM t GROUP BY t.g` with '0.5' for
   the last and `i` an INT: MySQL refuses it with 1292. Here it stores what the same statement stores with its values written out.
-- **A quotient beside another choice**, each finds other rows than in MySQL (of 4,008 changes that were written to find such places):
-  - `IF(t.id > 3, IF(t.g = 1, 1 / 3, 2 / 3), '5.5') IN (SELECT …)` written out with a text further out, and with 5.5 where the change also has `… OR id = 1`.
-  - Sent, with a text for 5.5: `IF(t.id > ?, IF(t.g = ?, ? / ?, NULL), ?)`, `COALESCE(IF(t.g = ?, ? / ?, NULL), ?)` and `IF(t.id > ?, IF(…) + ?, ?)`. MySQL finds
-    no row for 1/3 there, and here those are found that show the same digits.
-  - `IF(IF(t.id > ?, ? / ?, ?) > ?, ? / ?, ? / ?) IN (SELECT d …)` over a DOUBLE.
-  - `IF(t.id > 3, 1 / 3, 5.5) IN (SELECT MAX(a / b) … GROUP BY id)`, and over `GROUP BY id HAVING …`: MySQL finds the rows with 1/3, here none.
+- **A constant quotient that IF, CASE, COALESCE or GREATEST hands on, looked for with IN or NOT IN**, `IF(t.g > 3, 1 / 3, 5.5) NOT IN (SELECT …)`: which digits count
+  follows one rule here ("The digits of a quotient", its last point). MySQL can find other rows where its plan decides: over a column with an index, beside a
+  join or a second subquery, in HAVING with a LIMIT; and where a text is handed on beside the quotient. The answers differ only if the quotient has more digits
+  than it shows, as 1 / 3 has. To avoid it, round both sides, `ROUND(IF(…), 4) NOT IN (SELECT ROUND(c / d, 4) …)`, or compare the columns.
 - **A UNION that reads the row around it, with a text sent for a branch**, `0.3333 IN (SELECT a / b FROM r WHERE r.g = t.g UNION SELECT ?)`: MySQL compares the digits
   that `a / b` shows, and here all of them count. (With DISTINCT or GROUP BY in that branch all of them count there too.)
 - **An UPDATE that looks for a text among cut quotients**, `UPDATE t SET z = 1 WHERE v IN (SELECT a / b FROM r UNION SELECT 'none')` with 100000067 / 7 in `r`: if `t`
@@ -810,8 +819,10 @@ digits its column shows, and everything else has all of them; so has it here (`d
   - A UNION with a branch that was itself sent, `? / ? <= ALL (SELECT DISTINCT a / b FROM r UNION SELECT ?)`: with a text, a decimal or a double for it an
     ordering compares all digits too, and with a whole number the shown ones, as if it were written (where the UNION reads no
     row around it: see above).
-  - `IF(id > 0, 1 / 3, 5.5) NOT IN (SELECT …)` as a condition of WHERE, and the same with IN or NOT IN in HAVING: a constant that IF, CASE, COALESCE or
-    GREATEST hands on has the digits the choice shows, 0.3333. (Not in an UPDATE or DELETE with an ORDER BY or a LIMIT.)
+  - `IF(id > 0, 1 / 3, 5.5) IN (SELECT …)` in a condition, NOT IN too: a constant that IF, CASE, COALESCE or GREATEST hands on has the digits the choice shows,
+    0.3333, where the condition is asked for each row. It has all of them where nothing is: IN is made a join if it stands in WHERE or ON by itself, and NOT IN
+    if neither side can be NULL; and where the columns that the choice reads are known before, by `id = 4` or a whole key. (All of them in the select list too,
+    and in an UPDATE or DELETE with an ORDER BY or a LIMIT.)
 
 **Two quotients that show the same digits but aren't equal**, 1/3 and 333333/1000000: which one matches can differ from MySQL, in a SELECT and
 in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always does the above:

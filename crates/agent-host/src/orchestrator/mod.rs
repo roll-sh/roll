@@ -254,6 +254,17 @@ impl Private {
         self.bot.is_some() || self.bot_child.is_some() || self.bot_turn.is_some() || self.guide.is_some()
     }
 
+    /// `bot.start` asked for sealed commands ([`crate::seal`]), for this thread or the bot's that
+    /// started it.
+    pub(crate) fn sealed(&self) -> bool {
+        self.bot.as_ref().map(|b| b.sealed).or(self.bot_child.as_ref().map(|c| c.sealed)).unwrap_or(false)
+    }
+
+    /// And no one is there to answer.
+    pub(crate) fn unattended(&self) -> bool {
+        self.bot.as_ref().map(|b| b.unattended).or(self.bot_child.as_ref().map(|c| c.unattended)).unwrap_or(false)
+    }
+
     /// What its agents and forks keep of [`Private::guide`]: a mark for every bot's thread, its
     /// turn's own too (that one was told in its prompt).
     pub(crate) fn guide_on(&self) -> Option<String> {
@@ -272,6 +283,11 @@ pub(crate) struct Owed {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BotChild {
     pub isolated: bool,
+    /// [`BotPrivate::sealed`] and [`BotPrivate::unattended`], the bot's.
+    #[serde(default)]
+    pub sealed: bool,
+    #[serde(default)]
+    pub unattended: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool: Option<agent_proto::BotPool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,6 +317,12 @@ pub(crate) struct BotPrivate {
     /// orchestrator MCP as server `agents`.
     #[serde(default)]
     pub agents: u8,
+    /// `bot.start`'s `sealed`: its commands run sealed and unasked, where this machine can.
+    #[serde(default)]
+    pub sealed: bool,
+    /// `bot.start`'s `unattended`: no one is there to answer what it asks.
+    #[serde(default)]
+    pub unattended: bool,
 }
 
 /// A publish queued on GitHub while roll was unreachable (docs/code/agents.md, "When roll is down").
@@ -371,6 +393,8 @@ pub(crate) struct Live {
     options: ModelOptions,
     runtime: RuntimeMode,
     interaction: InteractionMode,
+    /// Its asks are answered at once, by no one ([`crate::provider::SessionConfig::unattended`]).
+    alone: bool,
 }
 
 pub(crate) fn now() -> Millis {
@@ -798,7 +822,7 @@ impl Host {
                 };
                 self.thread_create(spec, prompt, attachments, grant).await
             }
-            Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, more_mcp, isolated, pool, gateway, lead, agents, private_to, runtime_mode, turn } => {
+            Command::BotStart { project, provider, model, effort, title, prompt, thread, branch, mcp, more_mcp, isolated, pool, gateway, lead, agents, private_to, runtime_mode, turn, sealed, unattended } => {
                 let spec = threads::NewThread {
                     // A turn with no checkout (`lead`) runs in a directory of its own (`bot_start`); a worker's needs its repo's.
                     project: project.unwrap_or_else(|| ProjectId(String::new())),
@@ -819,7 +843,7 @@ impl Host {
                     bot_turn: turn,
                     guide: None,
                 };
-                self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp: *mcp, more_mcp, isolated, pool, gateway: gateway.map(|g| *g), agents }, lead, private_to, grant).await
+                self.bot_start(spec, prompt, thread, branch, BotPrivate { mcp: *mcp, more_mcp, isolated, pool, gateway: gateway.map(|g| *g), agents, sealed, unattended }, lead, private_to, grant).await
             }
             Command::ThreadConfigure { thread, title, provider, model, effort, options, runtime_mode, interaction_mode, bot_turn } => {
                 let runtime_mode = runtime_mode.map(|m| held(m, bot_turn.as_deref()));

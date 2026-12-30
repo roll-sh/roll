@@ -53,6 +53,7 @@ fn main() {
         ("forks_natively_at_a_turn", forks_natively_at_a_turn),
         ("launch_flags_follow_the_session_config", launch_flags_follow_the_session_config),
         ("an_isolated_session_takes_only_the_users_config", an_isolated_session_takes_only_the_users_config),
+        ("a_sealed_session_runs_commands_in_claude_codes_sandbox", a_sealed_session_runs_commands_in_claude_codes_sandbox),
         ("auto_compact_window_and_cache_lifetime", auto_compact_window_and_cache_lifetime),
         ("info_reports_version_login_and_models", info_reports_version_login_and_models),
     ];
@@ -648,6 +649,35 @@ fn an_isolated_session_takes_only_the_users_config() {
     });
 }
 
+/// A bot's session on its own sandbox (docs/code/bots.md, "Sealed commands"): Claude Code's sandbox
+/// is on with no network, and never falls back to running a command without it. Unattended, nothing
+/// may leave it. In full access there's no sandbox.
+fn a_sealed_session_runs_commands_in_claude_codes_sandbox() {
+    block_on(async {
+        for (mode, unattended) in [(RuntimeMode::AutoEdit, true), (RuntimeMode::AutoEdit, false), (RuntimeMode::FullAccess, true)] {
+            let mut o = opts(mode);
+            o.sealed = true;
+            o.unattended = unattended;
+            let mut r = Replay::start("recorded/basic", o).await;
+            r.send_text("Reply with exactly: ok").await;
+            r.turn().await;
+            r.close().await;
+            let args = &r.launches()[0];
+            let settings: Value = serde_json::from_str(&args[args.iter().position(|a| a == "--settings").unwrap() + 1]).unwrap();
+            let sandbox = &settings["sandbox"];
+            if mode == RuntimeMode::FullAccess {
+                assert!(sandbox.is_null(), "{sandbox}");
+                continue;
+            }
+            for on in ["enabled", "failIfUnavailable", "autoAllowBashIfSandboxed"] {
+                assert_eq!(sandbox[on], json!(true), "{on}: {sandbox}");
+            }
+            assert_eq!(sandbox["network"]["allowedDomains"], json!([]), "{sandbox}");
+            assert_eq!(sandbox["allowUnsandboxedCommands"], json!(!unattended), "{sandbox}");
+        }
+    });
+}
+
 fn info_reports_version_login_and_models() {
     block_on(async {
         let claude = Claude::new(ProviderConfig {
@@ -725,6 +755,8 @@ struct Opts {
     auto_compact_window: Option<u64>,
     isolated: bool,
     no_memory: bool,
+    sealed: bool,
+    unattended: bool,
 }
 
 impl Opts {
@@ -808,6 +840,8 @@ impl Replay {
             provider: None,
             no_web: false,
             no_memory: o.no_memory,
+            sealed: o.sealed,
+            unattended: o.unattended,
         };
         let (session, rx) = claude.start(cfg.clone()).await.unwrap();
         Self { claude, cfg, session, rx, events: Vec::new(), prompts, argv, deltas: false, refs: false, context: false, _dir: dir, cwd }

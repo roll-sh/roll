@@ -1478,8 +1478,9 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
     let home = Home::link(&w, &url, "acme", env["ROLL_AGENT_MACHINE"].clone(), env["ROLL_AGENT_TOKEN"].clone()).await;
     let start = home.nth("bot.start", 1).await;
     let (_, _, _, _, token) = started(&start);
-    let Command::BotStart { runtime_mode, .. } = &start.1 else { unreachable!() };
+    let Command::BotStart { runtime_mode, sealed, unattended, .. } = &start.1 else { unreachable!() };
     assert_eq!(*runtime_mode, Some(RuntimeMode::FullAccess), "its turn never stops to ask on its own sandbox");
+    assert_eq!((*sealed, *unattended), (true, false), "once lowered, its commands run sealed");
     let b = bot().await;
     assert_eq!((b["home"]["id"].as_str(), b["home_online"].as_bool()), (Some(home.machine.as_str()), Some(true)), "{b}");
     // The threads its turn starts there: full_access by default. The bot's token outside a turn,
@@ -1612,7 +1613,7 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
         })
         .await;
     let says: Vec<&Value> = receipt["turns"].as_array().unwrap().iter().flat_map(|t| t["actions"].as_array().unwrap().iter()).filter(|a| a["kind"] == "turn.lowered").collect();
-    assert_eq!((says.len(), says[0]["text"].as_str()), (1, Some("read outside text: commands ask from now on")));
+    assert_eq!((says.len(), says[0]["text"].as_str()), (1, Some("read outside text: from now on its commands run without the internet, or ask first")));
     let (s, v) = w.a.req("POST", &on(&home.machine), Some(create("own-3", None)), Some(&token)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(mode(home.nth("thread.create", 3).await), RuntimeMode::AutoEdit, "after outside text");
@@ -1627,7 +1628,7 @@ async fn a_bots_sandbox_is_identified_by_its_machine() {
     let (_, session) = w.mention("ana", "@rev the retry test is flaky, can you look?").await;
     let start = home.nth("bot.start", 2).await;
     let (_, _, _, _, untrusted) = started(&start);
-    assert!(matches!(start.1, Command::BotStart { runtime_mode: None, .. }), "an untrusted turn asks before commands, even on its own sandbox");
+    assert!(matches!(start.1, Command::BotStart { runtime_mode: None, sealed: true, .. }), "an untrusted turn's commands run sealed on its own sandbox");
     let (s, v) = w.a.req("POST", &on(&home.machine), Some(create("mention-1", Some("full_access"))), Some(&untrusted)).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "an untrusted turn: {v}");
     let (s, v) = w.a.req("POST", &on(&home.machine), Some(create("mention-2", None)), Some(&untrusted)).await;
@@ -4369,7 +4370,9 @@ async fn a_scheduled_ask_runs_unattended_within_its_makers_rights() {
     let chat = w.chat_until("ana", "the scheduled turn in Ana's chat", |v| v["turns"][0]["id"] == t["id"]).await;
     let chat = chat["id"].as_str().unwrap().to_string();
     assert_eq!(t["session"].as_str(), Some(chat.as_str()), "{t}");
-    let (_, _, prompt, _, token) = started(&home.nth("bot.start", 1).await);
+    let start = home.nth("bot.start", 1).await;
+    assert!(matches!(start.1, Command::BotStart { sealed: false, unattended: true, .. }), "a person's machine asks as they set it");
+    let (_, _, prompt, _, token) = started(&start);
     assert!(prompt.contains("@ana set this up to run on a schedule") && prompt.contains("## What @ana asks (they may summon you)\n\nSummarise yesterday's changes."), "{prompt}");
     let (s, again) = w.as_person("ana", "POST", &format!("{path}/{id}/run"), Some(json!({ "key": "now-1" }))).await;
     assert_eq!((s, again["id"].clone()), (StatusCode::OK, t["id"].clone()), "the same key, the same turn");

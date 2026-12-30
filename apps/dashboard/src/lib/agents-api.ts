@@ -1833,6 +1833,10 @@ export type Command =
       runtime_mode?: RuntimeMode;
       /** The turn (roll's id): its threads, agents and forks are its, and `bot.lower` lowers them. */
       turn?: string;
+      /** The bot's own sandbox: below `full_access` its commands run at once, sealed from the network (docs/code/bots.md §7.3). */
+      sealed?: boolean;
+      /** No one waits on the turn (a routine's): with `sealed`, what it asks is refused at once. */
+      unattended?: boolean;
     }
   /** A bot's turn read outside text: its threads run in `auto_edit` at most from now on (roll's relay only). */
   | { type: "bot.lower"; turn: string }
@@ -3205,6 +3209,8 @@ export const commandD: Decoder<Command> = tagged("type", {
       private_to: optional(str),
       runtime_mode: optional(runtimeModeD),
       turn: optional(str),
+      sealed: optional(bool),
+      unattended: optional(bool),
     }),
   ),
   "bot.lower": cmd<"bot.lower">(obj({ turn: str })),

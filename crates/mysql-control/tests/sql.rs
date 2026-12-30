@@ -90,6 +90,44 @@ async fn a_client_and_the_console_use_the_same_database_through_its_life() {
     assert!(u["wakes"].as_i64() == Some(1) && u["queries"].as_i64() == Some(1), "{u}");
 }
 
+/// Working time is what statements compute, whether they end well or not, by a client or in the console, and no waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn working_time_is_counted_and_waiting_isnt() {
+    let shared = Shared::new("mysql_work");
+    let n = shared.node("test", None).await;
+    let (id, url) = n.create("works").await;
+    let mut c = n.connect(&url).await.unwrap();
+    let work = async || {
+        n.mysql.control.usage.flush().await;
+        let u = n.ok("GET", &format!("/v1/mysql/databases/{id}/usage"), Value::Null).await;
+        assert_eq!(u["by_day"][0]["work_ms"], u["work_ms"], "{u}");
+        u["work_ms"].as_i64().unwrap()
+    };
+    // (A command's time is told once its answer is on its way.) The machine may give it little of the half second.
+    let more = async |than: i64| {
+        let began = std::time::Instant::now();
+        loop {
+            let now = work().await;
+            if now - than >= 50 {
+                return now;
+            }
+            assert!(began.elapsed().as_secs() < 5, "{than} ms, then {now}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let long = "WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 900) SELECT /*+ MAX_EXECUTION_TIME(500) */ COUNT(*) FROM n a, n b, n c, n d WHERE a.i + b.i + c.i + d.i = -1";
+    let e = c.query_drop(long).await.unwrap_err();
+    assert!(matches!(&e, mysql_async::Error::Server(e) if e.code == 3024), "{e}");
+    let ended = more(0).await;
+    let (status, e) = n.call("POST", &format!("/v1/mysql/databases/{id}/query"), json!({ "sql": long })).await;
+    assert_eq!((status, &e["errno"]), (StatusCode::BAD_REQUEST, &json!(3024)), "{e}");
+    more(ended).await;
+    c.query_drop("SELECT SLEEP(2)").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let all = work().await;
+    assert!(all < 2000, "{all} ms for two statements of half a second and one that sleeps for two");
+}
+
 /// Whoever may only write to a database doesn't make people who may: not in plain SQL, and not through a
 /// program that runs with roll's own rights.
 #[tokio::test(flavor = "multi_thread")]

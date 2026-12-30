@@ -825,7 +825,7 @@ impl Binder<'_> {
         let is_looked_up = is_found && !is_union && b.clause == "field list" && !b.tables.is_empty() && b.subqueries[query].free;
         let exact = Type::decimal(65, 30);
         let mut types = columns.iter().map(|c| &c.ty);
-        let mut left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
+        let left = left.into_iter().zip(written).map(|(e, w)| match (e, types.next()) {
             (Some(e), _) => Ok(e),
             // (Prepared anew it is a DECIMAL beside any number.)
             (None, Some(ty)) if by_column => self.expr_as(w, if ty.is_numeric() && self.is_prepared_anew(w) { &exact } else { ty }),
@@ -839,12 +839,6 @@ impl Binder<'_> {
         }).collect::<Bound<Vec<_>>>()?;
         if columns.len() != left.len() {
             return Err(Error::new(1241, format!("Operand should contain {} column(s)", left.len())).into());
-        }
-        // `IF(id > 0, 1 / 3, 5.5) NOT IN (SELECT …)` in WHERE, and with IN too in HAVING: what a choice hands on of constants has the digits the
-        // choice shows.
-        let is_chosen = stands == Stands::Not || self.block().clause == "having clause";
-        if is_chosen && is_found && !is_fixed && !anew && self.block().subqueries[query].free && let [e] = &mut left[..] {
-            crate::digits::as_chosen(e);
         }
         // (An ENUM is the number of its member beside what is kept.)
         let is_member = as_text && matches!((&left[..], &columns[..]), ([e], [c]) if matches!(e.ty.kind, Kind::Enum | Kind::Set) && c.ty.is_numeric());

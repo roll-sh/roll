@@ -107,6 +107,8 @@ struct Ctx {
     copies: tokio::sync::Semaphore,
     /// Turns to read heads: a restart opens hundreds of logs at once, and none waits for copies.
     looks: tokio::sync::Semaphore,
+    /// Room for what logs are reading ahead, in quarters of a megabyte.
+    ahead: tokio::sync::Semaphore,
     sweeps: std::sync::Once,
 }
 
@@ -124,7 +126,7 @@ impl S3ExpressStore {
         let streams = streams_root(&cfg.prefix);
         let requests = Arc::new(Requests::default());
         let group = cfg.group.clone().map(|g| Group::new(g, cfg.store.clone(), streams.clone(), requests.clone()));
-        let ctx = Arc::new(Ctx { cfg, cache, metrics: Metrics::default(), requests, group, streams, drains: Mutex::default(), held: Arc::default(), again: tokio::sync::Semaphore::new(AGAIN_PARALLEL), copies: tokio::sync::Semaphore::new(COPIES), looks: tokio::sync::Semaphore::new(HEADS), sweeps: std::sync::Once::new() });
+        let ctx = Arc::new(Ctx { cfg, cache, metrics: Metrics::default(), requests, group, streams, drains: Mutex::default(), held: Arc::default(), again: tokio::sync::Semaphore::new(AGAIN_PARALLEL), copies: tokio::sync::Semaphore::new(COPIES), looks: tokio::sync::Semaphore::new(HEADS), ahead: tokio::sync::Semaphore::new(AHEAD_ROOM), sweeps: std::sync::Once::new() });
         Arc::new(S3ExpressStore { ctx, open: Mutex::new(HashMap::new()), shared: Mutex::new(HashMap::new()) })
     }
 
@@ -252,7 +254,8 @@ struct St {
     linked: Option<u64>,
     /// `first` moved without the epoch marker saying so yet (written at the next flush).
     first_dirty: bool,
-    /// Objects before `first`. They're deleted once `epoch` says where the log starts.
+    /// Objects before `first`. They're deleted once `epoch` says so: whoever opens the log before
+    /// that starts earlier, and has to find what was settled together with its settles.
     cut: Vec<Obj>,
 }
 
@@ -442,7 +445,7 @@ async fn read_marker(ctx: &Ctx, dir: &Path) -> anyhow::Result<(Marker, Option<Up
 }
 
 /// Replace the marker last seen as `known`. If somebody else wrote it since, a later owner's stands:
-/// `Ok(Err(epoch))`. Of an earlier one's the start is taken over.
+/// `Ok(Err(epoch))`. Of an earlier one's the start is kept, since what's before it may be deleted.
 async fn write_marker(ctx: &Ctx, dir: &Path, known: &mut Option<UpdateVersion>, mut marker: Marker) -> anyhow::Result<Result<Marker, u64>> {
     let path = dir.clone().join("epoch");
     for _ in 0..10 {
@@ -471,7 +474,7 @@ async fn write_marker(ctx: &Ctx, dir: &Path, known: &mut Option<UpdateVersion>, 
                     // Ours: it landed and the answer got lost.
                     return Ok(Ok(found));
                 }
-                // The last word of the owner before us.
+                // The last word of the owner before us: what it cut is cut.
                 marker.first = marker.first.max(found.first);
             }
             Err(e) => return Err(e).context("write epoch marker"),
@@ -498,7 +501,7 @@ struct Seen {
     gap: Option<(u64, u64)>,
 }
 
-/// List a log, keeping only objects of which each starts and ends later than the one before. Reading
+/// List a log, leaving only objects of which each starts and ends later than the one before. Reading
 /// goes by where they start: the last one that starts before an entry has to have it. More can be
 /// there: a writer that still runs writes down in one object what somebody else copies record by record
 /// from its stream, or has merged by then.
@@ -604,7 +607,7 @@ async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc
     let heads = Heads::default();
     // Side by side. An object that goes meanwhile has the log looked at again.
     let ((marker, mut version), seen) = tokio::try_join!(read_marker(&ctx, &dir), look_at(&ctx, &dir, &heads))?;
-    // The older of the two answers doesn't count: then the log is listed once more.
+    // A start behind the end of the list means that the list is the older one: somebody wrote since.
     let mut seen = Some(seen).filter(|s| s.end >= marker.first);
     let writer = mq_core::rand_u64();
     let mut last_epoch = marker.epoch;
@@ -673,7 +676,7 @@ async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc
     if marker.first > tail {
         bail!("{key} was cut at {} while it was opened at {tail}", marker.first);
     }
-    // Behind our claim only a later owner writes: the log is theirs.
+    // Behind our claim only a later owner writes, and nothing of theirs is ours to tidy up.
     if seen.end > tail + 1 {
         bail!("{key} was taken over while it was opened at {tail}");
     }
@@ -982,6 +985,11 @@ fn owned(mut rec: Record) -> Record {
 
 /// Megabytes of stream objects being read at a time.
 const READING_MB: usize = 64;
+/// How many objects of its own a log reads at a time, and how many bytes of them.
+const AHEAD: usize = 32;
+const AHEAD_BYTES: u64 = 8 << 20;
+/// What all logs may be reading ahead: 64 MB, or 256 small objects.
+const AHEAD_ROOM: usize = 256;
 /// What an entry takes in memory besides its bytes, about.
 const ENTRY: usize = 64;
 /// How many logs that had too much to keep are read again at a time.
@@ -1030,7 +1038,8 @@ async fn copy_again(ctx: &Ctx, left: &Left, key: &str, share: &Share, dir: &Path
             objects.push(object);
         }
     }
-    // All of it before the first is copied: its writer may still run, and write the log meanwhile.
+    // All of it before the first is copied: if its writer writes the log meanwhile and deletes some of
+    // these, then what's copied and what isn't would lie across each other.
     let mut recs = Vec::new();
     let mut gets = futures_util::stream::iter(objects.into_iter().map(|o| get_stream_object(ctx, left.objects[o as usize].1.clone()))).buffered(4);
     while let Some(data) = gets.try_next().await? {
@@ -1233,7 +1242,8 @@ async fn delete_stream_objects(ctx: &Ctx, paths: Vec<Path>) {
 ///
 /// Each record gets an object of its own, never several one: another node may be doing the same,
 /// and then all the objects of one are the other's, too. The log is listed here, after the records
-/// were read. `heads` learns of the objects that are there afterwards.
+/// were read: if its writer still runs, stream objects that were gone by then are in what it wrote to
+/// the log before. `heads` learns of the objects that are there afterwards.
 async fn materialize(ctx: &Ctx, dir: &Path, recs: &[Record], heads: &Heads) -> anyhow::Result<()> {
     let store = ctx.cfg.store.as_ref();
     ctx.requests.list();
@@ -1411,7 +1421,8 @@ impl Shared {
                 }
                 Err(PutErr::Other(e)) => return Err(e.context(format!("log {}: put marker", self.key))),
             };
-            // One of ours is there: if it's for another stream, this one follows it.
+            // An earlier one of ours can be there whose answer got lost, and the stream has changed
+            // since: this one has to follow, or the next owner looks for entries in the wrong stream.
             let stored = match there {
                 true => self.ctx.cfg.store.get(&self.dir.clone().join(format!("{idx:020}"))).await?.bytes().await?,
                 false => body.clone(),
@@ -1702,6 +1713,7 @@ impl Shared {
         let mut out = Vec::new();
         let mut bytes = 0usize;
         let mut at = from;
+        let mut ahead = HashMap::new();
         while out.len() < max && (out.is_empty() || bytes < max_bytes) {
             let obj = {
                 let st = self.st.lock();
@@ -1734,9 +1746,19 @@ impl Shared {
                     },
                 }
             };
-            let seg = self.fetch(obj.0, &obj.1).await?;
+            let seg = match ahead.remove(&obj.1.path).or_else(|| self.ctx.cache.get(obj.1.path.as_ref())) {
+                Some(seg) => seg,
+                None => {
+                    ahead = self.fetch_ahead(obj.0, max - out.len(), max_bytes.saturating_sub(bytes)).await;
+                    match ahead.remove(&obj.1.path) {
+                        Some(seg) => seg,
+                        None => self.fetch(obj.0, &obj.1).await?,
+                    }
+                }
+            };
             let next_at = seg.read_into(at, max, max_bytes, &mut out, &mut bytes);
-            // Up to where the next one starts.
+            // Up to where the next one starts. What this one has beyond that may be another owner's
+            // place: older builds could claim a log in the middle of what was never confirmed.
             let end = obj.1.end;
             for (_, e) in out.drain(out.partition_point(|(i, _)| *i < end)..) {
                 bytes -= e.len();
@@ -1747,6 +1769,34 @@ impl Shared {
             at = end;
         }
         Ok(out)
+    }
+
+    /// The object at `index`, and with it those behind it that a reader of so much needs next: a log whose
+    /// appends were never merged has one for each group of them. They come along if there's room just now,
+    /// nobody waits for that: requests that hang hold up no other log. What can't be read isn't here, the
+    /// reader comes to it in its turn and finds out why.
+    async fn fetch_ahead(&self, index: u64, max: usize, max_bytes: usize) -> HashMap<Path, Arc<SegmentData>> {
+        let mut next: Vec<(u64, Obj, Option<tokio::sync::SemaphorePermit>)> = Vec::new();
+        let (mut entries, mut bytes) = (0, 0);
+        for (i, o) in self.st.lock().objs.range(index..).filter(|(_, o)| o.kind != Kind::Marker).take(AHEAD) {
+            let mut room = None;
+            if !next.is_empty() {
+                if entries >= max as u64 || bytes + o.size > AHEAD_BYTES.min(max_bytes as u64) {
+                    break;
+                }
+                let Ok(r) = self.ctx.ahead.try_acquire_many((o.size >> 18) as u32 + 1) else { break };
+                room = Some(r);
+            }
+            entries += o.end - i;
+            bytes += o.size;
+            next.push((*i, o.clone(), room));
+        }
+        let gets = next.into_iter().map(|(i, o, room)| async move {
+            let seg = self.fetch(i, &o).await;
+            drop(room);
+            Some((o.path, seg.ok()?))
+        });
+        futures_util::future::join_all(gets).await.into_iter().flatten().collect()
     }
 
     async fn fetch(&self, index: u64, o: &Obj) -> anyhow::Result<Arc<SegmentData>> {
@@ -1805,8 +1855,8 @@ impl Shared {
                 }
             }
             if grouped {
-                // Written with the next flush, and then deleted: until then a reader starts earlier
-                // and replays records that cancel out, which costs time, not correctness.
+                // Written with the next flush, and only then deleted: until then a reader starts
+                // earlier and replays records that cancel out, which costs time, not correctness.
                 st.first_dirty = true;
                 st.cut.append(&mut gone);
             }
@@ -1851,7 +1901,7 @@ impl Shared {
         let mut entries = Vec::new();
         for (i, o) in &run {
             if o.kind == Kind::Batch {
-                // Up to where the next one starts: an entry can be in both ([`look_at`]).
+                // Up to where the next one starts: the two may lie across each other ([`look_at`]).
                 entries.extend(self.fetch(*i, o).await?.entries.iter().filter(|(at, _)| *at < o.end).cloned());
             }
         }

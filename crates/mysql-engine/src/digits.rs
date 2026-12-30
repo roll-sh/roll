@@ -29,12 +29,13 @@
 //!
 //! [`Subquery::shown`]: crate::plan::Subquery::shown
 
-use crate::plan::{Aggregate, Expr, ExprKind, Join, Node, Op, Query, SetOp, Subquery};
+use crate::plan::{Aggregate, Compare, Expr, ExprKind, Join, Node, Op, Query, SetOp, Subquery};
+use crate::bind::depends::slots_of;
 use crate::planner::{self, From, Item, Tree};
 use mysql_types::agg::Kinds;
 use mysql_types::types::NOT_FIXED;
 use mysql_types::{Kind, Type, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -59,8 +60,148 @@ pub fn as_shown_beside(e: &mut Expr, other: &Type) {
     }
 }
 
+/// **Constants of a condition**, `IF(id > 0, 1 / 3, 5.5) IN (SELECT …)`. Where a condition is asked for each row, MySQL has put its constants into values of
+/// their own before the first one, and what a choice hands on of them has the digits the choice shows. They have all of theirs where nothing is asked for
+/// each row: where IN or NOT IN is made a join, and where all columns are known before that the left side reads. (There the subquery's have all of theirs
+/// too.) `reads_only`: over a column with an index it's the plan's choice then, and all digits here.
+pub fn keep_constants(from: &mut From, having: &mut [Expr], subqueries: &mut [Subquery], reads_only: bool) {
+    let fixed = fixed(from, subqueries);
+    let mut whole = vec![];
+    let mut keep = |e: &mut Expr, by_plan: bool| e.change(&mut |e| if let ExprKind::Quantified { op: Compare::Eq, all: false, left, query, .. } = &mut e.kind {
+        let s = &subqueries[*query];
+        // (One that reads the row around it, and a UNION, have all digits in any case, and so has a left side that reads nothing.)
+        let [(e, _)] = &mut left[..] else { return };
+        let slots = e.slots();
+        if !s.free || matches!(s.query.root.op, Op::Set { .. }) || slots.is_empty() {
+            return;
+        }
+        if slots.iter().all(|s| fixed.contains(s)) {
+            whole.push(*query);
+        } else if !(by_plan && s.query.indexed) {
+            as_chosen(e);
+        }
+    });
+    let yes = Taken { yes: true, no: false, unknown: false };
+    // (What only reads compares the shown digits of both sides in a join, whatever is known.)
+    let nothing = BTreeSet::new();
+    let known = if reads_only { &nothing } else { &fixed };
+    from.conditions_mut().into_iter().for_each(|e| unless_joined(e, yes, (subqueries, known), &mut |e| keep(e, reads_only)));
+    having.iter_mut().for_each(|e| keep(e, false));
+    for n in whole {
+        subqueries[n].shown = false;
+        if subqueries[n].query.columns.iter().any(|c| c.ty.kind == Kind::Decimal) {
+            with_all(Arc::make_mut(&mut subqueries[n].query), false);
+        }
+    }
+}
+
+/// By which answers of a condition a row is taken.
+#[derive(Clone, Copy, PartialEq)]
+struct Taken {
+    yes: bool,
+    no: bool,
+    unknown: bool,
+}
+
+/// `then` for this condition, but for the parts of it that MySQL makes a join of: IN if it takes the row for yes, and NOT IN if it does for no and there's no
+/// unknown (neither side can be NULL) or that is a yes too (`(… IN …) IS NOT TRUE`). Not over groups, nor of what is known before.
+fn unless_joined(e: &mut Expr, taken: Taken, about: (&[Subquery], &BTreeSet<usize>), then: &mut impl FnMut(&mut Expr)) {
+    let Taken { yes, no, unknown } = taken;
+    let mut each = |e: &mut Expr, taken| crate::walk::deeper(|| unless_joined(e, taken, about, then));
+    match &mut e.kind {
+        ExprKind::Not(e) => return each(e, Taken { yes: no, no: yes, unknown }),
+        ExprKind::IsTrue(e) => return each(e, Taken { yes, no, unknown: no }),
+        ExprKind::IsFalse(e) => return each(e, Taken { yes: no, no: yes, unknown: no }),
+        // All of them have to be so.
+        ExprKind::And(l) if yes && !no && !unknown => return l.iter_mut().for_each(|e| each(e, taken)),
+        ExprKind::Or(l) if no && !yes && !unknown => return Arc::make_mut(l).iter_mut().for_each(|e| each(e, taken)),
+        ExprKind::Quantified { op: Compare::Eq, all: false, left, query, .. } => {
+            let q = &about.0[*query].query;
+            let is_known = left.iter().all(|(e, _)| e.slots().iter().all(|s| about.1.contains(s)));
+            let is_never_null = left.iter().zip(&q.columns).all(|((e, _), c)| !e.nullable && !c.nullable);
+            if !q.gathers && !is_known && if yes { !no && (!unknown || is_never_null) } else { no && (unknown || is_never_null) } {
+                return;
+            }
+        }
+        _ => {}
+    }
+    then(e)
+}
+
+/// The slots whose values are known before a row is read: those that are equal to a constant or to another one of these, and all of a table once they have a
+/// whole unique key of it, or if it has one row.
+fn fixed(f: &From, subqueries: &[Subquery]) -> BTreeSet<usize> {
+    // Of a side that may be missing its own condition only fixes its own. (None is missing where WHERE asks for one of its values.)
+    fn given<'f>(f: &'f From, t: &'f Tree, out: &mut Vec<(&'f Expr, Option<Vec<usize>>)>) -> Vec<usize> {
+        match t {
+            Tree::Item(i) => f.items.get(*i).map_or_else(Vec::new, |i| slots_of(i).collect()),
+            Tree::Join { left, right, kind, on } => crate::walk::deeper(|| {
+                let (mut all, its) = (given(f, left, out), given(f, right, out));
+                let asked = f.filter.iter().flat_map(equal_to).any(|(n, _)| its.contains(&n));
+                let only = (*kind == Join::Left && !asked).then(|| its.clone());
+                out.extend(on.iter().map(|e| (e, only.clone())));
+                all.extend(its);
+                all
+            }),
+        }
+    }
+    let mut conditions: Vec<(&Expr, Option<Vec<usize>>)> = f.filter.iter().map(|e| (e, None)).collect();
+    f.tree.iter().for_each(|t| drop(given(f, t, &mut conditions)));
+    let mut fixed = BTreeSet::new();
+    loop {
+        let before = fixed.len();
+        for (e, only) in &conditions {
+            let new = equal_to(e).into_iter().filter(|(slot, to)| only.as_ref().is_none_or(|o| o.contains(slot)) && is_known(to, &fixed, subqueries)).map(|(slot, _)| slot);
+            let new: Vec<usize> = new.collect();
+            fixed.extend(new);
+        }
+        // (`id BETWEEN 4 AND 4` is `id >= 4 AND id <= 4` here.)
+        let least = |e: &Expr| if let ExprKind::Compare(Compare::Ge, a, b, _) = &e.kind && let ExprKind::Slot(n) = a.kind { Some((n, (**b).clone())) } else { None };
+        let most = |e: &Expr, of: &(usize, Expr)| matches!(&e.kind, ExprKind::Compare(Compare::Le, a, b, _) if a.kind == ExprKind::Slot(of.0) && **b == of.1);
+        fixed.extend(f.filter.iter().filter_map(least).filter(|l| matches!(l.1.kind, ExprKind::Const(_)) && f.filter.iter().any(|e| most(e, l))).map(|l| l.0));
+        for i in joined(f) {
+            let Item::Table { table, first_slot, .. } = i else { continue };
+            let has = |id: u32| table.columns.iter().position(|c| c.id == id).is_some_and(|at| fixed.contains(&(first_slot + at)));
+            if table.stats.as_ref().is_some_and(|s| s.rows == 1) || table.indexes.iter().any(|i| i.is_key() && table.parts(i).iter().all(|p| p.prefix.is_none() && has(p.column))) {
+                fixed.extend(*first_slot..first_slot + table.columns.len());
+            }
+        }
+        if fixed.len() == before {
+            return fixed;
+        }
+    }
+}
+
+/// A slot and what it is equal to where the condition holds.
+fn equal_to(e: &Expr) -> Vec<(usize, &Expr)> {
+    let pair = |a: &Expr| if let ExprKind::Slot(n) = a.kind { Some(n) } else { None };
+    match &e.kind {
+        ExprKind::Compare(Compare::Eq | Compare::NullSafeEq, a, b, _) => [(a, b), (b, a)].into_iter().filter_map(|(a, b)| Some((pair(a)?, &**b))).collect(),
+        ExprKind::In(a, list, _) => match &list[..] {
+            [(b, _)] => pair(a).map(|n| (n, b)).into_iter().collect(),
+            _ => vec![],
+        },
+        // BETWEEN one and the same, and the same condition twice.
+        ExprKind::Holds(a, of) => match &of[..] {
+            [(_, l, _), (_, h, _)] if l == h => pair(a).map(|n| (n, l)).into_iter().collect(),
+            _ => vec![],
+        },
+        ExprKind::And(l) => l.iter().flat_map(|e| crate::walk::deeper(|| equal_to(e))).collect(),
+        ExprKind::Or(l) if l.windows(2).all(|two| two[0] == two[1]) => l.first().map_or_else(Vec::new, |e| crate::walk::deeper(|| equal_to(e))),
+        _ => vec![],
+    }
+}
+
+fn is_known(e: &Expr, fixed: &BTreeSet<usize>, subqueries: &[Subquery]) -> bool {
+    e.slots().iter().all(|s| fixed.contains(s)) && !e.any(&mut |e| match &e.kind {
+        ExprKind::Scalar(n) => !(subqueries[*n].free && !subqueries[*n].query.gathers && subqueries[*n].query.root.rows <= 1.0),
+        ExprKind::Outer(..) | ExprKind::Exists(_) | ExprKind::Quantified { .. } | ExprKind::Stored(..) | ExprKind::AssignUserVar(..) => true,
+        _ => false,
+    })
+}
+
 /// A choice whose constants have the digits that it shows itself; anything else as it is.
-pub fn as_chosen(e: &mut Expr) {
+fn as_chosen(e: &mut Expr) {
     if e.ty.kind == Kind::Decimal && e.ty.scale != NOT_FIXED {
         cut_constants(e, e.ty.scale);
     }

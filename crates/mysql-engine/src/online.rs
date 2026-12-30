@@ -680,7 +680,7 @@ impl Session {
         engine.catalog.sweep().await?;
         let mut change = engine.catalog.change()?;
         if x.copy {
-            x.table.id = change.new_table_id().await?;
+            x.table.id = change.new_table_id(&self.killer).await?;
             change.mark_temporary(x.table.id, true).await?;
         } else {
             // Nobody gets these ids again, whatever becomes of this.

@@ -1401,7 +1401,7 @@ impl VHost {
             });
             // One that's gone, or takes too long, lets go of its ticket, and that says no.
             let (reply, says) = oneshot::channel();
-            let publish = QueueCmd::Publish { msg: s.msg.clone(), confirm: Some(ticket), reply: Some(reply) };
+            let publish = QueueCmd::Publish { msg: s.msg.clone(), confirm: Some(ticket), reply: Some(reply), passed: None };
             // After that nobody would hear that it has arrived.
             if tokio::time::Instant::now() < until {
                 let _ = tokio::time::timeout_at(until, q.send(publish)).await;

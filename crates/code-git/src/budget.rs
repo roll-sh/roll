@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Notify;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BudgetError {
@@ -31,9 +31,6 @@ pub enum BudgetError {
     #[error("this request needs more than {0} bytes of server memory; split it into smaller pushes")]
     TooLarge(u64),
 }
-
-// A slow reader can hold one producer while a second fetch makes progress.
-const FETCHES: usize = 2;
 
 /// A memory budget; clones share it.
 #[derive(Clone)]
@@ -50,7 +47,7 @@ struct Inner {
     state: Mutex<State>,
     notify: Notify,
     // Shared across routers on the node, just like the byte limit.
-    fetches: Arc<Semaphore>,
+    gate: crate::places::Gate,
 }
 
 #[derive(Default)]
@@ -98,7 +95,7 @@ impl MemoryBudget {
         MemoryBudget {
             inner: Arc::new(Inner {
                 total, per_request, small, wait, state: Mutex::default(), notify: Notify::new(),
-                fetches: Arc::new(Semaphore::new(FETCHES)),
+                gate: crate::places::Gate::new(),
             }),
         }
     }
@@ -136,8 +133,9 @@ impl MemoryBudget {
         self.inner.lock().busy
     }
 
-    pub(crate) fn try_fetch(&self) -> Option<OwnedSemaphorePermit> {
-        self.inner.fetches.clone().try_acquire_owned().ok()
+    /// The places for what the node does at once.
+    pub fn gate(&self) -> &crate::places::Gate {
+        &self.inner.gate
     }
 
     /// A lease for one request.
@@ -273,6 +271,11 @@ impl Lease {
             Some(r) => r,
             None => handle.block_on(self.charge(bytes)),
         }
+    }
+
+    /// A place to compute, for this request ([`crate::places::Work`]).
+    pub fn work(&self) -> crate::places::Work {
+        self.inner.gate.work()
     }
 
     /// Gives back up to `bytes`.
