@@ -641,6 +641,8 @@ pub(crate) async fn admin(access: Arc<Access>, mut req: Request, next: Next) -> 
         let (a, g) = (access.clone(), guard.clone());
         parts.extensions.insert(roll_auth::Reach(Arc::new(move |id: &str, act: Action| g.keeps(&Target::One(a.resource_as(false, "storage", "bucket", id)), act))));
     }
+    // What it was decided by isn't needed any more, and the route may take its time.
+    drop((json_body, raw));
     let req = Request::from_parts(parts, body);
     let Some((index, n)) = guard.hit() else {
         if guard.unsure() {

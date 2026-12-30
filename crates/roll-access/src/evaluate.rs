@@ -1214,13 +1214,13 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     }
     // One it can't read is refused before anything is decided, asked or counted.
     let json_body = match buffered.as_deref().map_or(Ok(None), |b| row.body(b)) {
-        Ok(v) => v,
+        Ok(v) => v.map(Arc::new),
         Err(why) => {
             ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
             return deny(StatusCode::BAD_REQUEST, "bad_request", why, json!({}));
         }
     };
-    if lends_bucket(row, &params, json_body.as_ref())
+    if lends_bucket(row, &params, json_body.as_deref())
         && let Err(why) = access.learn_default_account("storage").await
     {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::SERVICE_UNAVAILABLE);
@@ -1228,14 +1228,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     }
     let mut target = {
         let (a, q, h, path) = (access.clone(), original.query().map(str::to_string), parts.headers.clone(), original.path().to_string());
-        let (params, body_env) = (params.clone(), row.env_in_body(json_body.as_ref()));
+        let (params, body_env) = (params.clone(), row.env_in_body(json_body.as_deref()));
         match tokio::task::spawn_blocking(move || target(&a, row, &path, &params, q.as_deref(), &h, body_env, as_user)).await {
             Ok(t) => t,
             Err(e) => return Error::Internal(e.to_string()).into_response(),
         }
     };
     // A create that names its project in its body is decided by it (and by nothing else).
-    if let Err(why) = project_from_body(row, &mut target, json_body.as_ref()).and_then(|()| folder_from_body(row, &mut target, json_body.as_ref())) {
+    if let Err(why) = project_from_body(row, &mut target, json_body.as_deref()).and_then(|()| folder_from_body(row, &mut target, json_body.as_deref())) {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
         return deny(StatusCode::BAD_REQUEST, "bad_request", why, json!({}));
     }
@@ -1268,7 +1268,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             // A tool with a resource argument: the call is about that argument's value under the
             // tool (`create_issue:acme/site`), read from the body as it was parsed here once.
             // The handler sends the upstream these same arguments (`DecidedPin::body`).
-            let value = match p.resource_value(json_body.as_ref().map_or(&Value::Null, |b| &b["arguments"])) {
+            let value = match p.resource_value(json_body.as_deref().map_or(&Value::Null, |b| &b["arguments"])) {
                 Ok(v) => v,
                 Err(why) => {
                     no_value = Some(why);
@@ -1285,29 +1285,29 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 // Which of its constraint sets the arguments meet, from the same parse: a rule
                 // within a set reaches the call only when they do (docs/mcp.md, "Argument
                 // constraints").
-                r.args = roll_auth::scope::Args::Checked(Arc::new(p.met(json_body.as_ref().map_or(&Value::Null, |b| &b["arguments"]))));
+                r.args = roll_auth::scope::Args::Checked(Arc::new(p.met(json_body.as_deref().map_or(&Value::Null, |b| &b["arguments"]))));
             }
             let constraints = p.curation.constraints.clone();
-            pin = Some(DecidedPin { action: p.action(), hash: p.hash, resource: p.curation.resource_arg.zip(value), body: json_body.clone().map(Arc::new), constraints });
+            pin = Some(DecidedPin { action: p.action(), hash: p.hash, resource: p.curation.resource_arg.zip(value), body: json_body.clone(), constraints });
         }
         unpinned = pin.is_none();
         // The audit row names the tool (the route's pattern doesn't); an MCP call's has its own.
         ctx.args = Some(json!({ "tool": tool }));
-        let arguments = json_body.as_ref().map_or(&Value::Null, |b| &b["arguments"]);
+        let arguments = json_body.as_deref().map_or(&Value::Null, |b| &b["arguments"]);
         asked_args = Some(json!({ "tool": tool, "arguments": redact::value(arguments, row.product) }));
     }
     // What the request needs: one action, or every action a push's ref updates take.
     let mut needs = vec![match row.act {
         catalog::Act::Raw(f) => f(buffered.as_deref().unwrap_or_default()),
         catalog::Act::Pinned(_) => pin.as_ref().map_or(Action::Read, |p| p.action),
-        _ => row.action_with(&ctx.method, &params, json_body.as_ref(), &parts.headers),
+        _ => row.action_with(&ctx.method, &params, json_body.as_deref(), &parts.headers),
     }];
     // Raised to admin, it's still what it was: a deploy past a freeze needs both.
-    let raised = raised(&access, row, &ctx.method, &params, (json_body.as_ref(), buffered.as_deref()), &parts.headers).await;
+    let raised = raised(&access, row, &ctx.method, &params, (json_body.as_deref(), buffered.as_deref()), &parts.headers).await;
     needs.extend(raised);
     // Judged on an empty body too: a call that sends none needs what its row says such a call needs.
     if let Some(more) = row.needs_too {
-        needs.extend(more(json_body.as_ref().unwrap_or(&Value::Null)));
+        needs.extend(more(json_body.as_deref().unwrap_or(&Value::Null)));
     }
     // A git push: its ref updates come first; the pack after them streams on untouched.
     let mut git_commands: Option<bytes::Bytes> = None;
@@ -1404,7 +1404,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // and asked again by the product inside its write (`roll_auth::Fixed`).
     if row.takes_out.is_some() {
         if outcome != Outcome::Deny {
-            crate::takes_out::check(&access, &guard, row, &ctx.method, &params, json_body.as_ref()).await;
+            crate::takes_out::check(&access, &guard, row, &ctx.method, &params, json_body.as_deref()).await;
         }
         parts.extensions.insert(guard.fixed().clone());
     }
@@ -1413,7 +1413,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // reach every bucket already, or the request is refused.
     let left = match outcome {
         Outcome::Deny => None,
-        _ => crate::opens::check(&access, &guard, row, ctx.list_prefix.as_deref(), json_body.as_ref(), as_user).await,
+        _ => crate::opens::check(&access, &guard, row, ctx.list_prefix.as_deref(), json_body.as_deref(), as_user).await,
     };
     // Copying another environment's values (apps' `variables_from`) is reading them: it needs
     // reveal on the same resource there too, and the request gets the weaker of the two. When the
@@ -1440,7 +1440,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // What a yes lets the product do for this request alone, besides what `lent_rules` already
     // hands over: roll secrets asks the grant again about every environment it copies from.
     let mut on_yes: Vec<roll_auth::scope::Rule> = Vec::new();
-    if let Some(c) = copy_outcome(&access, row, &params, &target, (json_body.as_ref(), original.query()), &scope, Some(&guard)).await {
+    if let Some(c) = copy_outcome(&access, row, &params, &target, (json_body.as_deref(), original.query()), &scope, Some(&guard)).await {
         seconds.push((row.product, Action::Reveal, own.1.clone(), c.rule));
         if rank(c.outcome) < rank(outcome) {
             (outcome, action, rule) = (c.outcome, Action::Reveal, c.rule);
@@ -1467,7 +1467,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let session_of = person.as_ref().filter(|_| session).map(|p| p.user.clone());
     let turn_bot = ctx.grant.created_by.strip_prefix(crate::turns::CREATED_BY).filter(|_| crate::turns::is_turn(&ctx.grant.created_by)).map(str::to_string);
     let turn = turn_bot.as_deref().map(|b| (b, &*ctx.grant.id));
-    if let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &scope, as_user, session_of.as_deref(), Some(&guard), turn).await {
+    if let Some(l) = lend_outcome(&access, row, &params, json_body.as_deref(), &target, &scope, as_user, session_of.as_deref(), Some(&guard), turn).await {
         seconds.extend(l.all.into_iter().map(|(p, a, r, rule)| (p, a, Some(r), rule)));
         // A lend with secrets to hand over decides a tie too: an approval then names the secret,
         // never only the route's own resource while handing the secret over. Its rules go to the
@@ -1517,7 +1517,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // none for it. One it doesn't answers as missing, as a stranger's resource does.
     if let Some(w) = &within
         && roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product)
-        && let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &w.scope, true, ctx.grant.user.as_deref(), None, None).await
+        && let Some(l) = lend_outcome(&access, row, &params, json_body.as_deref(), &target, &w.scope, true, ctx.grant.user.as_deref(), None, None).await
         && l.outcome != Outcome::Allow
     {
         ctx.audit(Some(row), Some(l.action), Some(l.every.clone()), "deny", None, StatusCode::NOT_FOUND);
@@ -1527,7 +1527,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // they'd be read in the one they're copied to.
     if let Some(w) = &within
         && roll_auth::roles::MEMBER_PRODUCTS.contains(&row.product)
-        && let Some(c) = copy_outcome(&access, row, &params, &target, (json_body.as_ref(), original.query()), &w.scope, None).await
+        && let Some(c) = copy_outcome(&access, row, &params, &target, (json_body.as_deref(), original.query()), &w.scope, None).await
         && c.outcome != Outcome::Allow
     {
         ctx.audit(Some(row), Some(Action::Reveal), describe(&target), "deny", None, StatusCode::FORBIDDEN);
@@ -1575,7 +1575,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                         (outcome, action) = (o, a);
                     }
                 }
-                if let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &rules, asked_person, None, None, None).await {
+                if let Some(l) = lend_outcome(&access, row, &params, json_body.as_deref(), &target, &rules, asked_person, None, None, None).await {
                     asked_allows &= l.outcome == Outcome::Allow;
                     if rank(l.outcome) < rank(outcome) {
                         (outcome, action) = (l.outcome, l.action);
@@ -1589,7 +1589,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                     beside.extend(l.asks);
                 }
                 // So are the values it copies from another environment (`variables_from`).
-                if let Some(c) = copy_outcome(&access, row, &params, &target, (json_body.as_ref(), original.query()), &rules, None).await {
+                if let Some(c) = copy_outcome(&access, row, &params, &target, (json_body.as_deref(), original.query()), &rules, None).await {
                     asked_allows &= c.outcome == Outcome::Allow;
                     if rank(c.outcome) < rank(outcome) {
                         (outcome, action) = (c.outcome, Action::Reveal);
@@ -1634,7 +1634,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let (a, g, t, user) = (access.clone(), ctx.grant.id.clone(), target.clone(), ctx.grant.user.clone());
         let own_create = ctx.method == "POST" && ctx.route == "/v1/workspace/projects";
         // A new project in an org it names is that org's, not its person's own.
-        let org = own_create.then(|| json_body.as_ref().and_then(|b| b["org"].as_str()).map(str::to_string)).flatten();
+        let org = own_create.then(|| json_body.as_deref().and_then(|b| b["org"].as_str()).map(str::to_string)).flatten();
         match blocking(move || a.turn_crossing(&g, &t, user.as_deref(), own_create, org.as_deref())).await {
             Ok(Some(dest)) => {
                 // Whether the bot may work there at all (an org's `personal_bots`, an owner's
@@ -1797,7 +1797,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     parts.headers.remove(roll_auth::OWN_DEPLOY_HEADER);
     // An admin's override (past a freeze, a hold) is never a service's own deploy.
     let overriding = row.admin_if.is_some_and(|h| parts.headers.contains_key(h));
-    let own_pin = if row.own_deploy && ctx.mcp.is_some() && !overriding { own_deploy(&access, &params, json_body.as_ref()).await } else { None };
+    let own_pin = if row.own_deploy && ctx.mcp.is_some() && !overriding { own_deploy(&access, &params, json_body.as_deref()).await } else { None };
     let hop_pin = parts.extensions.get::<roll_cluster::Forwarded>().filter(|_| row.own_deploy).and_then(|f| f.pin.clone());
     if let Some(pin) = own_pin.clone().or(hop_pin)
         && let Ok(v) = axum::http::HeaderValue::from_str(&pin)
@@ -1829,7 +1829,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         && !decided_before
         && policy.flow_guard != crate::flow::FlowGuard::Off
         && let Some(m) = &ctx.mcp
-        && let Some((why, egress)) = flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), own_pin.is_some(), &ctx.grant.taint, flow_acts(&ctx.grant, policy.flow_guard_acts)).await
+        && let Some((why, egress)) = flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_deref(), own_pin.is_some(), &ctx.grant.taint, flow_acts(&ctx.grant, policy.flow_guard_acts)).await
     {
         // What a yes lets through for the hour: this call (its tool and arguments) to this
         // destination, never another tool's or other arguments' (docs/mcp.md, "Flow guard").
@@ -1968,7 +1968,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         (Outcome::Ask, Some(_), Some(m)) if standing_may && !decided_before && flow.is_none() && unusual.is_none() && over_quota.is_none() => {
             let held = match policy.flow_guard {
                 crate::flow::FlowGuard::Off => None,
-                _ => flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_ref(), true, &ctx.grant.taint, flow_acts(&ctx.grant, policy.flow_guard_acts)).await,
+                _ => flow_held(&access, m, row, pin.as_ref(), &target, &params, action, &needs, json_body.as_deref(), true, &ctx.grant.taint, flow_acts(&ctx.grant, policy.flow_guard_acts)).await,
             };
             match held {
                 Some((why, true)) => {
@@ -2446,6 +2446,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         }
         _ => None,
     };
+    // What it was decided by isn't needed any more, and the route may take its time.
+    drop((json_body, asked_args));
     let resp = next.run(Request::from_parts(parts, body)).await;
     let status = resp.status();
     ctx.outcome = resp.extensions().get::<roll_auth::Outcome>().and_then(|o| o.code()).map(str::to_string);
