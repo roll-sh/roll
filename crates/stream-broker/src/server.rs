@@ -334,7 +334,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
                     session.lease = Some(lease);
                     session.pinned = true;
                 }
-                Reached::Owner(mut owner) => {
+                Reached::Owner(node, mut owner) => {
                     let _ = tx.send(Out::Detach).await;
                     drop(tx);
                     let Ok(Some(w)) = writer.await else { return };
@@ -343,7 +343,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
                     first.put_slice(&raw);
                     first.put_slice(reader.buffer());
                     let mut io = reader.into_inner().unsplit(w.into_inner());
-                    debug!(%peer, stream = %stream.id, "splicing the connection to the stream's owner");
+                    debug!(%peer, stream = %stream.id, to = %node.id, "splicing the connection to the stream's owner");
                     // From the first byte on the connection is this owner's: when that fails it closes, and nothing is sent to another.
                     let spliced = async {
                         owner.write_all(&first).await?;
@@ -351,7 +351,7 @@ async fn run<S: Io>(b: Arc<Broker>, io: S, peer: SocketAddr, tls: bool, advertis
                         tokio::io::copy_bidirectional(&mut io, &mut owner).await
                     };
                     if let Err(e) = spliced.await {
-                        debug!(%peer, stream = %stream.id, error = %e, "a spliced connection ended with an error");
+                        debug!(%peer, stream = %stream.id, to = %node.id, error = %e, "a spliced connection ended with an error");
                     }
                     return;
                 }

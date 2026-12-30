@@ -89,6 +89,16 @@ async fn handle(s: AppState, req: Request, guard: Guard) -> Response {
         let mut r = Response::new(Body::from_stream(stream));
         r.headers_mut().insert("content-type", HeaderValue::from_static("text/event-stream"));
         r
+    } else if path.ends_with("/tail") {
+        // It goes on for good, and has nothing to say for now.
+        let stream = futures::stream::iter([Ok::<_, std::convert::Infallible>(Bytes::from("first"))]).chain(futures::stream::pending());
+        Response::new(Body::from_stream(stream))
+    } else if path.ends_with("/waits") {
+        // Only a answers.
+        if me != "a" {
+            std::future::pending::<()>().await;
+        }
+        "answered".into_response()
     } else if path.ends_with("/ws") {
         // An upgrade (a WebSocket, or any protocol): switch, then echo every byte back.
         let mut req = req;
@@ -152,7 +162,41 @@ async fn looping(State(s): State<AppState>, req: Request) -> Response {
 async fn start(env: &Env, id: &str) -> TestNode {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let cfg = env.scaled(ClusterConfig::for_tests(id, format!("http://{addr}"), SECRET));
+    start_at(env, id, listener, addr, |_| {}).await
+}
+
+/// A node behind something that can fall silent, like a machine that dies: it accepts nothing then, passes nothing on and closes
+/// nothing.
+async fn start_mutable(env: &Env, id: &str) -> (TestNode, tokio::sync::watch::Sender<bool>) {
+    let (listener, door) = (tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let (to, addr) = (listener.local_addr().unwrap(), door.local_addr().unwrap());
+    let (silent, hears) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let falls_silent = |mut hears: tokio::sync::watch::Receiver<bool>| async move {
+            let _ = hears.wait_for(|silent| *silent).await;
+        };
+        loop {
+            let mut from = tokio::select! {
+                c = door.accept() => c.unwrap().0,
+                () = falls_silent(hears.clone()) => return std::future::pending::<()>().await,
+            };
+            let silent = falls_silent(hears.clone());
+            tokio::spawn(async move {
+                let mut there = tokio::net::TcpStream::connect(to).await.unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut from, &mut there) => {}
+                    () = silent => std::future::pending().await,
+                }
+            });
+        }
+    });
+    (start_at(env, id, listener, addr, |_| {}).await, silent)
+}
+
+/// `addr`: where it says it is.
+async fn start_at(env: &Env, id: &str, listener: tokio::net::TcpListener, addr: SocketAddr, set: impl FnOnce(&mut ClusterConfig)) -> TestNode {
+    let mut cfg = env.scaled(ClusterConfig::for_tests(id, format!("http://{addr}"), SECRET));
+    set(&mut cfg);
     let backend = env.backend();
     let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg).unwrap()).await.unwrap();
     let state = AppState { cluster: cluster.clone(), flaky: Arc::default(), loops: Arc::default(), peer: Arc::default() };
@@ -167,8 +211,15 @@ async fn start(env: &Env, id: &str) -> TestNode {
 }
 
 async fn pair(name: &str) -> (Env, TestNode, TestNode) {
+    pair_with(name, |_| {}).await
+}
+
+/// `set`: for node a.
+async fn pair_with(name: &str, set: impl FnOnce(&mut ClusterConfig)) -> (Env, TestNode, TestNode) {
     let env = Env::new(Kind::Memory, name).unwrap();
-    let a = start(&env, "a").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let a = start_at(&env, "a", listener, addr, set).await;
     let b = start(&env, "b").await;
     let _ = a.peer.set(b.cluster.node());
     let _ = b.peer.set(a.cluster.node());
@@ -233,6 +284,25 @@ async fn forwards_methods_headers_and_queries_to_the_owner() {
 
 fn pattern(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect()
+}
+
+/// A node that has no room to keep a request's body passes it on all the same, once: when the owner can't serve it just then, that's
+/// the answer. One without a body needs no room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_without_room_goes_once() {
+    let (_env, a, _b) = pair_with("fwd_room", |c| c.keep = 1000).await;
+    let key = key_for(&["a", "b"], "b", "repo");
+    let http = client();
+    let post = |path: &str, body: Vec<u8>| http.post(a.url(&format!("/r/{key}/{path}"))).body(body).send();
+    let data = pattern(100_000);
+    let resp = post("upload", data.clone()).await.unwrap();
+    assert_eq!((resp.status(), resp.headers()["x-echo-node"].to_str().unwrap()), (StatusCode::OK, "b"));
+    assert!(resp.bytes().await.unwrap() == data, "it arrives whole");
+    // (The first of these is told "unavailable", and the next one is served.)
+    assert_eq!(post("flaky", data).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let (_env, a, _b) = pair_with("fwd_no_body", |c| c.keep = 0).await;
+    assert_eq!(client().get(a.url(&format!("/r/{key}/flaky"))).send().await.unwrap().text().await.unwrap(), "ok 0 bytes");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -484,4 +554,63 @@ async fn rejects_unsigned_and_tampered_internal_requests() {
     assert_eq!(resp.text().await.unwrap(), "b");
     assert_eq!(a.cluster.ping(&b.cluster.node()).await.unwrap(), "b");
     assert_eq!(b.cluster.ping(&a.cluster.node()).await.unwrap(), "a");
+}
+
+/// The owner's machine dies without a word while requests forwarded to it are open. None is left hanging: a WebSocket and an answer
+/// that is still coming end, a request that may have run fails (a POST, also one that asks for an upgrade), and one that may be
+/// sent again runs on the next owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_forwarded_waits_for_a_node_that_is_gone() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = Env::new(Kind::Memory, "fwd_gone").unwrap();
+    let a = start(&env, "a").await;
+    let (b, silent) = start_mutable(&env, "b").await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while a.cluster.nodes().len() != 2 || b.cluster.nodes().len() != 2 {
+        assert!(Instant::now() < deadline, "they never saw each other");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let key = key_for(&["a", "b"], "b", "gone");
+    let mut ws = tokio::net::TcpStream::connect(a.addr).await.unwrap();
+    ws.write_all(format!("GET /r/{key}/ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n").as_bytes()).await.unwrap();
+    assert!(read_head(&mut ws).await.starts_with("http/1.1 101"));
+    ws.write_all(b"x").await.unwrap();
+    assert_eq!(ws.read_u8().await.unwrap(), b'x');
+    let mut tail = client().get(a.url(&format!("/r/{key}/tail"))).send().await.unwrap().bytes_stream();
+    assert_eq!(tail.next().await.unwrap().unwrap(), "first");
+    // (Whatever asks for an upgrade is sent on a connection of its own.)
+    let mut upgrade = tokio::net::TcpStream::connect(a.addr).await.unwrap();
+    upgrade.write_all(format!("POST /r/{key}/waits HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n").as_bytes()).await.unwrap();
+    // One that asks for an upgrade and gets an ordinary answer, which goes on coming.
+    let mut refused = tokio::net::TcpStream::connect(a.addr).await.unwrap();
+    refused.write_all(format!("GET /r/{key}/tail HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n").as_bytes()).await.unwrap();
+    assert!(read_head(&mut refused).await.starts_with("http/1.1 200"));
+    let mut came = vec![];
+    while !came.ends_with(b"first\r\n") {
+        came.push(refused.read_u8().await.unwrap());
+    }
+    let [get, post] = [Method::GET, Method::POST].map(|m| tokio::spawn(client().request(m, a.url(&format!("/r/{key}/waits"))).send()));
+
+    // While it is there, however long they take, all go on.
+    let cfg = a.cluster.config();
+    tokio::time::sleep(cfg.lease_ttl * 2 + Duration::from_secs(2)).await;
+    assert!(!get.is_finished() && !post.is_finished());
+    assert!(tokio::time::timeout(Duration::from_millis(100), refused.read_u8()).await.is_err());
+    ws.write_all(b"y").await.unwrap();
+    assert_eq!(ws.read_u8().await.unwrap(), b'y');
+
+    silent.send_replace(true);
+    b.cluster.fault_kill();
+    let ends = async {
+        assert!(!matches!(ws.read(&mut [0; 9]).await, Ok(n) if n > 0));
+        assert!(tail.next().await.is_none_or(|more| more.is_err()));
+        assert!(!matches!(refused.read(&mut [0; 9]).await, Ok(n) if n > 0), "nothing more comes, and no end of the answer");
+        let (get, post) = (get.await.unwrap().unwrap(), post.await.unwrap().unwrap());
+        assert_eq!((get.status(), post.status()), (StatusCode::OK, StatusCode::BAD_GATEWAY));
+        assert!(post.headers().contains_key(roll_cluster::FORWARD_FAILED));
+        assert_eq!(get.text().await.unwrap(), "answered");
+        let head = read_head(&mut upgrade).await;
+        assert!(head.starts_with("http/1.1 502") && head.contains(roll_cluster::FORWARD_FAILED), "{head}");
+    };
+    tokio::time::timeout(Duration::from_secs(20), ends).await.expect("something still waits for it");
 }

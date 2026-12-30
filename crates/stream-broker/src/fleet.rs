@@ -254,8 +254,8 @@ pub enum Routed {
 /// Where a client's connection for a stream goes on.
 pub enum Reached {
     Here(Lease),
-    /// At its owner: the open connection there, on which nothing was sent yet.
-    Owner(Box<dyn Io>),
+    /// At its owner, this node: the open connection there, on which nothing was sent yet.
+    Owner(Node, Box<dyn Io>),
     /// No owner took it within [`RIDE_OUT`].
     Nowhere,
 }
@@ -290,7 +290,10 @@ impl Broker {
                 Routed::Unavailable => return Reached::Nowhere,
             };
             match self.fleet().splicer.connect(&node, hop.clone()).await {
-                Ok(owner) => return Reached::Owner(Box::new(cluster.attach(&node.url, owner))),
+                Ok(owner) => {
+                    let owner = cluster.attach(&node.url, owner);
+                    return Reached::Owner(node, Box::new(owner));
+                }
                 Err(e) => debug!(stream = %stream.id, to = %node.id, error = %e, "the stream's owner didn't take a connection; asking again who it is"),
             }
             cluster.forget(&key(&stream.id));

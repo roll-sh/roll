@@ -271,6 +271,7 @@ pub(super) fn given(c: &Call, s: String, env: &mut Env) -> Result<Value> {
 /// for it.
 pub(super) fn too_long(c: &Call, len: usize, env: &mut Env) -> Result<bool> {
     if len <= env.max_allowed_packet {
+        env.work.makes(len)?;
         env.work.build(len)?;
         return Ok(false);
     }
@@ -699,18 +700,12 @@ fn export_set(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {
     let sep = if a.len() > 3 { text(c, a, 3, env)? } else { c.collation.charset().encode(",").into() };
     let n = if a.len() > 4 { int(c, a, 4, env)? } else { 64 };
     let n = if (0..=64).contains(&n) { n } else { 64 };
-    let one = on.len().max(off.len()) + sep.len();
-    if too_long(c, one * n as usize, env)? {
+    // Refused by what it could be: the longer one everywhere.
+    if too_long(c, on.len().max(off.len()) * n as usize + sep.len() * (n as usize).saturating_sub(1), env)? {
         return Ok(Value::Null);
     }
-    let mut out = Vec::new();
-    for i in 0..n {
-        if i > 0 {
-            out.extend_from_slice(&sep);
-        }
-        out.extend_from_slice(if bits >> i & 1 == 1 { &on } else { &off });
-    }
-    Ok(Value::bytes(out))
+    let pieces: Vec<&[u8]> = (0..n).map(|i| if bits >> i & 1 == 1 { &on[..] } else { &off[..] }).collect();
+    Ok(Value::bytes(pieces.join(&sep[..])))
 }
 
 fn quote(c: &Call, a: &[Value], env: &mut Env) -> Result<Value> {

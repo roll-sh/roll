@@ -47,6 +47,11 @@ pub struct ClusterConfig {
     /// Request bodies up to this size are buffered when forwarding, so a forward can be retried
     /// once (4 MiB). Larger or unsized bodies stream, with a single attempt.
     pub forward_buffer: usize,
+    /// How many bytes of such bodies, and of those that wait for a key's next owner, this node keeps at
+    /// once (48 MiB). A request that finds no room is sent once: also when its connection closes before
+    /// an answer, which another would be sent again for. Storage has a room of its own beside this one
+    /// (`s3_server`'s `NodeConfig::keep`), so a node may hold both amounts.
+    pub keep: usize,
     /// Connect timeout for forwarded requests (2 s).
     pub connect_timeout: Duration,
     /// The longest a forwarder waits before its one retry (1 s).
@@ -76,6 +81,7 @@ impl std::fmt::Debug for ClusterConfig {
             .field("handoff_timeout", &self.handoff_timeout)
             .field("remote_cache_ttl", &self.remote_cache_ttl)
             .field("forward_buffer", &self.forward_buffer)
+            .field("keep", &self.keep)
             .field("connect_timeout", &self.connect_timeout)
             .field("max_retry_wait", &self.max_retry_wait)
             .field("held", &self.held)
@@ -107,6 +113,7 @@ impl ClusterConfig {
             handoff_timeout: ms(30_000),
             remote_cache_ttl: ms(1000),
             forward_buffer: 4 << 20,
+            keep: 48 << 20,
             connect_timeout: ms(2000),
             max_retry_wait: ms(1000),
             held: false,

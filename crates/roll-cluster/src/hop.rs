@@ -1,5 +1,5 @@
 //! A client's connection that this node passes on to the owner of what it's for (`roll_edge::splice`): the
-//! products open the hop, and this is what they share around it.
+//! products open the hop, and this is what they share around it. Forwarded requests go by the same (`forward.rs`).
 //!
 //! A machine that dies says nothing. What was on its way to it the kernel sends again for a quarter of an hour, and a
 //! connection on which nobody says anything stays for good. The cluster knows sooner: the node's heartbeats stop, and
@@ -8,7 +8,9 @@
 //! order is no member any more, and still carries what it has until it ends.)
 
 use crate::cluster::{Cluster, Inner};
-use bytes::BytesMut;
+use axum::body::{Body, HttpBody};
+use bytes::{Bytes, BytesMut};
+use hyper::body::{Frame, SizeHint};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::future::Future;
@@ -80,14 +82,35 @@ impl Inner {
     }
 }
 
+/// A request that is answered sooner than this needs nobody to look after the node that answers it.
+const SOON: Duration = Duration::from_secs(2);
+
+impl Inner {
+    /// Returns once the node at `url` is gone, as [`Cluster::attach`] says it. It isn't looked after at first: most of what
+    /// is asked of a node is over by then.
+    pub(crate) fn gone(self: &Arc<Self>, url: &str) -> impl Future<Output = ()> + Send + 'static {
+        let (inner, url) = (Arc::downgrade(self), url.to_string());
+        async move {
+            tokio::time::sleep(SOON).await;
+            let Some(node) = inner.upgrade().map(|inner| inner.look_after(&url)) else { return std::future::pending().await };
+            let mut hears = node.subscribe();
+            let _ = hears.wait_for(|gone| *gone).await;
+        }
+    }
+
+    pub(crate) fn attach<S>(self: &Arc<Self>, url: &str, io: S) -> Attached<S> {
+        let node = self.look_after(url);
+        let mut hears = node.subscribe();
+        let gone = Box::pin(async move { _ = hears.wait_for(|gone| *gone).await });
+        Attached { io, node, gone }
+    }
+}
+
 impl Cluster {
     /// `io`, a stream to the node at `url`: it fails once that node is gone, whatever is on its way. That is when it has been no
     /// member and hasn't answered for about a lease.
     pub fn attach<S>(&self, url: &str, io: S) -> Attached<S> {
-        let node = self.inner.look_after(url);
-        let mut hears = node.subscribe();
-        let gone = Box::pin(async move { _ = hears.wait_for(|gone| *gone).await });
-        Attached { io, node, gone }
+        self.inner.attach(url, io)
     }
 }
 
@@ -99,8 +122,40 @@ pub struct Attached<S> {
     gone: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
+/// An answer from another node: it fails once that node is gone, or whoever reads it would wait for more of it for good.
+struct Answer {
+    body: Body,
+    gone: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+/// `body`, an [`Answer`] of a node about which `gone` returns when it is.
+pub(crate) fn answer(body: Body, gone: impl Future<Output = ()> + Send + 'static) -> Body {
+    Body::new(Answer { body, gone: Some(Box::pin(gone)) })
+}
+
+impl HttpBody for Answer {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        match Pin::new(&mut self.body).poll_frame(cx) {
+            Poll::Pending if self.gone.as_mut().is_none_or(|gone| gone.as_mut().poll(cx).is_ready()) => {
+                self.gone = None;
+                Poll::Ready(Some(Err(axum::Error::new(lost()))))
+            }
+            r => r,
+        }
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
 fn lost() -> io::Error {
-    io::Error::new(io::ErrorKind::ConnectionAborted, "the node this connection was passed on to is gone")
+    io::Error::new(io::ErrorKind::ConnectionAborted, "the node this was passed on to is gone")
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Attached<S> {

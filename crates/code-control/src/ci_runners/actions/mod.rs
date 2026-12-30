@@ -28,6 +28,7 @@ use super::hosted::Backend;
 use crate::Code;
 use crate::agents::sandbox::SandboxBackend;
 use crate::agents::sandbox::machines::{MachinesConfig, Purpose};
+use crate::model::Owner;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -44,6 +45,8 @@ pub struct ActionsConfig {
     /// Where the cache's bytes are, `None` for roll code's own store. Machines read and write them
     /// there directly: a store that charges for what leaves it charges for every restore.
     pub cache: Option<CacheStore>,
+    /// The only owners it's there for, by name; `None` for everyone.
+    pub only: Option<Vec<String>>,
     /// Machines kept booted for whoever has a job next, by vCPUs: a job then starts in the time
     /// GitHub takes to register a runner.
     pub spares: Vec<(u32, u32)>,
@@ -64,13 +67,14 @@ impl std::fmt::Debug for CacheStore {
 
 impl ActionsConfig {
     pub fn new(backend: Backend, api: String) -> ActionsConfig {
-        ActionsConfig { backend, api, cache: None, spares: Vec::new(), tick: Duration::from_secs(5), timing: gh_scaleset::Timing::default() }
+        ActionsConfig { backend, api, cache: None, only: None, spares: Vec::new(), tick: Duration::from_secs(5), timing: gh_scaleset::Timing::default() }
     }
 
     /// `ROLL_CI_ACTIONS_IMAGE` (the image with GitHub's runner, pinned by digest) turns it on, with a
     /// key of its own at the machines service (`ROLL_CI_ACTIONS_API_KEY`) and `ROLL_CI_MACHINES_ROLL_URL`.
     /// `ROLL_CI_ACTIONS_SPARES` is `2:20,4:5` for twenty 2 vCPU machines and five 4 vCPU ones kept
-    /// booted. `ROLL_CI_CACHE_BUCKET` with `_ENDPOINT`, `_REGION`, `_ACCESS_KEY_ID` and
+    /// booted. `ROLL_CI_ACTIONS_OWNERS` (`acme,roll`) keeps it to those owners while it's tried: to
+    /// everyone else it's off. `ROLL_CI_CACHE_BUCKET` with `_ENDPOINT`, `_REGION`, `_ACCESS_KEY_ID` and
     /// `_SECRET_ACCESS_KEY` is the cache's own store.
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<ActionsConfig>> {
         let Some(image) = get("ROLL_CI_ACTIONS_IMAGE") else { return Ok(None) };
@@ -87,6 +91,7 @@ impl ActionsConfig {
             let store = pg_storage::StorageConfig::S3 { bucket, region: get("ROLL_CI_CACHE_REGION"), endpoint: get("ROLL_CI_CACHE_ENDPOINT"), prefix: None };
             cfg.cache = Some(CacheStore(pg_storage::Objects::with_key(&store, &need("ROLL_CI_CACHE_ACCESS_KEY_ID")?, &need("ROLL_CI_CACHE_SECRET_ACCESS_KEY")?)?));
         }
+        cfg.only = get("ROLL_CI_ACTIONS_OWNERS").map(|names| names.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect());
         for s in get("ROLL_CI_ACTIONS_SPARES").iter().flat_map(|s| s.split(',')) {
             let (vcpus, n) = s.trim().split_once(':').and_then(|(v, n)| Some((v.parse().ok()?, n.parse().ok()?))).ok_or_else(|| anyhow::anyhow!("ROLL_CI_ACTIONS_SPARES: {s:?} isn't <vCPUs>:<machines>"))?;
             anyhow::ensure!(SIZES.iter().any(|(_, size)| *size == vcpus), "ROLL_CI_ACTIONS_SPARES: no size has {vcpus} vCPUs");
@@ -141,5 +146,16 @@ impl Code {
             _ if self.ai.sealer.is_none() => Some("this server has no ROLL_SECRET_KEY"),
             _ => None,
         }
+    }
+
+    /// Why `o` can't have GitHub Actions on roll: the server can't, or it isn't open to them yet.
+    pub(crate) fn actions_off_for(&self, o: &Owner) -> Option<&'static str> {
+        self.actions_missing().or_else(|| (!self.actions_open_to(std::slice::from_ref(o))).then_some("GitHub Actions on roll isn't open to everyone yet"))
+    }
+
+    /// Whether it's open to any of `owners`.
+    fn actions_open_to(&self, owners: &[Owner]) -> bool {
+        let only = self.config.ci_actions.as_ref().and_then(|c| c.only.as_ref());
+        only.is_none_or(|only| owners.iter().any(|o| only.iter().any(|n| n.eq_ignore_ascii_case(&o.name))))
     }
 }

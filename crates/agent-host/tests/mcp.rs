@@ -968,6 +968,8 @@ async fn a_bots_turn_starts_agents_that_end_with_it() {
         // The relay's decision: the bot's own sandbox (a lead's here: none given).
         runtime_mode: (!lead).then_some(RuntimeMode::FullAccess),
         turn: None,
+        sealed: false,
+        unattended: false,
     };
     let Reply::BotStarted { id, .. } = w.run(start(false)).await else { panic!("the bot's turn didn't start") };
     let bot = ThreadId(id);
@@ -1096,6 +1098,8 @@ async fn a_persons_fork_of_a_bots_turn_leaves_the_checkouts_config_out() {
         private_to: None,
         runtime_mode: None,
         turn: None,
+        sealed: false,
+        unattended: false,
     };
     let Reply::BotStarted { id, .. } = w.run(start).await else { panic!("the bot's turn didn't start") };
     let bot = ThreadId(id);

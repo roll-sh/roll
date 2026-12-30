@@ -533,7 +533,8 @@ fn git_kind(out: &str) -> String {
         "connect".into()
     } else if let Some(i) = out.find("returned error: ") {
         out[i + 16..].chars().take(3).collect()
-    } else if out.contains("timed out") {
+    } else if out.contains("timed out") || out.contains("Operation too slow") {
+        // (The second is `http.lowSpeedTime` running out.)
         "timeout".into()
     } else if ["SSL", "TLS", "unexpected eof", "Empty reply", "Recv failure", "reset", "RPC failed", "remote end hung up", "early EOF"].iter().any(|s| out.contains(s)) {
         "closed".into()
@@ -830,22 +831,22 @@ struct RedisState {
     acks: Mutex<Vec<(String, String)>>,
 }
 
-/// One command on a shared connection (reconnecting first if it dropped), as one attempt.
+/// One command on a shared connection (reconnecting first if it dropped), as one attempt. Replies carry no
+/// id, only their order: the connection goes back only after a whole reply, so an attempt that was given up
+/// on takes it along, and the next command can't read the reply to this one.
 async fn redis_attempt(w: &World, r: &RedisState, conn: &tokio::sync::Mutex<Option<Resp>>, args: &[&[u8]]) -> Result<Reply, String> {
     let mut g = conn.lock().await;
-    if g.is_none() {
-        *g = Some(Resp::connect(w, r).await?);
-    }
-    match g.as_mut().unwrap().cmd(args).await {
-        Ok(Reply::Error(e)) => {
-            *g = None;
-            Err(e.split_whitespace().next().unwrap_or("ERR").to_string())
+    let mut c = match g.take() {
+        Some(c) => c,
+        None => Resp::connect(w, r).await?,
+    };
+    match c.cmd(args).await {
+        Ok(Reply::Error(e)) => Err(e.split_whitespace().next().unwrap_or("ERR").to_string()),
+        Ok(reply) => {
+            *g = Some(c);
+            Ok(reply)
         }
-        Ok(reply) => Ok(reply),
-        Err(_) => {
-            *g = None;
-            Err("closed".into())
-        }
+        Err(_) => Err("closed".into()),
     }
 }
 
@@ -2076,6 +2077,12 @@ async fn wait_healthy(w: &World, i: usize, within: Duration) -> Duration {
     }
 }
 
+/// What node `n`'s rolld calls itself in the cluster: under `rolld supervise` each of the slots that builds
+/// take turns in is a member of its own, and a node that starts, starts in the first.
+fn member(n: &str) -> String {
+    format!("{n}-a")
+}
+
 /// The leases in DynamoDB: (key, holder, free).
 async fn leases(ddb: &aws_sdk_dynamodb::Client) -> Vec<(String, String, bool)> {
     use aws_sdk_dynamodb::types::AttributeValue;
@@ -2101,7 +2108,7 @@ async fn lease_counts(ddb: &aws_sdk_dynamodb::Client) -> BTreeMap<String, Vec<St
     let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (key, holder, free) in leases(ddb).await {
         if !free && !key.starts_with("singleton:") {
-            m.entry(holder).or_default().push(key);
+            m.entry(holder.split('-').next().unwrap_or_default().to_string()).or_default().push(key);
         }
     }
     m
@@ -2110,12 +2117,13 @@ async fn lease_counts(ddb: &aws_sdk_dynamodb::Client) -> BTreeMap<String, Vec<St
 /// Tenant leases held somewhere other than where placement (rendezvous hashing over `live`) puts
 /// them: (key, holder, preferred).
 async fn misplaced(ddb: &aws_sdk_dynamodb::Client, live: &[&str]) -> Vec<(String, String, String)> {
+    let live: Vec<String> = live.iter().map(|n| member(n)).collect();
     let mut out = Vec::new();
     for (key, holder, free) in leases(ddb).await {
         if free || key.starts_with("singleton:") {
             continue;
         }
-        if let Some(want) = roll_cluster::placement::rendezvous(&key, live.iter().copied())
+        if let Some(want) = roll_cluster::placement::rendezvous(&key, live.iter().map(String::as_str))
             && want != holder
         {
             out.push((key, holder, want.to_string()));

@@ -345,6 +345,27 @@ impl Binder<'_> {
         bound
     }
 
+    /// IF and CASE, one in another too, hand on a text that was sent.
+    pub(super) fn hands_on_text(&self, e: &ast::Expr) -> bool {
+        use ast::ExprKind as A;
+        crate::walk::deeper(|| match &e.kind {
+            A::Param(n) => self.params.get(*n as usize).is_some_and(|(v, ty)| matches!(v, Value::Bytes(_)) && ty.is_string() && !ty.literal_bits),
+            A::Case { whens, otherwise, .. } => whens.iter().any(|(_, r)| self.hands_on_text(r)) || otherwise.iter().any(|e| self.hands_on_text(e)),
+            A::Func { args, .. } if expr::is_choice(e) => args.iter().skip(1).any(|e| self.hands_on_text(e)),
+            _ => false,
+        })
+    }
+
+    /// It compares two parameters, and a number was sent for one: MySQL took both for texts and prepares the statement anew, by what was sent.
+    pub(super) fn is_prepared_anew(&self, e: &ast::Expr) -> bool {
+        use ast::{BinaryOp::*, ExprKind as A};
+        let sent = |e: &ast::Expr| if let A::Param(n) = e.kind { self.params.get(n as usize) } else { None };
+        crate::walk::any(e, &mut |e| match &e.kind {
+            A::Binary { op: Eq | NullSafeEq | Ne | Lt | Le | Gt | Ge, left, right } => matches!((sent(left), sent(right)), (Some(a), Some(b)) if a.1.is_numeric() || b.1.is_numeric()),
+            _ => false,
+        })
+    }
+
     /// A condition.
     pub(super) fn truth(&mut self, e: &ast::Expr) -> Bound<Expr> {
         let e = self.expr_as(e, &whole(false))?;
@@ -357,7 +378,7 @@ impl Binder<'_> {
         if let Some(ty) = wanted {
             let calculates = self.as_sent || ty.is_string() && default.is_numeric();
             return list.iter().map(|e| {
-                let ty = if calculates { self.sent_as(e) } else { None }.unwrap_or_else(|| ty.clone());
+                let ty = if calculates { self.sent_as(e, default.is_numeric()) } else { None }.unwrap_or_else(|| ty.clone());
                 self.settle(e, ty, sits)
             }).collect();
         }
@@ -387,8 +408,9 @@ impl Binder<'_> {
         }).collect()
     }
 
-    /// What a parameter is that is calculated with where a text is wanted: what it was sent as, and a text a double.
-    fn sent_as(&self, e: &ast::Expr) -> Option<Type> {
+    /// What a parameter is where what was sent decides: that, but a text that is calculated with is a double. (What COALESCE or IF hands on stays a
+    /// text, and makes one of the quotient beside it: `COALESCE(1 / 3, '5.5')` is '0.3333'.)
+    fn sent_as(&self, e: &ast::Expr, calculates: bool) -> Option<Type> {
         let ast::ExprKind::Param(n) = e.kind else { return None };
         let (v, ty) = self.params.get(n as usize)?;
         match v {
@@ -396,7 +418,7 @@ impl Binder<'_> {
             Value::UInt(_) => Some(whole(true)),
             Value::Decimal(_) => Some(exact()),
             Value::Real(_) => Some(double()),
-            Value::Bytes(_) if ty.is_string() && !ty.literal_bits => Some(double()),
+            Value::Bytes(_) if ty.is_string() && !ty.literal_bits => Some(if calculates { double() } else { self.text_type() }),
             _ => None,
         }
     }
@@ -438,6 +460,9 @@ impl Binder<'_> {
             ("greatest" | "least" | "nullif", _) => self.open_operands(&all, wanted, text, By::Together),
             ("if", [c, a, b]) => {
                 let mut two = self.looking_later(|s| { s.sits = s.judged(Sits::Among); s.open_operands(&[a, b], wanted, text, By::Together) })?;
+                if let Some(beside_text) = self.looks_up.take() {
+                    looked_up(two.iter_mut(), beside_text, self.types.env.collation);
+                }
                 two.insert(0, self.keeping(false, |s| s.truth(c))?);
                 Ok(two)
             }
@@ -539,6 +564,22 @@ impl Binder<'_> {
         let mut bound = self.keeping(true, |s| s.expr_as(e, to))?;
         typing::with_its_digits(&mut bound);
         Ok(bound)
+    }
+}
+
+/// `SET z = IF(id > ?, ? / ?, ?) IN (SELECT …)`, where a text was sent for the last one: MySQL looks for the number with all its digits, and then
+/// compares its text. So a quotient that has more digits than it shows is nowhere among numbers, and here it becomes a text that isn't either.
+/// (But for a DOUBLE column that holds just the next number after the shown one, which no quotient is.) `beside_text`: there is one further out.
+pub(super) fn looked_up<'e>(answers: impl Iterator<Item = &'e mut Expr>, beside_text: bool, collation: mysql_types::Collation) {
+    let mut answers: Vec<_> = answers.collect();
+    if !beside_text && !answers.iter().any(|e| e.ty.is_string()) {
+        return;
+    }
+    for e in &mut answers {
+        if let ExprKind::Const(Value::Decimal(d)) = &e.kind && let Ok(shown) = d.round(e.ty.scale) && shown != *d {
+            let beside = shown.to_f64().next_up().to_string();
+            **e = typing::constant(Value::bytes(beside.clone().into_bytes()), Type::varchar(beside.len() as u32, collation));
+        }
     }
 }
 

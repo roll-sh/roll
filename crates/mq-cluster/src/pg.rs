@@ -18,6 +18,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use mq_core::meta::{Change, MetaStore};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,6 +79,7 @@ impl PgMeta {
         let created = create_schema(&client).await;
         client.batch_execute(&format!("SELECT pg_advisory_unlock({SCHEMA_LOCK})")).await?;
         created?;
+        limits(&client).await?;
         Ok(Arc::new(PgMeta { client: Mutex::new(client), hangs: AtomicBool::new(false), changed, config, tls, url: redact(url) }))
     }
 
@@ -85,7 +87,12 @@ impl PgMeta {
     async fn client(&self) -> anyhow::Result<MutexGuard<'_, Client>> {
         let mut c = self.client.lock().await;
         if c.is_closed() || self.hangs.load(Ordering::Acquire) {
-            *c = tokio::time::timeout(ANSWERS_WITHIN, open(&self.config, self.tls.as_ref(), &self.changed)).await.context("connecting to the metadata store took too long")??;
+            let opened = async {
+                let c = open(&self.config, self.tls.as_ref(), &self.changed).await?;
+                limits(&c).await?;
+                anyhow::Ok(c)
+            };
+            *c = tokio::time::timeout(ANSWERS_WITHIN, opened).await.context("connecting to the metadata store took too long")??;
             self.hangs.store(false, Ordering::Release);
             self.changed.send_modify(|n| *n = n.wrapping_add(1));
             info!(url = %self.url, "metadata connection re-established");
@@ -255,8 +262,17 @@ async fn open(config: &tokio_postgres::Config, tls: Option<&MakeRustlsConnect>, 
             client
         }
     };
-    client.batch_execute(&format!("LISTEN {CHANNEL}")).await?;
+    // (Nothing here does anything between two statements of a transaction but send the next.)
+    let (listens, alone) = futures_util::join!(async { client.batch_execute(&format!("LISTEN {CHANNEL}")).await }, code_sql::ends_alone(&client, WORKS_WITHIN));
+    listens.and(alone)?;
     Ok(client)
+}
+
+/// Nobody waits longer than this for a statement, so it doesn't run longer, nor wait for a lock. Not for the schema's steps: on many
+/// rows they take their time.
+async fn limits(client: &Client) -> anyhow::Result<()> {
+    code_sql::set_each(client, [("statement_timeout", WORKS_WITHIN), ("lock_timeout", WORKS_WITHIN)]).await?;
+    Ok(())
 }
 
 fn redact(url: &str) -> String {
@@ -328,6 +344,16 @@ impl MetaStore for PgMeta {
         let c = self.client().await?;
         let rows = self.answer(ANSWERS_WITHIN, c.query("SELECT value FROM mq.mq_meta_log WHERE kind = $1 AND key = $2 ORDER BY version", &[&kind, &key])).await?;
         Ok(rows.into_iter().map(|r| r.get(0)).collect())
+    }
+
+    async fn histories(&self, kind: &str, keys: &[String]) -> anyhow::Result<HashMap<String, Vec<Option<Value>>>> {
+        let c = self.client().await?;
+        let rows = self.answer(ANSWERS_WITHIN, c.query("SELECT key, value FROM mq.mq_meta_log WHERE kind = $1 AND key = ANY($2) ORDER BY version", &[&kind, &keys])).await?;
+        let mut all: HashMap<String, Vec<Option<Value>>> = HashMap::new();
+        for r in rows {
+            all.entry(r.get(0)).or_default().push(r.get(1));
+        }
+        Ok(all)
     }
 
     fn changed(&self) -> Option<watch::Receiver<u64>> {

@@ -323,6 +323,12 @@ impl Index {
     pub fn is_unique(&self) -> bool {
         matches!(self.kind, IndexKind::Primary | IndexKind::Unique | IndexKind::Hidden)
     }
+
+    /// It is unique by its columns. (The hidden key of a table that has no other is so by a number, and has no columns: whoever asks
+    /// whether all of them are there is told so.)
+    pub fn is_key(&self) -> bool {
+        matches!(self.kind, IndexKind::Primary | IndexKind::Unique)
+    }
 }
 
 impl Column {

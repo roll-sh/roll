@@ -43,6 +43,10 @@ What `mysql-control` decides:
   ([mysql-users.md](../databases/mysql-users.md)).
 - **Passwords are roll's own**, 170 random bits. Only `SHA256(SHA256(password))` is kept, what
   `caching_sha2_password` checks a login with, so a lost one is replaced, never read.
+- **A login that finds the catalog or the database out of reach** gets 1105 with SQLSTATE 08S01 and "try again". Connector/J
+  goes on to its next server then (with HY000 its `loadbalance` gave the error to the application in 13 to 18 of 30 connections);
+  mysql2, Go's driver and HikariCP do the same with either. A session that can't wake gets HY000 and keeps its connection.
+  HikariCP throws that away all the same, as after any 1105.
 - A branch starts with a user and password of its own and none of its parent's; a restore keeps
   today's users.
 - **Error 1030** ("Got error 168 … from storage engine") may end one query on a branch that keeps no history and whose
@@ -177,6 +181,10 @@ and as the value it becomes. It isn't copied again to be in its row: from 8 MB o
 and its commit takes one packed value at a time to object storage. To change a row takes it as it was and as it is, so one
 of more than about 40 MB can be put in and not be changed any more. With 96 MB for a database a value can have 40 MB, as a string or as a prepared statement's parameter; as hex
 (`--hex-blob`), which takes twice the text, 20 MB. A larger one is error 1041.
+Large rows take turns, also those of several databases: 40 databases that each changed two rows of 30 MB at the same moment were
+through after 3 to 7 s on four processors. With a quarter of one processor many were refused (1041, the node is busy): 26 and 27 of
+the 40 with `ALTER … ALGORITHM=COPY` and 32 with an `UPDATE` in a transaction, after 10 s or a little more, and 19 with an `UPDATE` by
+itself, after 30. (GitHub's machines, 30 December 2026.)
 
 **A dump with one row in each `INSERT`** (`--skip-extended-insert`) waits for object storage after every row, 50 ms or
 more. Load it in one transaction for each table: `(echo "SET autocommit = 0;"; cat dump.sql; echo "COMMIT;") | mysql …`.
@@ -235,6 +243,37 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
 - An index of a column's first characters (`KEY (name(5))`) changes no answer. With one, MySQL misses rows where the whole
   texts compare otherwise than what the index has of them: 'Straße' for `name = 'Strasse'`, and in a collation with
   accents 'az' for `name > 'áb'`. (A unique one is as in MySQL for `=`, and serves no range in Unicode's collations.)
+
+## What the keys of a GROUP BY decide
+
+With `ONLY_FULL_GROUP_BY`, as by default, a query may name a column that isn't in its GROUP BY where the keys decide it
+(`bind/depends.rs`): by a unique key of columns that aren't NULL, and by columns that are equal to each other or to a constant,
+in WHERE or in the condition of a join, also through views, derived tables and common tables. `SELECT o.id, c.name, SUM(o.total) FROM
+ord o JOIN cust c ON c.id = o.cust_id GROUP BY o.id` is one. What is refused in MySQL is refused here, with 1055, 1140 or 3065, but for
+a few that are right whatever the tables hold: `i + 1 + 1` with `GROUP BY i + 1` is made of the key alone. Asked by IN, ANY, ALL or EXISTS,
+a GROUP BY without an aggregate, HAVING, ROLLUP or window function is left out, as there: all rows' values count.
+
+MySQL answers any row's value for these, and here they are refused:
+
+- a text that is compared with a number or a date, or in another collation than its own: `WHERE s = 5` is true of '5' and '05'. (A number
+  column beside a text, `id = '5'`, is as good as `id = 5`.)
+- what a function other than UPPER and LOWER makes of a text in a view or a derived table: `h` with `GROUP BY s`, where `h` is `HEX(s)`.
+  In the same query `SELECT HEX(s) … GROUP BY s` is answered, as there;
+- a derived table's `RAND()` or window function beside a GROUP BY that doesn't decide it;
+- what a LATERAL derived table or a JSON_TABLE finds, or a query inside it, where that hangs on the row beside it: an aggregate, a subquery
+  in its list, whether it finds anything.
+
+These are answered there with the one value there is, and refused here:
+
+- `j BETWEEN 1 AND 1`, and `s = DATABASE()` or `s = VERSION()`, as conditions that make a column a constant;
+- a nullable unique column of a derived table that only the query around it takes no NULL of:
+  `SELECT d.j FROM (SELECT u, j FROM a) d WHERE d.u > 1 GROUP BY d.u`;
+- an outer join that is an inner one because of a condition with OR or with a calculated column (`c.x + 1 = o.y`), where a column of
+  the other side is to follow from it; and a column that is equal to a view's calculated one;
+- some columns of a LATERAL derived table where the row beside it isn't decided in full;
+- a TIMESTAMP that is equal to a date and time, in a time zone whose clock is put back.
+
+`EXISTS (SELECT DISTINCT b … LIMIT 1 OFFSET 1)` counts the different values here. MySQL leaves the DISTINCT out and counts rows.
 
 ## Collations
 
@@ -449,11 +488,15 @@ counts for both, down to 32 MB, which any database has.
     refused goes at once, so that the others get on.
   - **How long:** 10 s for each wait in the middle, not for each statement, and 40 s for all of these together; 30 s for one
     place in the queue, and 40 s for all places a statement needs, however often it is parsed again. In a transaction that
-    has locks it's 0.7 s, and 2 s for each of the others. `KILL` ends that, and
+    has changed or locked rows it's 0.7 s for each wait in the middle and 2 s for all of them, and for places 10 s in all of its
+    statements. When others wait for a row that it has locked, or for a table that it has used (`ALTER TABLE`), it is refused after
+    about 1 s in the queue: whoever has the memory may be waiting for just that. A transaction that has only read is refused after
+    about 5 s when somebody waits for a table that it has used, as everybody who comes to that table then waits behind them. Who has
+    LOCK TABLES' locks or one of GET_LOCK isn't refused sooner because others want those. `KILL` ends that, and
     `max_execution_time` for a query that had begun. `SHOW PROCESSLIST` says `Waiting for memory`.
   - **What isn't seen:** row locks, and what sessions and open transactions keep in other databases. Somebody in the middle
     keeps their row locks while they wait, so whoever wants such a row waits longer, by up to 10 s each time; and if who has the memory
-    waits for such a row, only the time ends it.
+    waits for such a row, only the time ends it. When it's the row of one in the queue, that takes a little over 1 s.
   - **Who is starved:** when small statements whose triggers need much come again and again, they use up what comes free, and
     a large one in the queue may never find its place. Measured with 12 connections that insert without a pause, with a
     trigger of 20,000 numbers, beside 12 that ask with lists of 100,000: about half of the large ones were refused, after 30
@@ -668,6 +711,11 @@ Laravel, Metabase, WordPress, phpMyAdmin, Connector/J and others, on small table
 `information_schema.COLUMNS`. (It was 9.3 ms before the rows of tables nobody asked about were left out.) What would
 reopen it: real statements whose planning alone takes over about 5 ms.
 
+**Joins beside MySQL's** (30 December 2026, medians of three, release build; tables of 1,000, 20,000 and 40,000 rows): SELECT and UPDATE with joins take
+0.6 to 1.3 times as long as 8.4.13, a DELETE with joins 0.8 to 3.6 times, most over three tables. A join of a dozen tables or more without any condition
+is about 20 times slower, for each row outside opens the next table anew: a DELETE over 18 tables of two rows took 17 s here and 1 s there. Neither
+gets through 60 of them (MySQL's time about doubles with every table). KILL ends that here within 0.1 s, `max_execution_time` ends a SELECT.
+
 ### What a parameter is
 
 As in MySQL a `?` has the type of what stands beside it, and the value that arrives is made one of that type, whatever a
@@ -711,6 +759,25 @@ in both.
 - **Zeros at the end of a number that goes into a text column**: of two equal numbers `GREATEST(1.5, c)` hands on another one in MySQL, `1.500000000`
   and not `1.5`; `IF(g > 1, ? / ?, w)` beside a text `w` stores a sent quotient's thirty places there and those it has here; and `n + ?` through a
   UNION stores thirty places here and those of `n` there. The number is the same.
+- **MAX over a CASE that hands on a sent text**, `INSERT INTO s (i) SELECT MAX(CASE WHEN t.id > ? THEN ? / ? ELSE ? END) FROM t GROUP BY t.g` with '0.5' for
+  the last and `i` an INT: MySQL refuses it with 1292. Here it stores what the same statement stores with its values written out.
+- **A quotient beside another choice**, each finds other rows than in MySQL (of 4,008 changes that were written to find such places):
+  - `IF(t.id > 3, IF(t.g = 1, 1 / 3, 2 / 3), '5.5') IN (SELECT …)` written out with a text further out, and with 5.5 where the change also has `… OR id = 1`.
+  - Sent, with a text for 5.5: `IF(t.id > ?, IF(t.g = ?, ? / ?, NULL), ?)`, `COALESCE(IF(t.g = ?, ? / ?, NULL), ?)` and `IF(t.id > ?, IF(…) + ?, ?)`. MySQL finds
+    no row for 1/3 there, and here those are found that show the same digits.
+  - `IF(IF(t.id > ?, ? / ?, ?) > ?, ? / ?, ? / ?) IN (SELECT d …)` over a DOUBLE.
+  - `IF(t.id > 3, 1 / 3, 5.5) IN (SELECT MAX(a / b) … GROUP BY id)`, and over `GROUP BY id HAVING …`: MySQL finds the rows with 1/3, here none.
+- **A UNION that reads the row around it, with a text sent for a branch**, `0.3333 IN (SELECT a / b FROM r WHERE r.g = t.g UNION SELECT ?)`: MySQL compares the digits
+  that `a / b` shows, and here all of them count. (With DISTINCT or GROUP BY in that branch all of them count there too.)
+- **A large quotient beside a text in a UNION**, `INSERT INTO s (v) SELECT a / b FROM r UNION SELECT 'none'` with 100000067 / 7, whose digits are more than the 16
+  characters the column has for it: MySQL cuts it to 14285723.8571428 and says nothing. Here a change is refused with 1292, and a SELECT shows the
+  same with a warning. Where the text is sent, MySQL's column has room for all of 14285723.857142857; here it's as with a written one. Still to be repaired.
+- **What the last comparison before the switch didn't cover** (`tests/compat/last_round.py`: 5,292 changes with quotients, written and with their
+  constants sent as whole numbers, texts and doubles; a LIMIT
+  not as a double, which MySQL refuses). A decimal that a driver sends as a DECIMAL was only asked with `EXECUTE … USING`: beside a text
+  or a whole number in IF or COALESCE, MySQL's answer hangs on how it was sent. Not in it either: tables of a few rows, several such conditions in
+  one statement, row values, window functions and HAVING in the subquery, stored programs, and a prepared statement that runs again with values of
+  another type.
 
 **The digits of a quotient.** `1 / 3` shows 0.3333 and is 0.333333333. What MySQL writes into a table of its own on the way has the
 digits its column shows, and everything else has all of them; so has it here (`digits.rs`; the table of 8.4.13's answers is
@@ -726,7 +793,7 @@ digits its column shows, and everything else has all of them; so has it here (`d
 - ORDER BY and window functions sort by the shown digits, also in `DELETE … ORDER BY a / b LIMIT 1`: of 1/3 and 333333/1000000, which both
   show 0.333333, the next key of the order decides which goes. (A DOUBLE sorts by all its digits.)
 - What a subquery finds is such a table too: `x IN (SELECT a / b …)`, `= ANY`, NOT IN, `<> ALL` and EXISTS compare the digits it shows,
-  and those with all the digits of `x` (`tests/compat/sql/query/found_by_subqueries.sql`). Six things differ from that:
+  and those with all the digits of `x` (`tests/compat/sql/query/found_by_subqueries.sql`). Eleven things differ from that:
   - A SELECT with IN or EXISTS as a condition of WHERE by itself compares the shown digits of both: `WHERE a / b IN (SELECT c / d …)` finds
     1/3 among 1/3, and 333333/1000000 too. (Not where the subquery has them from a derived table with a LIMIT, DISTINCT or UNION.)
   - UPDATE and DELETE with an ORDER BY or a LIMIT compare all digits of both, but those of a derived table in the subquery as they show.
@@ -738,6 +805,19 @@ digits its column shows, and everything else has all of them; so has it here (`d
     found where 1/3 is, and 0.333333333 is. (In the select list, and out of a derived table with a LIMIT, the subquery's are as they show.)
   - Where the subquery's WHERE gives a whole unique key of a table in it, by constants or the row around it, it is joined: `WHERE a / b IN
     (SELECT c / d FROM r WHERE r.id = t.r)` compares all digits of both, in every statement. (Not with NOT IN and NOT EXISTS.)
+  - `= ALL`, `<> ANY` and the orderings (`<= ALL`, `> ANY`) compare all digits of both, DISTINCT or GROUP BY without an aggregate in the subquery
+    or not. An ordering as a condition over a UNION goes by the digits that show.
+  - A constant with IN or `= ANY` beside a derived table: `1 / 3 IN (SELECT x FROM (SELECT DISTINCT a / b x …) y)` compares all digits, also of one
+    with GROUP BY or a UNION of DECIMALs. Not of one with a LIMIT, a window function or an aggregate of groups, and not in an UPDATE or DELETE
+    with an ORDER BY or a LIMIT.
+  - `SET z = IF(id > ?, ? / ?, ?) IN (SELECT …)`, sent 1, 3 and '5.5': a quotient that has more digits than it shows is nowhere among numbers, where IF or
+    CASE hands it on beside a text, as a value and over a subquery that doesn't read the row around it. 1/2 is found, and 1/3 isn't.
+    The text may stand further out, `IF(id > ?, IF(id > ?, ? / ?, ? / ?), ?)`.
+  - A UNION with a branch that was itself sent, `? / ? <= ALL (SELECT DISTINCT a / b FROM r UNION SELECT ?)`: with a text, a decimal or a double for it an
+    ordering compares all digits too, and with a whole number the shown ones, as if it were written (where the UNION reads no
+    row around it: see above).
+  - `IF(id > 0, 1 / 3, 5.5) NOT IN (SELECT …)` of an UPDATE or DELETE without ORDER BY and LIMIT: a constant that IF, CASE, COALESCE or GREATEST hands
+    on has the digits the choice shows, 0.3333.
 
 **Two quotients that show the same digits but aren't equal**, 1/3 and 333333/1000000: which one matches can differ from MySQL, in a SELECT and
 in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always does the above:
@@ -748,6 +828,10 @@ in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always
 - A row that shows the same digits as the row just before it gets that row's answer there (NOT IN, OR, the select list, groups in the subquery).
 - A window function in the subquery of an UPDATE or DELETE with an ORDER BY or a LIMIT is refused there (1235). Here it is done.
 - `optimizer_switch` and hints such as `NO_MERGE` in a DELETE with a join change it there, and nothing here.
+- MySQL contradicts itself, and that isn't copied: `1 / 3 = ALL (SELECT a / b FROM r GROUP BY a / b HAVING COUNT(*) > 0)` and the same with `<> ANY` are
+  both false there, and so over `SELECT DISTINCT MAX(a / b) OVER ()`. Of `DELETE FROM t WHERE IF(t.id > 0, 1 / 3, 5.5) IN (SELECT a / b FROM r)` and the
+  same with NOT IN neither deletes a row where 1/3 is in r and `a` and `b` are whole numbers; so it is here too.
+- `EXISTS (SELECT 1 FROM (SELECT a / b x FROM r GROUP BY a / b) q WHERE q.x = 1 / 3)` holds there where 1/3 is in r. Here `x` has the digits that show.
 
 **An ENUM or a SET beside the numbers of a subquery**, `e IN (SELECT i …)`, is the number of its member, as in `e + 0`. Where the list above has
 all digits of both, it is the number that its text says ('7' is 7, 'x' is 0), and in EXISTS and beside what is found by a whole key always the member's. (With an index on a DECIMAL
@@ -756,6 +840,12 @@ column of the subquery MySQL refuses a change of the second kind, with 1366. Her
 **A DATE beside the whole numbers of another table**, `d IN (SELECT i FROM p)` with 20240102 in `i`: here the day is the number it is written as, in
 every statement. MySQL gives no answer one can count on: from some 30 rows on `IN` mostly finds nothing, or is refused where `d` has an index, and
 `DELETE FROM c WHERE d NOT IN (SELECT i FROM p)` deletes every row, those too that are in the list. Here it deletes those that aren't.
+
+**A number beside the texts of a subquery**, `n > ALL (SELECT v FROM s)` with '9', '10', '5e1' and '70' in `v`: MySQL contradicts itself. As a condition
+of WHERE it compares with the greatest text, '9', and finds 91 of the numbers 1 to 100. In the select list the same is true for 30 of them, as `n` is
+greater than every one of the texts as a number. Here it is the 30 in both places, and so with the other orderings: `< ANY` finds 8 there and 69 here,
+`> ANY` 90 and 91, `< ALL` 9 and 8. A DELETE or an UPDATE with such a condition therefore takes other rows than in MySQL, with `> ALL` 30, not 91. So does
+`a / b > ALL (SELECT c / d … UNION SELECT ?)` with a text sent, '5e-1' say.
 
 **Where a change does something else than in MySQL.** Of 3,866 UPDATEs and DELETEs that were written to find such places
 (`tests/compat/sql/{query,types}`), these are not copied, because MySQL itself does what is done here once the tables have more rows, or with its
@@ -778,14 +868,6 @@ own settings. They compare quotients, texts with numbers, and dates with numbers
 A query that joins on a quotient, `t JOIN r ON t.c = r.a / r.b`, depends on MySQL's plan too, and here mostly compares all digits. So does
 `SELECT id FROM m WHERE n / k IN (SELECT n / k FROM a)`, plain, with GROUP BY or out of a derived table: over tables of a few rows MySQL compares all
 digits, and here the digits that show are compared, as MySQL does it once the tables have more rows (51 queries found so far).
-
-**Still to be repaired before roll mysql is switched on**: these changes take other rows here than in MySQL.
-
-- **A constant or sent quotient inside IF, CASE, COALESCE, IFNULL or GREATEST beside a subquery**: `DELETE FROM t WHERE COALESCE(? / ?, ?) NOT IN
-  (SELECT c FROM r)`, sent 1, 3 and '5.5' (as many drivers send a decimal), deletes every row in MySQL and none here.
-- **Numbers sent as texts with `<= ALL`, `> ALL` and the like**, over a subquery that reads the outer row or under IS TRUE: `DELETE FROM t WHERE
-  ? / ? <= ALL (SELECT a / b FROM r WHERE r.g = t.g)`, sent '1' and '3', takes 500 of 1,000 rows in MySQL and 667 here.
-- **`= ALL`, `<> ANY`, `<= ALL` and the like over `SELECT DISTINCT a / b`**: MySQL compares all digits, and here those that show are compared.
 
 **Not copied**, of what is stored as another type (`tests/compat/sql/types/stored_*`): a DATE that is copied from a column straight into a
 whole number is 20240228000000 there, too large for an INT and no YEAR, though from a literal or a function it is 20240228; here it always is that. CAST of a

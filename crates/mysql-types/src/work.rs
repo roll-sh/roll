@@ -51,6 +51,8 @@ pub const LARGE: usize = 256;
 pub struct Work {
     host: Option<Arc<dyn Host>>,
     steps: usize,
+    /// The call at work is given a long text, and others got the thread before it began.
+    is_aside: bool,
     /// What the function at work took for its result.
     result: Held,
 }
@@ -86,6 +88,12 @@ impl Work {
         self.host.as_ref().map_or(Ok(()), |h| h.tick())
     }
 
+    /// A call begins: what the last one went aside for is over.
+    #[inline]
+    pub fn begins(&mut self) {
+        self.is_aside = false;
+    }
+
     /// Before a call that is given so many bytes of text, which it goes through in one piece. A megabyte takes 1 to 75 ms
     /// (`QUOTE` 15 to 25, `WEIGHT_STRING` most), and 16 a second: others have the thread meanwhile. There may only be so many long
     /// calls at once, but from there on alone it is an error to be one more.
@@ -94,6 +102,7 @@ impl Work {
         if bytes < 1 << 20 {
             return self.step(1 + bytes / 64);
         }
+        self.is_aside = true;
         if bytes < 16 << 20 {
             self.steps = 0;
             return self.host.as_ref().map_or(Ok(()), |h| h.aside_if_there_is_room());
@@ -104,6 +113,17 @@ impl Work {
 
     pub fn aside(&self) -> Result<()> {
         self.host.as_ref().map_or(Ok(()), |h| h.aside())
+    }
+
+    /// Before so many bytes are made in one piece: a text is filled or copied, a document's members are sorted. 60 MB take a tenth of a
+    /// second where memory is slow to come: others have the thread meanwhile, and it is never an error. What is made of a long text
+    /// went aside for that ([`Work::before`]), and stays the long call it is.
+    pub fn makes(&mut self, bytes: usize) -> Result<()> {
+        if self.is_aside || bytes < 4 << 20 {
+            return self.step(1 + bytes / 64);
+        }
+        self.steps = 0;
+        self.host.as_ref().map_or(Ok(()), |h| h.aside_if_there_is_room())
     }
 
     pub fn rested(&self) {

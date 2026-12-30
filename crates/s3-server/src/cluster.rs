@@ -730,6 +730,9 @@ impl StorageNode {
         };
         // The client's own time isn't the metadata's.
         deadline = deadline.map(|d| d + reading.elapsed());
+        // It has its place in `room`: a forward needs no other for the same bytes.
+        let mut parts = parts;
+        parts.extensions.insert(roll_cluster::Counted);
         loop {
             let resp = self.dispatch(surface, Request::from_parts(parts.clone(), Body::from(body.clone()))).await;
             let Some(wait) = self.again(&resp, &mut deadline) else { return resp };
@@ -748,7 +751,7 @@ impl StorageNode {
             Some(w) => w,
             // Two nodes disagreeing for a moment about where the metadata belongs.
             None if resp.status() == StatusCode::LOOP_DETECTED => {
-                self.cluster.forget(KEY);
+                self.cluster.forget_now(KEY);
                 Duration::from_millis(50)
             }
             None => return None,
@@ -852,7 +855,7 @@ impl StorageNode {
             && let Ok(Route::Forward(n)) = self.cluster.route_async(KEY).await
             && n.id == from
         {
-            self.cluster.forget(KEY);
+            self.cluster.forget_now(KEY);
             return true;
         }
         false

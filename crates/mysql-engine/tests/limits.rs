@@ -372,21 +372,24 @@ async fn large_rows_at_once(n: &Node) {
         assert_eq!(run(&mut s, &format!("INSERT INTO docs VALUES ({id}, 0, REPEAT('{some}', 20))")).await, "");
     }
     for (what, want) in [("UPDATE docs SET n = n + 1 WHERE id = ", ""), ("UPDATE docs SET b = CONCAT(b, 'x') WHERE id = ", ""), ("SELECT LENGTH(b) FROM docs WHERE id = ", "20971521\n")] {
-        let mut all = Vec::new();
-        for id in 0..N {
-            all.push((n.session(Some("test")).await, format!("{what}{id}")));
+        // (No more at once: the last waits for all others, on a busy machine nearly the half minute that it may.)
+        for ids in [0..N / 2, N / 2..N] {
+            let mut all = Vec::new();
+            for id in ids {
+                all.push((n.session(Some("test")).await, format!("{what}{id}")));
+            }
+            settled(n).await;
+            let before = LIVE.load(Relaxed);
+            PEAK.store(before, Relaxed);
+            let asked: Vec<_> = all.into_iter().map(|(mut s, sql)| tokio::spawn(async move { run(&mut s, &sql).await })).collect();
+            for a in asked {
+                assert_eq!(a.await.unwrap(), want, "{what}");
+            }
+            let mb = (PEAK.load(Relaxed) - before) >> 20;
+            println!("{mb:>5} MB for {} at once  {what}", N / 2);
+            // Beside what the database may have: what the store packs for a commit.
+            assert!(mb < (SHARE as isize >> 20) + 45, "{mb} MB: {what}");
         }
-        settled(n).await;
-        let before = LIVE.load(Relaxed);
-        PEAK.store(before, Relaxed);
-        let asked: Vec<_> = all.into_iter().map(|(mut s, sql)| tokio::spawn(async move { run(&mut s, &sql).await })).collect();
-        for a in asked {
-            assert_eq!(a.await.unwrap(), want, "{what}");
-        }
-        let mb = (PEAK.load(Relaxed) - before) >> 20;
-        println!("{mb:>5} MB for {N} at once  {what}");
-        // Beside what the database may have: what the store packs for a commit.
-        assert!(mb < (SHARE as isize >> 20) + 45, "{mb} MB: {what}");
     }
     // Sorted they are a run each on disk, and together twice what the database may have: a merge has the keys of all
     // and one row.

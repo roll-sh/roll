@@ -8,6 +8,7 @@
 //! keys, then the aggregates, in the order they were met.
 
 pub mod change;
+pub mod depends;
 mod expr;
 mod grown;
 mod json;
@@ -230,8 +231,14 @@ pub struct Binder<'a> {
     skipped: bool,
     /// What is open is calculated with as it was sent, whatever is wanted ([`Binder::expr_as_sent`]).
     as_sent: bool,
+    /// What IF or CASE hands on is looked up among what a subquery found ([`params::looked_up`]), and whether a text was sent for any of it.
+    looks_up: Option<bool>,
+    /// What is bound is wanted as a value, not as a condition or a part of one.
+    valued: bool,
     /// Where the next SELECT's items go.
     goes_into: GoesInto,
+    /// So do those of its derived tables and WITH's, on the way there. (One that is written down has the digits of its type all the same.)
+    through: bool,
     /// The statement changes rows, and how. And so many subqueries of expressions stand around what is bound now.
     changes: Option<Privileges>,
     asked: usize,
@@ -241,6 +248,8 @@ pub struct Binder<'a> {
     stands: Stands,
     /// The groups of the next SELECT are written nowhere: [`digits::with_all`].
     unwritten: bool,
+    /// Of the next SELECT, or the next set operation's, it is only asked which values there are: IN, ANY, ALL and EXISTS.
+    which: bool,
     /// The next SELECT is an EXISTS's that stands so in WHERE: [`digits::of_exists`].
     exists: Stands,
     /// What MySQL would say at prepare of each parameter.
@@ -346,6 +355,11 @@ struct Block {
     gathers: bool,
     otherwise: bool,
     unmerged: Vec<String>,
+    /// Conditions with a constant that was sent, or is a variable's value: [`depends`].
+    sent: Vec<Expr>,
+    /// The slots of an input row that the groups' keys decide, and the rules of its query as a table.
+    decided: Vec<bool>,
+    rules: Option<Arc<depends::Rules>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -419,7 +433,7 @@ impl<'a> Binder<'a> {
     }
 
     pub fn new(settings: Settings<'a>, relations: &'a Relations, params: &'a [(Value, Type)]) -> Binder<'a> {
-        Binder { settings, types: Typing { env: settings.env, kept: false }, relations, params, given: None, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, as_sent: false, goes_into: GoesInto::default(), changes: None, asked: 0, row_by_row: false, stands: Stands::Within, unwritten: false, exists: Stands::Within, described: BTreeMap::new(), timed: false, unfit: false, anew: false, turned: false, first: None, grouped: Default::default(), assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
+        Binder { settings, types: Typing { env: settings.env, kept: false }, relations, params, given: None, blocks: Vec::new(), work: settings.env.work.clone(), shapes: HashMap::new(), ctes: Vec::new(), missing: Vec::new(), views: 0, above: Vec::new(), copied: None, large: false, shared: false, varying: 0, varying_ctes: 0, has_params: !params.is_empty() || settings.executes == PREPARE, wanted: None, sits: params::Sits::Free, skipped: false, as_sent: false, looks_up: None, valued: false, goes_into: GoesInto::default(), through: false, changes: None, asked: 0, row_by_row: false, stands: Stands::Within, unwritten: false, which: false, exists: Stands::Within, described: BTreeMap::new(), timed: false, unfit: false, anew: false, turned: false, first: None, grouped: Default::default(), assigns: false, naming: Naming::Read, notes: BTreeMap::new(), rereads: false, regroup: None, apart: 0, reread: Vec::new(), locks: false, changing: false, optional_side: false, level: 0, rows_before: 0, resolved: None, definition: None }
     }
 
     fn block(&mut self) -> &mut Block {
@@ -628,23 +642,9 @@ impl Block {
         self.tables.iter().filter(|t| t.merged.is_none()).rfind(|t| t.first_slot <= slot).expect("a slot is a table's")
     }
 
-    /// The groups' keys decide the column: they have a whole unique key, without NULLs, of its table.
+    /// The groups' keys decide the column ([`depends`]).
     fn depends_on_keys(&self, e: &Expr) -> bool {
-        e.slots().into_iter().all(|slot| self.slot_depends(slot))
-    }
-
-    fn slot_depends(&self, slot: usize) -> bool {
-        let t = self.table_of(slot);
-        // A view's own answer isn't laid out as its table is.
-        let Some(source) = t.columns[slot - t.first_slot].source.as_ref().filter(|s| s.view.is_none()) else { return false };
-        let table = &source.table;
-        table.indexes.iter().any(|i| {
-            i.is_unique() && table.parts(i).iter().all(|p| {
-                let Some(at) = table.columns.iter().position(|c| c.id == p.column) else { return false };
-                p.prefix.is_none() && !table.columns[at].nullable
-                    && self.keys.iter().any(|k| k.kind == ExprKind::Slot(t.first_slot + at))
-            })
-        })
+        e.slots().into_iter().all(|slot| self.decided.get(slot) == Some(&true))
     }
 
     /// An input column's name in full.

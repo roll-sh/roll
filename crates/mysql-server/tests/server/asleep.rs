@@ -49,6 +49,13 @@ async fn a_database_unloads_under_its_idle_connections_and_wakes_with_a_query() 
     assert!(s.counts.opened.load(SeqCst) > opened);
     // Its ids go on where they were.
     assert_eq!(a.ask(b"\x16begin").await[1], 3);
+
+    // It can't be opened for a while: the connections stay, and nothing says that they are gone.
+    asleep(&s).await;
+    s.counts.broken.store(true, SeqCst);
+    assert_eq!(a.query("get").await.unwrap_err(), (1105, "#HY000The database couldn't be opened just now: try again".into()));
+    s.counts.broken.store(false, SeqCst);
+    assert_eq!(a.query("get").await.unwrap(), ["kept", "shop", "app", "false"]);
 }
 
 /// Sleeping costs a database nothing, so what it may leave in memory has an end.

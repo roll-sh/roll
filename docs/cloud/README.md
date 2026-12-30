@@ -272,8 +272,9 @@ when `ROLL_EDGE=1` (without it rolld is unchanged).
   the hop. Until then nothing of the client's was sent, so the product asks again who the owner
   is, for about a lease, and then closes the connection; after the first byte it is never sent
   to another. A connection that was passed on ends once the owner's node is gone
-  (`roll_cluster::Cluster::attach`: no member, and no answer from it, 11 to 14 s after it died),
-  and the client comes back. The owner hands the stream to the handler its product registered:
+  (`roll_cluster::Cluster::attach`: no member, and no answer from it, 9 to 14 s after it died),
+  and the client comes back. However many wait for an owner, a node asks the lease store for it once at
+  a time and each answer holds for a tenth of a second or a little longer (`Cluster::route_async`). The owner hands the stream to the handler its product registered:
   Postgres's (the proxy, with the endpoint as named), Redis's, CQL's and Kafka's (`kafka`:
   spliced after SASL, the tenant is the stream the connection authenticated as, the server name
   carries the `host:port` the client was told). The route is on every cluster node's internal
@@ -928,7 +929,9 @@ against it, then removes everything it created (all named `roll-cloud-e2e-*`).
   (`ROLL_CLUSTER_BACKEND=dynamodb` on DynamoDB Local, `ROLL_SYSTEM_DATABASE` on
   `postgres:18-alpine`, S3 on MinIO, `ROLL_EDGE=1` with self-signed wildcard certificates for
   `roll.localhost` and `rollsite.localhost` from `deploy/cloud/local/gen-certs.sh`,
-  `ROLL_PRODUCTS` without postgres, `ROLL_LOG_FORMAT=json`), and HAProxy in front as the NLB: TCP
+  `ROLL_PRODUCTS` without postgres, `ROLL_LOG_FORMAT=json`, `ROLL_SYSTEM_DB_CONNECTIONS=7` and
+  `ROLL_SWAP_SOURCE`, so that rolld runs under `rolld supervise`), each held to two processors as on
+  the smallest machine the template allows, and HAProxy in front as the NLB: TCP
   passthrough on every public port, PROXY protocol v2, `GET /healthz` on 7070 every second, out
   after two failures (the drain delay is 5 s to match). A fourth node is the scale-out
   (`--profile scale`). Ports are published on 127.0.0.1 and the test drives the stack from the

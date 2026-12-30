@@ -226,7 +226,7 @@ fn cases() -> Vec<Case> {
         let blocks = [("BEGIN ", "END; "), ("w: WHILE 0 DO ", "END WHILE; "), ("LOOP ", "END LOOP; "), ("IF 0 THEN SELECT 1; ELSE ", "END IF; "), ("IF 0 THEN SELECT 1; ELSEIF 1 THEN ", "END IF; "), ("BEGIN DECLARE CONTINUE HANDLER FOR NOT FOUND ", "END; "), ("CASE WHEN 1 THEN SELECT 1; ELSE ", "END CASE; ")];
         for (open, close) in blocks {
             if n <= 100_000 {
-                add(format!("a body of {open}…{close}, {n}"), vec![], vec![format!("CREATE PROCEDURE p() BEGIN {} END", around(open, "SELECT 1; ", close, n)), "CALL p()".into(), "SHOW CREATE PROCEDURE p".into()], false);
+                add(format!("a body of {open}…{close}, {n}"), vec![], vec![format!("CREATE PROCEDURE p() BEGIN {} END", around(open, if open == "LOOP " { "SIGNAL SQLSTATE '45000'; " } else { "SELECT 1; " }, close, n)), "CALL p()".into(), "SHOW CREATE PROCEDURE p".into()], false);
             }
         }
     }
@@ -297,11 +297,24 @@ async fn doubles() {
         "andor" => format!("SELECT 1{}", " AND 1 OR 0".repeat(n)),
         "case" => format!("SELECT {}", around("CASE ", "1", " WHEN 1 THEN 1 WHEN 2 THEN 2 END", n)),
         "between" => format!("SELECT {}", around("(", "id", " BETWEEN 0 AND 5)", n)).replace("SELECT ", "SELECT * FROM t WHERE "),
+        "loop" | "loop-quiet" | "loop-handler" | "loop-label" => "CALL p()".into(),
         _ => format!("SELECT {}", around("(SELECT ", "1", &format!(" {kind})"), n)),
     };
     let s = Arc::new(Server::start().await);
     let mut c = s.connect(Some("test")).await;
     c.run("CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 1), (2, 2)").await;
+    // One that never ends by itself, whatever its handlers say to being ended.
+    let body = match kind {
+        "loop" => around("LOOP ", "SET @a = (SELECT MAX(n) FROM t); ", "END LOOP; ", n),
+        "loop-quiet" => around("LOOP ", "SET @a = 1; ", "END LOOP; ", n),
+        "loop-handler" => format!("DECLARE CONTINUE HANDLER FOR SQLEXCEPTION, 1317, SQLSTATE '70100' SET @caught = 1; {}", around("LOOP ", "SET @a = (SELECT MAX(n) FROM t); ", "END LOOP; ", n)),
+        "loop-label" => format!("a: LOOP {} ITERATE a; END LOOP; ", around("IF 1 THEN ", "ITERATE a; ", "END IF; ", n)),
+        _ => String::new(),
+    };
+    if !body.is_empty() {
+        let said = c.run(&format!("CREATE PROCEDURE p() BEGIN {body} END")).await;
+        assert_eq!(said, "ok 0");
+    }
     if kind == "views" {
         c.run("CREATE VIEW w0 AS SELECT n AS a FROM t").await;
         for i in 1..=n {
@@ -348,6 +361,19 @@ async fn child() {
     }
 }
 
+/// The seconds a case may take. Some are long because they are much, and end by themselves; alone in a release build (30 Dec 2026, a
+/// machine of 4 vCPU) they took what stands beside them, and up to three times that beside three others.
+fn patience(name: &str) -> u32 {
+    match name {
+        // 229 and 486 s: some 25 statements that each make several texts of up to 64 MB, 2.5 s a statement (MySQL 8.4 takes 4.7 s).
+        "CAST(JSON_ARRAY(…) AS CHAR) 60 deep" | "CAST(JSON_ARRAY(…) AS CHAR) 127 deep" => 1_800,
+        // 12 and 24 s: a thousand tables are made first.
+        "triggers that fire triggers, 1000" | "cascades from table to table, 1000" => 180,
+        _ if std::env::var_os("RV_PATIENT").is_some() => 900,
+        _ => 60,
+    }
+}
+
 #[test]
 fn every_way() {
     let only = std::env::var("RV_ONLY").ok();
@@ -360,7 +386,7 @@ fn every_way() {
             s.spawn(|| loop {
                 let Some((n, case)) = next.lock().unwrap().next() else { return };
                 let began = Instant::now();
-                let out = Command::new("timeout").args([if std::env::var_os("RV_PATIENT").is_some() { "900" } else { "60" }]).arg(std::env::current_exe().unwrap()).args(["--exact", "child", "--nocapture"]).env("RV_CASE", n.to_string()).stdin(Stdio::null()).output().unwrap();
+                let out = Command::new("timeout").arg(patience(&case.name).to_string()).arg(std::env::current_exe().unwrap()).args(["--exact", "child", "--nocapture"]).env("RV_CASE", n.to_string()).stdin(Stdio::null()).output().unwrap();
                 let said = String::from_utf8_lossy(&out.stdout).into_owned();
                 let lines: Vec<&str> = said.lines().filter(|l| l.starts_with("said: ") || l.starts_with("before: ") || l.contains("... before: ")).collect();
                 let refused = said.lines().filter(|l| l.starts_with("said: ")).any(|l| l.split(' ').nth(3).is_some_and(|w| w.len() == 4 && w.parse::<u16>().is_ok()) && l.split(' ').nth(4).is_some_and(|w| w != "/"));
@@ -370,7 +396,7 @@ fn every_way() {
                     Some(0) if case.works && refused => "REFUSED",
                     Some(0) if said.contains(" 1105 ") => "1105",
                     Some(0) => if refused { "an error" } else { "works" },
-                    Some(124) => "60 s",
+                    Some(124) => "TOO LONG",
                     _ => "ENDS THE PROCESS",
                 };
                 println!("#{n} {how}: {} | {} | {peak} | {:.1} s", case.name, lines.iter().map(|l| l.replace("said: ", "")).collect::<Vec<_>>().join(" ; ").chars().take(if how == "works" || how == "an error" { 160 } else { 900 }).collect::<String>(), began.elapsed().as_secs_f64());

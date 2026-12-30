@@ -19,8 +19,8 @@
 //! With [`ExpressConfig::group`], appends of every log go to one shared stream first and reach
 //! the log's own directory later in large batches (see [`crate::group`]); the log's directory
 //! then also holds *links* (a marker plus the stream they point to) and, after a clean close, a
-//! closing marker. Opening a log whose last link isn't followed by a closing marker drains that
-//! stream first.
+//! closing marker. Opening a log whose last link isn't followed by a marker first copies what that
+//! stream holds for it.
 
 use crate::group::{self, Group, GroupConfig, GroupErr, Record, Requests};
 use crate::quorum::FencedError;
@@ -32,15 +32,16 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::{StreamExt, TryStreamExt};
 use mq_core::log::{LastUse, Log, LogStore, crc32};
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Notify;
-use tracing::{debug, info, warn};
+use tokio::time::Instant;
+use tracing::{debug, error, info, warn};
 
 const BATCH_MAGIC: u32 = 0x5251_4231; // "RQB1"
 const HEADER_LEN: usize = 24;
@@ -97,6 +98,16 @@ struct Ctx {
     group: Option<Arc<Group>>,
     /// `{prefix}/_streams`.
     streams: Path,
+    /// Streams of other writers that logs opened here still need.
+    drains: Mutex<HashMap<u64, Arc<Drain>>>,
+    /// Bytes of their entries in memory, at most half of what the logs may stage.
+    held: Arc<AtomicUsize>,
+    again: tokio::sync::Semaphore,
+    /// Records copied at a time, of all logs.
+    copies: tokio::sync::Semaphore,
+    /// Turns to read heads: a restart opens hundreds of logs at once, and none waits for copies.
+    looks: tokio::sync::Semaphore,
+    sweeps: std::sync::Once,
 }
 
 /// [`LogStore`] on S3 Express One Zone with fencing by index.
@@ -113,7 +124,7 @@ impl S3ExpressStore {
         let streams = streams_root(&cfg.prefix);
         let requests = Arc::new(Requests::default());
         let group = cfg.group.clone().map(|g| Group::new(g, cfg.store.clone(), streams.clone(), requests.clone()));
-        let ctx = Arc::new(Ctx { cfg, cache, metrics: Metrics::default(), requests, group, streams });
+        let ctx = Arc::new(Ctx { cfg, cache, metrics: Metrics::default(), requests, group, streams, drains: Mutex::default(), held: Arc::default(), again: tokio::sync::Semaphore::new(AGAIN_PARALLEL), copies: tokio::sync::Semaphore::new(COPIES), looks: tokio::sync::Semaphore::new(HEADS), sweeps: std::sync::Once::new() });
         Arc::new(S3ExpressStore { ctx, open: Mutex::new(HashMap::new()), shared: Mutex::new(HashMap::new()) })
     }
 
@@ -123,7 +134,8 @@ impl S3ExpressStore {
     }
 
     /// An S3 Express One Zone directory bucket (`name--usw2-az1--x-s3`), with credentials from
-    /// the environment. Conditional puts (`If-None-Match`) are on by default.
+    /// the environment. Conditional puts (`If-None-Match`) are on by default. Logs also need
+    /// `If-Match`, which nobody has tried on one yet: do that before relying on it.
     pub fn directory_bucket(bucket: &str, region: &str) -> anyhow::Result<Arc<dyn ObjectStore>> {
         let s3 = object_store::aws::AmazonS3Builder::from_env().with_bucket_name(bucket).with_region(region).with_s3_express(true).build()?;
         Ok(Arc::new(s3))
@@ -240,6 +252,9 @@ struct St {
     linked: Option<u64>,
     /// `first` moved without the epoch marker saying so yet (written at the next flush).
     first_dirty: bool,
+    /// Objects before `first`. They're deleted once `epoch` says so: whoever opens the log before
+    /// that starts further ahead, and has to find what was settled together with its settles.
+    cut: Vec<Obj>,
 }
 
 struct Shared {
@@ -251,6 +266,8 @@ struct Shared {
     st: Mutex<St>,
     write: tokio::sync::Mutex<()>,
     maint: tokio::sync::Mutex<()>,
+    /// The version of `epoch` this owner wrote last.
+    marker: tokio::sync::Mutex<Option<UpdateVersion>>,
     wake: Notify,
     closed: AtomicBool,
     /// Its objects are being deleted: whoever opens it waits for that.
@@ -376,6 +393,13 @@ struct Listing {
     segs: BTreeMap<u64, (u64, Path, u64)>,
 }
 
+impl Listing {
+    /// Up to where the segments go that `at` is in, or that end before it. They can overlap.
+    fn merged_to(&self, at: u64) -> u64 {
+        self.segs.range(..=at).map(|(_, (b, _, _))| *b).max().unwrap_or(0)
+    }
+}
+
 async fn list(store: &dyn ObjectStore, dir: &Path) -> anyhow::Result<Listing> {
     let depth = dir.parts().count();
     let metas: Vec<_> = store.list(Some(dir)).try_collect().await.with_context(|| format!("list {dir}"))?;
@@ -405,40 +429,214 @@ async fn list(store: &dyn ObjectStore, dir: &Path) -> anyhow::Result<Listing> {
 /// its caller tries again later.
 const LOOKS: usize = 50;
 
+/// A log's `epoch` object, and which version of it that is.
+async fn read_marker(ctx: &Ctx, dir: &Path) -> anyhow::Result<(Marker, Option<UpdateVersion>)> {
+    ctx.requests.get();
+    match ctx.cfg.store.get(&dir.clone().join("epoch")).await {
+        Ok(r) => {
+            let version = UpdateVersion { e_tag: r.meta.e_tag.clone(), version: r.meta.version.clone() };
+            Ok((serde_json::from_slice(&r.bytes().await?).context("bad epoch marker")?, Some(version)))
+        }
+        Err(object_store::Error::NotFound { .. }) => Ok((Marker::default(), None)),
+        Err(e) => Err(e).context("read epoch marker"),
+    }
+}
+
+/// Replace the marker last seen as `known`. If somebody else wrote it since, a later owner's stands:
+/// `Ok(Err(epoch))`. Of an earlier one's the start is kept, since what's before it may be deleted.
+async fn write_marker(ctx: &Ctx, dir: &Path, known: &mut Option<UpdateVersion>, mut marker: Marker) -> anyhow::Result<Result<Marker, u64>> {
+    let path = dir.clone().join("epoch");
+    for _ in 0..10 {
+        let body = Bytes::from(serde_json::to_vec(&marker)?);
+        let put = async |mode| {
+            ctx.requests.put();
+            ctx.cfg.store.put_opts(&path, body.clone().into(), PutOptions { mode, ..Default::default() }).await
+        };
+        let mut r = put(known.clone().map_or(PutMode::Create, PutMode::Update)).await;
+        if matches!(r, Err(object_store::Error::NotImplemented { .. })) {
+            // A local directory (tests) can't compare.
+            r = put(PutMode::Overwrite).await;
+        }
+        match r {
+            Ok(r) => {
+                *known = Some(r.into());
+                return Ok(Ok(marker));
+            }
+            Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => {
+                let (found, version) = read_marker(ctx, dir).await?;
+                *known = version;
+                if found.epoch > marker.epoch {
+                    return Ok(Err(found.epoch));
+                }
+                if found.epoch == marker.epoch && found.first >= marker.first {
+                    // Ours: it landed and the answer got lost.
+                    return Ok(Ok(found));
+                }
+                // The last word of the owner before us: what it cut is cut.
+                marker.first = marker.first.max(found.first);
+            }
+            Err(e) => return Err(e).context("write epoch marker"),
+        }
+    }
+    bail!("the epoch marker {path} kept changing")
+}
+
+/// What a batch object says of itself: its epoch, its writer and how many entries it has.
+type Head = (u64, u64, u32);
+/// The heads of a log's batches, by their first index. An object never changes.
+type Heads = Mutex<BTreeMap<u64, Head>>;
+
+/// A log's objects as its next owner has to see them.
+struct Seen {
+    listing: Listing,
+    /// Objects that lie within another one: a batch within a segment or a larger batch of the same
+    /// writer, a segment within another.
+    hidden: Vec<Path>,
+    /// Up to where the log goes, and its latest epoch.
+    end: u64,
+    epoch: u64,
+    /// Where nothing says what's in between: from the end of one object to the start of the next.
+    gap: Option<(u64, u64)>,
+}
+
+/// List a log, leaving only objects of which each starts and ends later than the one before. Reading
+/// goes by where they start: the last one that starts before an entry has to have it. More can be
+/// there: a writer that still runs writes down in one object what somebody else copies record by record
+/// from its stream, or has merged by then.
+async fn look_at(ctx: &Ctx, dir: &Path, heads: &Heads) -> anyhow::Result<Seen> {
+    let store = ctx.cfg.store.as_ref();
+    'look: for _ in 0..LOOKS {
+        ctx.requests.list();
+        let mut listing = list(store, dir).await?;
+        let merged = listing.segs.values().map(|(b, _, _)| *b).max().unwrap_or(0);
+        let last = listing.batches.keys().next_back().copied();
+        // (Without a stream only the owner writes, one object after the other.)
+        let mut wanted: Vec<(u64, Path)> = listing
+            .batches
+            .range(if ctx.group.is_some() { 0 } else { merged }..)
+            .filter(|(i, (_, size))| Some(**i) == last || ctx.group.is_some() && ![HEADER_LEN, LINK_LEN].contains(&(*size as usize)))
+            .map(|(i, (path, _))| (*i, path.clone()))
+            .collect();
+        while !wanted.is_empty() {
+            wanted.retain(|(i, _)| !heads.lock().contains_key(i));
+            let mut gets = futures_util::stream::iter(wanted.drain(..).map(|(i, path)| async move {
+                let _turn = ctx.looks.acquire().await;
+                ctx.requests.get();
+                (i, read_header(store, &path).await)
+            }))
+            .buffer_unordered(COPIES);
+            while let Some((i, head)) = gets.next().await {
+                match head {
+                    Ok(head) => heads.lock().insert(i, head),
+                    // Its last owner still runs, and has just merged it.
+                    Err(e) if is_gone(&e) => continue 'look,
+                    Err(e) => return Err(e),
+                };
+            }
+            drop(gets);
+            // What's as long as a link is one, or has one short entry. It goes to the next index either way,
+            // and which of the two it is matters only within another object.
+            let (heads, mut to) = (heads.lock(), 0);
+            for (i, (path, size)) in &listing.batches {
+                match heads.get(i) {
+                    Some((_, _, n)) => to = to.max(i + (*n as u64).max(1)),
+                    None if ctx.group.is_some() && *size as usize == LINK_LEN && *i < to.max(listing.merged_to(*i)) => wanted.push((*i, path.clone())),
+                    None => {}
+                }
+            }
+        }
+        let (mut end, mut epoch, mut hidden) = (merged, 0, Vec::new());
+        let mut to = 0;
+        listing.segs.retain(|_, (b, path, _)| {
+            let further = *b > to;
+            match further {
+                true => to = *b,
+                false => hidden.push(path.clone()),
+            }
+            further
+        });
+        // The batch that goes furthest so far.
+        let mut widest: Option<(u64, u64, u64)> = None;
+        let heads = heads.lock();
+        let Listing { segs, batches, .. } = &mut listing;
+        // What each object is read for.
+        let mut read: Vec<(u64, u64)> = segs.iter().map(|(a, (b, _, _))| (*a, *b)).collect();
+        batches.retain(|&i, (path, _)| {
+            let (e, writer, n) = heads.get(&i).copied().unwrap_or_default();
+            let to = i + (n as u64).max(1);
+            epoch = epoch.max(e);
+            end = end.max(to);
+            // From the next segment on that one is read.
+            let to = segs.range(i + 1..).next().map_or(to, |(a, _)| to.min(*a));
+            let within = |start: u64, end: u64| start <= i && to <= end;
+            let merged = segs.range(..=i).next_back().is_some_and(|(a, (b, _, _))| within(*a, *b));
+            if n > 0 && (merged || widest.is_some_and(|w| (w.0, w.1) == (e, writer) && to <= w.2)) {
+                hidden.push(path.clone());
+                return false;
+            }
+            if n > 0 {
+                widest = Some((e, writer, to));
+            }
+            if !merged {
+                read.push((i, to));
+            }
+            true
+        });
+        read.sort();
+        let gap = read.windows(2).map(|w| (w[0].1, w[1].0)).rfind(|(end, next)| ctx.group.is_some() && end < next);
+        return Ok(Seen { listing, hidden, end, epoch, gap });
+    }
+    bail!("the objects of {dir} go while they're looked at")
+}
+
+fn is_gone(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref(), Some(object_store::Error::NotFound { .. }))
+}
+
 async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc<Shared>> {
+    if ctx.group.is_some() {
+        ctx.sweeps.call_once(|| drop(tokio::spawn(sweep(Arc::downgrade(&ctx)))));
+    }
     let store = ctx.cfg.store.clone();
     let dir = tier::log_dir(&ctx.cfg.prefix, key)?;
-    let marker_path = dir.clone().join("epoch");
-    let marker: Marker = match store.get(&marker_path).await {
-        Ok(r) => serde_json::from_slice(&r.bytes().await?).context("bad epoch marker")?,
-        Err(object_store::Error::NotFound { .. }) => Marker::default(),
-        Err(e) => return Err(e).context("read epoch marker"),
-    };
     if lease >= 1 << 47 {
         bail!("lease epoch {lease} is too large");
     }
+    let heads = Heads::default();
+    // Side by side. An object that goes meanwhile has the log looked at again.
+    let ((marker, mut version), seen) = tokio::try_join!(read_marker(&ctx, &dir), look_at(&ctx, &dir, &heads))?;
+    // A start behind the end of the list means that the list is the older one: somebody wrote since.
+    let mut seen = Some(seen).filter(|s| s.end >= marker.first);
     let writer = mq_core::rand_u64();
     let mut last_epoch = marker.epoch;
     let mut claimed = None;
+    let mut copied = None;
     // The last writer may still run: look again as long as it goes on.
     'look: for _ in 0..LOOKS {
-        ctx.requests.list();
-        let listing = list(store.as_ref(), &dir).await?;
+        let Seen { listing, end, epoch, .. } = match seen.take() {
+            Some(seen) => seen,
+            None => look_at(&ctx, &dir, &heads).await?,
+        };
         // Entries may be waiting in the stream the last writer linked: drain it first. Not a later
         // owner's: then it's this open that comes too late.
-        if let Some((stream, by)) = undrained_link(&ctx, &listing).await? {
+        if let Some(link) = last_link(&ctx, &listing).await?
+            && copied != Some(link.stream)
+            && !is_drained(&ctx, link.stream).await?
+        {
+            let (stream, by) = (link.stream, link.by);
             if lease > 0 && by >> 16 > lease {
                 return Err(FencedError { log: key.to_string(), epoch: lease << 16, current: by }.into());
             }
-            drain_stream(&ctx, stream).await.with_context(|| format!("drain stream {stream:016x} for {key}"))?;
+            match drain_log(&ctx, &link, key, &heads).await {
+                Ok(()) => copied = Some(stream),
+                // The last writer has just merged or cut what was to be looked at.
+                Err(e) if is_gone(&e) => {}
+                Err(e) => return Err(e.context(format!("drain stream {stream:016x} for {key}"))),
+            }
             continue;
         }
-        let mut tail = listing.segs.values().map(|(b, _, _)| *b).max().unwrap_or(0).max(marker.first);
-        if let Some((&i, (path, _))) = listing.batches.last_key_value() {
-            let (e, _, count) = read_header(store.as_ref(), path).await?;
-            tail = tail.max(i + (count as u64).max(1));
-            last_epoch = last_epoch.max(e);
-        }
+        let mut tail = end.max(marker.first);
+        last_epoch = last_epoch.max(epoch);
         // Claim the tail with a fence marker; anyone who wrote there first pushes us further.
         for _ in 0..10_000 {
             if lease > 0 && last_epoch >> 16 > lease {
@@ -449,6 +647,7 @@ async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc
             let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
             match store.put_opts(&path, encode_batch(epoch, writer, &[]).into(), opts).await {
                 Ok(_) => {
+                    heads.lock().insert(tail, (epoch, writer, 0));
                     claimed = Some((tail, epoch));
                     break 'look;
                 }
@@ -466,12 +665,24 @@ async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc
         }
     }
     let Some((tail, epoch)) = claimed else { bail!("could not claim the tail of {key}") };
-    let marker = Marker { epoch, first: marker.first };
-    store.put(&marker_path, serde_json::to_vec(&marker)?.into()).await.context("write epoch marker")?;
-    // Re-list: everything up to our marker is now final.
-    let listing = list(store.as_ref(), &dir).await?;
+    // Everything up to our claim is final now, so it's listed again while the start is written down.
+    let (marker, seen) = tokio::try_join!(write_marker(&ctx, &dir, &mut version, Marker { epoch, first: marker.first }), look_at(&ctx, &dir, &heads))?;
+    let marker = match marker {
+        Ok(m) => m,
+        Err(current) => return Err(FencedError { log: key.to_string(), epoch, current }.into()),
+    };
+    if marker.first > tail {
+        bail!("{key} was cut at {} while it was opened at {tail}", marker.first);
+    }
+    // Behind our claim only a later owner writes, and nothing of theirs is ours to tidy up.
+    if seen.end > tail + 1 {
+        bail!("{key} was taken over while it was opened at {tail}");
+    }
+    let Seen { listing, hidden: mut stale, gap, .. } = seen;
+    if let Some((from, to)) = gap.filter(|(_, to)| *to > marker.first) {
+        error!(log = key, from, to, "entries of a log are missing");
+    }
     let mut objs: BTreeMap<u64, Obj> = BTreeMap::new();
-    let mut stale = Vec::new();
     for (&a, (b, path, size)) in &listing.segs {
         if *b <= marker.first {
             stale.push(path.clone());
@@ -487,7 +698,9 @@ async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc
     });
     for (&i, (path, size)) in &listing.batches {
         let marker_obj = *size as usize == HEADER_LEN;
-        let covered = objs.range(..=i).next_back().is_some_and(|(_, o)| o.kind == Kind::Seg && i < o.end);
+        // (Of batches only those are left that go further. Markers and links are, too, where they are.)
+        let only_starts = ctx.group.is_none() || heads.lock().get(&i).is_none_or(|(_, _, n)| *n == 0);
+        let covered = only_starts && i < listing.merged_to(i);
         if covered || (i < marker.first && Some(i) != straddling) {
             // Leftovers of compaction or truncation (fence markers stay forever).
             if !marker_obj {
@@ -530,6 +743,7 @@ async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc
         staged_since: None,
         linked: None,
         first_dirty: false,
+        cut: Vec::new(),
     };
     Ok(Arc::new(Shared {
         key: key.to_string(),
@@ -540,6 +754,7 @@ async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc
         st: Mutex::new(st),
         write: tokio::sync::Mutex::new(()),
         maint: tokio::sync::Mutex::new(()),
+        marker: tokio::sync::Mutex::new(version),
         wake: Notify::new(),
         closed: AtomicBool::new(false),
         dying: AtomicBool::new(false),
@@ -547,30 +762,32 @@ async fn open_shared(ctx: Arc<Ctx>, key: &str, lease: u64) -> anyhow::Result<Arc
     }))
 }
 
-/// The stream of the log's last link and the epoch of who put it, unless a clean close or a drain
-/// says it holds nothing more.
-async fn undrained_link(ctx: &Ctx, listing: &Listing) -> anyhow::Result<Option<(u64, u64)>> {
-    let store = ctx.cfg.store.as_ref();
+/// A log's word that a stream may hold entries for it.
+struct Link {
+    /// The epoch of who put it.
+    by: u64,
+    stream: u64,
+    /// No object of the stream before this one has any.
+    from: u64,
+}
+
+/// The log's last link, unless something after it (a clean close, the next owner's claim) says
+/// that its stream holds nothing more for this log.
+async fn last_link(ctx: &Ctx, listing: &Listing) -> anyhow::Result<Option<Link>> {
     for (_, (path, size)) in listing.batches.iter().rev() {
         match *size as usize {
-            // A closing marker (or a fence marker) after the last link: nothing pending.
             HEADER_LEN => return Ok(None),
             LINK_LEN => {
                 ctx.requests.get();
-                let b = store.get(path).await.with_context(|| format!("read {path}"))?.bytes().await?;
+                let b = ctx.cfg.store.get(path).await.with_context(|| format!("read {path}"))?.bytes().await?;
                 anyhow::ensure!(b.len() == LINK_LEN, "bad link {path}");
                 let (by, _, count) = decode_header(&b)?;
                 if count != 0 {
                     // A batch of one 8-byte entry is as long as a link.
                     continue;
                 }
-                let stream = u64::from_be_bytes(b[HEADER_LEN..HEADER_LEN + 8].try_into().unwrap());
-                ctx.requests.get();
-                return match store.head(&group::stream_dir(&ctx.streams, stream).join("drained")).await {
-                    Ok(_) => Ok(None),
-                    Err(object_store::Error::NotFound { .. }) => Ok(Some((stream, by))),
-                    Err(e) => Err(e.into()),
-                };
+                let word = |at: usize| u64::from_be_bytes(b[at..at + 8].try_into().unwrap());
+                return Ok(Some(Link { by, stream: word(HEADER_LEN), from: word(HEADER_LEN + 8) }));
             }
             _ => {}
         }
@@ -578,36 +795,372 @@ async fn undrained_link(ctx: &Ctx, listing: &Listing) -> anyhow::Result<Option<(
     Ok(None)
 }
 
-/// Fence `stream` so its writer can't confirm anything more, copy every record in it into its
-/// log's own objects, and mark it drained (see [`crate::group`]). Safe to run concurrently or
-/// again: every write is put-if-absent and skips what is already there.
-async fn drain_stream(ctx: &Ctx, stream: u64) -> anyhow::Result<()> {
-    let store = ctx.cfg.store.as_ref();
-    let dir = group::stream_dir(&ctx.streams, stream);
-    let Some((objects, fence)) = fence_stream(ctx, stream).await? else { return Ok(()) };
+async fn is_drained(ctx: &Ctx, stream: u64) -> anyhow::Result<bool> {
+    ctx.requests.get();
+    match ctx.cfg.store.head(&group::stream_dir(&ctx.streams, stream).join("drained")).await {
+        Ok(_) => Ok(true),
+        Err(object_store::Error::NotFound { .. }) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A stream another writer left, read once for all of its logs that are opened here. A dead node's
+/// queues move together: each takes its own records out and goes on, whatever the others do.
+#[derive(Default)]
+struct Drain {
+    left: tokio::sync::OnceCell<Option<Left>>,
+    used: Mutex<Option<Instant>>,
+}
+
+struct Left {
+    /// What the stream has for each log. Taken out once it's in the log's own objects.
+    logs: Mutex<BTreeMap<String, Arc<Share>>>,
+    objects: Vec<(u64, Path)>,
+    /// Those that couldn't be read. Whose entries they hold nobody can say.
+    unread: Vec<u64>,
+    since: Instant,
+    held: Mutex<Held>,
+}
+
+/// Bytes of entries in memory: this stream's, and [`Ctx::held`].
+struct Held {
+    own: usize,
+    all: Arc<AtomicUsize>,
+}
+
+impl Held {
+    fn add(&mut self, bytes: usize) {
+        self.own += bytes;
+        self.all.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn sub(&mut self, bytes: usize) {
+        self.own -= bytes;
+        self.all.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.all.fetch_sub(self.own, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct Share {
+    /// `None`: too much to keep for all at once. It's read again when its turn comes.
+    recs: Option<Vec<Record>>,
+    bytes: usize,
+    /// Where its records are: the object (in [`Left::objects`]), the first index and how many.
+    at: Vec<(u32, u64, u32)>,
+    /// Whoever copies it.
+    turn: tokio::sync::Mutex<()>,
+}
+
+impl Left {
+    fn done(&self, key: &str) {
+        if let Some(share) = self.logs.lock().remove(key) {
+            self.held.lock().sub(share.bytes);
+        }
+    }
+}
+
+/// Copy what the stream of `link` holds for `key` into the log's own objects. After that whoever
+/// claims the log's tail has all of it, and later owners see from the claim that nothing is left to
+/// copy.
+async fn drain_log(ctx: &Arc<Ctx>, link: &Link, key: &str, heads: &Heads) -> anyhow::Result<()> {
+    let stream = link.stream;
+    loop {
+        let drain = shared_read(ctx, stream).await?;
+        // Otherwise it was drained meanwhile.
+        let Some(Some(left)) = drain.left.get() else { return Ok(()) };
+        if let Some(seq) = left.unread.iter().find(|seq| **seq >= link.from) {
+            if left.since.elapsed() > READ_AGAIN {
+                forget_drain(ctx, stream, &drain);
+                continue;
+            }
+            bail!("object {seq} can't be read, and may hold entries of this log");
+        }
+        copy_share(ctx, left, key, None, heads).await?;
+        *drain.used.lock() = Some(Instant::now());
+        return Ok(());
+    }
+}
+
+/// Read `stream` for all who need it, and see to it that somebody finishes it.
+async fn shared_read(ctx: &Arc<Ctx>, stream: u64) -> anyhow::Result<Arc<Drain>> {
+    let drain = ctx.drains.lock().entry(stream).or_default().clone();
+    *drain.used.lock() = Some(Instant::now());
+    let read = async {
+        let left = read_stream(ctx, stream).await?;
+        if left.is_some() {
+            tokio::spawn(finish_drain(Arc::downgrade(ctx), stream, drain.clone()));
+        }
+        anyhow::Ok(left)
+    };
+    if drain.left.get_or_try_init(|| read).await?.is_none() {
+        forget_drain(ctx, stream, &drain);
+    }
+    Ok(drain)
+}
+
+/// The next log that needs the stream reads it again.
+fn forget_drain(ctx: &Ctx, stream: u64, drain: &Arc<Drain>) {
+    let mut drains = ctx.drains.lock();
+    if drains.get(&stream).is_some_and(|d| Arc::ptr_eq(d, drain)) {
+        drains.remove(&stream);
+    }
+}
+
+/// Fence `stream` so its writer can't confirm anything more, and read what it holds. `None`: it's
+/// drained already.
+async fn read_stream(ctx: &Ctx, stream: u64) -> anyhow::Result<Option<Left>> {
+    let Some((objects, fence)) = fence_stream(ctx, stream).await? else { return Ok(None) };
+    let objects: Vec<(u64, u64)> = objects.range(..fence).filter(|(_, size)| **size as usize != group::STREAM_HEADER).map(|(seq, size)| (*seq, *size)).collect();
     // A busy stream holds an object per group commit since its logs last flushed (thousands):
     // the new owner waits for this, so the requests go DRAIN_PARALLEL at a time.
-    let mut by_log: BTreeMap<String, Vec<Record>> = BTreeMap::new();
-    let paths: Vec<Path> = objects.range(..fence).map(|(&seq, _)| group::object_path(&ctx.streams, stream, seq)).collect();
-    let mut gets = futures_util::stream::iter(paths.into_iter().map(|path| get_stream_object(ctx, path))).buffered(DRAIN_PARALLEL);
-    while let Some(data) = gets.try_next().await? {
-        let Some(data) = data else { continue };
-        for rec in group::decode_object(data)?.1 {
-            by_log.entry(rec.key.clone()).or_default().push(rec);
+    let room = tokio::sync::Semaphore::new(READING_MB);
+    let numbered: Vec<(usize, (u64, u64))> = objects.iter().copied().enumerate().collect();
+    let mut gets = futures_util::stream::iter(numbered.into_iter().map(|(i, (seq, size))| {
+        let room = &room;
+        async move {
+            let _room = room.acquire_many(((size >> 20) as u32 + 1).min(READING_MB as u32)).await;
+            let path = group::object_path(&ctx.streams, stream, seq);
+            let recs = match get_stream_object(ctx, path).await {
+                Ok(Some(data)) => group::decode_object(data).map(|(_, recs)| recs),
+                Ok(None) => Ok(Vec::new()),
+                Err(e) => Err(e),
+            };
+            (i, recs.map(|recs| recs.into_iter().map(owned).collect::<Vec<_>>()))
+        }
+    }))
+    .buffer_unordered(DRAIN_PARALLEL);
+    let most = ctx.group.as_ref().map_or(GroupConfig::default().max_staged_bytes, |g| g.cfg.max_staged_bytes) / 2;
+    let (mut shares, mut unread, mut held) = (BTreeMap::<String, Share>::new(), Vec::new(), Held { own: 0, all: ctx.held.clone() });
+    while let Some((i, recs)) = gets.next().await {
+        let recs = match recs {
+            Ok(recs) => recs,
+            Err(e) => {
+                warn!(stream = format!("{stream:016x}"), object = objects[i].0, error = %format!("{e:#}"), "an object of a stream can't be read; logs that may have entries there have to wait");
+                unread.push(objects[i].0);
+                continue;
+            }
+        };
+        for rec in recs {
+            let share = shares.entry(rec.key.clone()).or_insert_with(|| Share { recs: Some(Vec::new()), ..Share::default() });
+            share.at.push((i as u32, rec.first, rec.entries.len() as u32));
+            if let Some(kept) = &mut share.recs {
+                let bytes = rec.entries.iter().map(|e| e.len() + ENTRY).sum::<usize>();
+                share.bytes += bytes;
+                held.add(bytes);
+                kept.push(rec);
+            }
+        }
+        // The largest go first: that lets the most logs open at once.
+        while held.all.load(Ordering::Relaxed) > most
+            && let Some(share) = shares.values_mut().filter(|s| s.bytes > 0).max_by_key(|s| s.bytes)
+        {
+            held.sub(std::mem::take(&mut share.bytes));
+            share.recs = None;
         }
     }
     drop(gets);
-    let logs = by_log.len();
-    for (key, mut recs) in by_log {
-        recs.sort_by_key(|r| r.first);
-        materialize(ctx, &key, recs).await.with_context(|| format!("materialize {key}"))?;
+    for share in shares.values_mut() {
+        share.at.sort_by_key(|(_, first, _)| *first);
     }
-    ctx.requests.put();
-    store.put(&dir.clone().join("drained"), Bytes::new().into()).await.context("mark stream drained")?;
-    let paths: Vec<Path> = objects.range(..fence).filter(|(_, size)| **size as usize != group::STREAM_HEADER).map(|(&seq, _)| group::object_path(&ctx.streams, stream, seq)).collect();
-    futures_util::stream::iter(paths.into_iter().map(|path| delete_stream_object(ctx, path))).buffer_unordered(DRAIN_PARALLEL).collect::<()>().await;
-    info!(stream = format!("{stream:016x}"), fence, logs, "drained stream");
+    let again = shares.values().filter(|s| s.recs.is_none()).count();
+    info!(stream = format!("{stream:016x}"), fence, objects = objects.len(), unread = unread.len(), logs = shares.len(), again, "read a stream its writer left");
+    let objects = objects.into_iter().map(|(seq, _)| (seq, group::object_path(&ctx.streams, stream, seq))).collect();
+    let logs = shares.into_iter().map(|(key, share)| (key, Arc::new(share))).collect();
+    Ok(Some(Left { logs: Mutex::new(logs), objects, unread, since: Instant::now(), held: Mutex::new(held) }))
+}
+
+/// With bytes of its own, or an entry would keep the whole object it came in in memory.
+fn owned(mut rec: Record) -> Record {
+    rec.entries.iter_mut().for_each(|e| *e = Bytes::copy_from_slice(e));
+    rec
+}
+
+/// Megabytes of stream objects being read at a time.
+const READING_MB: usize = 64;
+/// What an entry takes in memory besides its bytes, about.
+const ENTRY: usize = 64;
+/// How many logs that had too much to keep are read again at a time.
+const AGAIN_PARALLEL: usize = 2;
+/// Every put has a connection of its own, and a dead node's logs have tens of thousands of records.
+const COPIES: usize = 64;
+/// Reads of 24 bytes at a time.
+const HEADS: usize = 256;
+
+/// Copy a log's share of a stream into its own objects, unless that's done. `linked`: only if this
+/// stream is still the one its last link names. If not, it has another owner by now, and that one
+/// alone writes to it.
+async fn copy_share(ctx: &Ctx, left: &Left, key: &str, linked: Option<u64>, heads: &Heads) -> anyhow::Result<()> {
+    let Some(share) = left.logs.lock().get(key).cloned() else { return Ok(()) };
+    // Not beside an open of the log here: that one goes on to write, and to cut.
+    let _turn = share.turn.lock().await;
+    if !left.logs.lock().contains_key(key) {
+        return Ok(());
+    }
+    let dir = tier::log_dir(&ctx.cfg.prefix, key)?;
+    if let Some(stream) = linked {
+        ctx.requests.list();
+        let link = last_link(ctx, &list(ctx.cfg.store.as_ref(), &dir).await?).await?;
+        if link.is_none_or(|l| l.stream != stream) {
+            left.done(key);
+            return Ok(());
+        }
+    }
+    match &share.recs {
+        Some(recs) => materialize(ctx, &dir, recs, heads).await?,
+        None => copy_again(ctx, left, key, &share, &dir, heads).await?,
+    }
+    left.done(key);
     Ok(())
+}
+
+/// [`copy_share`] for a log that had too much to keep.
+async fn copy_again(ctx: &Ctx, left: &Left, key: &str, share: &Share, dir: &Path, heads: &Heads) -> anyhow::Result<()> {
+    let _turn = ctx.again.acquire().await;
+    // Only what the log hasn't got: a busy one has long since written the most of it.
+    ctx.requests.list();
+    let listing = list(ctx.cfg.store.as_ref(), dir).await?;
+    let (mut objects, mut to) = (Vec::new(), 0);
+    for &(object, first, n) in &share.at {
+        if !is_covered(ctx, &listing, &mut to, first, first + n as u64).await? && objects.last() != Some(&object) {
+            objects.push(object);
+        }
+    }
+    // All of it before the first is copied: if its writer writes the log meanwhile and deletes some of
+    // these, then what's copied and what isn't would lie across each other.
+    let mut recs = Vec::new();
+    let mut gets = futures_util::stream::iter(objects.into_iter().map(|o| get_stream_object(ctx, left.objects[o as usize].1.clone()))).buffered(4);
+    while let Some(data) = gets.try_next().await? {
+        let Some(data) = data else { continue };
+        recs.extend(group::decode_object(data)?.1.into_iter().filter(|r| r.key == key).map(owned));
+    }
+    materialize(ctx, dir, &recs, heads).await
+}
+
+/// Whether the log's own objects have all entries from `at` to `end`. `to`: up to where the last
+/// one looked at goes.
+async fn is_covered(ctx: &Ctx, listing: &Listing, to: &mut u64, mut at: u64, end: u64) -> anyhow::Result<bool> {
+    while at < end {
+        if at >= *to {
+            *to = match (listing.merged_to(at), listing.batches.range(..=at).next_back()) {
+                (b, _) if b > at => b,
+                (_, Some((start, (path, _)))) => {
+                    ctx.requests.get();
+                    start + (read_header(ctx.cfg.store.as_ref(), path).await?.2 as u64).max(1)
+                }
+                (_, None) => return Ok(false),
+            };
+            if *to <= at {
+                return Ok(false);
+            }
+        }
+        at = *to;
+    }
+    Ok(true)
+}
+
+/// Once no log here has needed the stream for a while: copy what's left in it, for logs nobody has
+/// opened, mark it drained and delete it. Until then an open that needs it reads it again.
+async fn finish_drain(ctx: Weak<Ctx>, stream: u64, drain: Arc<Drain>) {
+    loop {
+        tokio::time::sleep(DRAIN_QUIET / 4).await;
+        let Some(ctx) = ctx.upgrade() else { return };
+        if drain.used.lock().is_some_and(|u| u.elapsed() < DRAIN_QUIET) {
+            continue;
+        }
+        if let Some(Some(left)) = drain.left.get()
+            && let Err(e) = drain_rest(&ctx, stream, left).await
+        {
+            // An object that can't be read may be readable later. ([`sweep`] comes by, too.)
+            warn!(stream = format!("{stream:016x}"), error = %format!("{e:#}"), "could not finish draining a stream");
+        }
+        return forget_drain(&ctx, stream, &drain);
+    }
+}
+
+/// By then the logs' owners, on this node and others, have opened them. Copying one here that its
+/// owner opens on another node at that moment is best avoided.
+const DRAIN_QUIET: Duration = Duration::from_secs(120);
+/// A stream of which something couldn't be read is read again after that.
+const READ_AGAIN: Duration = Duration::from_secs(10);
+
+async fn drain_rest(ctx: &Ctx, stream: u64, left: &Left) -> anyhow::Result<()> {
+    anyhow::ensure!(left.unread.is_empty(), "{} of its objects can't be read", left.unread.len());
+    let rest: Vec<String> = left.logs.lock().keys().cloned().collect();
+    let logs = rest.len();
+    let copies = rest.into_iter().map(|key| async move { copy_share(ctx, left, &key, Some(stream), &Heads::default()).await.with_context(|| format!("materialize {key}")) });
+    futures_util::stream::iter(copies).buffer_unordered(DRAIN_PARALLEL).try_collect::<()>().await?;
+    ctx.requests.put();
+    ctx.cfg.store.put(&group::stream_dir(&ctx.streams, stream).join("drained"), Bytes::new().into()).await.context("mark stream drained")?;
+    delete_stream_objects(ctx, left.objects.iter().map(|(_, path)| path.clone()).collect()).await;
+    info!(stream = format!("{stream:016x}"), logs, "drained stream");
+    Ok(())
+}
+
+/// A node that drains a stream can die before it's done, when all the logs that needed it are open
+/// already: nobody would come back to it. So every node looks for such streams once in a while.
+async fn sweep(ctx: Weak<Ctx>) {
+    let mut seen = HashSet::new();
+    loop {
+        tokio::time::sleep(SWEEP_EVERY).await;
+        let Some(ctx) = ctx.upgrade() else { return };
+        match sweep_once(&ctx, &seen).await {
+            Ok(left) => seen = left,
+            Err(e) => warn!(error = %format!("{e:#}"), "could not look for streams that are left"),
+        }
+    }
+}
+
+const SWEEP_EVERY: Duration = Duration::from_secs(3600);
+
+/// Finish the streams that were left the last time, too (`seen`). Returns those to look at again.
+async fn sweep_once(ctx: &Arc<Ctx>, seen: &HashSet<u64>) -> anyhow::Result<HashSet<u64>> {
+    #[derive(Default)]
+    struct Found {
+        drained: bool,
+        fence: Option<u64>,
+        objects: Vec<(u64, Path)>,
+    }
+    let depth = ctx.streams.parts().count();
+    let mut streams: HashMap<u64, Found> = HashMap::new();
+    ctx.requests.list();
+    let mut metas = ctx.cfg.store.list(Some(&ctx.streams));
+    while let Some(m) = metas.try_next().await? {
+        let name: Vec<String> = m.location.parts().skip(depth).map(|p| p.as_ref().to_string()).collect();
+        let [id, name] = name.as_slice() else { continue };
+        let Ok(id) = u64::from_str_radix(id, 16) else { continue };
+        let found = streams.entry(id).or_default();
+        match name.parse::<u64>() {
+            Ok(seq) if m.size as usize == group::STREAM_HEADER => found.fence = Some(found.fence.map_or(seq, |f| f.min(seq))),
+            Ok(seq) => found.objects.push((seq, m.location)),
+            Err(_) => found.drained |= name == "drained",
+        }
+    }
+    let mut left = HashSet::new();
+    for (id, mut found) in streams {
+        // Without a fence it's in use.
+        let Some(fence) = found.fence else { continue };
+        found.objects.retain(|(seq, _)| *seq < fence);
+        if found.drained && found.objects.is_empty() || ctx.drains.lock().contains_key(&id) {
+            continue;
+        }
+        left.insert(id);
+        if !seen.contains(&id) {
+            continue;
+        }
+        if found.drained {
+            delete_stream_objects(ctx, found.objects.into_iter().map(|(_, path)| path).collect()).await;
+        } else {
+            // Finished as if a log here had needed it.
+            shared_read(ctx, id).await?;
+        }
+    }
+    Ok(left)
 }
 
 /// Fence `stream`: returns its objects (sequence number and size) and the fence, before which is
@@ -669,24 +1222,41 @@ async fn get_stream_object(ctx: &Ctx, path: Path) -> anyhow::Result<Option<Bytes
     }
 }
 
-async fn delete_stream_object(ctx: &Ctx, path: Path) {
-    ctx.requests.delete();
-    let _ = ctx.cfg.store.delete(&path).await;
+async fn delete_stream_objects(ctx: &Ctx, paths: Vec<Path>) {
+    let deletes = paths.into_iter().map(|path| async move {
+        ctx.requests.delete();
+        let _ = ctx.cfg.store.delete(&path).await;
+    });
+    futures_util::stream::iter(deletes).buffer_unordered(DRAIN_PARALLEL).collect::<()>().await;
 }
 
 /// Copy records of one log from a stream into the log's own objects, as their writer would
 /// have: put-if-absent at the end of what's there, skipping whatever an object already holds.
-async fn materialize(ctx: &Ctx, key: &str, recs: Vec<Record>) -> anyhow::Result<()> {
+///
+/// Each record gets an object of its own, never several one: another node may be doing the same,
+/// and then all the objects of one are the other's, too. The log is listed here, after the records
+/// were read: if its writer still runs, stream objects that were gone by then are in what it wrote to
+/// the log before. `heads` learns of the objects that are there afterwards.
+async fn materialize(ctx: &Ctx, dir: &Path, recs: &[Record], heads: &Heads) -> anyhow::Result<()> {
     let store = ctx.cfg.store.as_ref();
-    let dir = tier::log_dir(&ctx.cfg.prefix, key)?;
     ctx.requests.list();
-    let listing = list(store, &dir).await?;
+    let listing = list(store, dir).await?;
     if listing.batches.is_empty() && listing.segs.is_empty() {
         // Destroyed (or never opened): nothing to bring back.
         return Ok(());
     }
+    // Up to where the objects go that records start behind: most start behind the same one.
+    let mut ends = BTreeMap::new();
+    for rec in recs {
+        if let Some((&start, (path, _))) = listing.batches.range(..rec.first).next_back()
+            && !ends.contains_key(&start)
+        {
+            ctx.requests.get();
+            ends.insert(start, start + (read_header(store, path).await?.2 as u64).max(1));
+        }
+    }
     // Each record goes to its own index, whatever the others do: put them DRAIN_PARALLEL at a time.
-    let puts: Vec<futures_util::future::BoxFuture<'_, anyhow::Result<()>>> = recs.iter().map(|rec| Box::pin(materialize_record(ctx, store, &dir, &listing, rec)) as _).collect();
+    let puts: Vec<futures_util::future::BoxFuture<'_, anyhow::Result<()>>> = recs.iter().map(|rec| Box::pin(materialize_record(ctx, store, dir, &listing, &ends, rec, heads)) as _).collect();
     futures_util::stream::iter(puts).buffer_unordered(DRAIN_PARALLEL).try_collect::<()>().await
 }
 
@@ -695,36 +1265,35 @@ const DRAIN_PARALLEL: usize = 32;
 
 /// One record of [`materialize`]: put-if-absent at its index, past whatever an object there (or
 /// one starting before it) already holds.
-async fn materialize_record(ctx: &Ctx, store: &dyn ObjectStore, dir: &Path, listing: &Listing, rec: &Record) -> anyhow::Result<()> {
+async fn materialize_record(ctx: &Ctx, store: &dyn ObjectStore, dir: &Path, listing: &Listing, ends: &BTreeMap<u64, u64>, rec: &Record, heads: &Heads) -> anyhow::Result<()> {
+    let _turn = ctx.copies.acquire().await;
     {
         let mut at = rec.first;
         let mut rest = &rec.entries[..];
         // An object starting before the record may already cover its beginning.
-        let before = listing.segs.range(..at).next_back().map(|(a, (b, _, _))| (*a, Some(*b))).into_iter().chain(listing.batches.range(..at).next_back().map(|(a, _)| (*a, None))).max_by_key(|(a, _)| *a);
-        if let Some((start, end)) = before {
-            let end = match end {
-                Some(b) => b,
-                None => {
-                    ctx.requests.get();
-                    let (_, _, n) = read_header(store, &dir.clone().join(format!("{start:020}"))).await?;
-                    start + (n as u64).max(1)
-                }
-            };
-            if end > at {
-                let skip = ((end - at) as usize).min(rest.len());
-                rest = &rest[skip..];
-                at = end;
-            }
-        }
+        let before = listing.batches.range(..at).next_back().map_or(at, |(start, _)| ends[start]);
         while !rest.is_empty() {
+            // What's in a segment is there, whatever else starts behind it.
+            let to = before.max(listing.merged_to(at));
+            if to > at {
+                rest = &rest[((to - at) as usize).min(rest.len())..];
+                at = to;
+                continue;
+            }
+            let n = listing.segs.range(at + 1..).next().map_or(rest.len(), |(a, _)| rest.len().min((a - at) as usize));
             ctx.requests.put();
             let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
             let path = dir.clone().join(format!("{at:020}"));
-            match store.put_opts(&path, encode_batch(rec.epoch, rec.writer, rest).into(), opts).await {
-                Ok(_) => break,
+            match store.put_opts(&path, encode_batch(rec.epoch, rec.writer, &rest[..n]).into(), opts).await {
+                Ok(_) => {
+                    heads.lock().insert(at, (rec.epoch, rec.writer, n as u32));
+                    rest = &rest[n..];
+                    at += n as u64;
+                }
                 Err(e) if is_already_exists(&e) => {
                     ctx.requests.get();
-                    let (_, writer, n) = read_header(store, &path).await?;
+                    let head @ (_, writer, n) = read_header(store, &path).await?;
+                    heads.lock().insert(at, head);
                     if writer != rec.writer {
                         // Someone else's object: the log moved on before this point, so nothing
                         // from here was ever confirmed.
@@ -831,26 +1400,35 @@ impl Shared {
 
     /// Put a marker (or, with `link`, a link to that stream position) at the next index.
     async fn put_marker(&self, link: Option<(u64, u64)>) -> anyhow::Result<()> {
-        let idx = self.st.lock().next;
         let body = match link {
             Some((stream, from)) => encode_link(self.epoch, self.writer, stream, from),
             None => encode_batch(self.epoch, self.writer, &[]),
         };
-        let size = body.len() as u64;
-        match self.put_or_existing(idx, body).await {
-            Ok(_) => {
-                self.insert_obj(idx, idx + 1, size, Kind::Marker);
-                let mut st = self.st.lock();
-                st.next = st.next.max(idx + 1);
-                st.staged_from = st.staged_from.max(st.next);
+        loop {
+            let idx = self.st.lock().next;
+            let there = match self.put_or_existing(idx, body.clone()).await {
+                Ok(there) => there.is_some(),
+                Err(PutErr::Fenced(cur)) => {
+                    self.st.lock().fenced = Some(cur);
+                    return Err(self.fenced_err(cur));
+                }
+                Err(PutErr::Other(e)) => return Err(e.context(format!("log {}: put marker", self.key))),
+            };
+            // An earlier one of ours can be there whose answer got lost, and the stream has changed
+            // since: this one has to follow, or the next owner looks for entries in the wrong stream.
+            let stored = match there {
+                true => self.ctx.cfg.store.get(&self.dir.clone().join(format!("{idx:020}"))).await?.bytes().await?,
+                false => body.clone(),
+            };
+            self.insert_obj(idx, idx + 1, stored.len() as u64, Kind::Marker);
+            let mut st = self.st.lock();
+            st.next = st.next.max(idx + 1);
+            st.staged_from = st.staged_from.max(st.next);
+            let stream = |b: &Bytes| b.get(HEADER_LEN..HEADER_LEN + 8).map(<[u8]>::to_vec);
+            if stream(&stored) == stream(&body) {
                 st.linked = link.map(|l| l.0);
-                Ok(())
+                return Ok(());
             }
-            Err(PutErr::Fenced(cur)) => {
-                self.st.lock().fenced = Some(cur);
-                Err(self.fenced_err(cur))
-            }
-            Err(PutErr::Other(e)) => Err(e.context(format!("log {}: put marker", self.key))),
         }
     }
 
@@ -921,8 +1499,11 @@ impl Shared {
                 }
                 Err(PutErr::Other(e)) => return Err(e.context(format!("log {}: materialize staged entries", self.key))),
             }
+            // If the next one fails, the flush goes on from here. This one may be merged by then.
+            let mut st = self.st.lock();
+            st.staged_from = st.staged_from.max(at);
         }
-        let (released, bytes, marker) = {
+        let (released, bytes) = {
             let mut st = self.st.lock();
             st.staged_from = st.staged_from.max(at);
             let upto = st.staged_from;
@@ -930,20 +1511,56 @@ impl Shared {
             st.staged_objs = keep;
             let bytes = std::mem::take(&mut st.staged_bytes);
             st.staged_since = None;
-            let marker = std::mem::take(&mut st.first_dirty).then_some(st.first);
             trim_tail(&mut st, self.ctx.cfg.tail_bytes);
-            (done, bytes, marker)
+            (done, bytes)
         };
         g.staged.fetch_sub(bytes, Ordering::Relaxed);
         for (stream, seq, _) in released {
             g.release(stream, seq);
         }
-        if let Some(first) = marker {
-            self.ctx.requests.put();
-            let m = Marker { epoch: self.epoch, first };
-            self.ctx.cfg.store.put(&self.dir.clone().join("epoch"), serde_json::to_vec(&m)?.into()).await.context("write epoch marker")?;
+        self.write_first().await
+    }
+
+    /// Say where the log starts, now that all of it is in its own objects, and delete what's before.
+    async fn write_first(&self) -> anyhow::Result<()> {
+        let (first, cut) = {
+            let mut st = self.st.lock();
+            if !std::mem::take(&mut st.first_dirty) {
+                return Ok(());
+            }
+            (st.first, std::mem::take(&mut st.cut))
+        };
+        if let Err(e) = self.put_first(first).await {
+            let mut st = self.st.lock();
+            st.first_dirty = true;
+            st.cut.extend(cut);
+            return Err(e);
         }
+        self.delete(cut).await;
         Ok(())
+    }
+
+    async fn put_first(&self, first: u64) -> anyhow::Result<()> {
+        let mut known = self.marker.lock().await;
+        match write_marker(&self.ctx, &self.dir, &mut known, Marker { epoch: self.epoch, first }).await? {
+            Ok(_) => Ok(()),
+            Err(current) => {
+                // The next owner reads what this one would delete.
+                self.st.lock().fenced = Some(current);
+                Err(self.fenced_err(current))
+            }
+        }
+    }
+
+    async fn delete(&self, objs: Vec<Obj>) {
+        for o in objs {
+            self.ctx.requests.delete();
+            if let Err(e) = self.ctx.cfg.store.delete(&o.path).await
+                && !matches!(e, object_store::Error::NotFound { .. })
+            {
+                warn!(path = %o.path, error = %e, "could not delete truncated object");
+            }
+        }
     }
 
     /// Grouped append (the caller holds `write`).
@@ -987,9 +1604,16 @@ impl Shared {
         let _w = self.write.lock().await;
         let linked = {
             let st = self.st.lock();
-            st.linked.is_some() && st.fenced.is_none() && !st.destroyed
+            if st.fenced.is_some() || st.destroyed {
+                return;
+            }
+            st.linked.is_some()
         };
         if !linked {
+            // It has only been cut.
+            if let Err(e) = self.write_first().await {
+                debug!(log = %self.key, error = %format!("{e:#}"), "could not say where the log starts on close");
+            }
             return;
         }
         if let Err(e) = self.flush_locked(g).await {
@@ -1116,10 +1740,16 @@ impl Shared {
             };
             let seg = self.fetch(obj.0, &obj.1).await?;
             let next_at = seg.read_into(at, max, max_bytes, &mut out, &mut bytes);
-            if out.len() >= max || next_at < seg.end {
+            // Up to where the next one starts. What this one has beyond that may be another owner's
+            // place: older builds could claim a log in the middle of what was never confirmed.
+            let end = obj.1.end;
+            for (_, e) in out.drain(out.partition_point(|(i, _)| *i < end)..) {
+                bytes -= e.len();
+            }
+            if out.len() >= max || next_at < seg.end.min(end) {
                 break;
             }
-            at = next_at.max(obj.1.end);
+            at = end;
         }
         Ok(out)
     }
@@ -1161,38 +1791,33 @@ impl Shared {
         if cut <= first {
             return Ok(first);
         }
-        if self.ctx.group.is_some() {
-            // Written with the next flush: until then a reader starts earlier and replays
-            // records that cancel out, which costs time, not correctness.
-            self.st.lock().first_dirty = true;
-        } else {
-            self.ctx.requests.put();
-            let marker = Marker { epoch: self.epoch, first: cut };
-            self.ctx.cfg.store.put(&self.dir.clone().join("epoch"), serde_json::to_vec(&marker)?.into()).await.context("write epoch marker")?;
+        let grouped = self.ctx.group.is_some();
+        if !grouped {
+            self.put_first(cut).await?;
         }
         let gone: Vec<Obj> = {
             let mut st = self.st.lock();
             st.first = cut;
             let keep = st.objs.split_off(&cut);
-            let gone: Vec<Obj> = std::mem::replace(&mut st.objs, keep).into_values().collect();
+            let mut gone: Vec<Obj> = std::mem::replace(&mut st.objs, keep).into_values().collect();
             st.bytes -= gone.iter().map(|o| o.size).sum::<u64>();
+            gone.retain(|o| o.kind != Kind::Marker);
+            gone.iter().for_each(|o| self.ctx.cache.remove(o.path.as_ref()));
             // Staged entries stay until they're materialized, so a log's objects never have gaps.
             while st.tail.front().is_some_and(|(i, _)| *i < cut && *i < st.staged_from) {
                 if let Some((_, e)) = st.tail.pop_front() {
                     st.tail_bytes -= e.len();
                 }
             }
+            if grouped {
+                // Written with the next flush, and only then deleted: until then a reader starts
+                // earlier and replays records that cancel out, which costs time, not correctness.
+                st.first_dirty = true;
+                st.cut.append(&mut gone);
+            }
             gone
         };
-        for o in gone.into_iter().filter(|o| o.kind != Kind::Marker) {
-            self.ctx.cache.remove(o.path.as_ref());
-            self.ctx.requests.delete();
-            if let Err(e) = self.ctx.cfg.store.delete(&o.path).await
-                && !matches!(e, object_store::Error::NotFound { .. })
-            {
-                warn!(path = %o.path, error = %e, "could not delete truncated object");
-            }
-        }
+        self.delete(gone).await;
         Ok(cut)
     }
 
@@ -1208,9 +1833,11 @@ impl Shared {
             let limit = st.uncertain.as_ref().map(|(i, _)| *i).unwrap_or(u64::MAX);
             let mut run = Vec::new();
             let mut size = 0;
-            for (i, o) in st.objs.iter().skip_while(|(_, o)| o.kind == Kind::Seg) {
+            // What's behind the last segment.
+            let from = st.objs.iter().rev().find(|(_, o)| o.kind == Kind::Seg).map_or(0, |(i, _)| *i + 1);
+            for (i, o) in st.objs.range(from..) {
                 let old = force || o.born.is_none_or(|b| b.elapsed() >= cfg.compact_after);
-                if o.kind == Kind::Seg || !old || *i >= limit || size >= cfg.segment_bytes {
+                if !old || *i >= limit || size >= cfg.segment_bytes {
                     break;
                 }
                 size += o.size;
@@ -1229,7 +1856,8 @@ impl Shared {
         let mut entries = Vec::new();
         for (i, o) in &run {
             if o.kind == Kind::Batch {
-                entries.extend(self.fetch(*i, o).await?.entries.iter().cloned());
+                // Up to where the next one starts: the two may lie across each other ([`look_at`]).
+                entries.extend(self.fetch(*i, o).await?.entries.iter().filter(|(at, _)| *at < o.end).cloned());
             }
         }
         let (a, b) = (run[0].0, run[run.len() - 1].1.end);
@@ -1276,6 +1904,8 @@ impl Shared {
         let released = {
             let mut st = self.st.lock();
             st.destroyed = true;
+            st.first_dirty = false;
+            st.cut.clear();
             st.first = st.next;
             st.objs.clear();
             st.tail.clear();

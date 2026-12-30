@@ -42,9 +42,9 @@ pub(super) async fn aside<T: Send + 'static>(killer: &Killer, work: impl FnOnce(
         Some(runs) => Some(killer.guard(std::pin::pin!(runs.beside())).await?),
         None => None,
     };
-    let work = move || {
-        let _place = place;
-        work()
+    let work = move || match place {
+        Some(place) => place.run(work),
+        None => work(),
     };
     tokio::task::spawn_blocking(work).await.map_err(|e| Error::new(1105, format!("Unknown error: a sort broke off: {e}")))
 }
@@ -293,6 +293,27 @@ mod tests {
         // (Only where all blocks are there yet: a copy may lie where one was.)
         let copied = rows.iter().filter(|r| !places.iter().any(|p| p.contains(&r[1].as_bytes().unwrap().as_ptr()))).count();
         (copied, blocks.load(Relaxed))
+    }
+
+    /// What a sort computes on another thread is its statement's working time too. (Nothing else is counted here: nobody polls it as a
+    /// statement.)
+    #[tokio::test]
+    async fn a_sort_on_another_thread_is_working_time() {
+        let told = Arc::new(AtomicUsize::new(0));
+        let (killer, mine) = (Killer::default(), told.clone());
+        let runs = budget::cores::Cores::new(1).runs(&budget::Who::new("a", "a"));
+        runs.tell(&(Arc::new(move |t: std::time::Duration| _ = mine.fetch_add(t.as_micros() as usize, Relaxed)) as budget::cores::Tells));
+        killer.computes(runs);
+        // (Enough for a clock that goes in steps of 10 ms.)
+        let slow = |a: &usize, b: &usize, _: &[Order]| {
+            (0..30_000).for_each(|n| _ = std::hint::black_box(n));
+            a.cmp(b)
+        };
+        let rows = sorted((0..=8 * BATCH).rev().collect(), &[], &killer, slow).await.unwrap();
+        assert!(rows.is_sorted());
+        // The rest is told when its connection goes.
+        drop(killer);
+        assert!(told.load(Relaxed) > 0, "nobody hears of it");
     }
 
     #[tokio::test]

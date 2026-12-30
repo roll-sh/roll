@@ -1,12 +1,13 @@
-# electron-builder: `pnpm --filter @roll/desktop dist` packages for the host platform.
-# The roll CLI is staged into resources/bin by scripts/stage-cli.ts and ships as an extra
+# electron-builder: `pnpm --filter @roll/desktop dist` packages for the host platform, and
+# .github/workflows/release-desktop.yml for all of them on a `desktop-v*` tag.
+# The roll CLI is staged into resources/bin/<arch> by scripts/stage-cli.ts and ships as an extra
 # resource (<resources>/bin/roll), next to the asar, so it can be executed.
 appId: sh.roll.desktop
 productName: roll
 # Not "roll": the deb links /usr/bin/<executableName>, and `roll` is the CLI's name.
 executableName: roll-desktop
 copyright: roll — keep the code rolling
-artifactName: roll-${version}-${arch}.${ext}
+artifactName: roll-${version}-${os}-${arch}.${ext}
 directories:
   output: release
   buildResources: resources
@@ -16,18 +17,34 @@ files:
   - "!dist/**/*.map"
   - resources/icons/**
 extraResources:
-  - from: resources/bin
+  - from: resources/bin/${arch}
     to: bin
     filter: ["roll", "roll.exe"]
 asar: true
+# roll is in English. The others are 200 files, and a Mac build asks Apple about each as it signs it.
+electronLanguages: [en, en-US, en-GB]
+# The shipped Electron runs only this app's own, unchanged code: never as Node, nor with a debugger
+# or options from outside. The session's cookies are encrypted with the system's keychain.
+electronFuses:
+  runAsNode: false
+  enableCookieEncryption: true
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
 protocols:
   - name: roll
     schemes: [roll]
 mac:
   category: public.app-category.developer-tools
   icon: resources/icons/icon.icns
+  # The app in the Applications folder: roll.app.
+  executableName: roll
+  # The zip is what an update installs.
   target: [dmg, zip]
   hardenedRuntime: true
+  # Runs only where Apple's credentials are set (APPLE_API_KEY, APPLE_API_KEY_ID, APPLE_API_ISSUER).
+  notarize: true
 dmg:
   title: roll
 win:
@@ -37,6 +54,8 @@ nsis:
   oneClick: true
   perMachine: false
   shortcutName: roll
+  # An installer for each architecture, not one of twice the size for both.
+  buildUniversalInstaller: false
 linux:
   icon: resources/icons/icon.png
   target: [AppImage, deb]
@@ -50,6 +69,8 @@ linux:
       StartupWMClass: roll
 deb:
   packageName: roll-desktop
-  artifactName: roll-desktop_${version}_${arch}.${ext}
-# No update feed yet: auto-update stays off (settings.autoUpdate) and nothing is published.
-publish: null
+# Where installed apps look for a newer version (scripts/feed.ts; src/main/updater.ts has the same
+# address). Nothing is published from here: the release workflow does that.
+publish:
+  provider: generic
+  url: https://github.com/roll-sh/roll/releases/download/desktop-latest
