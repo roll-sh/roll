@@ -12,19 +12,14 @@
 
 use crate::catalog::{Index, IndexKind, IndexPart, Table, keys};
 use bytes::Bytes;
-use crate::exec::work::{Budget, Charge};
+use crate::exec::work::{Budget, Charge, leave_little};
 use kv_store::{Pieces, Span};
 use mysql_types::codec::{self, KeyPart, Prefix};
-use mysql_types::{Error, Result, Type, Value, Work};
+use mysql_types::{BLOCK, Error, Result, Type, Value, Work};
 use std::sync::Arc;
 
 /// A value from this size is a piece of its row by itself.
 pub(crate) const LARGE: usize = 256 << 10;
-
-/// Whether a text of a row is so much shorter than the row that it's better copied than kept as a part of it.
-pub(crate) fn is_a_little_of(text: usize, row: usize) -> bool {
-    row >= 4 << 10 && text < row / 4
-}
 
 /// A table with what reading and writing it needs worked out once.
 pub struct Rows {
@@ -128,12 +123,13 @@ impl Rows {
         codec::decode_with(stored, &self.stored, &wanted.ids, &mut values, work)?;
         for (c, v) in wanted.places.iter().zip(values) {
             row[*c] = match v {
-                // Texts are parts of the row as it is stored. Whoever keeps a short one would keep all of that, and count
-                // the text.
-                Some(Value::Bytes(b)) if is_a_little_of(b.len(), stored.len()) => Value::bytes(b.to_vec()),
                 Some(v) => v,
                 None => self.absent(*c)?,
             };
+        }
+        // A short text of a large row would take that along through the whole statement.
+        if stored.len() > BLOCK {
+            leave_little(row);
         }
         Ok(())
     }

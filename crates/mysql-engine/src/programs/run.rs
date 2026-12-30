@@ -453,9 +453,10 @@ impl Session {
 }
 
 impl Frame {
-    fn with(params: Vec<Variable>) -> Result<Frame> {
+    fn with(mut params: Vec<Variable>) -> Result<Frame> {
         let mut f = Frame::default();
-        f.charge(params.iter().map(|v| v.value.heap_size()).sum())?;
+        params.iter_mut().for_each(|p| p.value.keep());
+        f.charge(params.iter().map(|p| p.value.holds()).sum())?;
         f.scopes.push(Scope { variables: params, cursors: vec![] });
         Ok(f)
     }

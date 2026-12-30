@@ -2,7 +2,7 @@
 
 use super::many::{Held, Pace};
 use super::spill::{Parts, Run, RunReader};
-use super::work::{Budget, Charge, row_size};
+use super::work::{Budget, Charge, passing};
 use super::{BATCH, BATCH_BYTES, Block, Cursor, Cx, key_part};
 use crate::plan::{Expr, HashKey, Join, Node, Op};
 use mysql_types::{Result, Row, Value};
@@ -37,7 +37,7 @@ impl Loop {
                 let left = self.rows.pop_front().expect("a batch isn't empty");
                 if !block.all_hold(cx, first, &left).await? {
                     if kind == Join::Left {
-                        bytes += row_size(&left);
+                        bytes += passing(&left);
                         out.push(left);
                         if out.len() >= BATCH || bytes >= BATCH_BYTES {
                             return Ok(Some(out));
@@ -70,7 +70,7 @@ impl Loop {
                 }
                 self.at = None;
             }
-            bytes += out[before..].iter().map(|r| row_size(r)).sum::<usize>();
+            bytes += out[before..].iter().map(|r| passing(r)).sum::<usize>();
             if out.len() >= BATCH || bytes >= BATCH_BYTES {
                 return Ok(Some(out));
             }
@@ -195,7 +195,7 @@ impl Hash {
                 let mut bytes = 0;
                 while rows.len() < BATCH && bytes < BATCH_BYTES {
                     let Some(r) = p.next().await? else { break };
-                    bytes += row_size(&r);
+                    bytes += passing(&r);
                     rows.push(keyed(r));
                 }
                 if rows.is_empty() {
@@ -270,12 +270,12 @@ impl Hash {
                     continue;
                 }
                 *matched = true;
-                bytes += row_size(&row);
+                bytes += passing(&row);
                 out.push(row);
             }
             if ended {
                 if kind == Join::Left && !*matched {
-                    bytes += row_size(left);
+                    bytes += passing(left);
                     out.push(std::mem::take(left));
                 }
                 self.at = None;

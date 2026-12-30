@@ -166,6 +166,8 @@ async fn a_short_statement_costs_no_more_than_its_database_has() {
     a_file_in_a_row(&n).await;
     many_at_once(&n).await;
     large_rows_at_once(&n).await;
+    short_of_long(&n).await;
+    many_texts_of_a_row(&n).await;
     what_is_bound_for_each_row(&n).await;
     many_plans(&n).await;
     // Nothing of it is still counted.
@@ -410,6 +412,35 @@ async fn large_rows_at_once(n: &Node) {
         let (said, mb, _) = cost(&mut s, sql).await;
         assert_eq!(said.lines().count(), 40, "{said}");
         assert!(mb < 40, "{mb} MB: {sql}");
+    }
+}
+
+/// Rows that are kept count what they are parts of once, and not for each of their texts.
+async fn many_texts_of_a_row(n: &Node) {
+    let mut s = n.session(Some("test")).await;
+    let short: Vec<String> = (0..20).map(|i| format!("c{i} VARCHAR(20)")).collect();
+    run(&mut s, &format!("CREATE TABLE wide_rows (id INT PRIMARY KEY, {}, b LONGTEXT); CREATE TABLE medium (id INT PRIMARY KEY, b TEXT)", short.join(", "))).await;
+    let numbers = |n: usize| format!("WITH RECURSIVE q AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM q WHERE n < {n})");
+    let values = vec!["CONCAT('c', n)"; 20].join(", ");
+    assert_eq!(run(&mut s, &format!("SET cte_max_recursion_depth = 5000; INSERT INTO wide_rows {} SELECT n, {values}, REPEAT(CHAR(65 + n % 26), 1000000) FROM q", numbers(40))).await, "");
+    // 40 MB, in one partition. With each text for all of its row it would be 840.
+    let columns: Vec<String> = (0..20).map(|i| format!("c{i}")).collect();
+    let (said, ..) = cost(&mut s, &format!("SELECT SUM(LENGTH(b)), SUM(r) FROM (SELECT b, {}, ROW_NUMBER() OVER (ORDER BY id DESC) AS r FROM wide_rows) x", columns.join(", "))).await;
+    assert_eq!(said, "Decimal(40000000)\tDecimal(820)\n");
+    // 1,500 texts of 10 KB: a call may keep 16 MB, and a block of 32 KB for each would be 48.
+    assert_eq!(run(&mut s, &format!("INSERT INTO medium {} SELECT n, REPEAT(CHAR(65 + n % 26), 10000) FROM q", numbers(1500))).await, "");
+    run(&mut s, "CREATE PROCEDURE holds_texts() BEGIN DECLARE c CURSOR FOR SELECT b FROM medium; OPEN c; CLOSE c; SELECT 'held'; END").await;
+    assert_eq!(run(&mut s, "CALL holds_texts()").await, "held\n");
+}
+
+/// A few characters are left of each large text. A batch has those, and one large text at a time.
+async fn short_of_long(n: &Node) {
+    let mut s = n.session(Some("test")).await;
+    let rows = "WITH RECURSIVE q AS (SELECT 100 AS n UNION ALL SELECT n + 1 FROM q WHERE n < 399)";
+    for short in ["CAST(REPEAT(n, 1000000) AS CHAR(3))", "CAST(REPEAT(n, 1000000) AS BINARY(3))", "LEFT(REPEAT(n, 1000000), 3)", "CONVERT(CONCAT(n, 0xFF, REPEAT(n, 1000000)) USING utf8mb4)"] {
+        let (said, mb, _) = cost(&mut s, &format!("{rows} SELECT {short} FROM q")).await;
+        assert_eq!(said.lines().count(), 300, "{short}: {}", said.chars().take(200).collect::<String>());
+        assert!(mb < 40, "{mb} MB: {short}");
     }
 }
 

@@ -844,14 +844,16 @@ impl Side<'_> {
         let Value::Bytes(key) = &joined[self.at.key_slot] else { return Ok(None) };
         // One table alone gives each row once.
         if several {
-            if self.seen.contains(key) {
+            if self.seen.contains(&key[..]) {
                 return Ok(None);
             }
-            self.charge.add(key.len() + 48)?;
-            self.seen.insert(key.clone());
+            let mut key = key.clone();
+            key.keep();
+            self.charge.add(key.holds() + 48)?;
+            self.seen.insert(key.into());
         }
         let first = self.at.first_slot;
-        Ok(Some((joined[first..first + self.at.table.columns.len()].to_vec(), key.clone())))
+        Ok(Some((joined[first..first + self.at.table.columns.len()].to_vec(), key.clone().into())))
     }
 }
 
