@@ -2882,6 +2882,9 @@ impl Catalog {
         if self.schemas.contains_key(&INFORMATION_SCHEMA_OID) {
             self.add_information_schema_domains();
         }
+        // ALTER DEFAULT PRIVILEGES FOR ROLE PUBLIC was accepted once. Nothing is made by PUBLIC, so it did nothing, but pg_dump stops at it, and no
+        // statement names it any more.
+        self.default_acls.retain(|d| d.role != 0);
     }
 
     /// Rebuild name lookups (after deserialising a catalog stored before format 4, which
