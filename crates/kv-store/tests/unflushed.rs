@@ -198,6 +198,23 @@ async fn small_commits_go_first() {
     assert!(matches!(large.await.unwrap(), Err(Error::NotCommitted(_))));
 }
 
+/// A large commit comes while the database is being written out already, and none after it: its rows go to tables all the same.
+#[tokio::test(start_paused = true)]
+async fn what_comes_during_a_flush_is_written_out_too() {
+    let bucket = Bucket::new(1, Faults::default());
+    let (_, store) = node(&bucket, StoreOptions { memtable_bytes: MB / 2, ..options() }).await;
+    let db = open(&store, "mysql/a", "a").await;
+    bucket.hold(Some("mysql/a/o/"));
+    commit(&db, 100, 700 * KB).await.unwrap();
+    sleep(SECOND).await;
+    commit(&db, 101, 700 * KB).await.unwrap();
+    assert!(store.stats().unflushed_bytes > 1400 * KB);
+    bucket.hold(None);
+    sleep(SECOND * 5).await;
+    let left = store.stats().unflushed_bytes;
+    assert!(left < KB, "{left} are still in memory");
+}
+
 /// A commit that finds no room waits for it as long as nobody waits for its locks. Otherwise it goes soon.
 #[tokio::test(start_paused = true)]
 async fn whose_locks_are_wanted_waits_no_longer_than_two_seconds() {

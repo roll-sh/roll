@@ -149,6 +149,7 @@ impl Store {
             dirty: Mutex::default(),
             flushing: tokio::sync::Mutex::default(),
             flush_running: AtomicBool::new(false),
+            flush_again: AtomicBool::new(false),
             published: tokio::sync::Mutex::new(0),
             merging: Mutex::default(),
             ahead: Mutex::default(),
@@ -279,6 +280,8 @@ pub(crate) struct DbInner {
     /// One flush at a time.
     flushing: tokio::sync::Mutex<()>,
     flush_running: AtomicBool,
+    /// Somebody asked for another one since it began.
+    flush_again: AtomicBool,
     /// [`Levels::change`] of the manifest that was last stored.
     published: tokio::sync::Mutex<u64>,
     merging: Mutex<Merging>,
@@ -1039,11 +1042,15 @@ impl DbInner {
     }
 
     pub fn flush_in_background(self: &Arc<Self>) {
-        if self.flush_running.swap(true, AcqRel) {
+        // (In this order: either this one starts it, or whoever is at it finds this when it ends.)
+        self.flush_again.store(true, SeqCst);
+        if self.flush_running.swap(true, SeqCst) {
             return;
         }
         let db = self.clone();
         tokio::spawn(async move {
+            // What was committed until here goes along.
+            db.flush_again.store(false, SeqCst);
             let done = db.flush().await;
             if let Err(e) = &done
                 && !db.is_gone.load(Acquire)
@@ -1052,7 +1059,14 @@ impl DbInner {
                 tracing::warn!(id = db.id, error = %e, "couldn't write a database's memory out");
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            db.flush_running.store(false, Release);
+            db.flush_running.store(false, SeqCst);
+            // What came meanwhile isn't in it, and nobody may commit after that.
+            if db.flush_again.load(SeqCst) && !db.is_gone.load(Acquire) {
+                match db.tree().frozen.is_empty() {
+                    true => db.want_flush(),
+                    false => db.flush_in_background(),
+                }
+            }
             if done.is_ok() {
                 // What was dropped while this one was at work found it running.
                 db.carry_out_drops();
