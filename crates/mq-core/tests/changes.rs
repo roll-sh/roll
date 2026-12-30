@@ -404,6 +404,67 @@ async fn what_is_there_is_declared_without_the_metadata() {
     assert!(hangs.await.unwrap().is_err());
 }
 
+/// Everyone else has a turn, whoever can go on already; those they start come after this one's next turn.
+async fn others() {
+    let mut had = false;
+    std::future::poll_fn(|cx| {
+        if std::mem::replace(&mut had, true) {
+            return std::task::Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+/// A queue is deleted here, and for a moment its row is still there. Whoever declares it just then gets a new
+/// one, what this node hears of the row doesn't bring the old one back, and one that another node declares as
+/// soon as it can is found.
+#[tokio::test(start_paused = true)]
+async fn a_queue_that_is_being_deleted_is_not_there_any_more() {
+    let key = "/\u{1f}jobs";
+    for then in ["declared", "heard of", "declared elsewhere"] {
+        let n = Nodes::start().await;
+        queue(&n.here, "jobs").await;
+        let old = n.here.queue("jobs").unwrap().meta.generation.clone();
+        // (A task like the others, so that it has its turns with them.)
+        let (row, here) = tokio::spawn(async move {
+            let row = async || n.meta.all.get(kind::QUEUE, key).await.unwrap().map(|r| r["generation"].as_str().unwrap().to_string());
+            let hears = |b: Arc<Broker>| tokio::spawn(async move { b.apply_change(kind::QUEUE, key).await.unwrap() });
+            let deletes = tokio::spawn({
+                let here = n.here.clone();
+                async move { here.delete_queue("jobs", false, false, None).await }
+            });
+            while n.here.queue("jobs").is_some() {
+                others().await;
+            }
+            assert!(row().await.is_some(), "{then}: its row is still there");
+            match then {
+                "declared" => queue(&n.here, "jobs").await,
+                "heard of" => n.b.apply_change(kind::QUEUE, key).await.unwrap(),
+                _ => {
+                    // This node is about to look at the row already.
+                    let hears = hears(n.b.clone());
+                    while row().await.is_some() {
+                        others().await;
+                    }
+                    queue(&n.there, "jobs").await;
+                    hears.await.unwrap();
+                    n.b.apply_change(kind::QUEUE, key).await.unwrap();
+                }
+            }
+            deletes.await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            (row().await, n.here.queue("jobs").filter(|q| !q.is_deleted()).map(|q| q.meta.generation.clone()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(here, row, "{then}: this node and the metadata agree");
+        assert_eq!(row.is_some(), then != "heard of", "{then}");
+        assert_ne!(row, Some(old), "{then}");
+    }
+}
+
 /// Nobody knows whether the row is gone while the metadata doesn't answer: that's no yes.
 #[tokio::test(start_paused = true)]
 async fn a_deletion_the_metadata_does_not_answer_is_not_confirmed() {

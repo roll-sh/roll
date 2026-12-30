@@ -2536,7 +2536,13 @@ that the person asks for it themselves (403 `reveal_approval_required`).
   as failed when the service leaves the node before it has stopped.
 - Every catalog write that belongs to a service is a `code_sql` write closure; the switch of an
   environment's active deployment is a compare-and-swap on the previous pointer, so two nodes
-  that briefly both think they own a service can't both switch it.
+  that briefly both think they own a service can't both switch it. An owner first raises the
+  service's fence to its lease's epoch (`Apps::fence`), then reads what it acts on: a switch an
+  earlier owner sent has landed by then, or is refused
+  (`cluster.rs::a_switch_that_lands_after_a_takeover_is_refused`). Where the fence can't be raised
+  (the cluster's table was made anew, so its epochs are lower than the fences), the service is
+  loaded and serves as ever, and only its deploys wait, with a warning in the node's log
+  (`cluster.rs::a_fence_that_cant_be_raised_stops_deploys_and_nothing_else`).
 - The store is `code_sql`: SQLite at `<home>/apps.db` on one node, the system database's `apps`
   schema in a cluster.
 

@@ -2,7 +2,7 @@
 //!
 //! A token is an HS256 JWT (Supabase's format) signed with a key derived from the deployment's
 //! API key, uploads' with another than downloads' (`Store::api_upload_keys`):
-//! `{url: "<bucket>/<key>", scope: "download" | "upload", iat, exp}`, plus `versionId` for a
+//! `{url: "<bucket>/<key>", bucketId, scope: "download" | "upload", iat, exp}`, plus `versionId` for a
 //! version's download, and `owner` and `upsert` for uploads. It's checked in constant time and
 //! bound to its path and scope. Signing checks the caller may read (or write) the object; using
 //! the URL needs nothing else, as on Supabase.
@@ -15,7 +15,7 @@ use crate::util::{self, json_response};
 use axum::body::Body;
 use axum::response::Response;
 use s3_server::app::AppCaller;
-use s3_store::Class;
+use s3_store::{Bucket, Class};
 use s3_store::api::{UPLOAD_LINK_S, jwt};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -25,8 +25,10 @@ pub(crate) const UPLOAD: &str = "upload";
 /// The longest a signed download URL may last.
 const MAX_EXPIRY_S: i64 = 10 * 365 * 86_400;
 
-pub(crate) async fn sign_token(r: &Req, mut claims: Map<String, Value>, expires_in: i64) -> ApiResult<String> {
+/// A token of `claims` for an object of bucket `b`.
+pub(crate) async fn sign_token(r: &Req, b: &Bucket, mut claims: Map<String, Value>, expires_in: i64) -> ApiResult<String> {
     let now = r.store().now().div_euclid(1000);
+    claims.insert("bucketId".into(), json!(b.id));
     claims.insert("iat".into(), json!(now));
     claims.insert("exp".into(), json!(now + expires_in));
     let key = match claims.get("scope").and_then(Value::as_str) {
@@ -36,8 +38,8 @@ pub(crate) async fn sign_token(r: &Req, mut claims: Map<String, Value>, expires_
     Ok(jwt::sign_hs256(&key, &Value::Object(claims)))
 }
 
-/// A token's claims, if it's ours, for `url`, of `scope`, and not expired.
-pub(crate) async fn verify_token(r: &Req, token: &str, url: &str, scope: &str) -> ApiResult<Map<String, Value>> {
+/// A token's claims and its bucket, if it's ours, for `bucket/key`, of `scope`, and not expired.
+pub(crate) async fn verify_token(r: &Req, token: &str, bucket: &str, key: &str, scope: &str) -> ApiResult<(Map<String, Value>, Bucket)> {
     let claims = if scope == UPLOAD {
         let keys = r.store().api_upload_keys().await?;
         jwt::verify_hs256(&keys.signs, token).or_else(|e| keys.also.map_or(Err(e), |k| jwt::verify_hs256(&k, token)))
@@ -54,14 +56,27 @@ pub(crate) async fn verify_token(r: &Req, token: &str, url: &str, scope: &str) -
     if !scope_ok {
         return Err(ApiError::invalid_signature(format!("Token is not scoped for {scope}")));
     }
-    if claims.get("url").and_then(Value::as_str) != Some(url) {
+    if claims.get("url").and_then(Value::as_str) != Some(&format!("{bucket}/{key}")) {
         return Err(ApiError::invalid_signature("Invalid signature"));
     }
     let now = r.store().now().div_euclid(1000);
     if jwt::check_times(&claims, now, 0).is_err() {
         return Err(ApiError::expired_token());
     }
-    Ok(claims)
+    let b = r.store().bucket(bucket)?;
+    if !names_bucket(&claims, &b) {
+        return Err(ApiError::invalid_signature("Invalid signature"));
+    }
+    Ok((claims, b))
+}
+
+/// Whether a token is for `b`: it has the bucket's id. One from before tokens had it is for the bucket that was there when
+/// it was signed (`iat` is in whole seconds).
+fn names_bucket(claims: &Map<String, Value>, b: &Bucket) -> bool {
+    match claims.get("bucketId") {
+        Some(id) => id.as_str() == Some(&b.id),
+        None => claims.get("iat").and_then(Value::as_i64).is_some_and(|at| at >= b.created_at.div_euclid(1000)),
+    }
 }
 
 fn expires_in(v: &Value) -> ApiResult<i64> {
@@ -120,7 +135,7 @@ pub(crate) async fn sign(r: &Req, rest: &str, body: Body) -> ApiResult<Response>
     if let Some(v) = &version {
         claims.insert("versionId".into(), json!(v));
     }
-    let token = sign_token(r, claims, exp).await?;
+    let token = sign_token(r, &b, claims, exp).await?;
     let path = if render.is_some() { "render/image" } else { "object" };
     Ok(json_response(&json!({ "signedURL": format!("/{path}/sign/{url}?token={token}") })))
 }
@@ -161,7 +176,7 @@ pub(crate) async fn sign_many(r: &Req, rest: &str, body: Body) -> ApiResult<Resp
         let mut claims = Map::new();
         claims.insert("url".into(), json!(url));
         claims.insert("scope".into(), json!(DOWNLOAD));
-        let token = sign_token(r, claims, exp).await?;
+        let token = sign_token(r, &b, claims, exp).await?;
         out.push(json!({ "error": null, "path": path, "signedURL": format!("/object/sign/{url}?token={token}") }));
     }
     Ok(json_response(&Value::Array(out)))
@@ -171,12 +186,11 @@ pub(crate) async fn sign_many(r: &Req, rest: &str, body: Body) -> ApiResult<Resp
 pub(crate) async fn signed_download(r: &Req, rest: &str) -> ApiResult<Response> {
     let (bucket, key) = object_path(rest)?;
     let token = r.q("token").filter(|t| !t.is_empty()).ok_or_else(|| ApiError::missing("token"))?;
-    let claims = verify_token(r, token, &format!("{bucket}/{key}"), DOWNLOAD).await?;
+    let (claims, b) = verify_token(r, token, &bucket, &key, DOWNLOAD).await?;
     // A rendition's token opens the rendition, never the original.
     if claims.get("transformations").and_then(Value::as_str).is_some_and(|t| !t.is_empty()) {
         return Err(ApiError::invalid_signature("This token is for a transformed image: use it with /render/image/sign"));
     }
-    let b = r.store().bucket(&bucket)?;
     r.cdn_allows(&b)?;
     let version = claims.get("versionId").and_then(Value::as_str);
     let meta = r.store().get_object_version(&b.name, &key, version)?;
@@ -204,7 +218,7 @@ pub(crate) async fn sign_upload(r: &Req, rest: &str) -> ApiResult<Response> {
     claims.insert("url".into(), json!(url));
     claims.insert("upsert".into(), json!(upsert));
     claims.insert("scope".into(), json!(UPLOAD));
-    let token = sign_token(r, claims, UPLOAD_LINK_S).await?;
+    let token = sign_token(r, &b, claims, UPLOAD_LINK_S).await?;
     Ok(json_response(&json!({ "url": format!("/object/upload/sign/{url}?token={token}"), "token": token })))
 }
 
@@ -216,15 +230,14 @@ pub(crate) async fn known(r: &Req) -> bool {
     }
     let Some(Ok((bucket, key))) = r.path.strip_prefix("object/upload/sign/").map(object_path) else { return false };
     let Some(token) = r.q("token") else { return false };
-    verify_token(r, token, &format!("{bucket}/{key}"), UPLOAD).await.is_ok()
+    verify_token(r, token, &bucket, &key, UPLOAD).await.is_ok()
 }
 
 /// `PUT /object/upload/sign/{bucket}/{key}?token=`: the upload, as the signer.
 pub(crate) async fn signed_upload(r: &Req, rest: &str, body: Body) -> ApiResult<Response> {
     let (bucket, key) = object_path(rest)?;
     let token = r.q("token").filter(|t| !t.is_empty()).ok_or_else(|| ApiError::missing("token"))?;
-    let claims = verify_token(r, token, &format!("{bucket}/{key}"), UPLOAD).await?;
-    let b = r.store().bucket(&bucket)?;
+    let (claims, b) = verify_token(r, token, &bucket, &key, UPLOAD).await?;
     let owner = claims.get("owner").and_then(Value::as_str).map(str::to_string);
     let upsert = claims.get("upsert").and_then(Value::as_bool).unwrap_or(false);
     let meta = write_body(r, &b, &key, owner, upsert, body).await?;

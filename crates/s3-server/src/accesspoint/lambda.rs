@@ -311,7 +311,7 @@ async fn run(ctx: &mut Ctx, cfg: &OlapConfig, t: &Transformation, action: &str) 
             let server = ctx.server.clone();
             let body = event.to_string();
             let olap = olap.clone();
-            let invoke = tokio::spawn(async move { invoke(&server, &function, &bucket, &olap, "GetObject", body).await });
+            let invoke = tokio::spawn(s3_store::named::carried(async move { invoke(&server, &function, &bucket, &olap, "GetObject", body).await }));
             let mut rx = rx;
             let mut invoke = invoke;
             let written = tokio::select! {

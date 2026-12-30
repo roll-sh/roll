@@ -156,14 +156,13 @@ pub(crate) async fn route(r: &Req, m: &Method, rest: &str) -> ApiResult<Response
         }
         RenderMode::Signed => {
             let token = r.q("token").filter(|t| !t.is_empty()).ok_or_else(|| ApiError::missing("token"))?;
-            let claims = verify_token(r, token, &format!("{bucket}/{key}"), DOWNLOAD).await?;
+            let (claims, b) = verify_token(r, token, &bucket, &key, DOWNLOAD).await?;
             let bound = claims.get("transformations").and_then(Value::as_str).unwrap_or_default();
             let params = Params::parse_spec(bound).map_err(|_| ApiError::invalid_signature("Invalid signature"))?;
             // The transformation is the token's: the URL can't ask for another one.
             if has_options(&r.query) && query_params(&r.query)? != params {
                 return Err(ApiError::invalid_signature("The transformation is part of the signed URL; sign a URL for this one"));
             }
-            let b = r.store().bucket(&bucket)?;
             r.cdn_allows(&b)?;
             let version = claims.get("versionId").and_then(Value::as_str);
             let exp = claims.get("exp").and_then(Value::as_i64);

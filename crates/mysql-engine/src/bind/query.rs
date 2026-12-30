@@ -1213,6 +1213,11 @@ impl Query {
                     let room = typing::constant(Value::Int(b.ty.length as i64), Type::int(Kind::BigInt, false));
                     return Ok(Expr { ty: b.ty.clone(), ..types.call("left", vec![all, room])? });
                 }
+                if e.ty.kind == Kind::Decimal && e.ty.scale == mysql_types::types::NOT_FIXED && b.ty.length < DIGITS {
+                    let all = types.cast(e, Type { length: DIGITS, ..b.ty.clone() })?;
+                    let room = typing::constant(Value::Int(b.ty.length as i64), Type::int(Kind::BigInt, false));
+                    return Ok(Expr { ty: b.ty.clone(), ..types.call("left", vec![all, room])? });
+                }
                 types.cast(e, b.ty.clone())
             })
             .collect::<Result<Vec<_>, _>>()?;

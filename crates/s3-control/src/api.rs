@@ -120,6 +120,7 @@ pub fn router(control: Arc<Control>) -> Router {
         .merge(crate::devapi::routes())
         // A signed-in dashboard user's requests act as that IAM user (`console.rs`).
         .route_layer(axum::middleware::from_fn_with_state(control.clone(), crate::console::guard))
+        .layer(axum::middleware::from_fn(|req: axum::extract::Request, next: axum::middleware::Next| s3_store::named::one_bucket_a_name(next.run(req))))
         .with_state(control)
 }
 

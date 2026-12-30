@@ -489,6 +489,9 @@ source's.
   deletes it, so a write that lands during the delete fails the delete (`BucketNotEmpty`)
   instead of being deleted with it. With `force`, current, noncurrent and trashed rows go in
   batches. Either way, a bucket with any version under Object Lock isn't deleted.
+- **A request's bucket.** Requests name buckets; the store keeps to the one that a request found first by a name
+  (`s3_store::named`), and compares its id in every read and in the write that commits. Work that isn't a request's (lifecycle,
+  inventory, logs) does the same for each bucket. URLs that roll presigns itself are for the bucket that was there.
 - **Orphan scan (daily).** A blob without a `blobs` row, an active upload or any version row
   pointing at it is left when a crash hits between the blob upload and its metadata commit.
   That write was never acknowledged. Deletion takes two scans, so a node that lost the log to another one (and
@@ -786,6 +789,9 @@ object is served without an S3 GET.
   A chunk reaches disk on its second fetch, or when memory evicts it after it was served from
   memory, so scans don't churn the disk either. Objects over `ROLL_S3_CACHE_MAX_OBJECT`
   (256 MiB) bypass the cache.
+- **An answer needs the metadata only to begin.** Its request finds the object, checks who asks and how the blob is
+  encrypted; all its bytes are then read with that (`s3_store::BlobReader`), from the cache or from object storage. A blob
+  that loses its last reference meanwhile stays for the quarantine (24 h).
 - **Checked disk entries.** A disk entry is `<dir>/<2 chars>/<blob>-<chunk>-<generation>`: a
   header with its CRC32C and length, then the bytes. Every read verifies it; a mismatch drops
   the entry (and the file) and the read falls through to S3: bad bytes are never served. What
@@ -824,8 +830,8 @@ and `s3-store/src/cdn.rs`.
   `/render/image/sign/` and `/v/` (immutable), and `/storage/v1/` itself as `none`, so
   authenticated requests (a user's JWT), uploads and lists never touch the edge. Signed-URL
   tokens are checked at the edge with the API's signed-URL key (`ROLL_CDN_JWT_SECRET`,
-  `hex:…`), and what a valid one binds besides its object (a rendition's `transformations`, a
-  `versionId`) is part of the cache key (internal `roll-cdn-*` parameters, which clients can't
+  `hex:…`), and what a valid one binds besides its path (the `bucketId`, a rendition's `transformations`,
+  a `versionId`) is part of the cache key (internal `roll-cdn-*` parameters, which clients can't
   set). Rendition routes (`vary_accept`) and any request asking for a transformation are keyed
   by whether the client accepts WebP, and the origin sees only that as `Accept` (Cloudflare's
   cache ignores `Vary`). At the origin (`s3-api`), a request with the shared secret is
@@ -1816,7 +1822,11 @@ One node at a time owns the deployment's metadata; every node serves the APIs.
   timeout), `Store::hand_off` flushes the meter, commits everything and writes a `handoff`
   entry, then the guard goes, the lease is released and the next node takes it over from its
   copy. Only the tenure holds a guard, not each request, so one that runs on after the store
-  closed doesn't keep the lease from moving. A request that waits for the store to open holds
+  closed doesn't keep the lease from moving. What is left of it is its answer: a node that stops stays a member of the
+  cluster until the last of those is handed over to be sent (some MB of it may still be on their way), for up to
+  `handoff_timeout` (30 s), as other nodes end what they pass on from one that is gone. An answer that takes longer is cut (through the edge 30 s after a swap began, about 70 s after a stop did): its
+  client sees the connection end before `Content-Length` bytes came, and goes on from there with `Range`, and `If-Match` with
+  the ETag it was given. The SDKs' transfer managers load large objects in parts anyway. A request that waits for the store to open holds
   one, and lets go when the lease starts moving. Nothing acknowledged is lost and no request fails: requests that arrive meanwhile ride
   it out (tested with a client that doesn't retry, `tests/cluster.rs`). Relaxed writes (usage,
   key `last_used_at`, outbox bookkeeping) are committed too.
