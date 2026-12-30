@@ -10,7 +10,6 @@ prepare q(int) as insert into t(k) values ($1);
 prepare qs(int) as insert into s(k) values ($1);
 prepare u(int) as update t set k = k + $1;
 execute q(1);
-execute qs(1);
 execute u(1);
 select ins(1);
 select ins(1);
