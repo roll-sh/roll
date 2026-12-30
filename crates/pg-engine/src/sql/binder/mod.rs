@@ -11,7 +11,7 @@ pub(crate) mod dml;
 mod expr;
 pub(crate) use expr::{argument_values, domain_tag, numeric_const};
 pub(crate) mod fold;
-pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, NO_COLLATION, indeterminate_eq, no_collation, is_indeterminate};
+pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, conflict_of, NO_COLLATION, indeterminate_eq, no_collation, is_indeterminate};
 pub(crate) use expr::{check_sql_retval, sql_fn_frame};
 pub use expr::{check_folds, is_whole_row, nullable_whole_row};
 pub mod inherit;
@@ -3821,6 +3821,7 @@ impl<'b, 'a> Binder<'b, 'a> {
         kid: &mut dyn FnMut(&Expr) -> Result<Coll>,
     ) -> Result<Coll> {
         let col = match e {
+            Expr::Collate(_, c, IMPLICIT_COLLATE) if let Some((a, b)) = conflict_of(c) => return Ok(Coll::Conflict(a.to_string(), b.to_string())),
             Expr::Collate(_, c, IMPLICIT_COLLATE | OMITTED_COLLATE) => return Ok(Coll::Implicit(c.clone())),
             Expr::Collate(_, c, l) => return Ok(Coll::Explicit(c.clone(), *l)),
             // (A cast goes under a COLLATE: coerce_type's CollateExpr.)

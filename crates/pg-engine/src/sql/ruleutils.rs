@@ -698,6 +698,10 @@ impl Deparser<'_, '_> {
     fn paren(&mut self, e: &Expr, showimplicit: bool, parent: Parent) -> Option<()> {
         // (A COLLATE clause is no simple node to isSimpleNode, unless a plan folded it
         // into its constant or relabeled the value.)
+        let e = match e {
+            Expr::Collate(inner, coll, _) if crate::sql::binder::conflict_of(coll).is_some() => inner,
+            e => e,
+        };
         let k = match e {
             Expr::Collate(..) if self.subplans.is_none() => Kind::Other,
             _ => kind(e),
@@ -1156,6 +1160,8 @@ impl Deparser<'_, '_> {
                 self.buf.push_str("::");
                 self.buf.push_str(&self.type_name(to));
             }
+            // (A merged body under no collation is itself: `under_call`.)
+            Expr::Collate(inner, coll, _) if crate::sql::binder::conflict_of(coll).is_some() => return self.expr(inner, showimplicit),
             // The planner folds a COLLATE into its constant, or relabels the value.
             Expr::Collate(inner, coll, _) if self.subplans.is_some() => match &**inner {
                 Expr::Const(v, t) => {

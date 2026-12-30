@@ -9035,8 +9035,8 @@ impl Binder<'_, '_> {
     }
 
     /// `e`, the body of `fdef` in place of its call with `args`, under the call's collation: what the arguments derive, whatever the body
-    /// would (inline_function's CollateExpr). A COLLATE at the body's end is only the body's, and so is the domain's it returns. None: the
-    /// arguments' collations conflict, which only a call says to whoever needs one.
+    /// would (inline_function's CollateExpr). A COLLATE at the body's end is only the body's, and so is the domain's it returns. Where the
+    /// arguments' collations conflict the body says that to whoever needs one (`conflicting`).
     fn under_call(&self, fdef: &crate::catalog::Function, args: &[Expr], e: Expr) -> Option<Expr> {
         if !e.ty().collatable() {
             return Some(e);
@@ -9054,7 +9054,9 @@ impl Binder<'_, '_> {
         let (name, at) = match &call {
             super::Coll::Implicit(c) => (c.clone(), super::IMPLICIT_COLLATE),
             super::Coll::Explicit(c, at) => (c.clone(), *at),
-            _ => return None,
+            // (Merged all the same: an argument the body leaves out isn't computed.)
+            super::Coll::Conflict(a, b) => return Some(Expr::Collate(Box::new(e), conflicting(a, b), super::IMPLICIT_COLLATE)),
+            super::Coll::None => return None,
         };
         if matches!(self.collation_of(&e), Ok(c) if c == call) {
             return Some(e);
@@ -11564,6 +11566,19 @@ pub(crate) fn unhashable_key(key: Expr) -> Expr {
 /// What an equality without a collation (`no_collation`) is said to compare under where the planner tells classes of equal values apart
 /// (process_equivalence's InvalidOid): no collation's name.
 pub(crate) const NO_COLLATION: &str = "\u{1}none";
+
+/// The name a merged function's body goes under where the implicit collations of the call's arguments conflict, `a` and `b` first: no
+/// collation's. `conflict_of` reads it.
+fn conflicting(a: &str, b: &str) -> String {
+    format!("{CONFLICT}{a}\u{1}{b}")
+}
+
+const CONFLICT: &str = "\u{1}conflict\u{1}";
+
+/// The collations that conflict where a merged body goes under `c` (`conflicting`).
+pub(crate) fn conflict_of(c: &str) -> Option<(&str, &str)> {
+    c.strip_prefix(CONFLICT)?.split_once('\u{1}')
+}
 
 /// Whether a comparison is one that fails for want of a collation, comparing or hashing (`sublink_comparisons`).
 pub(crate) fn no_collation(def: &func::FuncDef) -> bool {

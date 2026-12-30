@@ -234,6 +234,8 @@ fn expr(e: &Expr, col: &dyn Fn(usize) -> Found, around: Around) -> Found {
     crate::stack::grow(|| match e {
         // (A column's, wherever it comes from: not written here.)
         Expr::Col(c, _) => col(*c).map(|f| (f.0, false)),
+        // (A merged body of a call whose arguments' conflict: its own, exprCollation of what is planned.)
+        Expr::Collate(x, c, _) if crate::sql::binder::conflict_of(c).is_some() => expr(x, col, around),
         Expr::Collate(_, c, l) => Some((c.clone(), *l > crate::sql::binder::IMPLICIT_COLLATE)),
         // (A mark on a value that has the call's.)
         Expr::CoerceToDomain(x, d) if d.tag && let Expr::Collate(_, c, ..=crate::sql::binder::IMPLICIT_COLLATE) = &**x => Some((c.clone(), false)),

@@ -51507,3 +51507,8 @@ made up for a foreign key's internal one (`ri_triggers`: the constraint's and a 
 A catalog's row (pg_rewrite, pg_views, pg_policy ..) warns of nothing any more (`system::view_shown`, `def_shown`): it is of everybody's objects. pg_get_viewdef and its kin still do. Golden `a367_75_ordinality`, `what_cannot_be_printed_is_closed_and_fails`.
 Open: a function read in FROM without an alias, renamed: the stored definition fails with XX000 (the alias is its name then, `decisions::Ask::Column`).
 Open, older: COLLATE in such a column list is ignored, and not printed. CREATE VIEW and CREATE RULE look into a SQL function's body and fail where it names a table that search_path doesn't have, as in the restore of a dump; 18.6 doesn't look.
+
+### A simple SQL function is merged whatever its arguments' collations (a371-125)
+
+`under_call` left a call whose arguments' implicit collations conflict unmerged (a371-107): an argument the body leaves out was computed, and one that needs a collation raised a false 42P22 (`one(u, replace(c, u, 'x'))`). 18.6's inline_function merges it, without a CollateExpr. The body goes
+under a mark (`conflicting`, `conflict_of`) that says the conflict to whoever derives a collation from it at parse (`Coll::Conflict`); the planner and CREATE TABLE AS take the body's own. Test locale a371_unused_argument.

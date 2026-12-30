@@ -947,7 +947,8 @@ fn expr_domain(e: &crate::sql::expr::Expr) -> Option<u32> {
 fn pg_collation_for(_: &[Value], c: &FnCtx) -> Result<Value> {
     use crate::sql::expr::Expr;
     let (arg, coll) = match c.args.first() {
-        Some(Expr::Collate(a, coll, _)) => (Some(&**a), Some(coll)),
+        // (A merged call's whose arguments' conflict has none.)
+        Some(Expr::Collate(a, coll, _)) => (Some(&**a), Some(coll).filter(|c| crate::sql::binder::conflict_of(c).is_none())),
         a => (a, None),
     };
     if !c.arg_type(0).collatable() && c.arg_type(0) != T::Unknown {
