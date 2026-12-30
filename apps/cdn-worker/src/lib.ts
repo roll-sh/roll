@@ -321,6 +321,8 @@ export interface Bound {
   transformations?: string;
   /** A version's download. */
   versionId?: string;
+  /** The bucket's id, or when the token was signed (`iat`) if it's from before tokens had one. */
+  bucket: string;
 }
 
 export type TokenVerdict = { ok: true; bound: Bound } | { ok: false; reason: string };
@@ -362,7 +364,7 @@ export async function verifyJwt(token: string, keys: JwtKeys, url: string, nowS:
   const parts = token.split(".");
   if (parts.length !== 3) return { ok: false, reason: "malformed token" };
   let header: { alg?: unknown };
-  let claims: { url?: unknown; exp?: unknown; nbf?: unknown; transformations?: unknown; versionId?: unknown };
+  let claims: { url?: unknown; exp?: unknown; nbf?: unknown; transformations?: unknown; versionId?: unknown; bucketId?: unknown; iat?: unknown };
   let sig: Uint8Array;
   try {
     header = JSON.parse(dec.decode(b64urlBytes(parts[0])));
@@ -393,7 +395,7 @@ export async function verifyJwt(token: string, keys: JwtKeys, url: string, nowS:
   if (claims.exp <= nowS) return { ok: false, reason: "token expired" };
   if (claims.nbf !== undefined && (typeof claims.nbf !== "number" || claims.nbf > nowS)) return { ok: false, reason: "token not yet valid" };
   if (claims.url !== url) return { ok: false, reason: "token is for another object" };
-  const bound: Bound = {};
+  const bound: Bound = { bucket: typeof claims.bucketId === "string" ? claims.bucketId : `iat:${String(claims.iat)}` };
   if (typeof claims.transformations === "string" && claims.transformations !== "") bound.transformations = claims.transformations;
   if (typeof claims.versionId === "string" && claims.versionId !== "") bound.versionId = claims.versionId;
   return { ok: true, bound };
