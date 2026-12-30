@@ -2869,19 +2869,22 @@ impl Ddl<'_, '_> {
                 self.ctx.txn.borrow().check_cancel()?;
                 let vals: Vec<Value> = columns.iter().map(|c| r[*c].clone()).collect();
                 if crate::exec::dml::refers_into(&part, ft, con, &vals, self.ctx)? {
-                    found = Some(vals);
+                    found = Some(r.clone());
                     break;
                 }
             }
         }
-        let Some(vals) = found else { return Ok(()) };
+        let Some(row) = found else { return Ok(()) };
         let names: Vec<&str> = columns.iter().map(|c| ft.columns[*c].name.as_str()).collect();
-        let shown: Vec<String> = (vals.iter().zip(columns)).map(|(v, c)| crate::types::text::format_value(v, &ft.columns[*c].ty, self.ctx.fmt())).collect();
+        let shown: Vec<String> = columns.iter().map(|c| crate::types::text::format_value(&row[*c], &ft.columns[*c].ty, self.ctx.fmt())).collect();
         Err(Error::new(
             code::FOREIGN_KEY_VIOLATION,
             format!("removing partition \"{}\" violates foreign key constraint \"{}\"", part.name, con.name),
         )
-        .detail(format!("Key ({})=({}) is still referenced from table \"{}\".", names.join(", "), shown.join(", "), ft.name))
+        .detail(match crate::exec::dml::ri_row_visible(ft, columns, &row, self.ctx) {
+            true => format!("Key ({})=({}) is still referenced from table \"{}\".", names.join(", "), shown.join(", "), ft.name),
+            false => format!("Key is still referenced from table \"{}\".", ft.name),
+        })
         .table(self.cat.schema_name(ft.schema), &ft.name)
         .constraint(&con.name))
     }
