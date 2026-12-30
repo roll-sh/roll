@@ -820,9 +820,10 @@ in what an UPDATE or DELETE changes. MySQL's plan decides there, and ours always
   0.3333 and 0.333333333 in `c` deletes the second there, and the first here and in larger tables.
 - In a SELECT it compares all digits of the left side once the subquery has as many rows as the table, and then finds fewer.
 - A row that shows the same digits as the row just before it gets that row's answer there (NOT IN, OR, the select list, groups in the subquery).
-  So its answer hangs on the order in which it reads the rows, and with it on ids, statistics and other conditions. Of the same 1,000 rows, some with 1/3,
-  333333/1000000 and 3333/10000, `DELETE FROM t WHERE a / b NOT IN (SELECT c / d FROM r WHERE id < 7)` deletes 880 there, or 830 if the rows have other ids. With
-  `AND g IN (SELECT g FROM r)`, which is true of every row, it's 782, and 680 after five such DELETEs that were rolled back. Here it's always 880.
+  So its number depends on its plan and on the order in which it reads the rows, and with them on ids, statistics and other conditions. Of the same 1,000
+  rows, some with 1/3, 333333/1000000 and 3333/10000, `DELETE FROM t WHERE a / b NOT IN (SELECT c / d FROM r WHERE id < 7)` deletes 880 there, or 830 if the
+  rows have other ids; here always 880. With `AND g IN (SELECT g FROM r WHERE id < 5 GROUP BY g)` 8.4.13 deletes 521 after ANALYZE, 453 after five DELETEs that
+  were rolled back, 620 or 587 with other ids, 587 with `semijoin=off` and 453 with `materialization=off`; here always 587.
 - Whether `a / b IN (SELECT c / d …)` beside a join or a second subquery compares the shown digits or all of them is decided there by what the plan costs:
   the same SELECT over a join finds 7 rows or 20 with other table statistics, and here always 20.
 - **What to do about both**, with the same answer in MySQL for every order of the rows and all statistics we tried: round both sides explicitly,
