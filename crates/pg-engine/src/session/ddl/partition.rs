@@ -2816,8 +2816,13 @@ impl Ddl<'_, '_> {
             {
                 continue;
             }
+            let mut ft = ft;
             if ft.oid != parent.oid {
                 self.note_lock(ft.oid, super::table::lockmode::SHARE)?;
+                // (As it is now: who held it may have changed its columns or turned row security on.)
+                if let Some(now) = self.ctx.catalog().tables.get(&ft.oid) {
+                    ft = now.clone();
+                }
             }
             self.ctx.txn.borrow_mut().refresh_read_committed_snapshot();
             self.fk_ref_detach_one(part, &ft, &con)?;
