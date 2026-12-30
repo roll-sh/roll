@@ -54,6 +54,11 @@ SELECT id FROM t WHERE (g, 1 / 3) IN (SELECT DISTINCT g, n / k FROM r) ORDER BY 
 SELECT id FROM t WHERE (g, 1 / 3) NOT IN (SELECT g, AVG(n / k) FROM r GROUP BY g) ORDER BY id;
 SELECT id, (g, 1 / 3) IN (SELECT g, n / k FROM r) x, (g, 0.3333) IN (SELECT g, n / k FROM r) y FROM t ORDER BY id;
 SELECT id FROM t WHERE (g, g / 3) IN (SELECT g, n / k FROM r) ORDER BY id;
+SELECT id, (g, 1 / 3) NOT IN (SELECT g, n / k FROM r) x, IF((g, 1 / 3) IN (SELECT g, n / k FROM r), 'yes', 'no') y FROM t ORDER BY id;
+SELECT g FROM t GROUP BY g HAVING (g, 1 / 3) IN (SELECT g, n / k FROM r) ORDER BY g;
+SELECT id FROM t WHERE (g, 1 / 3) IN (SELECT g, n / k FROM r) OR id = 7 ORDER BY id;
+SELECT id FROM t WHERE (g, 1 / 3) IN (SELECT g, n / k FROM r WHERE r.id > t.id) ORDER BY id;
+SELECT id FROM t WHERE (b, 1 / 3) IN (SELECT DISTINCT s, n / k FROM r) ORDER BY id;
 UPDATE t SET c = 'found' WHERE (g, 1 / 3) IN (SELECT g, n / k FROM r);
 SELECT id, c FROM t ORDER BY id;
 DELETE FROM t WHERE (g, 1 / 3) NOT IN (SELECT g, n / k FROM r);
