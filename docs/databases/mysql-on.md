@@ -205,12 +205,13 @@ until it's confirmed, and says how long each took. Make the tables first; what i
 ```sh
 roll mysql query switch-test "CREATE TABLE a (id BIGINT PRIMARY KEY, v TEXT NOT NULL)"
 roll mysql query switch-test "CREATE TABLE b (id BIGINT NOT NULL, v TEXT NOT NULL)"
-docker run --rm -w /work -e HOST -e USER_NAME=app -e PASSWORD -e PATIENCE_MS=15000 \
+docker run --rm --init -w /work -e HOST -e USER_NAME=app -e PASSWORD -e PATIENCE_MS=15000 \
   -v "$PWD/crates/rolld/tests/fleet_e2e/mysql:/here:ro" -v /etc/ssl/certs/ca-certificates.crt:/ca.crt:ro node:22-alpine \
-  sh -c "cp /here/pool.mjs . && npm install --silent --no-audit --no-fund mysql2@3 >&2 && exec node pool.mjs" | tee all.txt | awk '$1 != "ack" || $3 > 100'
+  sh -c "cp /here/pool.mjs . && npm install --silent --no-audit --no-fund mysql2@3 >&2 && exec node pool.mjs" | tee -i all.txt | awk '$1 != "ack" || $3 > 100'
 ```
 
-`HOST` and `PASSWORD` are taken from the environment, so neither is in a command line. Afterwards both tables have as many rows as `all.txt` has lines with `ack`.
+`HOST` and `PASSWORD` are taken from the environment, so neither is in a command line. Ctrl-C ends it. Afterwards both tables have as many rows as
+`all.txt` has lines with `ack`, or one more: the one that was on its way.
 It costs about 20 uploads a second while it runs: some $0.36 an hour. Run it for minutes, not for days.
 
 ### In the first days
