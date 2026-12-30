@@ -1453,6 +1453,9 @@ fn an_index_that_asks_for_a_functions_collation_is_built_again() {
         let mut s = engine.connect(1, db, "postgres", "t").unwrap();
         s.query(&less(" COLLATE \"en-US-x-icu\"")).unwrap();
         s.query("CREATE TABLE t (i int, n name); INSERT INTO t SELECT x, (ARRAY['a', 'B', 'c'])[1 + x % 3] FROM generate_series(1, 6) x; CREATE INDEX t_f ON t (less(n)); CREATE INDEX t_p ON t (i) WHERE less(n); CREATE INDEX t_n ON t (n)").unwrap();
+        // (One in C with a DEFAULT, whose collation counted in the call's; and one without.)
+        s.query("CREATE FUNCTION below(text, text DEFAULT ('b' COLLATE \"C\")) RETURNS boolean LANGUAGE internal IMMUTABLE AS 'text_lt'; CREATE FUNCTION under(text, text) RETURNS boolean LANGUAGE internal IMMUTABLE AS 'text_lt'; \
+                 CREATE INDEX t_d ON t (below(n::text)); CREATE INDEX t_i ON t (under(n::text, 'b'))").unwrap();
         s.query(&less("")).unwrap();
         if !view.is_empty() {
             s.query(view).unwrap();
@@ -1470,7 +1473,7 @@ fn an_index_that_asks_for_a_functions_collation_is_built_again() {
     for db in ["unsaid", "viewed"] {
         let mut names = engine.reencoded_indexes_for_test(db, 6).unwrap();
         names.sort();
-        assert_eq!(names, ["public.t_f", "public.t_p"], "{db}");
+        assert_eq!(names, ["public.t_d", "public.t_f", "public.t_p"], "{db}");
         let mut s = engine.connect(2, db, "postgres", "t").unwrap();
         s.query("SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
         for q in ["less(n) AND i > 0", "less(n) = true"] {

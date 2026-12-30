@@ -220,6 +220,8 @@ fn expr(e: &Expr, col: &dyn Fn(usize) -> Found, around: Around) -> Found {
         // (A column's, wherever it comes from: not written here.)
         Expr::Col(c, _) => col(*c).map(|f| (f.0, false)),
         Expr::Collate(_, c, l) => Some((c.clone(), *l != crate::sql::binder::IMPLICIT_COLLATE)),
+        // (A mark on a value that has the call's.)
+        Expr::CoerceToDomain(x, d) if d.tag && let Expr::Collate(_, c, crate::sql::binder::IMPLICIT_COLLATE) = &**x => Some((c.clone(), false)),
         Expr::CoerceToDomain(x, d) if let Some(c) = &d.coll => match crate::sql::binder::collate_under_casts(x) {
             Some((c, _)) => Some((c.to_string(), true)),
             None => Some((c.clone(), false)),

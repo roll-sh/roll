@@ -3738,6 +3738,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             Expr::Collate(_, c, l) => return Ok(Coll::Explicit(c.clone(), *l)),
             // (A cast goes under a COLLATE: coerce_type's CollateExpr.)
             Expr::CoerceToDomain(x, _) if let Some((c, l)) = collate_under_casts(x) => return Ok(Coll::Explicit(c.to_string(), l)),
+            // (A mark on a value that has the call's: a PL/pgSQL parameter's.)
+            Expr::CoerceToDomain(x, d) if d.tag && let Expr::Collate(_, c, IMPLICIT_COLLATE) = &**x => return Ok(Coll::Implicit(c.clone())),
             // A domain declared with a collation gives its values that collation
             // (information_schema's text domains "C": `system::domain_collation`).
             Expr::CoerceToDomain(_, d)

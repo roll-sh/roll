@@ -1,0 +1,140 @@
+> CREATE DATABASE locale_dc LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C' TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_dc
+
+> CREATE DOMAIN dc AS text COLLATE "C"
+-- CREATE DOMAIN
+
+> CREATE FUNCTION w(int) RETURNS text LANGUAGE sql IMMUTABLE AS $$SELECT (ARRAY['a','A','b','B','_x','e'])[1+$1%6]$$
+-- CREATE FUNCTION
+
+> CREATE TABLE t(id int, c text COLLATE "C", v int)
+-- CREATE TABLE
+
+> INSERT INTO t SELECT x, w(x), x FROM generate_series(1, 18) x
+-- INSERT 0 18
+
+> CREATE FUNCTION s_unnest(text, text DEFAULT ('b' COLLATE "C")) RETURNS bool LANGUAGE sql IMMUTABLE AS $$SELECT x < 'b' FROM (SELECT unnest(ARRAY[$1, $2]) x LIMIT 1) z$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sd_unnest(text, dc DEFAULT 'b') RETURNS bool LANGUAGE sql IMMUTABLE AS $$SELECT x < 'b' FROM (SELECT unnest(ARRAY[$1, $2]) x LIMIT 1) z$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION p_unnest(text, text DEFAULT ('b' COLLATE "C")) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN (SELECT x < 'b' FROM (SELECT unnest(ARRAY[$1, $2]) x LIMIT 1) z); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION pd_unnest(text, dc DEFAULT 'b') RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN (SELECT x < 'b' FROM (SELECT unnest(ARRAY[$1, $2]) x LIMIT 1) z); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION s_less(text, text DEFAULT ('b' COLLATE "C")) RETURNS bool LANGUAGE sql IMMUTABLE AS $$SELECT $1 < $2$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sd_less(text, dc DEFAULT 'b') RETURNS bool LANGUAGE sql IMMUTABLE AS $$SELECT $1 < $2$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION p_less(text, text DEFAULT ('b' COLLATE "C")) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN (SELECT $1 < $2); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION pd_less(text, dc DEFAULT 'b') RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN (SELECT $1 < $2); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION s_sub(text, text DEFAULT ('b' COLLATE "C")) RETURNS bool LANGUAGE sql IMMUTABLE AS $$SELECT x < 'b' FROM (SELECT $1 x, $2 y OFFSET 0) z$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION sd_sub(text, dc DEFAULT 'b') RETURNS bool LANGUAGE sql IMMUTABLE AS $$SELECT x < 'b' FROM (SELECT $1 x, $2 y OFFSET 0) z$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION p_sub(text, text DEFAULT ('b' COLLATE "C")) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN (SELECT x < 'b' FROM (SELECT $1 x, $2 y OFFSET 0) z); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION pd_sub(text, dc DEFAULT 'b') RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN (SELECT x < 'b' FROM (SELECT $1 x, $2 y OFFSET 0) z); END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION alone(text DEFAULT ('B' COLLATE "C")) RETURNS bool LANGUAGE sql IMMUTABLE AS $$SELECT x < 'b' FROM (SELECT $1 x OFFSET 0) z$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION palone(text DEFAULT ('B' COLLATE "C")) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN $1 < 'b'; END$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION gives(text, text DEFAULT ('' COLLATE "C")) RETURNS text LANGUAGE sql IMMUTABLE AS $$SELECT $1 || $2$$
+-- CREATE FUNCTION
+
+> CREATE FUNCTION pgives(text, text DEFAULT ('' COLLATE "C")) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN $1 || $2; END$$
+-- CREATE FUNCTION
+
+> SELECT string_agg(left(s_unnest(w(id))::text, 1), '' ORDER BY id) s_unnest, string_agg(left(s_less(w(id))::text, 1), '' ORDER BY id) s_less, string_agg(left(s_sub(w(id))::text, 1), '' ORDER BY id) s_sub, string_agg(left(p_unnest(w(id))::text, 1), '' ORDER BY id) p_unnest, string_agg(left(p_less(w(id))::text, 1), '' ORDER BY id) p_less, string_agg(left(p_sub(w(id))::text, 1), '' ORDER BY id) p_sub, string_agg(left(sd_unnest(w(id))::text, 1), '' ORDER BY id) sd_unnest, string_agg(left(sd_less(w(id))::text, 1), '' ORDER BY id) sd_less, string_agg(left(sd_sub(w(id))::text, 1), '' ORDER BY id) sd_sub, string_agg(left(pd_unnest(w(id))::text, 1), '' ORDER BY id) pd_unnest, string_agg(left(pd_less(w(id))::text, 1), '' ORDER BY id) pd_less, string_agg(left(pd_sub(w(id))::text, 1), '' ORDER BY id) pd_sub FROM t
+s_unnest:text | s_less:text | s_sub:text | p_unnest:text | p_less:text | p_sub:text | sd_unnest:text | sd_less:text | sd_sub:text | pd_unnest:text | pd_less:text | pd_sub:text
+tfftfttfftfttfftft | tfftfttfftfttfftft | tfftfttfftfttfftft | tfftfttfftfttfftft | tfftfttfftfttfftft | tfftfttfftfttfftft | tfftfttfftfttfftft | tfftfttfftfttfftft | tfftfttfftfttfftft | tfftfttfftfttfftft | tfftfttfftfttfftft | tfftfttfftfttfftft
+-- SELECT 1
+
+> SELECT string_agg(left(s_unnest(c)::text, 1), '' ORDER BY id) s_unnest, string_agg(left(s_less(c)::text, 1), '' ORDER BY id) s_less, string_agg(left(s_sub(c)::text, 1), '' ORDER BY id) s_sub, string_agg(left(p_unnest(c)::text, 1), '' ORDER BY id) p_unnest, string_agg(left(p_less(c)::text, 1), '' ORDER BY id) p_less, string_agg(left(p_sub(c)::text, 1), '' ORDER BY id) p_sub, string_agg(left(sd_unnest(c)::text, 1), '' ORDER BY id) sd_unnest, string_agg(left(sd_less(c)::text, 1), '' ORDER BY id) sd_less, string_agg(left(sd_sub(c)::text, 1), '' ORDER BY id) sd_sub, string_agg(left(pd_unnest(c)::text, 1), '' ORDER BY id) pd_unnest, string_agg(left(pd_less(c)::text, 1), '' ORDER BY id) pd_less, string_agg(left(pd_sub(c)::text, 1), '' ORDER BY id) pd_sub FROM t
+s_unnest:text | s_less:text | s_sub:text | p_unnest:text | p_less:text | p_sub:text | sd_unnest:text | sd_less:text | sd_sub:text | pd_unnest:text | pd_less:text | pd_sub:text
+tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft
+-- SELECT 1
+
+> SELECT string_agg(left(s_unnest(w(id) COLLATE "C")::text, 1), '' ORDER BY id) s_unnest, string_agg(left(s_less(w(id) COLLATE "C")::text, 1), '' ORDER BY id) s_less, string_agg(left(s_sub(w(id) COLLATE "C")::text, 1), '' ORDER BY id) s_sub, string_agg(left(p_unnest(w(id) COLLATE "C")::text, 1), '' ORDER BY id) p_unnest, string_agg(left(p_less(w(id) COLLATE "C")::text, 1), '' ORDER BY id) p_less, string_agg(left(p_sub(w(id) COLLATE "C")::text, 1), '' ORDER BY id) p_sub, string_agg(left(sd_unnest(w(id) COLLATE "C")::text, 1), '' ORDER BY id) sd_unnest, string_agg(left(sd_less(w(id) COLLATE "C")::text, 1), '' ORDER BY id) sd_less, string_agg(left(sd_sub(w(id) COLLATE "C")::text, 1), '' ORDER BY id) sd_sub, string_agg(left(pd_unnest(w(id) COLLATE "C")::text, 1), '' ORDER BY id) pd_unnest, string_agg(left(pd_less(w(id) COLLATE "C")::text, 1), '' ORDER BY id) pd_less, string_agg(left(pd_sub(w(id) COLLATE "C")::text, 1), '' ORDER BY id) pd_sub FROM t
+s_unnest:text | s_less:text | s_sub:text | p_unnest:text | p_less:text | p_sub:text | sd_unnest:text | sd_less:text | sd_sub:text | pd_unnest:text | pd_less:text | pd_sub:text
+tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft | tfttfttfttfttfttft
+-- SELECT 1
+
+> SELECT string_agg(left(s_less(w(id), 'b' COLLATE "C")::text, 1), '' ORDER BY id), string_agg(left(p_less(w(id), 'b' COLLATE "C")::text, 1), '' ORDER BY id) FROM t
+string_agg:text | string_agg:text
+tfttfttfttfttfttft | tfttfttfttfttfttft
+-- SELECT 1
+
+> SELECT alone(), palone(), alone('B'), palone('B')
+alone:bool | palone:bool | alone:bool | palone:bool
+f | f | f | f
+-- SELECT 1
+
+> SELECT string_agg(k, ' ') FROM (SELECT gives(w(id)) k FROM t WHERE id < 7 ORDER BY gives(w(id))) z
+string_agg:text
+_x a A b B e
+-- SELECT 1
+
+> SELECT string_agg(k, ' ') FROM (SELECT pgives(w(id)) k FROM t WHERE id < 7 ORDER BY pgives(w(id))) z
+string_agg:text
+_x a A b B e
+-- SELECT 1
+
+> SELECT max(gives(w(id))), min(pgives(w(id))), pg_collation_for(gives(w(1))), pg_collation_for(pgives('x')) FROM t
+max:text | min:text | pg_collation_for:text | pg_collation_for:text
+e | _x | "default" | "default"
+-- SELECT 1
+
+> CREATE VIEW vw AS SELECT s_less(w(id)) k, pgives(w(id)) g FROM t WHERE p_less(w(id))
+-- CREATE VIEW
+
+> SELECT pg_get_viewdef('vw')
+pg_get_viewdef:text
+ SELECT s_less(w(id)) AS k,
+    pgives(w(id)) AS g
+   FROM t
+  WHERE p_less(w(id));
+-- SELECT 1
+
+> SELECT count(*), max(g) FROM vw
+count:int8 | max:text
+9 | A
+-- SELECT 1
+
+> CREATE INDEX t_s ON t(v) WHERE s_unnest(public.w(id))
+-- CREATE INDEX
+
+> CREATE INDEX t_p ON t(v) WHERE p_unnest(public.w(id))
+-- CREATE INDEX
+
+> SET enable_seqscan = off
+-- SET
+
+> SELECT count(*), sum(id) FROM t WHERE v > 0 AND s_unnest(public.w(id))
+count:int8 | sum:int8
+9 | 87
+-- SELECT 1
+
+> SELECT count(*), sum(id) FROM t WHERE v > 0 AND p_unnest(public.w(id))
+count:int8 | sum:int8
+9 | 87
+-- SELECT 1
+

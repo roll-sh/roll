@@ -8826,6 +8826,7 @@ impl Binder<'_, '_> {
         let mut out = Vec::with_capacity(ps.len());
         // The arguments' own types (unknown literals don't resolve polymorphic types).
         let mut written = Vec::with_capacity(ps.len());
+        let mut omitted = Vec::new();
         // (A call prints, and is stored, as written: the planner puts the defaults in,
         // expand_function_arguments.)
         let given = if self.deparse && !call { slots.iter().rposition(Option::is_some).map_or(0, |i| i + 1) } else { ps.len() };
@@ -8845,6 +8846,7 @@ impl Binder<'_, '_> {
                         self.rowtype_deps.truncate(rows);
                     }
                     self.mutable_default |= !e.is_immutable_after_planning();
+                    omitted.push(i);
                     e
                 }
             };
@@ -8884,6 +8886,19 @@ impl Binder<'_, '_> {
                 _ => e,
             };
             out.push(e);
+        }
+        // (The planner puts the defaults in, when the call has its collation from the arguments written: theirs don't count in it.)
+        omitted.retain(|&i| out[i].ty().collatable() && !matches!(self.collation_of(&out[i]), Ok(super::Coll::Implicit(c)) if c == "default"));
+        if !omitted.is_empty() {
+            let here: Vec<Expr> = (0..out.len()).filter(|i| !omitted.contains(i) && out[*i].ty().collatable()).map(|i| out[i].clone()).collect();
+            let call = self.call_collation(&here)?.or_else(|| (!here.is_empty()).then(|| "default".into()));
+            for i in omitted {
+                let ty = out[i].ty();
+                let own = || fdef.arg_domain(i).and_then(|d| self.cat.domain_collation(d)).unwrap_or_else(|| ty.default_collation().unwrap_or("default").into());
+                let c = call.clone().unwrap_or_else(own);
+                let e = std::mem::replace(&mut out[i], Expr::Const(Value::Null, DataType::Unknown));
+                out[i] = Expr::Collate(Box::new(e), c, super::IMPLICIT_COLLATE);
+            }
         }
         Ok(Some((resolve_polymorphic(fdef, &ps, &out, &written)?, out)))
     }
