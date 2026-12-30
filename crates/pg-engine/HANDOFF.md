@@ -51327,3 +51327,5 @@ now), and with a371-107 its call's explicit COLLATE hid the one it returns (rv-a
 
 The same as a371-102 for DISTINCT: with a nondeterministic COLLATE inside a subquery of one arm and another written in the other, the sort below the Unique went by the plan's column (the first arm's) while the rows compared by bytes: repeats with hashing off. `Plan::Distinct::nondet` names the collation there,
 also a deterministic one, and `DistinctNode` compares by it. A set operation over a UNION ALL of two columns under different collations is named so too (`colls::plan_col_any`; rv-a371-5, left102.py). Test locale a371_distinct_union_all.
+
+`order_of` no longer gives a hash join's or a nested loop's inner column the outer's order where the two are equal under a nondeterministic collation. No plan claimed that order; it is a guard for the ones to come. (a371-101; asked for by rv-a371-5)
