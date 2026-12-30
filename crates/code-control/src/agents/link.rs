@@ -282,7 +282,12 @@ async fn run(
                         }
                         let _order = hub.order.lock().await;
                         match store::touch_machine(code.db.sql(), &machine.id, Some(&info)) {
-                            Ok(Some(m)) => code.publish_machine(&m),
+                            Ok(Some(m)) => {
+                                code.publish_machine(&m);
+                                if m.info.as_ref().and_then(|i| i.settings.as_ref()).is_some_and(|s| s.gateway.is_some()) {
+                                    code.gateway_looked_at(&machine.owner_id);
+                                }
+                            }
                             Ok(None) => return End::Revoked,
                             Err(e) => tracing::warn!(machine = %machine.id, error = %e, "agent link: saving hello"),
                         }

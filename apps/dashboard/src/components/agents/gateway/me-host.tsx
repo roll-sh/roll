@@ -9,7 +9,7 @@
 import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore, type ComponentType, type LazyExoticComponent } from "react";
 import type { GatewayApi } from "@/lib/agents-gateway-api";
 import { AgentsLayer } from "../ui/layer";
-import { useGatewayMe } from "./popup-state";
+import { openGatewayMe, useGatewayMe } from "./popup-state";
 
 type Me = ComponentType<{ api: GatewayApi; agentsOwner: string | null }>;
 export type LoadMe = () => Promise<{ default: Me }>;
@@ -33,6 +33,15 @@ export function GatewayMeHost({ api, agentsOwner, load }: { api: GatewayApi | un
   }, [id]);
   const first = useSyncExternalStore(subscribe, () => hosts[0] === id, () => false);
   const now = useGatewayMe();
+  // `?model-access=<owner>` opens it: where a notification about one of its accounts leads
+  // (docs/notifications.md). It leaves the address, so closing it is closing it.
+  useEffect(() => {
+    const at = new URL(window.location.href);
+    if (!first || !at.searchParams.has("model-access")) return;
+    openGatewayMe(at.searchParams.get("model-access") || undefined);
+    at.searchParams.delete("model-access");
+    window.history.replaceState(window.history.state, "", at);
+  }, [first]);
   const [used, setUsed] = useState(false);
   useEffect(() => {
     if (now.open) setUsed(true);

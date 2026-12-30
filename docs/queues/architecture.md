@@ -196,6 +196,14 @@ message is never lost, and throughput rises with load instead of falling.
 - A message that couldn't be stored isn't kept once its sender has been told so: it's sent again.
   A duplicate (`x-message-deduplication`, on a queue or an exchange) is confirmed when the first one
   is stored, and one that couldn't be stored makes nothing a duplicate.
+- **Delivery is at least once.** A message that comes in at another node than its queue's owner is
+  passed on with a number, stored behind the message (`queue/passed.rs`). If the owner dies before it
+  has answered, the message goes to the next owner with the same number, and one that has it already
+  confirms it without storing it again. An owner keeps the numbers that aren't answered yet, at most
+  262,144 for a queue; in doubt it stores the message. One that nobody waits for (published without
+  confirms) has no number, and one that was refused and dead-lettered is so again. Whoever mustn't do a job twice gives each
+  message an id and looks at that: a client that got no confirm publishes again, a consumer that
+  goes away before its ack is stored has its messages handed out again, and so on.
 - A dead letter that leads nowhere or that a full queue refuses is dropped, as in RabbitMQ: it's
   logged and counted. With `x-dead-letter-strategy: at-least-once` (a quorum queue with
   `x-overflow: reject-publish`) it stays and is tried again. It counts towards the queue's length, and

@@ -11,7 +11,7 @@ import { compact, metricOf, rowsInRange, stackUsage, usageTotals, usd } from "@/
 import { useTeam } from "@/lib/bots-team";
 import { BotAvatar } from "@/components/bots/bot-avatar";
 import { BotChip } from "@/components/bots/bot-chip";
-import { signinName } from "@/lib/model-access";
+import { accountTrouble, signinName } from "@/lib/model-access";
 import { Monogram, tint } from "../identity";
 import { ProviderMarks } from "../model-access";
 import { AccountLogo, modelLogo } from "../account-logos";
@@ -111,7 +111,7 @@ export function OverviewPane({ view, onAccounts }: { view: GatewayView; onAccoun
   const viaAccounts = tokens(rows.filter((r) => r.key));
   const run = view.info?.run;
   const down = (view.status?.upstreams ?? []).filter((u) => u.circuit === "open").map((u) => view.info?.settings.upstreams?.find((x) => x.id === u.upstream)?.name ?? u.upstream);
-  const failing = (view.info?.accounts ?? []).filter((a) => a.state === "failed" || a.state === "signed_out");
+  const failing = (view.info?.accounts ?? []).filter((a) => accountTrouble(a));
   const status =
     !view.host || !view.live
       ? { value: view.host ? "Offline" : "Gone", dot: "bg-faint", line: view.host ? `${view.hostName} isn't connected` : "its computer was removed from roll" }
@@ -119,7 +119,7 @@ export function OverviewPane({ view, onAccounts }: { view: GatewayView; onAccoun
         ? {
             value: failing.length ? "Needs a look" : "Healthy",
             dot: failing.length ? "bg-danger" : "bg-ok",
-            line: [`up ${days(Date.now() - run.since)} on ${view.hostName}`, ...down.map((d) => `${d} isn't answering`), ...failing.map((a) => `${signinName(a.provider)} needs a sign-in`)].join(" · "),
+            line: [`up ${days(Date.now() - run.since)} on ${view.hostName}`, ...down.map((d) => `${d} isn't answering`), ...failing.map((a) => (accountTrouble(a)!.word === "refused" ? `${signinName(a.provider)} is turned down` : `${signinName(a.provider)} needs a sign-in`))].join(" · "),
           }
         : run?.state === "failed"
           ? { value: "Can't start", dot: "bg-danger", line: run.error }
@@ -146,7 +146,7 @@ export function OverviewPane({ view, onAccounts }: { view: GatewayView; onAccoun
   );
 }
 
-const accountState = (a: GatewayAccount) => (a.state === "cooling" ? "bg-accent" : a.state === "failed" || a.state === "signed_out" ? "bg-danger" : "bg-ok");
+const accountState = (a: GatewayAccount) => (a.state === "cooling" ? "bg-accent" : accountTrouble(a) ? "bg-danger" : "bg-ok");
 
 function AccountRows({ accounts, tokensOf, all, onConnect }: { accounts: readonly GatewayAccount[]; tokensOf: (id: string) => number; all: number; onConnect: () => void }) {
   if (!accounts.length)
@@ -176,7 +176,7 @@ function AccountRows({ accounts, tokensOf, all, onConnect }: { accounts: readonl
                 {signinName(a.provider)}
                 {who && <span className="text-muted"> · {who}</span>}
               </p>
-              <p className="truncate text-[12px] text-subtle">{a.state === "failed" || a.state === "signed_out" ? (a.error ?? "Signed out: connect it again") : `${a.label ? `${a.label} ` : `${signinName(a.provider)} `}subscription`}</p>
+              <p className="truncate text-[12px] text-subtle">{accountTrouble(a)?.says ?? `${a.label ? `${a.label} ` : `${signinName(a.provider)} `}subscription`}</p>
             </div>
             <span className="w-36 shrink-0 text-right text-[12px] text-muted max-sm:hidden">{resting ? `resting ${resting} min` : `${pct(used, all)} of the week`}</span>
             <span className="w-24 shrink-0 sm:w-40">

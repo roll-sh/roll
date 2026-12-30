@@ -334,6 +334,24 @@ What a person made acts only at their rights now:
   (`PATCH`/`DELETE …/gateway/accounts/{id}`, signed in as themselves), and nothing else of the
   gateway: another account is a 404, told from the host's last `hello` before it's woken.
 
+### When an account stops working
+
+Whoever connected it is told (docs/notifications.md), and so are the owner's admins when a provider has
+no account left. The relay decides from the accounts in the host's `hello` and settings
+(`code-control/src/agents/gateway_alerts.rs`), each time they change:
+
+- **Signed out**: the provider refused to renew the sign-in.
+- **Refused**: still signed in, but the provider answered 401 or 403 to at least three requests in a
+  row over at least five minutes, with nothing served in between (`refused_since`). A plan that ended
+  looks like this. An account nobody uses isn't asked, so it's noticed at its next requests.
+- **None left**: every account of a provider is one of those or paused, and the gateway has no API key
+  of its own for that provider. This one waits a minute, for whoever is signing in again.
+
+A cooling account, one that failed for a moment and a paused one tell nobody. It's over when the
+account works again, is removed or paused, or the gateway moves. While the host is off nothing changes:
+what ended meanwhile is told when it's back. The notice names no address except in email, and opens
+"Your model access" (`/dashboard?model-access=<owner>`), where Sign in again is.
+
 ## THE NOTICE
 
 When a machine uses the gateway, every AI request from it goes out from the gateway's computer:

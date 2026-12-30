@@ -8,7 +8,7 @@
 //! chunk its client was handed, so it sees every entry once, in order, whichever node serves it.
 
 use crate::naming::log_key;
-use crate::rpc::{Offset, Peer, Push, PushHandler, Reply, Req};
+use crate::rpc::{self, Offset, Peer, Push, PushHandler, Reply, Req};
 use crate::{Cluster, Decision, OwnedQueue, outcome_code};
 use bytes::{Bytes, BytesMut};
 use mq_core::cluster::QueueStart;
@@ -22,7 +22,7 @@ use mq_core::{AmqpError, FieldTable, Message};
 use parking_lot::Mutex;
 use roll_cluster::Guard;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -329,6 +329,42 @@ impl ChunkSink for LocalChunkSink {
     }
 }
 
+/// Numbers for the publishes this router passes on. One keeps its number until it's answered, by which time
+/// it's stored or refused, and nobody sends it again.
+struct Sent {
+    from: u64,
+    next: u64,
+    open: Arc<Mutex<BTreeSet<u64>>>,
+}
+
+struct Open(u64, Arc<Mutex<BTreeSet<u64>>>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.1.lock().remove(&self.0);
+    }
+}
+
+impl Sent {
+    fn new() -> Self {
+        Sent { from: mq_core::rand_u64(), next: 0, open: Default::default() }
+    }
+
+    /// The number of a publish of `len` messages: the one it has, or a new one.
+    fn number(&mut self, passed: Option<Box<Passed>>, len: usize) -> Box<Passed> {
+        let mut open = self.open.lock();
+        let mut p = passed.unwrap_or_else(|| {
+            let n = self.next;
+            // (An empty batch has one, too.)
+            self.next += len.max(1) as u64;
+            open.insert(n);
+            Box::new(Passed { number: Number { from: self.from, n, open: n }, held: Some(Arc::new(Open(n, self.open.clone()))) })
+        });
+        p.number.open = open.first().copied().unwrap_or(p.number.n);
+        p
+    }
+}
+
 /// Host for the local actor: marks the router deleted before the vhost forgets it.
 struct RouterHost {
     inner: Arc<dyn QueueHost>,
@@ -362,6 +398,7 @@ pub(crate) struct Router {
     me: Weak<QueueHandle>,
     shared: Arc<QueueShared>,
     target: Target,
+    sent: Sent,
     /// How many owners on other nodes were found so far, and which node last said it isn't it any more.
     owners: u64,
     left: Option<String>,
@@ -418,6 +455,7 @@ impl Router {
             me: Arc::downgrade(&handle),
             shared,
             target: Target::None,
+            sent: Sent::new(),
             owners: 0,
             left: None,
             tenure: None,
@@ -1055,8 +1093,10 @@ impl Router {
     async fn forward(&mut self, c: &Arc<Cluster>, peer: &Arc<Peer>, cmd: QueueCmd) {
         let q = self.key.clone();
         match cmd {
-            QueueCmd::Publish { msg, confirm, reply } => {
-                let req = Req::Publish { q, wait: reply.is_some(), confirm: confirm.is_some() };
+            QueueCmd::Publish { msg, confirm, reply, passed } => {
+                // One that nobody waits for is answered before it's stored: a number would say too much.
+                let passed = (confirm.is_some() || reply.is_some()).then(|| self.sent.number(passed, 1));
+                let req = Req::Publish { q, wait: reply.is_some(), confirm: confirm.is_some(), passed: passed.as_deref().map(rpc::number_out) };
                 let blob = encode_msg(&msg);
                 let fut = self.remote(peer, req, vec![blob], move |rep| match rep {
                     Reply::Ok(v, _) => {
@@ -1074,7 +1114,7 @@ impl Router {
                         }
                         None
                     }
-                    Reply::Moved => Some(QueueCmd::Publish { msg, confirm, reply }),
+                    Reply::Moved => Some(QueueCmd::Publish { msg, confirm, reply, passed }),
                     Reply::Err(_) => None,
                 });
                 fut.await;
@@ -1316,17 +1356,21 @@ impl Router {
                     }
                 });
             }
-            (Target::Remote(peer), StreamCmd::Publish(p)) => {
+            (Target::Remote(peer), StreamCmd::Publish(mut p)) => {
+                // (With a publisher's name the stream knows by itself what it has.)
+                if p.writer.is_none() {
+                    p.passed = Some(self.sent.number(p.passed, p.entries.len()));
+                }
                 let ids: Vec<u64> = p.entries.iter().map(|(id, _)| *id).collect();
                 let blobs: Vec<Bytes> = p.entries.iter().map(|(_, e)| e.clone()).collect();
-                let req = Req::StreamPublish { q, writer: p.writer.as_deref().map(str::to_string), ids };
+                let req = Req::StreamPublish { q, writer: p.writer.as_deref().map(str::to_string), ids, passed: p.passed.as_deref().map(rpc::number_out) };
                 let fut = self.remote_stream(&peer, req, blobs, move |rep| match rep {
                     Reply::Ok(v, _) => {
                         p.confirm.settle(v["confirmed"].as_bool().unwrap_or(false));
                         None
                     }
-                    // Not taken there: publish again wherever it is now (deduplicated by
-                    // publishing id, like any retried publish).
+                    // Not taken there, or nobody knows: publish again wherever it is now (deduplicated by
+                    // publishing id, or by its number).
                     Reply::Moved => Some(StreamCmd::Publish(p)),
                     Reply::Err(_) => None,
                 });

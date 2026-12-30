@@ -1,0 +1,3588 @@
+>>> 0a11c10b s1 CREATE TABLE t (id INT PRIMARY KEY, g INT NOT NULL, z INT DEFAULT 0) STATS_AUTO_RECALC=0
+  ok 0
+>>> 6637ef65 s1 CREATE TABLE r (id INT PRIMARY KEY, n INT, k INT, q DECIMAL(20,9), qn DECIMAL(20,9) NOT NULL DEFAULT
+  ok 0
+>>> 48757895 s1 CREATE TABLE took (id INT, g INT) STATS_AUTO_RECALC=0
+  ok 0
+>>> 318e2722 s1 INSERT INTO t (id, g) WITH RECURSIVE s AS (SELECT 1 x UNION ALL SELECT x + 1 FROM s WHERE x < 300) S
+  ok 300 Records: 300  Duplicates: 0  Warnings: 0
+>>> ace3f421 s1 INSERT INTO r (id, n, k) WITH RECURSIVE s AS (SELECT 1 x UNION ALL SELECT x + 1 FROM s WHERE x < 90)
+  ok 90 Records: 90  Duplicates: 0  Warnings: 0
+>>> 3be98244 s1 UPDATE r SET n = 1, k = 3 WHERE id = 5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 78510ba0 s1 UPDATE r SET n = 2, k = 3 WHERE id = 6
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 96a942db s1 UPDATE r SET q = n / k, qn = n / k
+  ok 90 Rows matched: 90  Changed: 90  Warnings: 0
+>>> 4f4db8b7 s1 INSERT INTO took SELECT id, g FROM t WHERE id < 90
+  ok 89 Records: 89  Duplicates: 0  Warnings: 0
+>>> ee11497d s1 ANALYZE TABLE t, r, took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.r | analyze | status | OK
+  test.took | analyze | status | OK
+  rows 3
+>>> b874c9f5 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  1 | 50
+  2 | 50
+  3 | 50
+  rows 4
+>>> c98a8c88 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELE
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  4 | 50
+  5 | 50
+  rows 2
+>>> d365b39a s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  1 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 6
+>>> 3e0e4f23 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELE
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  rows 0
+>>> d8aaf9be s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  1 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 6
+>>> 190e33e9 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELE
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  rows 0
+>>> 8f78dd33 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SE
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 5
+>>> ff5bc046 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  1 | 50
+  rows 1
+>>> 38333db4 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SE
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  1 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 6
+>>> b7dd836d s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  rows 0
+>>> b48e59d0 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SE
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  1 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 6
+>>> ee0e933b s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  rows 0
+>>> 8514c2f7 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELE
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 5
+>>> bdb70bc2 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  1 | 50
+  rows 1
+>>> 3ad6f7b0 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELE
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  1 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 6
+>>> f305a171 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  rows 0
+>>> 1804dafc s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELE
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  1 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 6
+>>> 4654558f s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  rows 0
+>>> fe43e6c0 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.n / r.k 
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  rows 0
+>>> f2f4bbd1 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING GREATEST(1 / 3, t.g / 100) IN (SELECT r.n / r.k FROM
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  1 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 6
+>>> 7a21bd9b s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.q FROM r
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  1 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 6
+>>> 88cec41e s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING GREATEST(1 / 3, t.g / 100) IN (SELECT r.q FROM r WHE
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  rows 0
+>>> 0d2655e1 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.qn FROM 
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  1 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 6
+>>> a54b0af2 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING GREATEST(1 / 3, t.g / 100) IN (SELECT r.qn FROM r WH
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  rows 0
+>>> ce526c14 s1 SELECT COUNT(*), SUM(id) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  200 | 30000
+  rows 1
+>>> 50acd85b s1 SELECT COUNT(*), SUM(id) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.n / r
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  100 | 15150
+  rows 1
+>>> 17ff857d s1 SELECT COUNT(*), SUM(id) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> a77d5e8a s1 SELECT COUNT(*), SUM(id) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.q FRO
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  100 | 15150
+  rows 1
+>>> f8da1adf s1 SELECT COUNT(*), SUM(id) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> 0a6fa05e s1 SELECT COUNT(*), SUM(id) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.qn FR
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  100 | 15150
+  rows 1
+>>> c34e0d0e s1 SELECT COUNT(*), SUM(id) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.n /
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  250 | 37750
+  rows 1
+>>> d85c581d s1 SELECT COUNT(*), SUM(id) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.n / r.k
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  50 | 7400
+  rows 1
+>>> 6c44ae83 s1 SELECT COUNT(*), SUM(id) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.q F
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> a9e1edc8 s1 SELECT COUNT(*), SUM(id) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.q FROM 
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  50 | 7400
+  rows 1
+>>> f5127b4d s1 SELECT COUNT(*), SUM(id) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.qn 
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> 731fda44 s1 SELECT COUNT(*), SUM(id) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.qn FROM
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  50 | 7400
+  rows 1
+>>> 7e0dab82 s1 SELECT COUNT(*), SUM(id) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.n / r
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  250 | 37750
+  rows 1
+>>> 00427959 s1 SELECT COUNT(*), SUM(id) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.n / r.k F
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  50 | 7400
+  rows 1
+>>> 0a58b28f s1 SELECT COUNT(*), SUM(id) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.q FRO
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> 3ea6724c s1 SELECT COUNT(*), SUM(id) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.q FROM r 
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  50 | 7400
+  rows 1
+>>> e19d6e99 s1 SELECT COUNT(*), SUM(id) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.qn FR
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  250 | 37750
+  rows 1
+>>> e9559a68 s1 SELECT COUNT(*), SUM(id) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.qn FROM r
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  50 | 7400
+  rows 1
+>>> 9f00bb0d s1 SELECT COUNT(*), SUM(id) FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.n / r.k FROM r WHE
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  0 | \N
+  rows 1
+>>> a131a072 s1 SELECT COUNT(*), SUM(id) FROM t WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.n / r.k FROM r WHERE r
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> 70984bf8 s1 SELECT COUNT(*), SUM(id) FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.q FROM r WHERE r.i
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> 50e00dff s1 SELECT COUNT(*), SUM(id) FROM t WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.q FROM r WHERE r.id < 
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> cdf39d14 s1 SELECT COUNT(*), SUM(id) FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.qn FROM r WHERE r.
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> e4ff45a9 s1 SELECT COUNT(*), SUM(id) FROM t WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.qn FROM r WHERE r.id <
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> b7313c0e s1 SELECT COUNT(*), SUM(id) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  200 | 30000
+  rows 1
+>>> 354e46a5 s1 SELECT COUNT(*), SUM(id) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.n / r
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  101 | 15153
+  rows 1
+>>> d0a23267 s1 SELECT COUNT(*), SUM(id) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> 0b7f6a9c s1 SELECT COUNT(*), SUM(id) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.q FRO
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  1 | 3
+  rows 1
+>>> 0250af61 s1 SELECT COUNT(*), SUM(id) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> 57526858 s1 SELECT COUNT(*), SUM(id) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.qn FR
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  1 | 3
+  rows 1
+>>> d0491908 s1 SELECT COUNT(*), SUM(id) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.n /
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  250 | 37750
+  rows 1
+>>> b4305c87 s1 SELECT COUNT(*), SUM(id) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.n / r.k
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  51 | 7403
+  rows 1
+>>> a961380d s1 SELECT COUNT(*), SUM(id) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.q F
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> 22b9767a s1 SELECT COUNT(*), SUM(id) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.q FROM 
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  1 | 3
+  rows 1
+>>> 81b17377 s1 SELECT COUNT(*), SUM(id) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.qn 
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> c4a9e17e s1 SELECT COUNT(*), SUM(id) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.qn FROM
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  1 | 3
+  rows 1
+>>> 7cc0aa14 s1 SELECT COUNT(*), SUM(id) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.n / r
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  250 | 37750
+  rows 1
+>>> 609b999b s1 SELECT COUNT(*), SUM(id) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.n / r.k F
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  51 | 7403
+  rows 1
+>>> 84fd9a11 s1 SELECT COUNT(*), SUM(id) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.q FRO
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> a9975066 s1 SELECT COUNT(*), SUM(id) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.q FROM r 
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  1 | 3
+  rows 1
+>>> 10a4565b s1 SELECT COUNT(*), SUM(id) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.qn FR
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> 50f2561a s1 SELECT COUNT(*), SUM(id) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.qn FROM r
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  1 | 3
+  rows 1
+>>> 2fe64fb7 s1 SELECT COUNT(*), SUM(id) FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.n / r.k FROM r WHE
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  1 | 3
+  rows 1
+>>> 2c04aa04 s1 SELECT COUNT(*), SUM(id) FROM t WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.n / r.k FROM r WHERE r
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> c5a28aaa s1 SELECT COUNT(*), SUM(id) FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.q FROM r WHERE r.i
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> c8696e81 s1 SELECT COUNT(*), SUM(id) FROM t WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.q FROM r WHERE r.id < 
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  1 | 3
+  rows 1
+>>> f67b9d0e s1 SELECT COUNT(*), SUM(id) FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.qn FROM r WHERE r.
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> dccd87ab s1 SELECT COUNT(*), SUM(id) FROM t WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.qn FROM r WHERE r.id <
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  1 | 3
+  rows 1
+>>> 322f6ecc s1 SELECT COUNT(*), SUM(id) FROM t WHERE NOT (COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  50 | 7400
+  rows 1
+>>> 5d36f1f9 s1 SELECT COUNT(*), SUM(id) FROM t WHERE NOT (COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.n / 
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  249 | 37747
+  rows 1
+>>> 52547997 s1 SELECT COUNT(*), SUM(id) FROM t WHERE NOT (COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  50 | 7400
+  rows 1
+>>> d7119536 s1 SELECT COUNT(*), SUM(id) FROM t WHERE NOT (COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.q FR
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  299 | 45147
+  rows 1
+>>> 21e0ec0b s1 SELECT COUNT(*), SUM(id) FROM t WHERE NOT (COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  50 | 7400
+  rows 1
+>>> 4901d0d4 s1 SELECT COUNT(*), SUM(id) FROM t WHERE NOT (COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.qn F
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  249 | 37747
+  rows 1
+>>> 104d0826 s1 SELECT COUNT(*), SUM(took.id) FROM t LEFT JOIN took ON took.id = t.id AND IF(t.g > 3, IF(t.g = 4, 1 
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(took.id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(took.id)
+  300 | 2610
+  rows 1
+>>> a4ce235b s1 SELECT COUNT(*), SUM(took.id) FROM t LEFT JOIN took ON took.id = t.id AND IF(t.g > 3, IF(t.g = 4, 1 
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(took.id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(took.id)
+  300 | 4005
+  rows 1
+>>> cd135645 s1 SELECT COUNT(*), SUM(took.id) FROM t LEFT JOIN took ON took.id = t.id AND IF(t.g > 3, IF(t.g = 4, 1 
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(took.id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(took.id)
+  300 | 4005
+  rows 1
+>>> d04541b0 s1 SELECT COUNT(*), SUM(took.id) FROM t LEFT JOIN took ON took.id = t.id AND CASE WHEN t.g = 1 THEN 1 /
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(took.id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(took.id)
+  300 | 3360
+  rows 1
+>>> 466ea331 s1 SELECT COUNT(*), SUM(took.id) FROM t LEFT JOIN took ON took.id = t.id AND CASE WHEN t.g = 1 THEN 1 /
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(took.id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(took.id)
+  300 | 4005
+  rows 1
+>>> a9135203 s1 SELECT COUNT(*), SUM(took.id) FROM t LEFT JOIN took ON took.id = t.id AND CASE WHEN t.g = 1 THEN 1 /
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(took.id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(took.id)
+  300 | 4005
+  rows 1
+>>> b2dbfb70 s1 SELECT COUNT(*), SUM(took.id) FROM t LEFT JOIN took ON took.id = t.id AND COALESCE(IF(t.g = 1, 1 / 3
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(took.id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(took.id)
+  300 | 3360
+  rows 1
+>>> 935702f1 s1 SELECT COUNT(*), SUM(took.id) FROM t LEFT JOIN took ON took.id = t.id AND COALESCE(IF(t.g = 1, 1 / 3
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(took.id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(took.id)
+  300 | 4005
+  rows 1
+>>> 92f5f7c3 s1 SELECT COUNT(*), SUM(took.id) FROM t LEFT JOIN took ON took.id = t.id AND COALESCE(IF(t.g = 1, 1 / 3
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(took.id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(took.id)
+  300 | 3360
+  rows 1
+>>> a7b602db s1 SELECT COUNT(*), SUM(took.id) FROM t LEFT JOIN took ON took.id = t.id AND GREATEST(1 / 3, t.g / 100)
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(took.id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(took.id)
+  300 | \N
+  rows 1
+>>> 93eb7d0a s1 SELECT COUNT(*), SUM(took.id) FROM t LEFT JOIN took ON took.id = t.id AND GREATEST(1 / 3, t.g / 100)
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(took.id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(took.id)
+  300 | 4005
+  rows 1
+>>> bbc9a3de s1 SELECT COUNT(*), SUM(took.id) FROM t LEFT JOIN took ON took.id = t.id AND GREATEST(1 / 3, t.g / 100)
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(took.id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(took.id)
+  300 | 4005
+  rows 1
+>>> 18f19043 s1 SELECT t.id FROM t WHERE t.id = 4 AND IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> a7c26098 s1 SELECT t.id FROM t WHERE t.id = 4 AND IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.n / r
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> eb3f7eb2 s1 SELECT t.id FROM t WHERE t.id = 4 AND IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> f326c4b9 s1 SELECT t.id FROM t WHERE t.id = 4 AND IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.q FRO
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> f0debb26 s1 SELECT t.id FROM t WHERE t.id = 4 AND IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 10c27a8b s1 SELECT t.id FROM t WHERE t.id = 4 AND IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.qn FR
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> 2ac81115 s1 SELECT t.id FROM t WHERE t.id = 4 AND COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.n / r
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> f9bebb7a s1 SELECT t.id FROM t WHERE t.id = 4 AND COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.n / r.k F
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 945c61c0 s1 SELECT t.id FROM t WHERE t.id = 4 AND COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.q FRO
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> c447b507 s1 SELECT t.id FROM t WHERE t.id = 4 AND COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.q FROM r 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 559a9e9c s1 SELECT t.id FROM t WHERE t.id = 4 AND COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.qn FR
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  4
+  rows 1
+>>> 52ea5451 s1 SELECT t.id FROM t WHERE t.id = 4 AND COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.qn FROM r
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 91fd74ac s1 SELECT t.id FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.n / r.k FROM r WHE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> 8929eab1 s1 SELECT t.id FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.n / r.k FROM r WHERE r
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  7
+  rows 1
+>>> 4a4db84f s1 SELECT t.id FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.q FROM r WHERE r.i
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> dc5863e6 s1 SELECT t.id FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.q FROM r WHERE r.id < 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  7
+  rows 1
+>>> 34e7caa1 s1 SELECT t.id FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.qn FROM r WHERE r.
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  rows 0
+>>> ce1d1c72 s1 SELECT t.id FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.qn FROM r WHERE r.id <
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.t
+  = id
+  7
+  rows 1
+>>> e2057c50 s1 SELECT t.g, COUNT(*) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n / r
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  1 | 42
+  2 | 42
+  3 | 42
+  rows 4
+>>> e2ecbeff s1 SELECT t.g, COUNT(*) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q FRO
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  1 | 42
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 6
+>>> 571ec329 s1 SELECT t.g, COUNT(*) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.qn FR
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  1 | 42
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 6
+>>> c72ff082 s1 SELECT t.g, COUNT(*) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.n / r.k
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 5
+>>> 4f870db5 s1 SELECT t.g, COUNT(*) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.q FROM 
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  1 | 42
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 6
+>>> a4aa2847 s1 SELECT t.g, COUNT(*) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.qn FROM
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  1 | 42
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 6
+>>> 3844982e s1 SELECT t.g, COUNT(*) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.n / r.k F
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 5
+>>> d61dfbe9 s1 SELECT t.g, COUNT(*) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.q FROM r 
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  1 | 42
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 6
+>>> ab35457b s1 SELECT t.g, COUNT(*) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.qn FROM r
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 5
+>>> f3d37307 s1 SELECT t.g, COUNT(*) FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.n / r.k FROM r WHERE r
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  rows 0
+>>> c914778c s1 SELECT t.g, COUNT(*) FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.q FROM r WHERE r.id < 
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  1 | 42
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 6
+>>> 8bf3dfe8 s1 SELECT t.g, COUNT(*) FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.qn FROM r WHERE r.id <
+# g long(11) charset 63 not_null no_default_value from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  1 | 42
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 6
+>>> b51400eb s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5)
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  59
+  rows 1
+>>> 3da6dada s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5)
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  89
+  rows 1
+>>> 04fc31ce s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5)
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  89
+  rows 1
+>>> 8db1d0dd s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END N
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  74
+  rows 1
+>>> 0c7c6788 s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END N
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  89
+  rows 1
+>>> 28327004 s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END N
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  89
+  rows 1
+>>> 6ec78cfd s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  74
+  rows 1
+>>> 1a4ec0a8 s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  89
+  rows 1
+>>> ebe08424 s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  74
+  rows 1
+>>> ffb29794 s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 1256ecfd s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  89
+  rows 1
+>>> 9072095f s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  89
+  rows 1
+>>> 4d9860b0 s1 START TRANSACTION
+  ok 0
+>>> 451d0e21 s1 INSERT INTO took SELECT id, g FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELEC
+  ok 200 Records: 200  Duplicates: 0  Warnings: 0
+>>> 8d1328c0 s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  289 | 34005
+  rows 1
+>>> dd529370 s1 ROLLBACK
+  ok 0
+>>> 647c9f9f s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 4e986243 s1 START TRANSACTION
+  ok 0
+>>> 219bf15e s1 INSERT INTO took SELECT id, g FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.
+  ok 100 Records: 100  Duplicates: 0  Warnings: 0
+>>> 8e132a53 s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  189 | 19155
+  rows 1
+>>> de529503 s1 ROLLBACK
+  ok 0
+>>> 637c9e0c s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 4f9863d6 s1 START TRANSACTION
+  ok 0
+>>> ab5820d4 s1 INSERT INTO took SELECT id, g FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELEC
+  ok 300 Records: 300  Duplicates: 0  Warnings: 0
+>>> 8f132be6 s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  389 | 49155
+  rows 1
+>>> df529696 s1 ROLLBACK
+  ok 0
+>>> 667ca2c5 s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 50986569 s1 START TRANSACTION
+  ok 0
+>>> f5dffd93 s1 INSERT INTO took SELECT id, g FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.
+  ok 100 Records: 100  Duplicates: 0  Warnings: 0
+>>> 90132d79 s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  189 | 19155
+  rows 1
+>>> e0529829 s1 ROLLBACK
+  ok 0
+>>> 657ca132 s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 519866fc s1 START TRANSACTION
+  ok 0
+>>> 4f480650 s1 INSERT INTO took SELECT id, g FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELEC
+  ok 300 Records: 300  Duplicates: 0  Warnings: 0
+>>> 91132f0c s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  389 | 49155
+  rows 1
+>>> e15299bc s1 ROLLBACK
+  ok 0
+>>> 607c9953 s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 5298688f s1 START TRANSACTION
+  ok 0
+>>> 93d2acbd s1 INSERT INTO took SELECT id, g FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.
+  ok 100 Records: 100  Duplicates: 0  Warnings: 0
+>>> 9213309f s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  189 | 19155
+  rows 1
+>>> e2529b4f s1 ROLLBACK
+  ok 0
+>>> 5f7c97c0 s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 53986a22 s1 START TRANSACTION
+  ok 0
+>>> fbb92a03 s1 INSERT INTO took SELECT id, g FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT 
+  ok 250 Records: 250  Duplicates: 0  Warnings: 0
+>>> 93133232 s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  339 | 41755
+  rows 1
+>>> e3529ce2 s1 ROLLBACK
+  ok 0
+>>> 627c9c79 s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 54986bb5 s1 START TRANSACTION
+  ok 0
+>>> 6ae0dbd8 s1 INSERT INTO took SELECT id, g FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.n 
+  ok 50 Records: 50  Duplicates: 0  Warnings: 0
+>>> 941333c5 s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  139 | 11405
+  rows 1
+>>> e4529e75 s1 ROLLBACK
+  ok 0
+>>> 617c9ae6 s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 55986d48 s1 START TRANSACTION
+  ok 0
+>>> 55c24972 s1 INSERT INTO took SELECT id, g FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT 
+  ok 300 Records: 300  Duplicates: 0  Warnings: 0
+>>> 95133558 s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  389 | 49155
+  rows 1
+>>> e552a008 s1 ROLLBACK
+  ok 0
+>>> 6c7cac37 s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 56986edb s1 START TRANSACTION
+  ok 0
+>>> 770957f9 s1 INSERT INTO took SELECT id, g FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.q 
+  ok 50 Records: 50  Duplicates: 0  Warnings: 0
+>>> 961336eb s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  139 | 11405
+  rows 1
+>>> e652a19b s1 ROLLBACK
+  ok 0
+>>> 6b7caaa4 s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 2ce2fb09 s1 START TRANSACTION
+  ok 0
+>>> 52c082e6 s1 INSERT INTO took SELECT id, g FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT 
+  ok 300 Records: 300  Duplicates: 0  Warnings: 0
+>>> 0b2bb9d9 s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  389 | 49155
+  rows 1
+>>> 2f00df49 s1 ROLLBACK
+  ok 0
+>>> d92d1874 s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 2be2f976 s1 START TRANSACTION
+  ok 0
+>>> cb2cd5cb s1 INSERT INTO took SELECT id, g FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.qn
+  ok 50 Records: 50  Duplicates: 0  Warnings: 0
+>>> 0a2bb846 s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  139 | 11405
+  rows 1
+>>> 2e00ddb6 s1 ROLLBACK
+  ok 0
+>>> da2d1a07 s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 2ae2f7e3 s1 START TRANSACTION
+  ok 0
+>>> 7fe0f80f s1 INSERT INTO took SELECT id, g FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.
+  ok 250 Records: 250  Duplicates: 0  Warnings: 0
+>>> 092bb6b3 s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  339 | 41755
+  rows 1
+>>> 2d00dc23 s1 ROLLBACK
+  ok 0
+>>> db2d1b9a s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 29e2f650 s1 START TRANSACTION
+  ok 0
+>>> 5c4c885c s1 INSERT INTO took SELECT id, g FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.n / 
+  ok 50 Records: 50  Duplicates: 0  Warnings: 0
+>>> 082bb520 s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  139 | 11405
+  rows 1
+>>> 2c00da90 s1 ROLLBACK
+  ok 0
+>>> dc2d1d2d s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 30e30155 s1 START TRANSACTION
+  ok 0
+>>> 248fcf46 s1 INSERT INTO took SELECT id, g FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.
+  ok 300 Records: 300  Duplicates: 0  Warnings: 0
+>>> 0f2bc025 s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  389 | 49155
+  rows 1
+>>> 3300e595 s1 ROLLBACK
+  ok 0
+>>> d52d1228 s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 2fe2ffc2 s1 START TRANSACTION
+  ok 0
+>>> 73580725 s1 INSERT INTO took SELECT id, g FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.q FR
+  ok 50 Records: 50  Duplicates: 0  Warnings: 0
+>>> 0e2bbe92 s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  139 | 11405
+  rows 1
+>>> 3200e402 s1 ROLLBACK
+  ok 0
+>>> d62d13bb s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 2ee2fe2f s1 START TRANSACTION
+  ok 0
+>>> ba49737a s1 INSERT INTO took SELECT id, g FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.
+  ok 250 Records: 250  Duplicates: 0  Warnings: 0
+>>> 0d2bbcff s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  339 | 41755
+  rows 1
+>>> 3100e26f s1 ROLLBACK
+  ok 0
+>>> d72d154e s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 2de2fc9c s1 START TRANSACTION
+  ok 0
+>>> b4fc7f67 s1 INSERT INTO took SELECT id, g FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.qn F
+  ok 50 Records: 50  Duplicates: 0  Warnings: 0
+>>> 0c2bbb6c s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  139 | 11405
+  rows 1
+>>> 3000e0dc s1 ROLLBACK
+  ok 0
+>>> d82d16e1 s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 34e307a1 s1 START TRANSACTION
+  ok 0
+>>> 0655c576 s1 INSERT INTO took SELECT id, g FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.n / r.k FROM 
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> 132bc671 s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  89 | 4005
+  rows 1
+>>> 3700ebe1 s1 ROLLBACK
+  ok 0
+>>> d12d0bdc s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 33e3060e s1 START TRANSACTION
+  ok 0
+>>> 23aea3c5 s1 INSERT INTO took SELECT id, g FROM t WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.n / r.k FROM r WH
+  ok 300 Records: 300  Duplicates: 0  Warnings: 0
+>>> 122bc4de s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  389 | 49155
+  rows 1
+>>> 3600ea4e s1 ROLLBACK
+  ok 0
+>>> d22d0d6f s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 32e54312 s1 START TRANSACTION
+  ok 0
+>>> e9c9696b s1 INSERT INTO took SELECT id, g FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.q FROM r WHER
+  ok 300 Records: 300  Duplicates: 0  Warnings: 0
+>>> 112e01e2 s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  389 | 49155
+  rows 1
+>>> 35032752 s1 ROLLBACK
+  ok 0
+>>> 4b3487af s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 33e544a5 s1 START TRANSACTION
+  ok 0
+>>> aeaa9cb0 s1 INSERT INTO took SELECT id, g FROM t WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.q FROM r WHERE r.
+  ok 300 Records: 300  Duplicates: 0  Warnings: 0
+>>> 122e0375 s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  389 | 49155
+  rows 1
+>>> 360328e5 s1 ROLLBACK
+  ok 0
+>>> 4a34861c s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 30e53fec s1 START TRANSACTION
+  ok 0
+>>> b86a3bb5 s1 INSERT INTO took SELECT id, g FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.qn FROM r WHE
+  ok 300 Records: 300  Duplicates: 0  Warnings: 0
+>>> 0f2dfebc s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  389 | 49155
+  rows 1
+>>> 3303242c s1 ROLLBACK
+  ok 0
+>>> 4d348ad5 s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 31e5417f s1 START TRANSACTION
+  ok 0
+>>> bf1ff12c s1 INSERT INTO took SELECT id, g FROM t WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.qn FROM r WHERE r
+  ok 300 Records: 300  Duplicates: 0  Warnings: 0
+>>> 102e004f s1 SELECT COUNT(*), SUM(id) FROM took
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  389 | 49155
+  rows 1
+>>> 340325bf s1 ROLLBACK
+  ok 0
+>>> 4c348942 s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> 2ee53cc6 s1 START TRANSACTION
+  ok 0
+>>> 603220d0 s1 DELETE FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n / r.k FROM r WHER
+  ok 200
+>>> e2c6c089 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  100 | 15150 | 0
+  rows 1
+>>> 31032106 s1 ROLLBACK
+  ok 0
+>>> b208cf20 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 2fe53e59 s1 START TRANSACTION
+  ok 0
+>>> 325ed72f s1 DELETE FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.n / r.k FROM r WHERE r.
+  ok 0
+>>> e1c6bef6 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 0
+  rows 1
+>>> 32032299 s1 ROLLBACK
+  ok 0
+>>> b308d0b3 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 2ce539a0 s1 START TRANSACTION
+  ok 0
+>>> 6ef7d051 s1 DELETE FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q FROM r WHERE r.id
+  ok 300
+>>> e0c6bd63 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  0 | \N | \N
+  rows 1
+>>> 2f031de0 s1 ROLLBACK
+  ok 0
+>>> b408d246 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 2de53b33 s1 START TRANSACTION
+  ok 0
+>>> dd977be6 s1 DELETE FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.q FROM r WHERE r.id < 4
+  ok 100
+>>> dfc6bbd0 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  200 | 30000 | 0
+  rows 1
+>>> 30031f73 s1 ROLLBACK
+  ok 0
+>>> b508d3d9 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3ae54faa s1 START TRANSACTION
+  ok 0
+>>> c30e87a3 s1 DELETE FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.qn FROM r WHERE r.i
+  ok 300
+>>> e6c6c6d5 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  0 | \N | \N
+  rows 1
+>>> 3d0333ea s1 ROLLBACK
+  ok 0
+>>> b608d56c s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3be5513d s1 START TRANSACTION
+  ok 0
+>>> e548d69a s1 DELETE FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.qn FROM r WHERE r.id < 
+  ok 100
+>>> e5c6c542 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  200 | 30000 | 0
+  rows 1
+>>> 3e03357d s1 ROLLBACK
+  ok 0
+>>> b708d6ff s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 38e78b1b s1 START TRANSACTION
+  ok 0
+>>> 68abd7d2 s1 DELETE FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.n / r.k FROM r WHERE 
+  ok 250
+>>> e4c6c3af s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  50 | 7400 | 0
+  rows 1
+>>> 3b056f5b s1 ROLLBACK
+  ok 0
+>>> b808d892 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 37e78988 s1 START TRANSACTION
+  ok 0
+>>> 58a09689 s1 DELETE FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.n / r.k FROM r WHERE r.id
+  ok 0
+>>> e3c6c21c s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 0
+  rows 1
+>>> 3a056dc8 s1 ROLLBACK
+  ok 0
+>>> b908da25 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3ae78e41 s1 START TRANSACTION
+  ok 0
+>>> d7fe3e5f s1 DELETE FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.q FROM r WHERE r.id <
+  ok 300
+>>> eac6cd21 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  0 | \N | \N
+  rows 1
+>>> 3d057281 s1 ROLLBACK
+  ok 0
+>>> ba08dbb8 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 39e78cae s1 START TRANSACTION
+  ok 0
+>>> 2017f4fc s1 DELETE FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.q FROM r WHERE r.id < 40)
+  ok 50
+>>> e9c6cb8e s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  250 | 37750 | 0
+  rows 1
+>>> 3c0570ee s1 ROLLBACK
+  ok 0
+>>> bb08dd4b s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3ce79167 s1 START TRANSACTION
+  ok 0
+>>> e433a089 s1 DELETE FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.qn FROM r WHERE r.id 
+  ok 300
+>>> 31de51b2 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  0 | \N | \N
+  rows 1
+>>> 3f0575a7 s1 ROLLBACK
+  ok 0
+>>> 59e03e39 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3be78fd4 s1 START TRANSACTION
+  ok 0
+>>> 46db2c78 s1 DELETE FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.qn FROM r WHERE r.id < 40
+  ok 50
+>>> 32de5345 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  250 | 37750 | 0
+  rows 1
+>>> 3e057414 s1 ROLLBACK
+  ok 0
+>>> 58e03ca6 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3ee7948d s1 START TRANSACTION
+  ok 0
+>>> dbeedf2e s1 DELETE FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.
+  ok 250
+>>> 2fde4e8c s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  50 | 7400 | 0
+  rows 1
+>>> 410578cd s1 ROLLBACK
+  ok 0
+>>> 57e03b13 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3de792fa s1 START TRANSACTION
+  ok 0
+>>> df6096fd s1 DELETE FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.n / r.k FROM r WHERE r.id <
+  ok 0
+>>> 30de501f s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 0
+  rows 1
+>>> 4005773a s1 ROLLBACK
+  ok 0
+>>> 56e03980 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 30e77e83 s1 START TRANSACTION
+  ok 0
+>>> 19b52ca3 s1 DELETE FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.q FROM r WHERE r.id < 4
+  ok 300
+>>> 2dde4b66 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  0 | \N | \N
+  rows 1
+>>> 330562c3 s1 ROLLBACK
+  ok 0
+>>> 5de04485 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 2fe77cf0 s1 START TRANSACTION
+  ok 0
+>>> 52f69aa8 s1 DELETE FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.q FROM r WHERE r.id < 40)
+  ok 50
+>>> 2ede4cf9 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  250 | 37750 | 0
+  rows 1
+>>> 32056130 s1 ROLLBACK
+  ok 0
+>>> 5ce042f2 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3ee9d324 s1 START TRANSACTION
+  ok 0
+>>> 356f856d s1 DELETE FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.qn FROM r WHERE r.id < 
+  ok 250
+>>> 2bde4840 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  50 | 7400 | 0
+  rows 1
+>>> 4107b764 s1 ROLLBACK
+  ok 0
+>>> 5be0415f s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3fe9d4b7 s1 START TRANSACTION
+  ok 0
+>>> 1c1cb224 s1 DELETE FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.qn FROM r WHERE r.id < 40)
+  ok 50
+>>> 2cde49d3 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  250 | 37750 | 0
+  rows 1
+>>> 4207b8f7 s1 ROLLBACK
+  ok 0
+>>> 5ae03fcc s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 40e9d64a s1 START TRANSACTION
+  ok 0
+>>> 14f000a9 s1 DELETE FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.n / r.k FROM r WHERE r.id < 40)
+  ok 0
+>>> 39de5e4a s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 0
+  rows 1
+>>> 4307ba8a s1 ROLLBACK
+  ok 0
+>>> 61e04ad1 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 41e9d7dd s1 START TRANSACTION
+  ok 0
+>>> 4d24b246 s1 DELETE FROM t WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.n / r.k FROM r WHERE r.id < 40)
+  ok 0
+>>> 3ade5fdd s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 0
+  rows 1
+>>> 4407bc1d s1 ROLLBACK
+  ok 0
+>>> 60e0493e s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3ae9ccd8 s1 START TRANSACTION
+  ok 0
+>>> e6135e1c s1 DELETE FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.q FROM r WHERE r.id < 40)
+  ok 300
+>>> 2bdc09a9 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  0 | \N | \N
+  rows 1
+>>> 3d07b118 s1 ROLLBACK
+  ok 0
+>>> dfe34fc2 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3be9ce6b s1 START TRANSACTION
+  ok 0
+>>> 2d6d9bfb s1 DELETE FROM t WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.q FROM r WHERE r.id < 40)
+  ok 300
+>>> 2adc0816 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  0 | \N | \N
+  rows 1
+>>> 3e07b2ab s1 ROLLBACK
+  ok 0
+>>> e0e35155 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3ce9cffe s1 START TRANSACTION
+  ok 0
+>>> 777ea818 s1 DELETE FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.qn FROM r WHERE r.id < 40)
+  ok 300
+>>> 29dc0683 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  0 | \N | \N
+  rows 1
+>>> 3f07b43e s1 ROLLBACK
+  ok 0
+>>> dde34c9c s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3de9d191 s1 START TRANSACTION
+  ok 0
+>>> b59a5a65 s1 DELETE FROM t WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.qn FROM r WHERE r.id < 40)
+  ok 300
+>>> 28dc04f0 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  0 | \N | \N
+  rows 1
+>>> 4007b5d1 s1 ROLLBACK
+  ok 0
+>>> dee34e2f s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 36e9c68c s1 START TRANSACTION
+  ok 0
+>>> 5089045b s1 UPDATE t SET z = z + 1 WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n / r.k FR
+  ok 200 Rows matched: 200  Changed: 200  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> 2fdc0ff5 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 200
+  rows 1
+>>> 3907aacc s1 ROLLBACK
+  ok 0
+>>> dbe34976 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 37e9c81f s1 START TRANSACTION
+  ok 0
+>>> 22209350 s1 UPDATE t SET z = z + 1 WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.n / r.k FROM r
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> 2edc0e62 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 0
+  rows 1
+>>> 3a07ac5f s1 ROLLBACK
+  ok 0
+>>> dce34b09 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> c4ece4ad s1 START TRANSACTION
+  ok 0
+>>> 15bdea8a s1 UPDATE t SET z = z + 1 WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q FROM r W
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> 2ddc0ccf s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> c70ac8ed s1 ROLLBACK
+  ok 0
+>>> d9e34650 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> c3ece31a s1 START TRANSACTION
+  ok 0
+>>> 081776d1 s1 UPDATE t SET z = z + 1 WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.q FROM r WHERE
+  ok 100 Rows matched: 100  Changed: 100  Warnings: 0
+>>> 2cdc0b3c s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 100
+  rows 1
+>>> c60ac75a s1 ROLLBACK
+  ok 0
+>>> dae347e3 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> c2ece187 s1 START TRANSACTION
+  ok 0
+>>> 9a0c045e s1 UPDATE t SET z = z + 1 WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.qn FROM r 
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> 33dc1641 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> c50ac5c7 s1 ROLLBACK
+  ok 0
+>>> e7e35c5a s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> c1ecdff4 s1 START TRANSACTION
+  ok 0
+>>> 4fe1a323 s1 UPDATE t SET z = z + 1 WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.qn FROM r WHER
+  ok 100 Rows matched: 100  Changed: 100  Warnings: 0
+>>> 32dc14ae s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 100
+  rows 1
+>>> c40ac434 s1 ROLLBACK
+  ok 0
+>>> e8e35ded s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> c0ecde61 s1 START TRANSACTION
+  ok 0
+>>> ed564cad s1 UPDATE t SET z = z + 1 WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.n / r.k FROM
+  ok 250 Rows matched: 250  Changed: 250  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> 25d9c1a0 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 250
+  rows 1
+>>> c30ac2a1 s1 ROLLBACK
+  ok 0
+>>> e5e597cb s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> bfecdcce s1 START TRANSACTION
+  ok 0
+>>> 4e898e52 s1 UPDATE t SET z = z + 1 WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.n / r.k FROM r W
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> 26d9c333 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 0
+  rows 1
+>>> c20ac10e s1 ROLLBACK
+  ok 0
+>>> e4e59638 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> beecdb3b s1 START TRANSACTION
+  ok 0
+>>> 8970ed18 s1 UPDATE t SET z = z + 1 WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.q FROM r WHE
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> 27d9c4c6 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> c10abf7b s1 ROLLBACK
+  ok 0
+>>> e7e59af1 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> bdecd9a8 s1 START TRANSACTION
+  ok 0
+>>> 114048df s1 UPDATE t SET z = z + 1 WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.q FROM r WHERE r
+  ok 50 Rows matched: 50  Changed: 50  Warnings: 0
+>>> 28d9c659 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 50
+  rows 1
+>>> c00abde8 s1 ROLLBACK
+  ok 0
+>>> e6e5995e s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> bcecd815 s1 START TRANSACTION
+  ok 0
+>>> b5b92ab4 s1 UPDATE t SET z = z + 1 WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.qn FROM r WH
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> 29d9c7ec s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> bf0abc55 s1 ROLLBACK
+  ok 0
+>>> e9e59e17 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> bbecd682 s1 START TRANSACTION
+  ok 0
+>>> 872a2809 s1 UPDATE t SET z = z + 1 WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.qn FROM r WHERE 
+  ok 50 Rows matched: 50  Changed: 50  Warnings: 0
+>>> 2ad9c97f s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 50
+  rows 1
+>>> be0abac2 s1 ROLLBACK
+  ok 0
+>>> e8e59c84 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> aaeefa56 s1 START TRANSACTION
+  ok 0
+>>> 281c444d s1 UPDATE t SET z = z + 1 WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.n / r.k FROM r
+  ok 250 Rows matched: 250  Changed: 250  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> 2bd9cb12 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 250
+  rows 1
+>>> ad0cde96 s1 ROLLBACK
+  ok 0
+>>> ebe5a13d s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> abeefbe9 s1 START TRANSACTION
+  ok 0
+>>> 33acd832 s1 UPDATE t SET z = z + 1 WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.n / r.k FROM r WHE
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> 2cd9cca5 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 0
+  rows 1
+>>> ae0ce029 s1 ROLLBACK
+  ok 0
+>>> eae59faa s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> a8eef730 s1 START TRANSACTION
+  ok 0
+>>> 4cb71a38 s1 UPDATE t SET z = z + 1 WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.q FROM r WHERE
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> 2dd9ce38 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> ab0cdb70 s1 ROLLBACK
+  ok 0
+>>> dde58b33 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> a9eef8c3 s1 START TRANSACTION
+  ok 0
+>>> 2687a1bf s1 UPDATE t SET z = z + 1 WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.q FROM r WHERE r.i
+  ok 50 Rows matched: 50  Changed: 50  Warnings: 0
+>>> 2ed9cfcb s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 50
+  rows 1
+>>> ac0cdd03 s1 ROLLBACK
+  ok 0
+>>> dce589a0 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> aeef00a2 s1 START TRANSACTION
+  ok 0
+>>> 0b4dbc54 s1 UPDATE t SET z = z + 1 WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.qn FROM r WHER
+  ok 250 Rows matched: 250  Changed: 250  Warnings: 0
+>>> 2feb1a7f s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 250
+  rows 1
+>>> b10ce4e2 s1 ROLLBACK
+  ok 0
+>>> ebe7dfd4 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> afef0235 s1 START TRANSACTION
+  ok 0
+>>> 62b69169 s1 UPDATE t SET z = z + 1 WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.qn FROM r WHERE r.
+  ok 50 Rows matched: 50  Changed: 50  Warnings: 0
+>>> 2eeb18ec s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 50
+  rows 1
+>>> b20ce675 s1 ROLLBACK
+  ok 0
+>>> ece7e167 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> aceefd7c s1 START TRANSACTION
+  ok 0
+>>> f5ae6264 s1 UPDATE t SET z = z + 1 WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.n / r.k FROM r WHERE r.id <
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> 31eb1da5 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 0
+  rows 1
+>>> af0ce1bc s1 ROLLBACK
+  ok 0
+>>> ede7e2fa s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> adeeff0f s1 START TRANSACTION
+  ok 0
+>>> d0c8838b s1 UPDATE t SET z = z + 1 WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.n / r.k FROM r WHERE r.id < 40)
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> 30eb1c12 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 0
+  rows 1
+>>> b00ce34f s1 ROLLBACK
+  ok 0
+>>> eee7e48d s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> b2ef06ee s1 START TRANSACTION
+  ok 0
+>>> 75ea918d s1 UPDATE t SET z = z + 1 WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.q FROM r WHERE r.id < 40)
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> 2beb1433 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> b50ceb2e s1 ROLLBACK
+  ok 0
+>>> e7e7d988 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> b3ef0881 s1 START TRANSACTION
+  ok 0
+>>> 27fd117a s1 UPDATE t SET z = z + 1 WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.q FROM r WHERE r.id < 40)
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> 2aeb12a0 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> b60cecc1 s1 ROLLBACK
+  ok 0
+>>> e8e7db1b s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> b0f1425f s1 START TRANSACTION
+  ok 0
+>>> 1258bccf s1 UPDATE t SET z = z + 1 WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.qn FROM r WHERE r.id < 40)
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> 2deb1759 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> b30f269f s1 ROLLBACK
+  ok 0
+>>> e9e7dcae s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> aff140cc s1 START TRANSACTION
+  ok 0
+>>> a315036e s1 UPDATE t SET z = z + 1 WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.qn FROM r WHERE r.id < 40)
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> 2ceb15c6 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> b20f250c s1 ROLLBACK
+  ok 0
+>>> eae7de41 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> b2f14585 s1 START TRANSACTION
+  ok 0
+>>> 97b3c75b s1 DELETE FROM t WHERE t.id = 4 AND IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n / r.
+  ok 0
+>>> 37eb2717 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 0
+  rows 1
+>>> b50f29c5 s1 ROLLBACK
+  ok 0
+>>> e3e7d33c s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> b1f143f2 s1 START TRANSACTION
+  ok 0
+>>> 39d52650 s1 DELETE FROM t WHERE t.id = 4 AND IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.n / r.k FR
+  ok 1
+>>> 36eb2584 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  299 | 45146 | 0
+  rows 1
+>>> b40f2832 s1 ROLLBACK
+  ok 0
+>>> e4e7d4cf s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> acf13c13 s1 START TRANSACTION
+  ok 0
+>>> 57bd858a s1 DELETE FROM t WHERE t.id = 4 AND IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q FROM
+  ok 0
+>>> 29e8d276 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 0
+  rows 1
+>>> af0f2053 s1 ROLLBACK
+  ok 0
+>>> f1ea27dd s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> abf13a80 s1 START TRANSACTION
+  ok 0
+>>> d08361d1 s1 DELETE FROM t WHERE t.id = 4 AND IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.q FROM r W
+  ok 1
+>>> 2ae8d409 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  299 | 45146 | 0
+  rows 1
+>>> ae0f1ec0 s1 ROLLBACK
+  ok 0
+>>> f0ea264a s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> aef13f39 s1 START TRANSACTION
+  ok 0
+>>> 7f6d055e s1 DELETE FROM t WHERE t.id = 4 AND IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.qn FRO
+  ok 0
+>>> 27e8cf50 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 0
+  rows 1
+>>> b10f2379 s1 ROLLBACK
+  ok 0
+>>> efea24b7 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> adf13da6 s1 START TRANSACTION
+  ok 0
+>>> d1c49423 s1 DELETE FROM t WHERE t.id = 4 AND IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.qn FROM r 
+  ok 1
+>>> 28e8d0e3 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  299 | 45146 | 0
+  rows 1
+>>> b00f21e6 s1 ROLLBACK
+  ok 0
+>>> eeea2324 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> b8f14ef7 s1 START TRANSACTION
+  ok 0
+>>> 3fd0d74d s1 DELETE FROM t WHERE t.id = 4 AND COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.n / r.k FR
+  ok 1
+>>> 2de8d8c2 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  299 | 45146 | 0
+  rows 1
+>>> bb0f3337 s1 ROLLBACK
+  ok 0
+>>> edea2191 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> b7f14d64 s1 START TRANSACTION
+  ok 0
+>>> abee3b32 s1 DELETE FROM t WHERE t.id = 4 AND COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.n / r.k FROM r
+  ok 0
+>>> 2ee8da55 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 0
+  rows 1
+>>> ba0f31a4 s1 ROLLBACK
+  ok 0
+>>> ecea1ffe s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 36f453e8 s1 START TRANSACTION
+  ok 0
+>>> 15230538 s1 DELETE FROM t WHERE t.id = 4 AND COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.q FROM r W
+  ok 1
+>>> 2be8d59c s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  299 | 45146 | 0
+  rows 1
+>>> 39123828 s1 ROLLBACK
+  ok 0
+>>> ebea1e6b s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 37f4557b s1 START TRANSACTION
+  ok 0
+>>> d43adcbf s1 DELETE FROM t WHERE t.id = 4 AND COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.q FROM r WHERE
+  ok 0
+>>> 2ce8d72f s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 0
+  rows 1
+>>> 3a1239bb s1 ROLLBACK
+  ok 0
+>>> eaea1cd8 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 38f4570e s1 START TRANSACTION
+  ok 0
+>>> 8d30ad54 s1 DELETE FROM t WHERE t.id = 4 AND COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.qn FROM r 
+  ok 1
+>>> 31e8df0e s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  299 | 45146 | 0
+  rows 1
+>>> 3b123b4e s1 ROLLBACK
+  ok 0
+>>> e9ea1b45 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 39f458a1 s1 START TRANSACTION
+  ok 0
+>>> d3dc7269 s1 DELETE FROM t WHERE t.id = 4 AND COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.qn FROM r WHER
+  ok 0
+>>> 32e8e0a1 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 0
+  rows 1
+>>> 3c123ce1 s1 ROLLBACK
+  ok 0
+>>> e8ea19b2 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3af45a34 s1 START TRANSACTION
+  ok 0
+>>> 91b2b2a5 s1 UPDATE t SET z = z + 1 WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n / r.k FR
+  ok 200 Rows matched: 200  Changed: 200  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> c3e5f34d s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 200
+  rows 1
+>>> 3d123e74 s1 ROLLBACK
+  ok 0
+>>> 57ed0706 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3bf45bc7 s1 START TRANSACTION
+  ok 0
+>>> 2bfc5a02 s1 UPDATE t SET z = z + 1 WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.n / r.k FROM r
+  ok 101 Rows matched: 101  Changed: 101  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> c2e5f1ba s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 101
+  rows 1
+>>> 3e124007 s1 ROLLBACK
+  ok 0
+>>> 58ed0899 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3cf45d5a s1 START TRANSACTION
+  ok 0
+>>> f31a369c s1 UPDATE t SET z = z + 1 WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q FROM r W
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> c1e5f027 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> 3f12419a s1 ROLLBACK
+  ok 0
+>>> 55ed03e0 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3df45eed s1 START TRANSACTION
+  ok 0
+>>> b517ef93 s1 UPDATE t SET z = z + 1 WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.q FROM r WHERE
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> c0e5ee94 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 1
+  rows 1
+>>> 4012432d s1 ROLLBACK
+  ok 0
+>>> 56ed0573 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 2ef44750 s1 START TRANSACTION
+  ok 0
+>>> f0018c58 s1 UPDATE t SET z = z + 1 WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.qn FROM r 
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> bfe5ed01 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> 31122b90 s1 ROLLBACK
+  ok 0
+>>> 5bed0d52 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 2ff448e3 s1 START TRANSACTION
+  ok 0
+>>> d67bfaad s1 UPDATE t SET z = z + 1 WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.qn FROM r WHER
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> bee5eb6e s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 1
+  rows 1
+>>> 32122d23 s1 ROLLBACK
+  ok 0
+>>> 5ced0ee5 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3cf69bf1 s1 START TRANSACTION
+  ok 0
+>>> 98e0c6d7 s1 UPDATE t SET z = z + 1 WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.n / r.k FROM
+  ok 250 Rows matched: 250  Changed: 250  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> bde5e9db s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 250
+  rows 1
+>>> 3f148031 s1 ROLLBACK
+  ok 0
+>>> 59ed0a2c s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3bf69a5e s1 START TRANSACTION
+  ok 0
+>>> 74582064 s1 UPDATE t SET z = z + 1 WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.n / r.k FROM r W
+  ok 51 Rows matched: 51  Changed: 51  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> bce5e848 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 51
+  rows 1
+>>> 3e147e9e s1 ROLLBACK
+  ok 0
+>>> 5aed0bbf s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3af698cb s1 START TRANSACTION
+  ok 0
+>>> d6bba5ca s1 UPDATE t SET z = z + 1 WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.q FROM r WHE
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> bbe5e6b5 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> 3d147d0b s1 ROLLBACK
+  ok 0
+>>> 5fed139e s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 39f69738 s1 START TRANSACTION
+  ok 0
+>>> 89ff7d61 s1 UPDATE t SET z = z + 1 WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.q FROM r WHERE r
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> bae5e522 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 1
+  rows 1
+>>> 3c147b78 s1 ROLLBACK
+  ok 0
+>>> 60ed1531 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 40f6a23d s1 START TRANSACTION
+  ok 0
+>>> 6fa2862e s1 UPDATE t SET z = z + 1 WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.qn FROM r WH
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> bde3ab44 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> 4314867d s1 ROLLBACK
+  ok 0
+>>> 5def4f0f s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3ff6a0aa s1 START TRANSACTION
+  ok 0
+>>> 4b46c50b s1 UPDATE t SET z = z + 1 WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.qn FROM r WHERE 
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> bee3acd7 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 1
+  rows 1
+>>> 421484ea s1 ROLLBACK
+  ok 0
+>>> 5cef4d7c s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3ef69f17 s1 START TRANSACTION
+  ok 0
+>>> 7a80ec77 s1 UPDATE t SET z = z + 1 WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.n / r.k FROM r
+  ok 250 Rows matched: 250  Changed: 250  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> bfe3ae6a s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 250
+  rows 1
+>>> 41148357 s1 ROLLBACK
+  ok 0
+>>> 5fef5235 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 3df69d84 s1 START TRANSACTION
+  ok 0
+>>> 4d078544 s1 UPDATE t SET z = z + 1 WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.n / r.k FROM r WHE
+  ok 51 Rows matched: 51  Changed: 51  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> c0e3affd s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 51
+  rows 1
+>>> 401481c4 s1 ROLLBACK
+  ok 0
+>>> 5eef50a2 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 34f68f59 s1 START TRANSACTION
+  ok 0
+>>> 5ecd346a s1 UPDATE t SET z = z + 1 WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.q FROM r WHERE
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> b9e3a4f8 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> 37147399 s1 ROLLBACK
+  ok 0
+>>> 59ef48c3 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 33f68dc6 s1 START TRANSACTION
+  ok 0
+>>> 9dc92ec1 s1 UPDATE t SET z = z + 1 WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.q FROM r WHERE r.i
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> bae3a68b s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 1
+  rows 1
+>>> 36147206 s1 ROLLBACK
+  ok 0
+>>> 58ef4730 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> e2517abb s1 START TRANSACTION
+  ok 0
+>>> 9dd255ce s1 UPDATE t SET z = z + 1 WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.qn FROM r WHER
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> bbe3a81e s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> 775fcb7b s1 ROLLBACK
+  ok 0
+>>> 5bef4be9 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> e1517928 s1 START TRANSACTION
+  ok 0
+>>> 51ad59eb s1 UPDATE t SET z = z + 1 WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.qn FROM r WHERE r.
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> bce3a9b1 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 1
+  rows 1
+>>> 765fc9e8 s1 ROLLBACK
+  ok 0
+>>> 5aef4a56 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> e4517de1 s1 START TRANSACTION
+  ok 0
+>>> 13fcda1e s1 UPDATE t SET z = z + 1 WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.n / r.k FROM r WHERE r.id <
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> b5e39eac s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 1
+  rows 1
+>>> 795fcea1 s1 ROLLBACK
+  ok 0
+>>> 65ef5ba7 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> e3517c4e s1 START TRANSACTION
+  ok 0
+>>> a77b98d5 s1 UPDATE t SET z = z + 1 WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.n / r.k FROM r WHERE r.id < 40)
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> b6e3a03f s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> 785fcd0e s1 ROLLBACK
+  ok 0
+>>> 64ef5a14 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> e6518107 s1 START TRANSACTION
+  ok 0
+>>> 6e805e37 s1 UPDATE t SET z = z + 1 WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.q FROM r WHERE r.id < 40) O
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> a7f4d1c3 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> 7b5fd1c7 s1 ROLLBACK
+  ok 0
+>>> 63f19718 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> e5517f74 s1 START TRANSACTION
+  ok 0
+>>> b502f94c s1 UPDATE t SET z = z + 1 WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.q FROM r WHERE r.id < 40) OR t.
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a6f4d030 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 1
+  rows 1
+>>> 7a5fd034 s1 ROLLBACK
+  ok 0
+>>> 64f198ab s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> e851842d s1 START TRANSACTION
+  ok 0
+>>> de84bfd1 s1 UPDATE t SET z = z + 1 WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.qn FROM r WHERE r.id < 40) 
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> a9f4d4e9 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 300
+  rows 1
+>>> 7d5fd4ed s1 ROLLBACK
+  ok 0
+>>> 65f19a3e s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> e751829a s1 START TRANSACTION
+  ok 0
+>>> 1418bbe8 s1 UPDATE t SET z = z + 1 WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.qn FROM r WHERE r.id < 40) OR t
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> a8f4d356 s1 SELECT COUNT(*), SUM(id), SUM(z) FROM t
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+# SUM(z) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id) | SUM(z)
+  300 | 45150 | 1
+  rows 1
+>>> 7c5fd35a s1 ROLLBACK
+  ok 0
+>>> 66f19bd1 s1 ANALYZE TABLE t
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  rows 1
+>>> 757b525a s1 SELECT SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.id < 
+# SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.id < 40))
+  300
+  rows 1
+>>> 0eff6e85 s1 SELECT SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.n / r.k FROM r WHERE r.id < 40))
+# SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.n / r.k FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.n / r.k FROM r WHERE r.id < 40))
+  0
+  rows 1
+>>> fe73983b s1 SELECT SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q FROM r WHERE r.id < 40)) F
+# SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q FROM r WHERE r.id < 40))
+  200
+  rows 1
+>>> 9077540c s1 SELECT SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.q FROM r WHERE r.id < 40)) FROM 
+# SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.q FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.q FROM r WHERE r.id < 40))
+  100
+  rows 1
+>>> 0872b5f8 s1 SELECT SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.n / r.k FROM r WHERE r.id < 40
+# SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.n / r.k FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.n / r.k FROM r WHERE r.id < 40))
+  300
+  rows 1
+>>> 466fe093 s1 SELECT SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.n / r.k FROM r WHERE r.id < 40)) F
+# SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.n / r.k FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.n / r.k FROM r WHERE r.id < 40))
+  0
+  rows 1
+>>> 2b2a8d9d s1 SELECT SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.q FROM r WHERE r.id < 40)) FRO
+# SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.q FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.q FROM r WHERE r.id < 40))
+  250
+  rows 1
+>>> c3569cbe s1 SELECT SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.q FROM r WHERE r.id < 40)) FROM t
+# SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.q FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.q FROM r WHERE r.id < 40))
+  50
+  rows 1
+>>> 4a8b7658 s1 SELECT SUM(COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.id < 40))
+# SUM(COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.id < 40))
+  300
+  rows 1
+>>> bcfec9b3 s1 SELECT SUM(COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.n / r.k FROM r WHERE r.id < 40)) FRO
+# SUM(COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.n / r.k FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.n / r.k FROM r WHERE r.id < 40))
+  0
+  rows 1
+>>> a917be7d s1 SELECT SUM(COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.q FROM r WHERE r.id < 40)) FROM 
+# SUM(COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.q FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.q FROM r WHERE r.id < 40))
+  250
+  rows 1
+>>> f76c1a5e s1 SELECT SUM(COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.q FROM r WHERE r.id < 40)) FROM t
+# SUM(COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.q FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.q FROM r WHERE r.id < 40))
+  50
+  rows 1
+>>> 0e182f4b s1 SELECT t.g FROM t GROUP BY t.g HAVING IF(COUNT(*) > 9, 1 / 3, 5.5) IN (SELECT r.n / r.k FROM r WHERE
+# g long(11) charset 63 not_null no_default_value from test.t
+  = g
+  0
+  1
+  2
+  3
+  4
+  5
+  rows 6
+>>> 997f595c s1 SELECT COUNT(*) FROM t WHERE IF(t.id > 3, 1 / 3, 5.5) IN (SELECT MAX(r.n / r.k) FROM r WHERE r.id < 
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  297
+  rows 1
+>>> 0f03f8c7 s1 SELECT COUNT(*) FROM t WHERE IF(t.id > 3, 1 / 3, 5.5) IN (SELECT r.n / r.k FROM r WHERE r.id < 40 GR
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  297
+  rows 1
+>>> 20283662 s1 DROP TABLE t, r, took
+  ok 0
