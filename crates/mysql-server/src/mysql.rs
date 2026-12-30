@@ -617,7 +617,7 @@ mod tests {
     fn a_session_that_has_more_than_this_node_knows_isnt_taken() {
         let slept = |variables: serde_json::Value, user_variables: serde_json::Value| {
             let options = serde_json::json!({ "found_rows": false, "multi_statements": true, "ignore_space": false, "interactive": false, "local_files": false });
-            let login = serde_json::json!({ "connection_id": 7, "user": "app", "host": "10.0.0.1", "access": "ReadOnly", "database": "app", "collation": 255, "options": options, "attributes": [] });
+            let login = serde_json::json!({ "connection_id": 7, "user": "app", "host": "10.0.0.1", "access": "read_only", "database": "app", "collation": 255, "options": options, "attributes": [] });
             let all = serde_json::json!({ "login": login, "database": "app", "variables": variables, "user_variables": user_variables, "prepared": [], "next_statement": 1, "last_insert_id": 0, "found_rows": 0, "row_count": 0 });
             [&2u32.to_le_bytes()[..], b"[]", all.to_string().as_bytes()].concat()
         };
