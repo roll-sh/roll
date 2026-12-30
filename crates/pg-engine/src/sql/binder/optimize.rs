@@ -223,6 +223,67 @@ fn security_levels(levels: &[Expr]) -> Vec<Vec<Expr>> {
         .collect()
 }
 
+/// Whether policies ask anything (`rls_using`'s levels): one that is true asks nothing.
+pub(crate) fn policies_ask(levels: &[Expr]) -> bool {
+    !security_levels(levels).is_empty()
+}
+
+/// Which of a plan's scans `police` speaks of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Of {
+    /// A FROM item's: all there are.
+    Item,
+    /// The target's of an UPDATE, DELETE or MERGE, which carry the row's key. The FROM items beside it answer for themselves.
+    Target,
+}
+
+/// What came of asking for a table's policies (`answer`) is noted on the scans of it in `p`, a whole tree's, that nobody was asked
+/// for yet. A scan that should have their list and hasn't stays as it is, and doesn't run (`vet`). EVERY place that makes a
+/// scan of a table says what came of asking.
+pub(crate) fn police(p: &mut Plan, answer: crate::sql::plan::Policed, of: Of) {
+    use crate::sql::plan::Policed;
+    fn meant(s: &crate::sql::plan::ScanPlan, of: Of) -> bool {
+        s.policed == Policed::Unasked && (of == Of::Item || s.with_key)
+    }
+    fn any(p: &Plan, of: Of) -> bool {
+        match p {
+            Plan::Scan(s) => meant(s, of),
+            p => crate::sql::explain::plan_children(p).into_iter().any(|c| any(c, of)),
+        }
+    }
+    if let Plan::Scan(s) = p {
+        #[cfg(test)]
+        if crate::sql::vet::tests::fault_as_asked(s) {
+            return;
+        }
+        if meant(s, of) {
+            s.policed = match answer {
+                // (Security barrier views' conditions are on it: a list to keep as a policy's is.)
+                Policed::Free if has_conditions(s) => Policed::Listed,
+                Policed::Listed if !has_conditions(s) => Policed::Unasked,
+                a => a,
+            };
+        }
+        return;
+    }
+    for c in crate::sql::explain::plan_inputs_mut(p) {
+        if any(c, of) {
+            police(Arc::make_mut(c), answer, of);
+        }
+    }
+}
+
+/// Whether scan `s` has a list of what its table's policies ask, with something in it.
+pub(crate) fn has_conditions(s: &ScanPlan) -> bool {
+    s.secured.as_ref().is_some_and(|l| l.iter().any(|l| !l.is_empty()))
+}
+
+/// `p`, `police`d.
+pub(crate) fn policed(mut p: Plan, answer: crate::sql::plan::Policed, of: Of) -> Plan {
+    police(&mut p, answer, of);
+    p
+}
+
 /// The scan of the relation a policy was put on, first in join tree `p`, is under row security wherever
 /// the policy's quals went.
 fn mark_secured(p: &mut Plan) {
@@ -797,6 +858,10 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                     had.extend(new);
                 }
                 s.secured = Some(Arc::new(had));
+                // (Those of a view that is written through, or a rule's: after its table was asked for.)
+                if s.policed == crate::sql::plan::Policed::Free && has_conditions(&s) {
+                    s.policed = crate::sql::plan::Policed::Listed;
+                }
             }
             let mut all = Vec::new();
             if let Some(f) = s.filter.take() {
@@ -879,6 +944,7 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
             };
             let qual_false = all.iter().find(|q| super::refute::always_false(q)).cloned();
             reduce_null_tests(&mut all, &not_null);
+            let had = has_conditions(&s);
             if let Some(l) = &mut s.secured {
                 // (Always true: asked no more, and missed by nothing.)
                 Arc::make_mut(l).iter_mut().for_each(|l| {
@@ -888,6 +954,11 @@ fn add_filter_as(cat: &Catalog, plan: Plan, pred: Expr, index: bool) -> Plan {
                         !f.is_empty()
                     })
                 });
+            }
+            // (Taken out here, all there was: the scan is as one whose policies ask nothing. An empty list that comes of anything
+            // else is one that was lost, `police`.)
+            if had && !has_conditions(&s) {
+                s.policed = crate::sql::plan::Policed::Free;
             }
             let classed = ec_scan_constants(cat, &mut all, &mut s.secured);
             // (After the last step that puts in, takes out or replaces a condition: policies of several
@@ -3842,8 +3913,8 @@ fn first_out_of_level<'e>(cat: &Catalog, levels: &[usize], quals: &'e [Expr]) ->
 
 /// Whether scan `s` lets no condition see a row before the quals of the lower security levels passed it:
 /// it has every level's quals, they ascend but for leakproof ones, and what finds its rows (an index's
-/// conditions, a bitmap's) is of the lowest level or leakproof. Checked of every scan of a finished plan
-/// (`vet`), and as it is opened in a build with debug assertions, where the error shows the condition.
+/// conditions, a bitmap's) is of the lowest level or leakproof. Checked of every scan of a finished plan, and
+/// of each as it is opened (`vet`). With debug assertions the error shows the condition.
 pub(crate) fn check_security_order(cat: &Catalog, s: &ScanPlan) -> crate::error::Result<()> {
     use crate::sql::plan::{Access, BitmapQual, IndexQual};
     let Some(secured) = &s.secured else { return Ok(()) };

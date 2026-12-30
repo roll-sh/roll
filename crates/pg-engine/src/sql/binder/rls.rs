@@ -148,13 +148,27 @@ impl Binder<'_, '_> {
         })
     }
 
+    /// What came of `rls_using`'s asking for `t`'s policies (`optimize::police`).
+    pub(crate) fn rls_answer(&self, t: &Table, levels: Option<&[Expr]>) -> crate::sql::plan::Policed {
+        use crate::sql::plan::Policed;
+        match levels {
+            Some(l) if super::optimize::policies_ask(l) => Policed::Listed,
+            None if t.rls && self.only_analyzed() => Policed::Analyzed,
+            _ => Policed::Free,
+        }
+    }
+
+    /// Policies aren't part of a query's dependencies, nor of a query only analyzed (a view's: the rewriter adds them when it
+    /// runs).
+    fn only_analyzed(&self) -> bool {
+        self.deps.is_some() || self.unplanned || self.following
+    }
+
     /// add_security_quals: what rows of `t` a `cmd` may see, a security level each: the restrictive
     /// policies' quals, then the permissive ones' together (None when RLS doesn't apply). `also`: those of
     /// another command too, the same ones once (list_append_unique).
     pub(crate) fn rls_using(&mut self, t: &Arc<Table>, cmd: char, also: Option<char>) -> Result<Option<Vec<Expr>>> {
-        // Policies aren't part of a query's dependencies, nor of a query only analyzed (a
-        // view's: the rewriter adds them when it runs).
-        if self.deps.is_some() || self.unplanned || self.following || !self.rls_enabled(t)? {
+        if self.only_analyzed() || !self.rls_enabled(t)? {
             return Ok(None);
         }
         // (The statement's own quals now sit above a security level.)

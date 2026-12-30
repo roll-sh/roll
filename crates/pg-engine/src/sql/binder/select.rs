@@ -5235,6 +5235,7 @@ impl Binder<'_, '_> {
                     est: Default::default(),
                     probed: Default::default(),
                     vetted: Default::default(),
+                    policed: Default::default(),
                 };
                 let mut scan = scan;
                 if !colnames.is_empty() {
@@ -5272,9 +5273,12 @@ impl Binder<'_, '_> {
                     Some(_) => (super::rls::UPDATE, Some(super::rls::SELECT)),
                     None => (super::rls::SELECT, None),
                 };
-                if let Some(levels) = self.rls_using(&t, cmd, also)? {
+                let levels = self.rls_using(&t, cmd, also)?;
+                let answer = self.rls_answer(&t, levels.as_deref());
+                if let Some(levels) = levels {
                     plan = super::optimize::add_rls_filter(&self.cat, plan, levels);
                 }
+                super::optimize::police(&mut plan, answer, super::optimize::Of::Item);
                 Ok((plan, rel))
             }
             Relation::View(v) => {
@@ -5355,6 +5359,8 @@ impl Binder<'_, '_> {
                             est: Default::default(),
                             probed: Default::default(),
                             vetted: Default::default(),
+                            // (A materialized view has no policies.)
+                            policed: crate::sql::plan::Policed::Free,
                         }))
                     }
                     None if self.deparse || self.view_stack.contains(&v.oid) => {

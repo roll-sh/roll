@@ -9593,8 +9593,10 @@ impl Node for ScanNode {
     }
 
     fn restart(&mut self, ctx: &ExecCtx) -> Result<()> {
-        // `open_scan`'s check, then its ranges and binding (`rescan_index`'s).
+        // `open_scan`'s checks, then its ranges and binding (`rescan_index`'s).
         let s: &ScanPlan = &self.plan;
+        // (Another plan than the one it was opened with, `adopt`.)
+        crate::sql::vet::scanned(s, ctx)?;
         // (The catalog by reference: a count every session's statements write.)
         if let Some(name) = ctx.with_catalog(|cat| cat.views.get(&s.table.oid).filter(|v| !v.populated).map(|v| v.name.clone())) {
             return Err(Error::new(

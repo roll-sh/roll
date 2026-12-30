@@ -50759,5 +50759,13 @@ sub-select, a UNION or a WITH, whose levels are planned as they are bound (`Step
 - **With debug assertions a scan that opens without a `vet` having seen it is an error**: a place that makes plans and forgets to ask shows in any test that goes there.
 - **A policy's condition with a sub-select has to be there too.** It was let pass when it wasn't found as it was given; `same_clause` knows it by what it asks. It is never a hash key (`exists_hashed_from`).
 - The error names the table alone; the condition only with debug assertions: what a policy asks isn't told to who is held by it.
-- Not looked at: a security_barrier view that is read: its conditions are below a `Barrier` and the statement's own stay above it (those of one written through are in the scan's levels, and are looked at); the order inside a `Filter` above a join; a scan whose `secured` list was lost.
+- Not looked at: a security_barrier view that is read: its conditions are below a `Barrier` and the statement's own stay above it (those of one written through are in the scan's levels, and are looked at); the order inside a `Filter` above a join.
 - Tests: `sql/vet_tests.rs` gives the check scans as a fault of the planner would leave them.
+
+## A scan says what came of asking for its table's policies (agent 368, cand/a368-66b, 2026-12-30)
+
+`ScanPlan::policed`: `Unasked`, how a scan is made; `Free`, no policy holds who reads, or what they ask is always true (`reduce_null_tests` takes out the last condition: said there); `Listed`, there are some, and the scan has their list (`ScanPlan::secured`), with something in it; `Analyzed`, the statement is only analyzed. `vet` and `scanned` refuse anything else than `Free` or a whole `Listed`, in every build alike, a member's scan as its parent's; `Analyzed` is planned and never read.
+It is said right after `rls_using` (`Binder::rls_answer`, `optimize::police`) by the four places that make a table's scan: a FROM item's, for all the scans of it; UPDATE's, DELETE's and MERGE's, for the target's alone (`Of::Target`, the scans with the row's key): the FROM items beside it answer for themselves. A new place that makes scans has to say it too, whatever the table.
+`Perms::rels` wouldn't do: it says who reads what, not whether the policies ask anything (`USING (true)` rightly leaves no list). Not told: a scan that lost some of its conditions from the filter and the list alike.
+Also: a scroll cursor that takes a scan's conditions off to ask them above it checks the scan first in every build (`session/cursor.rs`), and kept nodes that take another plan's scan in check it as they start again (`ScanNode::restart`).
+**Run `vet_tests.rs` and `wrong_plan_tests.rs` on a build without debug assertions too** (`--profile verify`): what only an assertion refuses looks refused everywhere else. A fault is tried on a table, a partition and a child, read and written, as the target and beside it.

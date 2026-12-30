@@ -16,7 +16,7 @@ use crate::exec::ExecCtx;
 use crate::sql::expr::{DomainCoerce, Expr};
 use crate::sql::nodeexprs::{Held, each_expr};
 use crate::sql::plan::{
-    AggCall, Asked, BoundIndex, BoundTrigger, ConflictAction, DeleteMember, DeletePlan, InsertPlan, LeafExtra, MergeAction, MergeCmd, MergeMember, MergePlan,
+    Policed, AggCall, Asked, BoundIndex, BoundTrigger, ConflictAction, DeleteMember, DeletePlan, InsertPlan, LeafExtra, MergeAction, MergeCmd, MergeMember, MergePlan,
     OnConflict, PartLeaf, PartRouting, Plan, RlsCheck, ScanPlan, SrfCall, TableRules, UpdateMember, UpdatePlan, UserAgg,
 };
 use std::collections::HashSet;
@@ -25,7 +25,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 #[cfg(test)]
 #[path = "vet_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 /// Every scan of `plan`: the statement fails, before it reads a row, for one that may show what a policy hides.
 ///
@@ -76,23 +76,39 @@ pub(crate) fn opened(p: &Plan, ctx: &ExecCtx) -> Result<()> {
 /// Scan `s`, which a run is about to read.
 #[inline]
 pub(crate) fn scanned(s: &ScanPlan, ctx: &ExecCtx) -> Result<()> {
-    if s.secured.is_none() || s.vetted.sound.load(Relaxed) {
+    if s.policed == Policed::Free && s.secured.is_none() || s.vetted.sound.load(Relaxed) {
         return Ok(());
     }
     scanned_first(s, ctx)
 }
 
+/// Scan `s` asks its policies' conditions, before the others, and it is known that it has all of them.
+/// `runs`: it is about to be read, not only planned. (The same in every build: what only one with assertions refuses, no test of
+/// it shows the others letting by.)
+fn asks_its_policies(s: &ScanPlan, runs: bool, ctx: &ExecCtx) -> Result<()> {
+    // (Without its list it looks like one of a table without policies.)
+    let known = match s.policed {
+        Policed::Listed => crate::sql::binder::optimize::has_conditions(s),
+        Policed::Free => true,
+        Policed::Analyzed => !runs,
+        Policed::Unasked => false,
+    };
+    if !known {
+        return Err(crate::error::internal(format!("a scan of {} doesn't know its row security", s.table.name)));
+    }
+    if s.secured.is_some() { crate::sql::binder::optimize::check_security_order(&ctx.catalog(), s) } else { Ok(()) }
+}
+
 #[cold]
 fn scanned_first(s: &ScanPlan, ctx: &ExecCtx) -> Result<()> {
     #[cfg(debug_assertions)]
-    if !s.vetted.seen.load(Relaxed) {
+    if s.secured.is_some() && !s.vetted.seen.load(Relaxed) {
         return Err(crate::error::internal(format!("a scan of {} under row security runs that wasn't looked at before", s.table.name)));
     }
+    #[cfg(not(test))]
+    asks_its_policies(s, true, ctx)?;
     #[cfg(test)]
-    let faulty = tests::fault_as_opened(s);
-    #[cfg(test)]
-    let s = &faulty;
-    crate::sql::binder::optimize::check_security_order(&ctx.catalog(), s)?;
+    asks_its_policies(&tests::fault_as_opened(s), true, ctx)?;
     s.vetted.sound.store(true, Relaxed);
     Ok(())
 }
@@ -132,13 +148,11 @@ impl<'a, 'c> Vet<'a, 'c> {
     }
 
     fn node(&mut self, p: &Plan) -> Result<()> {
-        if let Plan::Scan(s) = p
-            && s.secured.is_some()
-        {
+        if let Plan::Scan(s) = p {
             s.vetted.seen.store(true, Relaxed);
             #[cfg(test)]
             let s = &tests::fault(s, self.other_tree);
-            crate::sql::binder::optimize::check_security_order(&self.ctx.catalog(), s)?;
+            asks_its_policies(s, false, self.ctx)?;
         }
         let mut plans: Vec<Arc<Plan>> = Vec::new();
         each_expr(p, Held::Run, &mut |e| plans_in(e, &mut plans));

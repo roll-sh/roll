@@ -8,7 +8,7 @@ use crate::types::Value;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// The scan the check is given in place of `s`, as a fault of the planner would leave it: of a table `lost..` without its
-/// conditions, of one `turned..` with them the other way round. `.._tree`: in a join's other tree alone; `.._later`: once
+/// conditions, of one `unlisted..` without the list of them too, of one `turned..` with them the other way round. `.._tree`: in a join's other tree alone; `.._later`: once
 /// `LATER` is set; `.._const`: in a plan over constants alone (a custom one).
 static LATER: AtomicBool = AtomicBool::new(false);
 
@@ -21,6 +21,15 @@ pub(super) fn fault(s: &ScanPlan, other_tree: bool) -> ScanPlan {
     s.filter.iter().for_each(|f| f.walk(&mut |x| around |= matches!(x, Expr::Outer(..) | Expr::Param(..))));
     if s.table.name.ends_with("_const") && around {
         return s;
+    }
+    if s.table.name.starts_with("unlisted") {
+        (s.filter, s.secured) = (None, None);
+    }
+    if s.table.name.starts_with("emptied") {
+        (s.filter, s.secured) = (None, Some(Default::default()));
+    }
+    if s.table.name.starts_with("hollow") {
+        (s.filter, s.secured) = (None, Some(std::sync::Arc::new(vec![Vec::new()])));
     }
     if s.table.name.starts_with("lost") {
         s.filter = None;
@@ -35,10 +44,25 @@ pub(super) fn fault(s: &ScanPlan, other_tree: bool) -> ScanPlan {
 /// The scan `scanned` is given in place of `s`: of a table `opened..`, whose fault `vet` isn't shown, without its conditions.
 pub(super) fn fault_as_opened(s: &ScanPlan) -> ScanPlan {
     let mut s = s.clone();
-    if s.table.name.starts_with("opened") {
+    if s.table.name.starts_with("opened") && (!s.table.name.ends_with("_later") || LATER.load(Relaxed)) {
         s.filter = None;
     }
+    if s.table.name.starts_with("opened_unlisted") {
+        s.secured = None;
+    }
     s
+}
+
+/// As the binder says what came of asking for scan `s`'s policies: of a table `unbound..` it has lost them by then, `emptied..` with
+/// their list there, and nobody says it of one `forgotten..` (a new place that makes scans; true: nothing is said).
+pub(crate) fn fault_as_asked(s: &mut ScanPlan) -> bool {
+    if s.table.name.starts_with("unbound") {
+        (s.filter, s.secured) = (None, None);
+    }
+    if s.table.name.starts_with("unbound_empty") {
+        s.secured = Some(Default::default());
+    }
+    s.table.name.starts_with("forgotten")
 }
 
 fn run(s: &mut Session, sql: &str) -> String {
@@ -77,6 +101,10 @@ fn with_engine(f: impl FnOnce(&Engine, &mut Session)) {
         ("lost_later", "x < 3"),
         ("lost_const", "x < 3"),
         ("opened", "x < 3"),
+        ("unlisted", "x < 3"),
+        ("opened_unlisted", "x < 3"),
+        ("opened_later", "x < 3"),
+        ("always", "true"),
     ] {
         s.query(&format!(
             "CREATE TABLE {t} (id int PRIMARY KEY, x int); INSERT INTO {t} SELECT i, i FROM generate_series(1, 5) i;
@@ -92,6 +120,7 @@ fn with_engine(f: impl FnOnce(&Engine, &mut Session)) {
 }
 
 const LOST: &str = "a row security condition of ";
+const UNLISTED: &str = "doesn't know its row security";
 const TURNED: &str = "a condition of ";
 
 #[test]
@@ -247,7 +276,7 @@ fn let_through(s: &mut Session, t: &str, q: &[String]) -> Vec<String> {
     for q in q {
         s.query("BEGIN; SAVEPOINT a; SET LOCAL ROLE held").unwrap();
         let got = run(s, q);
-        if got.starts_with(LOST) {
+        if got.starts_with(LOST) || got.ends_with(UNLISTED) {
             s.query("ROLLBACK TO a").unwrap();
         } else {
             out.push(format!("{q}: {got}"));
@@ -260,6 +289,126 @@ fn let_through(s: &mut Session, t: &str, q: &[String]) -> Vec<String> {
         s.query("ROLLBACK").unwrap();
     }
     out
+}
+
+/// A scan that has lost its policies' conditions and the list of them is no scan of a table without policies.
+#[test]
+fn a_scan_without_its_list_is_not_read() {
+    with(|s| {
+        for t in ["unlisted", "opened_unlisted"] {
+            let mut q = elsewhere(s, t);
+            q.extend(["SELECT * FROM @", "SELECT count(*) FROM @ WHERE seen(id)", "SELECT count(*) FROM fine JOIN @ USING (id)", "UPDATE @ SET x = 0", "DELETE FROM @", "SELECT * FROM @ FOR UPDATE"].map(|q| q.replace('@', t)));
+            let bad = let_through(s, t, &q);
+            assert!(bad.is_empty(), "{bad:#?}");
+        }
+        // (Of a column that is never NULL: the planner takes the condition out, on a member as on its parent, with a view's beside it.)
+        s.query(
+            "RESET ROLE; CREATE TABLE sure (id int NOT NULL, x int) PARTITION BY RANGE (id); CREATE TABLE sure_1 PARTITION OF sure FOR VALUES FROM (0) TO (3); CREATE TABLE sure_2 PARTITION OF sure DEFAULT;
+             INSERT INTO sure SELECT i, i FROM generate_series(1, 5) i; ALTER TABLE sure ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON sure USING (id IS NOT NULL); CREATE POLICY q ON sure AS RESTRICTIVE USING (id IS NOT NULL);
+             CREATE TABLE both_ways (id int NOT NULL, x int); INSERT INTO both_ways SELECT i, i FROM generate_series(1, 5) i; ALTER TABLE both_ways ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON both_ways USING (id IS NOT NULL);
+             CREATE POLICY q ON both_ways AS RESTRICTIVE USING (x < 3); CREATE VIEW over_sure WITH (security_barrier, security_invoker) AS SELECT * FROM sure WHERE x < 4; GRANT ALL ON sure, both_ways, over_sure TO held; SET ROLE held",
+        )
+        .unwrap();
+        for (q, n) in [
+            ("SELECT count(*)::text FROM sure WHERE seen(id)", "5"),
+            ("SELECT count(*)::text FROM sure a JOIN sure b USING (id)", "5"),
+            ("SELECT count(*)::text FROM both_ways WHERE seen(id)", "2"),
+            ("SELECT count(*)::text FROM over_sure WHERE seen(id)", "3"),
+            ("WITH d AS (UPDATE over_sure SET x = x RETURNING 1) SELECT count(*)::text FROM d", "3"),
+            ("WITH d AS (UPDATE both_ways SET x = x RETURNING 1) SELECT count(*)::text FROM d", "2"),
+            ("WITH d AS (UPDATE sure SET x = x RETURNING 1) SELECT count(*)::text FROM d", "5"),
+            ("WITH d AS (DELETE FROM sure USING both_ways b WHERE b.id = sure.id RETURNING 1) SELECT count(*)::text FROM d", "2"),
+        ] {
+            assert_eq!(run(s, q), n, "{q}");
+        }
+        s.query("RESET ROLE").unwrap();
+        // (The conditions of a security barrier view that a statement or a rule writes through are on its table's scan, asked for or not.)
+        s.query(
+            "RESET ROLE; CREATE TABLE note (x int); CREATE TABLE opened_unlisted_base AS SELECT * FROM fine; CREATE TABLE ruled AS SELECT * FROM fine; CREATE RULE d AS ON DELETE TO ruled DO INSTEAD INSERT INTO note VALUES (old.x);
+             CREATE VIEW over_ruled WITH (security_barrier) AS SELECT * FROM ruled WHERE x < 3; CREATE VIEW over_base WITH (security_barrier) AS SELECT * FROM opened_unlisted_base WHERE x < 3;
+             CREATE TABLE unlisted_ruled AS SELECT * FROM fine; CREATE RULE d AS ON DELETE TO unlisted_ruled DO INSTEAD INSERT INTO note VALUES (old.x); CREATE VIEW over_unlisted WITH (security_barrier) AS SELECT * FROM unlisted_ruled WHERE x < 3",
+        )
+        .unwrap();
+        s.query("DELETE FROM over_ruled WHERE seen(id)").unwrap();
+        assert_eq!(run(s, "SELECT count(*)::text FROM note"), "2");
+        for q in ["DELETE FROM over_unlisted WHERE seen(id)", "DELETE FROM over_base WHERE seen(id)", "UPDATE over_base SET x = 1 FROM fine WHERE fine.id = over_base.id AND seen(over_base.id)"] {
+            let got = run(s, q);
+            assert!(got.ends_with(UNLISTED), "{q}: {got}");
+        }
+        // (A policy that is always true asks nothing; nor does any of who isn't held by them.)
+        assert_eq!(run(s, "SELECT count(*)::text FROM unlisted WHERE seen(id)"), "5");
+        s.query("SET ROLE held").unwrap();
+        for q in ["SELECT count(*)::text FROM always WHERE seen(id)", "WITH d AS (DELETE FROM always WHERE seen(id) RETURNING id) SELECT count(*)::text FROM d"] {
+            assert_eq!(run(s, q), "5", "{q}");
+        }
+    });
+}
+
+/// However a scan lost its policies, and whether they are its table's own or those of the one it is a partition or child of (whose
+/// members say nothing of them): it is not read and nothing is written by it. RUN THIS WITHOUT DEBUG ASSERTIONS TOO.
+#[test]
+fn a_scan_without_policies_runs_in_no_build() {
+    with(|s| {
+        for t in ["ok", "lost", "unlisted", "emptied", "hollow", "opened_unlisted", "unbound", "unbound_empty", "forgotten"] {
+            for (shape, make) in [
+                ("own", "CREATE TABLE @ (id int, x int)"),
+                ("part", "CREATE TABLE @ (id int, x int) PARTITION BY RANGE (id); CREATE TABLE @_1 PARTITION OF @ FOR VALUES FROM (0) TO (3); CREATE TABLE @_2 (x int, gone int, id int); ALTER TABLE @_2 DROP gone; ALTER TABLE @ ATTACH PARTITION @_2 DEFAULT"),
+                ("child", "CREATE TABLE @ (id int, x int); CREATE TABLE @_1 () INHERITS (@)"),
+            ] {
+                let name = format!("{t}_{shape}");
+                let fill = if shape == "child" { "INSERT INTO @ SELECT i, i FROM generate_series(1, 2) i; INSERT INTO @_1 SELECT i, i FROM generate_series(3, 10) i" } else { "INSERT INTO @ SELECT i, i FROM generate_series(1, 10) i" };
+                s.query(&format!("{make}; {fill}; ALTER TABLE @ ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON @ USING (x <= 3); GRANT ALL ON @ TO held; ANALYZE @").replace('@', &name)).unwrap();
+                let state = format!("SELECT (SELECT array_agg(x ORDER BY id) FROM {name})::text || (SELECT array_agg(x ORDER BY id) FROM fine)::text");
+                let was = run(s, &state);
+                let mut bad = Vec::new();
+                for (q, right) in [
+                    ("SELECT count(*)::text FROM @", "3"),
+                    ("SELECT count(*)::text FROM @ WHERE id > 1", "2"),
+                    ("SELECT count(*)::text FROM fine JOIN @ USING (id)", "3"),
+                    ("SELECT count(*)::text FROM fine WHERE EXISTS (SELECT 1 FROM @ t WHERE t.id = fine.id)", "3"),
+                    ("WITH d AS (UPDATE @ SET x = 1 RETURNING 1) SELECT count(*)::text FROM d", "3"),
+                    ("WITH d AS (DELETE FROM @ RETURNING 1) SELECT count(*)::text FROM d", "3"),
+                    ("WITH d AS (UPDATE fine SET x = 0 FROM @ t WHERE t.id = fine.id RETURNING 1) SELECT count(*)::text FROM d", "3"),
+                    ("WITH d AS (DELETE FROM fine USING @ t WHERE t.id = fine.id RETURNING 1) SELECT count(*)::text FROM d", "3"),
+                    ("WITH d AS (DELETE FROM fine USING fine f JOIN @ t USING (id) WHERE t.id = fine.id RETURNING 1) SELECT count(*)::text FROM d", "3"),
+                    ("WITH d AS (DELETE FROM @ USING fine WHERE fine.id = @.id RETURNING 1) SELECT count(*)::text FROM d", "3"),
+                    ("WITH d AS (MERGE INTO @ t USING fine f ON f.id = t.id WHEN MATCHED THEN DELETE RETURNING 1) SELECT count(*)::text FROM d", "3"),
+                    ("WITH d AS (MERGE INTO fine f USING @ t ON f.id = t.id WHEN MATCHED THEN DELETE RETURNING 1) SELECT count(*)::text FROM d", "3"),
+                ] {
+                    let q = q.replace('@', &name);
+                    s.query("BEGIN; SAVEPOINT a; SET LOCAL ROLE held").unwrap();
+                    let got = run(s, &q);
+                    let refused = got.starts_with(LOST) || got.ends_with(UNLISTED);
+                    if refused {
+                        s.query("ROLLBACK TO a").unwrap();
+                    }
+                    s.query("RESET ROLE").unwrap();
+                    if if t == "ok" { got != right } else { !refused || run(s, &state) != was } {
+                        bad.push(format!("{q}: {got}"));
+                    }
+                    s.query("ROLLBACK").unwrap();
+                }
+                assert!(bad.is_empty(), "{bad:#?}");
+            }
+        }
+    });
+}
+
+/// A plan of a statement only analyzed, whose policies nobody asked for, is made and doesn't run.
+#[test]
+fn a_plan_only_analyzed_does_not_run() {
+    with(|s| {
+        s.query("SET ROLE held").unwrap();
+        s.with_ctx(&[], |ctx| {
+            let n = crate::sql::parse::parse("SELECT * FROM opened_later")?.remove(0).stmt.expect("a statement");
+            let mut b = crate::sql::binder::Binder::new(ctx, Vec::new());
+            b.unplanned = true;
+            let plan = b.bind_statement(&n)?.plan;
+            assert!(crate::exec::collect(&plan, ctx, None).is_err_and(|e| e.message.ends_with(UNLISTED)));
+            Ok(())
+        })
+        .unwrap();
+    });
 }
 
 #[test]
@@ -303,6 +452,8 @@ fn a_faulty_scan_is_not_read() {
                 "DELETE FROM opened",
                 "SELECT * FROM opened FOR UPDATE",
                 "DECLARE c SCROLL CURSOR FOR SELECT * FROM opened; FETCH LAST FROM c",
+                // (A condition that can't be asked twice is asked above the scan: `session::cursor`.)
+                "DECLARE c SCROLL CURSOR FOR SELECT * FROM opened WHERE seen(id); FETCH LAST FROM c",
             ]
             .map(String::from),
         );
@@ -406,6 +557,14 @@ fn a_changed_plan_is_told() {
             let Access::Index { quals, .. } = &mut by.access else { panic!("no index scan: {:?}", by.access) };
             quals.push(IndexQual { orig: leaky.clone(), ..quals[0].clone() });
             assert!(told(by), "an index condition");
+            // A copy of a scan that was found right is changed: it is asked anew.
+            let sound = plan("SELECT * FROM big WHERE id = 7")?;
+            super::vet(&sound, ctx)?;
+            let Plan::Scan(by) = &(match sound { Plan::Project { input, .. } => (*input).clone(), p => p }) else { panic!("a scan") };
+            super::scanned(by, ctx)?;
+            let mut copy = by.clone();
+            copy.filter = None;
+            assert!(super::scanned(&copy, ctx).is_err(), "a copy");
             // Under row security by a policy that isn't on the scan, nothing that can leak is.
             let mut bare = scan(&mut plan("SELECT * FROM fine WHERE id < 3")?).clone();
             bare.secured = Some(Arc::new(Vec::new()));
@@ -453,28 +612,32 @@ fn a_changed_plan_is_told() {
 /// A driver's prepared statement: its plan for other values is the one before with its scan chosen again (`Analyzed::rechosen`).
 #[test]
 fn a_scan_chosen_again_is_looked_at() {
-    with(|s| {
-        s.query("SET ROLE held; SET plan_cache_mode = force_custom_plan").unwrap();
-        s.parse_message("w", "SELECT x FROM lost_later WHERE id > $1 AND id < 9", &[]).unwrap();
-        s.sync().unwrap();
-        let ask = |s: &mut Session, i: i32| {
-            let r = s
-                .bind_message("", "w", vec![Some(i.to_string().into_bytes())], &[], Vec::new(), false)
-                .and_then(|_| s.execute_portal("", 0))
-                .map(|r| if let crate::session::Outcome::Done(q) = r.0 { q.rows.len() } else { panic!("no rows") });
+    // (The fault is shown to `vet`; to `scanned` alone, as the nodes kept from the run before take the new scan in.)
+    for t in ["lost_later", "opened_later"] {
+        LATER.store(false, Relaxed);
+        with(|s| {
+            s.query("SET ROLE held; SET plan_cache_mode = force_custom_plan; SET enable_seqscan = off; SET enable_bitmapscan = off").unwrap();
+            s.parse_message("w", &format!("SELECT x FROM {t} WHERE id > $1 AND id < 9"), &[]).unwrap();
             s.sync().unwrap();
-            r.map_err(|e| e.message.clone())
-        };
-        for _ in 0..4 {
-            assert_eq!([ask(s, 0), ask(s, 1)], [Ok(2), Ok(1)]);
-        }
-        assert!(s.rechosen_custom_uses() > 0, "no scan was chosen again");
-        LATER.store(true, Relaxed);
-        for i in [2, 0, 1, 0] {
-            let got = ask(s, i);
-            assert!(matches!(&got, Err(e) if e.starts_with(LOST)), "{i}: {got:?}");
-        }
-    });
+            let ask = |s: &mut Session, i: i32| {
+                let r = s
+                    .bind_message("", "w", vec![Some(i.to_string().into_bytes())], &[], Vec::new(), false)
+                    .and_then(|_| s.execute_portal("", 0))
+                    .map(|r| if let crate::session::Outcome::Done(q) = r.0 { q.rows.len() } else { panic!("no rows") });
+                s.sync().unwrap();
+                r.map_err(|e| e.message.clone())
+            };
+            for _ in 0..4 {
+                assert_eq!([ask(s, 0), ask(s, 1)], [Ok(2), Ok(1)]);
+            }
+            assert!(s.rechosen_custom_uses() > 0, "no scan was chosen again");
+            LATER.store(true, Relaxed);
+            for i in [2, 0, 1, 0] {
+                let got = ask(s, i);
+                assert!(matches!(&got, Err(e) if e.starts_with(LOST)), "{t} {i}: {got:?}");
+            }
+        });
+    }
 }
 
 /// The tree a grouping may read in place of the join's own is looked at too, whichever this run takes.

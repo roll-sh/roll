@@ -2677,6 +2677,7 @@ impl Binder<'_, '_> {
                     est: Default::default(),
                     probed: Default::default(),
                     vetted: Default::default(),
+                    policed: Default::default(),
                 };
                 let mut scan = scan;
                 if self.dml_inh {
@@ -3007,6 +3008,7 @@ impl Binder<'_, '_> {
                     est: Default::default(),
                     probed: Default::default(),
                     vetted: Default::default(),
+                    policed: Default::default(),
                 };
                 if inh {
                     // (Through a view: its relation's name in the view, not the MERGE's
@@ -3034,11 +3036,14 @@ impl Binder<'_, '_> {
         }
         let rls = self.as_target_role(view, |b| b.rls_enabled(t))?;
         self.rls_sys = self.want_sys.then_some(n + 1);
+        let mut answer = self.rls_answer(t, None);
         if rls && reads && let Some(q) = self.as_target_role(view, |b| b.rls_using(t, super::rls::SELECT, None))? {
             // Rows the user can't see never match. (Ahead of a view's quals.)
             visible = also(Some(Expr::And(q.clone())), visible);
+            answer = self.rls_answer(t, Some(&q));
             tp = super::optimize::add_security_filter(&self.cat, tp, q);
         }
+        super::optimize::police(&mut tp, answer, super::optimize::Of::Target);
         let nt = super::optimize::width(&tp);
         let trel = Scope { rels: vec![trel] }.shifted(off).rels.pop().unwrap();
         let mut full = sscope.clone();
@@ -3530,13 +3535,16 @@ impl Binder<'_, '_> {
             let mut recheck = recheck;
             source = self.as_target_role(view.as_ref(), |b| {
                 use super::rls::{SELECT, UPDATE};
-                let Some(levels) = b.rls_using(&t, UPDATE, reads.then_some(SELECT))? else { return Ok(source) };
+                let Some(levels) = b.rls_using(&t, UPDATE, reads.then_some(SELECT))? else {
+                    return Ok(super::optimize::policed(source, b.rls_answer(&t, None), super::optimize::Of::Target));
+                };
                 b.rls_checks(&t, UPDATE, false, false, &mut rules.rls_checks)?;
                 if reads {
                     b.rls_checks(&t, SELECT, true, false, &mut rules.rls_checks)?;
                 }
                 recheck.secure.splice(0..0, levels.iter().cloned());
-                Ok(super::optimize::add_security_filter(&b.cat, source, levels))
+                let answer = b.rls_answer(&t, Some(&levels));
+                Ok(super::optimize::policed(super::optimize::add_security_filter(&b.cat, source, levels), answer, super::optimize::Of::Target))
             })?;
             let mut members = Vec::new();
             let mut route = None;
@@ -3657,9 +3665,12 @@ impl Binder<'_, '_> {
             self.rls_sys = self.want_sys.then_some(t.columns.len() + 1);
             let reads = self.reads_target();
             source = self.as_target_role(view.as_ref(), |b| {
-                let Some(levels) = b.rls_using(&t, super::rls::DELETE, reads.then_some(super::rls::SELECT))? else { return Ok(source) };
+                let Some(levels) = b.rls_using(&t, super::rls::DELETE, reads.then_some(super::rls::SELECT))? else {
+                    return Ok(super::optimize::policed(source, b.rls_answer(&t, None), super::optimize::Of::Target));
+                };
                 recheck.secure.splice(0..0, levels.iter().cloned());
-                Ok(super::optimize::add_security_filter(&b.cat, source, levels))
+                let answer = b.rls_answer(&t, Some(&levels));
+                Ok(super::optimize::policed(super::optimize::add_security_filter(&b.cat, source, levels), answer, super::optimize::Of::Target))
             })?;
             let indexes = self.bound_indexes(&t)?;
             let triggers = self.bound_triggers(&t)?;
