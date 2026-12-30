@@ -91,6 +91,9 @@ minutes, and a database goes from a node of the new one to a node of the old one
 database, or takes it for damaged. It concerns whatever is stored: the log's segments and manifests, `sqlite-store`'s layers, `kv-store`'s tables, and roll mysql's
 own records in them. There is no such test yet (2026-12-30). A trial with our own databases can go on without it.
 
+**Of roll mysql's databases from before:** look in roll's own test databases for indexes, generated columns and partitions over an expression that makes a text of a
+DOUBLE or FLOAT, and rebuild them. 1d842a2210 and 2ac21f22f9 changed those texts, so what is stored there may not be found by today's.
+
 ## The certificate
 
 `*.sqlite.<region>.<domain>` and `*.mysql.<region>.<domain>` are a certificate of their own (`databases` in
