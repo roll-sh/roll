@@ -120,7 +120,11 @@ impl ClusterConfig {
             remote_cache_ttl: ms(1000),
             forward_buffer: 4 << 20,
             keep: 48 << 20,
+            // One that waits holds about 37 KB (measured: a visitor of an app and their connection, in a debug build), so 2,000 hold 75 MB, and
+            // 12 MB more with the bodies visitors may have kept (`keep::Room`). While the backend is away, that many do wait.
             waits: 2000,
+            // A quarter, so that one key that has no owner leaves room for the others. A move leaves a key without one for up to about 2 s:
+            // that's 250 requests a second for it.
             waits_for_one: 500,
             connect_timeout: ms(2000),
             max_retry_wait: ms(1000),

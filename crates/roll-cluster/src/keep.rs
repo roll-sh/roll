@@ -22,6 +22,8 @@ const SMALL: usize = 64 << 10;
 pub(crate) struct Room {
     all: Arc<Semaphore>,
     large: Arc<Semaphore>,
+    /// A quarter: 12 MB of the 48 are 6 KB for each of the 2,000 that may wait ([`crate::ClusterConfig::waits`]), which most of what a
+    /// browser sends fits in, and three quarters stay for roll's customers' own requests, whoever visits their apps.
     visitors: Arc<Semaphore>,
 }
 
