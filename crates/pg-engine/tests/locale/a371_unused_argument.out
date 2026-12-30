@@ -141,6 +141,64 @@ x | "C"
 y | "en-US-x-icu"
 -- SELECT 2
 
+> CREATE DOMAIN dc AS text COLLATE "C"
+-- CREATE DOMAIN
+
+> CREATE DOMAIN du AS text COLLATE "en-US-x-icu"
+-- CREATE DOMAIN
+
+> CREATE FUNCTION up(a text, b text) RETURNS text LANGUAGE sql IMMUTABLE AS 'SELECT CASE WHEN $1 IS NULL THEN $2 ELSE upper($1) END'
+-- CREATE FUNCTION
+
+> CREATE TABLE m1 AS SELECT one(u, c) z, k FROM t ORDER BY k
+-- SELECT 2
+
+> CREATE TABLE m2 AS SELECT one(u, c) z FROM t LIMIT 1
+-- SELECT 1
+
+> CREATE TABLE m3 AS SELECT k, one(u, c) z FROM t ORDER BY n
+-- SELECT 2
+
+> CREATE TABLE m4 AS SELECT z FROM (SELECT one(u, c) z FROM t LIMIT 5) s
+-- SELECT 2
+
+> CREATE TABLE m5 AS SELECT two(c::dc, u::du) z, one(one(u, c), c) y, up(u, c) x FROM t
+-- SELECT 2
+
+> CREATE TABLE m6 AS SELECT one(max(u), max(c)) z FROM t GROUP BY k
+-- SELECT 2
+
+> CREATE TABLE m7 AS SELECT row_number() OVER () k, one(a.u, b.c) z FROM t a LEFT JOIN t b USING (k) ORDER BY a.k
+-- SELECT 2
+
+> SELECT one(u, replace(c, u, 'x')) z INTO m8 FROM t
+-- SELECT 2
+
+> SELECT attrelid::regclass, attname, attcollation::regcollation, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid::regclass::text ~ '^m[0-9]$' AND attnum > 0 ORDER BY attrelid::regclass::text COLLATE "C", attnum
+attrelid:regclass | attname:name | attcollation:4191 | format_type:text
+m1 | z | "en-US-x-icu" | text
+m1 | k | - | integer
+m2 | z | "en-US-x-icu" | text
+m3 | k | - | integer
+m3 | z | "en-US-x-icu" | text
+m4 | z | "en-US-x-icu" | text
+m5 | z | "en-US-x-icu" | text
+m5 | y | "en-US-x-icu" | text
+m5 | x | "default" | text
+m6 | z | "en-US-x-icu" | text
+m7 | k | - | bigint
+m7 | z | "en-US-x-icu" | text
+m8 | z | "en-US-x-icu" | text
+-- SELECT 13
+
+> CREATE TABLE unmade AS SELECT c z FROM t UNION ALL SELECT u FROM t
+ERROR 42P22: no collation was derived for column "z" with collatable type text
+HINT: Use the COLLATE clause to set the collation explicitly.
+
+> CREATE TABLE unmade AS SELECT CASE WHEN k = 1 THEN one(c, u) ELSE coalesce(u, c) END z FROM t ORDER BY k LIMIT 1
+ERROR 42P22: no collation was derived for column "z" with collatable type text
+HINT: Use the COLLATE clause to set the collation explicitly.
+
 > CREATE TABLE unmade AS SELECT called(c, u) x FROM t
 ERROR 42P22: no collation was derived for column "x" with collatable type text
 HINT: Use the COLLATE clause to set the collation explicitly.

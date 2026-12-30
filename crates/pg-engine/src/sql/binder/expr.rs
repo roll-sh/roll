@@ -7578,7 +7578,9 @@ impl Binder<'_, '_> {
                 .collect();
             let strict = f.strict;
             let written: Vec<DataType> = args.iter().map(Expr::ty).collect();
+            let declared = f.clone();
             let f = resolve_polymorphic(f, &params, &args, &written)?;
+            let f = self.with_poly_domains(&declared, f, &args, &written);
             let mut coerced = Vec::with_capacity(args.len());
             for (a, (_, t)) in args.into_iter().zip(&f.args) {
                 coerced.push(self.coerce_implicit(a, t)?);
@@ -8744,6 +8746,7 @@ impl Binder<'_, '_> {
                         defaults: vec![],
                         coll: None,
                         ret_coll: None,
+                        ret_domain: None,
                     })
                 })
                 .collect();
@@ -9007,7 +9010,8 @@ impl Binder<'_, '_> {
                 out[i] = Expr::Collate(Box::new(e), own, super::OMITTED_COLLATE);
             }
         }
-        Ok(Some((resolve_polymorphic(fdef, &ps, &out, &written)?, out)))
+        let (declared, f) = (fdef.clone(), resolve_polymorphic(fdef, &ps, &out, &written)?);
+        Ok(Some((self.with_poly_domains(&declared, f, &out, &written), out)))
     }
 
     /// The input collation (`fn_input_collation`) of a call with `args`: what its collatable
@@ -9023,6 +9027,19 @@ impl Binder<'_, '_> {
         })
     }
 
+    /// `f`, what `declared` is in a call with `args`, with the domains its polymorphic result and OUT parameters are there: a value of one keeps
+    /// its type and its checks wherever it goes (CREATE TABLE AS). `written`: the arguments' types before they were coerced.
+    fn with_poly_domains(&self, declared: &crate::catalog::Function, f: Arc<crate::catalog::Function>, args: &[Expr], written: &[DataType]) -> Arc<crate::catalog::Function> {
+        if !declared.ret.is_polymorphic() && !declared.out_cols.iter().any(|c| c.1.is_polymorphic()) {
+            return f;
+        }
+        let (ret, outs) = self.poly_fn_domains(declared, args, &|i| !matches!(written.get(i), Some(DataType::Unknown)), self.levels.len());
+        if ret.is_none() && outs.iter().all(Option::is_none) {
+            return f;
+        }
+        Arc::new(crate::catalog::Function { ret_domain: ret, out_domains: outs, ..(*f).clone() })
+    }
+
     /// `call_collation` as a call of `fdef` that runs apart takes it along. The default is named to a parameter that has a collation of
     /// its own without one, a `name`'s "C" or a domain's: `x::name` of a text derives the default, and the parameter has that.
     fn passed_collation(&self, fdef: &crate::catalog::Function, args: &[Expr]) -> Option<String> {
@@ -9034,10 +9051,18 @@ impl Binder<'_, '_> {
         })
     }
 
+    /// `e` without the coercion to domain `d` that does nothing: its value is of `d` already (a polymorphic function's argument).
+    fn already_of(&self, d: Option<u32>, e: Expr) -> Expr {
+        match e {
+            Expr::CoerceToDomain(x, to) if Some(to.oid) == d && self.declared_domain(&x) == d => *x,
+            e => e,
+        }
+    }
+
     /// `e`, the body of `fdef` in place of its call with `args`, under the call's collation: what the arguments derive, whatever the body
     /// would (inline_function's CollateExpr). A COLLATE at the body's end is only the body's, and so is the domain's it returns. Where the
     /// arguments' collations conflict the body says that to whoever needs one (`conflicting`).
-    fn under_call(&self, fdef: &crate::catalog::Function, args: &[Expr], e: Expr) -> Option<Expr> {
+    fn under_call(&self, fdef: &crate::catalog::Function, args: &[Expr], e: Expr, body: &dyn Fn() -> String) -> Option<Expr> {
         if !e.ty().collatable() {
             return Some(e);
         }
@@ -9055,7 +9080,7 @@ impl Binder<'_, '_> {
             super::Coll::Implicit(c) => (c.clone(), super::IMPLICIT_COLLATE),
             super::Coll::Explicit(c, at) => (c.clone(), *at),
             // (Merged all the same: an argument the body leaves out isn't computed.)
-            super::Coll::Conflict(a, b) => return Some(Expr::Collate(Box::new(e), conflicting(a, b), super::IMPLICIT_COLLATE)),
+            super::Coll::Conflict(a, b) => return Some(Expr::Collate(Box::new(e), conflicting(a, b, &body()), super::IMPLICIT_COLLATE)),
             super::Coll::None => return None,
         };
         if matches!(self.collation_of(&e), Ok(c) if c == call) {
@@ -9069,6 +9094,33 @@ impl Binder<'_, '_> {
             Ok(c) if c == call => body,
             _ => Expr::Collate(Box::new(body), name, at),
         })
+    }
+
+    /// The collation of what a merged body gives, whatever the call's arguments derive together (exprCollation of what is planned): an
+    /// argument's own where the body is that, else what the body derived, whose parameters had the default.
+    fn body_collation(&self, plan: &Plan, cols: &[OutCol], args: &[Expr]) -> String {
+        let param = match plan {
+            Plan::Project { input, .. } => match &**input {
+                Plan::Limit { input, .. } => match &**input {
+                    Plan::Project { exprs, .. } => match exprs.as_slice() {
+                        [Expr::Outer(1, i, _)] => args.get(*i),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let coll = match param {
+            Some(Expr::Collate(_, c, super::IMPLICIT_COLLATE)) if let Some(own) = body_of(c) => return own.to_string(),
+            Some(a) => self.collation_of(a).ok(),
+            None => cols.first().map(|c| self.out_col_collation(c, &c.ty)),
+        };
+        match coll {
+            Some(super::Coll::Implicit(c) | super::Coll::Explicit(c, _)) => c,
+            _ => "default".to_string(),
+        }
     }
 
     /// The collation of each parameter of SQL function `fdef` in its body, called with `args` (`Level::param_colls`).
@@ -9479,6 +9531,7 @@ impl Binder<'_, '_> {
         let same = |s: &SrfCall| {
             s.func.oid == call.func.oid
                 && s.func.name == call.func.name
+                && s.func.ret_domain == call.func.ret_domain
                 && s.body.is_none() == call.body.is_none()
                 && s.args.len() == call.args.len()
                 && s.args.iter().zip(&call.args).all(|(a, b)| a.same_as(b))
@@ -9570,6 +9623,7 @@ impl Binder<'_, '_> {
             defaults: vec![],
             coll: None,
             ret_coll: None,
+            ret_domain: None,
         })
     }
 
@@ -9739,6 +9793,7 @@ impl Binder<'_, '_> {
         d.variadic = false;
         d.spread = false;
         d.strict = fdef.strict;
+        d.ret_domain = fdef.ret_domain;
         d.volatility = fdef.volatility;
         // Its parallel safety is the declared one (max_parallel_hazard reads the called
         // function's proparallel): a PARALLEL SAFE alias of a restricted built-in runs in a
@@ -9862,8 +9917,10 @@ impl Binder<'_, '_> {
         // the stable unaccent say. It looks before a call in the body has its defaults: one that isn't immutable is
         // found once it is inlined.)
         let truthful = fdef.volatility != 'i' || mutable_default || crate::sql::expr::body_immutable(&plan) != Some(false);
+        // (Nor is a STRICT one merged whose body gives something for a NULL: `$1 || $2` of an array and an element.)
+        let strict = !fdef.strict || crate::sql::expr::body_strict(&plan);
         let at = match at {
-            Some(c) if !truthful && matches!(c.at, SqlFnAt::Inlining) => Some(a_call(c)),
+            Some(c) if !(truthful && strict) && matches!(c.at, SqlFnAt::Inlining) => Some(a_call(c)),
             at => at,
         };
         // inline_function: the body's expression in place of the call, the arguments in
@@ -9884,7 +9941,7 @@ impl Binder<'_, '_> {
             && !void_mismatch
             && at.is_some_and(|c| matches!(c.at, SqlFnAt::Inlining) && !c.fold)
             && let Some(e) = inline_scalar(&plan, &coerced)
-            && let Some(e) = self.under_call(&fdef, &coerced, e)
+            && let Some(e) = self.under_call(&fdef, &coerced, self.already_of(fdef.ret_domain, e), &|| self.body_collation(&plan, &cols, &coerced))
         {
             // (Of the type the function returns: the body's domain isn't the call's, inline_function's RelabelType.)
             if fdef.ret_domain.is_none() && self.declared_domain(&e).is_some() {
@@ -11568,16 +11625,22 @@ pub(crate) fn unhashable_key(key: Expr) -> Expr {
 pub(crate) const NO_COLLATION: &str = "\u{1}none";
 
 /// The name a merged function's body goes under where the implicit collations of the call's arguments conflict, `a` and `b` first: no
-/// collation's. `conflict_of` reads it.
-fn conflicting(a: &str, b: &str) -> String {
-    format!("{CONFLICT}{a}\u{1}{b}")
+/// collation's. `conflict_of` reads it, and `body_of` the body's own.
+fn conflicting(a: &str, b: &str, body: &str) -> String {
+    format!("{CONFLICT}{a}\u{1}{b}\u{1}{body}")
 }
 
 const CONFLICT: &str = "\u{1}conflict\u{1}";
 
 /// The collations that conflict where a merged body goes under `c` (`conflicting`).
 pub(crate) fn conflict_of(c: &str) -> Option<(&str, &str)> {
-    c.strip_prefix(CONFLICT)?.split_once('\u{1}')
+    let (a, rest) = c.strip_prefix(CONFLICT)?.split_once('\u{1}')?;
+    Some((a, rest.split_once('\u{1}')?.0))
+}
+
+/// The collation of a merged body that goes under `c` (`Binder::body_collation`).
+pub(crate) fn body_of(c: &str) -> Option<&str> {
+    Some(c.strip_prefix(CONFLICT)?.rsplit_once('\u{1}')?.1)
 }
 
 /// Whether a comparison is one that fails for want of a collation, comparing or hashing (`sublink_comparisons`).
@@ -11921,6 +11984,7 @@ pub(crate) fn native_subscript_def(imp: func::FnImpl, args: Vec<DataType>, stric
         defaults: vec![],
         coll: None,
         ret_coll: None,
+        ret_domain: None,
     })
 }
 

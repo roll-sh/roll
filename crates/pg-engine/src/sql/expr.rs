@@ -480,6 +480,17 @@ pub struct XmlExpr {
     pub target: DataType,
 }
 
+/// Whether nothing in the body of an SQL function, one simple SELECT, gives a value for a NULL (contain_nonstrict_functions), once its own
+/// calls are merged.
+pub fn body_strict(p: &crate::sql::plan::Plan) -> bool {
+    use crate::sql::plan::Plan;
+    match p {
+        Plan::Project { input, exprs } => body_strict(input) && !exprs.iter().any(Expr::answers_null),
+        Plan::Limit { input, .. } | Plan::Context { input, .. } => body_strict(input),
+        _ => true,
+    }
+}
+
 /// Whether the body of an SQL function that is one simple SELECT is immutable once its own calls are inlined (None:
 /// another body).
 pub fn body_immutable(p: &crate::sql::plan::Plan) -> Option<bool> {
@@ -1056,6 +1067,32 @@ impl Expr {
             e => ok &= e.is_immutable_self(),
         });
         ok
+    }
+
+    /// Whether something in it may give a value for a NULL (contain_nonstrict_functions), of an expression as it is planned.
+    fn answers_null(&self) -> bool {
+        let mut found = false;
+        self.walk(&mut |e| {
+            found |= match e {
+                Expr::Call(d, ..) => !d.strict,
+                Expr::ArrayOp { op, .. } => !op.strict,
+                Expr::And(_)
+                | Expr::Or(_)
+                | Expr::IsNull(..)
+                | Expr::BoolTest(..)
+                | Expr::IsDistinct(..)
+                | Expr::Case { .. }
+                | Expr::Coalesce(..)
+                | Expr::MinMax(..)
+                | Expr::NullIf(..)
+                | Expr::Array(..)
+                | Expr::Row(..)
+                | Expr::RowCompare(_)
+                | Expr::Xml(_) => true,
+                _ => false,
+            }
+        });
+        found
     }
 
     /// contain_nonstrict_functions finds none: of an expression as it was written (`Binder::deparse`), whose calls are calls.
@@ -2582,6 +2619,7 @@ pub fn dropped_column(attnum: i16, sibling: Expr, sibling_name: &str, ty: DataTy
         defaults: Vec::new(),
         coll: None,
         ret_coll: None,
+        ret_domain: None,
     };
     let args = vec![
         sibling,
@@ -2661,6 +2699,7 @@ pub fn raising_within(err: Error, code: &'static str, ty: DataType, whole: bool)
         defaults: Vec::new(),
         coll: None,
         ret_coll: None,
+        ret_domain: None,
     };
     let text = |s: Option<String>| match s {
         Some(s) => Expr::Const(Value::text(s), DataType::Text),

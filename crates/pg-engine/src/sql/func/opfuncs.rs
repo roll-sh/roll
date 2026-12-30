@@ -545,6 +545,7 @@ pub fn register(r: &mut Registry) {
             defaults: Vec::new(),
             coll: None,
             ret_coll: None,
+            ret_domain: None,
         };
         r.funcs.entry(name).or_default().push(Arc::new(def));
     }

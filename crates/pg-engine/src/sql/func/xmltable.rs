@@ -58,6 +58,7 @@ pub fn def() -> Arc<FuncDef> {
             defaults: Vec::new(),
             coll: None,
             ret_coll: None,
+            ret_domain: None,
         })
     })
     .clone()

@@ -7925,6 +7925,7 @@ pub(crate) fn const_srf(e: Expr) -> SrfCall {
         defaults: vec![],
         coll: None,
         ret_coll: None,
+        ret_domain: None,
     });
     SrfCall {
         func: def,
@@ -7956,6 +7957,7 @@ fn record_check_def(from: DataType, to: DataType) -> Arc<FuncDef> {
         defaults: vec![],
         coll: None,
         ret_coll: None,
+        ret_domain: None,
     })
 }
 
@@ -8394,6 +8396,7 @@ fn grouping_expr(mask_col: usize, ng: usize, pos: &[usize]) -> Expr {
         defaults: vec![],
         coll: None,
         ret_coll: None,
+        ret_domain: None,
     });
     Expr::Call(def, args, DataType::Int4)
 }
@@ -8420,6 +8423,7 @@ fn grouping_of_keys(groups: &[Expr], pos: &[usize]) -> Expr {
         defaults: vec![],
         coll: None,
         ret_coll: None,
+        ret_domain: None,
     });
     Expr::Call(def, args, DataType::Int4)
 }

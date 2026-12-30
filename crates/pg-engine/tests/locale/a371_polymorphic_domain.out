@@ -1,0 +1,228 @@
+> CREATE DATABASE locale_pdo TEMPLATE template0 LOCALE 'C'
+-- CREATE DATABASE
+
+> \c locale_pdo
+
+> CREATE DOMAIN di AS int CHECK (value > 0)
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dd AS di CHECK (value < 100)
+-- CREATE DOMAIN
+
+> CREATE DOMAIN dv AS varchar(5) CHECK (value <> 'no')
+-- CREATE DOMAIN
+
+> CREATE FUNCTION f1(a anyelement) RETURNS anyelement LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f1p(a anyelement) RETURNS anyelement LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN a; END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f1v(a anyelement) RETURNS anyelement LANGUAGE sql VOLATILE STRICT AS 'SELECT a FROM (SELECT random()) r'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f2(a anycompatible, b anycompatible) RETURNS anycompatible LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f3(a anyarray) RETURNS anyelement LANGUAGE sql IMMUTABLE AS 'SELECT $1[1]'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f4(a anyelement) RETURNS anyarray LANGUAGE sql IMMUTABLE AS 'SELECT ARRAY[$1]'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f5(a anyelement, b anyelement) RETURNS anyelement LANGUAGE sql IMMUTABLE AS 'SELECT coalesce($1, $2)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f5b(a anyelement, b anyelement) RETURNS anyelement LANGUAGE sql IMMUTABLE AS 'SELECT $2'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f6(a di) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f7(a int) RETURNS di LANGUAGE sql IMMUTABLE AS 'SELECT $1::di'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION f9(a anyelement, OUT b anyelement) LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fa(a anynonarray) RETURNS anynonarray LANGUAGE sql IMMUTABLE AS 'SELECT f1($1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fb(a anyelement) RETURNS SETOF anyelement LANGUAGE sql IMMUTABLE AS 'SELECT $1'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION fc(a anyelement, OUT b anyelement, OUT c int) LANGUAGE sql IMMUTABLE AS 'SELECT $1, 1'
+-- CREATE FUNCTION
+
+> CREATE TABLE p(d di, v dv, i int, a di[], e dd)
+-- CREATE TABLE
+
+> INSERT INTO p VALUES (3, 'x', 3, '{4}', 5)
+-- INSERT 0 1
+
+> SELECT pg_typeof(f1(d)), pg_typeof(f1(v)), pg_typeof(f1(i)), pg_typeof(f1(a)), pg_typeof(f1(e)), pg_typeof(f1p(d)), pg_typeof(f1v(d)), pg_typeof(f1p(a)) FROM p
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+di | dv | integer | di[] | dd | di | di | di[]
+-- SELECT 1
+
+> SELECT pg_typeof(f2(d, d)), pg_typeof(f2(d, i)), pg_typeof(f2(i, d)), pg_typeof(f3(ARRAY[d])), pg_typeof(f3(a)), pg_typeof(f4(d)), pg_typeof(f5(d, d)), pg_typeof(f5(d, '7')), pg_typeof(f5b('7', d)) FROM p
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+di | integer | integer | di | di | di[] | di | di | di
+-- SELECT 1
+
+> SELECT pg_typeof(f6(d)), pg_typeof(f7(i)), pg_typeof(f9(d)), pg_typeof(fa(d)), pg_typeof(f1(f1(d))), pg_typeof(f1(f7(i))), pg_typeof(f1(NULL::di)), pg_typeof(f1v(NULL::di)) FROM p
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+integer | di | di | di | di | di | di | di
+-- SELECT 1
+
+> SELECT pg_typeof(x), pg_typeof(y), pg_typeof(z), pg_typeof(b), pg_typeof(c) FROM p, fb(d) x, f1(d) y, f1p(d) z, fc(d)
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+di | di | di | di | integer
+-- SELECT 1
+
+> SELECT f5b(d, '-7') FROM p
+ERROR 23514: value for domain di violates check constraint "di_check"
+OBJECTS: schema=public datatype=di constraint=di_check
+
+> SELECT f5(d, d) + 1, f1(d) = i, f1(v) || 'y' FROM p
+?column?:int4 | ?column?:bool | ?column?:text
+4 | t | xy
+-- SELECT 1
+
+> CREATE TABLE q1 AS SELECT f1(1::di) z
+-- SELECT 1
+
+> INSERT INTO q1 VALUES (-1)
+ERROR 23514: value for domain di violates check constraint "di_check"
+OBJECTS: schema=public datatype=di constraint=di_check
+
+> CREATE TABLE q2 AS SELECT f1(v) z, f1p(d) y, f1v(d) x, f4(d) w FROM p ORDER BY 1 LIMIT 1
+-- SELECT 1
+
+> INSERT INTO q2 VALUES ('no', 1, 1, '{1}')
+ERROR 23514: value for domain dv violates check constraint "dv_check"
+OBJECTS: schema=public datatype=dv constraint=dv_check
+
+> INSERT INTO q2 VALUES ('a', -1, 1, '{1}')
+ERROR 23514: value for domain di violates check constraint "di_check"
+OBJECTS: schema=public datatype=di constraint=di_check
+
+> INSERT INTO q2 VALUES ('a', 1, -1, '{1}')
+ERROR 23514: value for domain di violates check constraint "di_check"
+OBJECTS: schema=public datatype=di constraint=di_check
+
+> INSERT INTO q2 VALUES ('a', 1, 1, '{-1}')
+ERROR 23514: value for domain di violates check constraint "di_check" (at 35)
+OBJECTS: schema=public datatype=di constraint=di_check
+
+> SELECT f5(d, 1::di) z, f1(e) y INTO q3 FROM p
+-- SELECT 1
+
+> INSERT INTO q3 VALUES (-1, 1)
+ERROR 23514: value for domain di violates check constraint "di_check"
+OBJECTS: schema=public datatype=di constraint=di_check
+
+> INSERT INTO q3 VALUES (1, 100)
+ERROR 23514: value for domain dd violates check constraint "dd_check"
+OBJECTS: schema=public datatype=dd constraint=dd_check
+
+> CREATE TABLE q4 AS SELECT x, y, b FROM p, fb(d) x, f1p(d) y, fc(d)
+-- SELECT 1
+
+> INSERT INTO q4 VALUES (-1, 1, 1)
+ERROR 23514: value for domain di violates check constraint "di_check"
+OBJECTS: schema=public datatype=di constraint=di_check
+
+> INSERT INTO q4 VALUES (1, -1, 1)
+ERROR 23514: value for domain di violates check constraint "di_check"
+OBJECTS: schema=public datatype=di constraint=di_check
+
+> INSERT INTO q4 VALUES (1, 1, -1)
+ERROR 23514: value for domain di violates check constraint "di_check"
+OBJECTS: schema=public datatype=di constraint=di_check
+
+> CREATE MATERIALIZED VIEW q5 AS SELECT f1(d) z FROM p UNION ALL SELECT f1p(d) FROM p
+-- SELECT 2
+
+> CREATE VIEW q6 AS SELECT f1(d) z, f1p(v) y, f2(d, i) x FROM p
+-- CREATE VIEW
+
+> SELECT attrelid::regclass, attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid::regclass::text ~ '^q[0-9]$' AND attnum > 0 ORDER BY attrelid::regclass::text, attnum
+attrelid:regclass | attname:name | format_type:text
+q1 | z | di
+q2 | z | dv
+q2 | y | di
+q2 | x | di
+q2 | w | di[]
+q3 | z | di
+q3 | y | dd
+q4 | x | di
+q4 | y | di
+q4 | b | di
+q5 | z | di
+q6 | z | di
+q6 | y | dv
+q6 | x | integer
+-- SELECT 14
+
+> EXPLAIN (VERBOSE, COSTS OFF) SELECT f1(d), f5(d, d), f1(d) + 1 FROM p WHERE f1(d) > 1
+QUERY PLAN:text
+Seq Scan on public.p
+  Output: d, COALESCE(d, d), ((d)::integer + 1)
+  Filter: ((p.d)::integer > 1)
+-- EXPLAIN
+
+> CREATE FUNCTION s1(a anyarray, b anyelement) RETURNS anyarray LANGUAGE sql IMMUTABLE STRICT AS 'SELECT $1 || $2'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION s2(a text, b text) RETURNS text LANGUAGE sql STABLE STRICT AS 'SELECT concat($1, $2)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION s3(a anyelement) RETURNS anyarray LANGUAGE sql IMMUTABLE STRICT AS 'SELECT f4($1)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION c1(a anycompatible, b anycompatible) RETURNS anycompatible LANGUAGE plpgsql AS 'BEGIN RETURN coalesce($1, $2); END'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION c2(a anycompatible, b anycompatible) RETURNS anycompatible LANGUAGE sql VOLATILE AS 'SELECT coalesce($1, $2)'
+-- CREATE FUNCTION
+
+> CREATE FUNCTION c3(a anycompatible, b anycompatible) RETURNS SETOF anycompatible LANGUAGE sql STABLE STRICT AS 'SELECT coalesce($1, $2)'
+-- CREATE FUNCTION
+
+> SELECT s1(a, NULL), s1(ARRAY[i], NULL), s1(ARRAY[i], nullif(i, 3)), s1(a, d), s2(v, NULL), s2(v, nullif(i, 3)::text), s2(v, 'y'), s3(nullif(i, 3)), s3(d) FROM p
+s1:user | s1:int4[] | s1:int4[] | s1:user | s2:text | s2:text | s2:text | s3:int4[] | s3:user
+NULL | NULL | NULL | {4,3} | NULL | NULL | xy | NULL | {3}
+-- SELECT 1
+
+> SELECT pg_typeof(c1(d, 1)), pg_typeof(c1(1, d)), pg_typeof(c1(d, i)), pg_typeof(c1(d, '1')), pg_typeof(c1(d, NULL)), pg_typeof(c1(d, NULL::int)), pg_typeof(c1(d, d)), pg_typeof(c1(d, 1::bigint)), pg_typeof(c1(v, 'x'::text)) FROM p
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+integer | integer | integer | di | di | integer | di | bigint | character varying
+-- SELECT 1
+
+> SELECT pg_typeof(c2(d, 1)), pg_typeof(c2(1, d)), pg_typeof(c2(d, '1')), pg_typeof(c2(d, d)), pg_typeof(c3(d, 1)), pg_typeof(c3(d, '1')) FROM p
+pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype | pg_typeof:regtype
+integer | integer | di | di | integer | di
+-- SELECT 1
+
+> CREATE TABLE r1 AS SELECT c1(d, 0) z, c2(0, d) y, x, c3(d, 0) w FROM p, c3(d, 0) x
+-- SELECT 1
+
+> INSERT INTO r1 VALUES (0, 0, 0, 0)
+-- INSERT 0 1
+
+> CREATE VIEW r2 AS SELECT c1(d, 0) z, c1(d, '1') y, c2(d, 0) x, c3(d, 0) w FROM p
+-- CREATE VIEW
+
+> SELECT attrelid::regclass, attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid::regclass::text ~ '^r[0-9]$' AND attnum > 0 ORDER BY attrelid::regclass::text, attnum
+attrelid:regclass | attname:name | format_type:text
+r1 | z | integer
+r1 | y | integer
+r1 | x | integer
+r1 | w | integer
+r2 | z | integer
+r2 | y | di
+r2 | x | integer
+r2 | w | integer
+-- SELECT 8
+

@@ -116,6 +116,9 @@ pub struct FuncDef {
     /// The collation, by name, a user function's result has when nothing collatable went in: of the domain it is declared to
     /// return (typcollation), when that isn't the base type's own.
     pub ret_coll: Option<Arc<str>>,
+    /// The domain a user function gives in this call: the declared one, or what the arguments of a polymorphic one fix
+    /// (`Binder::with_poly_domains`, which knows which of them were literals of no type).
+    pub ret_domain: Option<u32>,
 }
 
 fn builtin_signature(oid: u32) -> Option<&'static crate::catalog::system::ProcSig> {
@@ -162,6 +165,7 @@ impl FuncDef {
             defaults: self.defaults.clone(),
             coll: self.coll.clone(),
             ret_coll: self.ret_coll.clone(),
+            ret_domain: self.ret_domain,
         }
     }
 }
@@ -391,6 +395,7 @@ impl Registry {
             defaults: vec![],
             coll: None,
             ret_coll: None,
+            ret_domain: None,
         }
     }
 
@@ -1689,6 +1694,7 @@ pub fn candidate_def(oid: u32, args: Vec<DataType>, ret: DataType) -> Arc<FuncDe
         defaults: vec![],
         coll: None,
         ret_coll: None,
+        ret_domain: None,
     })
 }
 
@@ -1713,6 +1719,7 @@ pub fn display_op(name: &str, args: Vec<DataType>, ret: DataType) -> Arc<FuncDef
         defaults: vec![],
         coll: None,
         ret_coll: None,
+        ret_domain: None,
     })
 }
 
@@ -1742,6 +1749,7 @@ pub fn display_def(cat: &crate::catalog::Catalog, f: &crate::catalog::Function) 
         defaults: vec![],
         coll: None,
         ret_coll: result_collation(cat, f),
+        ret_domain: f.ret_domain,
     })
 }
 

@@ -11,7 +11,7 @@ pub(crate) mod dml;
 mod expr;
 pub(crate) use expr::{argument_values, domain_tag, numeric_const};
 pub(crate) mod fold;
-pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, conflict_of, NO_COLLATION, indeterminate_eq, no_collation, is_indeterminate};
+pub(crate) use expr::{INDETERMINATE_HASH, NONDETERMINISTIC_HASH, check_merge_keys, eq_under, hash_key, hash_key_operand, body_of, conflict_of, NO_COLLATION, indeterminate_eq, no_collation, is_indeterminate};
 pub(crate) use expr::{check_sql_retval, sql_fn_frame};
 pub use expr::{check_folds, is_whole_row, nullable_whole_row};
 pub mod inherit;
@@ -3497,9 +3497,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             // (A function's parameter is what it is declared as, whatever column of the caller's stands at its number.)
             Expr::Outer(up, ..) if self.is_parameter(*up, depth) => return None,
             Expr::Outer(up, i, _) => (depth.checked_sub(1 + *up)?, *i),
-            Expr::Call(f, _, _) if f.oid >= crate::catalog::FIRST_USER_OID => {
-                return self.cat.functions.get(&f.oid)?.ret_domain;
-            }
+            Expr::Call(f, ..) if f.oid >= crate::catalog::FIRST_USER_OID => return self.user_fn_domain(f),
             Expr::Call(f, args, _)
                 if matches!(f.ret, crate::sql::func::Ret::Poly | crate::sql::func::Ret::PolyArray) =>
             {
@@ -3539,7 +3537,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             Expr::Srf(i, _) => {
                 let c = self.levels.get(depth.checked_sub(1)?)?.st.srfs.get(*i)?;
                 if c.func.oid >= crate::catalog::FIRST_USER_OID {
-                    return self.cat.functions.get(&c.func.oid)?.ret_domain;
+                    return self.user_fn_domain(&c.func);
                 }
                 return match c.func.ret {
                     crate::sql::func::Ret::Poly | crate::sql::func::Ret::PolyArray => self.poly_result_domain(&c.func, &c.args, depth),
@@ -3569,8 +3567,7 @@ impl<'b, 'a> Binder<'b, 'a> {
             }
             // A call of a user function (its body run as a subquery).
             Expr::Subquery(sq) if sq.call.is_some() => {
-                let f = sq.call.as_ref()?.def.oid;
-                return self.cat.functions.get(&f)?.ret_domain;
+                return self.user_fn_domain(&sq.call.as_ref()?.def);
             }
             Expr::Subquery(sq) => return self.sub_domains.get(&sq.id).copied(),
             // A STRICT one: NULL for NULL arguments.
@@ -3636,10 +3633,49 @@ impl<'b, 'a> Binder<'b, 'a> {
         args: &[Expr],
         depth: usize,
     ) -> Option<u32> {
+        let e = self.poly_elem_domain(&mut f.args.iter().zip(args), depth)?;
+        match f.ret {
+            crate::sql::func::Ret::Poly => Some(e),
+            _ => self.domain_array_oid(e),
+        }
+    }
+
+    /// The oid of the array type of domain `d` (None: `d` is one).
+    fn domain_array_oid(&self, d: u32) -> Option<u32> {
+        match self.cat.domain_type(d)? {
+            (x, false) => Some(x.array_oid).filter(|&a| a != 0),
+            (_, true) => None,
+        }
+    }
+
+    /// The domains user function `f` gives its result and its OUT parameters in a call with `args`, where those are polymorphic: as
+    /// `poly_result_domain`, each family by its own arguments. `known`: whether an argument's type says anything (an unknown literal's doesn't).
+    pub(crate) fn poly_fn_domains(&self, f: &crate::catalog::Function, args: &[Expr], known: &dyn Fn(usize) -> bool, depth: usize) -> (Option<u32>, Vec<Option<u32>>) {
+        let compatible = |t: &DataType| matches!(t, DataType::AnyCompatible | DataType::AnyCompatibleNonArray | DataType::AnyCompatibleArray);
+        let simple = |t: &DataType| matches!(t, DataType::AnyElement | DataType::AnyNonArray | DataType::AnyArray);
+        let family = |second: bool| {
+            let mine = |t: &DataType| if second { compatible(t) } else { simple(t) };
+            let mut of = f.args.iter().map(|a| &a.1).zip(args).enumerate().filter(|(i, (t, _))| mine(t) && known(*i)).map(|(_, x)| x);
+            self.poly_elem_domain(&mut of, depth)
+        };
+        let of = |t: &DataType| {
+            let elem = if simple(t) { family(false)? } else if compatible(t) { family(true)? } else { return None };
+            if matches!(t, DataType::AnyArray | DataType::AnyCompatibleArray) { self.domain_array_oid(elem) } else { Some(elem) }
+        };
+        (f.ret_domain.or_else(|| of(&f.ret)), f.out_cols.iter().enumerate().map(|(i, c)| f.out_domains.get(i).copied().flatten().or_else(|| of(&c.1))).collect())
+    }
+
+    /// The domain a call of user function `f` gives, as it was resolved for the call.
+    fn user_fn_domain(&self, f: &crate::sql::func::FuncDef) -> Option<u32> {
+        f.ret_domain.or_else(|| self.cat.functions.get(&f.oid)?.ret_domain)
+    }
+
+    /// The domain a polymorphic call's element type is, by its parameters' types and its arguments; None: none, or they differ.
+    fn poly_elem_domain(&self, params: &mut dyn Iterator<Item = (&DataType, &Expr)>, depth: usize) -> Option<u32> {
         // (Some(None): a type that's no domain.)
         let mut elem: Option<Option<u32>> = None;
         let mut mixed = false;
-        for (t, a) in f.args.iter().zip(args) {
+        for (t, a) in params {
             let d = self.declared_domain_at(a, depth);
             let e = match t {
                 DataType::AnyElement
@@ -3661,14 +3697,7 @@ impl<'b, 'a> Binder<'b, 'a> {
                 _ => {}
             }
         }
-        let e = elem.flatten().filter(|_| !mixed)?;
-        match f.ret {
-            crate::sql::func::Ret::Poly => Some(e),
-            _ => match self.cat.domain_type(e)? {
-                (x, false) => Some(x.array_oid).filter(|&a| a != 0),
-                (_, true) => None,
-            },
-        }
+        elem.flatten().filter(|_| !mixed)
     }
 
     /// check_generic_type_consistency over the inputs' declared domains: an `anyelement`
@@ -4416,6 +4445,7 @@ fn binary_coercion_call(e: Expr, to: &DataType) -> Expr {
         defaults: Vec::new(),
         coll: None,
         ret_coll: None,
+        ret_domain: None,
     };
     Expr::Call(Arc::new(def), vec![e], to.clone())
 }

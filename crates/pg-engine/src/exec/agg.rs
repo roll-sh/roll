@@ -184,6 +184,7 @@ impl Builder {
             defaults: vec![],
             coll: None,
             ret_coll: None,
+            ret_domain: None,
         });
         self.out.entry(name).or_default().push(Arc::new(AggDef {
             sig,

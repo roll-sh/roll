@@ -217,6 +217,7 @@ pub fn def(name: &str) -> Arc<FuncDef> {
                     defaults: Vec::new(),
                     coll: None,
                     ret_coll: None,
+                    ret_domain: None,
                 }),
             )
         };
