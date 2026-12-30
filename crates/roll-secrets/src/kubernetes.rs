@@ -24,7 +24,7 @@
 
 use crate::access::{Action, Caller, Scope};
 use crate::crypto::Keyring;
-use crate::links::{Field, Issued, Link, LinkProvider, Mode};
+use crate::links::{Field, Issued, Link, LinkProvider, Mode, named};
 use crate::sinks::Deliver;
 use crate::{Error, Result, Secrets, Value, audit, from_json, names};
 use code_sql::{Db, OptionalExtension, params};
@@ -621,7 +621,11 @@ impl LinkProvider for Provider {
     /// the account. A bound token of an existing account can't be ended early: it works until its
     /// own expiry, the lease's end, and revoking a lease only records that.
     fn revoke(&self, r#ref: &str, handle: &Json) -> Result<()> {
-        let Some(made) = handle.get("made").and_then(|m| serde_json::from_value::<Made>(m.clone()).ok()) else { return Ok(()) };
+        let Some(made) = handle.get("made") else {
+            // (An existing account's token. What names no account isn't one.)
+            return named(handle, "service_account", &format!("Kubernetes cluster {ref}")).map(drop);
+        };
+        let made: Made = serde_json::from_value(made.clone()).map_err(|_| Error::Internal(format!("what roll made on Kubernetes cluster {ref} for a credential can't be read: delete it there")))?;
         let o = self.open(r#ref)?;
         for obj in [Object::Binding, Object::Role, Object::Account] {
             self.delete(&o, &made, obj)?;

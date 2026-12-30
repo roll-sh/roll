@@ -283,7 +283,7 @@ async fn on_owner(State(apps): S, req: Request, next: Next) -> Response {
         }
     }
     let cluster = apps.deps.cluster.clone();
-    cluster.dispatch(&lease_key(&id), req, |req, _guard| next.run(req)).await
+    cluster.dispatch_waiting_with(&lease_key(&id), req, |req, guard| crate::public::answered(guard, next.run(req))).await
 }
 
 /// Run a transfer's route on its service's owner (accepting moves the service there). A transfer
@@ -294,7 +294,7 @@ async fn on_transfer_owner(State(apps): S, req: Request, next: Next) -> Response
     };
     let Ok(t) = apps.db(move |s| s.transfer(&tid)).await else { return next.run(req).await };
     let cluster = apps.deps.cluster.clone();
-    cluster.dispatch(&lease_key(&t.service), req, |req, _guard| next.run(req)).await
+    cluster.dispatch_waiting_with(&lease_key(&t.service), req, |req, guard| crate::public::answered(guard, next.run(req))).await
 }
 
 async fn offer_transfer(State(apps): S, Path(id): Path<String>, ext: Extensions, Json(body): Json<Value>) -> R {
@@ -2429,7 +2429,7 @@ async fn hook_on_owner(State(apps): S, req: Request, next: Next) -> Response {
         return Error::NotFound(what.into()).into_response();
     }
     let cluster = apps.deps.cluster.clone();
-    cluster.dispatch(&lease_key(&id), req, |req, _guard| next.run(req)).await
+    cluster.dispatch_waiting_with(&lease_key(&id), req, |req, guard| crate::public::answered(guard, next.run(req))).await
 }
 
 /// A link's only parameter: what the rows come as (JSON by default). Anything else is a 400 (a

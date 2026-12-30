@@ -879,6 +879,10 @@ impl Secrets {
         // 1: made while its resource was at home in the project whose key it is, so another home
         // ends it (moves.rs). 0: made otherwise. Null: before roll kept it.
         db.add_column("leases", "homed", "INTEGER")?;
+        // Until when a node has it for ending its credential, and how often its product didn't
+        // ([`Secrets::revoke_one`]).
+        db.add_column("leases", "claimed_until", "INTEGER")?;
+        db.add_column("leases", "revoke_failures", "INTEGER")?;
         // A deleted project (deleted.rs): when, by whom, its recovery window's end, its closing
         // digest, and its purge (then only its key and registries wait for revocations).
         db.add_column("projects", "forgotten_at", "INTEGER")?;

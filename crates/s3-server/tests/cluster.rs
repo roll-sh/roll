@@ -44,6 +44,8 @@ on_backends!(
     requests_through_any_node_reach_the_owner,
     the_owner_killed_a_standby_takes_over_with_every_acknowledged_write,
     a_drain_hands_the_metadata_off_without_failing_a_request,
+    a_node_that_stops_stays_for_the_answers_it_sends,
+    a_download_goes_on_while_the_metadata_moves,
     a_small_body_is_kept_only_for_a_known_caller_and_while_there_is_room,
     a_refusal_reaches_whoever_still_sends_through_another_node,
     small_uploads_go_through_an_owner_from_before_the_question_and_its_handoff,
@@ -197,6 +199,93 @@ async fn a_drain_hands_the_metadata_off_without_failing_a_request(kind: Kind) {
     assert_eq!(f.nodes[new].storage.status().tenures, tenures[new] + 1);
     // The old owner's last entry in the log says it handed off.
     assert_eq!(handoff_entries(&f).await, handoffs + 1);
+}
+
+/// An answer that a stopping node still sends, through another node, comes whole, also when the node waits for object storage in the
+/// middle of it. The metadata moves at once all the same, and the node is gone as soon as the answer is sent.
+async fn a_node_that_stops_stays_for_the_answers_it_sends(kind: Kind) {
+    const SIZE: usize = 40 << 20;
+    let Some((held, f)) = Held::fleet(kind, "stays", Duration::from_secs(30)).await else { return };
+    let owner = f.wait_owner().await;
+    let away = f.non_owner(&[]);
+    let c = strict(&f.nodes[away]);
+    c.create_bucket().bucket("stays").send().await.unwrap();
+    let bytes = data(SIZE, 5);
+    put(&c, "stays", "k", bytes.clone()).await;
+    held.reads.store(true, Ordering::SeqCst);
+    let mut body = c.get_object().bucket("stays").key("k").send().await.unwrap().body;
+    let mut got = body.next().await.unwrap().unwrap().to_vec();
+    let read = async {
+        // (The metadata moves first: an owner that waited for the answer would never let it go.)
+        f.wait_owner_not(Some(owner)).await;
+        // Longer than it takes the others to call a node gone. (They end what they pass on from one when there is nothing of it to read.)
+        let storage = async {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            assert!(held.reads_waiting.load(Ordering::SeqCst) > 0, "the answer didn't wait for object storage");
+            held.reads_go.send_replace(true);
+        };
+        let rest = async {
+            while let Some(b) = body.next().await {
+                got.extend_from_slice(&b.unwrap_or_else(|e| panic!("cut after {} of {SIZE} bytes: {e}", got.len())));
+            }
+            Instant::now()
+        };
+        tokio::join!(storage, rest).1
+    };
+    let stop = async {
+        f.nodes[owner].stop().await;
+        Instant::now()
+    };
+    let (sent, gone) = tokio::join!(read, stop);
+    assert!(got == bytes, "{} of {SIZE} bytes, or others", got.len());
+    let after = gone.saturating_duration_since(sent);
+    assert!(after < Duration::from_secs(15), "the node stayed for {after:?} after its last answer");
+}
+
+/// Downloads that began before a handoff and are read slowly get their every byte after it, through the owner and through
+/// another node: of an object that the gateway's cache reads in runs, of a range of it, and of one too large for the cache.
+async fn a_download_goes_on_while_the_metadata_moves(kind: Kind) {
+    const CHUNK: usize = 256 << 10;
+    const CACHED: usize = 40 << 20;
+    let cache = |c: &mut s3_server::Config| {
+        // (Room for few of its chunks: they come from object storage.)
+        c.cache = s3_server::CacheConfig { memory_bytes: 1 << 20, chunk_bytes: CHUNK as u64, max_object_bytes: CACHED as u64, run_chunks: 4, ..Default::default() };
+    };
+    let Some(f) = Fleet::start_with(kind, "slow", 3, cache, None).await else { return };
+    let owner = f.wait_owner().await;
+    let away = f.non_owner(&[]);
+    let c = strict(&f.nodes[away]);
+    c.create_bucket().bucket("slow").send().await.unwrap();
+    let bytes = data(CACHED + 1, 3);
+    put(&c, "slow", "cached", bytes[..CACHED].to_vec()).await;
+    put(&c, "slow", "large", bytes.clone()).await;
+    let mut downloads = Vec::new();
+    for node in [owner, away] {
+        for (key, range) in [("cached", 0..CACHED), ("cached", 1000..CACHED - 1000), ("large", 0..CACHED + 1)] {
+            let whole = range.len() == bytes.len() || range.len() == CACHED;
+            let get = strict(&f.nodes[node]).get_object().bucket("slow").key(key).set_range((!whole).then(|| format!("bytes={}-{}", range.start, range.end - 1)));
+            let mut body = get.send().await.unwrap().body;
+            let first = body.next().await.unwrap().unwrap();
+            downloads.push((format!("{key} {range:?} through {}", if node == owner { "the owner" } else { "another node" }), range, first, body));
+        }
+    }
+    let (old, _) = f.drain_owner().await;
+    assert_eq!(old, owner);
+    let mut cut = Vec::new();
+    for (what, range, first, mut body) in downloads {
+        let mut got = first.to_vec();
+        let end = loop {
+            match body.next().await {
+                Some(Ok(b)) => got.extend_from_slice(&b),
+                Some(Err(e)) => break Some(e.to_string()),
+                None => break None,
+            }
+        };
+        if end.is_some() || got != bytes[range.clone()] {
+            cut.push(format!("{what}: {} of {} bytes, {end:?}", got.len(), range.len()));
+        }
+    }
+    assert!(cut.is_empty(), "cut: {cut:#?}");
 }
 
 /// Send a request's head and `body`, however much of it that is, and leave the connection open.
