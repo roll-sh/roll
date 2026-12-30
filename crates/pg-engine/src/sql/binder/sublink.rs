@@ -1451,7 +1451,47 @@ fn anti_written(corr: &[Expr], written: &[Expr], rhs: &Plan) -> Option<(Vec<Expr
             extra.push(w.clone());
         }
     }
+    // (One that isn't found there may be there all the same, as a filter or under a node that isn't looked through. Asked again
+    // above an outer join it would drop the rows whose side that join left out: `corr` stays as it is then, which implies it.)
+    if !extra.is_empty() {
+        let nulled = nulled_columns(rhs);
+        if extra.iter().any(|e| e.columns().iter().any(|c| nulled.get(*c).copied().unwrap_or(true))) {
+            return None;
+        }
+    }
     Some((cond, extra))
+}
+
+/// Which columns of `p`'s rows an outer join of its level may have made NULL: all of a node's that isn't looked through and has
+/// one below it.
+fn nulled_columns(p: &Plan) -> Vec<bool> {
+    let all = |p: &Plan| vec![true; crate::sql::binder::plan_width(p)];
+    match p {
+        Plan::Join { kind, left, right, .. } => {
+            let (l, r) = match kind {
+                JoinKind::Inner => (nulled_columns(left), nulled_columns(right)),
+                JoinKind::Left => (nulled_columns(left), all(right)),
+                JoinKind::Right => (all(left), nulled_columns(right)),
+                JoinKind::Semi | JoinKind::Anti => return nulled_columns(left),
+                _ => return all(p),
+            };
+            l.into_iter().chain(r).collect()
+        }
+        Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } => nulled_columns(input),
+        Plan::Project { input, exprs } => {
+            let below = nulled_columns(input);
+            exprs.iter().map(|e| e.columns().iter().any(|c| below.get(*c).copied().unwrap_or(true))).collect()
+        }
+        // (A level of its own: what this one asks of its rows stands above its joins.)
+        Plan::Barrier { .. } => vec![false; crate::sql::binder::plan_width(p)],
+        _ => {
+            fn outer(p: &Plan) -> bool {
+                matches!(p, Plan::Join { kind: JoinKind::Left | JoinKind::Right | JoinKind::Full, .. })
+                    || crate::sql::explain::plan_children(p).into_iter().any(|c| outer(c))
+            }
+            vec![outer(p); crate::sql::binder::plan_width(p)]
+        }
+    }
 }
 
 /// generate_base_implied_equalities_const over a semi join: `l = r` where the right side's
