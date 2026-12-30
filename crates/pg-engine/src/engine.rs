@@ -1958,7 +1958,7 @@ impl Engine {
         let Some(ix) = cat.index(oid).cloned() else { return false };
         let Some(t) = cat.index_table(ix.table) else { return false };
         // (Strings and bpchar values an expression makes changed with formats 2 to 4.)
-        if from < 4 || Self::rekeyed(&cat, &t, &ix, from) || Self::recollated(&cat, from) || (Self::results_recollated(&cat, from) && Self::asks_functions(&cat, &ix)) || cat.recollated.get(&oid) == Some(&Doubt::Own) {
+        if from < 4 || (from < 8 && Self::by_made_class(&cat, &t, &ix)) || Self::rekeyed(&cat, &t, &ix, from) || Self::recollated(&cat, from) || (Self::results_recollated(&cat, from) && Self::asks_functions(&cat, &ix)) || cat.recollated.get(&oid) == Some(&Doubt::Own) {
             return false;
         }
         let recollated = cat.recollated.get(&oid).is_some_and(|d| *d != Doubt::Called);
@@ -2031,6 +2031,7 @@ impl Engine {
             if (from < 5 && computed)
                 || (computed && Self::recollated(cat, from))
                 || (computed && results && Self::asks_functions(cat, ix))
+                || (from < 8 && Self::by_made_class(cat, &t, ix))
                 || Self::rekeyed(cat, &t, ix, from)
                 || cat.recollated.contains_key(&ix.oid)
             {
@@ -2064,7 +2065,7 @@ impl Engine {
                 }))
     }
 
-    /// Whether a function's result may have another collation since the upgrade from format `from` (format 7), so that what compares it
+    /// Whether a function's result may have another collation since the upgrade from format `from` (formats 7 and 8), so that what compares it
     /// inside an expression, or in another function's body, compares otherwise. Always where the default doesn't sort by bytes: a `name`
     /// brings "C" with it, which nobody has to write down. Else where one that doesn't is written down somewhere, a domain's, a
     /// column's, in a function, a view or an index. (Without any, every result compares as before.)
@@ -2072,7 +2073,7 @@ impl Engine {
         let other = |c: &str| !matches!(c, "default" | "C" | "POSIX" | "ucs_basic");
         let of = |c: &Option<String>| c.as_deref().is_some_and(other);
         let named = |s: &str| s.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"collate"));
-        from < 7
+        from < 8
             && (cat.db_locale.as_ref().is_some_and(|d| !d.collation.bytewise())
                 || cat.domains.values().any(|d| of(&d.collation))
                 || cat.functions.values().any(|f| {
@@ -2084,6 +2085,23 @@ impl Engine {
                 || cat.indexes.values().any(|ix| Self::computes(ix).any(|d| named(d.text()))))
     }
 
+    /// Whether index `ix` of `t` is by a made operator class over strings, or over what holds some, whose entries builds before format 8
+    /// (a371-118) made otherwise or didn't look at enough: one over the types' own comparison functions (`Catalog::class_keys`), which is
+    /// keyed as the type's own class is now and was by the bytes; and a unique one by a user's function, which told equal keys by it under
+    /// the database's collation instead of the key's and may have let two in that are one.
+    fn by_made_class(cat: &Catalog, t: &crate::catalog::Table, ix: &crate::catalog::Index) -> bool {
+        use crate::catalog::userobj::ClassKeys;
+        let strings = |ty: &crate::types::DataType| ty.collatable() || crate::types::collation::for_type(cat, ty).is_some();
+        ix.method == "btree"
+            && ix.columns.iter().any(|c| {
+                cat.opclasses.get(&c.opclass).is_some_and(|o| ix.unique || ix.primary || !o.default && cat.class_keys(c.opclass) != ClassKeys::Bytes)
+                    && match c.key {
+                        crate::catalog::IndexKey::Column(i) => t.columns.get(i).is_none_or(|c| strings(&c.ty)),
+                        crate::catalog::IndexKey::Expr(_) => true,
+                    }
+            })
+    }
+
     /// The expressions of index `ix`, and its predicate.
     fn computes(ix: &crate::catalog::Index) -> impl Iterator<Item = &crate::catalog::Def> {
         let keys = ix.columns.iter().filter_map(|c| match &c.key {
@@ -2093,7 +2111,7 @@ impl Engine {
         keys.chain(&ix.predicate)
     }
 
-    /// Whether an expression or the predicate of `ix` compares otherwise since format 7 where `results_recollated` says some do.
+    /// Whether an expression or the predicate of `ix` compares otherwise since formats 7 and 8 where `results_recollated` says some do.
     fn asks_functions(cat: &Catalog, ix: &crate::catalog::Index) -> bool {
         Self::computes(ix).any(|d| Self::asks_function(cat, d))
     }
@@ -2101,7 +2119,8 @@ impl Engine {
     /// Whether `d` calls a function whose result's collation counts: one that returns a domain with a collation of its own, or one in
     /// SQL or PL/pgSQL, whose body may call such a one. (C code compares as it always did.) Or one with a DEFAULT, in any language: that
     /// had a say in the call's collation where the call leaves it out. Or a built-in that compares and didn't take the call's collation:
-    /// an operator's function by its name (`text_lt`), or a user's LANGUAGE internal one. Yes, where what is called isn't known.
+    /// an operator's function by its name (`text_lt`), or a user's LANGUAGE internal one. Or if it names a range type that is asked for an
+    /// element by its bounds' order now. Yes, where what is called isn't known.
     pub(crate) fn asks_function(cat: &Catalog, d: &crate::catalog::Def) -> bool {
         use crate::catalog::depend;
         let counts = |oid: u32| {
@@ -2109,10 +2128,12 @@ impl Engine {
                 matches!(f.language.as_str(), "sql" | "plpgsql" | "internal") || f.ret_domain.is_some_and(|d| cat.typcollation(d).is_some()) || f.defaults.iter().any(Option::is_some)
             })
         };
+        // (`elem <@ range` with a constant range went by the class where that isn't the subtype's own, and goes by the order its bounds are in now.)
+        let by_class = |r: &crate::catalog::RangeDef| r.subtype_opclass.is_some() && r.coll_def.as_ref().is_none_or(|d| d.name != "C");
         let by_name = || {
             let mut words = Vec::new();
             crate::catalog::relindex::words_in(d.text(), &mut words);
-            words.iter().any(|w| crate::sql::func::opfuncs::operator_of(w).is_some())
+            words.iter().any(|w| crate::sql::func::opfuncs::recollated_by_name(w))
         };
         !d.uses.is_made()
             || d.uses.is_broken()
@@ -2120,13 +2141,14 @@ impl Engine {
                 depend::PROC => counts(oid),
                 // (A user's operator over a built-in function calls that by its name.)
                 depend::OPERATOR => cat.operators.get(&oid).is_none_or(|o| o.func < crate::catalog::FIRST_USER_OID || counts(o.func)),
+                depend::TYPE => cat.ranges.values().any(|r| (r.oid == oid || r.array_oid == oid || r.multi_oid == oid || r.multi_array_oid == oid) && by_class(r)),
                 _ => false,
             })
             || by_name()
     }
 
     /// Stored generated columns whose own expression compares under a collation as `recollated` ones do now (a simple CASE,
-    /// width_bucket, a call of a SQL function): named in a warning. Their values stay as they are, right or not: a value may be old
+    /// width_bucket, a call of a SQL function, one of what formats 7 and 8 changed, `asks_function`): named in a warning. Their values stay as they are, right or not: a value may be old
     /// on purpose (a function it was computed by was replaced since, a setting it read was another), as PostgreSQL keeps it.
     fn warn_of_generated(db: &Database, from: u32) {
         use pg_query::NodeEnum as N;
@@ -2147,7 +2169,7 @@ impl Engine {
             Err(_) => false,
         };
         for t in cat.tables.values().filter(|t| t.partkey.is_none() && !cat.schema_name(t.schema).starts_with("pg_temp")) {
-            let stored = t.columns.iter().filter(|c| !c.dropped && !c.virtual_gen && c.generated.as_ref().is_some_and(|d| asks(d.text())));
+            let stored = t.columns.iter().filter(|c| !c.dropped && !c.virtual_gen && c.generated.as_ref().is_some_and(|d| asks(d.text()) || (results && Self::asks_function(&cat, d))));
             let columns: Vec<&str> = stored.map(|c| c.name.as_str()).collect();
             if !columns.is_empty() {
                 let name = format!("{}.{}", crate::catalog::quote_ident(cat.schema_name(t.schema)), crate::catalog::quote_ident(&t.name));
@@ -2266,7 +2288,7 @@ impl Engine {
         }
         let cat = db.catalog();
         let from = cat.index_key_format;
-        match !Self::reencoded_indexes(&cat, from).is_empty() || (from < 5 && !Self::reordered_partitions(&cat).is_empty()) || (from < 7 && !crate::catalog::partition::reordered_by_class(&cat).is_empty()) {
+        match !Self::reencoded_indexes(&cat, from).is_empty() || (from < 5 && !Self::reordered_partitions(&cat).is_empty()) || (from < 8 && !crate::catalog::partition::reordered_by_class(&cat).is_empty()) {
             true => all,
             false => db.twophase().gids(db.oid, true),
         }
@@ -2505,7 +2527,7 @@ impl Engine {
         let mut stay = Vec::new();
         let recollated = |oid: &u32| cat.recollated.contains_key(oid) && !cat.partition_old_order.contains(oid);
         let mut look = if from < 5 { Self::reordered_partitions(&cat) } else { Vec::new() };
-        if from < 7 {
+        if from < 8 {
             look.extend(partition::reordered_by_class(&cat).into_iter().filter(|o| !look.contains(o)).collect::<Vec<_>>());
         }
         // (What fails tells nothing of such a one: `Doubt::Called`.)
@@ -2733,7 +2755,7 @@ impl Engine {
     pub fn set_index_key_format_for_test(&self, dbname: &str, format: u32) -> Result<()> {
         let entry = self.entry(dbname).ok_or_else(|| internal(format!("no database {dbname}")))?;
         let db = self.open_db(&entry)?;
-        if let Some(before) = [(5, 6), (6, 8)].into_iter().find(|f| f.0 == format).map(|f| f.1) {
+        if let Some(before) = [(5, 6), (6, 8), (7, 9)].into_iter().find(|f| f.0 == format).map(|f| f.1) {
             Self::change_catalog(&db, "the catalog format before", |c| c.catalog_format = before)?;
         }
         Self::set_index_key_format(&db, format)

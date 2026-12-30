@@ -277,6 +277,26 @@ pub struct ClassInfo {
     pub keytype: u32,
 }
 
+/// What an index's keys are made of (`Catalog::class_keys`): the values as their type compares them, under the column's collation; their
+/// bytes, whatever the collation; or a bpchar's without its trailing spaces.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClassKeys {
+    Type,
+    Bytes,
+    Trimmed,
+}
+
+/// Whether built-in function `f` is what a type's own btree class compares by (`bttextcmp`, `btnamecmp`, `btarraycmp` ..): FUNCTION 1 of a built-in
+/// family other than the pattern classes' and record_image_ops'.
+fn compares_a_type(f: u32) -> bool {
+    static OWN: std::sync::OnceLock<std::collections::HashSet<u32>> = std::sync::OnceLock::new();
+    let own = || {
+        let btree = |m: &&MemberInfo| m.number == 1 && m.left == m.right && super::system::OPCLASSES.iter().any(|c| c.1 == 403 && c.3 == m.family) && !matches!(m.family, 2095 | 2097 | 3194);
+        builtin_members(true).0.iter().filter(btree).map(|m| m.object).collect()
+    };
+    OWN.get_or_init(own).contains(&f)
+}
+
 /// A member of an operator family as pg_amop / pg_amproc have it.
 #[derive(Clone, Debug)]
 pub struct MemberInfo {
@@ -882,6 +902,27 @@ impl Catalog {
         self.functions.contains_key(&m.object).then_some(m.object)
     }
 
+    /// Whether btree operator class `class` orders strings by their bytes, whatever its collation: a built-in pattern class, or a made one
+    /// whose comparison function is theirs. (What a made one is called says nothing: `my_pattern_ops`.)
+    pub fn class_is_bytewise(&self, class: u32) -> bool {
+        // (text_pattern_ops, varchar_pattern_ops, bpchar_pattern_ops; bttext_pattern_cmp, btbpchar_pattern_cmp.)
+        matches!(class, 4217..=4219)
+            || self.opclasses.get(&class).filter(|c| c.method == 403).is_some_and(|c| {
+                self.opmembers.values().any(|m| {
+                    m.func && m.family == c.family && m.number == 1 && m.left == c.intype && m.right == c.intype && matches!(m.object, 2166 | 2180)
+                })
+            })
+    }
+
+    /// `class_is_bytewise` of the operator class of range or list partition key column `k`.
+    pub fn partition_class_is_bytewise(&self, k: &super::partition::PartKeyCol) -> bool {
+        let Some(name) = &k.opclass else { return false };
+        match self.opclasses.values().find(|c| c.method == 403 && &c.name == name) {
+            Some(c) => self.class_is_bytewise(c.oid),
+            None => matches!(name.as_str(), "text_pattern_ops" | "varchar_pattern_ops" | "bpchar_pattern_ops"),
+        }
+    }
+
     /// The type's own operators that the operator class of range or list partition key column `k` has, by name, each with its
     /// strategy there: in a class in reversed order `>` is the first. None: the type's default class, where a name says it. (A made
     /// operator isn't among them.)
@@ -910,6 +951,35 @@ impl Catalog {
             m.func && m.family == c.family && m.number == 1 && m.left == c.intype && m.right == c.intype
         })?;
         self.functions.get(&m.object).filter(|f| !matches!(f.language.as_str(), "c" | "internal")).map(|_| m.object)
+    }
+
+    /// The built-in comparison function behind made btree operator class `class`: one it names, or that of a user's LANGUAGE internal one.
+    pub fn builtin_order(&self, class: u32) -> Option<u32> {
+        let c = self.opclasses.get(&class).filter(|c| c.method == 403)?;
+        let m = self.opmembers.values().find(|m| {
+            m.func && m.family == c.family && m.number == 1 && m.left == c.intype && m.right == c.intype
+        })?;
+        match self.functions.get(&m.object) {
+            Some(f) if f.language == "internal" => super::system::builtin_by_prosrc(f.body.trim()),
+            Some(_) => None,
+            None => Some(m.object),
+        }
+    }
+
+    /// How a btree index keys a column by operator class `class` (`binder::key_colls`). A made class is known by its comparison function.
+    pub fn class_keys(&self, class: u32) -> ClassKeys {
+        match class {
+            0 => ClassKeys::Type,
+            4217 | 4218 => ClassKeys::Bytes,
+            4219 => ClassKeys::Trimmed,
+            _ if !self.opclasses.values().any(|o| o.oid == class && !o.default) => ClassKeys::Type,
+            _ => match self.builtin_order(class) {
+                // (btbpchar_pattern_cmp.)
+                Some(2180) => ClassKeys::Trimmed,
+                Some(f) if compares_a_type(f) => ClassKeys::Type,
+                _ => ClassKeys::Bytes,
+            },
+        }
     }
 
     /// `made_order` of an index column of type `ty`. (A key made before its class was written down, on a type
