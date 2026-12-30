@@ -92,6 +92,17 @@ pub fn keep_constants(from: &mut From, having: &mut [Expr], subqueries: &mut [Su
     let known = if reads_only { &nothing } else { &fixed };
     from.conditions_mut().into_iter().for_each(|e| unless_joined(e, yes, (subqueries, known), &mut |e| keep(e, reads_only)));
     having.iter_mut().for_each(|e| keep(e, false));
+    // `(g, 1 / 3) IN (SELECT g, n / 3 …)`: MySQL looks for the constant before anything of the subquery is written down, so all digits count.
+    let mut of_pairs = |e: &Expr| drop(e.any(&mut |e| {
+        if let ExprKind::Quantified { op: Compare::Eq, all: false, left, query, .. } = &e.kind
+            && left.len() > 1 && left.iter().any(|(e, _)| e.ty.kind == Kind::Decimal && e.slots().is_empty())
+            && subqueries[*query].free && !matches!(subqueries[*query].query.root.op, Op::Set { .. })
+        {
+            whole.push(*query);
+        }
+        false
+    }));
+    from.conditions().into_iter().for_each(&mut of_pairs);
     for n in whole {
         subqueries[n].shown = false;
         if subqueries[n].query.columns.iter().any(|c| c.ty.kind == Kind::Decimal) {
