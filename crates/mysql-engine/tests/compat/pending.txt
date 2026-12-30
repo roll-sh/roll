@@ -3233,6 +3233,11 @@ query/texts_as_keys fd715d98 columns
 query/texts_as_keys fd851ada columns
 query/texts_as_keys fe851c6d columns
 query/with_changes b2aed318 columns
+query/without_a_key 253b0898 columns
+query/without_a_key 453fc05f columns
+query/without_a_key 822598df columns
+query/without_a_key da2b9ca8 columns
+query/without_a_key ed5af41e columns
 review/random_finds 05fc1c57 answer
 review/random_finds 074e0ff9 answer
 review/random_finds 09810c22 answer

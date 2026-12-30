@@ -128,7 +128,9 @@
 //! attempt. Past [`MAX_HOPS`] forwards the answer is 508. HTTP/1.1 upgrades (WebSockets) go over a
 //! connection of their own: once the owner switches protocols, bytes are copied both ways. A safe
 //! request (`GET`, `HEAD`, `OPTIONS`) with a buffered body whose connection breaks before an
-//! answer is sent again. The receiving side runs
+//! answer is sent again. A node that is gone counts as a broken connection, for a request that waits for its
+//! answer, an answer that still comes and an upgrade: no member any more, and no answer from it for about a
+//! lease. The receiving side runs
 //! [`accept_forwarded`]: requests carrying `x-roll-code-*` headers must verify (else 401), and
 //! get a [`Forwarded`] extension with the sender, hop count, client address, decision, grant acted
 //! for and mark, in place of those headers (taken off, so nothing behind it can replay them). An

@@ -218,7 +218,7 @@ pub fn is_by_key(f: &From) -> bool {
             let ExprKind::Compare(crate::plan::Compare::Eq, a, b, _) = &c.kind else { return false };
             [(a, b), (b, a)].iter().any(|(a, b)| a.kind == ExprKind::Slot(first_slot + at) && b.slots().is_empty())
         }));
-        table.indexes.iter().any(|i| i.is_unique() && table.parts(i).iter().all(|p| p.prefix.is_none() && named(p.column)))
+        table.indexes.iter().any(|i| i.is_key() && table.parts(i).iter().all(|p| p.prefix.is_none() && named(p.column)))
     })
 }
 
@@ -262,7 +262,7 @@ pub fn never_twice(f: &From, list: &[Expr], groups: Option<usize>) -> bool {
     }
     let [Item::Table { table, first_slot, .. }] = joined(f)[..] else { return false };
     let named = |id| table.columns.iter().position(|c| c.id == id && !c.nullable).is_some_and(|at| list.iter().any(|e| e.kind == ExprKind::Slot(first_slot + at)));
-    table.indexes.iter().any(|i| i.is_unique() && table.parts(i).iter().all(|p| p.prefix.is_none() && named(p.column)))
+    table.indexes.iter().any(|i| i.is_key() && table.parts(i).iter().all(|p| p.prefix.is_none() && named(p.column)))
 }
 
 /// Of WHERE, and of the ON of inner joins: what looks at a calculated number of one table that is apart, and at nothing else,

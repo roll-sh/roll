@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_postgres::config::SslMode;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::{Client, NoTls, Statement};
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -237,6 +238,38 @@ pub fn blocking<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// A session that nobody is behind any more ends: after `silent` when its transaction hears nothing (a node that is gone without a
+/// word), and within [`LOOKS`] in the middle of a statement, or of its wait for a lock, when its connection is closed.
+pub async fn ends_alone(client: &Client, silent: Duration) -> std::result::Result<(), tokio_postgres::Error> {
+    set_each(client, [("idle_in_transaction_session_timeout", silent), CHECKS]).await.map(drop)
+}
+
+/// Each setting by itself, all in one round trip, and whether the database took them. One that it refuses is told of once, and its
+/// sessions go on without it.
+pub async fn set_each<const N: usize>(client: &Client, settings: [(&'static str, Duration); N]) -> std::result::Result<bool, tokio_postgres::Error> {
+    static REFUSED: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+    let set = settings.map(|(name, to)| async move { (name, client.batch_execute(&format!("SET {name} = {}", to.as_millis())).await) });
+    let mut all = true;
+    for (name, done) in futures::future::join_all(set).await {
+        match done {
+            Err(e) if e.as_db_error().is_some() && !ends_session(&e) => {
+                all = false;
+                let mut refused = REFUSED.lock();
+                if !refused.contains(&name) {
+                    refused.push(name);
+                    tracing::warn!(setting = name, error = %describe(&e), "the database refuses a setting: its sessions go on without it");
+                }
+            }
+            done => done?,
+        }
+    }
+    Ok(all)
+}
+
+/// So often Postgres looks whether a session's connection is still open while it works.
+const LOOKS: Duration = Duration::from_secs(5);
+const CHECKS: (&str, Duration) = ("client_connection_check_interval", LOOKS);
+
 /// A lock that somebody may hold while they ask the database: who waits for it waits as long, and as [`blocking`] does.
 pub fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     match m.try_lock() {
@@ -453,6 +486,14 @@ impl Pool {
         // What attempts that lost claimed (`Conn::claim`): the next one holds their locks from
         // before its snapshot.
         let mut claimed: Vec<i64> = Vec::new();
+        // One that was silent for too long is as a rule so again: it has one more try, not as many as one that lost its connection.
+        let silent = Cell::new(false);
+        let silent_again = |c: &PgConn| {
+            c.cut.load(Ordering::SeqCst) && {
+                tracing::warn!(schema = %self.inner.schema, "the database ended a write that did something else for over {} s", self.inner.opts.silent_within.as_secs());
+                silent.replace(true)
+            }
+        };
         loop {
             let lease = match self.lease(&mut drops) {
                 Some(l) => l?,
@@ -464,7 +505,7 @@ impl Pool {
             let again = |c: &PgConn, conflicts: &mut u32, drops: &mut u32| -> bool {
                 if c.broken.get() {
                     *drops += 1;
-                    *drops <= MAX_CONNECTION_RETRIES
+                    !silent_again(c) && *drops <= MAX_CONNECTION_RETRIES
                 } else if c.conflict.get() {
                     *conflicts += 1;
                     *conflicts <= MAX_CONFLICT_RETRIES
@@ -531,10 +572,11 @@ impl Pool {
                         if c.broken.get() {
                             // The COMMIT may have reached the server: ask it, on another
                             // connection, what became of the transaction.
+                            let silent_again = silent_again(c);
                             drop(lease);
                             match self.commit_status(xid.as_deref()) {
                                 Outcome::Committed => return Ok(v),
-                                Outcome::Aborted if drops < MAX_CONNECTION_RETRIES => {
+                                Outcome::Aborted if drops < MAX_CONNECTION_RETRIES && !silent_again => {
                                     drops += 1;
                                     continue;
                                 }
@@ -668,7 +710,7 @@ impl Pool {
                 missing.iter().try_for_each(|s| c.batch(s))
             });
             match done {
-                Err(Error::Postgres(e)) if e.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) && Instant::now() < until => {
+                Err(Error::Postgres(e)) if e.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) && Instant::now() < until => {
                     tracing::info!(schema = %self.inner.schema, "its tables are in use: what's missing in the schema is made in a moment");
                     blocking(|| std::thread::sleep(LOCK_WAIT * 2));
                 }
@@ -899,30 +941,40 @@ impl PoolInner {
         let setup = format!(
             "SET search_path TO {}; SET statement_timeout = {timeout}; SET idle_in_transaction_session_timeout = {}; SET lock_timeout = {timeout}",
             quote_ident(&self.schema),
-            timeout * 2
+            self.opts.silent_within.as_millis()
         );
+        // The first session to a server sends this one by itself, as it may be refused; the others with the rest, or not at all.
+        let looks = self.server.looks.get().copied();
+        let setup = if looks == Some(true) { format!("{setup}; SET {} = {}", CHECKS.0, LOOKS.as_millis()) } else { setup };
         let setup = if pooled { setup } else { format!("SET statement_timeout = {timeout}") };
         // Postgres refuses a write too, whatever a caller sends through `read`.
         let setup = if self.read_only { format!("{setup}; SET default_transaction_read_only = on") } else { setup };
-        let url = self.url.clone();
+        let (url, server, was_cut) = (self.url.clone(), self.server.clone(), Arc::new(AtomicBool::new(false)));
+        let cut = was_cut.clone();
         let mut opening = Ends(rt().spawn(async move {
             let client = match tls {
                 Some(t) => {
                     let (client, conn) = config.connect(t).await?;
-                    tokio::spawn(watch(conn, url, slot));
+                    tokio::spawn(watch(conn, url, cut, slot));
                     client
                 }
                 None => {
                     let (client, conn) = config.connect(NoTls).await?;
-                    tokio::spawn(watch(conn, url, slot));
+                    tokio::spawn(watch(conn, url, cut, slot));
                     client
                 }
             };
-            client.batch_execute(&setup).await?;
+            if looks.is_some() {
+                client.batch_execute(&setup).await?;
+            } else {
+                let (set, took) = futures::join!(client.batch_execute(&setup), set_each(&client, [CHECKS]));
+                set?;
+                _ = server.looks.set(took?);
+            }
             Ok::<_, tokio_postgres::Error>(client)
         }));
         let client = self.server.wait(Some(OPENING), async { (&mut opening.0).await.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic())) })?;
-        Ok(PgConn::new(client, generation, &self.schema, self.server.clone(), self.opts.statement_timeout + self.opts.patience.beyond))
+        Ok(PgConn::new(client, generation, &self.schema, self.server.clone(), self.opts.statement_timeout + self.opts.patience.beyond, was_cut))
     }
 
     /// Close this pool's longest-idle connection, for another pool under the same cap. `false`
@@ -1125,8 +1177,11 @@ impl Cap {
 
 // Dropping the Client only queues a disconnect. Keep its slot until the driver
 // actually closes the socket, including on setup failure and during a handoff.
-async fn watch<F: Future<Output = Result<(), tokio_postgres::Error>>>(conn: F, url: String, _slot: Option<Slot>) {
-    if let Err(e) = conn.await {
+async fn watch<F: Future<Output = Result<(), tokio_postgres::Error>>>(conn: F, url: String, cut: Arc<AtomicBool>, _slot: Option<Slot>) {
+    // (Its client hears that it's closed once `conn` is dropped: after this.)
+    let mut conn = std::pin::pin!(conn);
+    if let Err(e) = conn.as_mut().await {
+        cut.store(e.code() == Some(&SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT), Ordering::SeqCst);
         tracing::warn!(db = %url, error = %describe(&e), "database connection lost");
     }
 }
@@ -1187,6 +1242,8 @@ pub(crate) struct PgConn {
     statements: RefCell<HashMap<String, Statement>>,
     /// The connection is unusable (closed, or its state unknown).
     broken: Cell<bool>,
+    /// Postgres ended it because the write that had it was silent for too long ([`PgOptions::silent_within`]).
+    cut: Arc<AtomicBool>,
     /// A serialization failure or deadlock: the transaction can be re-run.
     conflict: Cell<bool>,
     in_tx: Cell<bool>,
@@ -1206,7 +1263,7 @@ pub(crate) struct PgConn {
 }
 
 impl PgConn {
-    fn new(client: Client, generation: u64, schema: &str, server: Arc<Server>, most: Duration) -> PgConn {
+    fn new(client: Client, generation: u64, schema: &str, server: Arc<Server>, most: Duration, cut: Arc<AtomicBool>) -> PgConn {
         PgConn {
             client,
             server,
@@ -1214,6 +1271,7 @@ impl PgConn {
             generation,
             statements: RefCell::new(HashMap::new()),
             broken: Cell::new(false),
+            cut,
             conflict: Cell::new(false),
             in_tx: Cell::new(false),
             failed: RefCell::new(None),

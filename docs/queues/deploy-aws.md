@@ -34,7 +34,7 @@ Everything else is the fleet's ([docs/cloud/README.md](../cloud/README.md), "Nod
 | env | value in the cloud | |
 | --- | --- | --- |
 | `ROLL_PRODUCTS` | includes `queues` | `ROLL_PRODUCTS=queues` makes a queues-only fleet |
-| `ROLL_S3_BUCKET` | the data bucket | logs go under `queues/logs` (`ROLL_QUEUES_STORAGE` overrides: `s3:<bucket>/<prefix>`, `s3express:…`, `quorum:…`) |
+| `ROLL_S3_BUCKET` | the data bucket | logs go under `queues/logs` (`ROLL_QUEUES_STORAGE` overrides: `s3:<bucket>/<prefix>`, `s3express:…` once it's tried, see [storage.md](storage.md), `quorum:…`) |
 | `ROLL_SYSTEM_DATABASE` | the system database | queues' metadata (schema `mq`); a cluster refuses to start without it |
 | `ROLL_DRAIN_TIMEOUT` | `90` | how long a stopping node may take to hand its queues off |
 | `ROLL_QUEUES_IDLE_SUSPEND` | `300` | a vhost without clients for this long is unloaded; it wakes on its next connection |

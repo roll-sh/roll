@@ -1,0 +1,86 @@
+>>> f6b59d8b s1 CREATE TABLE loose (x INT, k INT, i TIME, a INT, b INT)
+  ok 0
+>>> b9c19f2f s1 INSERT INTO loose VALUES (1, 1, '10:00:00', 1, 3), (1, 2, '11:00:00', 1, 3), (2, 3, NULL, 2, 7), (NU
+  ok 5 Records: 5  Duplicates: 0  Warnings: 0
+>>> 453fc05f s1 SELECT DISTINCT x FROM loose ORDER BY x
+# x long(11) charset 63 num from test.loose
+  = x
+  \N
+  1
+  2
+  rows 3
+>>> 822598df s1 SELECT DISTINCT x, k FROM loose ORDER BY x, k
+# x long(11) charset 63 num from test.loose
+# k long(11) charset 63 num from test.loose
+  = x | k
+  \N | 3
+  1 | 1
+  1 | 2
+  2 | 3
+  rows 4
+>>> ed5af41e s1 SELECT DISTINCT * FROM loose ORDER BY x, k
+# x long(11) charset 63 num from test.loose
+# k long(11) charset 63 num from test.loose
+# i time(10) charset 63 binary num from test.loose
+# a long(11) charset 63 num from test.loose
+# b long(11) charset 63 num from test.loose
+  = x | k | i | a | b
+  \N | 3 | \N | 2 | 7
+  1 | 1 | 10:00:00 | 1 | 3
+  1 | 2 | 11:00:00 | 1 | 3
+  2 | 3 | \N | 2 | 7
+  rows 4
+>>> da2b9ca8 s1 SELECT DISTINCT a / b FROM loose ORDER BY 1
+# a / b newdecimal(16,4) charset 63 num
+  = a / b
+  0.2857
+  0.3333
+  rows 2
+>>> bdd6fd0d s1 SELECT COUNT(*) FROM (SELECT DISTINCT x FROM loose) d
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  3
+  rows 1
+>>> 9a26641e s1 SELECT COUNT(DISTINCT x), COUNT(DISTINCT a / b) FROM loose
+# COUNT(DISTINCT x) longlong(21) charset 63 not_null binary
+# COUNT(DISTINCT a / b) longlong(21) charset 63 not_null binary
+  = COUNT(DISTINCT x) | COUNT(DISTINCT a / b)
+  2 | 2
+  rows 1
+>>> 0f2b1815 s1 CREATE TABLE kept (d DOUBLE, v VARCHAR(30))
+  ok 0
+>>> 6e1ea001 s1 INSERT INTO kept SELECT DISTINCT a / b, a / b FROM loose
+  ok 2 Records: 2  Duplicates: 0  Warnings: 0
+>>> cf2afcf7 s1 SELECT * FROM kept ORDER BY d
+# d double(22,31) charset 63 from test.kept
+# v var_string(120) charset 255 from test.kept
+  = d | v
+  0.2857 | 0.2857
+  0.3333 | 0.3333
+  rows 2
+>>> 0c4e1e8f s1 DELETE FROM kept
+  ok 2
+>>> a3f2d8ca s1 INSERT INTO kept SELECT a / b, a / b FROM loose GROUP BY x, a, b
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> ce2afb64 s1 SELECT * FROM kept ORDER BY d
+# d double(22,31) charset 63 from test.kept
+# v var_string(120) charset 255 from test.kept
+  = d | v
+  0.2857 | 0.2857
+  0.2857 | 0.2857
+  0.3333 | 0.3333
+  rows 3
+>>> 6d972e8f s1 SELECT x, k FROM loose GROUP BY x
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.loose.k' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> faabfa9d s1 SELECT k, COUNT(*) FROM loose
+  error 1140 42000 In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'test.loose.k'; this is incompatible with sql_mode=only_full_group_by
+>>> aff5182a s1 SELECT i = GREATEST(TIME '10:00:00', @x) AS x, COUNT(*) FROM loose GROUP BY x
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.loose.i' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 253b0898 s1 SELECT x, SUM(k) FROM loose GROUP BY x ORDER BY x
+# x long(11) charset 63 num from test.loose
+# SUM(k) newdecimal(33) charset 63
+  = x | SUM(k)
+  \N | 6
+  1 | 3
+  2 | 3
+  rows 3

@@ -1,6 +1,6 @@
 //! The metadata on Postgres: followers learn of a write from its notification, not from polling the
 //! version row, and a new row has one owner.
-//! Needs a Postgres URL in `ROLL_CODE_TEST_DATABASE` (`pnpm test:code --docker` sets one); skips without.
+//! Needs a Postgres URL in `ROLL_CODE_TEST_DATABASE` (`pnpm test:queues` sets one); skips without.
 
 use mq_cluster::PgMeta;
 use mq_core::meta::MetaStore;
@@ -74,4 +74,72 @@ async fn a_queue_goes_with_its_bindings() {
     assert_eq!(gone, [&mine[..], &[key(&["jobs"])]].concat());
     // The next write goes on from there.
     assert!(m.put("queue", &key(&["next"]), &row).await.unwrap() > changes.last().unwrap().version);
+}
+
+/// A node that is gone without a word in the middle of a write holds up the others' for half a minute at most.
+#[tokio::test]
+async fn a_write_that_nobody_is_behind_any_more_ends() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Ok(url) = std::env::var("ROLL_CODE_TEST_DATABASE") else { return };
+    let (login, rest) = url.split_once('@').unwrap();
+    let (host, name) = rest.split_once('/').unwrap();
+    // A database of its own: the writes of the tests beside it would wait too.
+    let (admin, conn) = url.parse::<tokio_postgres::Config>().unwrap().connect(tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let own = format!("mq_alone_{:x}", mq_core::rand_u64());
+    admin.batch_execute(&format!("CREATE DATABASE {own}")).await.unwrap();
+    let name = name.split_once('?').map_or(own.clone(), |(_, with)| format!("{own}?{with}"));
+    let url = format!("{login}@{host}/{name}");
+    // Between that node and the database: from its write's second statement on, nothing gets through any more.
+    let (listener, to) = (tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(), host.to_string());
+    let theirs = format!("{login}@{}/{name}", listener.local_addr().unwrap());
+    let (says, mut said) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        let (node, _) = listener.accept().await.unwrap();
+        let ((mut from, mut back), (mut answers, mut db)) = (node.into_split(), tokio::net::TcpStream::connect(to).await.unwrap().into_split());
+        tokio::spawn(async move { tokio::io::copy(&mut answers, &mut back).await });
+        let mut some = vec![0; 32 << 10];
+        while let Ok(n @ 1..) = from.read(&mut some).await {
+            if some[..n].windows(24).any(|w| w == b"INSERT INTO mq.mq_meta (") {
+                says.send(()).await.unwrap();
+                std::future::pending::<()>().await;
+            }
+            db.write_all(&some[..n]).await.unwrap();
+        }
+    });
+    let (gone, other) = (PgMeta::connect(&theirs).await.unwrap(), PgMeta::connect(&url).await.unwrap());
+    let row = serde_json::json!({});
+    let (key, theirs) = (format!("v\u{1f}alone-{:x}", mq_core::rand_u64()), row.clone());
+    tokio::spawn({ let key = key.clone(); async move { gone.put("exchange", &key, &theirs).await } });
+    said.recv().await.unwrap();
+    // (The node itself gives up after 30 s, but nobody hears of that.)
+    let began = std::time::Instant::now();
+    while other.put("exchange", &key, &row).await.is_err() {}
+    let took = began.elapsed();
+    assert!((25..40).contains(&took.as_secs()), "{took:?}");
+    drop(other);
+    admin.batch_execute(&format!("DROP DATABASE {own} WITH (FORCE)")).await.unwrap();
+}
+
+/// What several rows said, asked for at once, is what each says by itself.
+#[tokio::test]
+async fn rows_are_asked_for_together() {
+    let Ok(url) = std::env::var("ROLL_CODE_TEST_DATABASE") else { return };
+    let m = PgMeta::connect(&url).await.unwrap();
+    let vhost = format!("v{:x}", mq_core::rand_u64());
+    let keys: Vec<String> = ["a", "b", "c", "never"].iter().map(|n| format!("{vhost}\u{1f}{n}")).collect();
+    for round in 0..3 {
+        for k in &keys[..3] {
+            m.put("queue", k, &serde_json::json!({ "round": round, "of": k })).await.unwrap();
+        }
+    }
+    m.delete("queue", &keys[1]).await.unwrap();
+    // (Another kind of the same name isn't meant.)
+    m.put("exchange", &keys[0], &serde_json::json!({})).await.unwrap();
+    let all = m.histories("queue", &keys[1..]).await.unwrap();
+    assert!(!all.contains_key(&keys[0]));
+    for (k, len) in keys[1..].iter().zip([4, 3, 0]) {
+        let said = all.get(k).cloned().unwrap_or_default();
+        assert_eq!((said.len(), &said), (len, &m.history("queue", k).await.unwrap()));
+    }
 }

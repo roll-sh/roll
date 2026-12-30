@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 pub mod kind {
@@ -128,6 +128,14 @@ pub trait MetaStore: Send + Sync {
     /// What a row said, oldest first, as far back as the changes are kept. `None`: deleted.
     async fn history(&self, kind: &str, key: &str) -> anyhow::Result<Vec<Option<Value>>> {
         Ok(self.changes_since(0).await?.0.into_iter().filter(|c| c.kind == kind && c.key == key).map(|c| c.value).collect())
+    }
+    /// [`MetaStore::history`] of several rows, by their keys. One that never said anything has none.
+    async fn histories(&self, kind: &str, keys: &[String]) -> anyhow::Result<HashMap<String, Vec<Option<Value>>>> {
+        let mut all = HashMap::new();
+        for key in keys {
+            all.insert(key.clone(), self.history(kind, key).await?);
+        }
+        Ok(all)
     }
     /// Bumped when another node may have written a change, for a store that can say so (Postgres:
     /// `LISTEN`). A follower then reads [`MetaStore::changes_since`] on a bump instead of on a short
