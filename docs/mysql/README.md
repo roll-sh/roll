@@ -767,7 +767,7 @@ in both.
 - **IF or CASE beside a DECIMAL column, with a text sent**, `IF(price IS NULL, ?, price)` with 'n/a': as in MySQL the text is shown as it is where the IF itself is
   a column of the answer, and is a DECIMAL wherever something is made of it (0 for 'n/a'), also to sort by. With DISTINCT, GROUP BY or a UNION, in a derived
   table, a WITH or a subquery, and with ORDER BY over a join it is always the DECIMAL here; MySQL shows the text there too as long as it keeps no table on
-  the way. To avoid it, write `CAST(price AS CHAR)`. And beside a date, `IF(d IS NULL, ?, d)`, MySQL gives NULL where the text is no date; here it's the text.
+  the way, and thirty places of the DECIMAL where it does (0.3333000…, the same number). To avoid it, write `CAST(price AS CHAR)`. And beside a date, `IF(d IS NULL, ?, d)`, MySQL gives NULL where the text is no date; here it's the text.
 - **MAX over a CASE that hands on a sent text**, `INSERT INTO s (i) SELECT MAX(CASE WHEN t.id > ? THEN ? / ? ELSE ? END) FROM t GROUP BY t.g` with '0.5' for
   the last and `i` an INT: MySQL refuses it with 1292. Here it stores what the same statement stores with its values written out.
 - **A constant quotient that IF, CASE, COALESCE or GREATEST hands on, looked for with IN or NOT IN**, `IF(t.g > 3, 1 / 3, 5.5) NOT IN (SELECT …)`: which digits count
