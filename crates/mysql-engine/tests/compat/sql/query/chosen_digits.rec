@@ -1,0 +1,734 @@
+>>> 9baf9c22 s1 CREATE TABLE t (id INT PRIMARY KEY, g INT, z INT DEFAULT 0)
+  ok 0
+>>> c5d5f745 s1 CREATE TABLE r (id INT PRIMARY KEY, n INT, k INT, q DECIMAL(20,9))
+  ok 0
+>>> 511935bc s1 CREATE TABLE took (id INT, g INT)
+  ok 0
+>>> 318e2722 s1 INSERT INTO t (id, g) WITH RECURSIVE s AS (SELECT 1 x UNION ALL SELECT x + 1 FROM s WHERE x < 300) S
+  ok 300 Records: 300  Duplicates: 0  Warnings: 0
+>>> ace3f421 s1 INSERT INTO r (id, n, k) WITH RECURSIVE s AS (SELECT 1 x UNION ALL SELECT x + 1 FROM s WHERE x < 90)
+  ok 90 Records: 90  Duplicates: 0  Warnings: 0
+>>> 3be98244 s1 UPDATE r SET n = 1, k = 3 WHERE id = 5
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 78510ba0 s1 UPDATE r SET n = 2, k = 3 WHERE id = 6
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> 5b5a9a65 s1 UPDATE r SET q = n / k
+  ok 90 Rows matched: 90  Changed: 90  Warnings: 0
+>>> 38e1f46a s1 ANALYZE TABLE t, r
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.t | analyze | status | OK
+  test.r | analyze | status | OK
+  rows 2
+>>> 4f4db8b7 s1 INSERT INTO took SELECT id, g FROM t WHERE id < 90
+  ok 89 Records: 89  Duplicates: 0  Warnings: 0
+>>> 647c9f9f s1 ANALYZE TABLE took
+# Table var_string(512,31) charset 255
+# Op var_string(40,31) charset 255
+# Msg_type var_string(40,31) charset 255
+# Msg_text medium_blob(1572864,31) charset 255
+  = Table | Op | Msg_type | Msg_text
+  test.took | analyze | status | OK
+  rows 1
+>>> b874c9f5 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  1 | 50
+  2 | 50
+  3 | 50
+  rows 4
+>>> c98a8c88 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELE
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  4 | 50
+  5 | 50
+  rows 2
+>>> d365b39a s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  1 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 6
+>>> 3e0e4f23 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELE
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  rows 0
+>>> 8f78dd33 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SE
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 5
+>>> ff5bc046 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  1 | 50
+  rows 1
+>>> 38333db4 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SE
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  1 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 6
+>>> b7dd836d s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  rows 0
+>>> 8514c2f7 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELE
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 5
+>>> bdb70bc2 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  1 | 50
+  rows 1
+>>> 3ad6f7b0 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELE
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  1 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 6
+>>> f305a171 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  rows 0
+>>> fe43e6c0 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.n / r.k 
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  rows 0
+>>> f2f4bbd1 s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING GREATEST(1 / 3, t.g / 100) IN (SELECT r.n / r.k FROM
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  1 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 6
+>>> 7a21bd9b s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.q FROM r
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 50
+  1 | 50
+  2 | 50
+  3 | 50
+  4 | 50
+  5 | 50
+  rows 6
+>>> 88cec41e s1 SELECT t.g, COUNT(*) FROM t GROUP BY t.g HAVING GREATEST(1 / 3, t.g / 100) IN (SELECT r.q FROM r WHE
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  rows 0
+>>> 5f73ebf2 s1 SELECT t.g FROM t GROUP BY t.g HAVING IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n
+# g long(11) charset 63 num from test.t
+  = g
+  0
+  1
+  2
+  3
+  rows 4
+>>> 80b24e35 s1 SELECT t.g FROM t GROUP BY t.g HAVING IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.n / r
+# g long(11) charset 63 num from test.t
+  = g
+  4
+  5
+  rows 2
+>>> 12a53f9f s1 SELECT t.g FROM t GROUP BY t.g HAVING IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q
+# g long(11) charset 63 num from test.t
+  = g
+  0
+  1
+  2
+  3
+  4
+  5
+  rows 6
+>>> 6283cfc0 s1 SELECT t.g FROM t GROUP BY t.g HAVING IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.q FRO
+# g long(11) charset 63 num from test.t
+  = g
+  rows 0
+>>> 66863fc0 s1 SELECT t.g FROM t GROUP BY t.g HAVING CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.n /
+# g long(11) charset 63 num from test.t
+  = g
+  0
+  2
+  3
+  4
+  5
+  rows 5
+>>> c1a493fb s1 SELECT t.g FROM t GROUP BY t.g HAVING CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.n / r.k
+# g long(11) charset 63 num from test.t
+  = g
+  1
+  rows 1
+>>> bea66e81 s1 SELECT t.g FROM t GROUP BY t.g HAVING CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.q F
+# g long(11) charset 63 num from test.t
+  = g
+  0
+  1
+  2
+  3
+  4
+  5
+  rows 6
+>>> 65633cda s1 SELECT t.g FROM t GROUP BY t.g HAVING CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.q FROM 
+# g long(11) charset 63 num from test.t
+  = g
+  rows 0
+>>> b3a271e4 s1 SELECT t.g FROM t GROUP BY t.g HAVING COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.n / r
+# g long(11) charset 63 num from test.t
+  = g
+  0
+  2
+  3
+  4
+  5
+  rows 5
+>>> 8bc16387 s1 SELECT t.g FROM t GROUP BY t.g HAVING COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.n / r.k F
+# g long(11) charset 63 num from test.t
+  = g
+  1
+  rows 1
+>>> aa14377d s1 SELECT t.g FROM t GROUP BY t.g HAVING COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.q FRO
+# g long(11) charset 63 num from test.t
+  = g
+  0
+  1
+  2
+  3
+  4
+  5
+  rows 6
+>>> 326a96be s1 SELECT t.g FROM t GROUP BY t.g HAVING COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.q FROM r 
+# g long(11) charset 63 num from test.t
+  = g
+  rows 0
+>>> b7b4010d s1 SELECT t.g FROM t GROUP BY t.g HAVING GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.n / r.k FROM r WHE
+# g long(11) charset 63 num from test.t
+  = g
+  rows 0
+>>> 24ab995e s1 SELECT t.g FROM t GROUP BY t.g HAVING GREATEST(1 / 3, t.g / 100) IN (SELECT r.n / r.k FROM r WHERE r
+# g long(11) charset 63 num from test.t
+  = g
+  0
+  1
+  2
+  3
+  4
+  5
+  rows 6
+>>> eafd7038 s1 SELECT t.g FROM t GROUP BY t.g HAVING GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.q FROM r WHERE r.i
+# g long(11) charset 63 num from test.t
+  = g
+  0
+  1
+  2
+  3
+  4
+  5
+  rows 6
+>>> e3b06323 s1 SELECT t.g FROM t GROUP BY t.g HAVING GREATEST(1 / 3, t.g / 100) IN (SELECT r.q FROM r WHERE r.id < 
+# g long(11) charset 63 num from test.t
+  = g
+  rows 0
+>>> ce526c14 s1 SELECT COUNT(*), SUM(id) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  200 | 30000
+  rows 1
+>>> 50acd85b s1 SELECT COUNT(*), SUM(id) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.n / r
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  100 | 15150
+  rows 1
+>>> 17ff857d s1 SELECT COUNT(*), SUM(id) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> a77d5e8a s1 SELECT COUNT(*), SUM(id) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.q FRO
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  100 | 15150
+  rows 1
+>>> c34e0d0e s1 SELECT COUNT(*), SUM(id) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.n /
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  250 | 37750
+  rows 1
+>>> d85c581d s1 SELECT COUNT(*), SUM(id) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.n / r.k
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  50 | 7400
+  rows 1
+>>> 6c44ae83 s1 SELECT COUNT(*), SUM(id) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.q F
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> a9e1edc8 s1 SELECT COUNT(*), SUM(id) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.q FROM 
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  50 | 7400
+  rows 1
+>>> 7e0dab82 s1 SELECT COUNT(*), SUM(id) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.n / r
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  250 | 37750
+  rows 1
+>>> 00427959 s1 SELECT COUNT(*), SUM(id) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.n / r.k F
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  50 | 7400
+  rows 1
+>>> 0a58b28f s1 SELECT COUNT(*), SUM(id) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.q FRO
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> 3ea6724c s1 SELECT COUNT(*), SUM(id) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.q FROM r 
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  50 | 7400
+  rows 1
+>>> 9f00bb0d s1 SELECT COUNT(*), SUM(id) FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.n / r.k FROM r WHE
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  0 | \N
+  rows 1
+>>> a131a072 s1 SELECT COUNT(*), SUM(id) FROM t WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.n / r.k FROM r WHERE r
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> 70984bf8 s1 SELECT COUNT(*), SUM(id) FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.q FROM r WHERE r.i
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> 50e00dff s1 SELECT COUNT(*), SUM(id) FROM t WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.q FROM r WHERE r.id < 
+# COUNT(*) longlong(21) charset 63 not_null binary
+# SUM(id) newdecimal(33) charset 63 binary
+  = COUNT(*) | SUM(id)
+  300 | 45150
+  rows 1
+>>> e2057c50 s1 SELECT t.g, COUNT(*) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n / r
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  1 | 42
+  2 | 42
+  3 | 42
+  rows 4
+>>> 880767e5 s1 SELECT t.g, COUNT(*) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.n / r.k F
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  4 | 41
+  5 | 41
+  rows 2
+>>> e2ecbeff s1 SELECT t.g, COUNT(*) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q FRO
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  1 | 42
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 6
+>>> ab55f376 s1 SELECT t.g, COUNT(*) FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.q FROM r 
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  4 | 41
+  5 | 41
+  rows 2
+>>> c72ff082 s1 SELECT t.g, COUNT(*) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.n / r.k
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 5
+>>> d0d41d07 s1 SELECT t.g, COUNT(*) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.n / r.k FRO
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  1 | 42
+  rows 1
+>>> 4f870db5 s1 SELECT t.g, COUNT(*) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.q FROM 
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  1 | 42
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 6
+>>> 9188f18c s1 SELECT t.g, COUNT(*) FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.q FROM r WH
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  1 | 42
+  rows 1
+>>> 3844982e s1 SELECT t.g, COUNT(*) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.n / r.k F
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 5
+>>> b311e0eb s1 SELECT t.g, COUNT(*) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.n / r.k FROM 
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  1 | 42
+  rows 1
+>>> d61dfbe9 s1 SELECT t.g, COUNT(*) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.q FROM r 
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  1 | 42
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 6
+>>> ee6378d8 s1 SELECT t.g, COUNT(*) FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) IN (SELECT r.q FROM r WHER
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  1 | 42
+  rows 1
+>>> f3d37307 s1 SELECT t.g, COUNT(*) FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.n / r.k FROM r WHERE r
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  rows 0
+>>> d0a60a76 s1 SELECT t.g, COUNT(*) FROM t WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.n / r.k FROM r WHERE r.id 
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  1 | 42
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 6
+>>> c914778c s1 SELECT t.g, COUNT(*) FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.q FROM r WHERE r.id < 
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  1 | 42
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 6
+>>> fb9dbcf1 s1 SELECT t.g, COUNT(*) FROM t WHERE GREATEST(1 / 3, t.g / 100) IN (SELECT r.q FROM r WHERE r.id < 40) 
+# g long(11) charset 63 num from test.t
+# COUNT(*) longlong(21) charset 63 not_null
+  = g | COUNT(*)
+  0 | 41
+  1 | 42
+  2 | 42
+  3 | 42
+  4 | 41
+  5 | 41
+  rows 6
+>>> b51400eb s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5)
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  59
+  rows 1
+>>> 3da6dada s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5)
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  89
+  rows 1
+>>> 8db1d0dd s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END N
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  74
+  rows 1
+>>> 0c7c6788 s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END N
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  89
+  rows 1
+>>> 6ec78cfd s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  74
+  rows 1
+>>> 1a4ec0a8 s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  89
+  rows 1
+>>> ffb29794 s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 1256ecfd s1 SELECT COUNT(*) FROM t JOIN took ON took.id = t.id WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  89
+  rows 1
+>>> 451d0e21 s1 INSERT INTO took SELECT id, g FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELEC
+  ok 200 Records: 200  Duplicates: 0  Warnings: 0
+>>> ab5820d4 s1 INSERT INTO took SELECT id, g FROM t WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELEC
+  ok 300 Records: 300  Duplicates: 0  Warnings: 0
+>>> fbb92a03 s1 INSERT INTO took SELECT id, g FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT 
+  ok 250 Records: 250  Duplicates: 0  Warnings: 0
+>>> 55c24972 s1 INSERT INTO took SELECT id, g FROM t WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT 
+  ok 300 Records: 300  Duplicates: 0  Warnings: 0
+>>> 7fe0f80f s1 INSERT INTO took SELECT id, g FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.
+  ok 250 Records: 250  Duplicates: 0  Warnings: 0
+>>> 248fcf46 s1 INSERT INTO took SELECT id, g FROM t WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.
+  ok 300 Records: 300  Duplicates: 0  Warnings: 0
+>>> 0655c576 s1 INSERT INTO took SELECT id, g FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.n / r.k FROM 
+  ok 0 Records: 0  Duplicates: 0  Warnings: 0
+>>> e9c9696b s1 INSERT INTO took SELECT id, g FROM t WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.q FROM r WHER
+  ok 300 Records: 300  Duplicates: 0  Warnings: 0
+>>> 5089045b s1 UPDATE t SET z = z + 1 WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n / r.k FR
+  ok 200 Rows matched: 200  Changed: 200  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> 15bdea8a s1 UPDATE t SET z = z + 1 WHERE IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q FROM r W
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> ed564cad s1 UPDATE t SET z = z + 1 WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.n / r.k FROM
+  ok 250 Rows matched: 250  Changed: 250  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> 8970ed18 s1 UPDATE t SET z = z + 1 WHERE CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.q FROM r WHE
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> 281c444d s1 UPDATE t SET z = z + 1 WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.n / r.k FROM r
+  ok 250 Rows matched: 250  Changed: 250  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> 4cb71a38 s1 UPDATE t SET z = z + 1 WHERE COALESCE(IF(t.g = 1, 1 / 3, NULL), 5.5) NOT IN (SELECT r.q FROM r WHERE
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> f5ae6264 s1 UPDATE t SET z = z + 1 WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.n / r.k FROM r WHERE r.id <
+  ok 0 Rows matched: 0  Changed: 0  Warnings: 24
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+  note 1265 Data truncated for column 'r.n / r.k' at row 1
+>>> 75ea918d s1 UPDATE t SET z = z + 1 WHERE GREATEST(1 / 3, t.g / 100) NOT IN (SELECT r.q FROM r WHERE r.id < 40)
+  ok 300 Rows matched: 300  Changed: 300  Warnings: 0
+>>> 757b525a s1 SELECT SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.id < 
+# SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.n / r.k FROM r WHERE r.id < 40))
+  300
+  rows 1
+>>> 0eff6e85 s1 SELECT SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.n / r.k FROM r WHERE r.id < 40))
+# SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.n / r.k FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.n / r.k FROM r WHERE r.id < 40))
+  0
+  rows 1
+>>> fe73983b s1 SELECT SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q FROM r WHERE r.id < 40)) F
+# SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) NOT IN (SELECT r.q FROM r WHERE r.id < 40))
+  200
+  rows 1
+>>> 9077540c s1 SELECT SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.q FROM r WHERE r.id < 40)) FROM 
+# SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.q FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(IF(t.g > 3, IF(t.g = 4, 1 / 3, 2 / 3), 5.5) IN (SELECT r.q FROM r WHERE r.id < 40))
+  100
+  rows 1
+>>> 0872b5f8 s1 SELECT SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.n / r.k FROM r WHERE r.id < 40
+# SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.n / r.k FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.n / r.k FROM r WHERE r.id < 40))
+  300
+  rows 1
+>>> 466fe093 s1 SELECT SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.n / r.k FROM r WHERE r.id < 40)) F
+# SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.n / r.k FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.n / r.k FROM r WHERE r.id < 40))
+  0
+  rows 1
+>>> 2b2a8d9d s1 SELECT SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.q FROM r WHERE r.id < 40)) FRO
+# SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.q FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END NOT IN (SELECT r.q FROM r WHERE r.id < 40))
+  250
+  rows 1
+>>> c3569cbe s1 SELECT SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.q FROM r WHERE r.id < 40)) FROM t
+# SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.q FROM r WHERE r.id < 40)) newdecimal(24) charset 63 binary
+  = SUM(CASE WHEN t.g = 1 THEN 1 / 3 ELSE 5.5 END IN (SELECT r.q FROM r WHERE r.id < 40))
+  50
+  rows 1
+>>> 0e182f4b s1 SELECT t.g FROM t GROUP BY t.g HAVING IF(COUNT(*) > 9, 1 / 3, 5.5) IN (SELECT r.n / r.k FROM r WHERE
+# g long(11) charset 63 num from test.t
+  = g
+  0
+  1
+  2
+  3
+  4
+  5
+  rows 6
+>>> 6a02cfba s1 SELECT COUNT(*) FROM t WHERE NOT (IF(t.g > 3, 1 / 3, 5.5) IN (SELECT r.n / r.k FROM r WHERE r.id < 4
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  200
+  rows 1
+>>> 20283662 s1 DROP TABLE t, r, took
+  ok 0
