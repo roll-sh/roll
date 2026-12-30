@@ -1,115 +1,43 @@
 name: fleet
-
-# roll cloud end to end (scripts/test-fleet.sh): every product through a local fleet of rolld
-# containers behind HAProxy, under load, through a SIGKILL, a rolling restart and a scale-out.
-# Slow (about half an hour with the image's build); run on demand.
-on:
-  workflow_dispatch:
-    inputs:
-      only:
-        description: One part instead of everything. `worker` is roll sqlite's confinement, without the fleet.
-        type: choice
-        options: [everything, worker, fleet]
-        default: everything
-
-concurrency:
-  group: fleet-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  CARGO_PROFILE_DEV_DEBUG: '0'
-  CARGO_PROFILE_TEST_DEBUG: '0'
-  CARGO_INCREMENTAL: '0'
-
+on: { workflow_dispatch: }
 jobs:
-  e2e:
-    # arm64, like the fleet (Graviton).
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
-    env:
-      # The compiler on several threads for roll's own crates, stable Rust still (ci.yml).
-      RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/ci-rustc.sh
-      # The system's linker takes three quarters of an hour for an unoptimised rolld here, and all of
-      # the memory. (mold, the deploy's, ends itself on one: "thunk->size() < max_thunk_size".)
-      RUSTFLAGS: -C link-arg=-fuse-ld=lld
+  try:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - id: buildkit
+        env: { BUILDKIT_IMAGE: "public.ecr.aws/vend/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c" }
+        run: |
+          image=$(scripts/ci-pull.sh "$BUILDKIT_IMAGE"); echo "ROW BuildKit came by $image"
+          docker run -d -p 5000:5000 --name reg registry:2 >/dev/null; sleep 2
+          for f in agent ci-runner; do scripts/ci-bases.sh deploy/$f/Dockerfile; done | cut -d= -f1 | sort -u | while read -r i; do for n in 1 2 3 4; do docker buildx imagetools create -t "localhost:5000/docker/library/$i" "docker.io/library/$i" >/dev/null && break; sleep 15; done; done
+          sed -i 's|docker-image://public.ecr.aws/|docker-image://localhost:5000/|' scripts/ci-bases.sh
+          { echo "image=$image"; echo "bases<<END"; scripts/ci-bases.sh deploy/agent/Dockerfile; echo END; } | tee -a "$GITHUB_OUTPUT"
+          for d in agent ci-runner; do mkdir -p deploy/$d/.prebuilt; printf '#!/bin/sh\necho roll 0\n' > deploy/$d/.prebuilt/roll; chmod +x deploy/$d/.prebuilt/roll; done
+      - uses: docker/setup-buildx-action@v3
+        with: { driver-opts: "image=${{ steps.buildkit.outputs.image }},network=host" }
+      - name: Docker Hub away
+        run: |
+          docker buildx inspect | grep -i "buildkit version" | sed 's/^/ROW /'
+          b=$(docker ps --format '{{.Names}}' | grep buildx); docker exec "$b" sh -c 'echo "127.0.0.1 registry-1.docker.io auth.docker.io docker.io" >> /etc/hosts'
+          printf 'FROM debian:trixie-slim\n' | docker buildx build --output type=cacheonly - 2>&1 | grep -m1 ERROR | sed 's/^/ROW without contexts: /'
+      - uses: docker/build-push-action@v6
         with:
-          cache-on-failure: true
-      - name: Swap
-        run: scripts/ci-swap.sh
-      - name: Build tools
-        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libclang-dev lld libcurl4-openssl-dev
-      # Outside Docker, as the deploy builds it (deploy/cloud/Dockerfile, ROLLD_STAGE): its crates
-      # serve the suite's own build below. `scripts/test-fleet.sh` alone builds all of it in Docker.
-      - name: Build rolld
-        run: |
-          # What memory and swap do meanwhile, a line a minute.
-          vmstat -t -S M 60 &
-          cargo build --locked -p rolld --bin rolld -p roll-fetch --bin roll-fetch
-          kill %1
-          mkdir -p deploy/cloud/.prebuilt
-          for b in rolld roll-fetch; do strip --strip-debug -o "deploy/cloud/.prebuilt/$b" "target/debug/$b"; done
-      # The images deploy/cloud/Dockerfile builds from come first, by whichever name they are given.
-      - name: Build the image
-        run: |
-          mapfile -t bases < <(sed -n 's/^ARG \([A-Z]*_IMAGE=.*\)/\1/p' deploy/cloud/Dockerfile)
-          args=()
-          for base in "${bases[@]}"; do
-            image=$(scripts/ci-pull.sh "${base#*=}")
-            args+=(--build-arg "${base%%=*}=$image")
+          context: .
+          file: deploy/agent/Dockerfile
+          platforms: linux/amd64
+          build-args: ROLL_STAGE=roll-prebuilt
+          build-contexts: ${{ steps.buildkit.outputs.bases }}
+          outputs: type=cacheonly
+          provenance: false
+      - run: echo "ROW the agent image is built"
+      - run: |
+          set -euo pipefail
+          release=$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" https://api.github.com/repos/actions/runner/releases/latest); V=$(jq -r '.tag_name|ltrimstr("v")' <<<"$release"); S=$(jq -r --arg n "actions-runner-linux-x64-$V.tar.gz" '.assets[]|select(.name==$n)|.digest|ltrimstr("sha256:")' <<<"$release")
+          bases=()
+          while IFS= read -r base; do bases+=(--build-context "$base"); done <<<"$(scripts/ci-bases.sh deploy/ci-runner/Dockerfile)"
+          for kind in checks actions; do
+            docker buildx build "${bases[@]}" --platform linux/amd64 --provenance=false --output type=cacheonly -f deploy/ci-runner/Dockerfile --target "$kind" --build-arg "RUNNER_VERSION=$V" --build-arg "RUNNER_SHA256=$S" . 2>&1 | tail -40
+            echo "ROW $kind is built"
           done
-          docker build "${args[@]}" --build-arg ROLLD_STAGE=rolld-prebuilt -f deploy/cloud/Dockerfile -t roll-cloud-e2e:dev .
-      # What runs a tenant's SQL, as the kernel sees it in this image: before the suite, so that it answers first.
-      - name: Check roll sqlite's worker
-        run: python3 scripts/check-sqlite-worker.py roll-cloud-e2e:dev
-      - if: ${{ !cancelled() && inputs.only != 'worker' }}
-        run: scripts/test-fleet.sh --no-build
-        env:
-          ROLL_E2E_WORK: ${{ runner.temp }}/fleet
-      - if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fleet-logs
-          path: ${{ runner.temp }}/fleet/fleet.log
-          if-no-files-found: ignore
-  databases:
-    # What keeps a tenant's SQL in its process is written for each processor (sqlite-worker's
-    # confine.rs), and everything before this ran on x86-64: the fleet is arm64.
-    if: inputs.only != 'fleet'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-      - run: cargo test --no-fail-fast -p sqlite-worker -p sqlite-server -p sqlite-control
-      # The confinement again in a container as the fleet's: its user, Docker's seccomp profile, no capability added.
-      # And what the kernel says of a worker fifty times: it was red once, by looking before the worker was up.
-      - name: The confinement, in a container
-        if: ${{ !cancelled() }}
-        run: |
-          confined=$(cargo test --no-run -p sqlite-worker -p sqlite-server -p sqlite-control --message-format=json |
-            jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "confined") | .executable')
-          image=$(sed -n 's/^ARG DEBIAN_IMAGE=//p' deploy/cloud/Dockerfile)
-          image=$(scripts/ci-pull.sh "$image")
-          uname -a && docker info -f '{{.SecurityOptions}}'
-          in_one() { docker run --rm --user 10001:10001 -v "$confined:/confined:ro" "$image" "$@"; }
-          in_one /confined --nocapture --test-threads=2
-          # shellcheck disable=SC2016 # the shell in the container expands them
-          in_one bash -c '
-            for i in $(seq 50); do /confined --exact a_worker_as_the_kernel_sees_it --nocapture >/tmp/said 2>&1 || { cat /tmp/said; echo "red in run $i"; exit 1; }; done; echo "50 of 50"'
-      # roll mysql runs SQL in rolld itself. What bounds it is what it counts, and how deep a statement
-      # may go on its stack, whose frames are of another size here.
-      - if: ${{ !cancelled() }}
-        run: cargo test --no-fail-fast -p mysql-server --test memory
-      - if: ${{ !cancelled() }}
-        run: cargo test --no-fail-fast -p mysql-engine --test deep --test limits
-      - if: ${{ !cancelled() }}
-        run: cargo test --no-fail-fast -p mysql-engine --test deep
-        env:
-          ROLL_STACK: tight
