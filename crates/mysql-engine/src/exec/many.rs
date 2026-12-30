@@ -168,8 +168,13 @@ pub struct Left(Mutex<Vec<(Parts, Charge)>>);
 
 impl Left {
     pub fn clear(&self) {
-        let all = std::mem::take(&mut *self.0.lock().unwrap());
-        drop(all);
+        // (What goes may leave something itself.)
+        loop {
+            let all = std::mem::take(&mut *self.0.lock().unwrap());
+            if all.is_empty() {
+                return;
+            }
+        }
     }
 }
 
