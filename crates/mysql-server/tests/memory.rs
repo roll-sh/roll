@@ -118,6 +118,11 @@ fn long_data_of_many_statements_is_bounded() {
         c.command(&[&[0x18, id, 0, 0, 0, 0, 0][..], &megabyte].concat()).await;
     }
     assert_eq!(c.ask(b"\x0e").await[0], 0);
+    // The execute hears of what was too long. That's the client's own doing, though its number is that of a fault of roll's.
+    c.command(&[&[0x18, 1, 0, 0, 0, 0, 0][..], &megabyte].concat()).await;
+    let told = mysql_server::told_so_far();
+    assert_eq!(error(&c.ask(&[0x17, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0xfc, 0]).await).0, 1105);
+    assert_eq!(mysql_server::told_so_far(), told);
     let kept = (LIVE.load(SeqCst) - before) / MB;
     println!("64 statements of one connection hold {kept} MB of long data");
     assert!(kept < 8, "{kept} MB held by one connection whose max_allowed_packet is 1 MB");
@@ -280,11 +285,11 @@ fn long_data_counts_what_it_takes() {
         body.extend(std::iter::repeat_n(0, params.div_ceil(8) as usize));
         body.push(1);
         body.extend(std::iter::repeat_n([0xfc, 0], params as usize).flatten());
-        let began = Instant::now();
+        let (began, told) = (Instant::now(), mysql_server::told_so_far().no_memory);
         c.command(&body).await;
         let said = c.recv().await.unwrap();
         if mb == 1 {
-            assert_eq!(error(&said).0, 1041);
+            assert_eq!((error(&said).0, mysql_server::told_so_far().no_memory), (1041, told + 1), "whoever runs the node hears of it too");
             return;
         }
         assert_ne!(said[0], 0xff, "{:?}", error(&said));

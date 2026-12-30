@@ -490,6 +490,21 @@ rolld sizes them by the node (`Room` in `rolld/src/databases.rs`): with 8 GB, th
 for the node, 125 MB for an account and 96 MB for one of its databases. A plan's part (`free` a quarter, `pro` half)
 counts for both, down to 32 MB, which any database has.
 
+**Before a password is checked** a client is a stranger, and has this (`mysql_server::Config`, `logins.rs`):
+
+| | |
+| --- | --- |
+| Places for logins | 1,024, and 64 of them for one network (an IPv4 address, an IPv6 /64); its others wait, no longer than a login may take. When all places are taken and one more comes, the oldest login ends |
+| How long | 10 s in all, waiting for a place included |
+| What it says | up to 80 KB, as clients may send 64 KB of attributes. What is over 4 KB counts for all logins together: 16 MB, and who finds no room is refused (1040) |
+| What is kept of that | names up to 300 bytes (longer ones are cut, and are nobody's), 512 bytes of attributes and 128 of them |
+| Once it's refused | a second to read why. It has its place until it's gone; who found none is told if it takes that at once |
+| A look at the users | one at a time for all strangers together, and in that line each network has one place. Sessions that wake, and logged in clients that change their user, have a line of their own, with one place for each database, so they never stand behind strangers. Who waits there for 10 s is told to try again (1105) |
+| A TLS handshake | up to 70 KB while it goes on, which nothing counts: 70 MB for all places |
+
+**What this doesn't hold:** strangers from about a thousand networks at once, all logging in. A login then waits for a round of all of them and may be the oldest before it's looked
+up, so it ends without a word, whoever it is. And a customer in the same network as many strangers stands in line with them. Sessions that are logged in notice neither.
+
 - The views a statement names expand to 1,000 views at most, those inside of them counted each time: more is error
   1116.
 - A statement that would fit by itself isn't refused because others have the memory. The whole rule, and why, is in

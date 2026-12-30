@@ -141,7 +141,7 @@ async fn a_user_is_let_in_by_its_password_until_it_changes() {
     // What a login is checked with, and whether it may write.
     let login = |user: &str| {
         let users = &n.mysql.users;
-        let (_, records) = users.records(id, user).unwrap()?;
+        let records = users.records(id, user).unwrap()?;
         Some((records.first()?.verifier, users.access_of(id, user).unwrap()?))
     };
     assert!(login("app").unwrap() == (Verifier::Is(verifier(password)), Access::Full));
@@ -247,7 +247,7 @@ async fn a_users_connections_end_also_when_nobody_waits_for_that() {
         let ends = async { while n.told.ended.lock().unwrap().pop().is_none() { tokio::time::sleep(Duration::from_millis(10)).await } };
         tokio::time::timeout(Duration::from_secs(5), ends).await.unwrap_or_else(|_| panic!("{method} {path}: they go on"));
     }
-    assert!(n.mysql.users.records(id, "ann").unwrap().is_none_or(|(_, r)| r.is_empty()));
+    assert!(n.mysql.users.records(id, "ann").unwrap().is_none_or(|r| r.is_empty()));
 }
 
 /// One made in SQL is in the same list, gets a new password the same way, and keeps the one it has when
@@ -265,7 +265,7 @@ async fn users_made_in_sql_are_the_same_records() {
     sql.put(record(Verifier::Is([9; 32]), false)).await.unwrap();
     // Locked, with the password it had.
     sql.put(record(Verifier::Unchanged, true)).await.unwrap();
-    let (_, kept) = n.mysql.users.records(id, "o'neil").unwrap().unwrap();
+    let kept = n.mysql.users.records(id, "o'neil").unwrap().unwrap();
     assert!(kept == [record(Verifier::Is([9; 32]), true)]);
     let listed = n.ok("GET", &users, Value::Null).await;
     assert_eq!((&listed[1]["name"], &listed[1]["access"], &listed[1]["host"], &listed[1]["can_log_in"]), (&json!("o'neil@10.%"), &Value::Null, &json!("10.%"), &json!(false)));
@@ -291,7 +291,7 @@ async fn users_made_in_sql_are_the_same_records() {
     let mut known: Vec<String> = branch.managed().await.unwrap().into_iter().map(|m| m.name).collect();
     known.sort();
     assert_eq!(known, ["app", "report"], "a view that report made is read as report");
-    assert!(n.mysql.users.records(&branch.db, "report").unwrap().unwrap().1.is_empty());
+    assert!(n.mysql.users.records(&branch.db, "report").unwrap().unwrap().is_empty());
     assert_eq!(n.ok("GET", &format!("/v1/mysql/databases/{}/users", branch.db), Value::Null).await.as_array().unwrap().len(), 1);
     // The name is free there.
     n.ok("POST", &format!("/v1/mysql/databases/{}/users", branch.db), json!({ "name": "report" })).await;

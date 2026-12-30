@@ -5,6 +5,7 @@ use crate::engine::SqlError;
 use crate::io::{Broken, Input, Output};
 use crate::peers::{Connections, Counted, no_memory};
 use crate::scratch::{BLOCK, Block, Scratch};
+use crate::told::tell;
 use bytes::Bytes;
 use mysql_proto::response::{self, Column, Ok as Done};
 use mysql_proto::{Cursor, cap, status, value};
@@ -270,7 +271,7 @@ impl<'c> Results<'c> {
             // A cursor's columns, which nobody has seen.
             self.out.cut((0, self.seq));
         }
-        self.out.packets.packet(|o| response::error(o, e.code, Some(&e.state), &e.message));
+        tell(&mut self.out.packets, &e, true);
         None
     }
 }
