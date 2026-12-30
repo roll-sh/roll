@@ -839,6 +839,18 @@ impl RollResources {
         .await
     }
 
+    /// Whether roll tasks' `tenant` has the API key `id`, asked as the operator. A tenant that's gone has none; tasks that is
+    /// off on this node, or doesn't answer, is an error.
+    async fn tasks_has_key(&self, tenant: &str, id: &str) -> anyhow::Result<bool> {
+        let (api, path) = (self.products.clone(), format!("{}/v1/tasks/api-keys", tasks_prefix(tenant)));
+        let (status, v) = blocking(move || api.call_status(axum::http::Method::GET, &path, None).map_err(|e| anyhow::anyhow!("{e}"))).await?;
+        if crate::secrets::product_gone(status, &v) {
+            return Ok(false);
+        }
+        let keys = v.as_array().filter(|_| status.is_success()).ok_or_else(|| anyhow::anyhow!("roll tasks' keys of {tenant} couldn't be listed: {status}"))?;
+        Ok(keys.iter().any(|k| k["id"] == id))
+    }
+
     /// A drain's data stream on a roll search cluster, through search's console as the operator
     /// (its owner node on a fleet): roll apps' index template `name` (put again each time, so
     /// it follows roll's), the stream (there already is fine) and its retention.
@@ -1615,19 +1627,20 @@ impl Resources for RollResources {
             let kept: serde_json::Value = serde_json::from_str(kept).unwrap_or_default();
             let Some(id) = kept["tasks_key"].as_str() else { return Ok(()) };
             let path = format!("{}/v1/tasks/api-keys/{}", tasks_prefix(r#ref), urlencoding::encode(id));
-            // As the tenant, with the key itself; a link kept before its token was, as the operator.
-            return match kept["token"].as_str() {
+            // As the tenant, with the link's own key; a link kept before its token was, as the operator.
+            let deleted = match kept["token"].as_str() {
                 Some(token) => {
                     let (base, _, http) = &self.api;
-                    let resp = http.delete(format!("{}{path}", base.trim_end_matches('/'))).bearer_auth(token).send().await?;
-                    let status = axum::http::StatusCode::from_u16(resp.status().as_u16()).unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
-                    // A 404 is the key gone only when tasks itself says so: tasks off on this node
-                    // answers one too (`{"product": "tasks"}`), and the key still works then.
-                    let gone = status == axum::http::StatusCode::NOT_FOUND && crate::secrets::product_gone(status, &resp.json().await.unwrap_or_default());
-                    anyhow::ensure!(status.is_success() || gone, "tasks tenant {}: deleting its key answered {status}", r#ref);
-                    Ok(())
+                    let status = http.delete(format!("{}{path}", base.trim_end_matches('/'))).bearer_auth(token).send().await?.status();
+                    if status.is_success() { Ok(()) } else { Err(anyhow::anyhow!("tasks tenant {}: deleting its key answered {status}", r#ref)) }
                 }
                 None => self.tasks_call(axum::http::Method::DELETE, path, None).await.map(|_| ()),
+            };
+            // Anything but a success leaves open what became of the key: a 401 says only that this token wasn't taken, which is
+            // what a key that's gone gets, and one of a tenant that's gone. So the operator looks: ended is what isn't there.
+            return match deleted {
+                Err(e) if self.tasks_has_key(r#ref, id).await? => Err(e),
+                _ => Ok(()),
             };
         }
         // Ending a credential always works: no guard.
@@ -2614,6 +2627,38 @@ mod tests {
         assert_eq!(r.link_vars(LinkKind::Tasks, "shop").await.unwrap().len(), 1);
         r.unlink(LinkKind::Tasks, "shop", &m.kept).await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [r#"key shop "roll apps svc_a""#, "deleted shop key_9"]);
+    }
+
+    /// Unlinking a roll tasks tenant ends once its key is gone, whoever deleted it, and never while it works: against roll tasks
+    /// itself, which answers a dead key, a wrong token and a tenant that isn't there alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tasks_key_counts_as_ended_only_once_its_gone() {
+        use ::tasks::store::log::{Log, LogConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let log = Log::open(LogConfig::new(Arc::new(object_store::memory::InMemory::new()), "tasks", dir.path().to_path_buf())).await.unwrap();
+        let cell = ::tasks::tenants::Cell::start(log, Default::default()).await.unwrap();
+        cell.create("shop").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(axum::serve(listener, cell.clone().router()).into_future());
+        let at = |router| {
+            let products = crate::secrets::Api::default();
+            products.set(router);
+            RollResources { postgres: None, redis: None, api: (base.clone(), None, reqwest::Client::new()), products, branches: None, search_guard: None, access: Default::default(), previews: Default::default(), previews_here: false }
+        };
+        let (r, off) = (at(cell.clone().router()), at(axum::Router::new()));
+        let key = async || r.link(LinkKind::Tasks, "shop", "svc_a", &Default::default()).await.unwrap().unwrap().kept;
+        let unlink = async |r: &RollResources, kept: &str| r.unlink(LinkKind::Tasks, "shop", kept).await.is_ok();
+        let (one, two) = (key().await, key().await);
+        // Refused, though it is there: what was kept of its token doesn't open it.
+        let mut refused: serde_json::Value = serde_json::from_str(&one).unwrap();
+        refused["token"] = "rt_other".into();
+        assert!(!unlink(&r, &refused.to_string()).await, "it still works");
+        assert!(unlink(&r, &one).await);
+        assert!(unlink(&r, &one).await, "gone already");
+        assert!(!unlink(&off, &one).await, "nobody can say so where tasks is off");
+        assert!(cell.delete("shop").await.unwrap());
+        assert!(unlink(&r, &two).await, "gone with its tenant");
     }
 
     /// roll apps starts before roll-access and roll previews are handed to it: what it asks them

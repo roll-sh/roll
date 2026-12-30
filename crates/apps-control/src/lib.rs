@@ -2800,7 +2800,7 @@ impl Apps {
         let sid = id.to_string();
         for (kind, r, _, minted) in self.db(move |s| s.links_minted(&sid)).await? {
             if let Some(m) = minted {
-                self.revoke_link(id, kind, &r, &m.kept).await;
+                self.end_credential(id, kind, &r, &m.kept).await;
             }
         }
         let sid = id.to_string();
@@ -6580,11 +6580,13 @@ impl Apps {
         if let Some(old) = had.as_ref().filter(|_| had_opts.as_deref().unwrap_or("{}") != opts_text) {
             let new = self.deps.resources.link(kind, r#ref, service, &options).await.map_err(|e| Error::BadRequest(e.to_string()))?.ok_or_else(|| Error::BadRequest(format!("{} made no credential for the link", kind.as_str())))?;
             let (sid, r, was, n, o) = (service.to_string(), r#ref.to_string(), old.kept.clone(), new.clone(), opts_text.clone());
-            if let Err(e) = self.db(move |s| s.swap_link_minted(&sid, kind, &r, &was, &n, &o)).await {
-                let _ = self.deps.resources.unlink(kind, r#ref, &new.kept).await;
-                return Err(e);
+            match self.db(move |s| s.swap_link_minted(&sid, kind, &r, &was, &n, &o)).await {
+                Ok(old) => self.revoke_owed(old).await,
+                Err(e) => {
+                    self.end_credential(service, kind, r#ref, &new.kept).await;
+                    return Err(e);
+                }
             }
-            self.revoke_link(service, kind, r#ref, &old.kept).await;
         }
         let (sid, r) = (service.to_string(), r#ref.to_string());
         let (had, handed_over) = self.db(move |s| Ok((s.links_minted(&sid)?.into_iter().find(|(k, rr, _, _)| *k == kind && *rr == r).and_then(|(_, _, _, m)| m), s.links_handed_over(&sid)?.contains(&(kind, r))))).await?;
@@ -6622,7 +6624,7 @@ impl Apps {
             // and what this one made goes again.
             Ok(false) => {
                 if let Some(m) = minted.as_ref().filter(|_| fresh) {
-                    self.revoke_link(service, kind, r#ref, &m.kept).await;
+                    self.end_credential(service, kind, r#ref, &m.kept).await;
                 }
                 let (sid, r) = (service.to_string(), r#ref.to_string());
                 self.db(move |s| s.links_minted(&sid)).await?.into_iter().find(|(k, rr, _, _)| *k == kind && *rr == r).and_then(|(_, _, _, m)| m).map_or(vars, |m| m.vars)
@@ -6630,7 +6632,7 @@ impl Apps {
             Err(e) => {
                 // Not kept: what was just made for it goes again.
                 if let Some(m) = minted.as_ref().filter(|_| fresh) {
-                    let _ = self.deps.resources.unlink(kind, r#ref, &m.kept).await;
+                    self.end_credential(service, kind, r#ref, &m.kept).await;
                 }
                 return Err(e);
             }
@@ -6772,10 +6774,10 @@ impl Apps {
             Ok(true) => return Ok(Some(m)),
             // Not kept, nor another's: what was just made goes again.
             Err(e) => {
-                self.revoke_link(&svc.id, kind, r#ref, &m.kept).await;
+                self.end_credential(&svc.id, kind, r#ref, &m.kept).await;
                 return Err(e.into());
             }
-            Ok(false) => self.revoke_link(&svc.id, kind, r#ref, &m.kept).await,
+            Ok(false) => self.end_credential(&svc.id, kind, r#ref, &m.kept).await,
         }
         let (sid, r) = (svc.id.clone(), r#ref.to_string());
         Ok(self.db(move |s| s.links_minted(&sid)).await?.into_iter().find(|(k, rr, _, _)| *k == kind && *rr == r).and_then(|(_, _, _, m)| m))
@@ -6783,17 +6785,15 @@ impl Apps {
 
     pub async fn delete_link(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, audit: Audit) -> Result<()> {
         let kind = LinkKind::parse(kind)?;
-        let sid = service.to_string();
-        let minted = self.db(move |s| s.links_minted(&sid)).await?.into_iter().find(|(k, rr, _, _)| *k == kind && rr == r#ref).and_then(|(_, _, _, m)| m);
         let (sid, r) = (service.to_string(), r#ref.to_string());
-        self.audited([audit], move |s| s.delete_link(&sid, kind, &r)).await?;
+        let owed = self.audited([audit], move |s| s.delete_link(&sid, kind, &r)).await?;
         // Each environment's branch of it goes too.
         let sid = service.to_string();
         for e in self.db(move |s| s.environments(&sid)).await.unwrap_or_default() {
             self.drop_branches(service, &e.name, Some((kind, r#ref.to_string()))).await;
         }
-        if let Some(m) = minted {
-            self.revoke_link(service, kind, r#ref, &m.kept).await;
+        if let Some(owed) = owed {
+            self.revoke_owed(owed).await;
         }
         Ok(())
     }
@@ -7068,13 +7068,6 @@ impl Apps {
             self.db(move |s| s.put_link_keys(&sid, &e, kind, &r, &crate::store::LinkKeys::default())).await?;
         }
         Ok(())
-    }
-
-    /// Revoke a link's own credentials (a failure is in the log: the link is gone either way).
-    async fn revoke_link(self: &Arc<Self>, service: &str, kind: LinkKind, r#ref: &str, kept: &str) {
-        if let Err(e) = self.deps.resources.unlink(kind, r#ref, kept).await {
-            tracing::warn!(service, kind = kind.as_str(), r#ref, error = %e, "apps: a link's credentials couldn't be revoked");
-        }
     }
 
     // ── domains ──

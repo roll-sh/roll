@@ -1851,8 +1851,13 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   OpenSearch), instead of the resource's own password. Its variables are kept sealed with the
   link (AAD names the service, kind and resource) and are what deploys and listings read;
   setting the link's prefix again keeps the same credential. Unlinking, or deleting the service,
-  revokes it (`Resources::unlink`; a revoke that fails is logged, and the link is gone either
-  way). A link that can't be stored revokes what it just made. Kinds that don't (Postgres and
+  revokes it at once, whatever still runs with it (`Resources::unlink`). The write that drops the
+  link records the credential in `link_revocations` first (window 0 to 0: nothing holds it), so a
+  revoke that fails, or a node that ends before it, is tried again as a rotated one's is ("Rotating
+  a link's credential"), on one node, also once the service is deleted. After an hour of failing,
+  `link.revoke_failed`: a deleted service's is its project's own event (`data.service`,
+  `data.project`), as nobody is told a deleted service's. A link that can't be stored revokes what
+  it just made the same way. Kinds that don't (Postgres and
   Redis today) read the resource's variables fresh at each deploy. A `search` link makes its own: it goes
   through roll secrets' search provider like a bucket's (rolld's `secrets::Search`, through search's
   keys route with `access: "data"`): an API key with a data-only role, or on an OpenSearch-flavor
