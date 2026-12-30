@@ -4198,3 +4198,55 @@ s1: BEGIN
 s1: UPDATE t SET k = 1 WHERE id = 2
 s2: SELECT id FROM t WHERE EXISTS (SELECT 1 FROM del() v WHERE v = t.k AND (hs(v) OR true)) FOR UPDATE
 s1: COMMIT
+
+== EXISTS hashed: a volatile condition in its FROM
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t, onoff
+s1: BEGIN
+s1: UPDATE onoff SET yes = false WHERE id = 2; UPDATE t SET note = 'seen' WHERE id = 2
+s3: BEGIN
+s3: UPDATE onoff SET yes = false WHERE id = 4; UPDATE t SET note = 'seen' WHERE id = 4
+s2: DELETE FROM t WHERE EXISTS (SELECT 1 FROM (SELECT o.id FROM onoff o WHERE hs(o.id)) s WHERE s.id = t.id) OR id < 0 RETURNING id
+s1: COMMIT
+s3: COMMIT
+
+== EXISTS hashed: a volatile call in JOIN ON
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t, onoff
+s1: BEGIN
+s1: UPDATE onoff SET yes = false WHERE id = 2; UPDATE t SET note = 'seen' WHERE id = 2
+s3: BEGIN
+s3: UPDATE onoff SET yes = false WHERE id = 4; UPDATE t SET note = 'seen' WHERE id = 4
+s2: DELETE FROM t WHERE EXISTS (SELECT 1 FROM onoff o LEFT JOIN onoff v ON v.id = o.id AND hs(o.id) WHERE o.id = t.id AND v.id IS NOT NULL) OR id < 0 RETURNING id
+s1: COMMIT
+s3: COMMIT
+
+== NOT EXISTS hashed, a NULL
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE yes; END'; ANALYZE t, onoff
+s1: BEGIN
+s1: UPDATE onoff SET yes = false WHERE id = 2; UPDATE t SET k = NULL WHERE id = 2
+s3: BEGIN
+s3: UPDATE onoff SET yes = false WHERE id = 4; UPDATE t SET note = 'seen' WHERE id = 4
+s2: DELETE FROM t WHERE NOT EXISTS (SELECT 1 FROM gp() v WHERE v = t.k) OR id < 0 RETURNING id
+s1: COMMIT
+s3: COMMIT
+
+== MERGE's own condition runs an EXISTS by row
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE TABLE src(id int, v int); INSERT INTO src SELECT i, i * 100 FROM generate_series(1, 4) i; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t, onoff, src
+s1: BEGIN
+s1: UPDATE onoff SET yes = false WHERE id = 3; UPDATE t SET amount = 7 WHERE id = 2
+s2: MERGE INTO t USING src s ON t.id = s.id AND EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hs(id)) SELECT 1 FROM q WHERE id = t.id) WHEN MATCHED THEN UPDATE SET amount = s.v WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'none'
+s1: COMMIT
+
+== MERGE's own condition with RETURNING
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE TABLE src(id int, v int); INSERT INTO src SELECT i, i * 100 FROM generate_series(1, 4) i; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t, onoff, src
+s1: BEGIN
+s1: UPDATE onoff SET yes = false WHERE id = 3; UPDATE t SET amount = 7 WHERE id = 2
+s2: MERGE INTO t USING src s ON t.id = s.id AND (EXISTS (SELECT 1 FROM (SELECT o.id FROM onoff o WHERE hs(o.id)) x WHERE x.id = t.id) OR t.id < 0) WHEN MATCHED THEN UPDATE SET amount = s.v WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'none' RETURNING merge_action(), t.id, amount, note
+s1: COMMIT
+
+== EXISTS hashed: the plan
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t, onoff
+s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM (SELECT o.id FROM onoff o WHERE hs(o.id)) s WHERE s.id = t.k) OR t.id < 0
+s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM onoff o JOIN onoff v ON v.id = o.id AND hs(o.id) WHERE o.id = t.k) OR t.id < 0
+s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hs(id)) SELECT 1 FROM q WHERE id = t.k) OR t.id < 0
+s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM onoff o WHERE o.id = t.k AND hs(o.id)) OR t.id < 0
+s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM (SELECT o.id FROM onoff o WHERE hs(o.id)) s WHERE s.id > t.k) OR t.id < 0

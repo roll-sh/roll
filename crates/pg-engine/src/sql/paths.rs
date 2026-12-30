@@ -8467,6 +8467,7 @@ fn plan_level_ordered(
     } else {
         *plan = Arc::try_unwrap(whole).unwrap_or_else(|a| (*a).clone());
     }
+    crate::sql::explain::decide_exists(plan, ctx);
     if let Some(b) = bound {
         note_bound_join_tree(ctx, plan, b);
     }
@@ -8932,6 +8933,7 @@ impl Planner<'_, '_> {
                     qual: false,
                     tlist: false,
                     joined: Default::default(),
+                    hashed: None,
                 }))
             })
             .collect();

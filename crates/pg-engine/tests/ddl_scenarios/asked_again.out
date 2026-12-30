@@ -8777,3 +8777,99 @@ s1: COMMIT
   s1 <- ok
   s2 <- 1 ; 2 ; 3 ; 4
 F196= t|1|1|10|was ; t|2|1|20|was ; t|3|3|30|was ; t|4|4|40|was ; t|5|5|50|was
+== EXISTS hashed: a volatile condition in its FROM
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t, onoff
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET yes = false WHERE id = 2; UPDATE t SET note = 'seen' WHERE id = 2
+  s1 <- ok
+s3: BEGIN
+  s3 <- ok
+s3: UPDATE onoff SET yes = false WHERE id = 4; UPDATE t SET note = 'seen' WHERE id = 4
+  s3 <- ok
+s2: DELETE FROM t WHERE EXISTS (SELECT 1 FROM (SELECT o.id FROM onoff o WHERE hs(o.id)) s WHERE s.id = t.id) OR id < 0 RETURNING id
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+s3: COMMIT
+  s2 <- 1 ; 3 ; 4
+  s3 <- ok
+F178
+== EXISTS hashed: a volatile call in JOIN ON
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t, onoff
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET yes = false WHERE id = 2; UPDATE t SET note = 'seen' WHERE id = 2
+  s1 <- ok
+s3: BEGIN
+  s3 <- ok
+s3: UPDATE onoff SET yes = false WHERE id = 4; UPDATE t SET note = 'seen' WHERE id = 4
+  s3 <- ok
+s2: DELETE FROM t WHERE EXISTS (SELECT 1 FROM onoff o LEFT JOIN onoff v ON v.id = o.id AND hs(o.id) WHERE o.id = t.id AND v.id IS NOT NULL) OR id < 0 RETURNING id
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+s3: COMMIT
+  s2 <- 1 ; 3 ; 4
+  s3 <- ok
+F178
+== NOT EXISTS hashed, a NULL
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION gp() RETURNS SETOF int LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN QUERY SELECT id FROM onoff WHERE yes; END'; ANALYZE t, onoff
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET yes = false WHERE id = 2; UPDATE t SET k = NULL WHERE id = 2
+  s1 <- ok
+s3: BEGIN
+  s3 <- ok
+s3: UPDATE onoff SET yes = false WHERE id = 4; UPDATE t SET note = 'seen' WHERE id = 4
+  s3 <- ok
+s2: DELETE FROM t WHERE NOT EXISTS (SELECT 1 FROM gp() v WHERE v = t.k) OR id < 0 RETURNING id
+  s2 <- 5
+s1: COMMIT
+  s1 <- ok
+s3: COMMIT
+  s3 <- ok
+F197= t|1|1|10|was ; t|2|NULL|20|was ; t|3|3|30|was ; t|4|4|40|seen
+== MERGE's own condition runs an EXISTS by row
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE TABLE src(id int, v int); INSERT INTO src SELECT i, i * 100 FROM generate_series(1, 4) i; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t, onoff, src
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET yes = false WHERE id = 3; UPDATE t SET amount = 7 WHERE id = 2
+  s1 <- ok
+s2: MERGE INTO t USING src s ON t.id = s.id AND EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hs(id)) SELECT 1 FROM q WHERE id = t.id) WHEN MATCHED THEN UPDATE SET amount = s.v WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'none'
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- ok
+F198= t|1|1|100|was ; t|2|2|200|was ; t|3|3|30|none ; t|4|4|400|was ; t|5|5|50|none
+== MERGE's own condition with RETURNING
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE TABLE src(id int, v int); INSERT INTO src SELECT i, i * 100 FROM generate_series(1, 4) i; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t, onoff, src
+  s0 <- ok
+s1: BEGIN
+  s1 <- ok
+s1: UPDATE onoff SET yes = false WHERE id = 3; UPDATE t SET amount = 7 WHERE id = 2
+  s1 <- ok
+s2: MERGE INTO t USING src s ON t.id = s.id AND (EXISTS (SELECT 1 FROM (SELECT o.id FROM onoff o WHERE hs(o.id)) x WHERE x.id = t.id) OR t.id < 0) WHEN MATCHED THEN UPDATE SET amount = s.v WHEN NOT MATCHED BY SOURCE THEN UPDATE SET note = 'none' RETURNING merge_action(), t.id, amount, note
+  s2 waits
+s1: COMMIT
+  s1 <- ok
+  s2 <- UPDATE|1|100|was ; UPDATE|2|200|was ; UPDATE|3|300|was ; UPDATE|4|400|was ; UPDATE|5|50|none
+F199= t|1|1|100|was ; t|2|2|200|was ; t|3|3|300|was ; t|4|4|400|was ; t|5|5|50|none
+== EXISTS hashed: the plan
+s0: CREATE TABLE t(id int PRIMARY KEY, k int, amount int, note text); INSERT INTO t SELECT i, i, i * 10, 'was' FROM generate_series(1, 5) i; CREATE TABLE onoff(id int PRIMARY KEY, yes bool); INSERT INTO onoff SELECT i, i <> 5 FROM generate_series(1, 7) i; CREATE FUNCTION hs(i int) RETURNS bool LANGUAGE plpgsql VOLATILE AS 'BEGIN RETURN (SELECT yes FROM onoff WHERE id = i); END'; ANALYZE t, onoff
+  s0 <- ok
+s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM (SELECT o.id FROM onoff o WHERE hs(o.id)) s WHERE s.id = t.k) OR t.id < 0
+  s1 <- Seq Scan on t ;   Filter: ((ANY (k = (hashed SubPlan 2).col1)) OR (id < 0)) ;   SubPlan 2 ;     ->  Seq Scan on onoff o ;           Filter: hs(id)
+s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM onoff o JOIN onoff v ON v.id = o.id AND hs(o.id) WHERE o.id = t.k) OR t.id < 0
+  s1 <- Seq Scan on t ;   Filter: ((NOT (ANY (k = (hashed SubPlan 2).col1))) OR (id < 0)) ;   SubPlan 2 ;     ->  Seq Scan on onoff v ;           Filter: hs(id)
+s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE EXISTS (WITH q AS MATERIALIZED (SELECT id FROM onoff WHERE hs(id)) SELECT 1 FROM q WHERE id = t.k) OR t.id < 0
+  s1 <- Seq Scan on t ;   Filter: ((ANY (k = (hashed SubPlan 4).col1)) OR (id < 0)) ;   SubPlan 4 ;     ->  CTE Scan on q ;           CTE q ;             ->  Seq Scan on onoff ;                   Filter: hs(id)
+s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM onoff o WHERE o.id = t.k AND hs(o.id)) OR t.id < 0
+  s1 <- Seq Scan on t ;   Filter: (EXISTS(SubPlan 1) OR (id < 0)) ;   SubPlan 1 ;     ->  Seq Scan on onoff o ;           Filter: ((id = t.k) AND hs(id))
+s1: EXPLAIN (COSTS OFF) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM (SELECT o.id FROM onoff o WHERE hs(o.id)) s WHERE s.id > t.k) OR t.id < 0
+  s1 <- Seq Scan on t ;   Filter: (EXISTS(SubPlan 1) OR (id < 0)) ;   SubPlan 1 ;     ->  Seq Scan on onoff o ;           Filter: ((id > t.k) AND hs(id))
+F187
