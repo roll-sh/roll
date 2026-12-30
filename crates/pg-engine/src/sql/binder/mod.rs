@@ -3388,6 +3388,8 @@ impl<'b, 'a> Binder<'b, 'a> {
             // (A composite's fields' checks: the value is what it was.)
             Expr::CoerceToDomain(x, d) if !d.fields.is_empty() => return self.declared_domain_at(x, depth),
             Expr::CoerceToDomain(_, d) => return Some(d.oid),
+            // (Under the collation of the call it came from: `under_call`.)
+            Expr::Collate(x, _, ..=IMPLICIT_COLLATE) => return self.declared_domain_at(x, depth),
             // A parameter declared (by Parse) or cast to a domain.
             Expr::Param(i, _) => return self.param_domains.iter().find(|(j, _)| j == i).map(|(_, d)| *d),
             Expr::Col(i, _) => (depth.checked_sub(1)?, *i),

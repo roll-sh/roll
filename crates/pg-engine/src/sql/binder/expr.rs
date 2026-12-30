@@ -8924,6 +8924,41 @@ impl Binder<'_, '_> {
         })
     }
 
+    /// `e`, the body of `fdef` in place of its call with `args`, under the call's collation: what the arguments derive, whatever the body
+    /// would (inline_function's CollateExpr). A COLLATE at the body's end is only the body's, and so is the domain's it returns. None: the
+    /// arguments' collations conflict, which only a call says to whoever needs one.
+    fn under_call(&self, fdef: &crate::catalog::Function, args: &[Expr], e: Expr) -> Option<Expr> {
+        if !e.ty().collatable() {
+            return Some(e);
+        }
+        let mut call = super::Coll::None;
+        for a in args.iter().filter(|a| a.ty().collatable() && !super::omitted(a)) {
+            match self.collation_of(a).and_then(|c| call.clone().merge(c)) {
+                Ok(c) => call = c,
+                Err(_) => return None,
+            }
+        }
+        if call == super::Coll::None {
+            call = self.type_coll(&e.ty(), fdef.ret_domain);
+        }
+        let (name, at) = match &call {
+            super::Coll::Implicit(c) => (c.clone(), super::IMPLICIT_COLLATE),
+            super::Coll::Explicit(c, at) => (c.clone(), *at),
+            _ => return None,
+        };
+        if matches!(self.collation_of(&e), Ok(c) if c == call) {
+            return Some(e);
+        }
+        let mut body = e;
+        while let Expr::Collate(x, ..) = body {
+            body = *x;
+        }
+        Some(match self.collation_of(&body) {
+            Ok(c) if c == call => body,
+            _ => Expr::Collate(Box::new(body), name, at),
+        })
+    }
+
     /// The collation of each parameter of SQL function `fdef` in its body, called with `args` (`Level::param_colls`).
     pub(crate) fn param_collations(&self, fdef: &crate::catalog::Function, args: &[Expr]) -> Vec<Option<String>> {
         let mut input = super::Coll::None;
@@ -9693,6 +9728,7 @@ impl Binder<'_, '_> {
             && !void_mismatch
             && at.is_some_and(|c| matches!(c.at, SqlFnAt::Inlining) && !c.fold)
             && let Some(e) = inline_scalar(&plan, &coerced)
+            && let Some(e) = self.under_call(&fdef, &coerced, e)
         {
             return Ok(e);
         }
