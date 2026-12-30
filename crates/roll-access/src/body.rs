@@ -28,7 +28,8 @@ const WAITS: Duration = Duration::from_secs(5);
 const ROOM: Share = Share { node: 256 << 20, owner: 64 << 20, database: 64 << 20 };
 /// The most that one body may become.
 const BECOMES: usize = ROOM.owner - 2 * MOST;
-/// The same of one that a person is asked about: there is room for it beside what the gate has decoded already.
+/// The same of one that a person is asked about, and of a message: there is room beside it for what the gate decodes of the same
+/// request, or of the call that it leads to.
 const ASKED: usize = 24 << 20;
 
 /// The fields of a body (at its top, or of the objects it lists) that a route can be decided by, however long they are. Any other
@@ -49,7 +50,7 @@ const LISTED: &[(&str, &[&str])] = &[("statements", &["sql"])];
 
 /// Why a body wasn't read.
 #[derive(Debug, PartialEq)]
-pub(crate) enum Unread {
+pub enum Unread {
     /// Its bytes, or what they become.
     TooLarge,
     /// As much is being read already.
@@ -61,7 +62,7 @@ pub(crate) enum Unread {
 }
 
 impl Unread {
-    pub(crate) fn says(self) -> (StatusCode, &'static str, String) {
+    pub fn says(self) -> (StatusCode, &'static str, String) {
         match self {
             Unread::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("the body is over {} MiB, or has too many values for its length", MOST >> 20)),
             Unread::Busy => (StatusCode::SERVICE_UNAVAILABLE, "busy", "as much as roll reads at a time is being read already; try again in a moment".into()),
@@ -101,6 +102,21 @@ pub(crate) fn decoded(json: &Option<Arc<Json>>) -> Option<&Value> {
     json.as_ref().map(|j| &j.value)
 }
 
+/// Whose the bodies of a request are ([`Bodies`]), on one that the gate let through, for who decodes one after it.
+#[derive(Clone)]
+pub struct Whose(pub(crate) Who);
+
+impl Whose {
+    /// As the gate said; an admin's session, which it lets through by itself, is that person's; else the operator's.
+    fn of(ext: &axum::http::Extensions) -> Who {
+        let admin = || ext.get::<roll_auth::SignedIn>().map(|p| Who::new(&p.user, &p.user));
+        ext.get::<Whose>().map(|w| w.0.clone()).or_else(admin).unwrap_or_else(operator)
+    }
+}
+
+/// Room that a decoded body has, until this is dropped.
+pub struct Place(#[allow(dead_code)] Hold);
+
 /// Who calls with the operator's own credential.
 pub(crate) fn operator() -> Who {
     Who::new("operator", "operator")
@@ -131,8 +147,22 @@ impl Default for Bodies {
 }
 
 impl Bodies {
+    /// All of a JSON body of up to `most` bytes that nobody has read yet, for a server that takes it apart itself. It counts as what
+    /// the gate reads does, for whose request it is (`ext`).
+    pub async fn message(&self, ext: &axum::http::Extensions, body: Body, most: usize) -> Result<(Value, Place), Unread> {
+        let who = Whose::of(ext);
+        let bytes = self.bytes(&who, body, most).await?;
+        let json = self.counted(self.decoded(&who, &bytes, None, ASKED).await)?;
+        Ok((json.value, Place(json.place)))
+    }
+
     fn room(&self, who: &Who) -> &Arc<Budget> {
         if *who == operator() { &self.operators } else { &self.room }
+    }
+
+    /// How much all bodies take that are being read or kept now, about.
+    pub fn held(&self) -> usize {
+        self.room.held() + self.operators.held()
     }
 
     pub fn refusals(&self) -> Refusals {

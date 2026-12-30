@@ -1048,7 +1048,7 @@ pub struct Access {
     /// Grants' request limits on this node.
     pub limiter: rate::Limiter,
     /// What the gate reads of bodies now.
-    pub(crate) bodies: body::Bodies,
+    pub bodies: body::Bodies,
     /// Delivers audit sinks, when rolld can (it needs `ROLL_SECRET_KEY`).
     pub sinks: std::sync::OnceLock<Arc<dyn sinks::SinkTransport>>,
     /// MCP Events' webhook callbacks: their own transport (an agent chooses these URLs, an admin

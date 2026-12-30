@@ -2389,6 +2389,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         parts.extensions.insert(g.clone());
     }
     parts.extensions.insert(roll_auth::TurnGrant(crate::turns::is_turn(&ctx.grant.created_by)));
+    parts.extensions.insert(crate::body::Whose(who.clone()));
     parts.extensions.insert(roll_auth::Grant {
         id: ctx.grant.id.as_str().into(),
         name: ctx.grant.name.as_str().into(),
