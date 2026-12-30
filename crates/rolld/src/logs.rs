@@ -432,36 +432,72 @@ pub struct DatabaseSignals {
     pub store_wait: Duration,
     /// Since when some garbage isn't collected (Unix ms).
     pub garbage_stopped_ms: Option<i64>,
+    /// Where roll mysql is on.
+    pub mysql: Option<mysql_control::engine::Signals>,
 }
 
 impl DatabaseSignals {
-    fn fields(&self, node: &str, now_ms: i64) -> Map<String, Value> {
+    /// `told`: what roll mysql's clients had been told when the last line was written.
+    fn fields(&self, node: &str, now_ms: i64, told: mysql_server::Told) -> Map<String, Value> {
         let mut f = Map::new();
         f.insert("node".into(), node.into());
         f.insert("service".into(), SERVICE.into());
-        f.insert("StoreWait".into(), (self.store_wait.as_millis() as u64).into());
-        f.insert("GarbageStoppedHours".into(), self.garbage_stopped_ms.map_or(0, |since| (now_ms - since).max(0) / 3_600_000).into());
-        f.insert("_aws".into(), emf(&[("StoreWait", "Milliseconds"), ("GarbageStoppedHours", "Count")], &[&["service"]]));
+        let mut all: Vec<(&str, &str, u64)> = vec![
+            ("StoreWait", "Milliseconds", self.store_wait.as_millis() as u64),
+            ("GarbageStoppedHours", "Count", self.garbage_stopped_ms.map_or(0, |since| (now_ms - since).max(0) as u64 / 3_600_000)),
+        ];
+        if let Some(m) = &self.mysql {
+            all.extend([
+                ("MysqlNoPlace", "Count", m.told.no_place - told.no_place),
+                ("MysqlNoMemory", "Count", m.told.no_memory - told.no_memory),
+                ("MysqlFailed", "Count", m.told.failed - told.failed),
+                ("MysqlMemory", "Percent", m.memory as u64),
+                ("MysqlUnflushed", "Percent", m.unflushed as u64),
+                ("MysqlOpen", "Count", m.open as u64),
+            ]);
+        }
+        all.iter().for_each(|(name, _, n)| _ = f.insert((*name).into(), (*n).into()));
+        f.insert("_aws".into(), emf(&all.iter().map(|(name, unit, _)| (*name, *unit)).collect::<Vec<_>>(), &[&["service"]]));
         f
     }
 }
 
-/// Publish them every minute from now on (JSON logs only).
-pub fn watch_databases(node: String, read: impl Fn() -> DatabaseSignals + Send + Sync + 'static) {
-    if !json_on() {
-        return;
-    }
-    let read = Arc::new(read);
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(ClusterMetrics::EVERY);
-        loop {
-            tick.tick().await;
-            let read = read.clone();
-            let Ok(signals) = tokio::task::spawn_blocking(move || read()).await else { continue };
-            let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
-            write_line(line("INFO", "metrics", "databases", signals.fields(&node, now_ms)));
+/// Publishes them (JSON logs only).
+pub struct DatabaseMetrics {
+    node: String,
+    read: Box<dyn Fn() -> DatabaseSignals + Send + Sync>,
+    told: std::sync::Mutex<mysql_server::Told>,
+}
+
+impl DatabaseMetrics {
+    /// Every minute from now on; `flush` once more when the node has stopped.
+    pub fn start(node: String, read: impl Fn() -> DatabaseSignals + Send + Sync + 'static) -> Arc<DatabaseMetrics> {
+        let m = Arc::new(DatabaseMetrics { node, read: Box::new(read), told: Default::default() });
+        if json_on() {
+            let weak = Arc::downgrade(&m);
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(ClusterMetrics::EVERY);
+                loop {
+                    tick.tick().await;
+                    let Some(m) = weak.upgrade() else { return };
+                    // It asks the catalog: off the async threads.
+                    let _ = tokio::task::spawn_blocking(move || m.flush()).await;
+                }
+            });
         }
-    });
+        m
+    }
+
+    pub fn flush(&self) {
+        if !json_on() {
+            return;
+        }
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+        let signals = (self.read)();
+        let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+        write_line(line("INFO", "metrics", "databases", signals.fields(&self.node, now_ms, *told)));
+        *told = signals.mysql.map_or_else(Default::default, |m| m.told);
+    }
 }
 
 // ---- cluster metrics ----
@@ -748,7 +784,7 @@ mod tests {
         for m in d["Metrics"].as_array().unwrap() {
             let name = m["Name"].as_str().unwrap();
             assert!(line[name].is_number(), "metric {name} isn't a number field");
-            assert!(["Count", "Milliseconds"].contains(&m["Unit"].as_str().unwrap()));
+            assert!(["Count", "Milliseconds", "Percent"].contains(&m["Unit"].as_str().unwrap()));
         }
     }
 
@@ -777,12 +813,17 @@ mod tests {
     #[test]
     fn a_node_that_cant_store_and_garbage_that_stays_are_metrics() {
         let hour = 3_600_000;
-        let l = |s: DatabaseSignals| line("INFO", "metrics", "databases", s.fields("n", 100 * hour));
-        let bad = l(DatabaseSignals { store_wait: Duration::from_secs(12), garbage_stopped_ms: Some(74 * hour) });
+        let l = |s: DatabaseSignals| line("INFO", "metrics", "databases", s.fields("n", 100 * hour, mysql_server::Told { no_memory: 5, ..Default::default() }));
+        let bad = l(DatabaseSignals { store_wait: Duration::from_secs(12), garbage_stopped_ms: Some(74 * hour), mysql: None });
         check_emf(&bad);
         assert_eq!((bad["StoreWait"].as_u64(), bad["GarbageStoppedHours"].as_i64()), (Some(12_000), Some(26)));
         let well = l(DatabaseSignals::default());
-        assert_eq!((well["StoreWait"].as_u64(), well["GarbageStoppedHours"].as_i64()), (Some(0), Some(0)));
+        assert_eq!((well["StoreWait"].as_u64(), well["GarbageStoppedHours"].as_i64(), well.get("MysqlNoMemory")), (Some(0), Some(0), None));
+        // How many were refused since the last line, and how full it is now.
+        let told = mysql_server::Told { no_place: 2, no_memory: 12, failed: 0 };
+        let full = l(DatabaseSignals { mysql: Some(mysql_control::engine::Signals { told, open: 3, memory: 97, unflushed: 40 }), ..Default::default() });
+        check_emf(&full);
+        assert_eq!(["MysqlNoPlace", "MysqlNoMemory", "MysqlFailed", "MysqlMemory", "MysqlUnflushed", "MysqlOpen"].map(|m| full[m].as_u64().unwrap()), [2, 7, 0, 97, 40, 3]);
     }
 
     #[test]

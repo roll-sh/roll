@@ -449,13 +449,24 @@ This is read from the template, the image and the code. It hasn't been tried on 
 
 ### What to watch
 
-rolld writes two metrics a minute (namespace `RollCloud`, dimension `service` = `rolld`; docs/cloud/README.md):
+rolld writes these metrics once a minute (namespace `RollCloud`, dimension `service` = `rolld`; docs/cloud/README.md):
 
 - **`StoreWait`**: how long the oldest write has been waiting for object storage, in ms. Some milliseconds are
   ordinary. From about 10,000 on, this node can't store commits: clients wait, and are then told that nobody
   knows what became of theirs.
 - **`GarbageStoppedHours`**: for how long something hasn't been collected ([garbage.md](garbage.md)). A pass that
   failed because of storage counts from its first failure, so only a day of it is worth waking anybody for.
+- **What roll mysql told its clients** in the last minute, on this node (where roll mysql is on, as all that follow):
+  `MysqlNoPlace` (1040, too many connections), `MysqlNoMemory` (1041) and `MysqlFailed` (1105: the database or its users couldn't be
+  read just now, or what should never happen did). The first two may be one account at its own bound, which is as it
+  should be; with `MysqlMemory` near 100 it's the node. A query over HTTP isn't counted.
+- **`MysqlMemory`** and **`MysqlUnflushed`**, in percent: how much is taken of what clients may hold of the node's memory, and
+  of what commits may take until they are in tables. While the second stays at 100, commits wait for storage.
+- **`MysqlOpen`**: databases that are loaded. Without use it's 0.
+
+**Pauses** of roll mysql are lines of the log, with `db` and `ms`: `mysql: a move held a database's clients up`, for a move to another
+node that nobody could begin anything in for over 100 ms (the next node's part isn't in it), and `mysql: database loaded`, for what
+the first to come to a sleeping database waited.
 
 And in the log, **"what is stored of it is damaged"**, an error line of a database that can't be opened (`tenant_log::is_damage`: an
 object that is missing, a manifest that can't be read, a gap in the log). Its clients hear 503, "try again", as in an outage, and

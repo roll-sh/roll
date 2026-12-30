@@ -711,9 +711,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }
     // roll sqlite and roll mysql: one log between them, on the node's cluster.
     let mut databases = databases::Databases::start(&args, &home, &storage, &cluster, on).await?;
-    if let Some(d) = &databases {
-        logs::watch_databases(cluster.node_id().to_string(), d.signals());
-    }
+    let database_metrics = databases.as_ref().map(|d| logs::DatabaseMetrics::start(cluster.node_id().to_string(), d.signals()));
     // roll nosql: same object storage; in a cluster its databases follow their leases.
     let nosql = match on.on(Product::Nosql) {
         true => Some(nosql::Nosql::start(&home, args.nosql.clone(), &args.public_host, &args.node, &storage, Some(&cluster), args.code.cluster.system_database.as_deref(), args.db_budget()?.nosql, edge::Public::of(&args).as_ref()).await?),
@@ -1880,6 +1878,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
         flushes.push(("apps", async move { a.shutdown().await }.map(Ok).boxed()));
     }
     let mut unstored = last_flush::all(flushes, limit).await;
+    if let Some(m) = database_metrics {
+        // (What the last minute's clients were told.)
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), tokio::task::spawn_blocking(move || m.flush())).await;
+    }
     // Audit rows still queued are written before the process goes (a rolling restart keeps them).
     let a = access.clone();
     let access_rows = tokio::task::spawn_blocking(move || a.store.flush_audit(last_flush::LAST_STEP));
