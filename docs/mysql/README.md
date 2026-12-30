@@ -236,6 +236,27 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
   texts compare otherwise than what the index has of them: 'Straße' for `name = 'Strasse'`, and in a collation with
   accents 'az' for `name > 'áb'`. (A unique one is as in MySQL for `=`, and serves no range in Unicode's collations.)
 
+## What the keys of a GROUP BY decide
+
+With `ONLY_FULL_GROUP_BY`, as by default, a query may name a column that isn't in its GROUP BY where the keys decide it
+(`bind/depends.rs`): by a unique key of columns that aren't NULL, and by columns that are equal to each other or to a constant,
+in WHERE or in the condition of a join, also through views, derived tables and common tables. `SELECT o.id, c.name, SUM(o.total) FROM
+ord o JOIN cust c ON c.id = o.cust_id GROUP BY o.id` is one. What is refused in MySQL is refused here, with 1055, 1140 or 3065, but for
+a few that are right whatever the tables hold: `i + 1 + 1` with `GROUP BY i + 1` is made of the key alone. Asked by IN, ANY, ALL or EXISTS,
+a GROUP BY without an aggregate, HAVING, ROLLUP or window function is left out, as there: all rows' values count.
+
+These are answered there and refused here:
+
+
+- `j BETWEEN 1 AND 1`, and `s = DATABASE()` or `s = VERSION()`, as conditions that make a column a constant;
+- a nullable unique column of a derived table that only the query around it takes no NULL of:
+  `SELECT d.j FROM (SELECT u, j FROM a) d WHERE d.u > 1 GROUP BY d.u`;
+- an outer join that is an inner one because of a condition with OR or with a calculated column (`c.x + 1 = o.y`), where a column of
+  the other side is to follow from it; and a column that is equal to a view's calculated one;
+- where MySQL answers any row's value: a derived table's `RAND()` or window function beside a GROUP BY that doesn't decide it, and an
+  aggregate of a LATERAL one that is another one for each row beside it;
+- most columns of a LATERAL derived table on the right of a LEFT JOIN.
+
 ## Collations
 
 `utf8mb4` and `utf8mb3` have MySQL's collations but for those below, with its names, numbers and padding. A language's own

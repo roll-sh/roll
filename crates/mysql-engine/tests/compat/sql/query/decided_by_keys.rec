@@ -1,0 +1,658 @@
+>>> 5d9919ea s1 CREATE TABLE city (id INT PRIMARY KEY, name VARCHAR(20), code INT UNIQUE, zone INT NOT NULL, part IN
+  ok 0
+>>> b9830541 s1 CREATE TABLE cust (id INT PRIMARY KEY, name VARCHAR(20), city INT, born DATE, mail VARCHAR(20) NOT N
+  ok 0
+>>> 87dce863 s1 CREATE TABLE ord (id INT PRIMARY KEY, cust_id INT, total DECIMAL(9,2), parts INT, note VARCHAR(20))
+  ok 0
+>>> fc917d88 s1 INSERT INTO city VALUES (1, 'Ulm', 5, 1, 1), (2, 'Oslo', 6, 1, 2), (3, 'Rome', NULL, 2, 1), (4, 'Ber
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 12059af7 s1 INSERT INTO cust VALUES (1, 'Ann', 1, '2001-01-01', 'a'), (2, 'Bob', NULL, NULL, 'b'), (3, 'Zoe', 2,
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 61231900 s1 INSERT INTO ord VALUES (1, 1, 10, 3, 'x'), (2, 1, 20, 7, NULL), (3, 2, 5, 2, 'y'), (4, NULL, 1, 3, '
+  ok 6 Records: 6  Duplicates: 0  Warnings: 0
+>>> a4cc86b0 s1 SELECT o.id, c.name, SUM(o.total) FROM ord o JOIN cust c ON c.id = o.cust_id GROUP BY o.id ORDER BY 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o (ord.id)
+# name var_string(80) charset 255 from test.c (cust.name)
+# SUM(o.total) newdecimal(33,2) charset 63 binary
+  = id | name | SUM(o.total)
+  1 | Ann | 10.00
+  2 | Ann | 20.00
+  3 | Bob | 5.00
+  6 | Zoe | 7.50
+  rows 4
+>>> e36252e7 s1 SELECT o.id, c.name, SUM(o.total) FROM ord o LEFT JOIN cust c ON c.id = o.cust_id GROUP BY o.id ORDE
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o (ord.id)
+# name var_string(80) charset 255 from test.c (cust.name)
+# SUM(o.total) newdecimal(33,2) charset 63 binary
+  = id | name | SUM(o.total)
+  1 | Ann | 10.00
+  2 | Ann | 20.00
+  3 | Bob | 5.00
+  4 | \N | 1.00
+  5 | \N | 2.00
+  6 | Zoe | 7.50
+  rows 6
+>>> 8c07a2c3 s1 SELECT o.cust_id, c.name, SUM(o.total) FROM ord o LEFT JOIN cust c ON c.id = o.cust_id GROUP BY o.cu
+# cust_id long(11) charset 63 num from test.o (ord.cust_id)
+# name var_string(80) charset 255 from test.c (cust.name)
+# SUM(o.total) newdecimal(33,2) charset 63
+  = cust_id | name | SUM(o.total)
+  \N | \N | 1.00
+  1 | Ann | 30.00
+  2 | Bob | 5.00
+  3 | Zoe | 7.50
+  77 | \N | 2.00
+  rows 5
+>>> e7640f1f s1 SELECT o.cust_id, c.name, COUNT(*) FROM ord o, cust c WHERE c.id = o.cust_id GROUP BY o.cust_id ORDE
+# cust_id long(11) charset 63 num from test.o (ord.cust_id)
+# name var_string(80) charset 255 from test.c (cust.name)
+# COUNT(*) longlong(21) charset 63 not_null
+  = cust_id | name | COUNT(*)
+  1 | Ann | 2
+  2 | Bob | 1
+  3 | Zoe | 1
+  rows 3
+>>> c3299354 s1 SELECT c.id, c.name, y.name, SUM(o.total) FROM cust c LEFT JOIN ord o ON o.cust_id = c.id LEFT JOIN 
+# id long(11) charset 63 not_null no_default_value from test.c (cust.id)
+# name var_string(80) charset 255 from test.c (cust.name)
+# name var_string(80) charset 255 from test.y (city.name)
+# SUM(o.total) newdecimal(33,2) charset 63
+  = id | name | name | SUM(o.total)
+  2 | Bob | \N | 5.00
+  4 | Jan | \N | \N
+  3 | Zoe | Oslo | 7.50
+  1 | Ann | Ulm | 30.00
+  rows 4
+>>> a98fb77d s1 SELECT o.id, y.name FROM ord o LEFT JOIN (cust c JOIN city y ON y.id = c.city) ON c.id = o.cust_id G
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o (ord.id)
+# name var_string(80) charset 255 from test.y (city.name)
+  = id | name
+  1 | Ulm
+  2 | Ulm
+  3 | \N
+  4 | \N
+  5 | \N
+  6 | Oslo
+  rows 6
+>>> 38956b86 s1 SELECT o.id, y.name FROM ord o LEFT JOIN (cust c LEFT JOIN city y ON y.id = c.city) ON c.id = o.cust
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o (ord.id)
+# name var_string(80) charset 255 from test.y (city.name)
+  = id | name
+  1 | Ulm
+  2 | Ulm
+  3 | \N
+  4 | \N
+  5 | \N
+  6 | Oslo
+  rows 6
+>>> 963cbdaa s1 SELECT c.id, y.name FROM ord o LEFT JOIN (cust c LEFT JOIN city y ON y.id = c.city) ON c.id = o.cust
+# id long(11) charset 63 no_default_value num from test.c (cust.id)
+# name var_string(80) charset 255 from test.y (city.name)
+  = id | name
+  \N | \N
+  1 | Ulm
+  2 | \N
+  3 | Oslo
+  rows 4
+>>> c4a7fddb s1 SELECT o.id, UPPER(c.name), IF(c.born > '2000-01-01', c.mail, y.name) FROM ord o JOIN cust c ON c.id
+# id long(11) charset 63 not_null no_default_value from test.o (ord.id)
+# UPPER(c.name) var_string(80) charset 255
+# IF(c.born > '2000-01-01', c.mail, y.name) var_string(80) charset 255
+  = id | UPPER(c.name) | IF(c.born > '2000-01-01', c.mail, y.name)
+  1 | ANN | a
+  2 | ANN | a
+  3 | BOB | \N
+  6 | ZOE | Oslo
+  rows 4
+>>> 4eff2428 s1 SELECT id, c.name FROM cust c JOIN city y USING (id) GROUP BY id ORDER BY id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c (cust.id)
+# name var_string(80) charset 255 from test.c (cust.name)
+  = id | name
+  1 | Ann
+  2 | Bob
+  3 | Zoe
+  4 | Jan
+  rows 4
+>>> 5193ecbd s1 SELECT c.name FROM city y RIGHT JOIN cust c ON y.id = c.city GROUP BY c.mail ORDER BY c.mail
+# name var_string(80) charset 255 from test.c (cust.name)
+  = name
+  Ann
+  Bob
+  Jan
+  Zoe
+  rows 4
+>>> 824c60f1 s1 SELECT c.id, o.note FROM ord o JOIN cust c ON c.id = o.cust_id GROUP BY c.id
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.o.note' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 579ef6bb s1 SELECT o.id FROM ord o LEFT JOIN cust c ON c.id = o.cust_id GROUP BY c.id
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.o.id' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 7844729d s1 SELECT o.cust_id FROM ord o LEFT JOIN cust c ON c.id = o.cust_id GROUP BY c.id
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.o.cust_id' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> f74cd06f s1 SELECT o.cust_id FROM ord o LEFT JOIN cust c ON c.id = o.cust_id WHERE c.name > 'A' GROUP BY c.id OR
+# cust_id long(11) charset 63 from test.o (ord.cust_id)
+  = cust_id
+  1
+  2
+  3
+  rows 3
+>>> e66f484c s1 SELECT o.cust_id, c.name FROM ord o LEFT JOIN cust c ON c.id = o.cust_id AND o.parts > 5 GROUP BY o.
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.name' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 84f5500c s1 SELECT o.cust_id, o.parts, c.name FROM ord o LEFT JOIN cust c ON c.id = o.cust_id AND o.parts > 5 GR
+# cust_id long(11) charset 63 num from test.o (ord.cust_id)
+# parts long(11) charset 63 num from test.o (ord.parts)
+# name var_string(80) charset 255 from test.c (cust.name)
+  = cust_id | parts | name
+  \N | 3 | \N
+  1 | 3 | \N
+  1 | 7 | Ann
+  2 | 2 | \N
+  3 | 4 | \N
+  77 | 1 | \N
+  rows 6
+>>> 2fc6ab46 s1 SELECT o.cust_id, c.name FROM ord o LEFT JOIN cust c ON c.id = o.cust_id AND c.born > '2000-01-01' G
+# cust_id long(11) charset 63 num from test.o (ord.cust_id)
+# name var_string(80) charset 255 from test.c (cust.name)
+  = cust_id | name
+  \N | \N
+  1 | Ann
+  2 | \N
+  3 | \N
+  77 | \N
+  rows 5
+>>> a0e1ed25 s1 SELECT o.cust_id, c.name FROM ord o LEFT JOIN cust c ON c.id = o.cust_id OR c.id = 2 GROUP BY o.cust
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.c.name' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> fb3f7186 s1 SELECT y.name, COUNT(*) FROM cust c LEFT JOIN city y ON y.id = 1
+# name var_string(80) charset 255 from test.y (city.name)
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = name | COUNT(*)
+  Ulm | 4
+  rows 1
+>>> b952df11 s1 SELECT y.name, COUNT(*) FROM cust c LEFT JOIN city y ON y.id = 1 AND c.id > 2
+  error 1140 42000 In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'test.y.name'; this is incompatible with sql_mode=only_full_group_by
+>>> 969857b4 s1 SELECT name, COUNT(*) FROM cust WHERE id = 1
+# name var_string(80) charset 255 from test.cust
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = name | COUNT(*)
+  Ann | 1
+  rows 1
+>>> 63731097 s1 SELECT name, COUNT(*) FROM cust WHERE id = 99
+# name var_string(80) charset 255 from test.cust
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = name | COUNT(*)
+  \N | 0
+  rows 1
+>>> 1af5f55e s1 SELECT name, COUNT(*) FROM cust WHERE id = '1'
+# name var_string(80) charset 255 from test.cust
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = name | COUNT(*)
+  Ann | 1
+  rows 1
+>>> be97428a s1 SELECT name, COUNT(*) FROM cust WHERE id = 1 + 1
+# name var_string(80) charset 255 from test.cust
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = name | COUNT(*)
+  Bob | 1
+  rows 1
+>>> 2558a5aa s1 SELECT name, city, COUNT(*) FROM cust WHERE name = 'ann' GROUP BY city
+# name var_string(80) charset 255 from test.cust
+# city long(11) charset 63 num from test.cust
+# COUNT(*) longlong(21) charset 63 not_null
+  = name | city | COUNT(*)
+  Ann | 1 | 1
+  rows 1
+>>> b3ac1890 s1 SELECT c.name, SUM(o.total) FROM ord o JOIN cust c ON c.id = o.cust_id WHERE c.id = 1
+# name var_string(80) charset 255 from test.c (cust.name)
+# SUM(o.total) newdecimal(33,2) charset 63 binary
+  = name | SUM(o.total)
+  Ann | 30.00
+  rows 1
+>>> d9f6e5da s1 SELECT name, COUNT(*) FROM cust WHERE id = 1 OR id = 1
+  error 1140 42000 In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'test.cust.name'; this is incompatible with sql_mode=only_full_group_by
+>>> b0d085bc s1 SELECT name, COUNT(*) FROM cust WHERE id <=> 1
+  error 1140 42000 In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'test.cust.name'; this is incompatible with sql_mode=only_full_group_by
+>>> 5b6e4685 s1 SELECT name, COUNT(*) FROM cust WHERE id = @x
+  error 1140 42000 In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'test.cust.name'; this is incompatible with sql_mode=only_full_group_by
+>>> 25dea1ac s1 SELECT name, COUNT(*) FROM cust WHERE id = CONNECTION_ID()
+  error 1140 42000 In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'test.cust.name'; this is incompatible with sql_mode=only_full_group_by
+>>> 55bd2171 s1 SELECT name, COUNT(*) FROM cust WHERE id = (SELECT MIN(id) FROM ord)
+  error 1140 42000 In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'test.cust.name'; this is incompatible with sql_mode=only_full_group_by
+>>> a476a2e7 s1 PREPARE p FROM 'SELECT name, COUNT(*) FROM cust WHERE id = ?'
+  error 1140 42000 In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'test.cust.name'; this is incompatible with sql_mode=only_full_group_by
+>>> 09851d3b s1 SELECT o.id, c.name FROM ord o JOIN cust c ON c.id = o.cust_id WHERE o.parts > ? GROUP BY o.id ORDER
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o (ord.id)
+# name var_string(80) charset 255 from test.c (cust.name)
+  = id | name
+  2 | Ann
+  6 | Zoe
+  rows 2
+>>> 5c2dbe4c s1 SELECT mail, name FROM cust GROUP BY mail ORDER BY mail
+# mail var_string(80) charset 255 not_null unique_key no_default_value part_key from test.cust
+# name var_string(80) charset 255 from test.cust
+  = mail | name
+  a | Ann
+  b | Bob
+  j | Jan
+  z | Zoe
+  rows 4
+>>> 0a38efe8 s1 SELECT code, name FROM city GROUP BY code
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.city.name' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> b3640156 s1 SELECT code, name FROM city WHERE code IS NOT NULL GROUP BY code ORDER BY code
+# code long(11) charset 63 unique_key part_key from test.city
+# name var_string(80) charset 255 from test.city
+  = code | name
+  5 | Ulm
+  6 | Oslo
+  rows 2
+>>> b89c240f s1 SELECT code, name FROM city WHERE code > 5 GROUP BY code
+# code long(11) charset 63 unique_key part_key from test.city
+# name var_string(80) charset 255 from test.city
+  = code | name
+  6 | Oslo
+  rows 1
+>>> 352b700a s1 SELECT y.code, y.name FROM city y JOIN ord o ON o.id = y.code GROUP BY y.code ORDER BY 1
+# code long(11) charset 63 num from test.y (city.code)
+# name var_string(80) charset 255 from test.y (city.name)
+  = code | name
+  5 | Ulm
+  6 | Oslo
+  rows 2
+>>> 659c7890 s1 SELECT zone, name FROM city GROUP BY zone
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.city.name' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> d2f09b61 s1 SELECT zone, name FROM city WHERE part = 1 GROUP BY zone ORDER BY zone
+# zone long(11) charset 63 not_null multiple_key no_default_value part_key from test.city
+# name var_string(80) charset 255 from test.city
+  = zone | name
+  1 | Ulm
+  2 | Rome
+  rows 2
+>>> b359f46c s1 SELECT zone, part, name FROM city GROUP BY part, zone ORDER BY zone, part
+# zone long(11) charset 63 not_null multiple_key no_default_value part_key from test.city
+# part long(11) charset 63 not_null no_default_value part_key from test.city
+# name var_string(80) charset 255 from test.city
+  = zone | part | name
+  1 | 1 | Ulm
+  1 | 2 | Oslo
+  2 | 1 | Rome
+  2 | 2 | Bern
+  rows 4
+>>> 55f0d509 s1 SELECT d.id, d.name FROM (SELECT * FROM cust) d GROUP BY d.id ORDER BY d.id
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.d (cust.id)
+# name var_string(80) charset 255 from test.d (cust.name)
+  = id | name
+  1 | Ann
+  2 | Bob
+  3 | Zoe
+  4 | Jan
+  rows 4
+>>> 70c2dafc s1 SELECT d.id, d.name FROM (SELECT * FROM cust ORDER BY id LIMIT 2) d GROUP BY d.id ORDER BY d.id
+# id long(11) charset 63 not_null no_default_value from test.d (cust.id)
+# name var_string(80) charset 255 from test.d (cust.name)
+  = id | name
+  1 | Ann
+  2 | Bob
+  rows 2
+>>> 57357a24 s1 SELECT c.id, c.name, d.n, d.t FROM cust c JOIN (SELECT cust_id, COUNT(*) n, SUM(total) t FROM ord GR
+# id long(11) charset 63 not_null no_default_value from test.c (cust.id)
+# name var_string(80) charset 255 from test.c (cust.name)
+# n longlong(21) charset 63 not_null
+# t newdecimal(33,2) charset 63
+  = id | name | n | t
+  1 | Ann | 2 | 30.00
+  2 | Bob | 1 | 5.00
+  3 | Zoe | 1 | 7.50
+  rows 3
+>>> 798d5056 s1 SELECT d.parts, d.t FROM (SELECT cust_id, parts, SUM(total) t FROM ord GROUP BY cust_id, parts) d GR
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'd.t' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> b7b391f0 s1 SELECT d.cust_id, d.t FROM (SELECT cust_id, SUM(total) t FROM ord GROUP BY cust_id WITH ROLLUP) d GR
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'd.t' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> eb32009b s1 SELECT d.id, d.name FROM (SELECT id, name FROM cust UNION SELECT id, name FROM city) d GROUP BY d.id
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'd.name' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 0036c1b4 s1 SELECT d.id, d.n FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY name DESC) n FROM cust) d GROUP BY d.i
+# id long(11) charset 63 not_null no_default_value from test.d (cust.id)
+# n longlong(21) charset 63 not_null unsigned
+  = id | n
+  1 | 4
+  2 | 3
+  3 | 1
+  4 | 2
+  rows 4
+>>> 3d956a9c s1 WITH q AS (SELECT cust_id, SUM(total) t FROM ord GROUP BY cust_id) SELECT a.cust_id, a.t, b.t FROM q
+# cust_id long(11) charset 63 num from test.a (ord.cust_id)
+# t newdecimal(33,2) charset 63
+# t newdecimal(33,2) charset 63
+  = cust_id | t | t
+  1 | 30.00 | 30.00
+  2 | 5.00 | 5.00
+  3 | 7.50 | 7.50
+  77 | 2.00 | 2.00
+  rows 4
+>>> b8ba52e8 s1 SELECT c.id, x.name FROM cust c, LATERAL (SELECT y.name FROM city y WHERE y.id = c.city) x GROUP BY 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c (cust.id)
+# name var_string(80) charset 255 from test.x (y.name)
+  = id | name
+  1 | Ulm
+  3 | Oslo
+  rows 2
+>>> f1d491b4 s1 SELECT x.id, x.n FROM cust c, LATERAL (SELECT y.id, y.zone + c.id n FROM city y WHERE y.id < 3) x GR
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'x.n' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 7d126149 s1 CREATE VIEW sums AS SELECT c.id, c.name, y.name town, SUM(o.total) t FROM ord o JOIN cust c ON c.id 
+  ok 0
+>>> 8946b2a0 s1 SELECT * FROM sums ORDER BY id
+# id long(11) charset 63 not_null no_default_value from test.sums (cust.id)
+# name var_string(80) charset 255 from test.sums (cust.name)
+# town var_string(80) charset 255 from test.sums (city.town)
+# t newdecimal(33,2) charset 63 from test.sums
+  = id | name | town | t
+  1 | Ann | Ulm | 30.00
+  2 | Bob | \N | 5.00
+  3 | Zoe | Oslo | 7.50
+  rows 3
+>>> 1661991a s1 SELECT s.id, s.town, s.t, COUNT(*) FROM sums s JOIN ord o ON o.cust_id = s.id GROUP BY s.id ORDER BY
+# id long(11) charset 63 not_null no_default_value from test.s (sums.id)
+# town var_string(80) charset 255 from test.s (sums.town)
+# t newdecimal(33,2) charset 63 from test.s (sums.t)
+# COUNT(*) longlong(21) charset 63 not_null
+  = id | town | t | COUNT(*)
+  1 | Ulm | 30.00 | 2
+  2 | \N | 5.00 | 1
+  3 | Oslo | 7.50 | 1
+  rows 3
+>>> 29d8ffe3 s1 SELECT town, name FROM sums GROUP BY town
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.sums.name' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> fdd24613 s1 SELECT c.id, (SELECT y.name FROM city y WHERE y.id = c.city GROUP BY y.zone) FROM cust c ORDER BY c.
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.c (cust.id)
+# (SELECT y.name FROM city y WHERE y.id = c.city GROUP BY y.zone) var_string(80,31) charset 255
+  = id | (SELECT y.name FROM city y WHERE y.id = c.city GROUP BY y.zone)
+  1 | Ulm
+  2 | \N
+  3 | Oslo
+  4 | \N
+  rows 4
+>>> ed864a19 s1 SELECT c.id, (SELECT CONCAT(y.name, COUNT(*)) FROM city y WHERE y.id = c.city) FROM cust c ORDER BY 
+# id long(11) charset 63 pri_key no_default_value part_key from test.c (cust.id)
+# (SELECT CONCAT(y.name, COUNT(*)) FROM city y WHERE y.id = c.city) var_string(164,31) charset 255
+  = id | (SELECT CONCAT(y.name, COUNT(*)) FROM city y WHERE y.id = c.city)
+  1 | Ulm1
+  2 | \N
+  3 | Oslo1
+  4 | \N
+  rows 4
+>>> f1b45f43 s1 SELECT c.id, (SELECT y.name FROM city y WHERE y.zone = c.city GROUP BY y.zone) FROM cust c
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.y.name' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 810ce424 s1 SELECT o.id FROM ord o JOIN cust c ON c.id = o.cust_id GROUP BY o.id ORDER BY c.name DESC, o.id
+# id long(11) charset 63 not_null no_default_value from test.o (ord.id)
+  = id
+  6
+  3
+  1
+  2
+  rows 4
+>>> 68b7ecc6 s1 SELECT o.id, c.name n FROM ord o JOIN cust c ON c.id = o.cust_id GROUP BY o.id HAVING n > 'B' ORDER 
+# id long(11) charset 63 not_null pri_key no_default_value part_key from test.o (ord.id)
+# n var_string(80) charset 255 from test.c (cust.name)
+  = id | n
+  3 | Bob
+  6 | Zoe
+  rows 2
+>>> e2d2dbd0 s1 SELECT o.id, ROW_NUMBER() OVER (ORDER BY c.name, o.id) FROM ord o JOIN cust c ON c.id = o.cust_id GR
+# id long(11) charset 63 not_null no_default_value from test.o (ord.id)
+# ROW_NUMBER() OVER (ORDER BY c.name, o.id) longlong(21) charset 63 not_null unsigned
+  = id | ROW_NUMBER() OVER (ORDER BY c.name, o.id)
+  1 | 1
+  2 | 2
+  3 | 3
+  6 | 4
+  rows 4
+>>> 12fb4192 s1 SELECT id, name FROM cust GROUP BY id WITH ROLLUP
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.cust.name' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 059725e1 s1 SELECT id, COUNT(*) FROM cust GROUP BY id WITH ROLLUP
+# id long(11) charset 63 binary
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = id | COUNT(*)
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+  \N | 4
+  rows 5
+>>> 02321e0c s1 SELECT DISTINCT city FROM cust ORDER BY name
+  error 3065 HY000 Expression #1 of ORDER BY clause is not in SELECT list, references column 'test.cust.name' which is not in SELECT list; this is incompatible with DISTINCT
+>>> 748257ba s1 SELECT DISTINCT id FROM cust ORDER BY name
+  error 3065 HY000 Expression #1 of ORDER BY clause is not in SELECT list, references column 'test.cust.name' which is not in SELECT list; this is incompatible with DISTINCT
+>>> ae4775f4 s1 SELECT DISTINCT zone FROM city ORDER BY zone * -1
+# zone long(11) charset 63 not_null no_default_value from test.city
+  = zone
+  2
+  1
+  rows 2
+>>> 3d099fef s1 SELECT DISTINCT zone, part FROM city ORDER BY zone + part, zone
+# zone long(11) charset 63 not_null multiple_key no_default_value part_key from test.city
+# part long(11) charset 63 not_null no_default_value part_key from test.city
+  = zone | part
+  1 | 1
+  1 | 2
+  2 | 1
+  2 | 2
+  rows 4
+>>> dd4d4886 s1 SELECT DISTINCT zone FROM city ORDER BY zone + part
+  error 3065 HY000 Expression #1 of ORDER BY clause is not in SELECT list, references column 'test.city.part' which is not in SELECT list; this is incompatible with DISTINCT
+>>> 72c52458 s1 SELECT DISTINCT zone FROM city GROUP BY zone ORDER BY MAX(part), zone
+# zone long(11) charset 63 not_null no_default_value from test.city
+  = zone
+  1
+  2
+  rows 2
+>>> cd10d0ba s1 SELECT DISTINCT MAX(part) FROM city GROUP BY zone ORDER BY zone
+  error 3065 HY000 Expression #1 of ORDER BY clause is not in SELECT list, references column 'test.city.zone' which is not in SELECT list; this is incompatible with DISTINCT
+>>> d9ac3fb0 s1 SELECT city = 1 AS name, COUNT(*) FROM cust GROUP BY name
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.cust.city' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 5f5813aa s1 SELECT id AS name FROM cust GROUP BY name
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.cust.id' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> b85dd54c s1 CREATE TABLE into_it (id INT, name VARCHAR(20), q DOUBLE, t VARCHAR(40))
+  ok 0
+>>> 71d4e171 s1 INSERT INTO into_it SELECT o.id, c.name, SUM(o.total), y.name FROM ord o JOIN cust c ON c.id = o.cus
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> f05359ea s1 SELECT * FROM into_it ORDER BY id
+# id long(11) charset 63 from test.into_it
+# name var_string(80) charset 255 from test.into_it
+# q double(22,31) charset 63 from test.into_it
+# t var_string(160) charset 255 from test.into_it
+  = id | name | q | t
+  1 | Ann | 10 | Ulm
+  2 | Ann | 20 | Ulm
+  3 | Bob | 5 | \N
+  6 | Zoe | 7.5 | Oslo
+  rows 4
+>>> 22f1ccc7 s1 INSERT INTO into_it SELECT o.cust_id, o.note, 1, 'x' FROM ord o GROUP BY o.cust_id
+  error 1055 42000 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.o.note' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> f3f4f042 s1 CREATE TABLE w (id INT, b INT NOT NULL, c INT, n DECIMAL(10,2), k INT)
+  ok 0
+>>> 85161943 s1 INSERT INTO w VALUES (1, 1, 3, 1, 3), (2, 1, 5, 2, 7), (3, 2, 7, 5, 9), (4, 2, NULL, NULL, 1)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 5c3fc68b s1 CREATE TABLE q (x INT)
+  ok 0
+>>> 1c9e604c s1 INSERT INTO q VALUES (3), (5), (7), (9)
+  ok 4 Records: 4  Duplicates: 0  Warnings: 0
+>>> 60808153 s1 SELECT x FROM q WHERE x IN (SELECT c FROM w GROUP BY b) ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  3
+  5
+  7
+  rows 3
+>>> cc0c2e30 s1 SELECT x FROM q WHERE x NOT IN (SELECT c FROM w WHERE c > 0 GROUP BY b) ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  9
+  rows 1
+>>> 2fd389a5 s1 SELECT x, x IN (SELECT c FROM w GROUP BY b) y FROM q ORDER BY x
+# x long(11) charset 63 from test.q
+# y longlong(1) charset 63 binary
+  = x | y
+  3 | 1
+  5 | 1
+  7 | 1
+  9 | \N
+  rows 4
+>>> 9daad95c s1 SELECT x FROM q WHERE x > ANY (SELECT c FROM w GROUP BY b) ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  5
+  7
+  9
+  rows 3
+>>> 3e6fdbaa s1 SELECT x FROM q WHERE x >= ALL (SELECT c FROM w WHERE c > 0 GROUP BY b) ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  7
+  9
+  rows 2
+>>> 490e2453 s1 SELECT x FROM q WHERE x IN (SELECT DISTINCT c FROM w GROUP BY b ORDER BY id) ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  3
+  5
+  7
+  rows 3
+>>> 5f8ec31b s1 SELECT x FROM q WHERE x IN (SELECT c FROM w GROUP BY b UNION SELECT 9) ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  3
+  5
+  7
+  9
+  rows 4
+>>> 326a5c82 s1 SELECT x FROM q WHERE (x, 1) IN (SELECT c, b FROM w GROUP BY id) ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  3
+  5
+  rows 2
+>>> b1ca5175 s1 SELECT x FROM q WHERE EXISTS (SELECT c FROM w WHERE w.c = q.x GROUP BY b) ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  3
+  5
+  7
+  rows 3
+>>> 732dfd9a s1 SELECT x FROM q WHERE x IN (SELECT MAX(c) FROM w GROUP BY b) ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  5
+  7
+  rows 2
+>>> c1b93072 s1 SELECT id FROM w WHERE n / k IN (SELECT COALESCE(n, 0) / k FROM w GROUP BY n / k, id, k) ORDER BY id
+# id long(11) charset 63 from test.w
+  = id
+  1
+  2
+  3
+  rows 3
+>>> 0d2c2596 s1 SELECT x FROM q WHERE x IN (SELECT c FROM w GROUP BY b HAVING b > 1)
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.w.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> ef3399f0 s1 SELECT x FROM q WHERE x IN (SELECT c FROM w GROUP BY b WITH ROLLUP)
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.w.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> 37f60cf9 s1 SELECT x FROM q WHERE x = (SELECT c FROM w WHERE id < 3 GROUP BY b)
+  error 1055 42000 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.w.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+>>> f8a487ae s1 SELECT x FROM q WHERE x IN (SELECT c FROM w GROUP BY nosuch)
+  error 1054 42S22 Unknown column 'nosuch' in 'group statement'
+>>> 14406c1d s1 SET sql_mode = 'STRICT_TRANS_TABLES'
+  ok 0
+  warning 3135 'NO_ZERO_DATE', 'NO_ZERO_IN_DATE' and 'ERROR_FOR_DIVISION_BY_ZERO' sql modes should be used with strict mode. They will be merged with strict mode in a future release.
+>>> 5f807fc0 s1 SELECT x FROM q WHERE x IN (SELECT c FROM w GROUP BY b) ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  3
+  5
+  7
+  rows 3
+>>> cd0c2fc3 s1 SELECT x FROM q WHERE x NOT IN (SELECT c FROM w WHERE c > 0 GROUP BY b) ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  9
+  rows 1
+>>> 20a7e57c s1 SELECT x FROM q WHERE x > ANY (SELECT c + 3 FROM w GROUP BY b) ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  7
+  9
+  rows 2
+>>> 3f6fdd3d s1 SELECT x FROM q WHERE x >= ALL (SELECT c FROM w WHERE c > 0 GROUP BY b) ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  7
+  9
+  rows 2
+>>> ef9e1836 s1 SELECT x FROM q WHERE EXISTS (SELECT 1 FROM w WHERE c = q.x GROUP BY b) ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  3
+  5
+  7
+  rows 3
+>>> 6519bbd1 s1 SELECT x FROM q WHERE NOT EXISTS (SELECT 1 FROM w WHERE c = q.x GROUP BY b) ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  9
+  rows 1
+>>> 202584c0 s1 SELECT COUNT(*) FROM q WHERE EXISTS (SELECT c FROM w GROUP BY b LIMIT 1 OFFSET 2)
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+>>> 986e325d s1 SELECT COUNT(*) FROM q WHERE EXISTS ((SELECT b FROM w GROUP BY b) LIMIT 2, 1)
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  4
+  rows 1
+>>> 5aca0702 s1 SELECT COUNT(*) FROM q WHERE EXISTS (SELECT c FROM w GROUP BY b LIMIT 1 OFFSET 4)
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> ed7bdd94 s1 SELECT COUNT(*) FROM q WHERE EXISTS (SELECT b FROM w GROUP BY b UNION SELECT 1 LIMIT 2, 1)
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 95ae3cc7 s1 SELECT COUNT(*) FROM q WHERE EXISTS (SELECT MAX(c) FROM w GROUP BY b LIMIT 1 OFFSET 2)
+# COUNT(*) longlong(21) charset 63 not_null binary
+  = COUNT(*)
+  0
+  rows 1
+>>> 5190e3bb s1 DELETE FROM q WHERE x IN (SELECT c FROM w GROUP BY b)
+  ok 3
+>>> f4b532be s1 SELECT * FROM q ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  9
+  rows 1
+>>> e41090c6 s1 INSERT INTO q VALUES (3), (5), (7)
+  ok 3 Records: 3  Duplicates: 0  Warnings: 0
+>>> 64d0fc32 s1 UPDATE q SET x = -x WHERE x NOT IN (SELECT c FROM w WHERE c > 0 GROUP BY b)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f5b53451 s1 SELECT * FROM q ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  -9
+  3
+  5
+  7
+  rows 4
+>>> cabba34b s1 UPDATE q SET x = 0 WHERE x >= ALL (SELECT c FROM w WHERE c > 0 GROUP BY b)
+  ok 1 Rows matched: 1  Changed: 1  Warnings: 0
+>>> f2b52f98 s1 SELECT * FROM q ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  -9
+  0
+  3
+  5
+  rows 4
+>>> f49e8845 s1 DELETE FROM q WHERE EXISTS (SELECT 1 FROM w WHERE c = x GROUP BY b)
+  ok 2
+>>> f3b5312b s1 SELECT * FROM q ORDER BY x
+# x long(11) charset 63 from test.q
+  = x
+  -9
+  0
+  rows 2

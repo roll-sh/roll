@@ -1872,6 +1872,23 @@ async fn named_windows_and_any_value() {
     assert!(c.run("SELECT n, ANY_VALUE(v), v FROM t GROUP BY n").await.starts_with("1055 "));
 }
 
+/// Columns that 8.4.13 takes for decided by the GROUP BY and that aren't: it answers any row's, NULL beside 5 for the last one. (What
+/// is answered or refused as there is in the script query/decided_by_keys.)
+#[tokio::test]
+async fn a_column_that_groups_do_not_decide_is_refused() {
+    let s = Server::start().await;
+    let mut c = s.connect(Some("test")).await;
+    c.run("CREATE TABLE a (id INT PRIMARY KEY, k INT); INSERT INTO a VALUES (1, 1), (2, 2), (3, 9); CREATE TABLE b (id INT PRIMARY KEY, n INT); INSERT INTO b VALUES (1, 1), (2, 2)").await;
+    for q in [
+        "SELECT d.id, d.r FROM (SELECT a.id, ROW_NUMBER() OVER (ORDER BY a.id, b.id) r FROM a JOIN b) d GROUP BY d.id",
+        "SELECT x.m, x.n FROM a, LATERAL (SELECT MAX(b.n) m, MIN(b.n + a.id) n FROM b) x GROUP BY x.m",
+        "SELECT x.p, x.f FROM a LEFT JOIN LATERAL (SELECT NULLIF(b.n, 1) p, 5 f FROM b WHERE b.id = a.k) x ON TRUE GROUP BY x.p",
+    ] {
+        let said = c.run(q).await;
+        assert!(said.starts_with("1055 "), "{q}: {said}");
+    }
+}
+
 /// The select list of INSERT … SELECT is evaluated for each row just before that is written: what a trigger makes of a user
 /// variable, and what a function finds in the table. (All of it is what 8.4.13 left in `u`, and `@a`.)
 #[tokio::test]
