@@ -8,6 +8,7 @@ use crate::peers::{Asleep, Connections, Counted, Entry, Why, no_memory};
 use crate::results::{Results, Stash};
 use crate::resume::{Resume, Rest};
 use crate::socket::Link;
+use crate::told::tell;
 use budget::Full;
 use budget::cores::{Gate, Runs, Timed, waited};
 use bytes::Bytes;
@@ -222,7 +223,7 @@ impl<E: Engine> Node<E> {
         let entry = match self.peers.of(&db, who).add(id, (&user, account), close, max, of_account) {
             Ok(entry) => entry,
             Err(e) => {
-                wire.output.packets.packet(|o| response::error(o, e.code, Some(&e.state), &e.message));
+                tell(&mut wire.output.packets, &e, true);
                 wire.farewell().await;
                 return None;
             }
@@ -619,7 +620,7 @@ impl<E: Engine> Conn<E> {
     }
 
     fn error(&mut self, e: &SqlError) {
-        self.wire.output.packets.packet(|o| response::error(o, e.code, Some(&e.state), &e.message));
+        tell(&mut self.wire.output.packets, e, true);
     }
 
     fn ok(&mut self, changes: &[Change]) {
@@ -868,7 +869,8 @@ impl<E: Engine> Conn<E> {
         long.failed = if param >= params {
             Some(SqlError::new(1210, "HY000", "Incorrect arguments to mysql_stmt_precheck"))
         } else if before + data.len() > max {
-            Some(SqlError::new(1105, "HY000", "Parameter of prepared statement which is set through mysql_send_long_data() is longer than 'max_allowed_packet' bytes"))
+            let too_long = SqlError::new(1105, "HY000", "Parameter of prepared statement which is set through mysql_send_long_data() is longer than 'max_allowed_packet' bytes");
+            Some(SqlError { own: true, ..too_long })
         } else {
             long.share.set(held).err().map(no_memory)
         };

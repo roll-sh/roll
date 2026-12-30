@@ -43,6 +43,20 @@ pub struct Engine {
     cluster: Leases,
 }
 
+/// How this node's databases are.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Signals {
+    /// Since the process started.
+    pub told: mysql_server::Told,
+    /// Databases that are loaded.
+    pub open: usize,
+    /// Of what their clients may hold of the node's memory, in percent, without what is kept only to spare: that goes before anybody
+    /// is refused.
+    pub memory: usize,
+    /// Of what commits may take until they are in tables, in percent.
+    pub unflushed: usize,
+}
+
 /// Whose leases say which databases are this node's. Without one all are.
 type Leases = Arc<OnceLock<Arc<Cluster>>>;
 
@@ -85,6 +99,15 @@ impl Engine {
     /// What the databases an account pays for may do ([`Control::room`](tenant_control::Control::room)). Set once.
     pub fn rooms(&self, f: impl Fn(&str) -> Room + Send + Sync + 'static) {
         let _ = self.rooms.set(Box::new(f));
+    }
+
+    /// What whoever runs roll hears of (docs/databases/README.md, "What to watch").
+    pub fn signals(&self) -> Signals {
+        let part = |b: &Arc<budget::Budget>| {
+            let idle = b.spare().saturating_sub(b.nothing(&budget::Who::new("", "")).spare_in_use().node);
+            b.held().saturating_sub(idle) * 100 / b.share().node.max(1)
+        };
+        Signals { told: mysql_server::told_so_far(), open: self.node.loaded(), memory: part(&self.node.cfg.memory), unflushed: part(&self.store.unflushed) }
     }
 
     /// Databases are served here only while this node holds their leases. Once, before any is opened.
