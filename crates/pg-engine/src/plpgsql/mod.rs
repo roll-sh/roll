@@ -505,7 +505,7 @@ fn spec_type(
 ) -> Result<(DataType, Option<u32>)> {
     // A table's (or system catalog's) name and columns: (name, type, domain).
     type Cols = Vec<(String, DataType, Option<u32>)>;
-    let parts = |name: &str| -> Vec<String> {
+    let split = |name: &str| -> Vec<String> {
         name
             .split('.')
             .map(|p| {
@@ -518,7 +518,7 @@ fn spec_type(
             .collect()
     };
     let table = |name: &str| -> Result<(String, Cols)> {
-        let parts = parts(name);
+        let parts = split(name);
         let (schema, rel) = if parts.len() > 1 {
             (Some(parts[0].as_str()), parts[1].as_str())
         } else {
@@ -551,12 +551,22 @@ fn spec_type(
         }
         // (The relation's own row type.)
         TypeSpec::RowType(name) => {
-            let parts = parts(name);
+            let parts = split(name);
             let (schema, rel) = if parts.len() > 1 { (Some(parts[0].as_str()), parts[1].as_str()) } else { (None, parts[0].as_str()) };
+            let within = schema.map(|s| path.namespace(cat, s)).transpose()?.flatten();
+            if (schema.is_none() || within.is_some())
+                && let Some(c) = cat.composite_by_name(within, rel, path)
+                && let Some(ty) = cat.any_data_type(c.oid)
+            {
+                return Ok((ty, None));
+            }
             let oid = match cat.find(schema, rel, path)? {
                 Some(Relation::Table(t)) => Some(t.oid),
                 Some(Relation::View(v)) => Some(v.oid),
-                _ => None,
+                Some(Relation::Sequence(_) | Relation::Index(_)) => {
+                    return Err(Error::new(code::WRONG_OBJECT_TYPE, format!("relation \"{rel}\" does not have a composite type")));
+                }
+                None => None,
             };
             match oid.and_then(|oid| cat.row_type_of(oid)) {
                 Some(ty) => Ok((ty, None)),
@@ -566,13 +576,19 @@ fn spec_type(
         TypeSpec::TypeOf(parts) => {
             if parts.len() >= 2 {
                 let (rel, col) = (parts[..parts.len() - 1].join("."), &parts[parts.len() - 1]);
-                let (name, cols) = table(&rel)?;
-                return match cols.into_iter().find(|c| c.0 == *col) {
-                    Some(c) => Ok((c.1, c.2)),
-                    None => Err(Error::new(
+                let named = split(&rel);
+                let (schema, name) = match &named[..] {
+                    [n] => (None, n),
+                    [s, n, ..] => (Some(s.as_str()), n),
+                    [] => (None, &rel),
+                };
+                return match cat.type_of_column(schema, name, col, path)? {
+                    Some(Some(t)) => Ok(t),
+                    Some(None) => Err(Error::new(
                         code::UNDEFINED_COLUMN,
                         format!("column \"{col}\" of relation \"{name}\" does not exist"),
                     )),
+                    None => Err(Error::new(code::UNDEFINED_TABLE, format!("relation \"{rel}\" does not exist"))),
                 };
             }
             Err(Error::new(

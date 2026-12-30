@@ -118,18 +118,17 @@ fn resolve_inner(
                 ));
             }
         };
-        let Some(crate::catalog::Relation::Table(t)) = cat.find(schema, table, search_path).map_err(|e| crate::catalog::right_without_position(super::ast::with_pos(e, tn.location)))? else {
+        let found = cat.type_of_column(schema, table, col, search_path);
+        let Some(found) = found.map_err(|e| crate::catalog::right_without_position(super::ast::with_pos(e, tn.location)))? else {
             return Err(crate::catalog::no_such_relation(schema, table));
         };
-        let Some(i) = t.column_index(col) else {
+        let Some((ty, domain)) = found else {
             return Err(Error::new(
                 code::UNDEFINED_COLUMN,
                 format!("column \"{col}\" of relation \"{table}\" does not exist"),
             )
             .position(tn.location as u32 + 1));
         };
-        let ty = t.columns[i].ty.clone();
-        let domain = t.columns[i].domain;
         return Ok(if tn.array_bounds.is_empty() {
             (ty, domain)
         } else {

@@ -1,0 +1,135 @@
+> create schema a375ct
+-- CREATE SCHEMA
+
+> set search_path = a375ct
+-- SET
+
+> set client_min_messages = warning
+-- SET
+
+> create domain d as int check (value > 0)
+-- CREATE DOMAIN
+
+> create table t (i int, v varchar(3), n numeric(5,2), x d, a d[], "Mixed" date)
+-- CREATE TABLE
+
+> insert into t values (1, 'abc', 1.25, 2, '{3}', '2020-01-01')
+-- INSERT 0 1
+
+> create view w as select i, v, n, x, a, "Mixed", i::text as s from t
+-- CREATE VIEW
+
+> create materialized view m as select * from t
+-- SELECT 1
+
+> create sequence sq
+-- CREATE SEQUENCE
+
+> create type co as (f int, g text, h d, k d[])
+-- CREATE TYPE
+
+> create index ix on t (i)
+-- CREATE INDEX
+
+> create function ty(text) returns text language plpgsql as $$ declare r text; begin execute format('create or replace function pg_temp.p() returns text language plpgsql as ''declare r %s; begin return pg_typeof(r); end''', $1); execute 'select pg_temp.p()' into r; return r; exception when others then return sqlstate || ' ' || sqlerrm; end $$
+-- CREATE FUNCTION
+
+> select c, ty(c || '%type') from unnest(array['w.i', 'w.v', 'w.n', 'w.x', 'w.a', 'w.s', 'w."Mixed"', 'm.x', 'm.v', 'a375ct.w.i', 'sq.last_value', 'sq.is_called', 'co.f', 'co.g', 'co.h', 'co.k', 'pg_class.relname', 'w.nope', 'co.nope', 'sq.nope', 'nope.i']) c
+c:text | ty:text
+a375ct.w.i | integer
+co.f | integer
+co.g | text
+co.h | d
+co.k | d[]
+co.nope | 42703 column "nope" of relation "co" does not exist
+m.v | character varying
+m.x | d
+nope.i | 42P01 relation "nope" does not exist
+pg_class.relname | name
+sq.is_called | boolean
+sq.last_value | bigint
+sq.nope | 42703 column "nope" of relation "sq" does not exist
+w."Mixed" | date
+w.a | d[]
+w.i | integer
+w.n | numeric
+w.nope | 42703 column "nope" of relation "w" does not exist
+w.s | text
+w.v | character varying
+w.x | d
+-- SELECT 21
+
+> select c, ty(c || '%rowtype') from unnest(array['t', 'w', 'm', 'co', 'a375ct.co', 'sq', 'ix', 'nope']) c
+c:text | ty:text
+a375ct.co | co
+co | co
+ix | 42809 relation "ix" does not have a composite type
+m | m
+nope | 42P01 relation "nope" does not exist
+sq | 42809 relation "sq" does not have a composite type
+t | t
+w | w
+-- SELECT 8
+
+> create function f1(w.i%type, w.v%type, w.x%type, w.a%type, m.n%type, co.g%type, co.h%type, sq.last_value%type) returns w.s%type language sql as $$ select $1::text $$
+-- CREATE FUNCTION
+
+> select oidvectortypes(proargtypes), prorettype::regtype from pg_proc where proname = 'f1' and pronamespace = 'a375ct'::regnamespace
+oidvectortypes:text | prorettype:regtype
+integer, character varying, d, d[], numeric, text, d, bigint | text
+-- SELECT 1
+
+> create function f2(w.nope%type) returns int language sql as 'select 1'
+ERROR 42703: column "nope" of relation "w" does not exist (at 20)
+
+> create function f3(nope.i%type) returns int language sql as 'select 1'
+ERROR 42P01: relation "nope" does not exist
+
+> do $$ declare r w.x%type; begin r := -1; end $$
+ERROR 23514: value for domain d violates check constraint "d_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+OBJECTS: schema=a375ct datatype=d constraint=d_check
+
+> do $$ declare r co.h%type; begin r := -1; end $$
+ERROR 23514: value for domain d violates check constraint "d_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+OBJECTS: schema=a375ct datatype=d constraint=d_check
+
+> do $$ declare r m.a%type; begin r := array[0 - 1]; end $$
+ERROR 23514: value for domain d violates check constraint "d_check"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+OBJECTS: schema=a375ct datatype=d constraint=d_check
+
+> do $$ declare r w.v%type; begin r := 'abcdef'; end $$
+ERROR 22001: value too long for type character varying(3)
+CONTEXT: PL/pgSQL assignment "r := 'abcdef'"
+CONTEXT: PL/pgSQL function inline_code_block line 1 at assignment
+
+> create function f4() returns text language plpgsql as $$ declare r co%rowtype; s w%rowtype; begin r := (7, 'x', 1, null); select * into s from w; return r.f || r.g || s.v || s.n; end $$
+-- CREATE FUNCTION
+
+> select f4()
+f4:text
+7xabc1.25
+-- SELECT 1
+
+> create schema a375cu
+-- CREATE SCHEMA
+
+> create type a375cu.t as (i text)
+-- CREATE TYPE
+
+> set search_path = a375cu, a375ct
+-- SET
+
+> select a375ct.ty('t.i%type'), a375ct.ty('a375ct.t.i%type'), a375ct.ty('t.v%type')
+ty:text | ty:text | ty:text
+text | integer | 42703 column "v" of relation "t" does not exist
+-- SELECT 1
+
+> reset search_path
+-- RESET
+
+> drop schema a375cu, a375ct cascade
+-- DROP SCHEMA
+
