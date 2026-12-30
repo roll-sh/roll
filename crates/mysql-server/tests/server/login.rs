@@ -2,6 +2,7 @@
 
 use crate::common::*;
 use futures::future::BoxFuture;
+use mysql_engine::{Directory, LoginRecord, Verifier};
 use mysql_proto::{Writer, auth, cap};
 use mysql_server::{Config, Owner, Refused, Tenure};
 use std::net::SocketAddr;
@@ -110,7 +111,7 @@ async fn a_databases_connections_are_limited() {
 async fn an_owner_finds_a_place_when_others_have_taken_theirs() {
     let s = server(quick(), None).await;
     *s.users.max_connections.lock() = Some(100);
-    let ann = LoginRecord { id: 9, user: "ann".into(), host: "%".into(), verifier: Verifier::Is(mysql_proto::auth::verifier(PASSWORD)), locked: false, require_tls: false, max_connections: 0, owners: false };
+    let ann = LoginRecord { id: 9, user: "ann".into(), host: "%".into(), verifier: Verifier::Is(auth::verifier(PASSWORD)), locked: false, require_tls: false, max_connections: 0, owners: false };
     s.users.local.directory("my-1").put(ann).await.unwrap();
     let mut hers = Vec::new();
     for _ in 0..99 {
