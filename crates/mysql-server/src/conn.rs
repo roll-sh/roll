@@ -411,6 +411,8 @@ impl<E: Engine> Conn<E> {
                 let spread = self.node.cfg.spread.as_millis() as u64;
                 let mine = u64::from(u32::from_le_bytes(roll_crypto::random_array())) % spread.max(1);
                 tokio::select! {
+                    biased;
+                    r = waited(now.into_std(), since, self.wire.input.get_mut().more(true)) => return self.arrived(r),
                     _ = close.cancelled() => {}
                     _ = tokio::time::sleep(Duration::from_millis(mine)) => {}
                 }

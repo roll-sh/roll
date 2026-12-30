@@ -424,7 +424,15 @@ impl Front {
             },
             () = async {
                 t.leaving.cancelled().await;
-                talk.rests(cfg.idle_grace, cfg.spread, link).await
+                // (Towards the end of its time silence isn't asked for any more: better between two commands than in one.)
+                let late = async {
+                    tokio::time::sleep(cfg.grace * 4 / 5).await;
+                    talk.rests(Duration::ZERO, Duration::ZERO, link).await
+                };
+                tokio::select! {
+                    () = talk.rests(cfg.idle_grace, cfg.spread, link) => {}
+                    () = late => {}
+                }
             } => {}
             () = t.over.cancelled() => {}
         }
