@@ -182,7 +182,7 @@ thing but not do it, 404 one who can't see it (docs/code/http-api.md).
 | `GET /v1/code/ci/machines/{machine}/connect` | 101, 401, 409 | `code-preview/tests/hosted.rs::a_check_runs_on_a_machine_that_sleeps_and_wakes_and_outside_code_never_does`, `routes.rs::every_repo_route_follows_the_auth_matrix` |
 | `GET /v1/code/ci/machines/{machine}/trees/{changeset}` | 200, 401, 404 | `code-preview/tests/hosted.rs::a_check_runs_on_a_machine_that_sleeps_and_wakes_and_outside_code_never_does`, `code-preview/tests/hosted.rs::a_machine_fetches_only_its_jobs_trees_and_only_what_changed`, `routes.rs::every_repo_route_follows_the_auth_matrix` |
 | `GET /v1/code/owners/{owner}/ci/actions` | 200, 401, 404 | `ci_actions.rs::a_github_job_gets_a_machine_its_cache_and_a_bill`, `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |
-| `PUT /v1/code/owners/{owner}/ci/actions` | 200, 400, 401, 403, 404, 409, 503 | `ci_actions.rs::a_github_job_gets_a_machine_its_cache_and_a_bill`, `ci_actions.rs::turning_it_off_takes_back_what_github_has`, `routes.rs::every_repo_route_follows_the_auth_matrix` |
+| `PUT /v1/code/owners/{owner}/ci/actions` | 200, 400, 401, 403, 404, 409, 503 | `ci_actions.rs::a_github_job_gets_a_machine_its_cache_and_a_bill`, `ci_actions.rs::turning_it_off_takes_back_what_github_has`, `ci_actions.rs::it_can_be_kept_to_some_owners`, `routes.rs::every_repo_route_follows_the_auth_matrix` |
 | `GET /v1/code/owners/{owner}/ci/actions/repos` | 200, 401, 403, 404 | `github.rs::github_actions_move_to_roll_in_one_pull_request`, `routes.rs::every_repo_route_follows_the_auth_matrix` |
 | `POST /v1/code/owners/{owner}/ci/actions/repos/{account}/{repo}` | 200, 401, 403, 404, 409, 503 | `github.rs::github_actions_move_to_roll_in_one_pull_request`, `routes.rs::every_repo_route_follows_the_auth_matrix` |
 | `GET /v1/code/ci/repos` | 200, 401 | `ci_actions.rs::a_github_job_gets_a_machine_its_cache_and_a_bill`, `routes.rs::every_repo_route_follows_the_auth_matrix`, `routes.rs::bad_tokens_are_401_on_every_route` |
@@ -3103,6 +3103,7 @@ login tests drive a fake `roll` process (`apps/desktop/test/fake-roll.mjs`).
 | the frame: the document is marked before the first paint (never in a browser), a hidden sidebar stays hidden | `apps/dashboard/src/lib/desktop.test.tsx` |
 | roll Tasks: adding an app that's at another address asks first, names both hosts and what would go, only a yes moves it, and a no leaves the address that was typed | `apps/dashboard/src/components/tasks/functions.test.tsx` |
 | bridge types identical in the desktop app and the dashboard | `src/main/bridge-parity.test.ts` |
+| roll.sh/download: a release's files as each system's downloads, and the visitor's computer from their browser | `apps/dashboard/src/lib/desktop-release.test.ts` |
 
 ## Agents (daemon) (`crates/agent-host`)
 
@@ -3722,8 +3723,9 @@ Every provider URL goes to one mock; no test reaches a real provider.
 - **The desktop app's Electron wiring** (`apps/desktop/src/main/main.ts`: the two windows, tray, badge,
   notifications, IPC sender checks, single-instance and `open-url` routing, quit stopping the
   daemon). It's type-checked and its decisions are the tested modules above, but a window can't
-  start on the dev server (no GTK; Xvfb alone isn't enough). Packaging is checked by building the
-  Linux AppImage and deb (`pnpm --filter @roll/desktop dist --linux`).
+  start on the dev server (no GTK; Xvfb alone isn't enough). Packaging is checked by
+  `release-desktop.yml`, which builds every installer and the update feed on a pull request that
+  touches the app.
 - **Windows access lists** (`roll-cli/src/sys.rs`'s `acl`: the service's directories under
   `%ProgramData%` refused when someone else made them or may change them, a token someone else made
   replaced). Linux CI can't cover them: `roll-cli/src/sys.rs::a_directory_someone_else_owns_or_may_change_isnt_trusted_for_the_machine`

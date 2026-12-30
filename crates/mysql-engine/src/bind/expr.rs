@@ -232,7 +232,11 @@ impl Binder<'_> {
                     if bound.iter().all(|e| e.ty.is_numeric() || e.ty.kind == Kind::Null) && !list.iter().any(|e| matches!(e.kind, A::Param(_))) {
                         self.numbers_fit((expr, &a), &list.iter().zip(&bound).collect::<Vec<_>>())?;
                     }
-                    self.types.in_list(a, bound)?
+                    let e = self.types.in_list(a, bound)?;
+                    if let [one] = &list[..] {
+                        self.is_sent(&e, [expr, one]);
+                    }
+                    e
                 };
                 negate(found, *not)
             }
@@ -259,6 +263,7 @@ impl Binder<'_> {
             }
             A::Exists(q) => {
                 self.exists = if self.asks_anew() { Stands::Within } else { stands };
+                self.which = true;
                 let found = self.subquery(q);
                 self.exists = Stands::Within;
                 let (n, _) = found?;
@@ -695,8 +700,23 @@ impl Binder<'_> {
                 let none = |e: &ast::Expr, x: &Expr| matches!((&e.kind, &x.kind), (A::Param(n), ExprKind::Const(Value::Null)) if self.params.get(*n as usize).is_some_and(|(v, _)| !v.is_null()));
                 let never = op == Compare::NullSafeEq && (none(a, &x) || none(b, &y));
                 let e = self.types.compare(op, x, y)?;
+                self.is_sent(&e, [a, b]);
                 Ok(if never { Expr { kind: ExprKind::Const(Value::Int(0)), ..e } } else { e })
             }
+        }
+    }
+
+    /// `e` compares these two. A constant in it that the statement doesn't say decides nothing ([`super::depends`]): the server refuses
+    /// `WHERE id = ?` when it is prepared.
+    fn is_sent(&mut self, e: &Expr, of: [&ast::Expr; 2]) {
+        use ast::ExprKind as A;
+        let constant = matches!(&e.kind, ExprKind::Compare(Compare::Eq, a, b, _) if [a, b].iter().any(|e| matches!(e.kind, ExprKind::Const(_))));
+        if constant && of.into_iter().any(|e| walk::any(e, &mut |e| match &e.kind {
+            A::Param(_) | A::UserVar(_) | A::AssignUserVar { .. } | A::SystemVar { .. } => true,
+            A::Column(c) => self.is_local(c),
+            _ => false,
+        })) {
+            self.block().sent.push(e.clone());
         }
     }
 
@@ -770,7 +790,7 @@ impl Binder<'_> {
         let is_open_and_reads = left.iter().zip(&written).any(|(e, w)| e.is_none() && reads(w));
         let is_fixed = (b.clause != "field list" || b.tables.is_empty()) && !is_open_and_reads && left.iter().flatten().all(|e| e.slots().is_empty() && !e.any(&mut |e| matches!(e.kind, ExprKind::Outer(..))));
         let (is_found, anew) = (op == Compare::Eq && !all, is_union || is_fixed || self.asks_anew());
-        self.unwritten = is_found && anew;
+        (self.unwritten, self.which) = (is_found && anew, true);
         let valued = self.valued;
         let (query, columns) = self.subquery(query)?;
         // An ordering in a condition, over a subquery that reads no row of this statement: MySQL compares with the greatest or the least it finds.

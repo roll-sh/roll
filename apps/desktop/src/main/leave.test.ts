@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { firstHolding, HOLDS, LEAVE, Leaving, QUESTION } from "./leave.ts";
 
 const event = () => ({ preventDefault: vi.fn() });
-const settled = () => new Promise((r) => setTimeout(r));
+const settled = () => new Promise((r) => setTimeout(r, 20));
 
 describe("leaving a page that holds something", () => {
   it("stays unless somebody says Leave", () => {
@@ -98,5 +98,21 @@ describe("quitting", () => {
     await settled();
     expect(did).toEqual(["windows closed", "daemon stopped", "quit"]);
     expect(ask).not.toHaveBeenCalled();
+  });
+
+  it("quits with no daemon to wait for, though Electron ignores a quit during a quit", async () => {
+    let busy = false;
+    const app = {
+      quit() {
+        if (busy) return;
+        busy = true;
+        // Electron goes on once what the event's listeners promised has run.
+        setTimeout(() => (busy = false));
+        quit();
+      },
+    };
+    leaving = new Leaving({ mayGo: async () => said, stop: async () => {}, quit: () => app.quit() });
+    app.quit();
+    await vi.waitFor(() => expect(did).toEqual(["windows closed", "quit"]), 200);
   });
 });

@@ -240,6 +240,37 @@ Where MySQL's answer is a limit of how it is built, and nobody can rely on it:
   texts compare otherwise than what the index has of them: 'Straße' for `name = 'Strasse'`, and in a collation with
   accents 'az' for `name > 'áb'`. (A unique one is as in MySQL for `=`, and serves no range in Unicode's collations.)
 
+## What the keys of a GROUP BY decide
+
+With `ONLY_FULL_GROUP_BY`, as by default, a query may name a column that isn't in its GROUP BY where the keys decide it
+(`bind/depends.rs`): by a unique key of columns that aren't NULL, and by columns that are equal to each other or to a constant,
+in WHERE or in the condition of a join, also through views, derived tables and common tables. `SELECT o.id, c.name, SUM(o.total) FROM
+ord o JOIN cust c ON c.id = o.cust_id GROUP BY o.id` is one. What is refused in MySQL is refused here, with 1055, 1140 or 3065, but for
+a few that are right whatever the tables hold: `i + 1 + 1` with `GROUP BY i + 1` is made of the key alone. Asked by IN, ANY, ALL or EXISTS,
+a GROUP BY without an aggregate, HAVING, ROLLUP or window function is left out, as there: all rows' values count.
+
+MySQL answers any row's value for these, and here they are refused:
+
+- a text that is compared with a number or a date, or in another collation than its own: `WHERE s = 5` is true of '5' and '05'. (A number
+  column beside a text, `id = '5'`, is as good as `id = 5`.)
+- what a function other than UPPER and LOWER makes of a text in a view or a derived table: `h` with `GROUP BY s`, where `h` is `HEX(s)`.
+  In the same query `SELECT HEX(s) … GROUP BY s` is answered, as there;
+- a derived table's `RAND()` or window function beside a GROUP BY that doesn't decide it;
+- what a LATERAL derived table or a JSON_TABLE finds, or a query inside it, where that hangs on the row beside it: an aggregate, a subquery
+  in its list, whether it finds anything.
+
+These are answered there with the one value there is, and refused here:
+
+- `j BETWEEN 1 AND 1`, and `s = DATABASE()` or `s = VERSION()`, as conditions that make a column a constant;
+- a nullable unique column of a derived table that only the query around it takes no NULL of:
+  `SELECT d.j FROM (SELECT u, j FROM a) d WHERE d.u > 1 GROUP BY d.u`;
+- an outer join that is an inner one because of a condition with OR or with a calculated column (`c.x + 1 = o.y`), where a column of
+  the other side is to follow from it; and a column that is equal to a view's calculated one;
+- some columns of a LATERAL derived table where the row beside it isn't decided in full;
+- a TIMESTAMP that is equal to a date and time, in a time zone whose clock is put back.
+
+`EXISTS (SELECT DISTINCT b … LIMIT 1 OFFSET 1)` counts the different values here. MySQL leaves the DISTINCT out and counts rows.
+
 ## Collations
 
 `utf8mb4` and `utf8mb3` have MySQL's collations but for those below, with its names, numbers and padding. A language's own

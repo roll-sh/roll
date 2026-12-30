@@ -17,3 +17,4 @@ SELECT x, k FROM loose GROUP BY x;
 SELECT k, COUNT(*) FROM loose;
 SELECT i = GREATEST(TIME '10:00:00', @x) AS x, COUNT(*) FROM loose GROUP BY x;
 SELECT x, SUM(k) FROM loose GROUP BY x ORDER BY x;
+SELECT x, k, COUNT(*) FROM loose WHERE x = k GROUP BY x ORDER BY x;
