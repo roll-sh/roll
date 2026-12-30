@@ -258,6 +258,10 @@ impl Connections {
         self.budgets.memory.nothing(&self.who.lock())
     }
 
+    pub(crate) fn hold_of(&self, who: &Who) -> Hold {
+        self.budgets.memory.nothing(who)
+    }
+
     pub(crate) fn cursor_block(&self) -> Result<Hold, Full> {
         self.budgets.cursors.take(&self.who.lock(), 1)
     }
