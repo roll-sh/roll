@@ -829,10 +829,14 @@ in both.
   join or a second subquery, in HAVING with a LIMIT; and where a text is handed on beside the quotient. So it can over tables of one to four rows,
   and beside a list of constants for the row, `t.id IN (4, 5) AND IF(t.g > 3, 1 / 3, t.q4) NOT IN (SELECT ROUND(c / d, 4) …)`. The answers differ only if the quotient has more digits
   than it shows, as 1 / 3 has. To avoid it, round both sides, `ROUND(IF(…), 4) NOT IN (SELECT ROUND(c / d, 4) …)`, or compare the columns.
-- **A quotient in a pair that isn't the same for every row**, `(g, IF(id > 0, 1 / 3, 5.5)) IN (SELECT g, n / 3 FROM r)`: here the digits that both sides show are compared, and
-  MySQL's plan may count all of them. (With a constant, `(g, 1 / 3) IN (…)`, all digits count in both; only inside an IF of the select list MySQL finds none.) To avoid it, `(g, ROUND(IF(…), 4)) IN (SELECT g, ROUND(n / 3, 4) …)`.
-- **Two collations inside a UNION or EXCEPT that IN looks into**, `b IN (SELECT s FROM r EXCEPT SELECT 'b')` with `b` compared by bytes and `s` without case: MySQL looks for `b` in each
-  branch by its own collation, here the set is made first by that of its column, and of 'a' and 'A' one is left. DISTINCT in the subquery itself makes no such difference.
+- **A quotient in a pair that isn't the same for every row**, `(g, i / 3) IN (SELECT g, i / 3 FROM r)`, also `(g, IF(id > 0, 1 / 3, 5.5))`: here the digits that both sides show are
+  compared, and MySQL's plan may count all of them. **A DELETE with NOT IN may take other rows:** over tables of 23 and 30 rows it took 12 where MySQL took 3. To avoid it,
+  `(g, ROUND(i / 3, 4)) IN (SELECT g, ROUND(i / 3, 4) …)`. With a constant, `(g, 1 / 3) IN (…)`, all digits count in both, but for these: inside an IF of the select list MySQL finds
+  none; in the ON of a LEFT JOIN it finds 0.3333; a text, `(g, '0.3333')`, is found here and not there; and over a derived table with DISTINCT 1 / 3 is found there and not here.
+- **A text looked for by its bytes in a UNION, EXCEPT or INTERSECT of a column without case**, `b IN (SELECT s FROM r EXCEPT SELECT 'b')`: MySQL looks for `b` in each branch, here the
+  set is made first, by the collation of its column, and of 'a' and 'A' one is left. With EXCEPT and INTERSECT one such column in both branches is enough; a UNION differs only if its branches
+  have two collations. **A DELETE with NOT IN takes other rows:** 20 for MySQL's 16 with EXCEPT, 11 for 4 with INTERSECT. To avoid it, give the column the other's collation,
+  `SELECT s COLLATE utf8mb4_bin …`, in each branch. DISTINCT in the subquery itself makes no such difference.
 - **A UNION that reads the row around it, with a text sent for a branch**, `0.3333 IN (SELECT a / b FROM r WHERE r.g = t.g UNION SELECT ?)`: MySQL compares the digits
   that `a / b` shows, and here all of them count. (With DISTINCT or GROUP BY in that branch all of them count there too.)
 - **An UPDATE that looks for a text among cut quotients**, `UPDATE t SET z = 1 WHERE v IN (SELECT a / b FROM r UNION SELECT 'none')` with 100000067 / 7 in `r`: if `t`
