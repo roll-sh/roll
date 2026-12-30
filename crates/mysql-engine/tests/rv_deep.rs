@@ -361,6 +361,19 @@ async fn child() {
     }
 }
 
+/// The seconds a case may take. Some are long because they are much, and end by themselves; alone in a release build (30 Dec 2026, a
+/// machine of 4 vCPU) they took what stands beside them, and up to three times that beside three others.
+fn patience(name: &str) -> u32 {
+    match name {
+        // 229 and 486 s: some 25 statements that each make several texts of up to 64 MB, 2.5 s a statement (MySQL 8.4 takes 4.7 s).
+        "CAST(JSON_ARRAY(…) AS CHAR) 60 deep" | "CAST(JSON_ARRAY(…) AS CHAR) 127 deep" => 1_800,
+        // 12 and 24 s: a thousand tables are made first.
+        "triggers that fire triggers, 1000" | "cascades from table to table, 1000" => 180,
+        _ if std::env::var_os("RV_PATIENT").is_some() => 900,
+        _ => 60,
+    }
+}
+
 #[test]
 fn every_way() {
     let only = std::env::var("RV_ONLY").ok();
@@ -373,7 +386,7 @@ fn every_way() {
             s.spawn(|| loop {
                 let Some((n, case)) = next.lock().unwrap().next() else { return };
                 let began = Instant::now();
-                let out = Command::new("timeout").args([if std::env::var_os("RV_PATIENT").is_some() { "900" } else { "60" }]).arg(std::env::current_exe().unwrap()).args(["--exact", "child", "--nocapture"]).env("RV_CASE", n.to_string()).stdin(Stdio::null()).output().unwrap();
+                let out = Command::new("timeout").arg(patience(&case.name).to_string()).arg(std::env::current_exe().unwrap()).args(["--exact", "child", "--nocapture"]).env("RV_CASE", n.to_string()).stdin(Stdio::null()).output().unwrap();
                 let said = String::from_utf8_lossy(&out.stdout).into_owned();
                 let lines: Vec<&str> = said.lines().filter(|l| l.starts_with("said: ") || l.starts_with("before: ") || l.contains("... before: ")).collect();
                 let refused = said.lines().filter(|l| l.starts_with("said: ")).any(|l| l.split(' ').nth(3).is_some_and(|w| w.len() == 4 && w.parse::<u16>().is_ok()) && l.split(' ').nth(4).is_some_and(|w| w != "/"));
@@ -383,7 +396,7 @@ fn every_way() {
                     Some(0) if case.works && refused => "REFUSED",
                     Some(0) if said.contains(" 1105 ") => "1105",
                     Some(0) => if refused { "an error" } else { "works" },
-                    Some(124) => "60 s",
+                    Some(124) => "TOO LONG",
                     _ => "ENDS THE PROCESS",
                 };
                 println!("#{n} {how}: {} | {} | {peak} | {:.1} s", case.name, lines.iter().map(|l| l.replace("said: ", "")).collect::<Vec<_>>().join(" ; ").chars().take(if how == "works" || how == "an error" { 160 } else { 900 }).collect::<String>(), began.elapsed().as_secs_f64());

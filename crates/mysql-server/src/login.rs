@@ -43,6 +43,13 @@ fn is_id(s: &str) -> bool {
     s.strip_prefix("my-").is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
 }
 
+/// What isn't there just now is there soon. At a login the state is that of a server that can't be reached: Connector/J, told
+/// of several, goes on to the next one then, and gives up at any other. Not for a session that wakes: its connection stays,
+/// and a pool throws away one that had such a state.
+pub(crate) fn try_again(what: &str, login: bool) -> SqlError {
+    SqlError::new(1105, if login { "08S01" } else { "HY000" }, format!("The database{what} just now: try again"))
+}
+
 pub(crate) fn denied(user: &str, peer: SocketAddr, password: bool) -> SqlError {
     SqlError::new(1045, "28000", format!("Access denied for user '{user}'@'{}' (using password: {})", peer.ip(), if password { "YES" } else { "NO" }))
 }
@@ -199,7 +206,7 @@ impl<E: Engine> Node<E> {
     pub(crate) async fn check(&self, wire: &mut Wire, peer: SocketAddr, tls: bool, db: &str, user: &str, had: Option<(&str, &[u8], &Nonce)>) -> Result<Account, Refusal> {
         let known = self.catalog.lookup(db, user).await.map_err(|e| {
             tracing::warn!(db, error = %e, "mysql: the catalog couldn't be read");
-            Some(SqlError::new(1105, "HY000", "The database's users couldn't be read just now: try again"))
+            Some(try_again("'s users couldn't be read", true))
         })?;
         let account = known.account(peer.ip(), tls);
         // Nobody learns whether the database or the user exists: both look like a wrong password.
