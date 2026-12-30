@@ -1037,6 +1037,9 @@ fn temporary_objects_go_whatever_their_kind_and_whatever_event_triggers_say() {
         "CREATE TEMP SEQUENCE x; CREATE PROCEDURE pg_temp.p() LANGUAGE sql AS 'SELECT 1'; CREATE AGGREGATE pg_temp.a(int) (sfunc = int4pl, stype = int)",
         "CREATE TYPE pg_temp.e AS ENUM ('a'); CREATE DOMAIN pg_temp.x AS pg_temp.e; CREATE DOMAIN pg_temp.x1 AS pg_temp.x; CREATE TYPE pg_temp.c AS (a pg_temp.x1)",
         "CREATE TYPE pg_temp.x AS RANGE (subtype = int)",
+        // (A multirange alone there: its range, which isn't, goes with it, and the columns of both.)
+        "CREATE TYPE public.x AS RANGE (subtype = int, multirange_type_name = pg_temp.xm)",
+        "CREATE TYPE public.x AS RANGE (subtype = int, multirange_type_name = pg_temp.xm); CREATE TABLE permc(a int, b pg_temp.xm, c public.x)",
         "CREATE TYPE pg_temp.x",
         "CREATE TYPE pg_temp.x; CREATE FUNCTION pg_temp.xi(cstring) RETURNS pg_temp.x LANGUAGE internal STRICT IMMUTABLE AS 'int4in'; CREATE FUNCTION pg_temp.xo(pg_temp.x) RETURNS cstring LANGUAGE internal STRICT IMMUTABLE AS 'int4out'; CREATE TYPE pg_temp.x (input = pg_temp.xi, output = pg_temp.xo, like = int4)",
         "CREATE OPERATOR pg_temp.### (function = int4pl, leftarg = int, rightarg = int)",

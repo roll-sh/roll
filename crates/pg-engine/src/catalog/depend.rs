@@ -106,7 +106,8 @@ fn types_and_others(cat: &Catalog, schemas: &BTreeSet<u32>) -> Vec<Addr> {
     out.extend(cat.enums.values().filter(|x| here(x.schema)).map(|x| (TYPE, x.oid, 0)));
     out.extend(cat.domains.values().filter(|x| here(x.schema)).map(|x| (TYPE, x.oid, 0)));
     out.extend(cat.composites.values().filter(|x| here(x.schema)).map(|x| (TYPE, x.oid, 0)));
-    out.extend(cat.ranges.values().filter(|x| here(x.schema)).map(|x| (TYPE, x.oid, 0)));
+    // (Its multirange may be in another schema: the range goes with that one, as it goes with the range.)
+    out.extend(cat.ranges.values().filter(|x| here(x.schema) || here(cat.multirange_schema(x))).map(|x| (TYPE, x.oid, 0)));
     out.extend(cat.base_types.values().filter(|x| here(x.ty.schema)).map(|x| (TYPE, x.oid(), 0)));
     out.extend(cat.operators.values().filter(|x| here(x.schema)).map(|x| (OPERATOR, x.oid, 0)));
     out.extend(cat.opclasses.values().filter(|x| here(x.schema)).map(|x| (OPCLASS, x.oid, 0)));
