@@ -104,6 +104,7 @@ import { Route as AgentsSIdOpengraphImageRouteImport } from './routes/agents/s/$
 import { Route as DashboardAccessTokensIdRouteImport } from './routes/dashboard/access/tokens.$id'
 import { Route as DashboardOpenKindSplatRouteImport } from './routes/dashboard/open/$kind/$'
 import { Route as DashboardOrgsOrgBillingRouteImport } from './routes/dashboard/orgs/$org/billing'
+import { Route as DashboardOrgsOrgNotificationsRouteImport } from './routes/dashboard/orgs/$org/notifications'
 import { Route as DashboardProjectsIdLogsRouteImport } from './routes/dashboard/projects/$id/logs'
 import { Route as DashboardProjectsIdMembersRouteImport } from './routes/dashboard/projects/$id/members'
 import { Route as DashboardProjectsIdMetricsRouteImport } from './routes/dashboard/projects/$id/metrics'
@@ -604,6 +605,12 @@ const DashboardOrgsOrgBillingRoute = DashboardOrgsOrgBillingRouteImport.update({
   path: '/dashboard/orgs/$org/billing',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DashboardOrgsOrgNotificationsRoute =
+  DashboardOrgsOrgNotificationsRouteImport.update({
+    id: '/dashboard/orgs/$org/notifications',
+    path: '/dashboard/orgs/$org/notifications',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const DashboardProjectsIdLogsRoute = DashboardProjectsIdLogsRouteImport.update({
   id: '/logs',
   path: '/logs',
@@ -818,6 +825,7 @@ export interface FileRoutesByFullPath {
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
   '/dashboard/open/$kind/$': typeof DashboardOpenKindSplatRoute
   '/dashboard/orgs/$org/billing': typeof DashboardOrgsOrgBillingRoute
+  '/dashboard/orgs/$org/notifications': typeof DashboardOrgsOrgNotificationsRoute
   '/dashboard/projects/$id/logs': typeof DashboardProjectsIdLogsRoute
   '/dashboard/projects/$id/members': typeof DashboardProjectsIdMembersRoute
   '/dashboard/projects/$id/metrics': typeof DashboardProjectsIdMetricsRoute
@@ -935,6 +943,7 @@ export interface FileRoutesByTo {
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
   '/dashboard/open/$kind/$': typeof DashboardOpenKindSplatRoute
   '/dashboard/orgs/$org/billing': typeof DashboardOrgsOrgBillingRoute
+  '/dashboard/orgs/$org/notifications': typeof DashboardOrgsOrgNotificationsRoute
   '/dashboard/projects/$id/logs': typeof DashboardProjectsIdLogsRoute
   '/dashboard/projects/$id/members': typeof DashboardProjectsIdMembersRoute
   '/dashboard/projects/$id/metrics': typeof DashboardProjectsIdMetricsRoute
@@ -1054,6 +1063,7 @@ export interface FileRoutesById {
   '/dashboard/access/tokens/$id': typeof DashboardAccessTokensIdRoute
   '/dashboard/open/$kind/$': typeof DashboardOpenKindSplatRoute
   '/dashboard/orgs/$org/billing': typeof DashboardOrgsOrgBillingRoute
+  '/dashboard/orgs/$org/notifications': typeof DashboardOrgsOrgNotificationsRoute
   '/dashboard/projects/$id/logs': typeof DashboardProjectsIdLogsRoute
   '/dashboard/projects/$id/members': typeof DashboardProjectsIdMembersRoute
   '/dashboard/projects/$id/metrics': typeof DashboardProjectsIdMetricsRoute
@@ -1174,6 +1184,7 @@ export interface FileRouteTypes {
     | '/dashboard/access/tokens/$id'
     | '/dashboard/open/$kind/$'
     | '/dashboard/orgs/$org/billing'
+    | '/dashboard/orgs/$org/notifications'
     | '/dashboard/projects/$id/logs'
     | '/dashboard/projects/$id/members'
     | '/dashboard/projects/$id/metrics'
@@ -1291,6 +1302,7 @@ export interface FileRouteTypes {
     | '/dashboard/access/tokens/$id'
     | '/dashboard/open/$kind/$'
     | '/dashboard/orgs/$org/billing'
+    | '/dashboard/orgs/$org/notifications'
     | '/dashboard/projects/$id/logs'
     | '/dashboard/projects/$id/members'
     | '/dashboard/projects/$id/metrics'
@@ -1409,6 +1421,7 @@ export interface FileRouteTypes {
     | '/dashboard/access/tokens/$id'
     | '/dashboard/open/$kind/$'
     | '/dashboard/orgs/$org/billing'
+    | '/dashboard/orgs/$org/notifications'
     | '/dashboard/projects/$id/logs'
     | '/dashboard/projects/$id/members'
     | '/dashboard/projects/$id/metrics'
@@ -1510,6 +1523,7 @@ export interface RootRouteChildren {
   DashboardAccessTokensIdRoute: typeof DashboardAccessTokensIdRoute
   DashboardOpenKindSplatRoute: typeof DashboardOpenKindSplatRoute
   DashboardOrgsOrgBillingRoute: typeof DashboardOrgsOrgBillingRoute
+  DashboardOrgsOrgNotificationsRoute: typeof DashboardOrgsOrgNotificationsRoute
   DashboardProjectsIdSecretsRoute: typeof DashboardProjectsIdSecretsRoute
   DashboardStorageChar91Char93AccountsRoute: typeof DashboardStorageChar91Char93AccountsRoute
   DashboardStorageChar91Char93AllRoute: typeof DashboardStorageChar91Char93AllRoute
@@ -2192,6 +2206,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DashboardOrgsOrgBillingRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/dashboard/orgs/$org/notifications': {
+      id: '/dashboard/orgs/$org/notifications'
+      path: '/dashboard/orgs/$org/notifications'
+      fullPath: '/dashboard/orgs/$org/notifications'
+      preLoaderRoute: typeof DashboardOrgsOrgNotificationsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/dashboard/projects/$id/logs': {
       id: '/dashboard/projects/$id/logs'
       path: '/logs'
@@ -2519,6 +2540,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardAccessTokensIdRoute: DashboardAccessTokensIdRoute,
   DashboardOpenKindSplatRoute: DashboardOpenKindSplatRoute,
   DashboardOrgsOrgBillingRoute: DashboardOrgsOrgBillingRoute,
+  DashboardOrgsOrgNotificationsRoute: DashboardOrgsOrgNotificationsRoute,
   DashboardProjectsIdSecretsRoute: DashboardProjectsIdSecretsRoute,
   DashboardStorageChar91Char93AccountsRoute:
     DashboardStorageChar91Char93AccountsRoute,
