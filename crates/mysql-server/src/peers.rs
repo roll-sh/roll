@@ -191,6 +191,8 @@ struct Now {
     interrupt: Option<Interrupt>,
     /// Between two commands: since the last one that asked for something.
     idle: Option<tokio::time::Instant>,
+    /// And its session was to sleep, but has something open.
+    holds: bool,
     why: Option<Why>,
 }
 
@@ -201,14 +203,20 @@ impl Handle {
     }
 
     pub fn idle(&self, since: Option<tokio::time::Instant>) {
-        self.now.lock().idle = since;
+        let mut now = self.now.lock();
+        (now.idle, now.holds) = (since, false);
     }
 
-    /// Close it if it waits for its client's next command, and has for so long. (A command that comes
-    /// just then isn't begun.)
+    /// It can't sleep, between two commands.
+    pub fn holds(&self) {
+        self.now.lock().holds = true;
+    }
+
+    /// Close it if it waits for its client's next command, and has for so long, with something open. (A command
+    /// that comes just then isn't begun.)
     fn shut_idle(&self, long: Duration, why: Why) {
         let mut now = self.now.lock();
-        if now.idle.is_some_and(|since| since.elapsed() >= long) {
+        if now.holds && now.idle.is_some_and(|since| since.elapsed() >= long) {
             now.why.get_or_insert(why);
             self.close.cancel();
         }

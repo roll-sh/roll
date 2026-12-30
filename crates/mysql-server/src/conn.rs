@@ -389,9 +389,12 @@ impl<E: Engine> Conn<E> {
             Box::pin(self.put_to_sleep()).await;
             tried = true;
             // It holds something others may wait for. (Who sleeps holds nothing, and isn't looked at.)
-            if matches!(self.life, Life::Awake { .. }) && self.wire.output.link.is_gone() {
-                tracing::debug!(db = self.db, id = self.entry.handle.id, "mysql: a connection closes: its client vanished with an answer on its way");
-                return Next::Close(None);
+            if matches!(self.life, Life::Awake { .. }) {
+                self.entry.handle.holds();
+                if self.wire.output.link.is_gone() {
+                    tracing::debug!(db = self.db, id = self.entry.handle.id, "mysql: a connection closes: its client vanished with an answer on its way");
+                    return Next::Close(None);
+                }
             }
         }
         if matches!(&self.life, Life::Asleep(a) if a.too_much()) {

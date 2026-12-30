@@ -46,6 +46,8 @@ struct World {
     shared: Shared,
     leases: MemoryStore,
     bucket: Arc<Bucket>,
+    /// How long a lease that is handed over waits for its database.
+    waits: Duration,
 }
 
 struct Machine {
@@ -58,7 +60,7 @@ struct Machine {
 
 impl World {
     fn new(name: &str, seed: u64, faults: Faults) -> Arc<World> {
-        Arc::new(World { shared: Shared::new(name), leases: MemoryStore::new(), bucket: Bucket::new(seed, faults) })
+        Arc::new(World { shared: Shared::new(name), leases: MemoryStore::new(), bucket: Bucket::new(seed, faults), waits: MS * 1500 })
     }
 
     async fn start(self: &Arc<Self>, name: &str) -> Machine {
@@ -68,7 +70,8 @@ impl World {
         let started = runtime.spawn(async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
-            let (backend, cfg) = (Box::new(Memory::new(w.leases.clone())), ClusterConfig::for_tests(node_name.clone(), url, SECRET.as_bytes().to_vec()));
+            let (backend, mut cfg) = (Box::new(Memory::new(w.leases.clone())), ClusterConfig::for_tests(node_name.clone(), url, SECRET.as_bytes().to_vec()));
+            cfg.handoff_timeout = w.waits;
             let cluster = tokio::task::spawn_blocking(move || Cluster::join(backend, cfg)).await.unwrap().unwrap();
             // Written out often, so that takeovers meet flushes and merges.
             let options = StoreOptions { memtable_bytes: 32 << 10, ..Default::default() };
@@ -193,7 +196,10 @@ async fn set_up(m: &Machine, url: &str, all: &[&str]) {
 }
 
 async fn pair(name: &str) -> (Arc<World>, Vec<Machine>, String, String) {
-    let w = World::new(name, 1, Faults { latency: MS * 5, ..Default::default() });
+    pair_in(World::new(name, 1, Faults { latency: MS * 5, ..Default::default() })).await
+}
+
+async fn pair_in(w: Arc<World>) -> (Arc<World>, Vec<Machine>, String, String) {
     let all = vec![w.start("node-a").await, w.start("node-b").await];
     // (One that knows of no other takes every database for its own, and hands half of them over when it does.)
     let meet = async {
@@ -233,6 +239,25 @@ async fn a_transaction_that_is_open_when_its_database_moves() {
     let mut other = all[1 - at].node.connect(&url).await.unwrap();
     timeout(MS * 8000, other.query_drop("INSERT INTO t VALUES (2)")).await.expect("its lock is gone").unwrap();
     assert!(c.query_drop("COMMIT").await.is_err());
+    assert_eq!(rows(&mut other).await, [1, 2]);
+}
+
+/// A database is to move, and a transaction holds that up: until it does, whoever logs in by another node is served
+/// where it still is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_comes_by_another_node_while_a_move_waits_is_served() {
+    let world = World::new("mysql_move_waits", 1, Faults { latency: MS * 5, ..Default::default() });
+    let world = Arc::new(World { waits: MS * 10_000, ..Arc::into_inner(world).unwrap() });
+    let (_w, all, id, url) = pair_in(world).await;
+    let at = owner(&all, &id).await;
+    let mut c = all[at].node.connect(&url).await.unwrap();
+    c.query_drop("BEGIN").await.unwrap();
+    c.query_drop("INSERT INTO t VALUES (1)").await.unwrap();
+    assert!(all[at].cluster.handoff(&lease(&id)));
+    let mut other = all[1 - at].node.connect(&url).await.unwrap();
+    other.query_drop("INSERT INTO t VALUES (2)").await.unwrap();
+    // The database hasn't moved: this is still open.
+    c.query_drop("COMMIT").await.unwrap();
     assert_eq!(rows(&mut other).await, [1, 2]);
 }
 
