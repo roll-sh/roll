@@ -12,7 +12,7 @@
 //! `x-amqp-1.0-properties` header (as RabbitMQ 3.x did) and are restored for 1.0 consumers.
 
 use crate::frames::{code, descriptor_code};
-use crate::types::{CodecError, CodecResult, Value};
+use crate::types::{Budget, CodecError, CodecResult, Value};
 use bytes::{BufMut, Bytes, BytesMut};
 use mq_core::message::Properties;
 use mq_core::value::{FieldTable, FieldValue};
@@ -90,9 +90,10 @@ impl Amqp1Message {
         let mut datas: Vec<Bytes> = Vec::new();
         let mut other_body = false;
         let mut body_sections = 0;
+        let mut budget = Budget::of(total);
         while !buf.is_empty() {
             let start = total - buf.len();
-            let v = Value::decode(&mut buf)?;
+            let v = Value::decode_within(&mut buf, &mut budget)?;
             let end = total - buf.len();
             let Value::Described(d, body) = v else { return Err(bad("message section is not a described type")) };
             let c = descriptor_code(&d).ok_or_else(|| bad("unknown message section"))?;
@@ -522,8 +523,9 @@ pub fn from_core(props: &Properties, body: &Bytes, d: &DeliveryInfo<'_>, out: &m
 fn is_body_sections(b: &Bytes) -> bool {
     let mut buf = b.clone();
     let mut n = 0;
+    let mut budget = Budget::of(buf.len());
     while !buf.is_empty() {
-        let Ok(Value::Described(d, _)) = Value::decode(&mut buf) else { return false };
+        let Ok(Value::Described(d, _)) = Value::decode_within(&mut buf, &mut budget) else { return false };
         match descriptor_code(&d) {
             Some(code::DATA | code::AMQP_SEQUENCE | code::AMQP_VALUE) => n += 1,
             Some(code::FOOTER) if buf.is_empty() && n > 0 => {}
