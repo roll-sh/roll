@@ -195,13 +195,11 @@ fn fixed(f: &From, subqueries: &[Subquery]) -> BTreeSet<usize> {
             continue;
         }
         new.extend(leads.remove(&n).unwrap_or_default());
-        keys.retain(|(its, key)| {
-            let is_whole = key.contains(&n) && key.iter().all(|s| fixed.contains(s));
-            if is_whole {
-                new.extend(its.clone());
-            }
-            !is_whole
-        });
+        let is_whole = |key: &[usize]| key.contains(&n) && key.iter().all(|s| fixed.contains(s));
+        if let Some(its) = keys.iter().find(|(_, key)| is_whole(key)).map(|(its, _)| its.clone()) {
+            keys.retain(|(of, _)| *of != its);
+            new.extend(its);
+        }
     }
     fixed
 }
