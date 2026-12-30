@@ -120,3 +120,26 @@ async fn a_write_that_nobody_is_behind_any_more_ends() {
     drop(other);
     admin.batch_execute(&format!("DROP DATABASE {own} WITH (FORCE)")).await.unwrap();
 }
+
+/// What several rows said, asked for at once, is what each says by itself.
+#[tokio::test]
+async fn rows_are_asked_for_together() {
+    let Ok(url) = std::env::var("ROLL_CODE_TEST_DATABASE") else { return };
+    let m = PgMeta::connect(&url).await.unwrap();
+    let vhost = format!("v{:x}", mq_core::rand_u64());
+    let keys: Vec<String> = ["a", "b", "c", "never"].iter().map(|n| format!("{vhost}\u{1f}{n}")).collect();
+    for round in 0..3 {
+        for k in &keys[..3] {
+            m.put("queue", k, &serde_json::json!({ "round": round, "of": k })).await.unwrap();
+        }
+    }
+    m.delete("queue", &keys[1]).await.unwrap();
+    // (Another kind of the same name isn't meant.)
+    m.put("exchange", &keys[0], &serde_json::json!({})).await.unwrap();
+    let all = m.histories("queue", &keys[1..]).await.unwrap();
+    assert!(!all.contains_key(&keys[0]));
+    for (k, len) in keys[1..].iter().zip([4, 3, 0]) {
+        let said = all.get(k).cloned().unwrap_or_default();
+        assert_eq!((said.len(), &said), (len, &m.history("queue", k).await.unwrap()));
+    }
+}
