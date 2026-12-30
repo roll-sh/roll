@@ -93,3 +93,5 @@ Off without `ROLL_CI_MACHINES_IMAGE`: checks then run on `code-preview`'s runner
 | `ROLL_CI_MACHINES_API_KEY` | a key of its own at the machines service |
 | `ROLL_MACHINES_URL` | the machines service |
 | `ROLL_CI_MACHINES_ROLL_URL` | the roll API as machines reach it |
+
+On roll cloud this is the stack's `CiChecksImage`, with the key in `<stack>/ci-checks-api-key`.
