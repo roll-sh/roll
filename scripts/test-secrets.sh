@@ -46,7 +46,7 @@ TARGETS=(--lib --bin roll --bin rolld --test api --test nodes --test secrets --t
 # Which test binaries are secrets' (same-named targets in other packages are skipped).
 test_args() {
   case "$1:$2:$3" in
-    roll-secrets:* | roll-secrets-ref:* | roll-secrets-wrap:* | roll-tls:* | roll-seal:* | roll-crypto:* | roll-debug-scan:* | roll-region:*) ;;
+    roll-secrets:* | roll-secrets-chain:* | roll-oidc:* | roll-secrets-ref:* | roll-secrets-wrap:* | roll-tls:* | roll-seal:* | roll-crypto:* | roll-debug-scan:* | roll-region:*) ;;
     rolld:rolld:bin) ARGS=(secrets sealed region::) ;;
     rolld:secrets:test | rolld:auth:test | roll-cli:secrets:test) ;;
     roll-cli:roll:bin) ARGS=(secrets:: mask::) ;;
