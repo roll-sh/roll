@@ -431,6 +431,7 @@ pub async fn alone(w: &Arc<World>, ddb: &aws_sdk_dynamodb::Client) {
     let s = setup(w, PATIENCE).await;
     let drivers = Driver::all(w).await;
     let mut tasks = Vec::new();
+    let traffic = Instant::now();
     s.start(w, &mut tasks);
     tl.add(w, "mysql: traffic starts".into());
     tokio::time::sleep(Duration::from_secs(20)).await;
@@ -478,10 +479,10 @@ pub async fn alone(w: &Arc<World>, ddb: &aws_sdk_dynamodb::Client) {
     // Nobody tells a client that a node is silent, so there it may give up. In a swap it needn't: how many did is said, for whoever sets how
     // long a move waits for open transactions (docs/mysql/README.md).
     let (mut bad, mut gave_up) = (BTreeMap::<String, u64>::new(), 0);
-    for (when, _, k) in w.failures.lock().iter().filter(|(when, p, _)| *p == P && *when >= at) {
+    for (when, _, k) in w.failures.lock().iter().filter(|(when, p, _)| *p == P && *when >= traffic) {
         match k.split(' ').next() {
             Some("timeout") if *when >= swaps => gave_up += 1,
-            Some("timeout") => {}
+            Some("timeout") if *when >= at => {}
             _ if P.allows(k) => {}
             _ => *bad.entry(k.clone()).or_default() += 1,
         }
