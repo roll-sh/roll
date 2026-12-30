@@ -1375,3 +1375,117 @@ async fn a_slow_reader_has_as_long_as_it_asked_for() {
     };
     assert!(end.is_ok() && n == 60_000, "after {n} of 60,000 rows: {end:?}");
 }
+
+// -- rv-wire: a node goes while its clients are at work
+
+/// A node goes, and says when: its databases have left it, and its connections have ended.
+async fn goes(m: &Machine) -> (Instant, Instant) {
+    let (node, cluster) = (m.node.clone(), m.cluster.clone());
+    m.run(async move {
+        cluster.drain(MS * 5000).await;
+        let drained = Instant::now();
+        node.front.shutdown().await;
+        (drained, Instant::now())
+    })
+    .await
+}
+
+/// Clients that ask something ten times a second. Each connection of a node that goes ends, but while nobody waits on it: whose
+/// command was sent before its end has an answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_asks_while_a_node_goes_is_answered() {
+    let (_w, all, id, url) = patient_pair("mysql_asks_going").await;
+    let at = owner(&all, &id).await;
+    let mut clients = Vec::new();
+    for n in 0..40 {
+        clients.push((n, all[at].node.connect(&url).await.unwrap()));
+    }
+    let asks = clients.into_iter().map(|(n, mut c)| async move {
+        let (mut rng, mut stored) = (StdRng::seed_from_u64(n as u64), Vec::new());
+        let began = Instant::now();
+        for i in 0.. {
+            let (asked, row) = (Instant::now(), n * 10_000 + i);
+            if let Err(e) = c.query_drop(format!("INSERT INTO t VALUES ({row})")).await {
+                return (stored, Some((asked, Instant::now(), e.to_string(), row)));
+            }
+            stored.push(row);
+            if began.elapsed() > MS * 12_000 {
+                break;
+            }
+            sleep(MS * rng.gen_range(50..150)).await;
+        }
+        (stored, None)
+    });
+    let (of, (drained, ended)) = tokio::join!(futures::future::join_all(asks), async {
+        sleep(MS * 700).await;
+        goes(&all[at]).await
+    });
+    let there: BTreeSet<i64> = rows(&mut all[1 - at].node.connect(&url).await.unwrap()).await.into_iter().collect();
+    assert!(of.iter().flat_map(|o| &o.0).all(|row| there.contains(row)), "an acknowledged row is lost");
+    // Of whom a command was lost: when, and whether it was run. (A connection that has ended before says so at once.)
+    let (mut early, mut late) = ((0, 0), (0, 0));
+    let mut whole = 0;
+    for (asked, at, e, row) in of.iter().filter_map(|o| o.1.as_ref()) {
+        whole += 1;
+        if at.duration_since(*asked) < MS * 10 || e.contains("1053") {
+            continue;
+        }
+        let of = if *at < drained + GRACE * 7 / 10 { &mut early } else { &mut late };
+        if there.contains(row) { of.0 += 1 } else { of.1 += 1 }
+    }
+    println!("WAITED at work: drained, and {:.1?} later over; {whole} of {} connections ended. Commands without an answer (run, not run): {early:?} early, {late:?} at the end", ended - drained, of.len());
+    assert_eq!((early, late), ((0, 0), (0, 0)));
+}
+
+/// Who logs in at a node while it goes, and asks something at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_logs_in_while_a_node_goes_is_answered_or_refused() {
+    let (_w, all, id, url) = patient_pair("mysql_logs_in_going").await;
+    let at = owner(&all, &id).await;
+    let logins = futures::future::join_all((0..60).map(|n| {
+        let (node, url) = (&all[at].node, &url);
+        async move {
+            sleep(MS * 50 * n).await;
+            let began = Instant::now();
+            let r = async {
+                let mut c = node.connect(url).await.map_err(|e| (true, e.to_string()))?;
+                c.query_drop(format!("INSERT INTO t VALUES ({n})")).await.map_err(|e| (false, e.to_string()))
+            };
+            (began, r.await)
+        }
+    }));
+    let (of, (drained, ended)) = tokio::join!(logins, goes(&all[at]));
+    for (when, of) in [("before it's drained", of.iter().filter(|o| o.0 < drained).collect::<Vec<_>>()), ("while connections end", of.iter().filter(|o| o.0 >= drained && o.0 < ended).collect()), ("after that", of.iter().filter(|o| o.0 >= ended).collect())] {
+        let wrong: Vec<_> = of.iter().filter_map(|o| o.1.as_ref().err()).collect();
+        println!("WAITED logins {when}: {} of {} answered, {} refused at the door, {} cut after it; {:?}", of.len() - wrong.len(), of.len(), wrong.iter().filter(|w| w.0).count(), wrong.iter().filter(|w| !w.0).count(), wrong.first());
+    }
+}
+
+/// A node that stops without having given anything away (rolld after an error): it takes no lease for who asks then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_stops_without_a_drain_takes_no_lease() {
+    let (_w, all, id, url) = pair("mysql_stops_no_drain").await;
+    let at = owner(&all, &id).await;
+    let free = async {
+        while all.iter().any(|m| m.node.engine.in_use(&id)) {
+            sleep(MS * 20).await;
+        }
+        for m in &all {
+            m.cluster.retire(&lease(&id));
+        }
+        while all.iter().any(|m| m.has(&id)) {
+            sleep(MS * 10).await;
+        }
+    };
+    timeout(MS * 30_000, free).await.expect("nobody needs it");
+    let node = all[at].node.clone();
+    all[at].run(async move { node.front.shutdown().await }).await;
+    let began = Instant::now();
+    let r = timeout(MS * 15_000, all[at].node.connect(&url)).await.map(|r| r.map(drop).map_err(|e| e.to_string()));
+    println!("WAITED without a drain: {r:?} after {:.1?}; the lease is this node's: {}", began.elapsed(), all[at].has(&id));
+    let has = all[at].has(&id);
+    let began = Instant::now();
+    let other = timeout(MS * 15_000, all[1 - at].node.connect(&url)).await.map(|r| r.map(drop).map_err(|e| e.to_string()));
+    println!("WAITED without a drain: by the other node {other:?} after {:.1?}", began.elapsed());
+    assert!(!has);
+}
