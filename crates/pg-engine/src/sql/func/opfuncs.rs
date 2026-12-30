@@ -484,6 +484,19 @@ const OVERLOADS: &[(&str, &str, &str, &str)] = &[
     ("notlike", "!~~", "text", "text"),
 ];
 
+/// Those of arrays and composites, whose elements and fields compare by a collation.
+const POLYMORPHIC: &[(&str, &str)] = &[
+    ("array_eq", "="), ("array_ne", "<>"), ("array_lt", "<"), ("array_le", "<="), ("array_gt", ">"), ("array_ge", ">="),
+    ("record_eq", "="), ("record_ne", "<>"), ("record_lt", "<"), ("record_le", "<="), ("record_gt", ">"), ("record_ge", ">="),
+];
+
+/// The binary operator that built-in function `name` is the function of (`text_lt`: `<`), by which what depends on a collation is told.
+pub(crate) fn operator_of(name: &str) -> Option<&'static str> {
+    static MAP: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static str>> = std::sync::OnceLock::new();
+    let all = || OP_FUNCS.iter().chain(OVERLOADS).filter(|f| !f.2.is_empty()).map(|f| (f.0, f.1)).chain(POLYMORPHIC.iter().copied()).collect();
+    MAP.get_or_init(all).get(name).copied()
+}
+
 pub fn register(r: &mut Registry) {
     let all = OP_FUNCS.iter().map(|f| (f, false)).chain(OVERLOADS.iter().map(|f| (f, true)));
     for (&(name, op, left, right), overload) in all {

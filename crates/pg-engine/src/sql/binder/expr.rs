@@ -2958,6 +2958,8 @@ impl Binder<'_, '_> {
             });
             return Ok(Expr::Srf(i, ret));
         }
+        // (fcinfo's collation, as the function called by its name gets it.)
+        let def = self.input_collation_def(def, &args);
         let e = Expr::Call(
             Arc::new(FuncDef {
                 name: display,
@@ -3189,8 +3191,40 @@ impl Binder<'_, '_> {
         self.input_collation_def(def, &args)
     }
 
-    /// `def` as it runs under the collation `args` derive (`c_ctype_variant`).
+    /// Built-in `def` as it runs under the collation `args` derive (`c_ctype_variant`).
     pub(crate) fn input_collation_def(
+        &self,
+        def: Arc<func::FuncDef>,
+        args: &[Expr],
+    ) -> Arc<func::FuncDef> {
+        // An operator's function called by its name (`text_lt`) runs as the operator does, and one behind a user's operator as itself.
+        let behind = self.behind_operator(&def);
+        let Some(name) = func::opfuncs::operator_of(behind.unwrap_or(def.name)).or(behind) else {
+            return self.input_collation_as_named(def, args);
+        };
+        // (A user's operator was resolved with other operands: the collation those have isn't these ones'.)
+        let coll = def.coll.clone().filter(|_| behind.is_none());
+        let d = self.input_collation_as_named(Arc::new(FuncDef { name, coll, ..(*def).clone() }), args);
+        Arc::new(FuncDef { name: def.name, ..(*d).clone() })
+    }
+
+    /// The name of the built-in function that `def`, shown as a user's operator, runs. None: it is something else.
+    fn behind_operator(&self, def: &func::FuncDef) -> Option<&'static str> {
+        let r = func::registry();
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        if !self.asks_operators() || (def.name.starts_with(word) && !def.name.starts_with("OPERATOR(")) || r.binops.contains_key(def.name) || r.prefix.contains_key(def.name) {
+            return None;
+        }
+        let oid = match self.cat.functions.get(&def.oid) {
+            Some(f) if f.language == "internal" => crate::catalog::system::builtin_by_prosrc(&f.body)?,
+            Some(_) => return None,
+            None => def.oid,
+        };
+        func::def_by_oid(oid).map(|d| d.name)
+    }
+
+    /// `input_collation_def` for a function whose name says all: not an operator's.
+    fn input_collation_as_named(
         &self,
         def: Arc<func::FuncDef>,
         args: &[Expr],
@@ -9502,7 +9536,7 @@ impl Binder<'_, '_> {
             ));
         };
         let def = FuncDef { ret_coll: func::result_collation(&self.cat, fdef), ..def };
-        let mut def = self.input_collation_def(Arc::new(def), &coerced);
+        let mut def = self.input_collation_as_named(Arc::new(def), &coerced);
         // (fcinfo's collation: any C function may compare by it.)
         if def.coll.is_none()
             && let Some(c) = self.derived_name(&coerced)
@@ -9552,7 +9586,7 @@ impl Binder<'_, '_> {
             self.check_srf_placement(loc)?;
             let ty = if fdef.out_cols.len() > 1 { DataType::row(fdef.out_cols.clone()) } else { fdef.ret.clone() };
             let i = self.push_srf(SrfCall {
-                func: def,
+                func: self.input_collation_def(def, &coerced),
                 args: coerced,
                 ty: ty.clone(),
                 ncols: fdef.out_cols.len().max(1),
@@ -9631,7 +9665,8 @@ impl Binder<'_, '_> {
             DataType::Int8 if void => Some(Value::Int8(0)),
             _ => None,
         };
-        let call = Expr::Call(Arc::new(d), coerced.clone(), fdef.ret.clone());
+        // (fcinfo's collation, as the built-in itself gets it.)
+        let call = Expr::Call(self.input_collation_def(Arc::new(d), &coerced), coerced.clone(), fdef.ret.clone());
         Ok(match zero {
             Some(z) => {
                 let value = Expr::Coalesce(vec![call, Expr::Const(z, fdef.ret.clone())], fdef.ret.clone());
