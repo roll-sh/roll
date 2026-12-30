@@ -1492,6 +1492,31 @@ fn built_again_by_class(start: u32) {
     assert_eq!(rows(&mut s, "SELECT i FROM t WHERE a = 'A'"), ["Int4(1)"]);
 }
 
+/// The rows of a CHECK that calls a function are looked at from every format before 8, as the indexes are built again: from 7 too, whose
+/// rules grew after databases had been opened with it. One that a row breaks isn't VALID any more; from 8 nothing is looked at.
+#[test]
+fn the_rows_of_checks_are_looked_at_from_each_format_before() {
+    for start in [6, 7, 8] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path());
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        let known = |bad: &str| format!("CREATE OR REPLACE FUNCTION known(text) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT $1 <> '{bad}' COLLATE ci $$");
+        s.query("CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").unwrap();
+        s.query(&known("x")).unwrap();
+        s.query("CREATE TABLE t (v text, CONSTRAINT breaks CHECK (known(v)), CONSTRAINT holds CHECK (v <> 'z')); INSERT INTO t VALUES ('A')").unwrap();
+        // (As if the build before had called it otherwise.)
+        s.query(&known("a")).unwrap();
+        drop(s);
+        engine.set_index_key_format_for_test("postgres", start).unwrap();
+        engine.shutdown();
+        drop(engine);
+        let engine = open(dir.path());
+        let mut s = engine.connect(2, "postgres", "postgres", "t").unwrap();
+        let valid = rows(&mut s, "SELECT convalidated FROM pg_constraint WHERE conname IN ('breaks', 'holds') ORDER BY conname");
+        assert_eq!(valid, [format!("Bool({})", start == 8), "Bool(true)".to_string()], "from {start}");
+    }
+}
+
 /// A partitioned table whose operator class orders its key otherwise than builds before took it (a371-110) and whose rows lie by the order before stays on that,
 /// its new rows too: an UPDATE moves none to where its value belongs now. The upgrade's report says to load it through its root, not to UPDATE it, as it does
 /// where a key goes by what it compares now (one that calls a function). (`check_partition_order`: `reordered` has what `reordered_by_class` adds.)

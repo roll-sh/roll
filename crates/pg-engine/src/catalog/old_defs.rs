@@ -1898,11 +1898,11 @@ fn doubt_rows(cat: &mut Catalog, of: &HashSet<u32>, (every, results): (bool, boo
 }
 
 /// As `cat`, whose definitions are settled already, comes from index key format `from`: the rows of what compares otherwise since are to
-/// be looked at, as its indexes are built again. Before format 6 any that compares strings may (a simple CASE), before 7 what calls a function whose
+/// be looked at, as its indexes are built again. Before format 6 any that compares strings may (a simple CASE), before 8 what calls a function whose
 /// result has another collation (`Engine::results_compare_anew`).
 pub fn compared_before(cat: &mut Catalog, from: u32) {
     use crate::engine::Engine;
-    let results = from < 7 && Engine::results_compare_anew(cat);
+    let results = from < 8 && Engine::results_compare_anew(cat);
     let every = from < 6 && (results || Engine::recollated(cat, from));
     if !every && !results {
         return;
