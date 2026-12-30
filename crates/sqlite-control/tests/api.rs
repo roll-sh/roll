@@ -995,3 +995,22 @@ async fn a_purge_waits_for_a_node_that_knows_what_is_stored() {
     assert!(control.catalog.find(id).unwrap().is_none());
     assert_eq!(count(&n, &branch).await, 2);
 }
+
+/// Whatever is asked of a database that a newer release wrote: the answer is to try again, and not that something is wrong.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_newer_release_wrote_is_told_as_something_that_passes() {
+    let n = Node::start().await;
+    let d = n.ok("POST", "/v1/sqlite/databases", json!({ "name": "a" })).await;
+    let id = d["id"].as_str().unwrap();
+    let one = format!("/v1/sqlite/databases/{id}");
+    let control = &n.sqlite.control;
+    let (objects, manifest) = (control.log.objects(), format!("dblog/t/{}/manifest.json", control.catalog.find(id).unwrap().unwrap().tenant));
+    let mut newer: Value = serde_json::from_slice(&objects.get(&manifest).await.unwrap().unwrap()).unwrap();
+    newer["v"] = json!(2);
+    objects.put(&manifest, serde_json::to_vec(&newer).unwrap().into()).await.unwrap();
+    for (path, body) in [("query", json!({ "sql": "SELECT 1" })), ("branches", json!({}))] {
+        let (status, v) = n.call("POST", &format!("{one}/{path}"), body).await;
+        assert_eq!((status, &v["code"]), (StatusCode::SERVICE_UNAVAILABLE, &json!("busy")), "{path}: {v}");
+        assert!(v["error"].as_str().unwrap().contains("try again"), "{path}: {v}");
+    }
+}

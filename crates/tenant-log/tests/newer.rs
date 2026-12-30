@@ -216,7 +216,7 @@ async fn an_owner_goes_on_when_storage_fails_where_it_would_have_heard_of_anothe
         }
         // Its write is refused, as somebody changed how long history is kept; and it can't look who that was.
         other.set_retention(id, Duration::from_secs(3600)).await.unwrap();
-        b.unread.store(4, Relaxed);
+        b.unread.store(8, Relaxed);
         match opened {
             true => _ = say(&t, "three").await.unwrap(),
             false => t.advance(state(2, &[&key])).await.unwrap(),

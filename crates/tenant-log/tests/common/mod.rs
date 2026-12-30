@@ -67,7 +67,7 @@ pub struct Bucket {
     pub conflicts: std::sync::atomic::AtomicBool,
     /// So many writes get no answer, ever, and don't happen.
     pub hangs: std::sync::atomic::AtomicUsize,
-    /// So many reads of manifests fail.
+    /// Of so many reads of manifests every second one fails. (A write that met another reads what is there itself first.)
     pub unread: std::sync::atomic::AtomicUsize,
     creating: Mutex<std::collections::HashSet<String>>,
     /// What became of writes that arrived after their sender had given up on them ([`Late`]).
@@ -323,7 +323,7 @@ impl ObjectStore for Bucket {
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         self.travel().await;
         let unread = location.as_ref().ends_with("/manifest.json") && !options.head;
-        if unread && self.unread.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+        if unread && self.unread.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok_and(|n| n % 2 == 1) {
             return Err(lost());
         }
         let r = self.inner.get_opts(location, options).await;

@@ -434,8 +434,8 @@ async fn a_database_whose_store_a_newer_release_wrote_isnt_opened() {
         let its = async |s: &Server| s.objects().await.into_iter().filter(|(k, _)| k.starts_with("dblog/t/")).collect::<Vec<_>>();
         let before = its(&s).await;
         let e = s.store.open(support::TENANT).await.map(|_| ()).unwrap_err();
-        let told = anyhow::Error::from(e);
-        assert!(tenant_log::is_newer(&told) && !tenant_log::is_damage(&told), "{told:#}");
+        let (kv_store::Error::Storage(why) | kv_store::Error::Log(tenant_log::Error::Storage(why))) = e else { panic!("{e}") };
+        assert!(tenant_log::is_newer(&why) && !tenant_log::is_damage(&why), "{why:#}");
         // Whatever a client asks for, DROP DATABASE too, begins with this.
         let e = s.open().await.map(|_| ()).unwrap_err();
         assert_eq!(e.code, 1030, "{e:?}");

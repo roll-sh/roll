@@ -57,6 +57,13 @@ pub fn unopened(id: &str, why: &anyhow::Error) -> Error {
     Error::Busy(UNOPENED.into())
 }
 
+/// Something was asked of a database that a newer release wrote, on a node that doesn't know it. That passes: with the deploy, or with
+/// the next one.
+pub fn newer(why: &anyhow::Error) -> Error {
+    tracing::warn!(error = tenant_log::for_the_log(why), "a request isn't done on this node: a newer release wrote what is stored of its database");
+    Error::Busy("a newer release of roll wrote this database, and the node that was asked doesn't know it yet; try again later".into())
+}
+
 impl Error {
     pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
         Error::Conflict { code, message: message.into() }
@@ -93,6 +100,7 @@ impl From<tenant_log::Error> for Error {
             tenant_log::Error::OutOfHistory(m) => Error::OutOfHistory(m),
             e @ tenant_log::Error::Unknown(_) => Error::Uncertain(e.to_string()),
             tenant_log::Error::Fenced(_) => Error::Busy("the database is moving to another node; try again".into()),
+            tenant_log::Error::Storage(why) if tenant_log::is_newer(&why) => newer(&why),
             e => Error::Internal(e.into()),
         }
     }
