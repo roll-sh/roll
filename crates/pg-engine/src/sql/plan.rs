@@ -1876,6 +1876,13 @@ pub enum SqlFnPlace {
     FromCols { cols: Vec<OutCol>, record: bool },
 }
 
+/// Whether two set operations compare their columns alike (`Plan::SetOp::nondet`): only then is a UNION inside a UNION one with it
+/// (plan_union_children asks for the same colCollations). Under another collation the inner one makes rows one that the outer doesn't.
+pub fn same_nondet(a: &[Option<String>], b: &[Option<String>]) -> bool {
+    let of = |x: &[Option<String>], i: usize| x.get(i).cloned().flatten();
+    (0..a.len().max(b.len())).all(|i| of(a, i) == of(b, i))
+}
+
 /// What a call that runs its function (`Plan::PlCall`) gives for a composite result: its
 /// columns are not enough where a NULL one is not a row of NULLs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -7429,26 +7429,27 @@ impl SetOpNode {
     /// A UNION's arms: plan_union_children folds nested UNIONs (and UNION ALLs) into its
     /// Append.
     fn union_arms(&self) -> Vec<Arc<Plan>> {
-        fn arms(p: &Arc<Plan>, out: &mut Vec<Arc<Plan>>) {
+        fn arms(p: &Arc<Plan>, top: &[Option<String>], out: &mut Vec<Arc<Plan>>) {
             match &**p {
                 Plan::SetOp {
                     kind: SetOpKind::Union,
                     left,
                     right,
+                    nondet,
                     ..
-                } => {
-                    arms(left, out);
-                    arms(right, out);
+                } if crate::sql::plan::same_nondet(nondet, top) => {
+                    arms(left, top, out);
+                    arms(right, top, out);
                 }
                 Plan::Append { inputs, inh: None, .. } => {
-                    inputs.iter().for_each(|i| arms(i, out));
+                    inputs.iter().for_each(|i| arms(i, top, out));
                 }
                 _ => out.push(p.clone()),
             }
         }
         let mut list = Vec::new();
-        arms(&self.left, &mut list);
-        arms(&self.right, &mut list);
+        arms(&self.left, &self.nondet, &mut list);
+        arms(&self.right, &self.nondet, &mut list);
         list
     }
 
