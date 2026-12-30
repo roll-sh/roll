@@ -51264,3 +51264,10 @@ A function in language internal compares by bytes whatever the call's collation 
 
 inline_function puts the call's collation over the body it merges (its result_collid). Ours kept what the body said: `f(d) = 'A'` for an SQL function that ends in `$1 COLLATE "C"`, or returns a domain with a COLLATE, compared by that and not by d's collation, at default settings, and indexes over such calls held other
 rows (found by rv-a371-5 for domains; 716 of 4,320 comparisons in setcoll/sqldom.py). `Binder::under_call`. A function that isn't merged, and PL/pgSQL, had it right. Index key format 7 builds such indexes again. Test locale a371_under_call. **Open**, as before: a function in FROM, whose columns compare by the body's. A call whose arguments' collations conflict isn't merged, so that whoever needs one says it could not determine it.
+rows (found by rv-a371-5 for domains; 716 of 4,320 comparisons in setcoll/sqldom.py). `Binder::under_call`. A function that isn't merged, and PL/pgSQL, had it right. Index key format 7 builds such indexes again. Test locale a371_under_call. **Open**, as before: a function in FROM, whose columns compare by the body's; and a merged call whose arguments' collations conflict, where 18.6 says it could not determine which to use and the body's answers here.
+rows (found by rv-a371-5 for domains; 716 of 4,320 comparisons in setcoll/sqldom.py). `Binder::under_call`. A function that isn't merged, and PL/pgSQL, had it right. Index key format 7 builds such indexes again. Test locale a371_under_call. **Open**, as before: a function in FROM, whose columns compare by the body's.
+
+### A UNION inside a UNION keeps its own collation (a371-108)
+
+plan_union_children makes an inner UNION's arms the outer one's only where their column collations are the same (18.6's colCollations). We did it always, so `SELECT .. COLLATE "C" UNION (SELECT .. COLLATE ci UNION SELECT .. COLLATE ci)` compared all of them by "C" and gave rows the inner one makes one, at default settings, and an
+index over a function with such a query held other rows (rv-a371-5, rest102.py, ixunion.py). `plan::same_nondet`. Test locale a371_union_in_union.

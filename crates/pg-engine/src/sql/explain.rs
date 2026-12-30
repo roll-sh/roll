@@ -19624,22 +19624,30 @@ fn lock_rows(child: ExNode) -> ExNode {
 }
 
 fn union_arms<'p>(p: &'p Arc<Plan>, all: bool, out: &mut Vec<&'p Arc<Plan>>) {
-    match &**p {
-        Plan::SetOp {
-            kind: SetOpKind::Union,
-            all: a,
-            left,
-            right,
-            ..
-        } if *a == all => {
-            union_arms(left, all, out);
-            union_arms(right, all, out);
+    fn arms<'p>(p: &'p Arc<Plan>, all: bool, top: &[Option<String>], out: &mut Vec<&'p Arc<Plan>>) {
+        match &**p {
+            Plan::SetOp {
+                kind: SetOpKind::Union,
+                all: a,
+                left,
+                right,
+                nondet,
+                ..
+            } if *a == all && crate::sql::plan::same_nondet(nondet, top) => {
+                arms(left, all, top, out);
+                arms(right, all, top, out);
+            }
+            Plan::Append { inputs, inh: None, .. } if all => {
+                inputs.iter().for_each(|i| arms(i, all, top, out))
+            }
+            _ => out.push(p),
         }
-        Plan::Append { inputs, inh: None, .. } if all => {
-            inputs.iter().for_each(|i| union_arms(i, all, out))
-        }
-        _ => out.push(p),
     }
+    let top: &[Option<String>] = match &**p {
+        Plan::SetOp { nondet, .. } => nondet,
+        _ => &[],
+    };
+    arms(p, all, top, out);
 }
 
 /// A system catalog's tuples as the planner estimates them (its RelOptInfo.tuples).
