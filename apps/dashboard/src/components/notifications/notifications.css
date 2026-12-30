@@ -1,0 +1,23 @@
+/* An account's notifications (docs/notifications.md). The settings' own parts, in the page's width instead of a settings page's. */
+.nt { position: relative; max-width: 720px; margin-inline: auto; background: none; container: ls / inline-size; font-size: 13.5px; line-height: 1.5; color: var(--fg); }
+.nt svg { flex: none; stroke-width: 1.7; }
+.nt > section { margin-top: 44px; }
+.nt > section > h2 { margin-bottom: 6px; font-size: 16px; line-height: 1.4; font-weight: 580; letter-spacing: -0.02em; }
+.nt .ls-kept { position: fixed; }
+
+.nt-fine { display: flex; align-items: center; gap: 9px; padding: 14px 0; color: var(--muted); }
+.nt-fine svg { width: 16px; height: 16px; color: var(--ok); }
+.nt-problem { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 12px; align-items: start; padding: 14px 0; border-bottom: 1px solid var(--line); }
+.nt-problem > svg { width: 16px; height: 16px; margin-top: 2px; color: var(--muted); }
+.nt-problem[data-critical] > svg { color: var(--danger); }
+.nt-problem strong { display: block; font-weight: 500; font-size: 14px; }
+.nt-problem p { max-width: 520px; color: var(--muted); font-size: 13px; text-wrap: pretty; }
+.nt-problem small { display: block; margin-top: 4px; color: var(--subtle); font-size: 12.5px; }
+.nt-problem > a { align-self: center; }
+@container ls (width < 480px) {
+  .nt-problem { grid-template-columns: auto minmax(0, 1fr); }
+  .nt-problem > a { grid-column: 2; justify-self: start; margin-top: 8px; }
+}
+.nt .ls-typing > small { color: var(--muted); font-size: 12.5px; }
+.nt-problem + .ls-lines { border-top: 0; }
+.nt [data-failing] { color: var(--danger); }

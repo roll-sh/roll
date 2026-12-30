@@ -70,6 +70,7 @@ export function orgJumps(orgs: readonly { id: string; name: string; display_name
     out.push({ id: `org:${o.id}`, label: name, hint: "Organisation", href: `/${o.name}`, also: `${o.name} org` });
     out.push({ id: `org-settings:${o.id}`, label: `${name} settings`, hint: "Organisation · Settings", href: `/${o.name}?tab=settings`, also: `${o.name} org` });
     out.push({ id: `org-members:${o.id}`, label: `${name} members`, hint: "Organisation · Members", href: `/${o.name}?tab=settings#members`, also: `${o.name} org people invite` });
+    out.push({ id: `org-notifications:${o.id}`, label: `${name} notifications`, hint: "Organisation · Notifications", href: `/dashboard/orgs/${encodeURIComponent(o.name)}/notifications`, also: `${o.name} org alerts slack webhook pagerduty` });
     out.push({ id: `org-billing:${o.id}`, label: `${name} billing`, hint: "Organisation · Billing", href: `/dashboard/orgs/${encodeURIComponent(o.name)}/billing`, also: `${o.name} org plan spend` });
   }
   return out;
@@ -139,6 +140,7 @@ export const PAGES: { label: string; href: string; kind?: ResourceKind; agents?:
   { label: "Machines", href: "/dashboard/agents/machines", hint: "Workspaces", agents: true, also: "sandboxes computers servers" },
   { label: "Account", href: "/dashboard/account", also: "profile passkeys sessions two-factor 2fa security email" },
   { label: "Billing", href: "/dashboard/settings/billing", also: "plan spend cap invoices payment subscription" },
+  { label: "Notifications", href: "/dashboard/settings/notifications", also: "alerts email slack discord teams webhook pagerduty opsgenie what's wrong" },
   { label: "Your profile", href: "/dashboard/settings/profile", also: "preferences notes what my bots remember forget secrets" },
   { label: "Invites", href: "/dashboard/invites", also: "invitations join" },
   { label: "New organisation", href: "/dashboard/orgs/new", also: "org team create" },

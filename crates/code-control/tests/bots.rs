@@ -3750,6 +3750,7 @@ fn gateway_info(claude: bool) -> agent_proto::GatewayInfo {
         state: agent_proto::AccountState::Ready,
         error: None,
         cooling_until: None,
+        refused_since: None,
         created_at: 1,
         added_by: None,
     };

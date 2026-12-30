@@ -160,6 +160,10 @@ Users of the API are safe from that.
 
 ## What differs from MySQL
 
+- **No connection is kept for an administrator.** MySQL lets one more in for `CONNECTION_ADMIN` when all are taken. Here nobody can
+  log in then (1040), nor when others' statements hold the database's memory (1041). KILL still works on a connection that is
+  there already and over `query`; whoever comes back faster than that is deleted, or gets a new password: on that connection, over
+  the API, the dashboard or `roll mysql` ([http-api.md](../mysql/http-api.md), "Users").
 - Changes count at once, and dropping or locking ends connections (above).
 - Who granted what and when isn't kept: `Grantor` is empty, `Timestamp` is 1970.
 - Refused, by name: anonymous users, proxy users, limits per hour, password history and reuse,

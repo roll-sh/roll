@@ -409,7 +409,8 @@ async fn answers_are_the_real_servers() {
     let mode = std::env::var("ROLL_COMPAT").unwrap_or_else(|_| "check".into());
     assert!(["record", "verify", "check", "accept", "params"].contains(&mode.as_str()), "ROLL_COMPAT={mode}");
     let url = std::env::var("ROLL_COMPAT_URL").ok();
-    assert!(url.is_some() || mode == "check" || mode == "accept", "ROLL_COMPAT_URL: the real server");
+    // (With an URL the real server would be compared with its own record, and always be right.)
+    assert_eq!(url.is_some(), mode != "check" && mode != "accept", "ROLL_COMPAT_URL is the real server's, for record, verify and params; check and accept ask roll mysql in this process");
     if mode == "params" {
         return as_parameters(&url.expect("ROLL_COMPAT_URL: the real server")).await;
     }
