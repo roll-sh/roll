@@ -13,8 +13,8 @@ use crate::service::{LandOutcome, short_ref};
 use crate::{Caller, Code, Error, cs_id};
 use async_trait::async_trait;
 use code_git::{
-    Access, Credentials, FetchPlan, FetchRequest, GitBackend, GitError, GitResult, Object, ObjectId, ReceiveOutcome,
-    ReceiveRequest, Ref, RefList, RefStatus, RefUpdate,
+    Access, Asked, Credentials, FetchPlan, FetchRequest, GitBackend, GitError, GitResult, Object, ObjectId, ReceiveOutcome,
+    ReceiveRequest, Ref, RefList, RefStatus, RefUpdate, Who,
 };
 use code_store::{Asker, ChangesetId, Expect, Kind, Oid};
 use serde_json::json;
@@ -22,31 +22,107 @@ use std::sync::Arc;
 
 pub(crate) async fn serve_read(
     axum::extract::State(code): axum::extract::State<Arc<Code>>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     if req.uri().path().ends_with("/git-receive-pack") {
         return next.run(req).await;
     }
-    let Ok(slot) = code.clone_packs.negotiations.clone().try_acquire_owned() else {
-        return code_git::server::busy_response();
+    // Who it is isn't known yet: starting goes by the address.
+    let from = address(&req);
+    let Some(asked) = Asked::new(code.git_budget.gate(), &from, code_git::server::LINE_WAIT).await else {
+        return busy(&code);
     };
+    let body = std::mem::take(req.body_mut());
+    *req.body_mut() = axum::body::Body::new(Timely { body, ends: Box::pin(tokio::time::sleep(code.config.git_asks_within)) });
+    req.extensions_mut().insert(asked.clone());
+    req.extensions_mut().insert(from);
     code_git::server::offload(async move {
-        let _slot = slot;
-        next.run(req).await
+        let answer = next.run(req).await;
+        asked.started();
+        answer
     })
     .await
     .unwrap_or_else(|e| Error::Internal(e.into()).into_response())
 }
 
+/// No place in time. A node that stops sends the read on to the one that has the repo next.
+pub(crate) fn busy(code: &Code) -> axum::response::Response {
+    match code.git_budget.gate().is_closed() {
+        true => roll_cluster::unavailable(std::time::Duration::from_millis(50)),
+        false => code_git::server::busy_response(),
+    }
+}
+
+/// A request's body, which ends with an error if it isn't whole in time.
+struct Timely {
+    body: axum::body::Body,
+    ends: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl http_body::Body for Timely {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<http_body::Frame<bytes::Bytes>, axum::Error>>> {
+        let frame = std::pin::Pin::new(&mut self.body).poll_frame(cx);
+        if frame.is_pending() && self.ends.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Some(Err(axum::Error::new(std::io::Error::from(std::io::ErrorKind::TimedOut)))));
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// The client's address, as roll's edge saw it, on whichever node it came in ([`roll_cluster::client_addr`]). An IPv6 client has a
+/// whole /64 to choose from: that's one.
+fn address(req: &axum::extract::Request) -> Who {
+    let ip = roll_cluster::client_addr(req).and_then(|a| a.parse::<std::net::IpAddr>().ok()).map(|ip| ip.to_canonical());
+    match ip {
+        Some(std::net::IpAddr::V4(ip)) => Who::Address(format!("{ip}").into()),
+        Some(std::net::IpAddr::V6(ip)) => Who::Address(format!("{}/64", std::net::Ipv6Addr::from_bits(ip.to_bits() >> 64 << 64)).into()),
+        None => Who::Unknown,
+    }
+}
+
+/// Whose fetch it is: whose token it came with, whatever address or name it gives. `None`: it came without, and counts by its address.
+pub(crate) fn whose(code: &Code, req: &axum::extract::Request) -> Option<Who> {
+    if let Some(user) = req.extensions().get::<roll_auth::SignedIn>() {
+        return Some(Who::Token(format!("user:{}", user.user).into()));
+    }
+    if let Some(g) = roll_auth::Grant::on(req.extensions()) {
+        return Some(Who::Token(format!("grant:{}", g.id).into()));
+    }
+    let token = crate::credential(req.headers())?;
+    if token.starts_with(crate::agents::GRANT_PREFIX) {
+        return Some(Who::Token(format!("machine:{}", grant_of(code, "", &token).ok()?.machine_id).into()));
+    }
+    let id = match code.caller(Some(&token)).ok()? {
+        Caller::Admin => "admin".into(),
+        Caller::Owner { id, .. } => format!("owner:{id}"),
+        Caller::App { id, .. } => format!("app:{id}"),
+        Caller::Anonymous => return None,
+    };
+    Some(Who::Token(id.into()))
+}
+
 pub struct GitAdapter {
     code: Arc<Code>,
+    /// Packs ask the database one after the other, however many are under way: a landing or a page always finds a connection.
+    packs: code_sql::Turns,
 }
 
 impl GitAdapter {
     pub fn new(code: Arc<Code>) -> Arc<GitAdapter> {
-        Arc::new(GitAdapter { code })
+        Arc::new(GitAdapter { packs: code.git_turns.clone(), code })
     }
 
     /// `owner/name` (renames followed) to the repo.
@@ -60,6 +136,35 @@ impl GitAdapter {
             }
             Err(Error::NotFound(_)) => Err(GitError::NotFound(path.into())),
             Err(e) => Err(untold(&e).unwrap_or_else(|| internal(e))),
+        }
+    }
+
+    async fn plan(&self, repo: &str, req: &FetchRequest) -> GitResult<FetchPlan> {
+        use code_git::Filter;
+        let r = self.repo(repo)?;
+        let wants: Vec<Oid> = req.wants.iter().map(to_store).collect();
+        // A depth-one checkout filling in its history can consume the same pack as
+        // a full clone. Re-sending its tip is legal and avoids walking each parent again.
+        let unshallow = req.depth == Some(i32::MAX as u32) && req.client_shallow.len() == 1 && req.wants.contains(&req.client_shallow[0]);
+        if (unshallow || (req.haves.is_empty() && req.client_shallow.is_empty())) && !req.deepen_relative
+            && !matches!(req.filter, Some(Filter::BlobLimit(_)))
+            && let Some(p) = self.code.store.clone_plan(&r.id, &wants, if unshallow { None } else { req.depth }, req.filter != Some(Filter::TreeNone), req.filter.is_none()).await.map_err(internal)?
+        {
+            return Ok(FetchPlan {
+                objects: p.objects.iter().map(to_git).collect(),
+                shallow: p.shallow.iter().map(to_git).collect(),
+                unshallow: req.client_shallow.iter().copied().filter(|id| p.objects.contains(&to_store(id))).collect(),
+            });
+        }
+        if req.depth.is_some() || req.filter.is_some() || !req.client_shallow.is_empty() || req.deepen_relative {
+            return code_git::walk::plan_fetch(self, repo, req).await;
+        }
+        let haves: Vec<Oid> = req.haves.iter().map(to_store).collect();
+        match self.code.store.objects_for_fetch(&r.id, &wants, &haves) {
+            Ok(objects) => Ok(FetchPlan { objects: objects.iter().map(|(o, _)| to_git(o)).collect(), ..FetchPlan::default() }),
+            // Wants that aren't commits or tags (a partial clone fetching blobs lazily).
+            Err(e) if e.downcast_ref::<code_store::NotFound>().is_some() => code_git::walk::plan_fetch(self, repo, req).await,
+            Err(e) => Err(internal(e)),
         }
     }
 
@@ -204,9 +309,12 @@ impl GitBackend for GitAdapter {
     }
 
     async fn read_objects(&self, repo: &str, oids: &[ObjectId], limit: Option<u64>) -> GitResult<Vec<Option<Object>>> {
-        let r = self.repo(repo)?;
         let ids = oids.iter().map(to_store).collect::<Vec<_>>();
-        let read = self.code.store.git_objects(&r.id, &ids, limit).await.map_err(internal)?;
+        let read = code_sql::in_turn(&self.packs, async {
+            let r = self.repo(repo)?;
+            self.code.store.git_objects(&r.id, &ids, limit).await.map_err(internal)
+        })
+        .await?;
         Ok(oids.iter().zip(read).map(|(&id, o)| o.map(|(kind, data)| Object {id, kind: kind_to_git(kind), data})).collect())
     }
 
@@ -216,38 +324,13 @@ impl GitBackend for GitAdapter {
     }
 
     async fn plan_fetch(&self, repo: &str, req: &FetchRequest) -> GitResult<FetchPlan> {
-        use code_git::Filter;
-        let r = self.repo(repo)?;
-        let wants: Vec<Oid> = req.wants.iter().map(to_store).collect();
-        // A depth-one checkout filling in its history can consume the same pack as
-        // a full clone. Re-sending its tip is legal and avoids walking each parent again.
-        let unshallow = req.depth == Some(i32::MAX as u32) && req.client_shallow.len() == 1 && req.wants.contains(&req.client_shallow[0]);
-        if (unshallow || (req.haves.is_empty() && req.client_shallow.is_empty())) && !req.deepen_relative
-            && !matches!(req.filter, Some(Filter::BlobLimit(_)))
-            && let Some(p) = self.code.store.clone_plan(&r.id, &wants, if unshallow { None } else { req.depth }, req.filter != Some(Filter::TreeNone), req.filter.is_none()).await.map_err(internal)?
-        {
-            return Ok(FetchPlan {
-                objects: p.objects.iter().map(to_git).collect(),
-                shallow: p.shallow.iter().map(to_git).collect(),
-                unshallow: req.client_shallow.iter().copied().filter(|id| p.objects.contains(&to_store(id))).collect(),
-            });
-        }
-        if req.depth.is_some() || req.filter.is_some() || !req.client_shallow.is_empty() || req.deepen_relative {
-            return code_git::walk::plan_fetch(self, repo, req).await;
-        }
-        let haves: Vec<Oid> = req.haves.iter().map(to_store).collect();
-        match self.code.store.objects_for_fetch(&r.id, &wants, &haves) {
-            Ok(objects) => Ok(FetchPlan { objects: objects.iter().map(|(o, _)| to_git(o)).collect(), ..FetchPlan::default() }),
-            // Wants that aren't commits or tags (a partial clone fetching blobs lazily).
-            Err(e) if e.downcast_ref::<code_store::NotFound>().is_some() => code_git::walk::plan_fetch(self, repo, req).await,
-            Err(e) => Err(internal(e)),
-        }
+        code_sql::in_turn(&self.packs, self.plan(repo, req)).await
     }
 
     async fn stored_entries(
         &self, repo: &str, req: &FetchRequest, objects: &mut Vec<ObjectId>, lease: &Arc<code_git::Lease>,
     ) -> anyhow::Result<Option<futures::stream::BoxStream<'static, anyhow::Result<bytes::Bytes>>>> {
-        let r = self.repo(repo)?;
+        let r = code_sql::in_turn(&self.packs, async { self.repo(repo) }).await?;
         let entries = self.code.pack_entries(&r.id, req, objects, lease).await;
         // Ref changes and owner acquisition already schedule refreshes.
         // Clone demand only needs to recover a missing or broken generation.
@@ -260,7 +343,7 @@ impl GitBackend for GitAdapter {
     async fn compact_entries(
         &self, repo: &str, objects: &[ObjectId], lease: &Arc<code_git::Lease>,
     ) -> anyhow::Result<Option<tokio::io::Take<tokio::fs::File>>> {
-        self.code.compact_entries(&self.repo(repo)?.id, objects, lease).await
+        code_sql::in_turn(&self.packs, async { self.code.compact_entries(&self.repo(repo)?.id, objects, lease).await }).await
     }
 
     async fn receive(&self, repo: &str, mut req: ReceiveRequest) -> GitResult<ReceiveOutcome> {

@@ -14,7 +14,7 @@ use budget::Who;
 use mysql_types::{Error, Result};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Mutex;
 use tokio::sync::oneshot;
 
@@ -55,6 +55,9 @@ struct Given {
     wait: usize,
     /// Those who have one or wait for one.
     owners: HashMap<Arc<str>, Owner>,
+    /// Those of them who wait: how many they have, and when the first of theirs came. (As many may wait as a node has connections, so
+    /// nobody goes through all of them.)
+    next: BTreeSet<(usize, u64, Arc<str>)>,
 }
 
 #[derive(Default)]
@@ -62,6 +65,9 @@ struct Owner {
     has: usize,
     /// Those that have one or wait for one.
     databases: HashMap<Arc<str>, Database>,
+    /// Those of them that wait, as the owners do; and by who came first alone.
+    next: BTreeSet<(usize, u64, Arc<str>)>,
+    came: BTreeSet<u64>,
 }
 
 #[derive(Default)]
@@ -81,67 +87,78 @@ impl Drop for OnePlace {
         let Some(of) = self.of.take() else { return };
         let mut g = of.0.lock().unwrap();
         g.free += 1;
-        let (owner, database) = g.of(&self.who);
-        *owner -= 1;
-        database.has -= 1;
+        g.change(&self.who, |owner, database| {
+            *owner -= 1;
+            database.has -= 1;
+        });
         g.hand_out(&of);
-        g.forget(&self.who);
     }
 }
 
 impl Given {
-    /// How many its owner has, and its database.
-    fn of(&mut self, who: &Who) -> (&mut usize, &mut Database) {
-        let owner = self.owners.entry(who.owner.clone()).or_default();
-        (&mut owner.has, owner.databases.entry(who.database.clone()).or_default())
+    /// `f` changes how many its owner has, and its database. Both are where they belong among those who wait afterwards, and nothing is
+    /// kept of who has none and waits for none.
+    fn change<T>(&mut self, who: &Who, f: impl FnOnce(&mut usize, &mut Database) -> T) -> T {
+        let Given { owners, next, .. } = self;
+        let owner = owners.entry(who.owner.clone()).or_default();
+        if let Some(came) = owner.came.first() {
+            next.remove(&(owner.has, *came, who.owner.clone()));
+        }
+        let database = owner.databases.entry(who.database.clone()).or_default();
+        if let Some((came, _)) = database.wait.front() {
+            owner.next.remove(&(database.has, *came, who.database.clone()));
+            owner.came.remove(came);
+        }
+        let done = f(&mut owner.has, database);
+        if let Some((came, _)) = database.wait.front() {
+            owner.next.insert((database.has, *came, who.database.clone()));
+            owner.came.insert(*came);
+        } else if database.has == 0 {
+            owner.databases.remove(&who.database);
+        }
+        if let Some(came) = owner.came.first() {
+            next.insert((owner.has, *came, who.owner.clone()));
+        } else if owner.databases.is_empty() {
+            owners.remove(&who.owner);
+        }
+        done
     }
 
     /// Whose the next one is.
     fn next(&self) -> Option<Who> {
-        let first = |o: &Owner| o.databases.iter().filter_map(|(name, d)| d.wait.front().map(|w| (d.has, w.0, name.clone()))).min();
-        let longest = |o: &Owner| o.databases.values().filter_map(|d| d.wait.front().map(|w| w.0)).min();
-        let may = |o: &Owner| self.free > self.kept || o.has < FEW;
-        let (_, _, name) = self.owners.iter().filter(|(_, o)| may(o)).filter_map(|(name, o)| longest(o).map(|came| (o.has, came, name))).min()?;
-        Some(Who::new(name, &first(&self.owners[name])?.2))
+        // (If the owner who has the fewest has too many for the last ones, so has everybody.)
+        let (has, _, owner) = self.next.first()?;
+        if self.free <= self.kept && *has >= FEW {
+            return None;
+        }
+        let (_, _, database) = self.owners[owner].next.first()?;
+        Some(Who { owner: owner.clone(), database: database.clone(), percent: 100 })
     }
 
     fn hand_out(&mut self, of: &Arc<Places>) {
         while self.free > 0
             && let Some(who) = self.next()
         {
-            let (_, told) = self.of(&who).1.wait.pop_front().expect("just seen");
             self.wait -= 1;
-            match told.send(OnePlace { of: Some(of.clone()), who: who.clone() }) {
-                Ok(()) => {
-                    self.free -= 1;
-                    let (owner, database) = self.of(&who);
-                    *owner += 1;
-                    database.has += 1;
-                }
+            let has_it = self.change(&who, |owner, database| {
+                let (_, told) = database.wait.pop_front().expect("just seen");
                 // (Whoever waits no longer isn't there to take it.)
-                Err(mut place) => {
+                if let Err(mut place) = told.send(OnePlace { of: Some(of.clone()), who: who.clone() }) {
                     place.of = None;
-                    self.forget(&who);
+                    return false;
                 }
-            }
-        }
-    }
-
-    /// Nothing is kept of who has none and waits for none.
-    fn forget(&mut self, who: &Who) {
-        let Some(owner) = self.owners.get_mut(&who.owner) else { return };
-        if owner.databases.get(&who.database).is_some_and(|d| d.has == 0 && d.wait.is_empty()) {
-            owner.databases.remove(&who.database);
-        }
-        if owner.databases.is_empty() {
-            self.owners.remove(&who.owner);
+                *owner += 1;
+                database.has += 1;
+                true
+            });
+            self.free -= has_it as usize;
         }
     }
 }
 
 impl Places {
     fn new(free: usize, kept: usize) -> Arc<Places> {
-        Arc::new(Places(Mutex::new(Given { free, kept, came: 0, wait: 0, owners: HashMap::new() })))
+        Arc::new(Places(Mutex::new(Given { free, kept, came: 0, wait: 0, owners: HashMap::new(), next: BTreeSet::new() })))
     }
 
     async fn one(self: &Arc<Self>, who: &Who) -> OnePlace {
@@ -150,7 +167,7 @@ impl Places {
             let mut g = self.0.lock().unwrap();
             (g.came, g.wait) = (g.came + 1, g.wait + 1);
             let came = g.came;
-            g.of(who).1.wait.push_back((came, told));
+            g.change(who, |_, database| database.wait.push_back((came, told)));
             g.hand_out(self);
         }
         hears.await.expect("whoever gives one back tells the next")
@@ -496,6 +513,76 @@ mod tests {
         }
         let g = places.0.lock().unwrap();
         assert_eq!((g.free, g.owners.len()), (2, 0));
+    }
+
+    /// Whoever is chosen is who would be if all were looked at; and with as many as a node has connections it's found at once. (When all of
+    /// them were looked at, each place given back took a millisecond.)
+    #[test]
+    fn the_next_one_is_found_among_many() {
+        // (Not as a task of tokio's, which is told to wait after so many answers, whatever is there.)
+        let places = Places::new(6, 2);
+        let mut seed = 7u64;
+        let mut any = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        let whos: Vec<Who> = (0..20).map(|i| Who::new(&format!("o{}", i % 7), &format!("d{i}"))).collect();
+        let (mut waits, mut has) = (vec![], vec![]);
+        for _ in 0..5_000 {
+            match any(5) {
+                0 | 1 => waits.push(Box::pin(places.one(&whos[any(whos.len())]))),
+                2 if !waits.is_empty() => drop(waits.swap_remove(any(waits.len()))),
+                _ if !has.is_empty() => drop(has.swap_remove(any(has.len()))),
+                _ => {}
+            }
+            waits.retain_mut(|w| match futures::FutureExt::now_or_never(w.as_mut()) {
+                Some(place) => {
+                    has.push(place);
+                    false
+                }
+                None => true,
+            });
+            let g = places.0.lock().unwrap();
+            let longest = |o: &Owner| o.databases.values().filter_map(|d| d.wait.front().map(|w| w.0)).min();
+            let owner = g.owners.iter().filter(|(_, o)| g.free > g.kept || o.has < FEW).filter_map(|(n, o)| longest(o).map(|came| (o.has, came, n))).min();
+            let who = owner.map(|(_, _, n)| {
+                let (_, _, d) = g.owners[n].databases.iter().filter_map(|(d, of)| of.wait.front().map(|w| (of.has, w.0, d))).min().unwrap();
+                (n.clone(), d.clone())
+            });
+            assert_eq!(g.next().map(|w| (w.owner, w.database)), who);
+            assert_eq!(g.free + has.len(), 6);
+        }
+        drop((waits, has));
+        assert_eq!(places.0.lock().unwrap().owners.len(), 0);
+
+        let places = Places::new(1, 0);
+        let mut has = futures::FutureExt::now_or_never(places.one(&whos[0]));
+        let many: Vec<Who> = (0..20_000).map(|i| Who::new(&format!("o{i}"), "d")).collect();
+        let mut waits: Vec<_> = many.iter().map(|w| Box::pin(places.one(w))).collect();
+        assert!(waits.iter_mut().all(|w| futures::FutureExt::now_or_never(w.as_mut()).is_none()));
+        let began = Instant::now();
+        for w in waits.iter_mut().take(2_000) {
+            drop(has.take());
+            has = Some(futures::FutureExt::now_or_never(w.as_mut()).expect("first come"));
+        }
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+
+        // One owner's thousands of databases came first. Those of other owners, one each, have the next places all the same.
+        let places = Places::new(PLACES_NODE, KEPT);
+        let one = |w: &Who| {
+            let (places, w) = (places.clone(), w.clone());
+            Box::pin(async move { places.one(&w).await })
+        };
+        let mut large: Vec<_> = (0..5_000).map(|i| one(&Who::new("large", &format!("d{i}")))).collect();
+        let mut has: Vec<_> = large.iter_mut().filter_map(|w| futures::FutureExt::now_or_never(w.as_mut())).collect();
+        assert_eq!(has.len(), PLACES_NODE - KEPT);
+        let mut others: Vec<_> = (0..40).map(|i| one(&Who::new(&format!("o{i}"), "d"))).collect();
+        let mut theirs: Vec<_> = others.iter_mut().filter_map(|w| futures::FutureExt::now_or_never(w.as_mut())).collect();
+        assert_eq!(theirs.len(), KEPT);
+        for w in others.iter_mut().skip(KEPT) {
+            drop(has.pop());
+            theirs.push(futures::FutureExt::now_or_never(w.as_mut()).expect("before any of the large one's"));
+        }
     }
 
     /// Of an owner's databases the one that has the fewest is next, however long another's have waited.

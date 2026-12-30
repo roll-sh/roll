@@ -538,7 +538,7 @@ impl Session {
         let rules = self.rules_of(&new).await?;
         let engine = self.engine.clone();
         let mut change = engine.catalog.change()?;
-        let theirs = Table { id: change.new_table_id().await?, version: other.version + 1, stats: None, ..other.clone() };
+        let theirs = Table { id: engine.catalog.new_table_id(&self.killer).await?, version: other.version + 1, stats: None, ..other.clone() };
         let (from, to) = (Rows::new(Arc::new(old.clone()))?, Rows::new(Arc::new(theirs.clone()))?);
         let (back, into) = (Rows::new(Arc::new(other.clone()))?, Rows::new(Arc::new(new.clone()))?);
         let mut env = self.env();

@@ -3005,7 +3005,8 @@ the canvas) gets the link's URL loaded 3 s after it finishes loading. Connect li
 connect page in the main window.
 
 **Packaging.** electron-builder (`apps/desktop/electron-builder.yml`) builds a dmg and zip for
-macOS, NSIS for Windows, and an AppImage and deb for Linux, with the CLI as an extra resource.
+macOS, NSIS for Windows, and an AppImage, deb, rpm and Arch package for Linux, with the CLI as an extra resource.
+The release installs each Linux package on its own distribution before it publishes anything.
 `pnpm --filter @roll/desktop build` bundles main and preload with esbuild and renders the icons
 from `@roll/brand` (`horizonSvg`) to PNG, ICNS and ICO. `pnpm --filter @roll/desktop dist`
 packages for the host platform. The CLI it brings is the released one `rollCli` names in

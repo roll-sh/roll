@@ -525,8 +525,43 @@ pub mod keys {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/mod.rs"]
+#[allow(clippy::duplicate_mod)]
+mod support;
+
+#[cfg(test)]
 mod tests {
+    use super::support::Server;
     use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Nobody gets a table id that somebody had, one who then failed or whose node died included. And whoever waits for one ends with KILL.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_id_is_given_once_and_who_waits_for_it_can_be_killed() {
+        let s = Server::start().await;
+        let killer = crate::Killer::default();
+        let mut given = futures::future::join_all((0..20).map(|_| s.engine.catalog.new_table_id(&killer))).await.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+        // Two definitions that aren't through yet: the one has a number, the other waits for its own.
+        let one = s.engine.catalog.change().unwrap();
+        given.push(one.new_table_id(&killer).await.unwrap());
+        let mut c = s.connect(Some("test")).await;
+        let its = c.0.killer();
+        let waits = tokio::spawn(async move { c.run("CREATE TABLE waits (id INT)").await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!waits.is_finished());
+        let began = Instant::now();
+        its.kill_query();
+        assert_eq!(waits.await.unwrap(), "1317 Query execution was interrupted");
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+        drop(one);
+        given.push(s.engine.catalog.new_table_id(&killer).await.unwrap());
+        let s = s.dies().await;
+        given.push(s.engine.catalog.new_table_id(&killer).await.unwrap());
+        let all = given.len();
+        given.sort_unstable();
+        given.dedup();
+        assert_eq!(given.len(), all, "{given:?}");
+    }
 
     #[test]
     fn a_schemas_relations_are_one_range_of_keys() {
