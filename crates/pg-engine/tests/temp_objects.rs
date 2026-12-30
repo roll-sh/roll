@@ -391,7 +391,7 @@ fn another_sessions_temporary_tables_are_not_read_or_changed() {
         &mut other,
         "CREATE TEMP TABLE rows (i int PRIMARY KEY); INSERT INTO rows VALUES (1), (2); CREATE INDEX rows_i ON rows (i); \
          CREATE TEMP TABLE none (i int); CREATE TEMP TABLE kid () INHERITS (par); INSERT INTO kid VALUES (1); \
-         CREATE TEMP SEQUENCE sq; SELECT nextval('sq'); CREATE TEMP VIEW v AS SELECT i FROM rows; \
+         CREATE TEMP SEQUENCE sq; SELECT nextval('sq'); CREATE TEMP VIEW v AS SELECT i FROM rows; CREATE TEMP VIEW guarded WITH (security_barrier) AS SELECT i FROM rows; \
          CREATE TEMP TABLE parted (i int) PARTITION BY RANGE (i); CREATE TYPE pg_temp.co AS (i int); \
          CREATE TEMP TABLE pp (i int) PARTITION BY RANGE (i); CREATE TEMP TABLE pp1 PARTITION OF pp FOR VALUES FROM (0) TO (9); INSERT INTO pp VALUES (1)",
     );
@@ -407,6 +407,9 @@ fn another_sessions_temporary_tables_are_not_read_or_changed() {
                 "SELECT (SELECT count(*) FROM T.rows)",
                 "SELECT * FROM par LEFT JOIN T.none USING (i)",
                 "SELECT * FROM T.rows WHERE false",
+                "SELECT * FROM T.v WHERE false",
+                "SELECT * FROM T.guarded",
+                "SELECT * FROM T.guarded LIMIT 0",
                 "SELECT * FROM (SELECT * FROM T.none UNION ALL SELECT 1) u LIMIT 1",
                 "SELECT i FROM par WHERE i = 9 OR EXISTS (SELECT FROM T.none)",
                 "SELECT CASE i WHEN 9 THEN 0 ELSE (SELECT i FROM T.none) END FROM par",
@@ -534,6 +537,12 @@ fn another_sessions_temporary_tables_are_not_read_or_changed() {
         "SELECT coalesce(1, (SELECT i FROM T.rows LIMIT 1))",
         "SELECT true OR EXISTS (SELECT FROM T.rows)",
         "SELECT coalesce(1, (SELECT i FROM T.v LIMIT 1))",
+        "SELECT * FROM (SELECT * FROM T.rows OFFSET 0) x WHERE false",
+        "SELECT * FROM (SELECT i, count(*) FROM T.rows GROUP BY i) x WHERE false",
+        "SELECT * FROM T.guarded WHERE false",
+        "SELECT * FROM (SELECT i FROM T.rows UNION SELECT 1) x WHERE false",
+        "SELECT * FROM (SELECT i FROM T.rows EXCEPT SELECT 1 ORDER BY 1) x WHERE false",
+        "SELECT * FROM (SELECT i FROM T.rows UNION ALL SELECT 1 LIMIT 3) x WHERE false",
         "SELECT CASE i WHEN 0 THEN 0 ELSE (SELECT i FROM T.none) END FROM par",
         "SELECT i FROM par WHERE i = 0 OR EXISTS (SELECT FROM T.none)",
         "SELECT * FROM (SELECT 1 UNION ALL SELECT * FROM T.none) u LIMIT 1",

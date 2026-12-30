@@ -5414,7 +5414,7 @@ impl Binder<'_, '_> {
     fn bind_sublink_in(&mut self, s: &pb::SubLink, row: Option<(&str, &Node, i32)>) -> Result<Expr> {
         let scanned = self.perms.scanned.len();
         let r = self.bind_sublink_as(s, row);
-        self.perms.scanned.iter_mut().skip(scanned).for_each(|t| t.1 = true);
+        self.scans_apart(scanned);
         r
     }
 
