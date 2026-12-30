@@ -872,7 +872,7 @@ impl Ddl<'_, '_> {
 
     /// `not_being_written` of `parent`'s default partition, which takes fewer rows once there is another one: a statement that writes
     /// it directly went on to put rows there that belong in the new one, where a search by the key looks for them. (18.6 finds the new
-    /// constraint at the next row: 23514.)
+    /// constraint at the next row, 23514, but only if the default partition had no sibling before; else it puts the rows there too.)
     pub(super) fn default_not_being_written(&self, parent: u32, stmt: &str) -> Result<()> {
         self.cat.default_partition(parent).map_or(Ok(()), |d| self.not_being_written(d, stmt))
     }

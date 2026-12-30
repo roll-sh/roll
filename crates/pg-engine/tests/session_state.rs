@@ -827,7 +827,8 @@ fn a_table_isnt_attached_under_a_writer() {
 }
 
 /// A partition isn't attached or made while a statement writes the default one directly, or a table below that: rows that belong in the
-/// new one stayed in the default one, and a search by the key didn't find them. (18.6 refuses the first such row: 23514.)
+/// new one stayed in the default one, and a search by the key didn't find them. (On purpose not as
+/// 18.6: it refuses the first such row, 23514, where there was no other partition yet, and else puts them there too.)
 #[test]
 fn a_partition_isnt_made_under_a_writer_of_the_default_one() {
     on_thread(|| {
