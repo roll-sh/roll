@@ -1,4 +1,6 @@
 -- A UNION inside a UNION is one with it only where both compare by the same collations.
+CREATE DATABASE locale_uiu TEMPLATE template0;
+\c locale_uiu
 CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
 CREATE TABLE s(d text, i int);
 INSERT INTO s SELECT (ARRAY['a','A','b','B','c'])[1+x%5], x % 3 FROM generate_series(1, 40) x;

@@ -1,3 +1,8 @@
+> CREATE DATABASE locale_uiu TEMPLATE template0
+-- CREATE DATABASE
+
+> \c locale_uiu
+
 > CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)
 -- CREATE COLLATION
 

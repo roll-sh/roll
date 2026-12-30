@@ -51279,3 +51279,5 @@ index over a function with such a query held other rows (rv-a371-5, rest102.py, 
 `SELECT k FROM (SELECT d COLLATE ci k FROM s) x EXCEPT SELECT d COLLATE "C" FROM s` compares by "C" in 18.6: a subquery's column has its collation implicitly, and the other arm's is written. The binder knew it, and the hashed form compared by it; the sorted one
 derives the collation from the arms' plans, where the subquery isn't seen any more, and compared by ci: 8 rows for 0 with hashed grouping off (rv-a371-5, dup95.py). `SetOp::nondet` names the collation there too now, and EXPLAIN's Sort Key follows it.
 Test locale a371_setop_inner_collate.
+
+
