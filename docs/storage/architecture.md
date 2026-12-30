@@ -786,6 +786,9 @@ object is served without an S3 GET.
   A chunk reaches disk on its second fetch, or when memory evicts it after it was served from
   memory, so scans don't churn the disk either. Objects over `ROLL_S3_CACHE_MAX_OBJECT`
   (256 MiB) bypass the cache.
+- **An answer needs the metadata only to begin.** Its request finds the object, checks who asks and how the blob is
+  encrypted; all its bytes are then read with that (`s3_store::BlobReader`), from the cache or from object storage. A blob
+  that loses its last reference meanwhile stays for the quarantine (24 h).
 - **Checked disk entries.** A disk entry is `<dir>/<2 chars>/<blob>-<chunk>-<generation>`: a
   header with its CRC32C and length, then the bytes. Every read verifies it; a mismatch drops
   the entry (and the file) and the read falls through to S3: bad bytes are never served. What
