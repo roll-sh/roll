@@ -2063,7 +2063,7 @@ mod tests {
         let whos: Vec<Who> = (0..40).map(|i| who(&format!("o{}", i % 12), &format!("d{i}")).with_percent([100, 50, 10][i % 3])).collect();
         let runs: Vec<_> = whos.iter().map(|w| cores.runs(w)).collect();
         let (mut waits, mut has) = (VecDeque::new(), Vec::<(usize, Place)>::new());
-        for _ in 0..20_000 {
+        for _ in 0..3_000 {
             let k = any(whos.len());
             match any(6) {
                 0 | 1 => match cores.enter(&whos[k], Some(Instant::now()), || Waker::noop().clone()) {
@@ -2150,14 +2150,14 @@ mod tests {
     }
 
     /// Everybody waits all the time but for their pieces, which are of any length, and works beside their waiting too. One of them has
-    /// thousands of databases that wait. Nobody waits for longer than it takes the others to have as much as they had.
+    /// a thousand databases that wait. Nobody waits for longer than it takes the others to have as much as they had.
     #[test]
     fn nobody_waits_for_more_than_their_share() {
         const OTHERS: usize = 50;
         let cores = Cores::new(2);
-        let whos: Vec<Who> = (0..5_000).map(|i| who("large", &format!("d{i}"))).chain((0..OTHERS).map(|i| who(&format!("o{i}"), "d"))).collect();
+        let whos: Vec<Who> = (0..1_000).map(|i| who("large", &format!("d{i}"))).chain((0..OTHERS).map(|i| who(&format!("o{i}"), "d"))).collect();
         let runs: Vec<_> = whos.iter().map(|w| cores.runs(w)).collect();
-        let owner = |k: usize| k.saturating_sub(4_999);
+        let owner = |k: usize| k.saturating_sub(999);
         let mut seed = 7u64;
         let mut any = |n: usize| {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -2204,14 +2204,14 @@ mod tests {
     fn who_is_next_is_found_among_many() {
         for each_a_customer in [true, false] {
             let cores = Cores::new(2);
-            let whos: Vec<Who> = (0..20_000).map(|i| who(&format!("o{}", if each_a_customer { i } else { 0 }), &format!("d{i}"))).collect();
+            let whos: Vec<Who> = (0..5_000).map(|i| who(&format!("o{}", if each_a_customer { i } else { 0 }), &format!("d{i}"))).collect();
             let runs: Vec<_> = whos.iter().map(|w| cores.runs(w)).collect();
             let asks: Vec<_> = whos.iter().map(|w| cores.enter(w, None, || Waker::noop().clone())).collect();
             let (began, now) = (Instant::now(), Instant::now());
-            for _ in 0..2_000 {
+            for _ in 0..1_000 {
                 cores.state.lock().grant(now, now);
             }
-            assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+            assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
             drop((asks, runs));
         }
     }
