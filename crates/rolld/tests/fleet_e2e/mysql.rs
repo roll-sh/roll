@@ -460,6 +460,7 @@ pub async fn alone(w: &Arc<World>, ddb: &aws_sdk_dynamodb::Client) {
     wait_placed(w, ddb, &mut tl, &NODES[..3], Duration::from_secs(60), "the silent node was back").await;
     tokio::time::sleep(Duration::from_secs(10)).await;
 
+    let swaps = Instant::now();
     swap(w, &mut tl).await;
     tokio::time::sleep(Duration::from_secs(10)).await;
 
@@ -474,11 +475,18 @@ pub async fn alone(w: &Arc<World>, ddb: &aws_sdk_dynamodb::Client) {
     for (at, line) in &tl.lines {
         eprintln!("  {at:7.2}  {line}");
     }
-    let bad = w.stat(P, |s| {
-        eprintln!("mysql: errors by kind: {:?}", s.errors);
-        // (Nobody tells a client that a node is silent.)
-        s.errors.iter().filter(|(k, _)| !P.allows(k) && k.split(' ').next() != Some("timeout")).map(|(k, n)| format!("{n} × {k}")).collect::<Vec<_>>()
-    });
+    // Nobody tells a client that a node is silent, so there it may give up. In a swap it needn't: how many did is said, for whoever sets how
+    // long a move waits for open transactions (docs/mysql/README.md).
+    let (mut bad, mut gave_up) = (BTreeMap::<String, u64>::new(), 0);
+    for (when, _, k) in w.failures.lock().iter().filter(|(when, p, _)| *p == P && *when >= at) {
+        match k.split(' ').next() {
+            Some("timeout") if *when >= swaps => gave_up += 1,
+            Some("timeout") => {}
+            _ if P.allows(k) => {}
+            _ => *bad.entry(k.clone()).or_default() += 1,
+        }
+    }
+    w.note(P, format!("{gave_up} times a client gave up after {PATIENCE:?} while the nodes were swapped"));
     if !bad.is_empty() {
         w.problem(P, format!("errors that roll mysql's docs don't allow: {bad:?}"));
     }
