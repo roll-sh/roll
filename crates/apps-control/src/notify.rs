@@ -1136,7 +1136,7 @@ impl Apps {
             ),
             "link.revoke_failed" => {
                 let of = match e.data["service"].as_str() {
-                    Some(gone) => format!("{gone} (deleted)"),
+                    Some(id) => format!("{id} (deleted, or moved to another project)"),
                     None => name,
                 };
                 let (kind, r) = (e.data["kind"].as_str().unwrap_or(""), e.data["ref"].as_str().unwrap_or(""));

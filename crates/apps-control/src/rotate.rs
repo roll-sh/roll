@@ -612,7 +612,7 @@ impl Apps {
         }
         let (done, ok) = (row.clone(), tried.is_ok());
         match self.db(move |s| s.finish_revocation(&done, ok, now)).await {
-            Ok(Some(tries)) => self.say_revoke_failing(&row, tries).await,
+            Ok(Some((tries, theirs))) => self.say_revoke_failing(&row, tries, theirs).await,
             Ok(None) => {}
             Err(e) => tracing::warn!(service, kind = kind.as_str(), r#ref, error = %e, "apps: a link revocation's try wasn't recorded"),
         }
@@ -642,9 +642,13 @@ impl Apps {
     }
 
     /// A revocation failing for an hour (its `link.revoke_failed` is written): said in the log of
-    /// each environment that uses the link, and to the operator. It's still tried, hourly.
-    async fn say_revoke_failing(self: &Arc<Self>, r: &Revocation, tries: i64) {
+    /// each environment that uses the link (`theirs`: the service is still its project's), and to
+    /// the operator. It's still tried, hourly.
+    async fn say_revoke_failing(self: &Arc<Self>, r: &Revocation, tries: i64, theirs: bool) {
         tracing::error!(service = %r.service, kind = r.kind.as_str(), r#ref = %r.r#ref, tries, "apps: a link's old credential has failed to be revoked for an hour; still tried hourly");
+        if !theirs {
+            return;
+        }
         let sid = r.service.clone();
         let envs = self
             .db(move |s| {

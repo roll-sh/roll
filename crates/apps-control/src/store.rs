@@ -3026,7 +3026,8 @@ impl Store {
             let own_envs: Vec<String> = c.query("SELECT name FROM environments WHERE service = ? ORDER BY name", [service], |r| r.get(0))?;
 
             // Links either way. Each one's own credential is revoked by the pass that revokes
-            // rotated ones (`Apps::revoke_pass`), in an empty window: nothing runs with it now.
+            // rotated ones (`Apps::revoke_pass`), with no window: nothing runs with it now. It was its
+            // old owner's, who hears if that fails.
             let links: Vec<(String, String, String, Option<String>)> =
                 c.query("SELECT service, kind, ref, minted FROM links WHERE service = ?1 OR (kind = 'service' AND ref = ?1) ORDER BY service, kind, ref", [service], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             let (mut out, mut inward) = (0, 0);
@@ -3036,8 +3037,8 @@ impl Store {
                 if let Some(m) = minted {
                     let (hash, sealed) = self.revocation_row(s, kind, r, &m.kept);
                     c.execute(
-                        "INSERT INTO link_revocations (service, kind, ref, hash, sealed, since, until) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, kind, ref, hash) DO UPDATE SET since = excluded.since, until = excluded.until, next_at = 0",
-                        params![s, k, r, hash, sealed, now, now],
+                        "INSERT INTO link_revocations (service, kind, ref, hash, sealed, since, until, project) VALUES (?, ?, ?, ?, ?, 0, 0, ?) ON CONFLICT (service, kind, ref, hash) DO UPDATE SET since = 0, until = 0, next_at = 0, project = excluded.project",
+                        params![s, k, r, hash, sealed, from],
                     )?;
                 }
                 if s == service {
@@ -3057,7 +3058,7 @@ impl Store {
                 dropped.push(format!("{} to it from its old owner's services", counted(inward, "link")));
             }
             // A rotation's old credential waited for its deployments to stop: they have.
-            c.execute("UPDATE link_revocations SET since = until, next_at = 0 WHERE service = ?", [service])?;
+            c.execute("UPDATE link_revocations SET since = 0, until = 0, next_at = 0, project = COALESCE(project, ?) WHERE service = ?", [from, service])?;
             // Its environments' branches of the databases it linked: deleted by the minute's
             // retry, unless another service's environment still uses one.
             let branches: Vec<(String, String, String)> = c.query("SELECT kind, ref, kept FROM env_branches WHERE service = ?", [service], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -5803,8 +5804,9 @@ impl Store {
     /// A claimed revocation done (`ok`: the row goes), or failed at `now`: let go, tried again
     /// after a wait that doubles from ten seconds to an hour at most, and never given up. The
     /// first time it has been failing an hour, `link.revoke_failed` (in the same write): then
-    /// `Some(tries)`, for the caller to say so.
-    pub fn finish_revocation(&self, r: &Revocation, ok: bool, now: i64) -> Result<Option<i64>> {
+    /// how many tries it had, and whether its service is still there and its project's, for the
+    /// caller to say so.
+    pub fn finish_revocation(&self, r: &Revocation, ok: bool, now: i64) -> Result<Option<(i64, bool)>> {
         let key = params![r.service, r.kind.as_str(), r.r#ref, r.hash];
         if ok {
             self.execute("DELETE FROM link_revocations WHERE service = ? AND kind = ? AND ref = ? AND hash = ?", key)?;
@@ -5828,12 +5830,14 @@ impl Store {
             // Which link and how long, never the credential (nor the product's error, which
             // might echo it).
             let mut data = serde_json::json!({ "kind": r.kind.as_str(), "ref": r.r#ref, "tries": tries, "failing_since": since });
-            // Its project's own once the service is deleted: nobody hears of a deleted service's.
+            // Its project's own once the service is deleted, as nobody hears of a deleted service's, or
+            // moved to another project, whose people it doesn't concern.
             let whose: (Option<String>, bool) = c.query_row(
-                "SELECT COALESCE(r.project, s.project), s.id IS NOT NULL AND s.deleted_at IS NULL FROM link_revocations r LEFT JOIN services s ON s.id = r.service WHERE r.service = ? AND r.kind = ? AND r.ref = ? AND r.hash = ?",
+                "SELECT COALESCE(r.project, s.project), s.id IS NOT NULL AND s.deleted_at IS NULL AND s.project = COALESCE(r.project, s.project) FROM link_revocations r LEFT JOIN services s ON s.id = r.service WHERE r.service = ? AND r.kind = ? AND r.ref = ? AND r.hash = ?",
                 key,
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
+            let theirs = whose.1;
             match whose {
                 (Some(project), false) => {
                     data["service"] = r.service.as_str().into();
@@ -5842,7 +5846,7 @@ impl Store {
                 }
                 _ => insert_event(c, at, "link.revoke_failed", &r.service, "", None, &data)?,
             }
-            Ok(Some(tries))
+            Ok(Some((tries, theirs)))
         })
     }
 
