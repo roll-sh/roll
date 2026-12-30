@@ -1843,7 +1843,10 @@ applies: every cluster is this node's.
   when the guard's tenure ends (a handoff, a drain, the lease lost): its running tasks stop as
   cancelled with the reason "the node handed the cluster over" (a migration's copy shows it as
   its `canceled`), and its connector syncs as `suspended` for the next owner to resume
-  ([Connectors](#connectors)). An owner gives an idle
+  ([Connectors](#connectors)). It waits for the requests that run on it, not for answers it still
+  streams (a completion's, a chat's): they need only their upstream, and go on from the node that
+  began them, which stays in the cluster until they're sent, for as long as a handoff may take.
+  Their tokens are metered from there. An owner gives an idle
   cluster's lease up (`Cluster::release_if_idle`) once it has unloaded, so a sleeping cluster
   belongs to nobody and costs no node anything.
 - **Requests**: the Elasticsearch REST listener and the edge's `<cluster>.search.<region>.<domain>`
