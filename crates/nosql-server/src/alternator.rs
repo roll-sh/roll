@@ -13,22 +13,30 @@
 //!   expiration scanner, which stops when the database is unloaded.
 //! - **Metrics.** API requests count in the database's [`Metrics`] (`requests`,
 //!   `alternator_requests`, `alternator_errors`, bytes in and out).
+//! - **Bodies.** A request that its headers alone don't let in is answered before its body is read. The others' bodies, and what
+//!   they unpack to, have 512 MB of a node, 192 MB of it for one database: one that finds no room in five seconds hears a
+//!   `ThrottlingException`, which SDKs try again.
 //! - **HTTPS.** [`serve_tls`] terminates TLS (ScyllaDB's `alternator_https_port`).
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use axum::body::Body;
 use axum::extract::{ConnectInfo, Request};
 use axum::response::Response;
+use budget::{Budget, Hold, Share, Who};
+use bytes::{Bytes, BytesMut};
+use http_body_util::BodyExt as _;
 use nosql_alternator::auth::{Credentials, RoleSecret};
 use nosql_alternator::engine::EngineBackend;
 use nosql_alternator::engine::auth::RoleCredentials;
-use nosql_alternator::http::{HttpResponse, Route};
-use nosql_alternator::server::{read_request, to_axum};
+use nosql_alternator::http::{HttpResponse, MAX_REQUEST_BYTES, Route};
+use nosql_alternator::server::{head, to_axum, too_large};
 use nosql_alternator::{Alternator, Config, Error, ErrorKind};
 use tokio::net::TcpListener;
+use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 
 use crate::directory::{Directory, Lease, Loaded, Metrics, OpenError};
@@ -189,6 +197,12 @@ fn unrouted(r: &nosql_alternator::http::HttpRequest) -> Response {
     to_axum(resp)
 }
 
+/// SDKs try again.
+fn throttled(why: &str) -> Response {
+    let body = format!(r#"{{"__type":"com.amazon.coral.availability#ThrottlingException","message":{}}}"#, serde_json::Value::String(why.into()));
+    to_axum(HttpResponse::new(400, nosql_alternator::http::JSON_CONTENT_TYPE, body))
+}
+
 fn unavailable(e: &OpenError) -> Response {
     // Closing is momentary: a throttling error makes SDKs retry.
     let (status, ty) = match e {
@@ -199,11 +213,50 @@ fn unavailable(e: &OpenError) -> Response {
     to_axum(HttpResponse::new(status, nosql_alternator::http::JSON_CONTENT_TYPE, body))
 }
 
+/// What requests' bodies take of this node.
+static ROOM: LazyLock<Arc<Budget>> = LazyLock::new(|| Budget::new(Share { node: 512 << 20, owner: 192 << 20, database: 192 << 20 }));
+/// So long one waits for that.
+const WAITS: Duration = Duration::from_secs(5);
+/// A body has arrived so long after it began, and a second later for each [`SLOWLY`] of it: a slow line takes its time.
+const ARRIVES: Duration = Duration::from_secs(60);
+const SLOWLY: usize = 32 << 10;
+/// What a byte of a compressed body can become at most (deflate's).
+const UNPACKS: usize = 1032;
+
+async fn more(place: &mut Hold, n: usize) -> Result<(), Response> {
+    if n > 0 {
+        place.join(place.wait_more(n, Instant::now() + WAITS).await.map_err(|full| throttled(&full.to_string()))?);
+    }
+    Ok(())
+}
+
+/// A body's bytes, counted as they arrive.
+async fn read(mut body: Body, place: &mut Hold) -> Result<Bytes, Response> {
+    let (mut read, began) = (BytesMut::new(), Instant::now());
+    loop {
+        let until = began + ARRIVES + Duration::from_secs((read.len() / SLOWLY) as u64);
+        let Ok(frame) = tokio::time::timeout_at(until, body.frame()).await else { return Err(throttled("the request took too long to arrive")) };
+        let Some(frame) = frame else { return Ok(read.freeze()) };
+        // (Its client is gone, then.)
+        let Ok(data) = frame.map_err(|_| throttled("the request didn't arrive whole"))?.into_data() else { continue };
+        let all = read.len() + data.len();
+        if all > MAX_REQUEST_BYTES {
+            return Err(too_large());
+        }
+        if all > place.size() {
+            let room = all.next_power_of_two().max(4 << 10);
+            more(place, room - place.size()).await?;
+            read.reserve(room - read.len());
+        }
+        read.extend_from_slice(&data);
+    }
+}
+
 async fn handle(dir: &Arc<dyn Directory>, opts: &AlternatorOptions, req: Request) -> Response {
     let peer = req.extensions().get::<ConnectInfo<Peer>>().map(|c| c.0.0);
     let conn = req.extensions().get::<ConnSlot>().cloned();
     let tls = req.extensions().get::<Tls>().is_some();
-    let mut r = match read_request(req).await {
+    let (mut r, body) = match head(req) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -225,19 +278,46 @@ async fn handle(dir: &Arc<dyn Directory>, opts: &AlternatorOptions, req: Request
         c.note(&lease, r.peer, r.header("user-agent"), tls);
     }
     let api = matches!(nosql_alternator::http::route(&r.method, &r.path), Route::Api);
+    let mut place = ROOM.nothing(&Who::new(lease.id(), lease.id()));
+    let refused = if api { alt.refuses(&r).await } else { None };
+    // (Nothing else has a use for a body.)
+    if api && refused.is_none() {
+        let mut kicked = lease.kicked();
+        let taken = async {
+            let body = read(body, &mut place).await?;
+            if r.header("content-encoding").is_some_and(|e| !e.trim().is_empty()) {
+                more(&mut place, body.len().saturating_mul(UNPACKS).min(MAX_REQUEST_BYTES)).await?;
+            }
+            Ok(body)
+        };
+        let taken = tokio::select! {
+            biased;
+            // The lease keeps the database here, and that doesn't wait for a body.
+            _ = kicked.wait_for(|k| *k) => None,
+            taken = taken => Some(taken),
+        };
+        r.body = match taken {
+            Some(Ok(body)) => body,
+            Some(Err(resp)) => return resp,
+            None => return unavailable(&OpenError::Closing),
+        };
+    }
     let m = &lease.metrics;
     Metrics::add(&m.bytes_in, r.body.len() as u64);
     if api {
         Metrics::add(&m.requests, 1);
         Metrics::add(&m.alternator_requests, 1);
     }
-    let resp = alt.handle(r).await;
+    let resp = match refused {
+        Some(resp) => resp,
+        None => alt.handle(r).await,
+    };
     Metrics::add(&m.bytes_out, resp.body.len() as u64);
     if api && resp.status >= 400 {
         Metrics::add(&m.errors, 1);
         Metrics::add(&m.alternator_errors, 1);
     }
-    drop(lease);
+    drop((lease, place));
     to_axum(resp)
 }
 

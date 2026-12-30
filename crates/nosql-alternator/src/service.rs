@@ -391,6 +391,30 @@ impl Alternator {
             }
             Route::NotFound => return http::not_found(),
         };
+        self.dress(&mut resp);
+        resp
+    }
+
+    /// The answer to an API request that its headers alone don't let in: its body needn't be read.
+    pub async fn refuses(&self, req: &HttpRequest) -> Option<HttpResponse> {
+        let config = self.config();
+        if !config.enforce_authorization {
+            return None;
+        }
+        let creds = self.credentials.as_ref()?;
+        let e = auth::admissible(req, creds.as_ref(), config.max_clock_skew_secs)
+            .await
+            .err()?;
+        self.metrics
+            .add("scylla_alternator_authentication_failures", &[], 1.0);
+        let mut resp = HttpResponse::error(&e);
+        http::add_cors(req, &mut resp, false);
+        self.dress(&mut resp);
+        Some(resp)
+    }
+
+    /// The headers every answer has.
+    fn dress(&self, resp: &mut HttpResponse) {
         let config = self.config();
         if let Some(s) = &config.server_header {
             resp.headers.push(("Server".into(), s.clone()));
@@ -402,7 +426,6 @@ impl Alternator {
             resp.headers
                 .retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
         }
-        resp
     }
 
     async fn api(&self, req: &HttpRequest) -> HttpResponse {
