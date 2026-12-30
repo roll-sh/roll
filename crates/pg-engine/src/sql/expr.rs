@@ -82,6 +82,8 @@ pub enum Joined {
     /// folding brings it to the top of the condition; an EXISTS whose FROM reads the row; and any that isn't a condition's.
     #[default]
     No,
+    /// An EXISTS that has all else a join needs, but whose WHERE clause, as written, doesn't read the row, or calls something volatile: a sub-plan.
+    Apart,
     /// Its tables and conditions are the statement's own.
     Merged,
     /// A subquery of the statement, which has a row of it alone (ROW_MARK_COPY): what is in it isn't asked again.

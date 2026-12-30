@@ -16,6 +16,27 @@ use crate::sql::plan::{MergeCmd, MergePlan, MergeWhen, RlsCheck, RowMark, Wait};
 use crate::types::Value;
 use std::collections::HashSet;
 
+/// Whether column `at` of `p`'s rows is of the outer side of the full join below it (None: there is none).
+fn full_join_over(p: &crate::sql::plan::Plan, at: usize) -> Option<bool> {
+    use crate::sql::{expr::Expr, plan::{JoinKind, Plan}};
+    match p {
+        Plan::Join { kind: JoinKind::Full, nleft, .. } => Some(at < *nleft),
+        Plan::Project { input, exprs } => match exprs.get(at)? {
+            Expr::Col(c, _) => full_join_over(input, *c),
+            _ => None,
+        },
+        Plan::Filter { input, .. } | Plan::Context { input, .. } => full_join_over(input, at),
+        _ => None,
+    }
+}
+
+/// Whether asking `c` again for the same row can be seen, or say something else: a sub-select in it, or a volatile function.
+fn asks_anew(c: &crate::sql::expr::Expr) -> bool {
+    let mut any = c.is_volatile();
+    c.walk(&mut |x| any = any || matches!(x, crate::sql::expr::Expr::Subquery(_)));
+    any
+}
+
 pub struct MergeNode {
     plan: Box<MergePlan>,
     /// The source joined with the target, read one row at a time (ExecMerge per tuple): each
@@ -122,6 +143,15 @@ impl MergeNode {
         let kpos = off + n;
         let mut has_source = p.source_flag.is_none_or(|f| row[f] == Value::Bool(true));
         let mut has_target = !row[kpos].is_null();
+        // (ExecMergeMatched: with WHEN NOT MATCHED BY SOURCE a joined row is matched if the ON condition, asked once more, says so. It has
+        // sub-plans of its own, run now, before any wait: a recheck asks them with the rows they have.)
+        if has_source
+            && has_target
+            && p.actions.iter().any(|a| a.when == MergeWhen::NotMatchedBySource && !matches!(a.cmd, MergeCmd::Nothing))
+            && let Some(c) = p.join_cond.as_ref().filter(|c| asks_anew(c))
+        {
+            has_source = eval_bool(c, &row, ctx)?;
+        }
         let mut locked = false;
         // A row of an inheritance child: (member, its full row).
         let member = match row.get(kpos + 1 + crate::exec::scan::NUM_SYS_COLS - 1) {
@@ -300,23 +330,57 @@ impl MergeNode {
                         if let Some(c) = &p.join_cond {
                             crate::sql::binder::optimize::conjuncts(c.clone(), &mut others);
                         }
-                        let (found, others): (Vec<_>, Vec<_>) = others
+                        let (pulled, apart): (Vec<_>, Vec<_>) = others
                             .into_iter()
-                            .partition(|c| !by_source && super::epq::finds(c) && (!by_target || c.columns().iter().all(|&i| i >= off)));
-                        let read = (!found.is_empty()).then(|| row.clone());
+                            .partition(|c| !by_source && (!by_target || c.columns().iter().all(|&i| i >= off)));
+                        let (found, pulled): (Vec<_>, Vec<_>) = pulled.into_iter().partition(|c| super::epq::finds(c) && !super::epq::asked_in_turn(c) && !super::epq::read_whole(c));
+                        let own = [apart, pulled].concat();
+                        let apart = |c: &crate::sql::expr::Expr| by_source || by_target && !c.columns().iter().all(|&i| i >= off);
+                        let in_turn = super::epq::in_turn(&p.source, &own, true, &apart);
+                        // (With WHEN NOT MATCHED BY SOURCE the condition has InitPlans twice, the join's and the MERGE's own, which has its value when it is
+                        // asked: ours is that one.)
+                        match by_source {
+                            true => ctx.begin_recheck(),
+                            false => super::epq::begin(p.visible.iter().chain(&p.join_cond), &row, ctx)?,
+                        }
+                        let by_row = own.iter().any(super::epq::with_by_row).then(|| std::rc::Rc::new(row.clone()));
+                        let read = (!found.is_empty() || own.iter().any(super::epq::asked_in_turn)).then(|| row.clone());
                         let map = member.map(|m| &p.members[m].map[..]);
                         let fresh = super::epq::put_newer(&mut row, off, p.sys, (&t, map, &dkey), &bytes, ctx)?;
                         child_old = member.map(|_| fresh);
                         let holds = |c: &Option<crate::sql::expr::Expr>| c.as_ref().map_or(Ok(true), |c| eval_bool(c, &row, ctx));
                         // (As 18.6, a row that had no source row isn't checked again.)
-                        let seen = !has_source || holds(&p.visible)?;
+                        let seen = !has_source || ctx.in_recheck(false, || holds(&p.visible))?;
                         if !seen && by_source && !by_target {
                             // (Its join returns target rows only, and this one is no longer there for it.)
                             return Ok(None);
                         }
+                        let mut again = true;
+                        let alike = super::epq::reads_alike(&p.source);
+                        if seen && has_source {
+                            for c in in_turn {
+                                let ask = || eval_bool(c, &row, ctx);
+                                let held = match &read {
+                                    _ if apart(c) => ctx.read_for(by_row.clone(), || ctx.in_recheck_apart(ask))?,
+                                    Some(read) if super::epq::asked_in_turn(c) => super::epq::asked_again(c, read, &row, ctx)?,
+                                    _ => ctx.read_for(by_row.clone(), || ctx.in_recheck(alike, ask))?,
+                                };
+                                if !held {
+                                    again = false;
+                                    break;
+                                }
+                            }
+                        }
+                        // (With WHEN NOT MATCHED BY SOURCE the MERGE asks the condition itself too, a copy with sub-plans of its own, the statement's
+                        // (ri_MergeJoinCondition), beside the source row it had. Of the rows of the join run again EvalPlanQual takes the first: the
+                        // target row whatever the condition says, unless the source is the outer side of a full join.)
+                        let returned = by_source && !(by_target && full_join_over(&p.source, kpos) == Some(false));
                         let mut joined = seen
-                            && others.iter().try_fold(true, |all, c| Ok::<_, Error>(all && eval_bool(c, &row, ctx)?))?
-                            && found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::holds(c, &row, ctx)?))?;
+                            && (again || returned)
+                            && (!by_source || own.iter().try_fold(true, |all, c| Ok::<_, Error>(all && eval_bool(c, &row, ctx)?))?);
+                        if joined {
+                            joined = ctx.in_recheck(false, || found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::holds(c, &row, ctx)?)))?;
+                        }
                         if let (Some(read), true) = (&read, joined) {
                             joined = found.iter().try_fold(true, |all, c| Ok::<_, Error>(all && super::epq::found_again(c, read, &row, ctx)?))?;
                         }

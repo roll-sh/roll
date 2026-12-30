@@ -730,6 +730,19 @@ pub struct RoutesNow {
     pub found: HashMap<u64, Vec<Rc<crate::sql::plan::PartLeaf>>>,
 }
 
+/// `ExecCtx::read_row` and `ExecCtx::read_params`.
+type ReadFor = (Option<Rc<Row>>, Option<(usize, Rc<Row>)>);
+
+/// Whether conditions are asked again for a row another session changed (`ExecCtx::in_recheck`), and where.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rechecking {
+    No,
+    /// In the conditions of the row's own query level, or an UPDATE's new values.
+    Level,
+    /// In a sub-plan of those.
+    SubPlan,
+}
+
 /// Everything a statement's execution needs.
 pub struct ExecCtx<'a> {
     pub txn: &'a RefCell<Txn>,
@@ -781,6 +794,19 @@ pub struct ExecCtx<'a> {
     /// What correlated SubPlans keep between their runs in the statement (`Subplans`),
     /// made by the first one: a statement without one sets one pointer, not two maps.
     subplans: SubplansBox,
+    /// What the statement's rechecks of rows changed meanwhile keep between them (`in_recheck`).
+    rechecks: RefCell<Option<Box<Run>>>,
+    rechecking: Cell<Rechecking>,
+    /// In a recheck: the WITHs that read the row were asked for it last (`in_recheck`).
+    with_stands: Cell<bool>,
+    /// In a recheck: the row as it was read, and, in a sub-select of its conditions, what that passes in for it and at which place of `outer`: what a
+    /// WITH reads where it was read for that version last (`read_for`).
+    read_row: RefCell<Option<Rc<Row>>>,
+    read_params: RefCell<Option<(usize, Rc<Row>)>>,
+    /// In a recheck: of conditions whose sub-selects are no joins (`in_recheck_apart`).
+    none_joined: Cell<bool>,
+    /// A data-modifying WITH's statement runs (`in_with`).
+    in_with: Cell<bool>,
     pub ctes: RefCell<HashMap<usize, Rc<RefCell<nodes::CteState>>>>,
     /// The plans of the running WITHs' CTEs by id, with what the planner makes of a CTE Scan
     /// of each, for the estimates a run makes (`explain::cte_estimate`).
@@ -1205,6 +1231,11 @@ pub struct Run {
     enclosing_cache: HashMap<usize, (Vec<Rc<Row>>, Rc<Vec<Row>>)>,
     gate_cache: Gates,
     subplans: SubplansBox,
+    rechecks: Option<Box<Run>>,
+    /// Rows of ANY / ALL sub-selects without parameters the rechecks ran (in `ExecCtx::rechecks` only).
+    asked_again: HashMap<usize, Rc<Vec<Row>>>,
+    /// The rechecks begun, of one row each (there too).
+    begun: u32,
     ctes: HashMap<usize, Rc<RefCell<nodes::CteState>>>,
     cte_plans: HashMap<usize, Rc<crate::sql::explain::CtePlan>>,
     work: HashMap<usize, Rc<Vec<Row>>>,
@@ -1485,6 +1516,13 @@ impl<'a> ExecCtx<'a> {
             enclosing_cache: RefCell::new(HashMap::default()),
             gate_cache: RefCell::default(),
             subplans: SubplansBox(RefCell::new(None)),
+            rechecks: RefCell::new(None),
+            rechecking: Cell::new(Rechecking::No),
+            with_stands: Cell::new(false),
+            read_row: RefCell::new(None),
+            read_params: RefCell::new(None),
+            none_joined: Cell::new(false),
+            in_with: Cell::new(false),
             ctes: RefCell::new(HashMap::default()),
             cte_plans: RefCell::default(),
             expected: RefCell::default(),
@@ -1611,10 +1649,15 @@ impl<'a> ExecCtx<'a> {
     /// while `f` runs, and its own again after it, however it ends. (`run` is made when there is something to keep:
     /// most calls of a function neither keep anything nor come from a statement that did.)
     pub fn in_run<T>(&self, run: &mut Option<Box<Run>>, f: impl FnOnce() -> T) -> T {
-        struct Back<'c, 'a>(&'c ExecCtx<'a>, &'c mut Option<Box<Run>>, bool);
+        struct Back<'c, 'a>(&'c ExecCtx<'a>, &'c mut Option<Box<Run>>, bool, Rechecking, bool, bool, bool, ReadFor);
         impl Drop for Back<'_, '_> {
             fn drop(&mut self) {
                 self.0.reruns.set(self.2);
+                self.0.with_stands.set(self.5);
+                self.0.none_joined.set(self.6);
+                (*self.0.read_row.borrow_mut(), *self.0.read_params.borrow_mut()) = std::mem::take(&mut self.7);
+                self.0.rechecking.set(self.3);
+                self.0.in_with.set(self.4);
                 if self.1.is_some() || !self.0.keeps_nothing() {
                     self.0.swap_run(self.1.get_or_insert_default());
                 }
@@ -1623,8 +1666,172 @@ impl<'a> ExecCtx<'a> {
         if run.is_some() || !self.keeps_nothing() {
             self.swap_run(run.get_or_insert_default());
         }
-        let _back = Back(self, run, self.reruns.replace(false));
+        let _back = Back(self, run, self.reruns.replace(false), self.rechecking.replace(Rechecking::No), self.in_with.replace(false), self.with_stands.replace(false), self.none_joined.replace(false), (self.read_row.take(), self.read_params.take()));
         f()
+    }
+
+    /// `f`, which asks a row's conditions again after another session changed it (EvalPlanQual): its sub-plans are its own, with what
+    /// they keep (EvalPlanQualStart makes them anew, in an execution state that is there for all rechecks of the statement). So a function
+    /// in one runs again and sees what the other session did, once for all of them. (What PostgreSQL joins is asked as before: `epq::made_join`.)
+    /// What an InitPlan gave is the statement's
+    /// (`subq_cache`: the parent's es_param_exec_vals are copied), and so are a WITH's rows. `with_stands`: also those of one that reads the row,
+    /// which it was asked for last; else it is read for the new version.
+    pub fn in_recheck<T>(&self, with_stands: bool, f: impl FnOnce() -> T) -> T {
+        struct Back<'c>(&'c Cell<bool>, bool);
+        impl Drop for Back<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _back = Back(&self.with_stands, self.with_stands.replace(with_stands));
+        self.rechecks_state(Rechecking::Level, f)
+    }
+
+    /// `f`, a data-modifying WITH's statement: its rechecks are its own (each ModifyTable has an EPQState), and it is a sub-plan of the
+    /// statement, so they make its InitPlans anew.
+    pub(super) fn in_with<T>(&self, rechecks: &mut Option<Box<Run>>, f: impl FnOnce() -> T) -> T {
+        struct Back<'c, 'a>(&'c ExecCtx<'a>, &'c mut Option<Box<Run>>, bool);
+        impl Drop for Back<'_, '_> {
+            fn drop(&mut self) {
+                std::mem::swap(&mut *self.0.rechecks.borrow_mut(), self.1);
+                self.0.in_with.set(self.2);
+            }
+        }
+        std::mem::swap(&mut *self.rechecks.borrow_mut(), rechecks);
+        let _back = Back(self, rechecks, self.in_with.replace(true));
+        f()
+    }
+
+    /// `in_recheck` of a MERGE's condition whose sub-selects PostgreSQL leaves sub-plans, an EXISTS and an IN too: pull_up_sublinks makes no join of
+    /// those in an outer join's condition that don't read its nullable side alone.
+    pub(super) fn in_recheck_apart<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Back<'c>(&'c Cell<bool>, bool);
+        impl Drop for Back<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _back = Back(&self.none_joined, self.none_joined.replace(true));
+        self.in_recheck(false, f)
+    }
+
+    /// `f`, rechecks of a row that was `read` before another session changed it: a WITH that reads the row is read for that version, where it was last.
+    pub(super) fn read_for<T>(&self, read: Option<Rc<Row>>, f: impl FnOnce() -> T) -> T {
+        struct Back<'c>(&'c RefCell<Option<Rc<Row>>>, Option<Rc<Row>>);
+        impl Drop for Back<'_> {
+            fn drop(&mut self) {
+                *self.0.borrow_mut() = self.1.take();
+            }
+        }
+        let _back = Back(&self.read_row, self.read_row.replace(read));
+        f()
+    }
+
+    /// The rows outside, for a WITH opened at a recheck (`read_for`).
+    pub(super) fn frames_read(&self) -> Vec<Rc<Row>> {
+        let mut frames = self.outer.borrow().clone();
+        if let Some((at, params)) = &*self.read_params.borrow()
+            && let Some(f) = frames.get_mut(*at)
+        {
+            *f = params.clone();
+        }
+        frames
+    }
+
+    /// Rows `make` gives, kept under `key` as long as the statement runs, for a recheck's sub-plans apart as long as those last.
+    pub(super) fn kept_rows(&self, key: usize, make: impl FnOnce() -> Result<Vec<Row>>) -> Result<Rc<Vec<Row>>> {
+        let own = self.rechecking.get() == Rechecking::SubPlan;
+        let kept = match own {
+            true => self.rechecks.borrow().as_ref().and_then(|r| r.asked_again.get(&key).cloned()),
+            false => self.subq_cache.borrow().get(&key).cloned(),
+        };
+        if let Some(r) = kept {
+            return Ok(r);
+        }
+        let rows = Rc::new(make()?);
+        match own {
+            true => drop(self.rechecks.borrow_mut().get_or_insert_default().asked_again.insert(key, rows.clone())),
+            false => drop(self.subq_cache.borrow_mut().insert(key, rows.clone())),
+        }
+        Ok(rows)
+    }
+
+    /// Whether what a plan opened now reads of a UNION ALL is read again whole (`epq::joined_state`): in the plan a recheck runs.
+    pub(super) fn rechecks_level(&self) -> bool {
+        self.rechecking.get() == Rechecking::Level
+    }
+
+    /// `f` as a sub-plan of the recheck.
+    pub(super) fn as_recheck_subplan<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.rechecks_state(Rechecking::SubPlan, f)
+    }
+
+    /// Whether a recheck makes InitPlans of its own (`in_with`).
+    pub(super) fn makes_init_plans(&self) -> bool {
+        self.in_with.get()
+    }
+
+    /// Another row is to be asked again.
+    pub fn begin_recheck(&self) {
+        self.rechecks.borrow_mut().get_or_insert_default().begun += 1;
+    }
+
+    /// `f` in state `to`. In a sub-plan's, what sub-plans keep is the rechecks' own; `rechecks` holds the other one.
+    fn rechecks_state<T>(&self, to: Rechecking, f: impl FnOnce() -> T) -> T {
+        struct Back<'c, 'a> {
+            ctx: &'c ExecCtx<'a>,
+            was: Rechecking,
+            swapped: bool,
+        }
+        impl Drop for Back<'_, '_> {
+            fn drop(&mut self) {
+                if self.swapped {
+                    self.ctx.swap_rechecks();
+                }
+                self.ctx.rechecking.set(self.was);
+            }
+        }
+        let was = self.rechecking.get();
+        // (What is joined in a plan keeps the statement's rows: a sub-plan alone has a state of its own.)
+        let swapped = (was == Rechecking::SubPlan) != (to == Rechecking::SubPlan);
+        let _back = Back { ctx: self, was, swapped };
+        if swapped {
+            self.swap_rechecks();
+        }
+        self.rechecking.set(to);
+        f()
+    }
+
+    fn swap_rechecks(&self) {
+        let mut other = self.rechecks.borrow_mut().take().unwrap_or_default();
+        self.swap_subplans(&mut other);
+        *self.rechecks.borrow_mut() = Some(other);
+    }
+
+    /// Whether a WITH that reads the row has the rows it was last read with at this recheck.
+    pub(super) fn with_stands(&self) -> bool {
+        self.with_stands.get()
+    }
+
+    /// Whether a row is asked again now.
+    pub(super) fn rechecks_now(&self) -> bool {
+        self.rechecking.get() != Rechecking::No
+    }
+
+    /// `f`, which opens or reads a WITH: its rows are the statement's at a recheck too, in a sub-plan as well (ExecInitCteScan finds the
+    /// scan that has them by the parameter EvalPlanQualStart copied).
+    pub(super) fn as_statement<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.rechecks_state(Rechecking::No, f)
+    }
+
+    /// What sub-plans keep, for another run's.
+    fn swap_subplans(&self, run: &mut Run) {
+        std::mem::swap(&mut *self.bound_calls.borrow_mut(), &mut run.bound_calls);
+        std::mem::swap(&mut *self.enclosing_cache.borrow_mut(), &mut run.enclosing_cache);
+        std::mem::swap(&mut *self.subplans.0.borrow_mut(), run.subplans.0.get_mut());
+        std::mem::swap(&mut *self.exists_hash.borrow_mut(), &mut run.exists_hash);
+        std::mem::swap(&mut *self.any_hash.borrow_mut(), &mut run.any_hash);
+        std::mem::swap(&mut *self.scalar_hash.borrow_mut(), &mut run.scalar_hash);
     }
 
     /// Whether nothing of what a `Run` has is kept.
@@ -1634,6 +1841,7 @@ impl<'a> ExecCtx<'a> {
             && self.enclosing_cache.borrow().is_empty()
             && self.gate_cache.borrow().is_empty()
             && self.subplans.0.borrow().is_none()
+            && self.rechecks.borrow().is_none()
             && self.ctes.borrow().is_empty()
             && self.cte_plans.borrow().is_empty()
             && self.work.borrow().is_empty()
@@ -1655,17 +1863,13 @@ impl<'a> ExecCtx<'a> {
     }
 
     fn swap_run(&self, run: &mut Run) {
+        self.swap_subplans(run);
+        std::mem::swap(&mut *self.rechecks.borrow_mut(), &mut run.rechecks);
         std::mem::swap(&mut *self.subq_cache.borrow_mut(), &mut run.subq_cache);
-        std::mem::swap(&mut *self.bound_calls.borrow_mut(), &mut run.bound_calls);
-        std::mem::swap(&mut *self.enclosing_cache.borrow_mut(), &mut run.enclosing_cache);
         std::mem::swap(&mut *self.gate_cache.borrow_mut(), &mut run.gate_cache);
-        std::mem::swap(&mut *self.subplans.0.borrow_mut(), run.subplans.0.get_mut());
         std::mem::swap(&mut *self.ctes.borrow_mut(), &mut run.ctes);
         std::mem::swap(&mut *self.cte_plans.borrow_mut(), &mut run.cte_plans);
         std::mem::swap(&mut *self.work.borrow_mut(), &mut run.work);
-        std::mem::swap(&mut *self.exists_hash.borrow_mut(), &mut run.exists_hash);
-        std::mem::swap(&mut *self.any_hash.borrow_mut(), &mut run.any_hash);
-        std::mem::swap(&mut *self.scalar_hash.borrow_mut(), &mut run.scalar_hash);
         std::mem::swap(&mut *self.moved.borrow_mut(), &mut run.moved);
         std::mem::swap(&mut *self.sys_rescans.borrow_mut(), &mut run.sys_rescans);
         std::mem::swap(&mut *self.sys_rel_scans.borrow_mut(), &mut run.sys_rel_scans);
@@ -1717,6 +1921,13 @@ impl<'a> ExecCtx<'a> {
             enclosing_cache: RefCell::new(HashMap::default()),
             gate_cache: RefCell::default(),
             subplans: SubplansBox(RefCell::new(None)),
+            rechecks: RefCell::new(None),
+            rechecking: Cell::new(Rechecking::No),
+            with_stands: Cell::new(false),
+            read_row: RefCell::new(None),
+            read_params: RefCell::new(None),
+            none_joined: Cell::new(false),
+            in_with: Cell::new(false),
             ctes: RefCell::new(HashMap::default()),
             cte_plans: RefCell::default(),
             expected: RefCell::default(),
@@ -2211,6 +2422,27 @@ impl<'a> ExecCtx<'a> {
             return Ok(rows);
         }
         if s.params.is_empty() {
+            // (A recheck has its own rows of one whose run can be seen, `in_recheck`.)
+            if self.rechecking.get() == Rechecking::SubPlan && crate::sql::explain::plan_observable(&s.plan) {
+                // (The InitPlan of a sub-plan has a value of the rechecks' in the first of them alone: EvalPlanQualBegin copies the statement's
+                // down for each later one.)
+                let init = !matches!(s.kind, SubqueryKind::Any | SubqueryKind::All);
+                if init
+                    && self.rechecks.borrow().as_ref().is_some_and(|r| r.begun > 1)
+                    && let Some(r) = self.subq_cache.borrow().get(&s.id)
+                {
+                    return Ok(r.clone());
+                }
+                let kept = self.rechecks.borrow().as_ref().filter(|_| !epq::read_in_part(s)).and_then(|r| r.asked_again.get(&s.id).cloned());
+                if let Some(r) = kept {
+                    return Ok(r);
+                }
+                let rows = Rc::new(collect(&s.plan, self, limit)?);
+                if let Some(r) = self.rechecks.borrow_mut().as_mut() {
+                    r.asked_again.insert(s.id, rows.clone());
+                }
+                return Ok(rows);
+            }
             if let Some(r) = self.subq_cache.borrow().get(&s.id) {
                 return Ok(r.clone());
             }
@@ -2581,6 +2813,33 @@ impl<'a> ExecCtx<'a> {
     }
 
     pub fn eval_subquery(&self, s: &Subquery, row: &[Value]) -> Result<Value> {
+        // (An InitPlan's value is the statement's; one of a sub-plan's own is made anew with it.)
+        if self.rechecking.get() == Rechecking::Level {
+            let init = !self.in_with.get() && s.func.is_none() && s.params.is_empty() && !matches!(s.kind, SubqueryKind::Any | SubqueryKind::All);
+            // (What PostgreSQL joins is no sub-plan: `epq::found_again` has the say about its row.)
+            let to = if init {
+                Rechecking::No
+            } else if !self.none_joined.get() && epq::made_join(s) {
+                epq::joined_state(s)
+            } else {
+                Rechecking::SubPlan
+            };
+            let read = self.read_row.borrow().clone().filter(|_| !s.params.is_empty());
+            let read = match read {
+                Some(r) => Some((self.outer.borrow().len(), Rc::new(s.params.iter().map(|e| crate::sql::expr::eval(e, &r, self)).collect::<Result<Row>>()?))),
+                None => None,
+            };
+            struct Back<'c>(&'c RefCell<Option<(usize, Rc<Row>)>>, Option<(usize, Rc<Row>)>);
+            impl Drop for Back<'_> {
+                fn drop(&mut self) {
+                    *self.0.borrow_mut() = self.1.take();
+                }
+            }
+            let _back = Back(&self.read_params, self.read_params.replace(read));
+            if to != Rechecking::Level {
+                return self.rechecks_state(to, || self.eval_subquery(s, row));
+            }
+        }
         // (A sub-select's frames count towards the calls inside it; a SQL function's call,
         // which is one here, frames itself.)
         let _frame = s.func.is_none().then(|| crate::stack::FnFrame::hold(crate::stack::PG_SUBPLAN_FRAME));

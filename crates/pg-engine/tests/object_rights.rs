@@ -220,6 +220,68 @@ fn a_policy_that_is_null_hides_its_row_from_a_cursor() {
     }
 }
 
+/// A row that another session changed while a statement waited for it is asked its policy again, as it is now: also what a
+/// WITH in the policy reads of it. One that left the policy's reach meanwhile is neither given out nor changed.
+#[test]
+fn a_row_that_left_its_policy_during_a_wait_stays_hidden() {
+    use pg_engine::session::{Session, state::SessionState};
+    use pg_engine::types::Value;
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = common::engine_session(common::open_store(dir.path()), "waits");
+    for q in [
+        "CREATE ROLE reader; CREATE TABLE open (k int); INSERT INTO open SELECT generate_series(1, 8); CREATE TABLE o (id int); INSERT INTO o SELECT generate_series(1, 5)",
+        "CREATE TABLE d (id int PRIMARY KEY, k int, note text); INSERT INTO d SELECT i, i, 'was' FROM generate_series(1, 5) i; ANALYZE",
+        "ALTER TABLE d ENABLE ROW LEVEL SECURITY; GRANT ALL ON d, o, open TO reader; SET ROLE reader",
+    ] {
+        s.query(q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+    }
+    let ids = |s: &mut Session, q: &str| -> Vec<Value> {
+        let r = s.query(q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+        r.last().unwrap().rows.iter().map(|r| r[0].clone()).collect()
+    };
+    for policy in [
+        "(WITH q AS MATERIALIZED (SELECT d.k AS v) SELECT count(*) FROM q, open WHERE open.k = q.v) = 1",
+        "(WITH q AS (SELECT open.k FROM open WHERE open.k = d.k) SELECT count(*) FROM q a JOIN q b USING (k)) = 1",
+        "EXISTS (SELECT 1 FROM open WHERE open.k = d.k)",
+    ] {
+        s.query(&format!("RESET ROLE; DROP POLICY IF EXISTS p ON d; CREATE POLICY p ON d USING ({policy}) WITH CHECK (true); SET ROLE reader")).unwrap();
+        for q in [
+            "SELECT id FROM d FOR UPDATE",
+            "SELECT d.id FROM d JOIN o ON o.id = d.id FOR UPDATE OF d",
+            "UPDATE d SET note = 'mine' RETURNING id",
+            "UPDATE d SET note = 'mine' FROM o WHERE o.id = d.id RETURNING d.id",
+            "DELETE FROM d RETURNING id",
+            "DELETE FROM d USING o WHERE o.id = d.id RETURNING d.id",
+        ] {
+            for set in ["RESET enable_hashjoin; RESET enable_mergejoin", "SET enable_hashjoin = off; SET enable_mergejoin = off"] {
+                s.query(set).unwrap();
+                s.query("BEGIN").unwrap();
+                assert!(ids(&mut s, q).contains(&Value::Int4(3)), "the row isn't there before: {q}");
+                s.query("ROLLBACK").unwrap();
+                let (db, cluster) = (s.state.db.clone(), s.state.cluster.clone());
+                let (changed, is_changed) = std::sync::mpsc::channel();
+                let other = std::thread::spawn(move || {
+                    let mut b = Session::new(SessionState::new(db, cluster, "postgres", 4250));
+                    b.query("BEGIN; UPDATE d SET k = 9 WHERE id = 3").unwrap();
+                    changed.send(()).unwrap();
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                    while b.query("SELECT 1 FROM pg_locks WHERE NOT granted").unwrap().last().unwrap().rows.is_empty() {
+                        assert!(std::time::Instant::now() < until, "the statement never waited for the row");
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    b.query("COMMIT").unwrap();
+                });
+                is_changed.recv().unwrap();
+                s.query("BEGIN").unwrap();
+                let got = ids(&mut s, q);
+                s.query("ROLLBACK; RESET ROLE; UPDATE d SET k = 3 WHERE id = 3; SET ROLE reader").unwrap();
+                other.join().unwrap();
+                assert!(!got.contains(&Value::Int4(3)) && got.len() == 4, "{policy}: {q} ({set}): {got:?}");
+            }
+        }
+    }
+}
+
 /// A security barrier view hides its rows from a write's conditions whatever kind of view with rules is below it: one
 /// read as its table, or planned apart (a grouping, a set operation, a window, a WITH query, a LIMIT), and whichever way
 /// the barrier's condition can go. The function fails on a hidden row, and, IMMUTABLE and cheap, is asked as early as may be.
