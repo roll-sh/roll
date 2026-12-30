@@ -4450,6 +4450,7 @@ impl Binder<'_, '_> {
                     None
                 };
                 let saved_reads = std::mem::replace(&mut self.outer_reads, reads);
+                let scanned = self.perms.scanned.len();
                 let r = self.bind_subquery(rs.subquery.as_deref().unwrap());
                 self.outer_reads = saved_reads;
                 let rt_up = (rt_lo, self.fresh_id(), self.last_rt_flat);
@@ -4500,6 +4501,9 @@ impl Binder<'_, '_> {
                 // (Grouping sets: no qual goes into the subquery; its Subquery Scan checks
                 // them. Set-returning or volatile outputs: is_simple_subquery keeps it a
                 // subquery, the clauses that don't read them going in.)
+                if set_operation(&plan) {
+                    self.scans_apart(scanned);
+                }
                 let plan = if level
                     && (windowed
                         || grouping_sets_subquery(&plan)
@@ -4509,6 +4513,7 @@ impl Binder<'_, '_> {
                     // (A subquery Postgres doesn't pull up: its whole row stays a Var to
                     // it, its IS [NOT] NULL test not expanded.)
                     rel.whole_var = true;
+                    self.scans_apart(scanned);
                     Plan::Barrier {
                         input: Arc::new(plan),
                         alias: name.clone(),
@@ -5329,6 +5334,7 @@ impl Binder<'_, '_> {
                     .collect();
                 // (A materialized view's rows have system columns: its storage's.)
                 let mat_sys = v.storage.is_some() && self.want_sys;
+                let scanned = self.perms.scanned.len();
                 let plan = match &v.storage {
                     Some(t) => {
                         for (c, tc) in cols.iter_mut().zip(&t.columns) {
@@ -5520,6 +5526,9 @@ impl Binder<'_, '_> {
                 if let Plan::SetOp { sub: sub @ None, .. } = &mut plan {
                     *sub = Some(Arc::new((name.clone(), rel.cols.iter().map(|c| c.name.clone()).collect())));
                 }
+                if set_operation(&plan) {
+                    self.scans_apart(scanned);
+                }
                 // A security barrier: the statement's leaky quals stay above its query.
                 let plan = if v.option("security_barrier")
                     && v.storage.is_none()
@@ -5528,6 +5537,7 @@ impl Binder<'_, '_> {
                     && !self.unplanned
                     && !self.deparse
                 {
+                    self.scans_apart(scanned);
                     Plan::Barrier {
                         input: Arc::new(plan),
                         alias: subquery.clone(),
@@ -5552,6 +5562,7 @@ impl Binder<'_, '_> {
                         Some(NodeEnum::SelectStmt(s)) if !s.sort_clause.is_empty() => Some(s.sort_clause.len()),
                         _ => None,
                     };
+                    self.scans_apart(scanned);
                     Plan::Barrier {
                         input: Arc::new(plan),
                         alias: subquery.clone(),
@@ -8148,6 +8159,21 @@ impl Binder<'_, '_> {
         }
         out
     }
+}
+
+/// Whether a sub-select's plan is a set operation, which stays a query of its own, unless it is a UNION ALL without ORDER BY and LIMIT,
+/// whose arms are merged (is_simple_union_all).
+fn set_operation(plan: &Plan) -> bool {
+    fn go(plan: &Plan, alone: bool) -> bool {
+        match plan {
+            Plan::SetOp { kind, all, .. } => alone || !(*all && *kind == crate::sql::plan::SetOpKind::Union),
+            Plan::Append { inh: None, .. } => alone,
+            Plan::Project { input, .. } => go(input, alone),
+            Plan::Sort { input, .. } | Plan::Limit { input, .. } => go(input, true),
+            _ => false,
+        }
+    }
+    go(plan, false)
 }
 
 /// Rewrite an expression from FROM-row terms to the aggregation output row.

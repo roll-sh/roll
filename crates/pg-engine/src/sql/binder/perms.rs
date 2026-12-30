@@ -55,7 +55,7 @@ pub struct Perms {
     /// It reads or changes a temporary relation, maybe another session's (`check_temporary`).
     pub temporary: bool,
     /// Of the temporary tables, those that planning looks at to scan them (`planned_temporary`), and whether it is for a sub-select in an
-    /// expression, which isn't planned if it is folded away.
+    /// expression, or one in FROM that isn't merged into the query above, which isn't planned if it is folded away or nothing is read of it.
     pub scanned: Vec<(u32, bool)>,
     /// Then, the tables that the plan scans, unless a condition on one calls an SQL function: PostgreSQL, which merges that into the
     /// condition, may know by it that no row is asked for.
@@ -505,6 +505,12 @@ impl Binder<'_, '_> {
         if t.temporary {
             self.perms.scanned.push((t.oid, false));
         }
+    }
+
+    /// What was bound since there were `from` of `Perms::scanned` is a query of its own: a sub-select in an expression, or one in FROM that isn't
+    /// merged into the query above.
+    pub(crate) fn scans_apart(&mut self, from: usize) {
+        self.perms.scanned.iter_mut().skip(from).for_each(|t| t.1 = true);
     }
 
     /// `require_rel` of the target.
