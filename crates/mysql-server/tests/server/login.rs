@@ -2,7 +2,7 @@
 
 use crate::common::*;
 use futures::future::BoxFuture;
-use mysql_engine::{Directory, LoginRecord, Verifier};
+use mysql_engine::{LoginRecord, Verifier};
 use mysql_proto::{Writer, auth, cap};
 use mysql_server::{Config, Owner, Refused, Tenure};
 use std::net::SocketAddr;

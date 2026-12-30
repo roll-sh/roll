@@ -118,7 +118,7 @@ async fn a_rename_doesnt_take_a_name_the_api_has() {
 }
 
 /// Clients hold all of a database's memory. A user of the API gets in all the same, sees who it is and ends their connection;
-/// one that was made in SQL finds no room.
+/// one that was made in SQL finds no room for that.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_owner_gets_into_a_database_whose_memory_is_full() {
     let shared = Shared::new("mysql_owners_place");
@@ -131,20 +131,26 @@ async fn an_owner_gets_into_a_database_whose_memory_is_full() {
     let mut ann = login(&n, &id, "ann", ONE).await.unwrap();
     let (memory, who) = (&n.engine.node.cfg.memory, budget::Who::new(&id, &id));
     let mut all = Vec::new();
-    while let left @ 1.. = memory.left(&who) {
-        all.push(memory.take(&who, left).unwrap());
-    }
-    let second = Duration::from_secs(1);
-    // (It's waited for a while, until it's refused.)
-    let hers = tokio::time::timeout(second, login(&n, &id, "ann", ONE)).await;
-    assert!(!matches!(hers, Ok(Ok(_))), "it isn't full");
-    let gets_in = async {
-        let mut owner = n.connect(&url).await?;
-        let theirs: Option<u32> = owner.query_first("SELECT id FROM information_schema.processlist WHERE user = 'ann'").await?;
-        owner.query_drop(format!("KILL {}", theirs.expect("her connection is listed"))).await
+    let mut fill = || {
+        while let left @ 1.. = memory.left(&who) {
+            all.push(memory.take(&who, left).unwrap());
+        }
     };
-    tokio::time::timeout(5 * second, gets_in).await.expect("they wait").unwrap();
-    assert!(tokio::time::timeout(5 * second, ann.query_drop("DO 1")).await.expect("an answer").is_err());
+    fill();
+    let hers = format!("mysql://ann.{id}:{ONE}@127.0.0.1:{}/app", n.port);
+    // (It's waited for a while, until it's refused.)
+    let ends_her = async |url: &str| {
+        let ends = async {
+            let mut c = n.connect(url).await?;
+            let theirs: Option<u32> = c.query_first("SELECT id FROM information_schema.processlist WHERE user = 'ann' ORDER BY id").await?;
+            c.query_drop(format!("KILL {}", theirs.expect("her connection is listed"))).await
+        };
+        matches!(tokio::time::timeout(Duration::from_secs(5), ends).await, Ok(Ok(())))
+    };
+    assert!(!ends_her(&hers).await, "it isn't full");
+    fill();
+    assert!(ends_her(&url).await, "the owner doesn't get in");
+    assert!(tokio::time::timeout(Duration::from_secs(5), ann.query_drop("DO 1")).await.expect("an answer").is_err());
 }
 
 /// COM_CHANGE_USER and COM_RESET_CONNECTION: nothing of whoever was there before.
