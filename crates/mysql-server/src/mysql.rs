@@ -30,7 +30,7 @@ pub struct Served(pub Arc<mysql_engine::Engine>);
 
 impl From<Error> for SqlError {
     fn from(e: Error) -> SqlError {
-        SqlError { code: e.code, state: e.sqlstate().to_string().into(), message: e.message }
+        SqlError { code: e.code, state: e.sqlstate().to_string().into(), own: e.signal.is_some(), message: e.message }
     }
 }
 
@@ -52,7 +52,7 @@ impl engine::Engine for Mysql {
 
 /// [`engine::Engine::fits`] of what [`Served`]'s sessions leave.
 pub fn fits(state: &[u8]) -> Result<(), String> {
-    asleep(state).map_err(|e| format!("its session can't be read: {e}"))?.fits().map_err(|e| format!("its session has something that this node hasn't: {e}"))
+    asleep(state).map_err(|e| format!("its session can't be read: {}", place(&e)))?.fits().map_err(|e| format!("its session has something that this node hasn't: {e}"))
 }
 
 impl Served {
@@ -136,6 +136,11 @@ pub(crate) fn state(asleep: &Asleep) -> serde_json::Result<Vec<u8>> {
     Ok(state)
 }
 
+/// What kind of error it is, and where. What it says itself may quote what it stands on: a customer's variable, say.
+fn place(e: &serde_json::Error) -> String {
+    format!("{:?} error at line {}, column {}", e.classify(), e.line(), e.column())
+}
+
 fn asleep(state: &[u8]) -> serde_json::Result<Asleep> {
     serde_json::from_slice(parts(state).map_or(&[][..], |(_, rest)| rest))
 }
@@ -177,7 +182,7 @@ impl Database for Served {
 
     async fn wake(&self, start: Start<'_>, state: &[u8]) -> Result<Session, SqlError> {
         let asleep = asleep(state).map_err(|e| {
-            tracing::error!(error = %e, "mysql: a sleeping session can't be read");
+            tracing::error!(error = place(&e), "mysql: a sleeping session can't be read");
             internal("the session couldn't be woken")
         })?;
         Ok(Session::of(self.0.wake(asleep, access(&start)).await?, &start))
@@ -620,7 +625,8 @@ mod tests {
         fits(&slept(serde_json::json!({ "autocommit": "OFF", "sql_mode": "ANSI_QUOTES" }), some)).unwrap();
         let why = fits(&slept(serde_json::json!({ "autocommit": "OFF", "of_a_later_release": "1" }), none)).unwrap_err();
         assert!(why.contains("of_a_later_release"), "{why}");
-        fits(&slept(serde_json::json!({}), serde_json::json!([["n", { "OfALaterRelease": 1 }]]))).unwrap_err();
+        let why = fits(&slept(serde_json::json!({}), serde_json::json!([["n", { "Their secret": 1 }]]))).unwrap_err();
+        assert!(why.contains("Data error at line 1, column ") && !why.contains("secret"), "it's for a log: {why}");
     }
 
     #[test]

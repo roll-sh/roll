@@ -20,11 +20,14 @@ pub struct SqlError {
     pub code: u16,
     pub state: Cow<'static, str>,
     pub message: String,
+    /// The client's own doing, whatever its number says of the node: SIGNAL raised it, or what was sent is longer than it may be.
+    /// Whoever runs the node doesn't hear of it ([`crate::Told`]).
+    pub own: bool,
 }
 
 impl SqlError {
     pub fn new(code: u16, state: &'static str, message: impl Into<String>) -> SqlError {
-        SqlError { code, state: state.into(), message: message.into() }
+        SqlError { code, state: state.into(), message: message.into(), own: false }
     }
 }
 

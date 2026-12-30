@@ -31,6 +31,7 @@ mod results;
 mod resume;
 mod scratch;
 mod socket;
+mod told;
 
 pub use conn::End;
 pub use engine::{Database, Engine, Field, Prepared, Sent, Session, Settings, SqlError, Start};
@@ -43,3 +44,4 @@ pub use peers::{Asleep, Connections};
 pub use results::{Gone, Results};
 pub use resume::Resume;
 pub use socket::{Heard, Link, Socket, has_closed};
+pub use told::{Told, told_so_far};
