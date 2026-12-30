@@ -470,7 +470,7 @@ impl Budget {
     fn bounds(&self, who: &Who) -> (usize, usize) {
         let part = |n: usize| (n as u128 * who.percent as u128 / 100) as usize;
         let database = part(self.share.database).max(self.least);
-        (database + who.beyond, part(self.share.owner).max(database.min(self.share.owner)) + who.beyond)
+        (database.saturating_add(who.beyond), part(self.share.owner).max(database.min(self.share.owner)).saturating_add(who.beyond))
     }
 
     /// How far the node may be filled by an owner who holds so much then.
