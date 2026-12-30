@@ -4237,7 +4237,10 @@ impl Ddl<'_, '_> {
         if let Some(e) = duplicate {
             return Err(e);
         }
-        if let Some(key) = crate::exec::dml::class_duplicate(&bix, by_class, self.ctx)? {
+        // (The upgrade's over rows that conflict, `building_unchecked`: new rows are checked all the same.)
+        if !super::BUILD_UNCHECKED.with(std::cell::Cell::get)
+            && let Some(key) = crate::exec::dml::class_duplicate(&bix, by_class, self.ctx)?
+        {
             return Err(self.duplicate_key(t, &bix, &key, &ix.name));
         }
         sizes.finish(t, &bix, self.ctx)?;

@@ -51302,3 +51302,11 @@ its outer side came from an index as it was. EXPLAIN names a descending `USING ~
 `text_lt(a, b)`, `texteq`, `texticlike` and the like, called by name, a user's `LANGUAGE internal` function over any built-in, and a user's operator over either ignored it: they compared by the database's default order (by bytes since 7cb7ee5f08, 27 December, also in an ICU
 database), and never failed for want of a collation (42P22). `Binder::input_collation_def` takes an operator's function for the operator (`opfuncs::operator_of`) and a user's operator for the built-in behind it (`behind_operator`); `internal_call` asks it, `call_internal` (a call in FROM,
 SECURITY DEFINER) hands the collation on. An index over such a call holds other values than before: the upgrade to index key format 7 builds it again (`Engine::asks_function`, for one expression; rows under a CHECK or a key are a367-86's to ask it for). Test locale a371_function_by_name.
+
+### A made operator class's function compares under its column's collation (a371-110)
+
+The stand-in `partition::comparator` makes for a made btree class's FUNCTION 1 took the place of the column's collation and didn't say which that was: the function ran under the database's. A partition key `COLLATE` another sent rows to another partition than 18.6, a unique index by such a class (its column under
+a nondeterministic collation) took duplicates, `ORDER BY .. USING` a made operator sorted by the database's order; in SQL, PL/pgSQL, C and internal functions. `Collation::under` names it now; two such orders are one only under one collation (`comparator_order`). A partition key by a built-in pattern class with a
+collation went by that too, not by the bytes (found by a371-104's test).
+A database from before index key format 7 has such partitioned tables looked at (`partition::reordered_by_class`): one whose rows aren't where they belong now stays on its order, with a warning (`partition_old_order`). A unique index that holds duplicates is INVALID after an upgrade from format 5, takes new rows and
+refuses further duplicates (`building_unchecked`); REINDEX says which rows. Tests locale a371_made_class_collation, a371_partition_class, index_key_format.

@@ -3606,7 +3606,11 @@ fn index_pathkeys(rel: &Rel, ii: &IndexInfo, backward: bool, w: &Want) -> Vec<Pa
             desc: c.desc != backward,
             nulls_first: c.nulls_first != backward,
             cmp: ii.order.get(i).and_then(|o| o.as_ref()).map_or(0, |o| o.0),
-            coll: sort_key_coll(ii.kcolls.get(i).and_then(Option::as_ref)).map_or(0, |k| k.coll.oid),
+            // (A made class's function's: `key_order`.)
+            coll: match ii.order.get(i) {
+                Some(Some(_)) => crate::types::collation::oid_of(index_collation(ii, i)),
+                _ => sort_key_coll(ii.kcolls.get(i).and_then(Option::as_ref)).map_or(0, |k| k.coll.oid),
+            },
             ident: index_collation(ii, i).map(str::to_string),
             op: ii.ops_order.get(i).copied().flatten(),
         };
@@ -4582,7 +4586,7 @@ fn bounds(ii: &IndexInfo, quals: &[IClause]) -> IndexBounds {
                     .ok()?
                     .def;
                 Some(Arc::new(FuncDef {
-                    coll: crate::catalog::partition::comparator(*f),
+                    coll: crate::catalog::partition::comparator(*f, index_collation(ii, i)),
                     ..(*lt).clone()
                 }))
             });
@@ -8994,7 +8998,7 @@ pub fn index_order_collated(ctx: &ExecCtx, s: &ScanPlan) -> Vec<(SortKey, Option
         let using = (c.opclass != 0).then(|| user_order(&cat, c.opclass)).flatten().and_then(|(f, ops)| {
             let op = ops.iter().find(|(_, is)| *is == if desc { ">" } else { "<" }).map_or("<", |(op, _)| op.as_str());
             let lt = crate::sql::func::family_op("<", &k.ty()).or_else(|_| crate::sql::func::planner_op("<", &DataType::Int4, &DataType::Int4)).ok()?.def;
-            Some(Arc::new(FuncDef { coll: crate::catalog::partition::comparator_for_op(f, op, 0), ..(*lt).clone() }))
+            Some(Arc::new(FuncDef { coll: crate::catalog::partition::comparator_for_op(f, op, 0, coll.as_deref()), ..(*lt).clone() }))
         });
         // (By a pattern class: as `ORDER BY .. USING ~<~`, under no collation.)
         let op = class_order(&cat, c.opclass).and_then(|op| Some(crate::sql::func::family_op(op, &k.ty()).ok()?.def));
@@ -9012,8 +9016,8 @@ pub(super) fn key_order(k: &SortKey) -> Option<(u32, u32)> {
         return Some((0, 0));
     };
     let c = u.coll.as_deref().filter(|_| u.name == "<")?;
-    match crate::catalog::partition::comparator_fn(c) {
-        Some(f) => Some((f, 0)),
+    match crate::catalog::partition::comparator_order(c) {
+        Some(o) => Some(o),
         // (A bpchar's leaves out the trailing spaces by its collation, `blank_trimmed`, its index's
         // keys by themselves: `KeyColl::bpchar`.)
         None if matches!(k.expr.ty(), DataType::Bpchar(_)) => Some((0, c.order_oid().unwrap_or(0))),

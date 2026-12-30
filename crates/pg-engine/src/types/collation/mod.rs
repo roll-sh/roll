@@ -170,6 +170,8 @@ pub struct Collation {
     /// A hash partition key's, of a table made before `partition::PartKey::hash`: its rows were
     /// routed by the hash before (`partition::row_hash`).
     pub legacy_hash: bool,
+    /// A `partition::comparator` stand-in's: the collation (its `identity`) the function is called under, its column's.
+    pub under: Option<Arc<str>>,
 }
 
 /// `builtin_validate_locale`'s canonical names.
@@ -240,6 +242,7 @@ impl Collation {
             labels: None,
             trims: None,
             legacy_hash: false,
+            under: None,
         })
     }
 
@@ -272,6 +275,7 @@ impl Collation {
             labels: None,
             trims: None,
             legacy_hash: false,
+            under: None,
         }))
     }
 
@@ -295,6 +299,7 @@ impl Collation {
             labels: Some(Arc::new(labels)),
             trims: None,
             legacy_hash: false,
+            under: None,
         }
     }
 
@@ -675,6 +680,15 @@ pub fn by_oid(cat: &crate::catalog::Catalog, oid: u32) -> Option<Arc<Collation>>
 /// schemas' collations of one name are two, and one that is renamed stays itself.
 pub fn identity(d: &CollationDef) -> String {
     if d.oid < crate::catalog::FIRST_USER_OID { d.name.clone() } else { format!("\0{}", d.oid) }
+}
+
+/// The oid of the collation of identity `id` (none: 0).
+pub(crate) fn oid_of(id: Option<&str>) -> u32 {
+    match id {
+        None => 0,
+        Some("default") => DEFAULT_OID,
+        Some(id) => identity_oid(id).or_else(|| static_by_name(id).map(|d| d.oid)).unwrap_or(0),
+    }
 }
 
 pub(crate) fn identity_oid(id: &str) -> Option<u32> {

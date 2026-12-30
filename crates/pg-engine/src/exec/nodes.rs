@@ -9995,7 +9995,7 @@ impl By {
     fn same(&self, o: &By) -> bool {
         match (self, o) {
             (By::Value, By::Value) => true,
-            (By::Coll(a), By::Coll(b)) => match (crate::catalog::partition::comparator_fn(a), crate::catalog::partition::comparator_fn(b)) {
+            (By::Coll(a), By::Coll(b)) => match (crate::catalog::partition::comparator_order(a), crate::catalog::partition::comparator_order(b)) {
                 (None, None) => a.oid == b.oid,
                 (f, g) => f == g,
             },

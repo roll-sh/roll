@@ -225,7 +225,11 @@ impl Binder<'_, '_> {
                     .columns
                     .iter()
                     .zip(&keys)
-                    .map(|(c, k)| crate::catalog::partition::comparator(self.cat.index_made_order(c, &k.ty())?))
+                    .map(|(c, k)| {
+                        let f = self.cat.index_made_order(c, &k.ty())?;
+                        let under = k.ty().collatable().then(|| key_collation(t, c, k));
+                        crate::catalog::partition::comparator(f, under.as_deref())
+                    })
                     .collect();
                 by.iter().any(Option::is_some).then(|| by.into())
             } else {
