@@ -345,6 +345,7 @@ impl Parser<'_> {
         let text = match &expr.kind {
             ExprKind::Column(column) => return column.name.name.clone(),
             ExprKind::Literal(Literal::Null) => return "NULL".to_owned(),
+            ExprKind::Param(_) => return "?".to_owned(),
             ExprKind::Literal(Literal::String { value, .. }) => {
                 let first = &value[..self.first_piece.min(value.len())];
                 let text = first.split(|b| *b == 0).next().unwrap_or_default();

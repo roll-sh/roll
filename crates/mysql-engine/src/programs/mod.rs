@@ -580,7 +580,7 @@ impl Session {
         debug_assert!(matches!(kind, Kind::Function | Kind::Procedure));
         let held = if self.transaction.has(n, Mode::Use) { None } else { Some(self.lock_name(n.clone(), Mode::Use).await?) };
         let found = self.engine.catalog.routine(n).await?;
-        self.transaction.names.extend(held);
+        self.transaction.names.extend(held.map(Held::for_transaction));
         Ok(found)
     }
 

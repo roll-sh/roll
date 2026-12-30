@@ -340,6 +340,8 @@ async fn a_pool_turn_runs_on_the_pool_and_not_the_machines_key() {
         private_to: None,
         runtime_mode: None,
         turn: None,
+        sealed: false,
+        unattended: false,
     };
     // A box sealed for another home's client doesn't open here.
     let mut wrong = pool.clone();

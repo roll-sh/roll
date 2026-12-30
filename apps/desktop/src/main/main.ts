@@ -101,10 +101,13 @@ if (profile) {
 }
 
 if (primary) {
-  app.whenReady().then(main, (e: unknown) => {
-    console.error(e);
-    app.exit(1);
-  });
+  app
+    .whenReady()
+    .then(main)
+    .catch((e: unknown) => {
+      console.error(e);
+      app.exit(1);
+    });
 }
 
 async function main(): Promise<void> {
@@ -607,7 +610,7 @@ async function main(): Promise<void> {
     note.show();
   }
   // ── menus, tray, badge ──
-  const updater = await startUpdater(settings.autoUpdate, app.isPackaged, desktopLog);
+  const updater = startUpdater(settings.autoUpdate, app.isPackaged, desktopLog);
   const actions: MenuActions = {
     openRoll: focusMain,
     openAgents: () => openAgents({ kind: "canvas" }),

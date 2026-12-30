@@ -4,6 +4,7 @@ use super::*;
 use crate::planner::{self, From, Item, Tree};
 use crate::plan::{Join, Plain, Limit, Lock, Node, Op, Order, Output, SetOp, Wait};
 use super::parts::{put_part, put_parts};
+use super::depends::Rules;
 use crate::{digits, plan, typing, walk};
 use mysql_parser::ast::{JoinKind, JoinOn, Literal, QueryBody, SelectItem, TableRefKind};
 use mysql_types::Coercibility;
@@ -70,9 +71,9 @@ impl Binder<'_> {
             self.exists = Stands::Within;
         }
         let ctes = self.ctes.len();
-        let around = (std::mem::take(&mut self.changing), std::mem::take(&mut self.optional_side));
+        let around = (std::mem::take(&mut self.changing), std::mem::take(&mut self.optional_side), std::mem::take(&mut self.valued));
         let out = walk::deeper(|| self.with(q));
-        (self.changing, self.optional_side) = around;
+        (self.changing, self.optional_side, self.valued) = around;
         self.ctes.truncate(ctes);
         self.level -= 1;
         match out {
@@ -83,9 +84,9 @@ impl Binder<'_> {
 
     fn with(&mut self, q: &ast::Query) -> Bound<(Query, BTreeSet<usize>)> {
         if let Some(w) = &q.with {
-            let into = std::mem::take(&mut self.goes_into);
+            let (into, which) = (std::mem::take(&mut self.goes_into), std::mem::take(&mut self.which));
             self.common(w, Some(q))?;
-            self.goes_into = into;
+            (self.goes_into, self.which) = (into, which);
         }
         self.body(&q.body, &q.order_by, q.limit.as_ref(), &q.locking)
     }
@@ -156,20 +157,21 @@ impl Binder<'_> {
                 self.select(&all, order, limit, locking)
             }
             QueryBody::Values(rows) => {
+                self.which = false;
                 let (query, reads) = self.values(rows)?;
                 self.ordered(query, reads, order, limit)
             }
             QueryBody::SetOperation(s) => {
                 let mut reads = BTreeSet::new();
                 let mut arms = Vec::with_capacity(s.rest.len() + 1);
-                let into = std::mem::take(&mut self.goes_into);
+                let (into, which) = (std::mem::take(&mut self.goes_into), self.which);
                 for body in std::iter::once(&s.first).chain(s.rest.iter().map(|a| &a.body)) {
-                    self.goes_into = into.clone();
+                    (self.goes_into, self.which) = (into.clone(), which);
                     let (q, r) = self.body(body, &[], None, &[])?;
                     reads.extend(r);
                     arms.push(q);
                 }
-                self.goes_into = GoesInto::default();
+                (self.goes_into, self.which) = (GoesInto::default(), false);
                 let columns = one_shape(&mut arms, self.types)?;
                 let mut arms = arms.into_iter().map(Arc::new);
                 let first = arms.next().unwrap();
@@ -257,23 +259,23 @@ impl Binder<'_> {
         let depth = self.blocks.len();
         self.blocks.push(Block { select: true, ..Block::default() });
         let at = Resolved::key(s.span);
-        let into = self.goes_into.clone();
+        let (into, which) = (self.goes_into.clone(), self.which);
         let mut out = self.select_in(s, order, limit, locking, self.grouped.contains(&at));
         let mut b = self.blocks.pop().unwrap();
         if self.regroup.take_if(|at| *at == depth).is_some() {
             self.grouped.insert(at);
             self.blocks.push(Block { select: true, ..Block::default() });
-            self.goes_into = into;
+            (self.goes_into, self.which) = (into, which);
             out = self.select_in(s, order, limit, locking, true);
             b = self.blocks.pop().unwrap();
         }
-        out.map(|(root, columns, plain)| (Query { plain, indexed: b.indexed, apart: b.apart, by_key: b.by_key, gathers: b.gathers, otherwise: b.otherwise, ..Query::new(root, b.width, columns, b.subqueries.into()) }, b.reads))
+        out.map(|(root, columns, plain)| (Query { plain, indexed: b.indexed, apart: b.apart, by_key: b.by_key, gathers: b.gathers, otherwise: b.otherwise, rules: b.rules, ..Query::new(root, b.width, columns, b.subqueries.into()) }, b.reads))
     }
 
     fn select_in(&mut self, s: &ast::Select, order: &[ast::OrderItem], limit: Option<&ast::Limit>, locking: &[ast::Locking], grouped: bool) -> Bound<(Node, Vec<Output>, Option<Arc<Plain>>)> {
         let varying = self.varying;
         let goes_into = std::mem::take(&mut self.goes_into);
-        let (exists, unwritten) = (std::mem::take(&mut self.exists), std::mem::take(&mut self.unwritten));
+        let (exists, unwritten, which) = (std::mem::take(&mut self.exists), std::mem::take(&mut self.unwritten), std::mem::take(&mut self.which));
         self.block().unmerged = s.hints.iter().filter_map(|h| match h {
             ast::Hint::Other { name, args } if name == "NO_MERGE" => Some(args.clone()),
             _ => None,
@@ -332,13 +334,36 @@ impl Binder<'_> {
                 self.block().item_keys.push(((e.span.start, e.span.end), n));
             }
         }
+        // Groups that nothing is asked of say nothing of which values there are: all rows are looked at, as the server has it.
+        let over = |e: &ast::Expr| matches!(&e.kind, ast::ExprKind::Window(_)) || matches!(&e.kind, ast::ExprKind::Aggregate(a) if a.over.is_some());
+        let asked = |b: &Self, e: &ast::Expr| b.groups(e) || walk::any(e, &mut |e| over(e));
+        let unasked = which && groups && !grouped && !s.rollup && s.having.is_none();
+        let groups = if unasked && !items.iter().map(|i| &*i.ast).chain(order.iter().map(|o| &o.expr)).any(|e| asked(self, e)) {
+            let b = self.block();
+            (b.keys, b.item_keys) = (vec![], vec![]);
+            false
+        } else {
+            groups
+        };
         self.block().rollup = s.rollup;
+        // Whoever names this query in FROM wants to know as well. (A total's row has NULL in the place of keys: they decide nothing.)
+        let named = self.apart > 0 || self.views > 0;
+        let mut rules = None;
+        if self.settings.only_full_group_by && !s.rollup && (groups || named) {
+            let local = matches!(self.settings.env.zone, mysql_types::Zone::Named(_));
+            let b = self.blocks.last_mut().unwrap();
+            let its = Rules::of(&from, &b.sent, &b.subqueries, local);
+            if groups {
+                b.decided = its.known(&b.keys);
+            }
+            rules = named.then_some(its);
+        }
         let phase = if groups { Phase::Group } else { Phase::Input };
 
         let mut exprs = Vec::with_capacity(items.len());
         for (n, i) in items.iter().enumerate() {
             let into = goes_into.types.get(n);
-            let e = self.during("field list", phase, |b| b.keeping(into.is_some() && goes_into.at_once, |b| match into {
+            let e = self.during("field list", phase, |b| b.keeping(into.is_some() && goes_into.at_once || goes_into.types.is_empty() && b.through, |b| match into {
                 Some(ty) if !matches!(i.ast.kind, ast::ExprKind::Param(_)) => b.expr_as(&i.ast, ty),
                 _ => b.expr(&i.ast),
             })).map_err(|e| nth(e, n + 1, "SELECT list"))?;
@@ -369,6 +394,14 @@ impl Binder<'_> {
             conjuncts(self.during("having clause", phase, |b| b.truth(h))?, &mut having);
         }
 
+        let varies = self.varying != varying;
+        let b = self.blocks.last_mut().unwrap();
+        let varies = varies || !b.reads.is_empty();
+        if let Some(mut r) = rules.and_then(|r| r.into_table(&exprs, groups.then_some(&b.keys[..]), varies, &b.subqueries)) {
+            r.held = self.settings.grown.hold(r.size())?;
+            b.rules = Some(Arc::new(r));
+        }
+
         // What ORDER BY sorts by is a column of the answer, or one more after them.
         let width = exprs.len();
         let mut by = Vec::with_capacity(order.len());
@@ -393,10 +426,18 @@ impl Binder<'_> {
                     })
                 }
             };
-            if at >= width && s.options.distinct && self.settings.only_full_group_by {
+            let listed = |n: usize| exprs[..width].iter().any(|e| e.kind == ExprKind::Slot(n));
+            // (With all keys listed no two rows are the same.)
+            let of_listed = || {
+                let b = self.blocks.last().unwrap();
+                let reads_a_row = |e: &Expr| matches!(e.kind, ExprKind::Scalar(n) | ExprKind::Exists(n) | ExprKind::Quantified { query: n, .. } if !b.subqueries[n].once);
+                groups && (0..b.keys.len()).all(listed) || exprs[at].slots().into_iter().all(listed) && !exprs[at].any(&mut |e| reads_a_row(e))
+            };
+            // (Of a query that is only asked which values there are nobody sees the order.)
+            if at >= width && s.options.distinct && self.settings.only_full_group_by && !which && !of_listed() {
                 let b = self.block();
                 // Over groups a slot is a key's, or an aggregate's.
-                let named = exprs[at].slots().first().and_then(|s| if groups { b.keys.get(*s)?.slots().first().copied() } else { Some(*s) }).filter(|s| *s < b.width);
+                let named = exprs[at].slots().iter().find(|s| !listed(**s)).and_then(|s| if groups { b.keys.get(*s)?.slots().first().copied() } else { Some(*s) }).filter(|s| *s < b.width);
                 let named = named.map_or(String::new(), |s| format!("'{}' ", b.name_of(s)));
                 return Err(Error::new(3065, format!("Expression #{} of ORDER BY clause is not in SELECT list, references column {named}which is not in SELECT list; this is incompatible with DISTINCT", n + 1)).into());
             }

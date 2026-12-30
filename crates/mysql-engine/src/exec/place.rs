@@ -23,11 +23,14 @@ const IN_ALL: Duration = Duration::from_secs(40);
 pub const BRIEF: Duration = Duration::from_secs(2);
 /// For places such a one waits so long in all the statements of its transaction that came with locks.
 const BRIEF_IN_ALL: Duration = Duration::from_secs(10);
-/// But for one place no longer than this when somebody wants a lock of its own: who has the memory may be waiting for just that,
+/// But for one place no longer than this when somebody wants a lock of the transaction: who has the memory may be waiting for just that,
 /// and whoever else wants it waits as long. (With two seconds, or three since somebody ahead last got a place, fewer got through.
-/// Whoever has only read, or has only a lock of GET_LOCK, waits as if nobody wanted it: of twenty such transactions with an ALTER
-/// behind them none is refused, and with one second a third were.)
+/// Of twenty transactions that have only read, with an ALTER behind them, it would refuse a third: [`WANTED_BY_DDL`].)
 pub const WANTED: Duration = Duration::from_secs(1);
+/// The same for a transaction that has only read, when somebody wants a table's name that it has: DDL, and behind that everybody who
+/// comes to the table. (As long as others get on a place takes less, on a slow machine too. With three seconds some were refused
+/// there.)
+pub const WANTED_BY_DDL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub struct Place {

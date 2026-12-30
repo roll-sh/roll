@@ -135,8 +135,12 @@ Off without `ROLL_CI_ACTIONS_IMAGE`. It also needs the GitHub App and `ROLL_SECR
 | `ROLL_CI_ACTIONS_API_KEY` | a key of its own at the machines service: its rate limit and warm images are per key |
 | `ROLL_MACHINES_URL` | the machines service |
 | `ROLL_CI_MACHINES_ROLL_URL` | the roll API as machines reach it |
+| `ROLL_CI_ACTIONS_OWNERS` | `acme,roll`: the only owners it's there for, while it's tried. Without it, everyone |
 | `ROLL_CI_ACTIONS_SPARES` | `2:20,4:5`: machines kept booted, by vCPUs; none by default |
 | `ROLL_CI_CACHE_BUCKET`, `_ENDPOINT`, `_REGION`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY` | the cache's bucket; roll code's own store without it. Use one that doesn't charge for what leaves it: every restore does |
+
+On roll cloud these are the stack's `CiActionsImage` and `CiActionsOwners`, with the key in its Secrets Manager
+entry (`<stack>/ci-actions-api-key`), and the nodes boot the image published last.
 
 The image is built, tried and published by `.github/workflows/ci-image.yml`, every week and when what
 runs on it changes. GitHub gives no jobs to a runner more than 30 days behind its newest.
