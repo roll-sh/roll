@@ -1606,6 +1606,8 @@ impl Cluster {
     #[doc(hidden)]
     pub fn fault_kill(&self) {
         let inner = &self.inner;
+        // What it's in the middle of doesn't reach the backend any more either.
+        inner.faults.fail_db.store(true, Ordering::SeqCst);
         inner.flags.left.store(true, Ordering::SeqCst);
         inner.flags.stop.store(true, Ordering::SeqCst);
         inner.faults.freeze.store(true, Ordering::SeqCst);

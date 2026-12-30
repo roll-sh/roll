@@ -53,10 +53,13 @@ struct Line {
     /// It gives no answer to that while this is set, and how many wait for one.
     silent: AtomicBool,
     waiting: AtomicUsize,
+    /// `b`'s renewal is done but not answered while this is set, and whether it waits for that.
+    hold: AtomicBool,
+    held: AtomicBool,
 }
 
-/// A lease store that does about three hundred requests a second.
-struct FarStore(Memory, Arc<Line>);
+/// A lease store that does about three hundred requests a second, as the node of this name has it.
+struct FarStore(Memory, Arc<Line>, String);
 
 impl FarStore {
     fn request(&self) {
@@ -86,7 +89,12 @@ impl Backend for FarStore {
     }
     fn renew(&self) -> roll_cluster::Result<Confirmed> {
         self.request();
-        self.0.renew()
+        let answer = self.0.renew();
+        while self.2 == "b" && self.1.hold.load(Ordering::SeqCst) {
+            self.1.held.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        answer
     }
     fn acquire(&self, keys: &[String]) -> roll_cluster::Result<Confirmed> {
         // As DynamoDB's does it: read the lease, take it, write it down with the node.
@@ -138,10 +146,10 @@ impl Env {
         Some(Env { leases: Leases::Dynamo { endpoint, table }, meta: MemMeta::new(), objects: Arc::new(object_store::memory::InMemory::new()), logs: None, handoff: None })
     }
 
-    fn backend(&self) -> Box<dyn Backend> {
+    fn backend(&self, id: &str) -> Box<dyn Backend> {
         match &self.leases {
             Leases::Memory(m) => Box::new(Memory::new(m.clone())),
-            Leases::Far(m, line) => Box::new(FarStore(Memory::new(m.clone()), line.clone())),
+            Leases::Far(m, line) => Box::new(FarStore(Memory::new(m.clone()), line.clone(), id.into())),
             Leases::Dynamo { endpoint, table } => {
                 let mut c = DynamoDbConfig::new(table.clone());
                 c.endpoint = Some(endpoint.clone());
@@ -209,7 +217,7 @@ impl Node {
             Some((on, cut)) => format!("http://{}", on.block_on(cuttable(api_addr, cut))),
             None => format!("http://{api_addr}"),
         };
-        let nodes = roll_cluster::Cluster::join(env.backend(), env.timings(roll_cluster::ClusterConfig::for_tests(id, advertise, SECRET))).unwrap();
+        let nodes = roll_cluster::Cluster::join(env.backend(id), env.timings(roll_cluster::ClusterConfig::for_tests(id, advertise, SECRET))).unwrap();
         let (meta, logs) = (env.meta.clone(), env.logs());
         let config = ClusterConfig { listeners: [("stream".to_string(), stream_addr)].into(), follow: Duration::from_millis(30) };
         let n = nodes.clone();
@@ -535,7 +543,11 @@ fn queues_that_look_for_their_owner_leave_the_store_its_time() {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(a.nodes.owns(&own));
         let fenced = a.nodes.stats().fenced;
+        // In the middle of a renewal, which is when a node that dies could still say something about its leases.
+        line.hold.store(true, Ordering::SeqCst);
+        wait_until("b renews", Duration::from_secs(5), async || line.held.load(Ordering::SeqCst)).await;
         b.kill();
+        line.hold.store(false, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(4)).await;
         let asked = line.asked.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_secs(4)).await;
