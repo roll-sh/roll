@@ -316,6 +316,8 @@ async fn a_lower_mode_reaches_a_running_turn_before_its_next_tool_call() {
         private_to: None,
         runtime_mode: Some(RuntimeMode::FullAccess),
         turn: Some("btn_t".into()),
+        sealed: false,
+        unattended: false,
     };
     let Reply::BotStarted { id, .. } = w.run(start).await else { panic!() };
     let capped = restarts.session(0).await;
@@ -1624,6 +1626,8 @@ async fn a_bots_turn_sets_up_only_what_the_default_branch_says() {
         private_to: None,
         runtime_mode: None,
         turn: None,
+        sealed: false,
+        unattended: false,
     };
     let mut threads = Vec::new();
     for branch in ["bot/a/x", "bot/b/new"] {
@@ -1764,6 +1768,8 @@ async fn a_leads_turn_gets_no_checkout() {
         private_to: None,
         runtime_mode: None,
         turn: None,
+        sealed: false,
+        unattended: false,
     };
     assert!(is_err(&w.run(start(false)).await, ErrorCode::NotFound), "a worker needs its repo's project");
     let Reply::BotStarted { id, .. } = w.run(start(true)).await else { panic!("the lead's turn didn't start") };
@@ -1776,6 +1782,58 @@ async fn a_leads_turn_gets_no_checkout() {
     let Some(Entity::Project(p)) = state.live.get(&(EntityKind::Project, t.project.0.clone())) else { panic!("its project") };
     assert!(p.repo.is_none() && p.path == cwd.parent().unwrap().to_str().unwrap(), "{p:?}");
     assert_eq!(claude.session(0).await.config.cwd, t.cwd);
+}
+
+/// A bot's turn on its own sandbox that no one waits on (a routine's; docs/code/bots.md, "Sealed
+/// commands") never waits for a person: what it asks is refused at once, a question told no one is
+/// there, and the turn goes on. The same turn with someone there waits for them.
+#[tokio::test]
+async fn a_turn_no_one_is_there_for_never_waits_for_an_answer() {
+    let codex = manual("codex", Capabilities::default());
+    let w = World::new(vec![codex.clone()]).await;
+    let start = |unattended: bool| Command::BotStart {
+        project: None,
+        provider: ProviderId::codex(),
+        model: None,
+        effort: None,
+        title: "@rev with @ana".into(),
+        prompt: "go".into(),
+        thread: None,
+        branch: String::new(),
+        mcp: Box::new(BotMcp { name: "roll".into(), url: "http://127.0.0.1:1/v1/code/mcp".into(), headers: Default::default() }),
+        more_mcp: Vec::new(),
+        isolated: true,
+        pool: None,
+        gateway: None,
+        lead: true,
+        agents: 0,
+        private_to: None,
+        runtime_mode: None,
+        turn: None,
+        sealed: true,
+        unattended,
+    };
+    let Reply::BotStarted { id, .. } = w.run(start(true)).await else { panic!() };
+    let thread = ThreadId(id);
+    let session = codex.session(0).await;
+    w.wait_thread(&thread, |t| t.status == ThreadStatus::Running).await;
+    session.emit(ProviderEvent::Request { id: "rpc-1".into(), item: None, body: approval("curl https://example.com") });
+    let calls = session.wait_calls(|c| c.iter().any(|c| matches!(c, Call::Respond { .. }))).await;
+    let said = calls.iter().find_map(|c| match c {
+        Call::Respond { request, response: Response::Decision { decision, message } } if request == "rpc-1" => Some((*decision, message.clone().unwrap_or_default())),
+        _ => None,
+    });
+    let (decision, message) = said.expect("answered");
+    assert!(decision == Decision::Decline && message.starts_with("No one is there"), "{decision:?} {message}");
+    session.emit(ProviderEvent::TurnEnded(TurnEnd::Completed));
+    w.wait_thread(&thread, |t| t.status == ThreadStatus::Idle).await;
+
+    let Reply::BotStarted { id, .. } = w.run(start(false)).await else { panic!() };
+    let session = codex.session(1).await;
+    w.wait_thread(&ThreadId(id.clone()), |t| t.status == ThreadStatus::Running).await;
+    session.emit(ProviderEvent::Request { id: "rpc-2".into(), item: None, body: approval("curl https://example.com") });
+    w.wait_thread(&ThreadId(id), |t| t.status == ThreadStatus::Waiting).await;
+    assert!(!session.calls().iter().any(|c| matches!(c, Call::Respond { .. })), "a person answers");
 }
 
 /// A roll bot's thread works in a checkout only on an agent that leaves the checkout's own settings

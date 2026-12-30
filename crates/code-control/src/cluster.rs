@@ -32,7 +32,7 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use roll_cluster::{Backend, Cluster, ClusterConfig, Guard, Ownership};
+use roll_cluster::{Backend, Cluster, ClusterConfig, Guard, Keep, Ownership};
 use code_sql::OptionalExtension;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -694,9 +694,9 @@ pub(crate) fn classify(path: &str) -> Option<Target> {
 /// repo's owner. Global routes run where they arrive.
 ///
 /// The node a client reached keeps trying while the repo has no owner it can reach (being
-/// handed off, or its owner died and the lease hasn't expired), for about a lease's length, so
-/// moves and failovers don't fail requests whose body it could keep (up to 4 MiB; a streamed git
-/// push gets one try). An answer of "unavailable" means nothing ran, so trying again is safe (or a
+/// handed off, or its owner died and the lease hasn't expired), for as long as a handoff may wait for
+/// the requests under way (a long push, say) or a lease lasts, so moves and failovers don't fail
+/// requests whose body it could keep (up to 4 MiB; a streamed git push gets one try). An answer of "unavailable" means nothing ran, so trying again is safe (or a
 /// machine's command that's still waiting for it, which goes again with its id); so does a 508, which only comes from nodes that disagree for a moment about where a repo that
 /// is moving belongs (views of the live nodes converge within a heartbeat).
 pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Next) -> Response {
@@ -710,17 +710,33 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
             && n.id == from
         {
             cluster.forget_now(&key);
+            roll_cluster::read_off(req.into_body());
             return roll_cluster::unavailable(Duration::from_millis(50));
         }
     }
     let first_node = roll_cluster::hops(&req) == 0;
-    let small = http_body::Body::size_hint(req.body()).exact().is_some_and(|n| n <= RETRY_BODY);
+    let small = http_body::Body::size_hint(req.body()).exact().is_some_and(|n| n <= RETRY_BODY as u64);
+    let (mut parts, body) = req.into_parts();
+    // What a node keeps to send again is bounded, all of it together: a request that finds no room gets one try, too.
+    let body = match first_node && small {
+        true => match cluster.keep(body, RETRY_BODY).await {
+            Ok(b) => b,
+            Err(e) => return Error::Invalid(format!("reading the request body: {e}")).into_response(),
+        },
+        false => Keep::Once(body),
+    };
+    // (For one that another node sent, that node keeps it.)
+    let again = if first_node { matches!(body, Keep::Whole(_)) } else { small };
+    if first_node && small && !again {
+        // The owner takes one of a known, small length for one that this node can send again, and gives it back after the grace.
+        parts.headers.remove(header::CONTENT_LENGTH);
+    }
     // Past the grace it goes to the next holder instead: a daemon runs a command's id once, and
     // what's asked of a sandbox's runs either changes nothing or wasn't asked yet ([`Answered`]).
     // A command whose body isn't kept can't be sent again, and stays; a folder on its way to a
     // sandbox could take minutes, and fails.
-    let path = req.uri().path();
-    let grace = (waits_for_machine(path) && (small || path.ends_with("/files"))).then(|| grace(&cluster));
+    let path = parts.uri.path();
+    let grace = (waits_for_machine(path) && (again || path.ends_with("/files"))).then(|| grace(&cluster));
     let local = move |code: Arc<Code>, next: Next| {
         move |mut req: Request, guard: Guard| async move {
             code.duties.served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -730,20 +746,16 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
             hold_briefly(next.run(req), guard, grace, answered).await.unwrap_or_else(|| roll_cluster::unavailable(Duration::from_millis(50)))
         }
     };
-    if !first_node || !small {
-        return cluster.dispatch(&key, req, local(code.clone(), next)).await;
-    }
-    let (parts, body) = req.into_parts();
-    let body = match axum::body::to_bytes(body, RETRY_BODY as usize).await {
-        Ok(b) => b,
-        Err(e) => return Error::Invalid(format!("reading the request body: {e}")).into_response(),
+    let kept = match body {
+        Keep::Whole(kept) => kept,
+        Keep::Once(body) => return cluster.dispatch(&key, Request::from_parts(parts, body), local(code.clone(), next)).await,
     };
     let cfg = cluster.config();
+    let rides = cfg.lease_ttl.max(cfg.handoff_timeout) + cfg.sweep_every * 2 + Duration::from_secs(1);
     // From the first "unavailable": a command may have waited for its machine long before that.
     let mut deadline = None;
     loop {
-        let req = Request::from_parts(parts.clone(), Body::from(body.clone()));
-        let resp = cluster.dispatch(&key, req, local(code.clone(), next.clone())).await;
+        let resp = cluster.dispatch(&key, kept.request(&parts), local(code.clone(), next.clone())).await;
         let wait = match unavailable_for(&resp) {
             Some(w) => w,
             None if resp.status() == StatusCode::LOOP_DETECTED => {
@@ -753,7 +765,7 @@ pub(crate) async fn route(State(code): State<Arc<Code>>, req: Request, next: Nex
             None => return resp,
         };
         let now = tokio::time::Instant::now();
-        if now + wait >= *deadline.get_or_insert(now + cfg.lease_ttl + cfg.sweep_every * 2 + Duration::from_secs(1)) {
+        if now + wait >= *deadline.get_or_insert(now + rides) {
             return resp;
         }
         tokio::time::sleep(wait.min(cfg.max_retry_wait).max(Duration::from_millis(20))).await;
@@ -811,7 +823,7 @@ pub(crate) async fn hold_briefly(work: impl Future<Output = Response>, guard: Gu
 }
 
 /// Request bodies up to this size are kept so the request can be routed again.
-const RETRY_BODY: u64 = 4 << 20;
+const RETRY_BODY: usize = 4 << 20;
 
 /// How long to wait before routing again, if `resp` says the repo can't be served right now.
 fn unavailable_for(resp: &Response) -> Option<Duration> {

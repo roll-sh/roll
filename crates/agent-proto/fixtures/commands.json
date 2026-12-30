@@ -127,7 +127,9 @@
     "agents": 2,
     "private_to": "own_ana",
     "runtime_mode": "full_access",
-    "turn": "btn_0123456789abcdef"
+    "turn": "btn_0123456789abcdef",
+    "sealed": true,
+    "unattended": true
   },
   {
     "type": "bot.lower",

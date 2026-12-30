@@ -158,6 +158,8 @@ fn key(c: &Call, a: &[Value], env: &mut Env, password: &[u8], length: usize) -> 
             let n = if a.len() > 5 { int(c, a, 5, env)? } else { 1000 };
             let n = u32::try_from(n).ok().filter(|n| (1000..=65_535).contains(n))
                 .ok_or_else(|| Error::new(3236, "For KDF method pbkdf2_hmac iterations value less than 1000 or more than 65535 is not allowed due to security reasons. Please provide iterations >= 1000 and iterations < 65535"))?;
+            // (Each round hashes two blocks of 128 bytes, all in one piece.)
+            env.work.before(n as usize * 256)?;
             pbkdf2(Prf::Sha512, password, &salt, n, &mut key);
         }
         _ => return Err(Error::new(3235, "KDF method name is not valid. Please use hkdf or pbkdf2_hmac method name")),
