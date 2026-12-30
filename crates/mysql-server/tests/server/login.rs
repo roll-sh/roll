@@ -123,6 +123,28 @@ async fn an_owner_finds_a_place_when_others_have_taken_theirs() {
     assert_eq!(refused("app.my-1").await, 1040);
 }
 
+/// One lookup at a time, and the catalog doesn't answer the first: whoever waits behind it hears that in time, and can be closed.
+#[tokio::test]
+async fn who_wakes_behind_a_lookup_that_hangs_isnt_kept() {
+    let s = server(Config { handshake_timeout: Duration::from_millis(700), ..quick() }, None).await;
+    let (mut a, mut b, mut c) = (Client::connect(s.addr, "app.my-1").await, Client::connect(s.addr, "app.my-2").await, Client::connect(s.addr, "app.my-3").await);
+    until("all are asleep", || s.node.loaded() == 0).await;
+    let had = s.users.lookups.load(SeqCst);
+    *s.users.silent.lock() = Some("my-1".into());
+    a.command(b"\x03get").await;
+    until("the first is asked for", || s.users.lookups.load(SeqCst) == had + 1).await;
+    c.command(b"\x03get").await;
+    let began = Instant::now();
+    let (behind, deleted) = tokio::join!(b.ask(b"\x03get"), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        s.node.disconnect("my-3", Some("app"));
+        while c.recv().await.is_some() {}
+        began.elapsed()
+    });
+    assert_eq!(error(&behind).0, 1105);
+    assert!(deleted < Duration::from_millis(600) && began.elapsed() < Duration::from_secs(5), "{deleted:?}");
+}
+
 #[tokio::test]
 async fn com_change_user_logs_in_again() {
     let s = server(quick(), None).await;

@@ -8,6 +8,7 @@ use crate::peers::{Asleep, Connections, Counted, Entry, Why, no_memory};
 use crate::results::{Results, Stash};
 use crate::resume::{Resume, Rest};
 use crate::socket::Link;
+use crate::told::tell;
 use budget::Full;
 use budget::cores::{Gate, Runs, Timed, waited};
 use bytes::Bytes;
@@ -222,7 +223,7 @@ impl<E: Engine> Node<E> {
         let entry = match self.peers.of(&db, who).add(id, (&user, account), close, max, of_account) {
             Ok(entry) => entry,
             Err(e) => {
-                wire.output.packets.packet(|o| response::error(o, e.code, Some(&e.state), &e.message));
+                tell(&mut wire.output.packets, &e, true);
                 wire.farewell().await;
                 return None;
             }
@@ -497,6 +498,18 @@ impl<E: Engine> Conn<E> {
         // Days may have passed since the password was checked, or as long as the client took to answer:
         // whoever it is may not be a user any more. The connection is listed under that user by now, so
         // whoever deletes them after this look finds it and closes it.
+        let closed = self.entry.handle.close.clone();
+        // (Those before it may each wait for the catalog in vain, one after the other.)
+        let turn = tokio::time::timeout(self.node.cfg.handshake_timeout, self.node.logins.customers_turn(self.entry.of.asks.clone()));
+        let turn = tokio::select! {
+            biased;
+            _ = closed.cancelled() => return Err(Stop::Close(None)),
+            _ = self.node.stopping.cancelled(), if !self.entry.of.elsewhere() => return Err(Stop::Close(Some(shutdown()))),
+            turn = turn => turn.map_err(|_| {
+                tracing::warn!(db = self.db, "mysql: no turn to read the users, others wait for the catalog");
+                try_again("'s users couldn't be read", login)
+            })?,
+        };
         let known = self.node.catalog.lookup(&self.db, &self.user).await.map_err(|e| {
             tracing::warn!(db = self.db, error = %e, "mysql: the catalog couldn't be read");
             try_again("'s users couldn't be read", login)
@@ -509,7 +522,7 @@ impl<E: Engine> Conn<E> {
         (self.most, self.max_connections) = (account.most, account.max_connections);
         let owners = account.owners;
         self.entry.of.belongs_to(self.node.catalog.payer(&self.db).await);
-        let closed = self.entry.handle.close.clone();
+        drop(turn);
         let opened = tokio::select! {
             biased;
             o = self.node.open(&self.db) => o,
@@ -619,7 +632,7 @@ impl<E: Engine> Conn<E> {
     }
 
     fn error(&mut self, e: &SqlError) {
-        self.wire.output.packets.packet(|o| response::error(o, e.code, Some(&e.state), &e.message));
+        tell(&mut self.wire.output.packets, e, true);
     }
 
     fn ok(&mut self, changes: &[Change]) {
@@ -868,7 +881,8 @@ impl<E: Engine> Conn<E> {
         long.failed = if param >= params {
             Some(SqlError::new(1210, "HY000", "Incorrect arguments to mysql_stmt_precheck"))
         } else if before + data.len() > max {
-            Some(SqlError::new(1105, "HY000", "Parameter of prepared statement which is set through mysql_send_long_data() is longer than 'max_allowed_packet' bytes"))
+            let too_long = SqlError::new(1105, "HY000", "Parameter of prepared statement which is set through mysql_send_long_data() is longer than 'max_allowed_packet' bytes");
+            Some(SqlError { own: true, ..too_long })
         } else {
             long.share.set(held).err().map(no_memory)
         };
@@ -912,7 +926,9 @@ impl<E: Engine> Conn<E> {
             _ => who.user,
         };
         // Whatever goes wrong from here ends the connection, as MySQL does.
-        let asked = self.node.check(&mut self.wire, self.peer, self.tls.is_some(), &self.db, &user, None);
+        // (In the customers' line: somebody logged in here before.)
+        let line = Some(self.entry.of.asks.clone());
+        let asked = self.node.check(&mut self.wire, self.peer, self.tls.is_some(), &self.db, &user, line, None);
         let account = match tokio::time::timeout(self.node.cfg.handshake_timeout, asked).await {
             Ok(checked) => checked.map_err(Stop::Close)?,
             Err(_) => return Err(Stop::Close(Some(SqlError::new(1159, "08S01", "Got timeout reading communication packets")))),

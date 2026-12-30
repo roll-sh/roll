@@ -8,7 +8,7 @@ use futures::future::BoxFuture;
 use mysql_engine::{Access, Asleep, Change, ClientOptions, Column, ColumnFlags, Directory, Done, Login, Options, Param, Process, Room, Sink, Sleepers, Status, Sure};
 use mysql_proto::response::{self, Column as WireColumn};
 use mysql_proto::{Value as Wire, cap, status, ty, value};
-use mysql_types::{Charset, Collation, DateTime, Decimal, Error, Kind, Time, Type, Value, Zone};
+use mysql_types::{Charset, Collation, DateTime, Decimal, Error, Kind, Text, Time, Type, Value, Zone};
 use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,7 +30,7 @@ pub struct Served(pub Arc<mysql_engine::Engine>);
 
 impl From<Error> for SqlError {
     fn from(e: Error) -> SqlError {
-        SqlError { code: e.code, state: e.sqlstate().to_string().into(), message: e.message }
+        SqlError { code: e.code, state: e.sqlstate().to_string().into(), own: e.signal.is_some(), message: e.message }
     }
 }
 
@@ -52,7 +52,7 @@ impl engine::Engine for Mysql {
 
 /// [`engine::Engine::fits`] of what [`Served`]'s sessions leave.
 pub fn fits(state: &[u8]) -> Result<(), String> {
-    asleep(state).map_err(|e| format!("its session can't be read: {e}"))?.fits().map_err(|e| format!("its session has something that this node hasn't: {e}"))
+    asleep(state).map_err(|e| format!("its session can't be read: {}", place(&e)))?.fits().map_err(|e| format!("its session has something that this node hasn't: {e}"))
 }
 
 impl Served {
@@ -136,6 +136,11 @@ fn state(asleep: &Asleep) -> serde_json::Result<Vec<u8>> {
     Ok(state)
 }
 
+/// What kind of error it is, and where. What it says itself may quote what it stands on: a customer's variable, say.
+fn place(e: &serde_json::Error) -> String {
+    format!("{:?} error at line {}, column {}", e.classify(), e.line(), e.column())
+}
+
 fn asleep(state: &[u8]) -> serde_json::Result<Asleep> {
     serde_json::from_slice(parts(state).map_or(&[][..], |(_, rest)| rest))
 }
@@ -177,7 +182,7 @@ impl Database for Served {
 
     async fn wake(&self, start: Start<'_>, state: &[u8]) -> Result<Session, SqlError> {
         let asleep = asleep(state).map_err(|e| {
-            tracing::error!(error = %e, "mysql: a sleeping session can't be read");
+            tracing::error!(error = place(&e), "mysql: a sleeping session can't be read");
             internal("the session couldn't be woken")
         })?;
         Ok(Session::of(self.0.wake(asleep, access(&start)).await?, &start))
@@ -332,8 +337,8 @@ fn param(p: Wire<'_>, client: Collation, sent: &Sent) -> Result<Param, SqlError>
             let ty = Type::decimal((d.int_digits() + d.scale() as u32).max(1), d.scale());
             (Value::Decimal(d), ty)
         }
-        Wire::Text(text) => (Value::Bytes(sent.part(text)), Type::varchar(client.charset().chars(text) as u32, client)),
-        Wire::Blob(bytes) => (Value::Bytes(sent.part(bytes)), Type::varchar(bytes.len() as u32, Collation::BINARY)),
+        Wire::Text(text) => (Value::Bytes(Text::whole(sent.part(text))), Type::varchar(client.charset().chars(text) as u32, client)),
+        Wire::Blob(bytes) => (Value::Bytes(Text::whole(sent.part(bytes))), Type::varchar(bytes.len() as u32, Collation::BINARY)),
         Wire::Date { year, month, day } => {
             if year > 9999 || month > 12 || day > 31 {
                 return Err(bad());
@@ -404,7 +409,7 @@ fn wire_column(c: &Column) -> WireColumn {
 /// One value of a text row.
 fn text(o: &mut Vec<u8>, v: &Value, ty: &Type, zone: &Zone) {
     match v {
-        Value::Bytes(b) => value::text(o, Some(b)),
+        Value::Bytes(b) => value::text(o, Some(&b[..])),
         Value::Int(n) => {
             let mut digits = [0; 20];
             let mut rest = &mut digits[..];
@@ -412,7 +417,7 @@ fn text(o: &mut Vec<u8>, v: &Value, ty: &Type, zone: &Zone) {
             let len = 20 - rest.len();
             value::text(o, Some(&digits[..len]));
         }
-        v => value::text(o, mysql_types::value::text(v, ty, zone).as_deref()),
+        v => value::text(o, mysql_types::value::text(v, ty, zone).as_ref().map(|t| &t[..])),
     }
 }
 
@@ -612,7 +617,7 @@ mod tests {
     fn a_session_that_has_more_than_this_node_knows_isnt_taken() {
         let slept = |variables: serde_json::Value, user_variables: serde_json::Value| {
             let options = serde_json::json!({ "found_rows": false, "multi_statements": true, "ignore_space": false, "interactive": false, "local_files": false });
-            let login = serde_json::json!({ "connection_id": 7, "user": "app", "host": "10.0.0.1", "access": "ReadOnly", "database": "app", "collation": 255, "options": options, "attributes": [] });
+            let login = serde_json::json!({ "connection_id": 7, "user": "app", "host": "10.0.0.1", "access": "read_only", "database": "app", "collation": 255, "options": options, "attributes": [] });
             let all = serde_json::json!({ "login": login, "database": "app", "variables": variables, "user_variables": user_variables, "prepared": [], "next_statement": 1, "last_insert_id": 0, "found_rows": 0, "row_count": 0 });
             [&2u32.to_le_bytes()[..], b"[]", all.to_string().as_bytes()].concat()
         };
@@ -620,7 +625,8 @@ mod tests {
         fits(&slept(serde_json::json!({ "autocommit": "OFF", "sql_mode": "ANSI_QUOTES" }), some)).unwrap();
         let why = fits(&slept(serde_json::json!({ "autocommit": "OFF", "of_a_later_release": "1" }), none)).unwrap_err();
         assert!(why.contains("of_a_later_release"), "{why}");
-        fits(&slept(serde_json::json!({}), serde_json::json!([["n", { "OfALaterRelease": 1 }]]))).unwrap_err();
+        let why = fits(&slept(serde_json::json!({}), serde_json::json!([["n", { "Their secret": 1 }]]))).unwrap_err();
+        assert!(why.contains("Data error at line 1, column ") && !why.contains("secret"), "it's for a log: {why}");
     }
 
     #[test]

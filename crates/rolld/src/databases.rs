@@ -27,6 +27,7 @@ pub struct Databases {
     pub mysql: Option<Arc<Mysql>>,
     /// rolld's own port of the data API, bound at start, until it's served.
     pub sqlite_listener: Option<TcpListener>,
+    mysql_engine: Option<Arc<mysql_control::engine::Engine>>,
     /// Every connection of roll mysql's.
     pub mysql_front: Option<Arc<Front>>,
     /// rolld's own port of MySQL's protocol, bound at start, until it's served.
@@ -181,7 +182,7 @@ impl Databases {
         } else {
             None
         };
-        let (mut mysql_front, mut mysql_listener) = (None, None);
+        let (mut mysql_front, mut mysql_listener, mut mysql_engine) = (None, None, None);
         let mysql = if on.on(Product::Mysql) {
             let catalog = catalog(args, &home, clustered, mysql_control::PRODUCT)?;
             let usage = Usage::new(catalog.clone());
@@ -204,7 +205,7 @@ impl Databases {
                 None => mysql_control::Address::Shared { host: args.public_host.clone(), port: args.mysql.port(), tls: false },
             };
             // Behind the edge passwords and data only go over TLS.
-            let cfg = mysql_server::Config { domain: domain("mysql"), require_tls: args.edge.enabled, scratch, cursors: part(disk / 2, 8), memory: budget::Budget::for_plans(room.mysql, MYSQL_LEAST), asleep: room.mysql_asleep, cores, ..Default::default() };
+            let cfg = mysql_server::Config { lookups: args.db_budget()?.databases.saturating_sub(1), domain: domain("mysql"), require_tls: args.edge.enabled, scratch, cursors: part(disk / 2, 8), memory: budget::Budget::for_plans(room.mysql, MYSQL_LEAST), asleep: room.mysql_asleep, cores, ..Default::default() };
             let users = mysql_control::users::Users::open(catalog.clone(), address.clone())?;
             let engine = mysql_control::engine::Engine::start(log.clone(), store, work, cfg, catalog.clone(), usage.clone(), users);
             mysql_front = Some(Front::new(&engine, clustered.then(|| cluster.clone()))?);
@@ -213,12 +214,13 @@ impl Databases {
             let control = Arc::downgrade(&mysql.control);
             engine.paid_by(move |id| control.upgrade().map_or_else(|| tenant_control::Payer { account: id.into(), percent: 100 }, |c| c.payer(id)));
             let control = Arc::downgrade(&mysql.control);
+            mysql_engine = Some(engine.clone());
             engine.rooms(move |account| control.upgrade().map_or_else(Default::default, |c| c.room(account)));
             Some(mysql)
         } else {
             None
         };
-        let me = Databases { log, sqlite, mysql, sqlite_listener, mysql_front, mysql_listener };
+        let me = Databases { log, sqlite, mysql, sqlite_listener, mysql_engine, mysql_front, mysql_listener };
         if clustered {
             me.controls().iter().for_each(|(_, c)| c.join(cluster.clone()));
         }
@@ -430,8 +432,9 @@ impl Databases {
 
     /// What whoever runs roll has to hear of (docs/databases/README.md, "What to watch"). Asks the catalog.
     pub fn signals(&self) -> impl Fn() -> crate::logs::DatabaseSignals + Send + Sync + 'static {
-        let (log, controls) = (self.log.clone(), self.controls());
+        let (log, controls, mysql) = (self.log.clone(), self.controls(), self.mysql_engine.clone());
         move || crate::logs::DatabaseSignals {
+            mysql: mysql.as_ref().map(|m| m.signals()),
             store_wait: log.waiting_for().unwrap_or_default(),
             garbage_stopped_ms: controls.iter().filter_map(|(_, c)| c.catalog.garbage_stopped_ms().ok().flatten()).min(),
         }
