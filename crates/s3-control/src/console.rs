@@ -50,7 +50,11 @@ pub(crate) fn routes() -> axum::Router<AppState> {
 
 fn error(e: ConsoleError) -> Response {
     let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST);
-    (status, Json(json!({ "error": e.message, "code": e.code }))).into_response()
+    let mut r = (status, Json(json!({ "error": e.message, "code": e.code }))).into_response();
+    if status == StatusCode::TOO_MANY_REQUESTS && e.code == "Busy" {
+        r.headers_mut().insert(axum::http::header::RETRY_AFTER, roll_auth::passwords::RETRY_AFTER_S.into());
+    }
+    r
 }
 
 fn err(status: u16, code: &str, message: &str) -> Response {
