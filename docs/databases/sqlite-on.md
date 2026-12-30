@@ -262,7 +262,8 @@ read of its card in the project's events, and nobody else's work should hang on 
 
 ## 5. Open to everybody
 
-Its own decision, by the numbers of step 4. Before it: tokens with `*` are announced in the changelog
+Its own decision, by the numbers of step 4. Before it: a test holds that a release reads what the next one stored
+([switching-on.md](switching-on.md), "Before they open to everybody"), and tokens with `*` are announced in the changelog
 ([switching-on.md](switching-on.md), "Who can reach them from that day").
 
 ```sh

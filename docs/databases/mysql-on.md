@@ -133,6 +133,7 @@ update Mysql=true HealthCheckResetsPerHost=1100
 
 The second value: an instance without a node resets the health checks of each target group, some 108 a minute (970 to 975 with nine, measured in
 November). A tenth makes about 1,080 of it, and the alarm `tcp-resets`, which rolls deploys back, leaves out 1,000 for each such instance.
+**Both 1,080 and 1,100 are calculated, not measured**: check 9 compares them with the real number in the first hour.
 
 **Read the change set before the second command.** Expected:
 
@@ -170,6 +171,10 @@ Checks, in this order:
 7. The same `SELECT` after a minute without use: it wakes. In the log `mysql: database unloaded`, then `mysql: database loaded`. Then
    `roll mysql restore switch-test --at 1m`, and `roll mysql delete switch-test --forever`.
 8. The alarms: `Databases=true` for the stack `roll-alerts` (deploy/cloud/README.md, "Alerts").
+9. **In the first hour, the 1,100.** This update leaves instances without a node for some minutes. `deploy/cloud/deploy.sh diagnose 1` shows for these the resets of
+   the targets and of the load balancer (`TCP_Target_Reset_Count` and `TCP_ELB_Reset_Count`, together) and `UnHealthyHostCount` by target group, of which port 8443's counts: divide the first by the second, in minutes
+   in which the second doesn't change. If that is over 1,100, `update HealthCheckResetsPerHost=<the number, rounded up to the next 50>`, which changes the alarm alone. Do it
+   before deploys are turned on again: too small a number rolls a good deploy back. Much too large a one hides real resets. Write the number into the template's comment.
 
 **Back, at any time:** `update Mysql=false HealthCheckResetsPerHost=1000`. See "Going back".
 
@@ -227,8 +232,9 @@ It costs about 20 uploads a second while it runs: some $0.36 an hour. Run it for
 
 ## 5. Open to everybody
 
-A decision of its own, by the numbers of step 4. Before it: the review's findings are done, and tokens with `*` are announced
-([switching-on.md](switching-on.md), "Who can reach them from that day").
+A decision of its own, by the numbers of step 4. Before it: the review's findings are done, a test holds that a release reads
+what the next one stored ([switching-on.md](switching-on.md), "Before they open to everybody"), and tokens with `*` are announced (there, "Who can reach them from
+that day").
 
 ```sh
 update MysqlTrial=false
@@ -258,14 +264,14 @@ costing. Cards stay on their projects. Services of roll apps that are linked to 
 - **`update Mysql=false` first, always, and only then a build that doesn't know `ROLL_MYSQL_TRIAL`** (before #3319): with `mysql` still in `ROLL_PRODUCTS` it
   opens roll mysql to everybody. That holds for `deploy/cloud/deploy.sh rollback` too.
 - **Never to a build before #3313** once a project has a card of a database ([switching-on.md](switching-on.md)).
-- **Nobody has written down that an older build can read what a newer one stored.** In every deploy it has to, for some minutes: databases move between
-  nodes of both. **To settle before step 5**: a rule that a release reads what the next one stores, and a test that holds it. Until then a change of what
+- **Nothing holds yet that an older build can read what a newer one stored.** In every deploy it has to, for some minutes: databases move between
+  nodes of both. A test of it is a condition of step 5 ([switching-on.md](switching-on.md), "Before they open to everybody"). Until then a change of what
   is stored is a reason not to roll back, and our trial's databases hold nothing we need.
 
 ## What it costs a month
 
-us-east-1. The instances are Amazon's list on 2026-12-28 (sqlite-on.md), S3's prices are README.md's. The load balancer's and CloudWatch's are from memory
-and weren't looked up: check them on the day.
+us-east-1. The instances are Amazon's list on 2026-12-28 (sqlite-on.md), S3's prices are README.md's. **What is marked "from memory" wasn't looked up**: check it
+against Amazon's list before anybody decides by it.
 
 | | Idle, nobody uses it | A small database in use: 10 GB, a commit a second for 8 hours a day | A node that commits without a break |
 | --- | ---: | ---: | ---: |
@@ -273,11 +279,11 @@ and weren't looked up: check them on the day.
 | Uploads: $5 a million | $0 | 0.86 million: $4.32 | at most 20 a second: $263, whatever the traffic |
 | Stored: $0.023 a GB, about twice the data with history | what is stored | $0.46 | by the data |
 | Old versions the bucket keeps for 35 days | $0 | $0.027 for each GB rewritten | by what is rewritten |
-| Listener and target group | $0: only the traffic counts | cents | some $4 for each GB an hour on average |
-| Data out to the internet | $0 | $0.09 a GB | $0.09 a GB |
+| Listener and target group | $0: only the traffic counts | cents (from memory) | some $4 for each GB an hour on average (from memory) |
+| Data out to the internet | $0 | $0.09 a GB (from memory) | $0.09 a GB (from memory) |
 | Leases (DynamoDB) | $0: a node renews all of its leases in one write | $0 | $0 |
-| 8 metrics, 6 alarms, their log lines | some $3 | the same | the same |
-| **Together** | **some $77, or $3 if roll sqlite brought the nodes** | **some $5 more** | **some $263 more, for each such node** |
+| 8 metrics, 6 alarms, their log lines | some $3 (from memory) | the same | the same |
+| **Together** | **some $77, or $3 if roll sqlite brought the nodes** (the $3 from memory) | **some $5 more** | **some $263 more, for each such node** |
 
 A database that nobody uses costs what it stores. Nothing is charged to anybody until there are prices ([README.md](README.md), "Bills and the spend cap").
 

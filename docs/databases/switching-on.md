@@ -84,6 +84,13 @@ its tokens and an admin's session have all of it. To everybody else it's a produ
 - **The dashboard** shows it to admins only. `GET /v1/info`, which anyone can read, has it under `trial` and not among `products`.
 - A database's own token or password works for whoever has it: handing one out is the admin's choice.
 
+## Before they open to everybody
+
+**A release has to read what the next one stored, and a test has to hold that**, for each of the two products. In every deploy both releases run beside each other for some
+minutes, and a database goes from a node of the new one to a node of the old one. The same goes for a rollback. A build that can't read what it finds can't serve the
+database, or takes it for damaged. It concerns whatever is stored: the log's segments and manifests, `sqlite-store`'s layers, `kv-store`'s tables, and roll mysql's
+own records in them. There is no such test yet (2026-12-30). A trial with our own databases can go on without it.
+
 ## The certificate
 
 `*.sqlite.<region>.<domain>` and `*.mysql.<region>.<domain>` are a certificate of their own (`databases` in
