@@ -129,6 +129,11 @@ async fn an_owner_gets_into_a_database_whose_memory_is_full() {
     owner.query_drop("GRANT ALL ON app.* TO ann").await.unwrap();
     drop(owner);
     let mut ann = login(&n, &id, "ann", ONE).await.unwrap();
+    // Two who weren't always who they are.
+    let to = |user: &str, password: &str| mysql_async::ChangeUserOpts::new().with_user(Some(format!("{user}.{id}"))).with_pass(Some(password.to_string())).with_db_name(Some("app".to_string()));
+    let (mut was_owner, mut is_owner) = (n.connect(&url).await.unwrap(), login(&n, &id, "ann", ONE).await.unwrap());
+    was_owner.change_user(to("ann", ONE)).await.unwrap();
+    is_owner.change_user(to("app", url.split(':').nth(2).unwrap().split('@').next().unwrap())).await.unwrap();
     let (memory, who) = (&n.engine.node.cfg.memory, budget::Who::new(&id, &id));
     let mut all = Vec::new();
     let mut fill = || {
@@ -136,6 +141,11 @@ async fn an_owner_gets_into_a_database_whose_memory_is_full() {
             all.push(memory.take(&who, left).unwrap());
         }
     };
+    fill();
+    let large = async |mut c: Conn| matches!(tokio::time::timeout(Duration::from_secs(3), c.query_drop("SET @a = REPEAT('x', 1000000)")).await, Ok(Ok(())));
+    assert!(large(is_owner).await, "who became the owner has no room");
+    fill();
+    assert!(!large(was_owner).await, "who was the owner has room");
     fill();
     let hers = format!("mysql://ann.{id}:{ONE}@127.0.0.1:{}/app", n.port);
     // (It's waited for a while, until it's refused.)
