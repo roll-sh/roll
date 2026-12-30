@@ -30,7 +30,7 @@ pub struct Served(pub Arc<mysql_engine::Engine>);
 
 impl From<Error> for SqlError {
     fn from(e: Error) -> SqlError {
-        SqlError { code: e.code, state: e.sqlstate().to_string().into(), message: e.message }
+        SqlError { code: e.code, state: e.sqlstate().to_string().into(), own: e.signal.is_some(), message: e.message }
     }
 }
 

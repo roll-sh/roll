@@ -50,7 +50,8 @@ pub struct Signals {
     pub told: mysql_server::Told,
     /// Databases that are loaded.
     pub open: usize,
-    /// Of what their clients may hold of the node's memory, in percent.
+    /// Of what their clients may hold of the node's memory, in percent, without what is kept only to spare: that goes before anybody
+    /// is refused.
     pub memory: usize,
     /// Of what commits may take until they are in tables, in percent.
     pub unflushed: usize,
@@ -102,7 +103,10 @@ impl Engine {
 
     /// What whoever runs roll hears of (docs/databases/README.md, "What to watch").
     pub fn signals(&self) -> Signals {
-        let part = |b: &budget::Budget| b.held() * 100 / b.share().node.max(1);
+        let part = |b: &Arc<budget::Budget>| {
+            let idle = b.spare().saturating_sub(b.nothing(&budget::Who::new("", "")).spare_in_use().node);
+            b.held().saturating_sub(idle) * 100 / b.share().node.max(1)
+        };
         Signals { told: mysql_server::told_so_far(), open: self.node.loaded(), memory: part(&self.node.cfg.memory), unflushed: part(&self.store.unflushed) }
     }
 

@@ -869,7 +869,8 @@ impl<E: Engine> Conn<E> {
         long.failed = if param >= params {
             Some(SqlError::new(1210, "HY000", "Incorrect arguments to mysql_stmt_precheck"))
         } else if before + data.len() > max {
-            Some(SqlError::new(1105, "HY000", "Parameter of prepared statement which is set through mysql_send_long_data() is longer than 'max_allowed_packet' bytes"))
+            let too_long = SqlError::new(1105, "HY000", "Parameter of prepared statement which is set through mysql_send_long_data() is longer than 'max_allowed_packet' bytes");
+            Some(SqlError { own: true, ..too_long })
         } else {
             long.share.set(held).err().map(no_memory)
         };
