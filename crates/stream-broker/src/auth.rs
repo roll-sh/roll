@@ -7,9 +7,11 @@ use crate::store::{Credential, ScramKeys};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use roll_crypto::hmac::{Hmac, Mac};
+use roll_auth::passwords::{Busy, Line, Who};
 use roll_crypto::sha2::{Digest, Sha256, Sha512};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub const ITERATIONS: u32 = 4096;
 pub const MECHANISMS: [&str; 3] = ["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"];
@@ -93,30 +95,88 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// PLAIN passwords are checked a few at a time in the process, off the threads that serve connections. Many may wait, but not for
+/// all the time a connection has to sign in ([`crate::Config::sign_in_timeout`]).
+static CHECKS: Line = Line::new(2, 2, 1_000, Duration::from_secs(10));
+
 /// Remembers recently verified PLAIN passwords so reconnect storms don't each pay for PBKDF2.
-#[derive(Default)]
-pub struct PlainCache(Mutex<HashMap<PlainKey, Vec<u8>>>);
+#[derive(Clone, Default)]
+pub struct PlainCache {
+    right: Arc<Mutex<HashMap<PlainKey, Vec<u8>>>>,
+    /// How many of a key's passwords wait or are checked.
+    asked: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+/// Of those that wait, how many are one key's.
+const OF_KEY: usize = 100;
+/// The longest key name or password that is looked at. (roll's have 40 characters at the most.)
+pub(crate) const MAX_LEN: usize = 256;
+
+/// One place among a key's.
+struct Asked<'a>(&'a Mutex<HashMap<String, usize>>, &'a str);
+
+impl<'a> Asked<'a> {
+    fn new(all: &'a Mutex<HashMap<String, usize>>, key: &'a str) -> Result<Self, Busy> {
+        let mut m = all.lock().unwrap();
+        let n = m.entry(key.to_string()).or_default();
+        if *n >= OF_KEY {
+            return Err(Busy);
+        }
+        *n += 1;
+        Ok(Self(all, key))
+    }
+}
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        let mut m = self.0.lock().unwrap();
+        if let Some(n) = m.get_mut(self.1) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(self.1);
+            }
+        }
+    }
+}
 
 /// `(username, sha256(password))`.
 type PlainKey = (String, Vec<u8>);
 
 impl PlainCache {
-    pub fn verify(&self, cred: &Credential, password: &str) -> bool {
+    /// Whether `password` is `cred`'s. `Busy`: it wasn't checked.
+    pub async fn verify(&self, cred: &Credential, password: &str) -> Result<bool, Busy> {
+        if password.len() > MAX_LEN {
+            return Ok(false);
+        }
         let fp = Sha256::digest(password.as_bytes()).to_vec();
         let key = (cred.username.clone(), fp);
-        if let Some(stored) = self.0.lock().unwrap().get(&key) {
-            return ct_eq(stored, &cred.keys.stored_256);
+        if let Some(ok) = self.known(&key, cred) {
+            return Ok(ok);
         }
-        let (stored, _) = keys::<H256>(password, &cred.salt, cred.iterations);
-        let ok = ct_eq(&stored, &cred.keys.stored_256);
-        if ok {
-            let mut m = self.0.lock().unwrap();
-            if m.len() > 10_000 {
-                m.clear();
-            }
-            m.insert(key, stored);
-        }
-        ok
+        let _asked = Asked::new(&self.asked, &cred.username)?;
+        let (cache, cred, password) = (self.clone(), cred.clone(), password.to_string());
+        CHECKS
+            .run(Who::Stranger, move || {
+                // (Another of the key's clients may have been before it in the line.)
+                if let Some(ok) = cache.known(&key, &cred) {
+                    return ok;
+                }
+                let (stored, _) = keys::<H256>(&password, &cred.salt, cred.iterations);
+                let ok = ct_eq(&stored, &cred.keys.stored_256);
+                if ok {
+                    let mut m = cache.right.lock().unwrap();
+                    if m.len() > 10_000 {
+                        m.clear();
+                    }
+                    m.insert(key, stored);
+                }
+                ok
+            })
+            .await
+    }
+
+    fn known(&self, key: &PlainKey, cred: &Credential) -> Option<bool> {
+        self.right.lock().unwrap().get(key).map(|stored| ct_eq(stored, &cred.keys.stored_256))
     }
 }
 
@@ -126,6 +186,8 @@ pub enum Step {
     /// Authenticated; send the final response (may be empty).
     Done { username: String, response: Vec<u8> },
     Fail(String),
+    /// Too many are signing in: nothing was checked.
+    Busy,
 }
 
 enum State {
@@ -154,7 +216,7 @@ impl Session {
         Self { mechanism, state: State::Start }
     }
 
-    pub fn step(&mut self, token: &[u8], lookup: impl Fn(&str) -> Option<Credential>, plain: &PlainCache) -> Step {
+    pub async fn step(&mut self, token: &[u8], lookup: impl Fn(&str) -> Option<Credential>, plain: &PlainCache) -> Step {
         let Ok(msg) = std::str::from_utf8(token) else { return Step::Fail("invalid SASL token".into()) };
         match std::mem::replace(&mut self.state, State::Finished) {
             State::Start if self.mechanism == Mechanism::Plain => {
@@ -165,9 +227,14 @@ impl Session {
                 if !authzid.is_empty() && authzid != user {
                     return Step::Fail("authorization id must match the username".into());
                 }
-                match lookup(user) {
-                    Some(cred) if plain.verify(&cred, pass) => Step::Done { username: user.into(), response: vec![] },
-                    _ => Step::Fail("Authentication failed: invalid credentials".into()),
+                let ok = match lookup(user) {
+                    Some(cred) => plain.verify(&cred, pass).await,
+                    None => Ok(false),
+                };
+                match ok {
+                    Ok(true) => Step::Done { username: user.into(), response: vec![] },
+                    Ok(false) => Step::Fail("Authentication failed: invalid credentials".into()),
+                    Err(Busy) => Step::Busy,
                 }
             }
             State::Start => {
@@ -303,33 +370,52 @@ mod tests {
         credential_with("rk_test", "st_1", "default", "s3cret")
     }
 
-    #[test]
-    fn plain() {
+    #[tokio::test]
+    async fn plain() {
         let c = cred();
         let cache = PlainCache::default();
         let lookup = |u: &str| (u == "rk_test").then(|| c.clone());
         let mut s = Session::new(Mechanism::Plain);
-        assert!(matches!(s.step(b"\0rk_test\0s3cret", lookup, &cache), Step::Done { .. }));
+        assert!(matches!(s.step(b"\0rk_test\0s3cret", lookup, &cache).await, Step::Done { .. }));
         // Cached path gives the same answer.
         let mut s = Session::new(Mechanism::Plain);
-        assert!(matches!(s.step(b"rk_test\0rk_test\0s3cret", lookup, &cache), Step::Done { .. }));
+        assert!(matches!(s.step(b"rk_test\0rk_test\0s3cret", lookup, &cache).await, Step::Done { .. }));
         let mut s = Session::new(Mechanism::Plain);
-        assert!(matches!(s.step(b"\0rk_test\0wrong", lookup, &cache), Step::Fail(_)));
+        assert!(matches!(s.step(b"\0rk_test\0wrong", lookup, &cache).await, Step::Fail(_)));
         let mut s = Session::new(Mechanism::Plain);
-        assert!(matches!(s.step(b"\0nobody\0s3cret", lookup, &cache), Step::Fail(_)));
+        assert!(matches!(s.step(b"\0nobody\0s3cret", lookup, &cache).await, Step::Fail(_)));
         let mut s = Session::new(Mechanism::Plain);
-        assert!(matches!(s.step(b"other\0rk_test\0s3cret", lookup, &cache), Step::Fail(_)));
+        assert!(matches!(s.step(b"other\0rk_test\0s3cret", lookup, &cache).await, Step::Fail(_)));
     }
 
-    fn scram(mech: Mechanism, password: &str) -> bool {
+    /// However many ask with one key, others' passwords are checked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_key_has_not_the_whole_line() {
+        let cache = PlainCache::default();
+        let (busy, other) = (cred(), credential_with("rk_other", "st_2", "default", "s3cret"));
+        let all: Vec<_> = (0..400)
+            .map(|i| {
+                let (cache, busy) = (cache.clone(), busy.clone());
+                tokio::spawn(async move { cache.verify(&busy, &format!("wrong{i}")).await })
+            })
+            .collect();
+        assert_eq!(cache.verify(&other, "s3cret").await, Ok(true));
+        for one in all {
+            assert_ne!(one.await.unwrap(), Ok(true));
+        }
+        assert!(cache.asked.lock().unwrap().is_empty());
+        assert_eq!(cache.verify(&busy, &"x".repeat(MAX_LEN + 1)).await, Ok(false));
+    }
+
+    async fn scram(mech: Mechanism, password: &str) -> bool {
         let c = cred();
         let cache = PlainCache::default();
         let lookup = |u: &str| (u == "rk_test").then(|| c.clone());
         let mut server = Session::new(mech);
         let mut client = client::Scram::new(mech, "rk_test", password);
-        let Step::Continue(first) = server.step(&client.first(), lookup, &cache) else { panic!("expected challenge") };
+        let Step::Continue(first) = server.step(&client.first(), lookup, &cache).await else { panic!("expected challenge") };
         let last = client.last(&first).unwrap();
-        match server.step(&last, lookup, &cache) {
+        match server.step(&last, lookup, &cache).await {
             Step::Done { username, response } => {
                 assert_eq!(username, "rk_test");
                 assert!(client.verify(&response), "server signature");
@@ -339,17 +425,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn scram_both_hashes() {
-        assert!(scram(Mechanism::Scram256, "s3cret"));
-        assert!(scram(Mechanism::Scram512, "s3cret"));
-        assert!(!scram(Mechanism::Scram256, "nope"));
-        assert!(!scram(Mechanism::Scram512, "nope"));
+    #[tokio::test]
+    async fn scram_both_hashes() {
+        assert!(scram(Mechanism::Scram256, "s3cret").await);
+        assert!(scram(Mechanism::Scram512, "s3cret").await);
+        assert!(!scram(Mechanism::Scram256, "nope").await);
+        assert!(!scram(Mechanism::Scram512, "nope").await);
     }
 
     /// RFC 7677 test vector for SCRAM-SHA-256.
-    #[test]
-    fn rfc7677_vector() {
+    #[tokio::test]
+    async fn rfc7677_vector() {
         let salt = B64.decode("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
         let (stored, server) = keys::<H256>("pencil", &salt, 4096);
         let c = Credential {
@@ -365,13 +451,13 @@ mod tests {
         let cache = PlainCache::default();
         let lookup = |_: &str| Some(c.clone());
         // Force the RFC's server nonce by driving the state directly.
-        let Step::Continue(_) = s.step(b"n,,n=user,r=rOprNGfwEbeRWgbNEkqO", lookup, &cache) else { panic!() };
+        let Step::Continue(_) = s.step(b"n,,n=user,r=rOprNGfwEbeRWgbNEkqO", lookup, &cache).await else { panic!() };
         if let State::ServerFirst { nonce, server_first, .. } = &mut s.state {
             *nonce = "rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0".into();
             *server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096".into();
         }
         let fin = b"c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
-        match s.step(fin, lookup, &cache) {
+        match s.step(fin, lookup, &cache).await {
             Step::Done { response, .. } => assert_eq!(response, b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="),
             _ => panic!("RFC vector failed"),
         }
