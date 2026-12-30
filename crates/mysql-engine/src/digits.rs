@@ -161,7 +161,7 @@ fn fixed(f: &From, subqueries: &[Subquery]) -> BTreeSet<usize> {
             match to.kind {
                 _ if only.as_ref().is_some_and(|o| !is_of(o, slot)) => {}
                 ExprKind::Slot(n) => leads.entry(n).or_default().push(slot),
-                _ if is_constant(to, subqueries) => new.push(slot),
+                _ if is_known_before(to, subqueries) => new.push(slot),
                 _ => {}
             }
         }
@@ -225,7 +225,7 @@ fn equal_to(e: &Expr) -> Vec<(usize, &Expr)> {
 }
 
 /// The same for every row, and known before the first.
-fn is_constant(e: &Expr, subqueries: &[Subquery]) -> bool {
+fn is_known_before(e: &Expr, subqueries: &[Subquery]) -> bool {
     !e.any(&mut |e| match &e.kind {
         ExprKind::Scalar(n) => !(subqueries[*n].free && !subqueries[*n].query.gathers && subqueries[*n].query.root.rows <= 1.0),
         ExprKind::Slot(_) | ExprKind::Outer(..) | ExprKind::Exists(_) | ExprKind::Quantified { .. } | ExprKind::Stored(..) | ExprKind::AssignUserVar(..) => true,
