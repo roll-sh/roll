@@ -9,7 +9,7 @@
 TARGET=${CARGO_TARGET_DIR:-target}
 PKGS=(-p agent-proto -p agent-host -p model-gateway
       -p code-sql -p roll-cluster -p code-store -p code-git -p code-github -p code-forge -p code-index -p code-review -p code-chat -p code-control -p code-preview -p ci-watch -p ci-runner -p ci-cache -p gh-scaleset -p roll-fetch -p roll-workspace -p roll-previews -p roll-intercept
-      -p roll-auth -p roll-access -p roll-mcp -p roll-net -p roll-accounts -p roll-notify -p roll-oidc -p roll-secrets -p roll-secrets-chain -p roll-secrets-ref -p roll-secrets-wrap -p roll-tls -p roll-seal -p roll-crypto -p roll-debug-scan -p roll-region
+      -p roll-auth -p roll-access -p roll-mcp -p roll-mcp-bridge -p roll-net -p roll-accounts -p roll-notify -p roll-oidc -p roll-secrets -p roll-secrets-chain -p roll-secrets-ref -p roll-secrets-wrap -p roll-gateway -p roll-keyshares -p roll-tls -p roll-seal -p roll-crypto -p roll-debug-scan -p roll-region
       -p oci-proto -p packages-control
       -p budget -p tenant-log -p tenant-control -p sqlite-store -p sqlite-worker -p sqlite-server -p sqlite-control
       -p kv-store -p mysql-parser -p mysql-types -p mysql-proto -p mysql-engine -p mysql-server -p mysql-control -p thread-heap
