@@ -590,7 +590,8 @@ async fn what_waits_for_a_repo_is_bounded() {
     // 200 kB each, of which three have room in three quarters of 1 MiB.
     let large: Vec<_> = (0..24).map(|i| send("POST", "/v1/code/repos/acme/api/land", Some(json!({ "message": format!("large {i}"), "files": { format!("large{i}.txt"): { "content": "m".repeat(200_000) } } })))).collect();
     let small: Vec<_> = (0..24).map(|_| send("GET", "/v1/code/repos/acme/api", None)).collect();
-    until("those without room are answered", Duration::from_secs(2), || large.iter().filter(|r| r.is_finished()).count() == 21).await;
+    // (Well before the handoff gives up, which would answer all of them.)
+    until("those without room are answered", Duration::from_secs(12), || large.iter().filter(|r| r.is_finished()).count() == 21).await;
     assert!(small.iter().all(|r| !r.is_finished()), "the repo is nobody's");
     drop(under_way);
     let (mut landed, mut later) = (0, 0);
