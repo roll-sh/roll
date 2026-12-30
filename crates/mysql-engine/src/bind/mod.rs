@@ -639,7 +639,7 @@ impl Block {
         let Some(source) = t.columns[slot - t.first_slot].source.as_ref().filter(|s| s.view.is_none()) else { return false };
         let table = &source.table;
         table.indexes.iter().any(|i| {
-            i.is_unique() && table.parts(i).iter().all(|p| {
+            i.is_key() && table.parts(i).iter().all(|p| {
                 let Some(at) = table.columns.iter().position(|c| c.id == p.column) else { return false };
                 p.prefix.is_none() && !table.columns[at].nullable
                     && self.keys.iter().any(|k| k.kind == ExprKind::Slot(t.first_slot + at))
