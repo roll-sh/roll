@@ -163,6 +163,22 @@ impl Read {
     }
 }
 
+impl Entry {
+    /// Whether a plan bound over it runs over `now`: the same, or but for its columns' defaults. (An INSERT has those from its Bind.)
+    fn as_bound(&self, now: &Entry) -> bool {
+        let bare = |t: &Table| {
+            let mut t = t.clone();
+            // (A generation expression has the other's oid: `Column::def_oid`.)
+            t.columns.iter_mut().filter(|c| c.generated.is_none()).for_each(|c| (c.default, c.def_oid) = (None, 0));
+            format!("{t:?}")
+        };
+        match (self, now) {
+            (Entry::Table(a), Entry::Table(b)) => a == b || a.0.columns.len() == b.0.columns.len() && bare(&a.0) == bare(&b.0),
+            (a, b) => a == b,
+        }
+    }
+}
+
 /// Whether portal's plan `b`, bound over `was`, runs as it is over `now`: nothing it reads or writes has changed. (18.6 runs the
 /// plan of the Bind whatever happened since, and looks again only for what the executor starts with: a written table's
 /// partitions, indexes, triggers and domains. A name that would find something else now is no matter, nor a function replaced or
@@ -177,7 +193,7 @@ pub(super) fn runs_as_bound(was: &Catalog, now: &Catalog, b: &BoundQuery, own: O
         was.iter().all(|(i, a)| as_is(i, a) || as_theirs(i))
     }
     let p = &b.perms;
-    if !p.locks.iter().map(|l| l.0).chain(p.rels.iter().map(|r| r.oid)).all(|o| Read::of(was, o).kind == Read::of(now, o).kind) {
+    if !p.locks.iter().map(|l| l.0).chain(p.rels.iter().map(|r| r.oid)).all(|o| Read::of(was, o).kind.as_bound(&Read::of(now, o).kind)) {
         return false;
     }
     let written: Vec<u32> = p.locks.iter().filter(|l| l.1 >= LockMode::RowExclusive && now.tables.contains_key(&l.0)).map(|l| l.0).collect();

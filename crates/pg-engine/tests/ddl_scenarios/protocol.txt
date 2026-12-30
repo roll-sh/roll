@@ -1327,3 +1327,47 @@ s1: SELECT * FROM kept
 s1: DEALLOCATE ALL
 s1: DROP TABLE kept
 s1: DROP DOMAIN whole
+== a bound INSERT has the defaults of its Bind: its transaction changes or drops them, or the function one calls
+s1: CREATE FUNCTION public.one(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 1'
+s1: CREATE FUNCTION public.two(a int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN a + 1; END'
+s1: CREATE FUNCTION public.three(a int) RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN a + 1; END'
+s1: CREATE TABLE kept(k int, a int DEFAULT public.one(1), b int DEFAULT public.two(1), c int DEFAULT public.three(1), d int DEFAULT 5)
+s1: CREATE TABLE parts(k int, a int DEFAULT public.one(1), d int DEFAULT 5) PARTITION BY LIST (k)
+s1: CREATE TABLE parts1 PARTITION OF parts FOR VALUES IN (1)
+s1: \parse a INSERT INTO kept(k) VALUES (1)
+s1: \parse b INSERT INTO kept(k, c) VALUES (2, 0)
+s1: \parse c INSERT INTO parts(k) VALUES (1)
+s1: \parse d MERGE INTO kept USING (SELECT 3 k) s ON kept.k = s.k WHEN NOT MATCHED THEN INSERT (k) VALUES (3)
+s1: BEGIN
+s1: \bind a pa
+s1: \bind c pc
+s1: \bind d pd
+s1: \sync
+s1: ALTER TABLE kept ALTER a SET DEFAULT 9, ALTER b DROP DEFAULT, ALTER d SET DEFAULT 7
+s1: ALTER TABLE parts ALTER a SET DEFAULT 9, ALTER d DROP DEFAULT
+s1: \execute pa
+s1: \execute pc
+s1: \execute pd
+s1: \sync
+s1: SELECT * FROM kept ORDER BY k
+s1: SELECT * FROM parts
+s1: ROLLBACK
+s1: BEGIN
+s1: \bind b pb
+s1: \bind c pc
+s1: \sync
+s1: DROP FUNCTION public.one, public.two, public.three CASCADE
+s1: \execute pb
+s1: \execute pc
+s1: \sync
+s1: SELECT * FROM kept ORDER BY k
+s1: SELECT * FROM parts
+s1: COMMIT
+s1: BEGIN
+s1: \bind a pa
+s1: \sync
+s1: ALTER TABLE kept ADD CHECK (d < 5) NOT VALID
+s1: \execute pa
+s1: \sync
+s1: ROLLBACK
+s1: DROP TABLE kept, parts

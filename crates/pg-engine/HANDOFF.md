@@ -49945,8 +49945,9 @@ of others' changes in the middle of a run too (a first call of a PL/pgSQL functi
 starts, 18.6 has heard of others' changes or not, as its caches and locks have it: what a replaced function runs as is what the transaction knew before (`Started`; `SessionState::functions_as`
 for a plan made anew). Where it had neither SECURITY DEFINER nor SET then, that is the caller, under the caller's settings, also for what a function's body calls (`ExecCtx::called_within`), but not there for a
 function the transaction changed itself, nor within a function that runs as its owner. (A caller may have more rights than the owner: 18.6 does so for a SELECT and an INSERT.) One that ran
-as its owner is looked up at each call, by its present definition (`ExecCtx::function_changed_hands`), a cursor's too: as its present owner, or no longer as one. The default of a column that the
-transaction itself changes or drops between Bind and Execute is the new one here, 18.6 uses the Bind's. The written table's
+as its owner is looked up at each call, by its present definition (`ExecCtx::function_changed_hands`), a cursor's too: as its present owner, or no longer as one. A bound INSERT or MERGE has its
+columns' defaults from the Bind, whatever the transaction does to them since (`plandeps::Entry::as_bound`: a table is the same but for these). Where it changes the
+table otherwise too (a CHECK besides), the plan is made again, with the new defaults; 18.6 keeps the Bind's there too. The written table's
 CHECKs, generated columns and trigger conditions 18.6 plans as the statement starts to run: all that their functions read is left to the call then (`Binder::planned_as_run`).
 A stable expression in a one-row FROM item isn't folded (golden a364_stable_in_from). Also open, older:
 in a rule's condition 18.6 numbers the alias of a table the action reads too (`s1.u u_1`), we print it without. After another session's
