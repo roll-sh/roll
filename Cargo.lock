@@ -9482,6 +9482,8 @@ version = "0.1.0"
 name = "roll-net"
 version = "0.1.0"
 dependencies = [
+ "hickory-resolver",
+ "parking_lot",
  "reqwest",
  "tokio",
  "url",

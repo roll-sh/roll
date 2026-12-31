@@ -52,7 +52,7 @@ reqwest = { workspace = true, features = ["rustls"] }
 regex.workspace = true
 regex-syntax.workspace = true
 # The one private-address guard for URLs tenants choose (watcher's `http` input and webhooks).
-roll-net.workspace = true
+roll-net = { workspace = true, features = ["egress"] }
 roll-oidc.workspace = true
 ryu.workspace = true
 search-aggs.workspace = true
