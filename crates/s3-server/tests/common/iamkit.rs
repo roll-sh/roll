@@ -157,6 +157,11 @@ pub fn code<T: std::fmt::Debug, E: ProvideErrorMetadata + std::fmt::Debug>(r: Re
     }
 }
 
+/// [`code`], or nothing if it went well.
+pub fn said<T: std::fmt::Debug, E: ProvideErrorMetadata + std::fmt::Debug>(r: Result<T, SdkError<E>>) -> String {
+    if r.is_ok() { String::new() } else { code(r) }
+}
+
 /// The error message of an SDK call.
 pub fn message<T: std::fmt::Debug, E: ProvideErrorMetadata + std::fmt::Debug>(r: Result<T, SdkError<E>>) -> String {
     match r {
