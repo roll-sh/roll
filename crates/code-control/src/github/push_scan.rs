@@ -93,7 +93,7 @@ pub(super) async fn queue(code: &Code, r: &RepoRow, p: &PushDraft) -> Result<()>
 /// be over in. Small ones never stand in it.
 pub(crate) struct Line {
     one: tokio::sync::Semaphore,
-    /// Those that wait in it or are being read, by repo and commit.
+    /// Those that wait in it or are being read, by [`out_key`].
     within: parking_lot::Mutex<HashSet<String>>,
     /// Those that couldn't be read or asked about: how often in a row, and when they may stand in it again.
     failed: parking_lot::Mutex<HashMap<String, (u32, i64)>>,
@@ -135,7 +135,7 @@ pub(crate) enum Scanned {
     Later(i64),
 }
 
-/// A finished scan, kept per commit (`secret-scan-out:`) so a retry of its report doesn't read
+/// A finished scan, kept per commit ([`out_key`]) so a retry of its report doesn't read
 /// and ask again.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Outcome {
@@ -144,15 +144,34 @@ pub(crate) struct Outcome {
     pub summary: String,
 }
 
-/// Scan a push to repo `r` (once per pushed commit): nothing to report when roll secrets doesn't
+/// Scan a push to repo `r` (once per pushed commit, and once more for the default branch's): nothing to report when roll secrets doesn't
 /// scan the repo's pushes (its roll tokens are still revoked: [`roll_tokens`]), or the commit isn't
 /// in roll any more. `principal` is who asks roll secrets (one per installation or connection and
 /// repo, so one repo's pushes never spend another's limits).
 pub(crate) async fn scan(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, after: &str, principal: String, pusher: Option<&str>) -> Result<Scanned> {
-    if let Some(kept) = mark(code, &out_key(r, after))?.and_then(|v| serde_json::from_str::<Option<Outcome>>(&v).ok()) {
-        return Ok(kept.map_or(Scanned::Nothing, Scanned::Done));
+    let default = is_default(r, r#ref);
+    let scanned = scan_one(code, r, r#ref, before, after, principal, pusher).await?;
+    // A commit has one check: a default branch's push and another branch's may both be of it, and it fails if either does.
+    if matches!(&scanned, Scanned::Done(o) if !o.failed)
+        && let Some(Some(other)) = kept(code, &out_key(r, !default, after))?
+        && other.failed
+    {
+        return Ok(Scanned::Done(other));
     }
-    let key = format!("{}:{after}", r.id);
+    Ok(scanned)
+}
+
+async fn scan_one(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, after: &str, principal: String, pusher: Option<&str>) -> Result<Scanned> {
+    let key = out_key(r, is_default(r, r#ref), after);
+    match kept(code, &key)? {
+        Some(Some(o)) => return Ok(Scanned::Done(o)),
+        // (Told once: the repo may be on a project when it's pushed again.)
+        Some(None) => {
+            super::clear_mark(code, &key)?;
+            return Ok(Scanned::Nothing);
+        }
+        None => {}
+    }
     let now = code_store::now_ms();
     if let Some(at) = code.large_pushes.waits(&key, now) {
         return Ok(Scanned::Later(at));
@@ -178,7 +197,7 @@ pub(crate) async fn scan(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&
         }
         let read = read_and_ask(&code, &r, &r#ref, before.as_deref(), &after, &push, LARGE).await;
         // (That there's nothing to report is kept too: the delivery that comes for it is to find that.)
-        let kept = read.and_then(|o| if let Some(None) = o { set_mark(&code, &out_key(&r, &after), "null") } else { Ok(()) });
+        let kept = read.and_then(|o| if let Some(None) = o { set_mark(&code, &over.1, "null") } else { Ok(()) });
         match kept.and_then(|()| due_now(&code, &r.id)) {
             Ok(()) => drop(code.large_pushes.failed.lock().remove(&over.1)),
             Err(e) => {
@@ -214,8 +233,19 @@ impl Drop for Over {
     }
 }
 
-fn out_key(r: &RepoRow, after: &str) -> String {
-    format!("secret-scan-out:{}:{after}", r.id)
+fn is_default(r: &RepoRow, r#ref: &str) -> bool {
+    r#ref == code_store::full_ref(&r.default_branch)
+}
+
+/// What came of a pushed commit's scan is kept here, and it stands in the [`Line`] by this. A push to the default branch is read against
+/// what that had before, another branch's against the default branch: each has its own, also where they're of one commit.
+fn out_key(r: &RepoRow, default: bool, after: &str) -> String {
+    format!("secret-scan-out:{}:{after}:{}", r.id, if default { "default" } else { "branch" })
+}
+
+/// `Some(None)`: there was nothing to report.
+fn kept(code: &Code, key: &str) -> Result<Option<Option<Outcome>>> {
+    Ok(mark(code, key)?.and_then(|v| serde_json::from_str(&v).ok()))
 }
 
 /// Read a push within `limits` and ask about it: `None` when it has more than that (and `limits`
@@ -237,7 +267,7 @@ async fn read_and_ask(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str
     };
     let Some(read) = read(code, r, r#ref, before, head, limits).await? else { return Ok(None) };
     let o = ask(&*secrets, &r.full_name(), push, read).await?;
-    set_mark(code, &out_key(r, after), &serde_json::to_string(&o).unwrap_or_default())?;
+    set_mark(code, &out_key(r, is_default(r, r#ref), after), &serde_json::to_string(&o).unwrap_or_default())?;
     Ok(Some(Some(o)))
 }
 
@@ -430,7 +460,7 @@ impl Read {
 /// are kept. `None`: it has more than `limits`, and those aren't the largest.
 async fn read(code: &Code, r: &RepoRow, r#ref: &str, before: Option<&str>, head: ChangesetId, limits: Limits) -> Result<Option<Read>> {
     let repo = r.id.as_str();
-    let default = r#ref == code_store::full_ref(&r.default_branch);
+    let default = is_default(r, r#ref);
     let before = before.and_then(oid).and_then(|o| code.store.changeset_of_git(repo, &o).ok().flatten());
     let main = if default { None } else { code.head(r)? };
     // What the default branch has in the same file is no line of this push's, whichever commits it came there by (a branch that
