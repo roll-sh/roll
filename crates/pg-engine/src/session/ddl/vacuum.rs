@@ -2797,7 +2797,7 @@ impl Ddl<'_, '_> {
         }
         let start = crate::storage::keys::index_prefix(t.oid, 0);
         let end = crate::storage::keys::prefix_end(&start);
-        if !self.ctx.txn.borrow().writes_in(&start, &end).ok()?.is_empty() {
+        if self.ctx.txn.borrow().wrote_in(&start, &end).ok()? {
             return None;
         }
         Some((m.live, m.rows))

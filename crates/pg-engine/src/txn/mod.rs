@@ -4151,6 +4151,18 @@ impl TxnState {
         Ok(out)
     }
 
+    /// Whether `writes_in` has any, found without gathering them: a table this transaction has
+    /// rewritten or loaded is all in it.
+    pub fn wrote_in(&self, start: &[u8], end: &[u8]) -> Result<bool> {
+        if self.writes.range::<WK, _>(wk_range(start, end)).next().is_some() {
+            return Ok(true);
+        }
+        match &self.runs {
+            Some(r) => Ok(r.scan(start, end, LATEST).next().transpose()?.is_some()),
+            None => Ok(false),
+        }
+    }
+
     /// The buffer's writes in [start, end) (none of the spilled ones).
     fn mem_in<'a>(
         &'a self,
@@ -4241,7 +4253,8 @@ impl TxnState {
     /// `mark`, over the store at `ts` (rows as stored: `TxnScan` puts their out-of-line
     /// values back).
     fn lower(&self, start: &[u8], end: &[u8], ts: u64, mark: u64) -> Lower {
-        let store = self.db.store.scan_raw(start, end, ts).excluding(&self.own_excluded(start, end, mark));
+        let gone = self.own_excluded(start, end, mark);
+        let store = self.db.store.scan_raw(start, left_end(start, end, &gone), ts).excluding(&gone);
         match &self.runs {
             Some(r) => Lower::Runs(Box::new(Overlay::new(r.scan(start, end, mark), store, false))),
             None => Lower::Store(Box::new(store)),
@@ -4250,7 +4263,8 @@ impl TxnState {
 
     /// `lower` in descending key order.
     fn lower_rev(&self, start: &[u8], end: &[u8], ts: u64, mark: u64) -> RevLower {
-        let store = self.db.store.scan_rev_raw(start, end, ts).excluding(&self.own_excluded(start, end, mark));
+        let gone = self.own_excluded(start, end, mark);
+        let store = self.db.store.scan_rev_raw(start, left_end(start, end, &gone), ts).excluding(&gone);
         match &self.runs {
             Some(r) => RevLower::Runs(Box::new(Overlay::new(r.scan_rev(start, end, mark), store, true))),
             None => RevLower::Store(store),
@@ -6739,6 +6753,13 @@ impl Iterator for Lower {
             Lower::Runs(o) => o.next(),
         }
     }
+}
+
+/// Where a scan of [start, end) of the store may end when the ranges `gone` are left out: at its start when one of them is all of it
+/// (a table rewritten by this transaction, whose old rows would be read to be passed over).
+fn left_end<'a>(start: &'a [u8], end: &'a [u8], gone: &[(Vec<u8>, Vec<u8>)]) -> &'a [u8] {
+    let all = !start.is_empty() && !end.is_empty() && gone.iter().any(|(s, e)| s.as_slice() <= start && e.as_slice() >= end);
+    if all { start } else { end }
 }
 
 /// `Lower` in descending key order.

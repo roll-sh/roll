@@ -12,7 +12,8 @@ use crate::catalog::{
 };
 use crate::error::{Error, Result, code};
 use crate::exec::scan::{data_key, index_entry_key, index_value_prefix};
-use crate::exec::{Row, collect};
+use crate::exec::heldrows::HeldRows;
+use crate::exec::{Row, Stored, collect};
 use crate::sql::binder::place::Place;
 use crate::sql::binder::ast::{self, inner, names, with_pos};
 use crate::sql::binder::{Clause, Transitions, resolve_type_name, serial_type};
@@ -4809,6 +4810,20 @@ impl Ddl<'_, '_> {
         collect(&bq.plan, self.ctx, None)
     }
 
+    /// `run_query` for a command that writes the rows, of `types`, once the query has ended.
+    pub(super) fn run_query_held(&mut self, bq: &crate::sql::binder::BoundQuery, types: Vec<DataType>) -> Result<HeldRows> {
+        let alone = self.ctx.sess.settings.borrow().workers_alone();
+        let mut workers = 0i64;
+        let _launched = crate::exec::parallel_part::start(&bq.plan, &bq.perms.locks, self.ctx, false, alone, &mut workers, &bq.gathers, &bq.found);
+        let columns = types.len();
+        let mut held = HeldRows::new(types, self.ctx);
+        crate::exec::run_each(&bq.plan, self.ctx, |mut r| {
+            r.truncate(columns);
+            held.push(r, self.ctx)
+        })?;
+        Ok(held)
+    }
+
     /// `perms::locked` for a query that a command runs, whose catalog has the command's own changes:
     /// `bind` binds it over that, brought up to date first.
     pub(super) fn locked_query(&mut self, mut bq: crate::sql::binder::BoundQuery, mut bind: impl FnMut(&mut Self) -> Result<crate::sql::binder::BoundQuery>) -> Result<crate::sql::binder::BoundQuery> {
@@ -5051,9 +5066,9 @@ impl Ddl<'_, '_> {
             self.ctx.txn.borrow_mut().restore_snapshot(kept.take());
         }
         // (A plain CREATE TABLE AS writes its rows as its query returns them: `stream_new_rows`.
-        // A materialized view's, one WITH NO DATA, and one whose inserts a change stream logs
-        // (a record's description reads the table from the catalog, which holds it only after
-        // the save below) as before.)
+        // So does CREATE MATERIALIZED VIEW. One WITH NO DATA has none, and one whose inserts a change stream logs
+        // collects them: a record's description reads the table from the catalog, which holds it only after
+        // the save below.)
         let stream = !into.skip_data && !matview && {
             // The first write assigns the XID and starts logical capture.
             self.ctx.txn.borrow_mut().cur_xid();
@@ -5062,20 +5077,16 @@ impl Ddl<'_, '_> {
         let rows = if into.skip_data || stream {
             Vec::new()
         } else if matview {
-            match &as_stored {
-                Some(query) => {
-                    self.as_owner(self.me(), |d| {
-                        let bq = d.binder().bind_def(query)?;
-                        let bq = d.locked_query(bq, |d| d.binder().bind_def(query))?;
-                        d.ctx.txn.borrow_mut().restore_snapshot(kept.take());
-                        d.run_query(&bq)
-                    })?
-                }
-                None => {
-                    let _owner = AsOwner::new(self.ctx.sess, self.me());
-                    self.run_query(&bq)?
-                }
+            // (Bound before the view is there, whose name something else it reads may have; run once it is.)
+            if let Some(query) = &as_stored {
+                bq = self.as_owner(self.me(), |d| {
+                    let bq = d.binder().bind_def(query)?;
+                    let bq = d.locked_query(bq, |d| d.binder().bind_def(query))?;
+                    d.ctx.txn.borrow_mut().restore_snapshot(kept.take());
+                    Ok::<_, Error>(bq)
+                })?;
             }
+            Vec::new()
         } else {
             self.run_query(&bq)?
         };
@@ -5126,10 +5137,19 @@ impl Ddl<'_, '_> {
         // intorel_startup's catalog rows take: a query over pg_class or pg_stat_user_tables
         // doesn't see the new table.)
         if stream {
-            n = self.stream_new_rows(&t, &bq)? as usize;
+            n = self.stream_new_rows(&t, &bq, Streamed::Inserts)? as usize;
+        } else if matview && !into.skip_data {
+            // (A materialized view's as its owner.)
+            n = match &as_stored {
+                Some(_) => self.as_owner(self.me(), |d| d.stream_new_rows(&t, &bq, Streamed::Frozen))?,
+                None => {
+                    let _owner = AsOwner::new(self.ctx.sess, self.me());
+                    self.stream_new_rows(&t, &bq, Streamed::Frozen)?
+                }
+            } as usize;
         }
         self.save()?;
-        if !stream {
+        if !stream && (!matview || into.skip_data) {
             self.write_new_rows(&t, rows, true)?;
         }
         Ok(tag(n))
@@ -5224,16 +5244,43 @@ impl Ddl<'_, '_> {
     /// writes it. Run before the catalog holds the table (`create_table_as`), so nothing here
     /// reads it there; not where a change stream logs the table's inserts (its records'
     /// descriptions would). How many rows.
-    fn stream_new_rows(&mut self, t: &Table, bq: &crate::sql::binder::BoundQuery) -> Result<u64> {
-        use crate::exec::Stored;
-        use std::collections::VecDeque;
+    fn stream_new_rows(&mut self, t: &Table, bq: &crate::sql::binder::BoundQuery, what: Streamed) -> Result<u64> {
         let alone = self.ctx.sess.settings.borrow().workers_alone();
         let mut workers = 0i64;
         let _launched = crate::exec::parallel_part::start(&bq.plan, &bq.perms.locks, self.ctx, false, alone, &mut workers, &bq.gathers, &bq.found);
         let ctx = self.ctx;
-        debug_assert!(!crate::repl::log::logs_inserts(t, ctx), "a logged CREATE TABLE AS collects its rows");
-        let types: Vec<crate::types::DataType> = t.columns.iter().map(|c| c.ty.clone()).collect();
+        debug_assert!(what == Streamed::Frozen || !crate::repl::log::logs_inserts(t, ctx), "a logged CREATE TABLE AS collects its rows");
         let stored_ok = !ctx.txn.borrow().serializable_tracked() && same_stored_layout(&bq.plan, t);
+        self.stream_rows(t, what, stored_ok, |f| crate::exec::run_each_stored(&bq.plan, ctx, f))
+    }
+
+    /// A materialized view's rows, their query over: as `write_new_rows` writes them where they stayed in memory, else streamed out of
+    /// their file.
+    pub(super) fn write_held_rows(&self, t: &Table, held: HeldRows) -> Result<()> {
+        match held.in_memory() {
+            Ok(rows) => self.write_new_rows(t, rows, false),
+            Err(held) => self
+                .stream_rows(t, Streamed::Frozen, false, |f| {
+                    held.each(|r| {
+                        self.ctx.check()?;
+                        f(Stored::Row(r)).map(|_| ())
+                    })
+                })
+                .map(|_| ()),
+        }
+    }
+
+    /// The rows `source` hands out written to `t`, new and empty (`stream_new_rows`). `stored_ok`: a stored row it offers may go in as it is.
+    fn stream_rows(
+        &self,
+        t: &Table,
+        what: Streamed,
+        stored_ok: bool,
+        source: impl FnOnce(&mut dyn FnMut(Stored<'_>) -> Result<bool>) -> Result<()>,
+    ) -> Result<u64> {
+        use std::collections::VecDeque;
+        let ctx = self.ctx;
+        let types: Vec<crate::types::DataType> = t.columns.iter().map(|c| c.ty.clone()).collect();
         let none = vec![false; types.len()];
         enum Input<'a> {
             Decoded(Row),
@@ -5249,7 +5296,7 @@ impl Ddl<'_, '_> {
         let mut bytes = Vec::new();
         let mut ids = VecDeque::new();
         let mut n = 0u64;
-        let mut load = crate::exec::sizing::Loading::start(t, false, true);
+        let mut load = crate::exec::sizing::Loading::start(t, what == Streamed::Frozen, true);
         let xid = ctx.txn.borrow_mut().cur_xid();
         let mut key = crate::storage::keys::index_prefix(t.oid, 0);
         let set_key = |key: &mut Vec<u8>, id| {
@@ -5357,7 +5404,7 @@ impl Ddl<'_, '_> {
                         };
                         (smallvec::SmallVec::from_slice(&key), len, exts)
                     });
-                    tids = crate::exec::sizing::Loading::model(t, false, layouts, ctx);
+                    tids = crate::exec::sizing::Loading::model(t, what == Streamed::Frozen, layouts, ctx);
                 }
                 let mut data = &bytes[..];
                 for (i, (id, len, size)) in std::mem::take(&mut pending).into_iter().enumerate() {
@@ -5377,7 +5424,7 @@ impl Ddl<'_, '_> {
                 decoded = VecDeque::new();
                 Ok(())
             };
-            crate::exec::run_each_stored(&bq.plan, ctx, &mut |st| {
+            source(&mut |st| {
                 match st {
                     Stored::Bytes(b) if stored_ok && !crate::storage::toast::has_external(b) => {
                         // Skip the old xmin and TID. Longer headers go through
@@ -11684,6 +11731,13 @@ pub(super) fn type_max(ty: &DataType) -> i64 {
         DataType::Int4 => i32::MAX as i64,
         _ => i64::MAX,
     }
+}
+
+/// Whose rows `stream_rows` writes: CREATE TABLE AS's, or a materialized view's, which are frozen.
+#[derive(Clone, Copy, PartialEq)]
+enum Streamed {
+    Inserts,
+    Frozen,
 }
 
 /// `f` with the transaction's sink open for its fresh writes when `want` and none is open

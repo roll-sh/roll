@@ -51744,3 +51744,9 @@ their literals with that; not those of a function's body merged into it, a view'
 
 **A DO block reads its literals for itself** (`Interp::of_this_run`, a364, 2027-01-01; found by rv-a368-4). Its plans were kept by its text (`PLANS`), so a block sent again after a SET of DateStyle or TimeZone stored the dates the first one had read. A plan whose binding
 read a literal by the clock or a setting (`datetime::read_by_session`) is its run's now, where it is found again whatever the block sets, as 18.6 reads a literal once. Other plans are shared between blocks of the same text as before. Test: golden a364_do_literals.
+
+**A materialized view's rows aren't held past maintenance_work_mem** (a364, 2026-12-31). REFRESH and CREATE MATERIALIZED VIEW collected the whole result: at 10 million rows of about 70 bytes they took an engine
+with 2 GB down (18.6: 13 MB). CREATE streams its rows as CREATE TABLE AS does (`stream_new_rows`). REFRESH can't: a function in its query may read the view's old rows, and new ones have the same storage. Its rows wait for the
+query's end in memory up to maintenance_work_mem, in a file past it (`exec::heldrows`), and are streamed out of that; those that fit go the way they went. The file (`exec::blockfile`, LZ4) stands for none of PostgreSQL's temporary files:
+temp_file_limit and the statistics don't know it, and it has no name, so a kill leaves none. Test: `tests/matview_rows.rs`. **Open:** REFRESH .. CONCURRENTLY compares in memory, and a CREATE TABLE AS whose inserts a change stream logs
+collects its rows.

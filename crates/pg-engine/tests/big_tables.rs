@@ -3864,7 +3864,7 @@ static CTAS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// CREATE TABLE AS writes its rows as its query returns them (`stream_new_rows`, its heap
 /// places from `sizing::Loading`): the same ctids and size as the same rows loaded at once (a
-/// materialized view's, `sizing::loaded`), modelled and past the model, as stored bytes from a
+/// materialized view's at a REFRESH, `sizing::loaded`), modelled and past the model, as stored bytes from a
 /// source laid out alike and decoded from a projection. Rows that can't go in as stored go in
 /// decoded: of a source with a dropped column, with a value stored out of line, with a value of
 /// 128 bytes or more. A CTAS that fails past the model leaves the size model as it was, and the
@@ -3881,7 +3881,7 @@ fn create_table_as_streams_its_rows() {
         for n in [800, 1500] {
             run(&mut s, &format!("CREATE TABLE src{n} (id int, v text, c float8);\nINSERT INTO src{n} SELECT g, 'v' || g, g / 7.0 FROM generate_series(1, {n}) g"));
             let s0 = stored();
-            run(&mut s, &format!("CREATE TABLE c{n} AS SELECT * FROM src{n};\nCREATE TABLE d{n} AS SELECT id, v || '' AS v, c FROM src{n};\nCREATE MATERIALIZED VIEW m{n} AS SELECT * FROM src{n}"));
+            run(&mut s, &format!("CREATE TABLE c{n} AS SELECT * FROM src{n};\nCREATE TABLE d{n} AS SELECT id, v || '' AS v, c FROM src{n};\nCREATE MATERIALIZED VIEW m{n} AS SELECT * FROM src{n} WITH NO DATA;\nREFRESH MATERIALIZED VIEW m{n}"));
             assert_eq!(stored() - s0, n as u64, "{n}: c{n}'s rows went in as stored, d{n}'s decoded");
             let want = rows(&mut s, &format!("SELECT ctid, id, v, c FROM m{n} ORDER BY ctid"));
             assert_eq!(want.len(), n);

@@ -28,6 +28,12 @@ pub fn work_mem(ctx: &super::ExecCtx) -> i64 {
     kb.max(64) * 1024
 }
 
+/// maintenance_work_mem in bytes.
+pub fn maintenance_work_mem(ctx: &super::ExecCtx) -> usize {
+    let s = ctx.sess.settings.borrow();
+    s.get_raw("maintenance_work_mem").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(65536) * 1024
+}
+
 /// GetMemoryChunkSpace of an aset.c chunk of `size` bytes: a power of two (at least 8)
 /// with its header, or the size itself past the chunk limit.
 pub fn aset_chunk(size: i64) -> i64 {
